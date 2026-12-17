@@ -15,10 +15,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.CloudQueue
 import androidx.compose.material.icons.filled.Hub
+import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.CloudQueue
 import androidx.compose.material.icons.outlined.Hub
+import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -50,6 +52,7 @@ import com.example.ui.components.MyQrCardSheet
 import com.example.ui.screens.CallScreen
 import com.example.ui.screens.ChatDetailScreen
 import com.example.ui.screens.ChatsScreen
+import com.example.ui.screens.DiscoverScreen
 import com.example.ui.screens.MeshVpnScreen
 import com.example.ui.screens.NodeTorScreen
 import com.example.ui.screens.QrScannerScreen
@@ -63,6 +66,7 @@ enum class RootTab(
     val unselectedIcon: ImageVector
 ) {
     CHATS("Chats", Icons.Filled.ChatBubble, Icons.Outlined.ChatBubbleOutline),
+    DISCOVER("Discover", Icons.Filled.Movie, Icons.Outlined.Movie),
     SWARM("Swarm", Icons.Filled.CloudQueue, Icons.Outlined.CloudQueue),
     MESH_VPN("Mesh VPN", Icons.Filled.Hub, Icons.Outlined.Hub),
     NODE_TOR("Node & Tor", Icons.Filled.Security, Icons.Outlined.Security)
@@ -319,6 +323,9 @@ private fun AetherMeshRoot(vm: AetherViewModel) {
                                         onOpenMyQrCard = { vm.openMyQrSheet(true) }
                                     )
                                 }
+                            }
+                            RootTab.DISCOVER -> {
+                                DiscoverScreen(directRequestsAllowed = !settings.torParanoidMode)
                             }
                             RootTab.SWARM -> {
                                 SwarmScreen(

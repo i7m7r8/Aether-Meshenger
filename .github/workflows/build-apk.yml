@@ -1,5 +1,8 @@
 name: Build AetherMesh Debug APK
 
+permissions:
+  contents: read
+
 on:
   push:
     branches: [ main, master ]
@@ -35,8 +38,8 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x gradlew
 
-      - name: Build Debug APK
-        run: ./gradlew :app:assembleDebug --no-daemon
+      - name: Run unit tests and build Debug APK
+        run: ./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
