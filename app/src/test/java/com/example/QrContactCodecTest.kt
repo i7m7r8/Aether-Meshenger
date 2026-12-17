@@ -101,6 +101,6 @@ class QrContactCodecTest {
         assertNotNull(onion)
         assertTrue(onion!!.isParanoidQr)
         assertNull(onion.ipAddress)
-        assertEquals("abc123def456.onion", onion.onionAddress)
+        assertEquals("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.onion", onion.onionAddress)
     }
 }
