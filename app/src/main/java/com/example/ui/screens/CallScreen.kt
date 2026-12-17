@@ -1,16 +1,22 @@
 package com.example.ui.screens
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioRecord
+import android.media.MediaRecorder
 import android.media.projection.MediaProjectionManager
 import android.util.Size
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
@@ -27,10 +33,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -57,6 +61,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -82,13 +88,19 @@ import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.ObsidianSurfaceHigh
 import com.example.ui.theme.QuantumCyan
 import com.example.ui.theme.TorViolet
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
+import java.util.concurrent.Executors
+import kotlin.math.sqrt
 
 @Composable
 fun CallScreen(
     callState: CallOverlayUiState,
     localNodeId: String,
     torParanoidMode: Boolean,
+    onPermissionsReady: () -> Unit,
     onToggleMute: () -> Unit,
     onToggleSpeaker: () -> Unit,
     onToggleCamera: () -> Unit,
@@ -100,6 +112,10 @@ fun CallScreen(
 
     val context = LocalContext.current
     var elapsedSec by remember { mutableLongStateOf(0L) }
+    var liveResolution by remember { mutableStateOf(if (callState.target4kUhd) "3840x2160" else "1920x1080") }
+    var liveFps by remember { mutableIntStateOf(0) }
+    var micAmplitude by remember { mutableFloatStateOf(0f) }
+
     var hasCameraPermission by remember {
         mutableStateOf(
             ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
@@ -116,6 +132,7 @@ fun CallScreen(
     ) { results ->
         hasCameraPermission = results[Manifest.permission.CAMERA] ?: hasCameraPermission
         hasAudioPermission = results[Manifest.permission.RECORD_AUDIO] ?: hasAudioPermission
+        onPermissionsReady()
     }
 
     val screenCaptureLauncher = rememberLauncherForActivityResult(
@@ -127,6 +144,66 @@ fun CallScreen(
         }
     }
 
+    // Real AudioManager speakerphone routing
+    DisposableEffect(callState.isSpeakerOn) {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        runCatching {
+            am?.mode = AudioManager.MODE_IN_COMMUNICATION
+            @Suppress("DEPRECATION")
+            am?.isSpeakerphoneOn = callState.isSpeakerOn
+        }
+        onDispose {
+            runCatching {
+                am?.mode = AudioManager.MODE_NORMAL
+                @Suppress("DEPRECATION")
+                am?.isSpeakerphoneOn = false
+            }
+        }
+    }
+
+    // Real AudioRecord RMS meter when RECORD_AUDIO is granted and unmuted
+    LaunchedEffect(hasAudioPermission, callState.isMuted) {
+        if (hasAudioPermission && !callState.isMuted) {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val bufSize = AudioRecord.getMinBufferSize(
+                        16000,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT
+                    ).coerceAtLeast(1024)
+                    @SuppressLint("MissingPermission")
+                    val recorder = AudioRecord(
+                        MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                        16000,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        bufSize
+                    )
+                    if (recorder.state == AudioRecord.STATE_INITIALIZED) {
+                        recorder.startRecording()
+                        val buf = ShortArray(bufSize / 2)
+                        while (isActive) {
+                            val read = recorder.read(buf, 0, buf.size)
+                            if (read > 0) {
+                                var sum = 0.0
+                                for (i in 0 until read) {
+                                    sum += buf[i] * buf[i].toDouble()
+                                }
+                                val rms = sqrt(sum / read).toFloat()
+                                micAmplitude = (rms / 6000f).coerceIn(0f, 1f)
+                            }
+                            delay(60)
+                        }
+                        runCatching { recorder.stop() }
+                    }
+                    runCatching { recorder.release() }
+                }
+            }
+        } else {
+            micAmplitude = 0f
+        }
+    }
+
     LaunchedEffect(Unit) {
         val needed = buildList {
             if (!hasAudioPermission) add(Manifest.permission.RECORD_AUDIO)
@@ -134,6 +211,8 @@ fun CallScreen(
         }
         if (needed.isNotEmpty()) {
             permissionsLauncher.launch(needed.toTypedArray())
+        } else {
+            onPermissionsReady()
         }
         while (true) {
             delay(1000)
@@ -156,12 +235,17 @@ fun CallScreen(
             Camera4kPreview(
                 useFrontCamera = callState.isFrontCamera,
                 target4k = callState.target4kUhd,
+                onMetricsUpdate = { res, fps ->
+                    liveResolution = res
+                    liveFps = fps
+                },
                 modifier = Modifier.fillMaxSize()
             )
         } else {
             AudioCallPulseCenter(
                 peerName = callState.peerName,
                 isScreenShare = callState.isScreenShare,
+                micAmplitude = micAmplitude,
                 modifier = Modifier.align(Alignment.Center)
             )
         }
@@ -181,9 +265,8 @@ fun CallScreen(
             ) {
                 StatusPill(
                     label = when {
-                        callState.isScreenShare -> "4K SCREEN SHARE LIVE"
-                        callState.isVideo && callState.target4kUhd -> "4K UHD 2160p • P2P SRTP"
-                        callState.isVideo -> "HD VIDEO • P2P SRTP"
+                        callState.isScreenShare -> "SCREEN SHARE LIVE • E2EE"
+                        callState.isVideo -> "$liveResolution • ${liveFps}fps"
                         else -> "QUANTUM AUDIO • OPUS"
                     },
                     color = if (torParanoidMode) TorViolet else MeshEmerald
@@ -322,15 +405,17 @@ private fun CallControlCircle(
 private fun AudioCallPulseCenter(
     peerName: String,
     isScreenShare: Boolean,
+    micAmplitude: Float,
     modifier: Modifier = Modifier
 ) {
     val transition = rememberInfiniteTransition(label = "audio_pulse")
-    val scale by transition.animateFloat(
-        initialValue = 0.95f,
-        targetValue = 1.18f,
+    val idleScale by transition.animateFloat(
+        initialValue = 0.96f,
+        targetValue = 1.08f,
         animationSpec = infiniteRepeatable(tween(1100), RepeatMode.Reverse),
         label = "scale"
     )
+    val dynamicScale = idleScale + micAmplitude * 0.35f
     Column(
         modifier = modifier,
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -340,10 +425,10 @@ private fun AudioCallPulseCenter(
             Box(
                 modifier = Modifier
                     .size(148.dp)
-                    .scale(scale)
+                    .scale(dynamicScale)
                     .clip(CircleShape)
-                    .background(QuantumCyan.copy(alpha = 0.14f))
-                    .border(1.5.dp, QuantumCyan.copy(alpha = 0.5f), CircleShape)
+                    .background(QuantumCyan.copy(alpha = 0.16f))
+                    .border(1.5.dp, QuantumCyan.copy(alpha = 0.55f), CircleShape)
             )
             NodeAvatar(title = peerName, accentHex = 0xFF00E5FF, size = 104.dp)
         }
@@ -359,15 +444,20 @@ private fun AudioCallPulseCenter(
 private fun Camera4kPreview(
     useFrontCamera: Boolean,
     target4k: Boolean,
+    onMetricsUpdate: (String, Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val previewView = remember { PreviewView(context) }
+    val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
 
     DisposableEffect(useFrontCamera, target4k) {
         val future = ProcessCameraProvider.getInstance(context)
         val executor = ContextCompat.getMainExecutor(context)
+        var frameCount = 0
+        var windowStartMs = System.currentTimeMillis()
+
         future.addListener({
             runCatching {
                 val provider = future.get()
@@ -382,14 +472,32 @@ private fun Camera4kPreview(
                         ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
                     )
                 }
+                val resSelector = ResolutionSelector.Builder()
+                    .setResolutionStrategy(resolutionStrategy)
+                    .build()
+
                 val preview = Preview.Builder()
-                    .setResolutionSelector(
-                        ResolutionSelector.Builder()
-                            .setResolutionStrategy(resolutionStrategy)
-                            .build()
-                    )
+                    .setResolutionSelector(resSelector)
                     .build()
                     .also { it.surfaceProvider = previewView.surfaceProvider }
+
+                val analysis = ImageAnalysis.Builder()
+                    .setResolutionSelector(resSelector)
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .build()
+                analysis.setAnalyzer(analysisExecutor) { image ->
+                    frameCount++
+                    val now = System.currentTimeMillis()
+                    val delta = now - windowStartMs
+                    if (delta >= 1000L) {
+                        val fps = ((frameCount * 1000L) / delta).toInt()
+                        val res = "${image.width}x${image.height}"
+                        onMetricsUpdate(res, fps)
+                        frameCount = 0
+                        windowStartMs = now
+                    }
+                    image.close()
+                }
 
                 val selector = if (useFrontCamera) {
                     CameraSelector.DEFAULT_FRONT_CAMERA
@@ -397,13 +505,17 @@ private fun Camera4kPreview(
                     CameraSelector.DEFAULT_BACK_CAMERA
                 }
                 provider.unbindAll()
-                provider.bindToLifecycle(lifecycleOwner, selector, preview)
+                provider.bindToLifecycle(lifecycleOwner, selector, preview, analysis)
             }
         }, executor)
 
         onDispose {
             runCatching { future.get().unbindAll() }
         }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose { runCatching { analysisExecutor.shutdown() } }
     }
 
     AndroidView(

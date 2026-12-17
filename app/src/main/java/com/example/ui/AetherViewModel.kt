@@ -1,9 +1,12 @@
 package com.example.ui
 
+import android.Manifest
 import android.app.Application
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.AetherMeshApp
@@ -19,8 +22,9 @@ import com.example.data.local.SwarmFileEntity
 import com.example.data.repository.SecurityAndNetworkSettings
 import com.example.media.ActiveMediaSessionState
 import com.example.media.AetherMediaService
-import com.example.p2p.AetherNodeService
 import com.example.p2p.P2pEngineTelemetry
+import com.example.p2p.ParsedPeerQr
+import com.example.tor.TorDaemonState
 import com.example.vpn.AetherMeshVpnService
 import com.example.vpn.MeshVpnState
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -72,6 +76,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), SecurityAndNetworkSettings())
 
     val p2pTelemetry: StateFlow<P2pEngineTelemetry> = repo.p2pTelemetryFlow
+    val torState: StateFlow<TorDaemonState> = repo.torStateFlow
     val vpnState: StateFlow<MeshVpnState> = AetherMeshVpnService.vpnState
     val mediaSession: StateFlow<ActiveMediaSessionState> = AetherMediaService.sessionState
 
@@ -114,23 +119,14 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     private val _callOverlay = MutableStateFlow(CallOverlayUiState())
     val callOverlay: StateFlow<CallOverlayUiState> = _callOverlay.asStateFlow()
 
-    private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    private val _showQrScanner = MutableStateFlow(false)
+    val showQrScanner: StateFlow<Boolean> = _showQrScanner.asStateFlow()
+
+    private val _showMyQrSheet = MutableStateFlow(false)
+    val showMyQrSheet: StateFlow<Boolean> = _showMyQrSheet.asStateFlow()
+
+    private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 12)
     val snackbarEvents: SharedFlow<String> = _snackbarEvents.asSharedFlow()
-
-    init {
-        startP2pNodeForegroundService()
-    }
-
-    private fun startP2pNodeForegroundService() {
-        runCatching {
-            val intent = Intent(app, AetherNodeService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                app.startForegroundService(intent)
-            } else {
-                app.startService(intent)
-            }
-        }
-    }
 
     fun selectFolder(folder: ChatFolder) {
         _selectedFolder.value = folder
@@ -145,6 +141,25 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
         _chainVerification.value = null
         if (chatId != null) {
             viewModelScope.launch { repo.clearChatUnread(chatId) }
+        }
+    }
+
+    fun openQrScanner(open: Boolean) {
+        _showQrScanner.value = open
+    }
+
+    fun openMyQrSheet(open: Boolean) {
+        _showMyQrSheet.value = open
+    }
+
+    fun onQrPeerScanned(parsed: ParsedPeerQr, onOpenChat: (String) -> Unit) {
+        _showQrScanner.value = false
+        viewModelScope.launch {
+            val paranoid = settings.value.torParanoidMode
+            val chatId = repo.addPeerFromQr(parsed, paranoid)
+            val routeLabel = if (paranoid || parsed.isParanoidQr) "Tor Onion v3" else "Direct Mesh"
+            _snackbarEvents.tryEmit("Verified & added ${parsed.displayName} ($routeLabel)")
+            onOpenChat(chatId)
         }
     }
 
@@ -240,6 +255,16 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch { repo.deleteSwarmFile(cid) }
     }
 
+    fun verifySwarmFile(file: SwarmFileEntity) {
+        viewModelScope.launch {
+            val (ok, pieces) = repo.verifySwarmFile(file)
+            _snackbarEvents.tryEmit(
+                if (ok) "SHA-256 Merkle verified ($pieces/${file.totalPieces} pieces match CID)"
+                else "Integrity mismatch or source file moved"
+            )
+        }
+    }
+
     fun togglePeerVerified(peer: PeerEntity) {
         viewModelScope.launch { repo.togglePeerVerified(peer) }
     }
@@ -262,13 +287,33 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    // Tor & Security Settings
+    // Embedded Real Tor Controls
+    fun setPreloadTorDaemon(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepo.setPreloadTorDaemon(enabled)
+            if (enabled) {
+                repo.torManager.preloadAndStart(p2pTelemetry.value.listenPort)
+                _snackbarEvents.tryEmit("Preloading embedded Tor daemon...")
+            } else if (!settings.value.torParanoidMode) {
+                repo.torManager.stopTor()
+                _snackbarEvents.tryEmit("Tor daemon stopped")
+            }
+        }
+    }
+
+    fun requestNewTorCircuit() {
+        repo.torManager.requestNewCircuit()
+        _snackbarEvents.tryEmit("Requested clean NewNym Tor circuit")
+    }
+
     fun setTorParanoidMode(enabled: Boolean) {
         viewModelScope.launch {
             settingsRepo.setTorParanoidMode(enabled)
-            repo.p2pEngine.updateTorMode(enabled, settings.value.torSocksBridge || enabled)
+            if (enabled) {
+                repo.torManager.preloadAndStart(p2pTelemetry.value.listenPort)
+            }
             _snackbarEvents.tryEmit(
-                if (enabled) "Ultra-Paranoid Tor Mode Armed (FLAG_SECURE + NSD Locked)"
+                if (enabled) "Ultra-Paranoid Tor Mode Armed (FLAG_SECURE + Onion-Only)"
                 else "Standard Serverless P2P Mesh Mode Restored"
             )
         }
@@ -277,7 +322,9 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     fun setTorSocksBridge(enabled: Boolean) {
         viewModelScope.launch {
             settingsRepo.setTorSocksBridge(enabled)
-            repo.p2pEngine.updateTorMode(settings.value.torParanoidMode, enabled)
+            if (enabled) {
+                repo.torManager.preloadAndStart(p2pTelemetry.value.listenPort)
+            }
         }
     }
 
@@ -318,7 +365,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
             putExtra(AetherMeshVpnService.EXTRA_KILL_SWITCH, s.vpnKillSwitch)
             putExtra(AetherMeshVpnService.EXTRA_SPLIT_LAN, s.vpnSplitTunnelLan)
         }
-        app.startService(intent)
+        runCatching { app.startService(intent) }
         _snackbarEvents.tryEmit("Mesh VPN TUN 10.66.0.2/24 starting...")
     }
 
@@ -326,7 +373,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
         val intent = Intent(app, AetherMeshVpnService::class.java).apply {
             action = AetherMeshVpnService.ACTION_STOP
         }
-        app.startService(intent)
+        runCatching { app.startService(intent) }
         _snackbarEvents.tryEmit("Mesh VPN disconnected")
     }
 
@@ -345,10 +392,23 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
             isFrontCamera = true,
             target4kUhd = target4k
         )
+        viewModelScope.launch {
+            repo.sendCallSignal(chat.peerNodeId, isVideo = isVideo, isEnd = false)
+        }
+        syncCallServiceIfPermitted()
+    }
+
+    fun syncCallServiceIfPermitted() {
+        val current = _callOverlay.value
+        if (!current.isActive) return
+        val hasAudio = ContextCompat.checkSelfPermission(app, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val hasCamera = ContextCompat.checkSelfPermission(app, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        if (!hasAudio && !hasCamera) return
+
         val intent = Intent(app, AetherMediaService::class.java).apply {
             action = AetherMediaService.ACTION_START_CALL
-            putExtra(AetherMediaService.EXTRA_IS_VIDEO, isVideo)
-            putExtra(AetherMediaService.EXTRA_PEER_NAME, chat.title)
+            putExtra(AetherMediaService.EXTRA_IS_VIDEO, current.isVideo && hasCamera)
+            putExtra(AetherMediaService.EXTRA_PEER_NAME, current.peerName)
         }
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -396,6 +456,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     fun endCall() {
         val current = _callOverlay.value
         val chatId = current.chatId
+        val peerNodeId = current.peerNodeId
         val label = when {
             current.isScreenShare -> "4K Screen Share session ended"
             current.isVideo -> "4K Quantum Video Call ended"
@@ -403,12 +464,11 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
         }
         _callOverlay.value = CallOverlayUiState(isActive = false)
         runCatching {
-            app.startService(Intent(app, AetherMediaService::class.java).apply {
-                action = AetherMediaService.ACTION_STOP_ALL
-            })
+            app.stopService(Intent(app, AetherMediaService::class.java))
         }
-        if (chatId != null) {
-            viewModelScope.launch {
+        viewModelScope.launch {
+            repo.sendCallSignal(peerNodeId, isVideo = current.isVideo, isEnd = true)
+            if (chatId != null) {
                 repo.sendMessage(
                     chatId = chatId,
                     content = "$label • E2EE Verified",

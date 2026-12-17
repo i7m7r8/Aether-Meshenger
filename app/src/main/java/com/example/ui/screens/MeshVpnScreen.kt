@@ -13,7 +13,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -31,9 +30,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.PowerSettingsNew
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.AlertDialog
@@ -96,6 +95,7 @@ fun MeshVpnScreen(
     onToggleKillSwitch: (Boolean) -> Unit,
     onToggleSplitTunnel: (Boolean) -> Unit,
     onAddPeer: (String, String, Int, String) -> Unit,
+    onOpenQrScanner: () -> Unit,
     onTogglePeerVerified: (PeerEntity) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -118,7 +118,6 @@ fun MeshVpnScreen(
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         item {
-            // Hero Banner Card
             Card(
                 shape = RoundedCornerShape(22.dp),
                 colors = CardDefaults.cardColors(containerColor = ObsidianSurfaceVariant),
@@ -179,7 +178,7 @@ fun MeshVpnScreen(
                             if (vpnState.isConnected) {
                                 onStopVpn()
                             } else {
-                                val prepIntent = VpnService.prepare(context)
+                                val prepIntent = runCatching { VpnService.prepare(context) }.getOrNull()
                                 if (prepIntent != null) {
                                     vpnPermissionLauncher.launch(prepIntent)
                                 } else {
@@ -312,14 +311,44 @@ fun MeshVpnScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("Discovered Mesh Peers", style = MaterialTheme.typography.titleLarge)
-                OutlinedButton(
-                    onClick = { showAddPeerDialog = true },
-                    modifier = Modifier.testTag("add_mesh_peer_button")
+                Text("Mesh Peers", style = MaterialTheme.typography.titleLarge)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = onOpenQrScanner) {
+                        Icon(Icons.Filled.QrCodeScanner, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Scan QR")
+                    }
+                    OutlinedButton(
+                        onClick = { showAddPeerDialog = true },
+                        modifier = Modifier.testTag("add_mesh_peer_button")
+                    ) {
+                        Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Add")
+                    }
+                }
+            }
+        }
+
+        if (peers.isEmpty()) {
+            item {
+                Card(
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = ObsidianSurfaceHigh),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Add Peer")
+                    Column(
+                        modifier = Modifier.padding(18.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text("No connected mesh peers yet", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            text = "Peers on your Wi-Fi LAN appear automatically via mDNS, or scan a peer QR code (Normal / Paranoid Onion) to pair immediately.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
             }
         }
@@ -351,7 +380,7 @@ fun MeshVpnScreen(
                             color = QuantumCyan
                         )
                         Text(
-                            text = "${peer.latencyMs}ms • ${peer.hopCount} hop(s)",
+                            text = if (peer.latencyMs > 0) "${peer.latencyMs}ms RTT • ${peer.hopCount} hop(s)" else "${peer.hopCount} hop(s) • Ready",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -388,7 +417,7 @@ fun MeshVpnScreen(
                     OutlinedTextField(
                         value = ip,
                         onValueChange = { ip = it },
-                        label = { Text("LAN / Public IP") },
+                        label = { Text("LAN IP or .onion Host") },
                         placeholder = { Text("192.168.1.55") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
@@ -457,9 +486,8 @@ private fun MeshTopologyCanvas(
     ) {
         val center = Offset(size.width / 2f, size.height / 2f)
         val radius = size.minDimension * 0.34f
-        val nodeCount = peers.size.coerceAtLeast(3)
+        val nodeCount = peers.size
 
-        // Orbit ring
         drawCircle(
             color = linkColor.copy(alpha = 0.16f),
             radius = radius,
@@ -470,40 +498,42 @@ private fun MeshTopologyCanvas(
             )
         )
 
-        val peerOffsets = (0 until nodeCount).map { idx ->
-            val angle = (2.0 * PI * idx / nodeCount) - PI / 2.0
-            Offset(
-                x = center.x + (radius * cos(angle)).toFloat(),
-                y = center.y + (radius * sin(angle)).toFloat()
-            )
+        if (nodeCount > 0) {
+            val peerOffsets = (0 until nodeCount).map { idx ->
+                val angle = (2.0 * PI * idx / nodeCount) - PI / 2.0
+                Offset(
+                    x = center.x + (radius * cos(angle)).toFloat(),
+                    y = center.y + (radius * sin(angle)).toFloat()
+                )
+            }
+
+            peerOffsets.forEachIndexed { idx, pt ->
+                drawLine(
+                    color = linkColor.copy(alpha = 0.45f),
+                    start = center,
+                    end = pt,
+                    strokeWidth = 3f
+                )
+                if (peerOffsets.size > 1) {
+                    val nextPt = peerOffsets[(idx + 1) % peerOffsets.size]
+                    drawLine(
+                        color = QuantumCyan.copy(alpha = 0.22f),
+                        start = pt,
+                        end = nextPt,
+                        strokeWidth = 1.5f
+                    )
+                }
+                val t = (pulse + idx * 0.25f) % 1f
+                val packetPos = Offset(
+                    x = center.x + (pt.x - center.x) * t,
+                    y = center.y + (pt.y - center.y) * t
+                )
+                drawCircle(color = MeshEmerald, radius = 5f, center = packetPos)
+                drawCircle(color = Color(0xFF1E2B45), radius = 14f, center = pt)
+                drawCircle(color = linkColor, radius = 8f, center = pt)
+            }
         }
 
-        // Mesh edges + packet pulses
-        peerOffsets.forEachIndexed { idx, pt ->
-            drawLine(
-                color = linkColor.copy(alpha = 0.45f),
-                start = center,
-                end = pt,
-                strokeWidth = 3f
-            )
-            val nextPt = peerOffsets[(idx + 1) % peerOffsets.size]
-            drawLine(
-                color = QuantumCyan.copy(alpha = 0.22f),
-                start = pt,
-                end = nextPt,
-                strokeWidth = 1.5f
-            )
-            val t = (pulse + idx * 0.25f) % 1f
-            val packetPos = Offset(
-                x = center.x + (pt.x - center.x) * t,
-                y = center.y + (pt.y - center.y) * t
-            )
-            drawCircle(color = MeshEmerald, radius = 5f, center = packetPos)
-            drawCircle(color = Color(0xFF1E2B45), radius = 14f, center = pt)
-            drawCircle(color = linkColor, radius = 8f, center = pt)
-        }
-
-        // Local Center Node
         drawCircle(color = linkColor.copy(alpha = 0.24f), radius = 26f + pulse * 8f, center = center)
         drawCircle(color = linkColor, radius = 16f, center = center)
     }

@@ -291,7 +291,7 @@ object QuantumCryptoEngine {
         return sb.toString()
     }
 
-    private fun encodeBase64(data: ByteArray): String {
+    fun encodeBase64(data: ByteArray): String {
         val table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
         val out = StringBuilder((data.size + 2) / 3 * 4)
         var i = 0
@@ -310,7 +310,7 @@ object QuantumCryptoEngine {
         return out.toString()
     }
 
-    private fun decodeBase64(input: String): ByteArray {
+    fun decodeBase64(input: String): ByteArray {
         val clean = input.trimEnd('=')
         val out = ArrayList<Byte>(clean.length * 3 / 4)
         var buffer = 0

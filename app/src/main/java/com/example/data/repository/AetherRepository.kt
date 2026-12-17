@@ -1,6 +1,7 @@
 package com.example.data.repository
 
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import com.example.crypto.QuantumCryptoEngine
 import com.example.data.local.AppDatabase
@@ -16,12 +17,16 @@ import com.example.p2p.FileChunker
 import com.example.p2p.IncomingP2pEvent
 import com.example.p2p.P2pEngineTelemetry
 import com.example.p2p.P2pNetworkEngine
+import com.example.p2p.ParsedPeerQr
+import com.example.tor.EmbeddedTorManager
+import com.example.tor.TorDaemonState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -31,7 +36,8 @@ class AetherRepository(
     private val context: Context,
     private val db: AppDatabase,
     val settingsRepository: SettingsRepository,
-    val p2pEngine: P2pNetworkEngine
+    val p2pEngine: P2pNetworkEngine,
+    val torManager: EmbeddedTorManager
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -40,6 +46,7 @@ class AetherRepository(
     val chatsFlow: Flow<List<ChatEntity>> = db.chatDao().observeAllChats()
     val swarmFilesFlow: Flow<List<SwarmFileEntity>> = db.swarmFileDao().observeAllFiles()
     val p2pTelemetryFlow: StateFlow<P2pEngineTelemetry> = p2pEngine.telemetry
+    val torStateFlow: StateFlow<TorDaemonState> = torManager.state
 
     fun observeChat(chatId: String): Flow<ChatEntity?> = db.chatDao().observeChat(chatId)
     fun observeMessages(chatId: String): Flow<List<MessageEntity>> = db.messageDao().observeMessagesForChat(chatId)
@@ -48,6 +55,7 @@ class AetherRepository(
         scope.launch {
             ensureBootstrapped()
             observeP2pEvents()
+            observeTorAndSettingsSync()
         }
         scope.launch {
             while (isActive) {
@@ -74,40 +82,36 @@ class AetherRepository(
                 createdAt = System.currentTimeMillis()
             )
             db.identityDao().saveIdentity(identity)
-            seedInitialLocalWorkspace(identity)
+            ensureQuantumVaultExists(identity)
         }
 
         val settings = settingsRepository.settingsFlow.first()
+        p2pEngine.setSwarmPieceProvider { cid, pieceIndex ->
+            val file = db.swarmFileDao().getFile(cid)
+            if (file == null || file.isPaused || !file.isSeeding) {
+                null
+            } else {
+                val bytes = FileChunker.readPieceBytes(context, file.localUri, pieceIndex, file.pieceSizeBytes)
+                bytes?.let { QuantumCryptoEngine.encodeBase64(it) }
+            }
+        }
         p2pEngine.startNode(
             identity = identity,
             enableLanDiscovery = settings.lanDiscoveryEnabled,
             useTorSocks = settings.torSocksBridge
         )
+        // Wait briefly for ServerSocket to bind its actual TCP port, then preload embedded Tor daemon
+        delay(250)
+        val boundPort = p2pEngine.telemetry.value.listenPort
+        if (settings.preloadTorDaemon || settings.torParanoidMode) {
+            torManager.preloadAndStart(boundPort)
+        }
     }
 
-    private suspend fun seedInitialLocalWorkspace(identity: LocalIdentityEntity) {
-        val now = System.currentTimeMillis()
-
-        // Local Loopback Peer + Mesh Relay Nodes so user can test P2P & Topology immediately
-        val loopbackPeer = PeerEntity(
-            nodeId = "${identity.nodeId.take(12)}loopback01",
-            displayName = "Local Loopback Relay",
-            onionAddress = identity.onionAddress,
-            ipAddress = "127.0.0.1",
-            port = identity.listenPort,
-            meshVirtualIp = "10.66.0.10",
-            publicKeyHex = identity.publicKeyHex,
-            latencyMs = 1,
-            isOnline = true,
-            isVerified = true,
-            hopCount = 1,
-            lastSeenAt = now,
-            avatarColorHex = 0xFF00E5FF
-        )
-        db.peerDao().upsertPeer(loopbackPeer)
-
-        // Quantum Vault ("Saved Messages") - Telegram's signature personal cloud-free vault
+    private suspend fun ensureQuantumVaultExists(identity: LocalIdentityEntity) {
         val vaultChatId = "vault_local"
+        if (db.chatDao().getChat(vaultChatId) != null) return
+        val now = System.currentTimeMillis()
         db.chatDao().upsertChat(
             ChatEntity(
                 chatId = vaultChatId,
@@ -128,41 +132,47 @@ class AetherRepository(
                 avatarColorHex = 0xFF00FFA3
             )
         )
-
         sendMessage(
             chatId = vaultChatId,
-            content = "Welcome to AetherMesh. Every message, voice note, and file chunk here is sealed in your local ML-KEM-768 + ECDH hash-chained ledger with zero central servers.",
+            content = "Quantum Vault ready. Scan a peer QR code or discover nearby LAN nodes to open encrypted P2P channels.",
             messageType = MessageType.SYSTEM
         )
+    }
 
-        // Local P2P Loopback Test Chat so users can send/receive real socket frames on 127.0.0.1
-        val loopbackChatId = "direct_loopback"
-        db.chatDao().upsertChat(
-            ChatEntity(
-                chatId = loopbackChatId,
-                title = "Local Loopback Node",
-                subtitle = "127.0.0.1:${identity.listenPort} • Live Socket Echo",
-                type = ChatType.DIRECT,
-                peerNodeId = loopbackPeer.nodeId,
-                folder = ChatFolder.DIRECT,
-                lastMessagePreview = "P2P socket ready for direct frames",
-                lastMessageTime = now - 60_000,
-                unreadCount = 0,
-                isPinned = false,
-                isMuted = false,
-                selfDestructSeconds = 0,
-                chainHeadHash = QuantumCryptoEngine.GENESIS_PREV_HASH,
-                blockHeight = 0L,
-                memberCount = 2,
-                avatarColorHex = 0xFF00E5FF
-            )
-        )
+    private fun observeTorAndSettingsSync() {
+        scope.launch {
+            combine(
+                settingsRepository.settingsFlow,
+                torManager.state
+            ) { settings, torState ->
+                settings to torState
+            }.collect { (settings, torState) ->
+                if ((settings.preloadTorDaemon || settings.torParanoidMode) &&
+                    !torState.isRunning && !torState.isStarting &&
+                    torState.statusMessage == "Tor daemon idle"
+                ) {
+                    torManager.preloadAndStart(p2pEngine.telemetry.value.listenPort)
+                }
 
-        sendMessage(
-            chatId = loopbackChatId,
-            content = "Direct P2P TCP socket & 4K/Audio/ScreenShare controls are active. Tap the shield icon above to inspect the live Blockchain ledger.",
-            messageType = MessageType.TEXT
-        )
+                p2pEngine.updateTorEndpoint(
+                    torParanoid = settings.torParanoidMode,
+                    torSocksBridge = settings.torSocksBridge || settings.torParanoidMode,
+                    socksHost = torState.socksHost,
+                    socksPort = torState.socksPort,
+                    torBootstrapped = torState.isBootstrapped
+                )
+
+                val realOnion = torState.realOnionAddress
+                if (!realOnion.isNullOrBlank()) {
+                    val current = db.identityDao().getIdentity()
+                    if (current != null && current.onionAddress != realOnion) {
+                        val updated = current.copy(onionAddress = realOnion)
+                        db.identityDao().saveIdentity(updated)
+                        p2pEngine.updateIdentity(updated)
+                    }
+                }
+            }
+        }
     }
 
     private fun observeP2pEvents() {
@@ -175,12 +185,12 @@ class AetherRepository(
                         val peer = PeerEntity(
                             nodeId = event.nodeId,
                             displayName = event.displayName,
-                            onionAddress = "${event.nodeId.take(16)}.onion",
+                            onionAddress = event.onionAddress,
                             ipAddress = event.ipAddress,
                             port = event.port,
                             meshVirtualIp = existing?.meshVirtualIp ?: "10.66.0.$virtualOctet",
                             publicKeyHex = event.publicKeyHex,
-                            latencyMs = 14,
+                            latencyMs = event.measuredLatencyMs,
                             isOnline = true,
                             isVerified = existing?.isVerified ?: false,
                             hopCount = 1,
@@ -204,7 +214,7 @@ class AetherRepository(
                                     type = ChatType.DIRECT,
                                     peerNodeId = event.senderNodeId,
                                     folder = ChatFolder.DIRECT,
-                                    lastMessagePreview = event.encryptedOrPlainContent,
+                                    lastMessagePreview = event.plaintextContent,
                                     lastMessageTime = event.timestamp,
                                     unreadCount = 1,
                                     isPinned = false,
@@ -221,42 +231,134 @@ class AetherRepository(
                             chatId = targetChatId,
                             senderNodeId = event.senderNodeId,
                             senderName = event.senderName,
-                            content = event.encryptedOrPlainContent,
+                            content = event.plaintextContent,
                             timestamp = event.timestamp
                         )
+                    }
+                    is IncomingP2pEvent.CallSignalReceived -> {
+                        val chatId = "direct_${event.peerNodeId.take(12)}"
+                        if (db.chatDao().getChat(chatId) != null) {
+                            val label = if (event.isEnd) {
+                                "Peer ended call"
+                            } else if (event.isVideo) {
+                                "Incoming 4K Video Call signal from ${event.peerName}"
+                            } else {
+                                "Incoming Audio Call signal from ${event.peerName}"
+                            }
+                            appendIncomingMessage(
+                                chatId = chatId,
+                                senderNodeId = event.peerNodeId,
+                                senderName = event.peerName,
+                                content = label,
+                                timestamp = System.currentTimeMillis()
+                            )
+                        }
                     }
                 }
             }
         }
     }
 
+    suspend fun addPeerFromQr(parsed: ParsedPeerQr, torParanoidActive: Boolean): String {
+        val useOnionRoute = torParanoidActive || parsed.isParanoidQr || parsed.ipAddress.isNullOrBlank()
+        val effectiveHost = if (useOnionRoute) parsed.onionAddress else parsed.ipAddress!!
+        val effectivePort = if (useOnionRoute) 42420 else parsed.port
+        val octet = (parsed.nodeId.hashCode() and 0x7F).coerceIn(12, 254)
+
+        val peer = PeerEntity(
+            nodeId = parsed.nodeId,
+            displayName = parsed.displayName,
+            onionAddress = parsed.onionAddress,
+            ipAddress = effectiveHost,
+            port = effectivePort,
+            meshVirtualIp = "10.66.0.$octet",
+            publicKeyHex = parsed.publicKeyHex,
+            latencyMs = 0,
+            isOnline = true,
+            isVerified = true, // Verified via physical/out-of-band QR exchange
+            hopCount = if (useOnionRoute) 3 else 1,
+            lastSeenAt = System.currentTimeMillis(),
+            avatarColorHex = if (useOnionRoute) 0xFFA855F7 else 0xFF00FFA3
+        )
+        db.peerDao().upsertPeer(peer)
+
+        val chatId = "direct_${parsed.nodeId.take(12)}"
+        if (db.chatDao().getChat(chatId) == null) {
+            val modeLabel = if (useOnionRoute) "Tor Onion v3" else "${peer.ipAddress}:${peer.port}"
+            db.chatDao().upsertChat(
+                ChatEntity(
+                    chatId = chatId,
+                    title = peer.displayName,
+                    subtitle = "$modeLabel • QR Key Verified",
+                    type = ChatType.DIRECT,
+                    peerNodeId = peer.nodeId,
+                    folder = ChatFolder.DIRECT,
+                    lastMessagePreview = "QR contact added • E2EE verified",
+                    lastMessageTime = System.currentTimeMillis(),
+                    unreadCount = 0,
+                    isPinned = false,
+                    isMuted = false,
+                    selfDestructSeconds = if (torParanoidActive) 300 else 0,
+                    chainHeadHash = QuantumCryptoEngine.GENESIS_PREV_HASH,
+                    blockHeight = 0L,
+                    memberCount = 2,
+                    avatarColorHex = peer.avatarColorHex
+                )
+            )
+            sendMessage(
+                chatId = chatId,
+                content = "Verified via QR (${if (useOnionRoute) "Tor Onion Mode" else "Direct Mesh"}). ML-KEM-768 keys paired.",
+                messageType = MessageType.SYSTEM
+            )
+        }
+
+        // Send live TCP HELLO handshake and measure real RTT
+        val me = db.identityDao().getIdentity()
+        val settings = settingsRepository.settingsFlow.first()
+        if (me != null) {
+            scope.launch {
+                val frame = "HELLO|${me.nodeId}|${me.displayName}|${p2pEngine.telemetry.value.listenPort}|${me.publicKeyHex}|${me.onionAddress}"
+                val rtt = p2pEngine.sendPeerFrame(
+                    host = peer.ipAddress,
+                    port = peer.port,
+                    frame = frame,
+                    useTorSocks = useOnionRoute || settings.torSocksBridge
+                )
+                if (rtt != null) {
+                    db.peerDao().upsertPeer(peer.copy(latencyMs = rtt, isOnline = true, lastSeenAt = System.currentTimeMillis()))
+                }
+            }
+        }
+        return chatId
+    }
+
     suspend fun updateIdentityProfile(displayName: String, bio: String) {
         val current = db.identityDao().getIdentity() ?: return
-        db.identityDao().saveIdentity(
-            current.copy(
-                displayName = displayName.trim().ifEmpty { current.displayName },
-                bio = bio.trim()
-            )
+        val updated = current.copy(
+            displayName = displayName.trim().ifEmpty { current.displayName },
+            bio = bio.trim()
         )
+        db.identityDao().saveIdentity(updated)
+        p2pEngine.updateIdentity(updated)
     }
 
     suspend fun regenerateIdentity() {
         val old = db.identityDao().getIdentity()
         val gen = QuantumCryptoEngine.generateNodeIdentity()
-        db.identityDao().saveIdentity(
-            LocalIdentityEntity(
-                id = 1,
-                nodeId = gen.nodeId,
-                onionAddress = gen.onionAddress,
-                displayName = old?.displayName ?: "Sovereign Node",
-                bio = old?.bio ?: "Quantum-Resistant Identity",
-                publicKeyHex = gen.publicKeyHex,
-                pqKemPublicKeyHex = gen.pqKemPublicKeyHex,
-                fingerprint = gen.fingerprint,
-                listenPort = p2pEngine.telemetry.value.listenPort,
-                createdAt = System.currentTimeMillis()
-            )
+        val updated = LocalIdentityEntity(
+            id = 1,
+            nodeId = gen.nodeId,
+            onionAddress = torManager.state.value.realOnionAddress ?: gen.onionAddress,
+            displayName = old?.displayName ?: "Sovereign Node",
+            bio = old?.bio ?: "Quantum-Resistant Identity",
+            publicKeyHex = gen.publicKeyHex,
+            pqKemPublicKeyHex = gen.pqKemPublicKeyHex,
+            fingerprint = gen.fingerprint,
+            listenPort = p2pEngine.telemetry.value.listenPort,
+            createdAt = System.currentTimeMillis()
         )
+        db.identityDao().saveIdentity(updated)
+        p2pEngine.updateIdentity(updated)
     }
 
     suspend fun addDirectPeer(
@@ -265,24 +367,26 @@ class AetherRepository(
         port: Int,
         nodeIdInput: String
     ): String {
+        val cleanHost = ipAddress.trim().ifEmpty { "127.0.0.1" }
+        val isOnion = cleanHost.endsWith(".onion", ignoreCase = true)
         val cleanNodeId = nodeIdInput.trim().ifEmpty {
-            QuantumCryptoEngine.sha256Hex("$ipAddress:$port:${System.currentTimeMillis()}").take(32)
+            QuantumCryptoEngine.sha256Hex("$cleanHost:$port:${System.currentTimeMillis()}").take(32)
         }
         val octet = (cleanNodeId.hashCode() and 0x7F).coerceIn(12, 254)
         val peer = PeerEntity(
             nodeId = cleanNodeId,
             displayName = displayName.trim().ifEmpty { "Peer ${cleanNodeId.take(6)}" },
-            onionAddress = "${cleanNodeId.take(16).lowercase()}.onion",
-            ipAddress = ipAddress.trim().ifEmpty { "127.0.0.1" },
+            onionAddress = if (isOnion) cleanHost else "${cleanNodeId.take(16).lowercase()}.onion",
+            ipAddress = cleanHost,
             port = port,
             meshVirtualIp = "10.66.0.$octet",
             publicKeyHex = cleanNodeId,
-            latencyMs = 18,
+            latencyMs = 0,
             isOnline = true,
             isVerified = false,
-            hopCount = 1,
+            hopCount = if (isOnion) 3 else 1,
             lastSeenAt = System.currentTimeMillis(),
-            avatarColorHex = 0xFFA855F7
+            avatarColorHex = if (isOnion) 0xFFA855F7 else 0xFF00E5FF
         )
         db.peerDao().upsertPeer(peer)
 
@@ -296,7 +400,7 @@ class AetherRepository(
                     type = ChatType.DIRECT,
                     peerNodeId = peer.nodeId,
                     folder = ChatFolder.DIRECT,
-                    lastMessagePreview = "P2P handshake queued",
+                    lastMessagePreview = "P2P handshake sent",
                     lastMessageTime = System.currentTimeMillis(),
                     unreadCount = 0,
                     isPinned = false,
@@ -305,18 +409,20 @@ class AetherRepository(
                     chainHeadHash = QuantumCryptoEngine.GENESIS_PREV_HASH,
                     blockHeight = 0L,
                     memberCount = 2,
-                    avatarColorHex = 0xFFA855F7
+                    avatarColorHex = peer.avatarColorHex
                 )
             )
         }
 
-        // Send live TCP HELLO frame in background
         val me = db.identityDao().getIdentity()
         val settings = settingsRepository.settingsFlow.first()
         if (me != null) {
             scope.launch {
-                val frame = "HELLO|${me.nodeId}|${me.displayName}|${p2pEngine.telemetry.value.listenPort}|${me.publicKeyHex}"
-                p2pEngine.sendPeerFrame(peer.ipAddress, peer.port, frame, settings.torSocksBridge)
+                val frame = "HELLO|${me.nodeId}|${me.displayName}|${p2pEngine.telemetry.value.listenPort}|${me.publicKeyHex}|${me.onionAddress}"
+                val rtt = p2pEngine.sendPeerFrame(peer.ipAddress, peer.port, frame, settings.torSocksBridge || isOnion)
+                if (rtt != null) {
+                    db.peerDao().upsertPeer(peer.copy(latencyMs = rtt, isOnline = true))
+                }
             }
         }
         return chatId
@@ -393,7 +499,8 @@ class AetherRepository(
         val nextIndex = (latest?.blockIndex ?: 0L) + 1L
         val prevHash = latest?.blockHash ?: QuantumCryptoEngine.GENESIS_PREV_HASH
         val now = System.currentTimeMillis()
-        val peerKey = chat.peerNodeId ?: identity.publicKeyHex
+        val peer = chat.peerNodeId?.let { db.peerDao().getPeer(it) }
+        val peerKey = peer?.publicKeyHex ?: chat.peerNodeId ?: identity.publicKeyHex
         val (sessionKey, pqFp) = QuantumCryptoEngine.deriveHybridSessionKey(identity.publicKeyHex, peerKey)
 
         val sealed = QuantumCryptoEngine.sealBlockchainMessage(
@@ -449,18 +556,32 @@ class AetherRepository(
             )
         )
 
-        // Dispatch real TCP frame if chat has a remote peer
-        chat.peerNodeId?.let { peerId ->
-            val peer = db.peerDao().getPeer(peerId)
+        // Dispatch AES-GCM encrypted wire frame over TCP / Tor SOCKS5
+        if (peer != null && messageType != MessageType.SYSTEM) {
             val settings = settingsRepository.settingsFlow.first()
-            if (peer != null && peer.ipAddress != "127.0.0.1") {
-                scope.launch {
-                    val safeBody = content.replace("|", " ")
-                    val frame = "MSG|$chatId|${identity.nodeId}|${identity.displayName}|${msg.messageId}|$safeBody|${sealed.blockHash}|$now"
-                    p2pEngine.sendPeerFrame(peer.ipAddress, peer.port, frame, settings.torSocksBridge)
+            scope.launch {
+                val host = if (settings.torParanoidMode) peer.onionAddress else peer.ipAddress
+                val port = if (settings.torParanoidMode) 42420 else peer.port
+                val frame = "ENCMSG|$chatId|${identity.nodeId}|${identity.publicKeyHex}|${identity.displayName}|${msg.messageId}|${sealed.ciphertextBase64}|${sealed.blockHash}|$now"
+                val rtt = p2pEngine.sendPeerFrame(host, port, frame, settings.torSocksBridge || settings.torParanoidMode)
+                if (rtt != null) {
+                    db.peerDao().upsertPeer(peer.copy(latencyMs = rtt, isOnline = true, lastSeenAt = System.currentTimeMillis()))
                 }
             }
         }
+    }
+
+    suspend fun sendCallSignal(peerNodeId: String?, isVideo: Boolean, isEnd: Boolean) {
+        if (peerNodeId.isNullOrBlank()) return
+        val identity = db.identityDao().getIdentity() ?: return
+        val peer = db.peerDao().getPeer(peerNodeId) ?: return
+        val settings = settingsRepository.settingsFlow.first()
+        val host = if (settings.torParanoidMode) peer.onionAddress else peer.ipAddress
+        val port = if (settings.torParanoidMode) 42420 else peer.port
+        val mode = if (isVideo) "VIDEO" else "AUDIO"
+        val action = if (isEnd) "END" else "INVITE"
+        val frame = "CALL|${identity.nodeId}|${identity.displayName}|$mode|$action"
+        p2pEngine.sendPeerFrame(host, port, frame, settings.torSocksBridge || settings.torParanoidMode)
     }
 
     private suspend fun appendIncomingMessage(
@@ -558,6 +679,12 @@ class AetherRepository(
     }
 
     suspend fun shareUriToSwarmAndChat(uri: Uri, chatId: String?, isImage: Boolean): SwarmFileEntity? {
+        runCatching {
+            context.contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+        }
         val swarmFile = FileChunker.ingestUriToSwarm(context, uri, chatId) ?: return null
         db.swarmFileDao().upsertFile(swarmFile)
         if (chatId != null) {
@@ -578,7 +705,7 @@ class AetherRepository(
         db.swarmFileDao().upsertFile(
             file.copy(
                 isPaused = !file.isPaused,
-                isSeeding = file.isPaused // resuming resumes seeding
+                isSeeding = file.isPaused
             )
         )
     }
@@ -589,6 +716,10 @@ class AetherRepository(
 
     suspend fun deleteSwarmFile(cid: String) {
         db.swarmFileDao().deleteFile(cid)
+    }
+
+    suspend fun verifySwarmFile(file: SwarmFileEntity): Pair<Boolean, Int> {
+        return FileChunker.verifySwarmIntegrity(context, file)
     }
 
     suspend fun togglePeerVerified(peer: PeerEntity) {

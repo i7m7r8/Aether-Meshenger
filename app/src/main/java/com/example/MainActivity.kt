@@ -46,11 +46,13 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.ui.AetherViewModel
+import com.example.ui.components.MyQrCardSheet
 import com.example.ui.screens.CallScreen
 import com.example.ui.screens.ChatDetailScreen
 import com.example.ui.screens.ChatsScreen
 import com.example.ui.screens.MeshVpnScreen
 import com.example.ui.screens.NodeTorScreen
+import com.example.ui.screens.QrScannerScreen
 import com.example.ui.screens.SwarmScreen
 import com.example.ui.theme.AetherMeshTheme
 import com.example.ui.theme.ObsidianOutline
@@ -74,7 +76,6 @@ class MainActivity : ComponentActivity() {
             val vm: AetherViewModel = viewModel()
             val settings by vm.settings.collectAsStateWithLifecycle()
 
-            // Dynamically enforce FLAG_SECURE when Tor Paranoid / Screenshot Lock is active
             LaunchedEffect(settings.screenshotProtection) {
                 if (settings.screenshotProtection) {
                     window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -101,6 +102,7 @@ private fun AetherMeshRoot(vm: AetherViewModel) {
     val swarmFiles by vm.swarmFiles.collectAsStateWithLifecycle()
     val settings by vm.settings.collectAsStateWithLifecycle()
     val p2pTelemetry by vm.p2pTelemetry.collectAsStateWithLifecycle()
+    val torState by vm.torState.collectAsStateWithLifecycle()
     val vpnState by vm.vpnState.collectAsStateWithLifecycle()
     val selectedFolder by vm.selectedFolder.collectAsStateWithLifecycle()
     val searchQuery by vm.searchQuery.collectAsStateWithLifecycle()
@@ -109,6 +111,8 @@ private fun AetherMeshRoot(vm: AetherViewModel) {
     val activeMessages by vm.activeMessages.collectAsStateWithLifecycle()
     val chainVerification by vm.chainVerification.collectAsStateWithLifecycle()
     val callOverlay by vm.callOverlay.collectAsStateWithLifecycle()
+    val showQrScanner by vm.showQrScanner.collectAsStateWithLifecycle()
+    val showMyQrSheet by vm.showMyQrSheet.collectAsStateWithLifecycle()
 
     var currentTab by rememberSaveable { mutableStateOf(RootTab.CHATS) }
     val snackbarHostState = remember { SnackbarHostState() }
@@ -127,6 +131,7 @@ private fun AetherMeshRoot(vm: AetherViewModel) {
                 callState = callOverlay,
                 localNodeId = identity?.nodeId ?: "local-node",
                 torParanoidMode = settings.torParanoidMode,
+                onPermissionsReady = vm::syncCallServiceIfPermitted,
                 onToggleMute = vm::toggleCallMute,
                 onToggleSpeaker = vm::toggleCallSpeaker,
                 onToggleCamera = vm::toggleCallCamera,
@@ -135,6 +140,18 @@ private fun AetherMeshRoot(vm: AetherViewModel) {
                     vm.activateScreenShareWithProjection(code, data, callOverlay.peerName)
                 },
                 onEndCall = vm::endCall
+            )
+        } else if (showQrScanner) {
+            QrScannerScreen(
+                torParanoidMode = settings.torParanoidMode,
+                onPeerScanned = { parsed ->
+                    vm.onQrPeerScanned(parsed) { chatId ->
+                        currentTab = RootTab.CHATS
+                        vm.openChat(chatId)
+                    }
+                },
+                onScanError = vm::emitSnackbar,
+                onBack = { vm.openQrScanner(false) }
             )
         } else if (!isExpanded && currentTab == RootTab.CHATS && activeChat != null) {
             val chat = activeChat!!
@@ -223,6 +240,7 @@ private fun AetherMeshRoot(vm: AetherViewModel) {
                                             searchQuery = searchQuery,
                                             identity = identity,
                                             p2pTelemetry = p2pTelemetry,
+                                            torState = torState,
                                             torParanoid = settings.torParanoidMode,
                                             vpnConnected = vpnState.isConnected,
                                             peerCount = peers.size,
@@ -236,6 +254,8 @@ private fun AetherMeshRoot(vm: AetherViewModel) {
                                             onAddDirectPeer = { name, ip, port, nodeId ->
                                                 vm.addDirectPeer(name, ip, port, nodeId) { vm.openChat(it) }
                                             },
+                                            onOpenQrScanner = { vm.openQrScanner(true) },
+                                            onOpenMyQrCard = { vm.openMyQrSheet(true) },
                                             modifier = Modifier.weight(0.44f)
                                         )
                                         VerticalDivider(color = ObsidianOutline)
@@ -281,6 +301,7 @@ private fun AetherMeshRoot(vm: AetherViewModel) {
                                         searchQuery = searchQuery,
                                         identity = identity,
                                         p2pTelemetry = p2pTelemetry,
+                                        torState = torState,
                                         torParanoid = settings.torParanoidMode,
                                         vpnConnected = vpnState.isConnected,
                                         peerCount = peers.size,
@@ -293,7 +314,9 @@ private fun AetherMeshRoot(vm: AetherViewModel) {
                                         },
                                         onAddDirectPeer = { name, ip, port, nodeId ->
                                             vm.addDirectPeer(name, ip, port, nodeId) { vm.openChat(it) }
-                                        }
+                                        },
+                                        onOpenQrScanner = { vm.openQrScanner(true) },
+                                        onOpenMyQrCard = { vm.openMyQrSheet(true) }
                                     )
                                 }
                             }
@@ -303,6 +326,7 @@ private fun AetherMeshRoot(vm: AetherViewModel) {
                                     onAddFileToSwarm = { uri -> vm.shareMediaOrFile(uri, null, false) },
                                     onTogglePause = vm::toggleSwarmPause,
                                     onTogglePin = vm::toggleSwarmPin,
+                                    onVerifyFile = vm::verifySwarmFile,
                                     onDeleteFile = vm::deleteSwarmFile
                                 )
                             }
@@ -319,6 +343,7 @@ private fun AetherMeshRoot(vm: AetherViewModel) {
                                     onAddPeer = { name, ip, port, nodeId ->
                                         vm.addDirectPeer(name, ip, port, nodeId) {}
                                     },
+                                    onOpenQrScanner = { vm.openQrScanner(true) },
                                     onTogglePeerVerified = vm::togglePeerVerified
                                 )
                             }
@@ -326,9 +351,14 @@ private fun AetherMeshRoot(vm: AetherViewModel) {
                                 NodeTorScreen(
                                     identity = identity,
                                     p2pTelemetry = p2pTelemetry,
+                                    torState = torState,
                                     settings = settings,
                                     onUpdateProfile = vm::updateIdentityProfile,
                                     onRotateKeys = vm::rotateQuantumKeys,
+                                    onOpenMyQrCard = { vm.openMyQrSheet(true) },
+                                    onOpenQrScanner = { vm.openQrScanner(true) },
+                                    onTogglePreloadTor = vm::setPreloadTorDaemon,
+                                    onRequestNewTorCircuit = vm::requestNewTorCircuit,
                                     onToggleTorParanoid = vm::setTorParanoidMode,
                                     onToggleTorSocks = vm::setTorSocksBridge,
                                     onSetCircuitHops = vm::setTorCircuitHops,
@@ -344,5 +374,18 @@ private fun AetherMeshRoot(vm: AetherViewModel) {
                 }
             }
         }
+    }
+
+    if (showMyQrSheet && identity != null) {
+        MyQrCardSheet(
+            identity = identity!!,
+            lanIp = p2pTelemetry.localLanIp,
+            listenPort = p2pTelemetry.listenPort,
+            realOnionAddress = torState.realOnionAddress,
+            defaultParanoid = settings.torParanoidMode,
+            onDismiss = { vm.openMyQrSheet(false) },
+            onOpenScanner = { vm.openQrScanner(true) },
+            onCopied = vm::emitSnackbar
+        )
     }
 }

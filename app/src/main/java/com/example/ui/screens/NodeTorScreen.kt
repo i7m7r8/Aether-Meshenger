@@ -20,19 +20,20 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.QrCode2
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -57,9 +58,11 @@ import androidx.compose.ui.unit.dp
 import com.example.data.local.LocalIdentityEntity
 import com.example.data.repository.SecurityAndNetworkSettings
 import com.example.p2p.P2pEngineTelemetry
+import com.example.tor.TorDaemonState
 import com.example.ui.components.KeyFingerprintCard
 import com.example.ui.components.StatusPill
 import com.example.ui.theme.MeshEmerald
+import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.ObsidianOutline
 import com.example.ui.theme.ObsidianSurfaceHigh
 import com.example.ui.theme.ObsidianSurfaceVariant
@@ -71,9 +74,14 @@ import com.example.ui.theme.TorVioletContainer
 fun NodeTorScreen(
     identity: LocalIdentityEntity?,
     p2pTelemetry: P2pEngineTelemetry,
+    torState: TorDaemonState,
     settings: SecurityAndNetworkSettings,
     onUpdateProfile: (String, String) -> Unit,
     onRotateKeys: () -> Unit,
+    onOpenMyQrCard: () -> Unit,
+    onOpenQrScanner: () -> Unit,
+    onTogglePreloadTor: (Boolean) -> Unit,
+    onRequestNewTorCircuit: () -> Unit,
     onToggleTorParanoid: (Boolean) -> Unit,
     onToggleTorSocks: (Boolean) -> Unit,
     onSetCircuitHops: (Int) -> Unit,
@@ -98,13 +106,13 @@ fun NodeTorScreen(
         item {
             Text("Node Identity & Tor", style = MaterialTheme.typography.headlineMedium)
             Text(
-                text = "Sovereign Cryptographic Keys • Zero Registration",
+                text = "Sovereign Cryptographic Keys • Bundled Real Tor",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
 
-        // Local Identity Card
+        // Local Identity Card + QR Contact Actions
         item {
             Card(
                 shape = RoundedCornerShape(20.dp),
@@ -143,8 +151,8 @@ fun NodeTorScreen(
                     )
 
                     KeyFingerprintCard(
-                        title = "TOR ONION v3 RENDEZVOUS",
-                        value = identity?.onionAddress ?: "generating...",
+                        title = if (torState.realOnionAddress != null) "LIVE TOR ONION v3 HIDDEN SERVICE" else "TOR ONION v3 RENDEZVOUS",
+                        value = torState.realOnionAddress ?: identity?.onionAddress ?: "generating...",
                         accent = TorViolet
                     )
 
@@ -159,6 +167,28 @@ fun NodeTorScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Button(
+                            onClick = onOpenMyQrCard,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Filled.QrCode2, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("My QR Card")
+                        }
+                        OutlinedButton(
+                            onClick = onOpenQrScanner,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Filled.QrCodeScanner, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Scan QR")
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        OutlinedButton(
                             onClick = {
                                 val addr = "aether://${identity?.nodeId}@${p2pTelemetry.localLanIp}:${p2pTelemetry.listenPort}"
                                 clipboard.setText(AnnotatedString(addr))
@@ -168,7 +198,7 @@ fun NodeTorScreen(
                         ) {
                             Icon(Icons.Filled.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Copy Address")
+                            Text("Copy Multiaddr")
                         }
                         OutlinedButton(
                             onClick = onRotateKeys,
@@ -185,7 +215,7 @@ fun NodeTorScreen(
             }
         }
 
-        // Ultra-Paranoid Tor Mode Card
+        // Real Embedded Tor Daemon Preload & Circuit Card
         item {
             Card(
                 shape = RoundedCornerShape(22.dp),
@@ -194,7 +224,7 @@ fun NodeTorScreen(
                 ),
                 border = androidx.compose.foundation.BorderStroke(
                     width = 1.5.dp,
-                    color = if (settings.torParanoidMode) TorViolet else ObsidianOutline
+                    color = if (torState.isBootstrapped || settings.torParanoidMode) TorViolet else ObsidianOutline
                 ),
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -241,11 +271,74 @@ fun NodeTorScreen(
                         )
                     }
 
-                    // Onion Hop Visualizer
+                    // Live Tor Bootstrap & SOCKS5 Status
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = ObsidianBg.copy(alpha = 0.7f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("EMBEDDED TOR DAEMON", style = MaterialTheme.typography.labelSmall, color = TorViolet)
+                                StatusPill(
+                                    label = if (torState.isBootstrapped) {
+                                        "100% • SOCKS5 :${torState.socksPort}"
+                                    } else if (torState.isRunning || torState.isStarting) {
+                                        "BOOTSTRAP ${torState.bootstrapPercent}%"
+                                    } else {
+                                        "IDLE"
+                                    },
+                                    color = if (torState.isBootstrapped) MeshEmerald else TorViolet
+                                )
+                            }
+                            LinearProgressIndicator(
+                                progress = { (torState.bootstrapPercent / 100f).coerceIn(0f, 1f) },
+                                modifier = Modifier.fillMaxWidth(),
+                                color = if (torState.isBootstrapped) MeshEmerald else TorViolet
+                            )
+                            Text(
+                                text = torState.statusMessage,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            if (torState.recentLogs.isNotEmpty()) {
+                                Surface(
+                                    color = ObsidianSurfaceHigh,
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = torState.recentLogs.takeLast(3).joinToString("\n"),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = QuantumCyan,
+                                        modifier = Modifier.padding(8.dp)
+                                    )
+                                }
+                            }
+                            if (torState.isRunning) {
+                                OutlinedButton(
+                                    onClick = onRequestNewTorCircuit,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("New Tor Identity (NewNym)")
+                                }
+                            }
+                        }
+                    }
+
                     OnionCircuitBar(
                         hops = settings.torCircuitHops,
-                        active = settings.torParanoidMode,
-                        socksConnected = p2pTelemetry.torSocksConnected
+                        active = settings.torParanoidMode || torState.isBootstrapped,
+                        socksPort = torState.socksPort
                     )
 
                     Row(
@@ -262,8 +355,14 @@ fun NodeTorScreen(
                     }
 
                     ToggleRow(
-                        title = "Tor SOCKS5 Bridge (127.0.0.1:9050)",
-                        subtitle = if (p2pTelemetry.torSocksConnected) "External Tor daemon detected on :9050" else "Multi-layer in-app onion wrapping fallback",
+                        title = "Preload Real Tor on Launch",
+                        subtitle = "Keep embedded C Tor daemon bootstrapped and ready",
+                        checked = settings.preloadTorDaemon,
+                        onCheckedChange = onTogglePreloadTor
+                    )
+                    ToggleRow(
+                        title = "Route Peer Traffic via Tor SOCKS5",
+                        subtitle = if (torState.socksPort > 0) "Active on ${torState.socksHost}:${torState.socksPort}" else "Waiting for Tor bootstrap...",
                         checked = settings.torSocksBridge,
                         onCheckedChange = onToggleTorSocks
                     )
@@ -349,7 +448,7 @@ fun NodeTorScreen(
 }
 
 @Composable
-private fun OnionCircuitBar(hops: Int, active: Boolean, socksConnected: Boolean) {
+private fun OnionCircuitBar(hops: Int, active: Boolean, socksPort: Int) {
     val accent = if (active) TorViolet else QuantumCyan
     Surface(
         shape = RoundedCornerShape(14.dp),
@@ -368,8 +467,8 @@ private fun OnionCircuitBar(hops: Int, active: Boolean, socksConnected: Boolean)
             ) {
                 Text("ONION ROUTE", style = MaterialTheme.typography.labelSmall, color = accent)
                 StatusPill(
-                    label = if (socksConnected) "SOCKS5 :9050 LIVE" else if (active) "3-LAYER AES ONION" else "STANDBY",
-                    color = if (socksConnected) MeshEmerald else accent
+                    label = if (socksPort > 0) "SOCKS5 :$socksPort" else "PRELOADING",
+                    color = if (socksPort > 0) MeshEmerald else accent
                 )
             }
             Row(

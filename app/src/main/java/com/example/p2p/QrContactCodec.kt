@@ -1,0 +1,144 @@
+package com.example.p2p
+
+import android.graphics.Bitmap
+import android.graphics.Color
+import com.example.data.local.LocalIdentityEntity
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.EncodeHintType
+import com.google.zxing.qrcode.QRCodeWriter
+import java.net.URI
+import java.net.URLDecoder
+import java.net.URLEncoder
+
+data class ParsedPeerQr(
+    val nodeId: String,
+    val displayName: String,
+    val ipAddress: String?,
+    val port: Int,
+    val onionAddress: String,
+    val publicKeyHex: String,
+    val fingerprint: String,
+    val isParanoidQr: Boolean
+)
+
+/**
+ * Encodes and parses AetherMesh QR Contact Cards in both Normal (LAN + Onion)
+ * and Ultra-Paranoid (Onion-Only, IP stripped) modes.
+ */
+object QrContactCodec {
+
+    private fun enc(value: String): String = URLEncoder.encode(value, "UTF-8")
+    private fun dec(value: String): String = URLDecoder.decode(value, "UTF-8")
+
+    fun buildContactUri(
+        identity: LocalIdentityEntity,
+        lanIp: String,
+        listenPort: Int,
+        realOnionAddress: String?,
+        paranoidQr: Boolean
+    ): String {
+        val onion = realOnionAddress?.takeIf { it.endsWith(".onion") } ?: identity.onionAddress
+        val params = linkedMapOf(
+            "v" to "1",
+            "mode" to if (paranoidQr) "paranoid" else "normal",
+            "id" to identity.nodeId,
+            "name" to identity.displayName,
+            "onion" to onion,
+            "port" to if (paranoidQr) "42420" else listenPort.toString(),
+            "pk" to identity.publicKeyHex,
+            "fp" to identity.fingerprint
+        )
+        // Never embed clearnet LAN/public IP inside Paranoid QR cards
+        if (!paranoidQr && lanIp.isNotBlank()) {
+            params["ip"] = lanIp
+        }
+        val query = params.entries.joinToString("&") { "${enc(it.key)}=${enc(it.value)}" }
+        return "aethermesh://peer?$query"
+    }
+
+    fun parseContactUri(raw: String): ParsedPeerQr? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+
+        return runCatching {
+            val uri = URI(trimmed)
+            when (uri.scheme?.lowercase()) {
+                "aethermesh" -> {
+                    if (uri.authority != "peer") return null
+                    val queryParams = parseQuery(uri.rawQuery)
+                    val nodeId = queryParams["id"]?.takeIf { it.isNotBlank() } ?: return null
+                    val name = queryParams["name"]?.takeIf { it.isNotBlank() } ?: "Peer ${nodeId.take(6)}"
+                    val mode = queryParams["mode"] ?: "normal"
+                    val ip = queryParams["ip"]?.takeIf { it.isNotBlank() }
+                    val port = queryParams["port"]?.toIntOrNull() ?: 42420
+                    val onion = queryParams["onion"]?.takeIf { it.isNotBlank() }
+                        ?: "${nodeId.take(16).lowercase()}.onion"
+                    val pk = queryParams["pk"]?.takeIf { it.isNotBlank() } ?: nodeId
+                    val fp = queryParams["fp"] ?: ""
+                    ParsedPeerQr(
+                        nodeId = nodeId,
+                        displayName = name,
+                        ipAddress = ip,
+                        port = port,
+                        onionAddress = onion,
+                        publicKeyHex = pk,
+                        fingerprint = fp,
+                        isParanoidQr = mode == "paranoid" || ip == null
+                    )
+                }
+                "aether" -> {
+                    // Multiaddr format: aether://<nodeId>@<host>:<port>
+                    val nodeId = uri.userInfo?.takeIf { it.isNotBlank() } ?: return null
+                    val host = uri.host?.takeIf { it.isNotBlank() } ?: return null
+                    val port = if (uri.port > 0) uri.port else 42420
+                    val isOnion = host.endsWith(".onion", ignoreCase = true)
+                    ParsedPeerQr(
+                        nodeId = nodeId,
+                        displayName = "Peer ${nodeId.take(6)}",
+                        ipAddress = if (isOnion) null else host,
+                        port = port,
+                        onionAddress = if (isOnion) host else "${nodeId.take(16).lowercase()}.onion",
+                        publicKeyHex = nodeId,
+                        fingerprint = "",
+                        isParanoidQr = isOnion
+                    )
+                }
+                else -> null
+            }
+        }.getOrNull()
+    }
+
+    private fun parseQuery(rawQuery: String?): Map<String, String> {
+        if (rawQuery.isNullOrBlank()) return emptyMap()
+        val result = linkedMapOf<String, String>()
+        for (pair in rawQuery.split("&")) {
+            val idx = pair.indexOf('=')
+            if (idx > 0) {
+                val key = dec(pair.substring(0, idx))
+                val value = dec(pair.substring(idx + 1))
+                result[key] = value
+            }
+        }
+        return result
+    }
+
+    fun generateQrBitmap(payload: String, sizePx: Int = 640): Bitmap {
+        val hints = mapOf(
+            EncodeHintType.MARGIN to 2,
+            EncodeHintType.CHARACTER_SET to "UTF-8"
+        )
+        val matrix = QRCodeWriter().encode(payload, BarcodeFormat.QR_CODE, sizePx, sizePx, hints)
+        val width = matrix.width
+        val height = matrix.height
+        val pixels = IntArray(width * height)
+        for (y in 0 until height) {
+            val offset = y * width
+            for (x in 0 until width) {
+                pixels[offset + x] = if (matrix[x, y]) Color.BLACK else Color.WHITE
+            }
+        }
+        return Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply {
+            setPixels(pixels, 0, width, 0, 0, width, height)
+        }
+    }
+}

@@ -85,6 +85,49 @@ object FileChunker {
         )
     }
 
+    suspend fun readPieceBytes(
+        context: Context,
+        uriString: String?,
+        pieceIndex: Int,
+        pieceSizeBytes: Int = PIECE_SIZE_BYTES
+    ): ByteArray? = withContext(Dispatchers.IO) {
+        if (uriString.isNullOrBlank() || pieceIndex < 0) return@withContext null
+        runCatching {
+            val uri = Uri.parse(uriString)
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                val targetOffset = pieceIndex.toLong() * pieceSizeBytes.toLong()
+                var skipped = 0L
+                while (skipped < targetOffset) {
+                    val s = input.skip(targetOffset - skipped)
+                    if (s <= 0L) {
+                        if (input.read() == -1) return@withContext null
+                        skipped++
+                    } else {
+                        skipped += s
+                    }
+                }
+                val buf = ByteArray(pieceSizeBytes)
+                var readTotal = 0
+                while (readTotal < pieceSizeBytes) {
+                    val r = input.read(buf, readTotal, pieceSizeBytes - readTotal)
+                    if (r <= 0) break
+                    readTotal += r
+                }
+                if (readTotal <= 0) null else if (readTotal == pieceSizeBytes) buf else buf.copyOf(readTotal)
+            }
+        }.getOrNull()
+    }
+
+    suspend fun verifySwarmIntegrity(
+        context: Context,
+        file: SwarmFileEntity
+    ): Pair<Boolean, Int> = withContext(Dispatchers.IO) {
+        val uriStr = file.localUri ?: return@withContext (false to 0)
+        val recomputed = runCatching { ingestUriToSwarm(context, Uri.parse(uriStr), file.chatId) }.getOrNull()
+            ?: return@withContext (false to 0)
+        (recomputed.cid == file.cid) to recomputed.totalPieces
+    }
+
     fun formatBytes(bytes: Long): String {
         if (bytes < 1024) return "$bytes B"
         val kb = bytes / 1024.0

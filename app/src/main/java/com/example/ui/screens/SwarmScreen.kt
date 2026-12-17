@@ -26,6 +26,7 @@ import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FloatingActionButton
@@ -56,6 +57,7 @@ fun SwarmScreen(
     onAddFileToSwarm: (Uri) -> Unit,
     onTogglePause: (SwarmFileEntity) -> Unit,
     onTogglePin: (SwarmFileEntity) -> Unit,
+    onVerifyFile: (SwarmFileEntity) -> Unit,
     onDeleteFile: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -154,6 +156,7 @@ fun SwarmScreen(
                             file = file,
                             onTogglePause = { onTogglePause(file) },
                             onTogglePin = { onTogglePin(file) },
+                            onVerify = { onVerifyFile(file) },
                             onDelete = { onDeleteFile(file.cid) }
                         )
                     }
@@ -168,6 +171,7 @@ private fun SwarmFileCard(
     file: SwarmFileEntity,
     onTogglePause: () -> Unit,
     onTogglePin: () -> Unit,
+    onVerify: () -> Unit,
     onDelete: () -> Unit
 ) {
     val progress = if (file.totalPieces > 0) {
@@ -211,6 +215,13 @@ private fun SwarmFileCard(
                         if (file.isPaused) Icons.Filled.PlayArrow else Icons.Filled.Pause,
                         contentDescription = if (file.isPaused) "Resume seeding" else "Pause seeding",
                         tint = if (file.isPaused) MaterialTheme.colorScheme.onSurfaceVariant else MeshEmerald
+                    )
+                }
+                IconButton(onClick = onVerify) {
+                    Icon(
+                        Icons.Filled.VerifiedUser,
+                        contentDescription = "Verify SHA-256 pieces",
+                        tint = MeshEmerald
                     )
                 }
                 IconButton(onClick = onTogglePin) {

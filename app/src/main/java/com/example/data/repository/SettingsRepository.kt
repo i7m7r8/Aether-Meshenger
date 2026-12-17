@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.map
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "aether_settings")
 
 data class SecurityAndNetworkSettings(
+    val preloadTorDaemon: Boolean = true,
     val torParanoidMode: Boolean = false,
     val torSocksBridge: Boolean = false,
     val torCircuitHops: Int = 3,
@@ -28,6 +29,7 @@ data class SecurityAndNetworkSettings(
 class SettingsRepository(private val context: Context) {
 
     private object Keys {
+        val PRELOAD_TOR = booleanPreferencesKey("preload_tor_daemon")
         val TOR_PARANOID = booleanPreferencesKey("tor_paranoid_mode")
         val TOR_SOCKS = booleanPreferencesKey("tor_socks_bridge")
         val TOR_HOPS = intPreferencesKey("tor_circuit_hops")
@@ -43,6 +45,7 @@ class SettingsRepository(private val context: Context) {
     val settingsFlow: Flow<SecurityAndNetworkSettings> = context.dataStore.data.map { prefs ->
         val paranoid = prefs[Keys.TOR_PARANOID] ?: false
         SecurityAndNetworkSettings(
+            preloadTorDaemon = prefs[Keys.PRELOAD_TOR] ?: true,
             torParanoidMode = paranoid,
             torSocksBridge = prefs[Keys.TOR_SOCKS] ?: paranoid,
             torCircuitHops = prefs[Keys.TOR_HOPS] ?: 3,
@@ -56,10 +59,16 @@ class SettingsRepository(private val context: Context) {
         )
     }
 
+    suspend fun setPreloadTorDaemon(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.PRELOAD_TOR] = enabled }
+    }
+
     suspend fun setTorParanoidMode(enabled: Boolean) {
         context.dataStore.edit { prefs ->
             prefs[Keys.TOR_PARANOID] = enabled
             if (enabled) {
+                prefs[Keys.PRELOAD_TOR] = true
+                prefs[Keys.TOR_SOCKS] = true
                 prefs[Keys.SCREENSHOT_PROTECTION] = true
                 prefs[Keys.LAN_DISCOVERY] = false
                 prefs[Keys.STRIP_EXIF] = true
@@ -99,9 +108,5 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setAutoSeedSwarm(enabled: Boolean) {
         context.dataStore.edit { it[Keys.AUTO_SEED] = enabled }
-    }
-
-    suspend fun setLanDiscoveryEnabled(enabled: Boolean) {
-        context.dataStore.edit { it[Keys.LAN_DISCOVERY] = enabled }
     }
 }

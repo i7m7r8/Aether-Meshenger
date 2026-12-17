@@ -1,6 +1,5 @@
 package com.example.ui.screens
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -18,16 +17,16 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Campaign
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.filled.QrCode2
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material3.AlertDialog
@@ -40,6 +39,7 @@ import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -54,9 +54,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.local.ChatEntity
@@ -64,8 +62,10 @@ import com.example.data.local.ChatFolder
 import com.example.data.local.ChatType
 import com.example.data.local.LocalIdentityEntity
 import com.example.p2p.P2pEngineTelemetry
+import com.example.tor.TorDaemonState
 import com.example.ui.components.NodeAvatar
 import com.example.ui.components.SecurityTelemetryStrip
+import com.example.ui.components.StatusPill
 import com.example.ui.components.formatRelativeTime
 import com.example.ui.theme.MeshEmerald
 import com.example.ui.theme.ObsidianOutline
@@ -81,6 +81,7 @@ fun ChatsScreen(
     searchQuery: String,
     identity: LocalIdentityEntity?,
     p2pTelemetry: P2pEngineTelemetry,
+    torState: TorDaemonState,
     torParanoid: Boolean,
     vpnConnected: Boolean,
     peerCount: Int,
@@ -90,6 +91,8 @@ fun ChatsScreen(
     onOpenChat: (String) -> Unit,
     onCreateConversation: (String, ChatType, Int) -> Unit,
     onAddDirectPeer: (String, String, Int, String) -> Unit,
+    onOpenQrScanner: () -> Unit,
+    onOpenMyQrCard: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var showNewDialog by remember { mutableStateOf(false) }
@@ -116,13 +119,13 @@ fun ChatsScreen(
         ) {
             Spacer(modifier = Modifier.height(8.dp))
 
-            // Header
+            // Header with QR Contact Card & Live QR Scanner buttons
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = "AetherMesh",
                         style = MaterialTheme.typography.headlineMedium,
@@ -132,12 +135,36 @@ fun ChatsScreen(
                         text = identity?.let { "Node ${it.nodeId.take(12)} • Port ${p2pTelemetry.listenPort}" }
                             ?: "Initializing Quantum Identity...",
                         style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = onOpenMyQrCard,
+                        modifier = Modifier.testTag("my_qr_button")
+                    ) {
+                        Icon(
+                            Icons.Filled.QrCode2,
+                            contentDescription = "My QR Contact Card",
+                            tint = if (torParanoid) TorViolet else QuantumCyan
+                        )
+                    }
+                    IconButton(
+                        onClick = onOpenQrScanner,
+                        modifier = Modifier.testTag("scan_qr_button")
+                    ) {
+                        Icon(
+                            Icons.Filled.QrCodeScanner,
+                            contentDescription = "Scan Peer QR Code",
+                            tint = MeshEmerald
+                        )
+                    }
                 }
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(8.dp))
 
             SecurityTelemetryStrip(
                 torParanoid = torParanoid,
@@ -145,7 +172,19 @@ fun ChatsScreen(
                 peerCount = peerCount
             )
 
-            Spacer(modifier = Modifier.height(12.dp))
+            if (torState.isStarting || torState.isRunning) {
+                Spacer(modifier = Modifier.height(6.dp))
+                StatusPill(
+                    label = if (torState.isBootstrapped) {
+                        "TOR PRELOADED • 100% (SOCKS5 :${torState.socksPort})"
+                    } else {
+                        "TOR PRELOADING • ${torState.bootstrapPercent}%"
+                    },
+                    color = if (torState.isBootstrapped) TorViolet else QuantumCyan
+                )
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
 
             // Search Bar
             OutlinedTextField(
@@ -221,7 +260,7 @@ fun ChatsScreen(
                             style = MaterialTheme.typography.titleMedium
                         )
                         Text(
-                            text = "Tap + to add a peer by Node ID / IP or create a serverless channel.",
+                            text = "Scan a peer QR code or tap + to start an encrypted channel.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -254,6 +293,10 @@ fun ChatsScreen(
             onAddPeer = { name, ip, port, nodeId ->
                 showNewDialog = false
                 onAddDirectPeer(name, ip, port, nodeId)
+            },
+            onScanQrInstead = {
+                showNewDialog = false
+                onOpenQrScanner()
             }
         )
     }
@@ -375,9 +418,10 @@ private fun ChatRowItem(
 private fun NewConversationDialog(
     onDismiss: () -> Unit,
     onCreateConversation: (String, ChatType, Int) -> Unit,
-    onAddPeer: (String, String, Int, String) -> Unit
+    onAddPeer: (String, String, Int, String) -> Unit,
+    onScanQrInstead: () -> Unit
 ) {
-    var mode by remember { mutableIntStateOf(0) } // 0=Group/Channel/Secret, 1=Direct Peer IP
+    var mode by remember { mutableIntStateOf(0) }
     var title by remember { mutableStateOf("") }
     var selectedType by remember { mutableStateOf(ChatType.CHANNEL) }
     var ttlSeconds by remember { mutableIntStateOf(30) }
@@ -396,6 +440,15 @@ private fun NewConversationDialog(
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedButton(
+                    onClick = onScanQrInstead,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Filled.QrCodeScanner, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("Scan Peer QR Code (Normal / Paranoid)")
+                }
+
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(
                         selected = mode == 0,
@@ -406,7 +459,7 @@ private fun NewConversationDialog(
                     FilterChip(
                         selected = mode == 1,
                         onClick = { mode = 1 },
-                        label = { Text("Peer IP / ID") },
+                        label = { Text("Peer IP / Onion") },
                         leadingIcon = { Icon(Icons.Filled.PersonAdd, null, Modifier.size(16.dp)) }
                     )
                 }
@@ -465,8 +518,8 @@ private fun NewConversationDialog(
                         OutlinedTextField(
                             value = peerIp,
                             onValueChange = { peerIp = it },
-                            label = { Text("IP / Onion Host") },
-                            placeholder = { Text("192.168.1.42") },
+                            label = { Text("IP or .onion Host") },
+                            placeholder = { Text("192.168.1.42 or xyz.onion") },
                             singleLine = true,
                             modifier = Modifier.weight(1.4f)
                         )
