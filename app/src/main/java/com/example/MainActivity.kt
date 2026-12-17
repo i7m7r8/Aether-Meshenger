@@ -1,0 +1,348 @@
+package com.example
+
+import android.os.Bundle
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ChatBubble
+import androidx.compose.material.icons.filled.CloudQueue
+import androidx.compose.material.icons.filled.Hub
+import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.outlined.ChatBubbleOutline
+import androidx.compose.material.icons.outlined.CloudQueue
+import androidx.compose.material.icons.outlined.Hub
+import androidx.compose.material.icons.outlined.Security
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.VerticalDivider
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.ui.AetherViewModel
+import com.example.ui.screens.CallScreen
+import com.example.ui.screens.ChatDetailScreen
+import com.example.ui.screens.ChatsScreen
+import com.example.ui.screens.MeshVpnScreen
+import com.example.ui.screens.NodeTorScreen
+import com.example.ui.screens.SwarmScreen
+import com.example.ui.theme.AetherMeshTheme
+import com.example.ui.theme.ObsidianOutline
+
+enum class RootTab(
+    val label: String,
+    val selectedIcon: ImageVector,
+    val unselectedIcon: ImageVector
+) {
+    CHATS("Chats", Icons.Filled.ChatBubble, Icons.Outlined.ChatBubbleOutline),
+    SWARM("Swarm", Icons.Filled.CloudQueue, Icons.Outlined.CloudQueue),
+    MESH_VPN("Mesh VPN", Icons.Filled.Hub, Icons.Outlined.Hub),
+    NODE_TOR("Node & Tor", Icons.Filled.Security, Icons.Outlined.Security)
+}
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        setContent {
+            val vm: AetherViewModel = viewModel()
+            val settings by vm.settings.collectAsStateWithLifecycle()
+
+            // Dynamically enforce FLAG_SECURE when Tor Paranoid / Screenshot Lock is active
+            LaunchedEffect(settings.screenshotProtection) {
+                if (settings.screenshotProtection) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                }
+            }
+
+            AetherMeshTheme(
+                darkTheme = true,
+                torModeActive = settings.torParanoidMode
+            ) {
+                AetherMeshRoot(vm = vm)
+            }
+        }
+    }
+}
+
+@Composable
+private fun AetherMeshRoot(vm: AetherViewModel) {
+    val identity by vm.identity.collectAsStateWithLifecycle()
+    val peers by vm.peers.collectAsStateWithLifecycle()
+    val filteredChats by vm.filteredChats.collectAsStateWithLifecycle()
+    val swarmFiles by vm.swarmFiles.collectAsStateWithLifecycle()
+    val settings by vm.settings.collectAsStateWithLifecycle()
+    val p2pTelemetry by vm.p2pTelemetry.collectAsStateWithLifecycle()
+    val vpnState by vm.vpnState.collectAsStateWithLifecycle()
+    val selectedFolder by vm.selectedFolder.collectAsStateWithLifecycle()
+    val searchQuery by vm.searchQuery.collectAsStateWithLifecycle()
+    val activeChatId by vm.activeChatId.collectAsStateWithLifecycle()
+    val activeChat by vm.activeChat.collectAsStateWithLifecycle()
+    val activeMessages by vm.activeMessages.collectAsStateWithLifecycle()
+    val chainVerification by vm.chainVerification.collectAsStateWithLifecycle()
+    val callOverlay by vm.callOverlay.collectAsStateWithLifecycle()
+
+    var currentTab by rememberSaveable { mutableStateOf(RootTab.CHATS) }
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    LaunchedEffect(Unit) {
+        vm.snackbarEvents.collect { msg ->
+            snackbarHostState.showSnackbar(msg)
+        }
+    }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val isExpanded = maxWidth >= 600.dp
+
+        if (callOverlay.isActive) {
+            CallScreen(
+                callState = callOverlay,
+                localNodeId = identity?.nodeId ?: "local-node",
+                torParanoidMode = settings.torParanoidMode,
+                onToggleMute = vm::toggleCallMute,
+                onToggleSpeaker = vm::toggleCallSpeaker,
+                onToggleCamera = vm::toggleCallCamera,
+                onToggleVideo = vm::toggleCallVideoEnabled,
+                onScreenShareGranted = { code, data ->
+                    vm.activateScreenShareWithProjection(code, data, callOverlay.peerName)
+                },
+                onEndCall = vm::endCall
+            )
+        } else if (!isExpanded && currentTab == RootTab.CHATS && activeChat != null) {
+            val chat = activeChat!!
+            ChatDetailScreen(
+                chat = chat,
+                messages = activeMessages,
+                identity = identity,
+                chainVerification = chainVerification,
+                showBackButton = true,
+                onBack = { vm.openChat(null) },
+                onSendText = { text, reply -> vm.sendTextMessage(chat.chatId, text, reply) },
+                onSendVoiceNote = { path, sec -> vm.sendVoiceNote(chat.chatId, path, sec) },
+                onShareMediaOrFile = { uri, isImg -> vm.shareMediaOrFile(uri, chat.chatId, isImg) },
+                onToggleReaction = vm::toggleReaction,
+                onTogglePin = vm::togglePinMessage,
+                onSetSelfDestruct = { sec -> vm.setSelfDestruct(chat.chatId, sec) },
+                onVerifyBlockchain = { vm.verifyBlockchain(chat.chatId) },
+                onStartVideoCall = { vm.startCall(chat, isVideo = true) },
+                onStartAudioCall = { vm.startCall(chat, isVideo = false) },
+                onStartScreenShare = { vm.startCall(chat, isVideo = false, isScreenShare = true) }
+            )
+        } else {
+            Scaffold(
+                modifier = Modifier.fillMaxSize(),
+                snackbarHost = { SnackbarHost(snackbarHostState) },
+                bottomBar = {
+                    if (!isExpanded) {
+                        NavigationBar(
+                            containerColor = MaterialTheme.colorScheme.surface
+                        ) {
+                            RootTab.entries.forEach { tab ->
+                                val selected = currentTab == tab
+                                NavigationBarItem(
+                                    selected = selected,
+                                    onClick = { currentTab = tab },
+                                    icon = {
+                                        Icon(
+                                            imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                            contentDescription = tab.label
+                                        )
+                                    },
+                                    label = { Text(tab.label) },
+                                    modifier = Modifier.testTag("nav_tab_${tab.name.lowercase()}")
+                                )
+                            }
+                        }
+                    }
+                }
+            ) { innerPadding ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                ) {
+                    if (isExpanded) {
+                        NavigationRail(
+                            containerColor = MaterialTheme.colorScheme.surface
+                        ) {
+                            RootTab.entries.forEach { tab ->
+                                val selected = currentTab == tab
+                                NavigationRailItem(
+                                    selected = selected,
+                                    onClick = { currentTab = tab },
+                                    icon = {
+                                        Icon(
+                                            imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                            contentDescription = tab.label
+                                        )
+                                    },
+                                    label = { Text(tab.label) },
+                                    modifier = Modifier.testTag("rail_tab_${tab.name.lowercase()}")
+                                )
+                            }
+                        }
+                        VerticalDivider(color = ObsidianOutline)
+                    }
+
+                    Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                        when (currentTab) {
+                            RootTab.CHATS -> {
+                                if (isExpanded) {
+                                    Row(modifier = Modifier.fillMaxSize()) {
+                                        ChatsScreen(
+                                            chats = filteredChats,
+                                            selectedFolder = selectedFolder,
+                                            searchQuery = searchQuery,
+                                            identity = identity,
+                                            p2pTelemetry = p2pTelemetry,
+                                            torParanoid = settings.torParanoidMode,
+                                            vpnConnected = vpnState.isConnected,
+                                            peerCount = peers.size,
+                                            selectedChatId = activeChatId,
+                                            onSelectFolder = vm::selectFolder,
+                                            onSearchQueryChange = vm::updateSearchQuery,
+                                            onOpenChat = vm::openChat,
+                                            onCreateConversation = { title, type, ttl ->
+                                                vm.createConversation(title, type, ttl) { vm.openChat(it) }
+                                            },
+                                            onAddDirectPeer = { name, ip, port, nodeId ->
+                                                vm.addDirectPeer(name, ip, port, nodeId) { vm.openChat(it) }
+                                            },
+                                            modifier = Modifier.weight(0.44f)
+                                        )
+                                        VerticalDivider(color = ObsidianOutline)
+                                        Box(modifier = Modifier.weight(0.56f).fillMaxHeight()) {
+                                            val chat = activeChat
+                                            if (chat != null) {
+                                                ChatDetailScreen(
+                                                    chat = chat,
+                                                    messages = activeMessages,
+                                                    identity = identity,
+                                                    chainVerification = chainVerification,
+                                                    showBackButton = false,
+                                                    onBack = { vm.openChat(null) },
+                                                    onSendText = { text, reply -> vm.sendTextMessage(chat.chatId, text, reply) },
+                                                    onSendVoiceNote = { path, sec -> vm.sendVoiceNote(chat.chatId, path, sec) },
+                                                    onShareMediaOrFile = { uri, isImg -> vm.shareMediaOrFile(uri, chat.chatId, isImg) },
+                                                    onToggleReaction = vm::toggleReaction,
+                                                    onTogglePin = vm::togglePinMessage,
+                                                    onSetSelfDestruct = { sec -> vm.setSelfDestruct(chat.chatId, sec) },
+                                                    onVerifyBlockchain = { vm.verifyBlockchain(chat.chatId) },
+                                                    onStartVideoCall = { vm.startCall(chat, isVideo = true) },
+                                                    onStartAudioCall = { vm.startCall(chat, isVideo = false) },
+                                                    onStartScreenShare = { vm.startCall(chat, isVideo = false, isScreenShare = true) }
+                                                )
+                                            } else {
+                                                Box(
+                                                    modifier = Modifier.fillMaxSize(),
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    Text(
+                                                        text = "Select an encrypted mesh chat or channel",
+                                                        style = MaterialTheme.typography.titleMedium,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    ChatsScreen(
+                                        chats = filteredChats,
+                                        selectedFolder = selectedFolder,
+                                        searchQuery = searchQuery,
+                                        identity = identity,
+                                        p2pTelemetry = p2pTelemetry,
+                                        torParanoid = settings.torParanoidMode,
+                                        vpnConnected = vpnState.isConnected,
+                                        peerCount = peers.size,
+                                        selectedChatId = activeChatId,
+                                        onSelectFolder = vm::selectFolder,
+                                        onSearchQueryChange = vm::updateSearchQuery,
+                                        onOpenChat = vm::openChat,
+                                        onCreateConversation = { title, type, ttl ->
+                                            vm.createConversation(title, type, ttl) { vm.openChat(it) }
+                                        },
+                                        onAddDirectPeer = { name, ip, port, nodeId ->
+                                            vm.addDirectPeer(name, ip, port, nodeId) { vm.openChat(it) }
+                                        }
+                                    )
+                                }
+                            }
+                            RootTab.SWARM -> {
+                                SwarmScreen(
+                                    files = swarmFiles,
+                                    onAddFileToSwarm = { uri -> vm.shareMediaOrFile(uri, null, false) },
+                                    onTogglePause = vm::toggleSwarmPause,
+                                    onTogglePin = vm::toggleSwarmPin,
+                                    onDeleteFile = vm::deleteSwarmFile
+                                )
+                            }
+                            RootTab.MESH_VPN -> {
+                                MeshVpnScreen(
+                                    vpnState = vpnState,
+                                    p2pTelemetry = p2pTelemetry,
+                                    peers = peers,
+                                    settings = settings,
+                                    onStartVpn = vm::startMeshVpnService,
+                                    onStopVpn = vm::stopMeshVpnService,
+                                    onToggleKillSwitch = vm::setVpnKillSwitch,
+                                    onToggleSplitTunnel = vm::setVpnSplitTunnel,
+                                    onAddPeer = { name, ip, port, nodeId ->
+                                        vm.addDirectPeer(name, ip, port, nodeId) {}
+                                    },
+                                    onTogglePeerVerified = vm::togglePeerVerified
+                                )
+                            }
+                            RootTab.NODE_TOR -> {
+                                NodeTorScreen(
+                                    identity = identity,
+                                    p2pTelemetry = p2pTelemetry,
+                                    settings = settings,
+                                    onUpdateProfile = vm::updateIdentityProfile,
+                                    onRotateKeys = vm::rotateQuantumKeys,
+                                    onToggleTorParanoid = vm::setTorParanoidMode,
+                                    onToggleTorSocks = vm::setTorSocksBridge,
+                                    onSetCircuitHops = vm::setTorCircuitHops,
+                                    onToggleScreenshotProtection = vm::setScreenshotProtection,
+                                    onToggleStripExif = vm::setStripExif,
+                                    onToggle4kVideo = vm::setVideo4kTarget,
+                                    onToggleAutoSeed = vm::setAutoSeedSwarm,
+                                    onShowMessage = vm::emitSnackbar
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

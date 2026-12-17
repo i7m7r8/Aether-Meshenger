@@ -1,0 +1,420 @@
+package com.example.ui
+
+import android.app.Application
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.AetherMeshApp
+import com.example.crypto.QuantumCryptoEngine
+import com.example.data.local.ChatEntity
+import com.example.data.local.ChatFolder
+import com.example.data.local.ChatType
+import com.example.data.local.LocalIdentityEntity
+import com.example.data.local.MessageEntity
+import com.example.data.local.MessageType
+import com.example.data.local.PeerEntity
+import com.example.data.local.SwarmFileEntity
+import com.example.data.repository.SecurityAndNetworkSettings
+import com.example.media.ActiveMediaSessionState
+import com.example.media.AetherMediaService
+import com.example.p2p.AetherNodeService
+import com.example.p2p.P2pEngineTelemetry
+import com.example.vpn.AetherMeshVpnService
+import com.example.vpn.MeshVpnState
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+
+data class CallOverlayUiState(
+    val isActive: Boolean = false,
+    val chatId: String? = null,
+    val peerName: String = "",
+    val peerNodeId: String = "",
+    val isVideo: Boolean = true,
+    val isScreenShare: Boolean = false,
+    val isMuted: Boolean = false,
+    val isSpeakerOn: Boolean = true,
+    val isFrontCamera: Boolean = true,
+    val target4kUhd: Boolean = true
+)
+
+class AetherViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val app = application as AetherMeshApp
+    private val repo = app.repository
+    private val settingsRepo = app.settingsRepository
+
+    val identity: StateFlow<LocalIdentityEntity?> = repo.identityFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    val peers: StateFlow<List<PeerEntity>> = repo.peersFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val allChats: StateFlow<List<ChatEntity>> = repo.chatsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val swarmFiles: StateFlow<List<SwarmFileEntity>> = repo.swarmFilesFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val settings: StateFlow<SecurityAndNetworkSettings> = settingsRepo.settingsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), SecurityAndNetworkSettings())
+
+    val p2pTelemetry: StateFlow<P2pEngineTelemetry> = repo.p2pTelemetryFlow
+    val vpnState: StateFlow<MeshVpnState> = AetherMeshVpnService.vpnState
+    val mediaSession: StateFlow<ActiveMediaSessionState> = AetherMediaService.sessionState
+
+    private val _selectedFolder = MutableStateFlow(ChatFolder.ALL)
+    val selectedFolder: StateFlow<ChatFolder> = _selectedFolder.asStateFlow()
+
+    private val _searchQuery = MutableStateFlow("")
+    val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
+
+    val filteredChats: StateFlow<List<ChatEntity>> = combine(
+        allChats,
+        _selectedFolder,
+        _searchQuery
+    ) { chats, folder, query ->
+        chats.filter { chat ->
+            val matchesFolder = folder == ChatFolder.ALL || chat.folder == folder
+            val matchesQuery = query.isBlank() ||
+                chat.title.contains(query, ignoreCase = true) ||
+                chat.lastMessagePreview.contains(query, ignoreCase = true)
+            matchesFolder && matchesQuery
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val _activeChatId = MutableStateFlow<String?>(null)
+    val activeChatId: StateFlow<String?> = _activeChatId.asStateFlow()
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val activeChat: StateFlow<ChatEntity?> = _activeChatId.flatMapLatest { id ->
+        if (id == null) flowOf(null) else repo.observeChat(id)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val activeMessages: StateFlow<List<MessageEntity>> = _activeChatId.flatMapLatest { id ->
+        if (id == null) flowOf(emptyList()) else repo.observeMessages(id)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val _chainVerification = MutableStateFlow<QuantumCryptoEngine.ChainVerificationResult?>(null)
+    val chainVerification: StateFlow<QuantumCryptoEngine.ChainVerificationResult?> = _chainVerification.asStateFlow()
+
+    private val _callOverlay = MutableStateFlow(CallOverlayUiState())
+    val callOverlay: StateFlow<CallOverlayUiState> = _callOverlay.asStateFlow()
+
+    private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val snackbarEvents: SharedFlow<String> = _snackbarEvents.asSharedFlow()
+
+    init {
+        startP2pNodeForegroundService()
+    }
+
+    private fun startP2pNodeForegroundService() {
+        runCatching {
+            val intent = Intent(app, AetherNodeService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                app.startForegroundService(intent)
+            } else {
+                app.startService(intent)
+            }
+        }
+    }
+
+    fun selectFolder(folder: ChatFolder) {
+        _selectedFolder.value = folder
+    }
+
+    fun updateSearchQuery(query: String) {
+        _searchQuery.value = query
+    }
+
+    fun openChat(chatId: String?) {
+        _activeChatId.value = chatId
+        _chainVerification.value = null
+        if (chatId != null) {
+            viewModelScope.launch { repo.clearChatUnread(chatId) }
+        }
+    }
+
+    fun sendTextMessage(
+        chatId: String,
+        text: String,
+        replyTo: MessageEntity? = null
+    ) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        viewModelScope.launch {
+            repo.sendMessage(
+                chatId = chatId,
+                content = trimmed,
+                messageType = MessageType.TEXT,
+                replyToMessageId = replyTo?.messageId,
+                replyToPreview = replyTo?.content?.take(60)
+            )
+        }
+    }
+
+    fun sendVoiceNote(chatId: String, filePath: String, durationSec: Int) {
+        viewModelScope.launch {
+            repo.sendMessage(
+                chatId = chatId,
+                content = "Encrypted Voice Note (${durationSec}s)",
+                messageType = MessageType.VOICE,
+                attachmentUri = filePath,
+                attachmentName = "voice_${durationSec}s.m4a",
+                voiceDurationSec = durationSec
+            )
+        }
+    }
+
+    fun shareMediaOrFile(uri: Uri, chatId: String?, isImage: Boolean) {
+        viewModelScope.launch {
+            val result = repo.shareUriToSwarmAndChat(uri, chatId, isImage)
+            if (result != null) {
+                _snackbarEvents.tryEmit("Chunked ${result.totalPieces} SHA-256 pieces -> ${result.cid.take(14)}...")
+            } else {
+                _snackbarEvents.tryEmit("Unable to read selected file URI")
+            }
+        }
+    }
+
+    fun toggleReaction(message: MessageEntity, emoji: String) {
+        viewModelScope.launch { repo.toggleReaction(message, emoji) }
+    }
+
+    fun togglePinMessage(message: MessageEntity) {
+        viewModelScope.launch { repo.togglePinMessage(message) }
+    }
+
+    fun setSelfDestruct(chatId: String, seconds: Int) {
+        viewModelScope.launch {
+            repo.setChatSelfDestruct(chatId, seconds)
+            val label = if (seconds == 0) "Off" else "${seconds}s"
+            _snackbarEvents.tryEmit("Self-destruct timer: $label")
+        }
+    }
+
+    fun verifyBlockchain(chatId: String) {
+        viewModelScope.launch {
+            val result = repo.verifyChatBlockchain(chatId)
+            _chainVerification.value = result
+        }
+    }
+
+    fun createConversation(title: String, type: ChatType, selfDestructSeconds: Int, onCreated: (String) -> Unit) {
+        viewModelScope.launch {
+            val chatId = repo.createConversation(title, type, selfDestructSeconds)
+            onCreated(chatId)
+        }
+    }
+
+    fun addDirectPeer(name: String, ip: String, port: Int, nodeId: String, onCreated: (String) -> Unit) {
+        viewModelScope.launch {
+            val chatId = repo.addDirectPeer(name, ip, port, nodeId)
+            _snackbarEvents.tryEmit("Peer node added to DHT & Mesh")
+            onCreated(chatId)
+        }
+    }
+
+    fun toggleSwarmPause(file: SwarmFileEntity) {
+        viewModelScope.launch { repo.toggleSwarmPause(file) }
+    }
+
+    fun toggleSwarmPin(file: SwarmFileEntity) {
+        viewModelScope.launch { repo.toggleSwarmPin(file) }
+    }
+
+    fun deleteSwarmFile(cid: String) {
+        viewModelScope.launch { repo.deleteSwarmFile(cid) }
+    }
+
+    fun togglePeerVerified(peer: PeerEntity) {
+        viewModelScope.launch { repo.togglePeerVerified(peer) }
+    }
+
+    fun emitSnackbar(message: String) {
+        _snackbarEvents.tryEmit(message)
+    }
+
+    fun updateIdentityProfile(name: String, bio: String) {
+        viewModelScope.launch {
+            repo.updateIdentityProfile(name, bio)
+            _snackbarEvents.tryEmit("Node profile saved locally")
+        }
+    }
+
+    fun rotateQuantumKeys() {
+        viewModelScope.launch {
+            repo.regenerateIdentity()
+            _snackbarEvents.tryEmit("New ML-KEM-768 + ECDH keypair generated")
+        }
+    }
+
+    // Tor & Security Settings
+    fun setTorParanoidMode(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepo.setTorParanoidMode(enabled)
+            repo.p2pEngine.updateTorMode(enabled, settings.value.torSocksBridge || enabled)
+            _snackbarEvents.tryEmit(
+                if (enabled) "Ultra-Paranoid Tor Mode Armed (FLAG_SECURE + NSD Locked)"
+                else "Standard Serverless P2P Mesh Mode Restored"
+            )
+        }
+    }
+
+    fun setTorSocksBridge(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepo.setTorSocksBridge(enabled)
+            repo.p2pEngine.updateTorMode(settings.value.torParanoidMode, enabled)
+        }
+    }
+
+    fun setTorCircuitHops(hops: Int) {
+        viewModelScope.launch { settingsRepo.setTorCircuitHops(hops) }
+    }
+
+    fun setScreenshotProtection(enabled: Boolean) {
+        viewModelScope.launch { settingsRepo.setScreenshotProtection(enabled) }
+    }
+
+    fun setStripExif(enabled: Boolean) {
+        viewModelScope.launch { settingsRepo.setStripExifMetadata(enabled) }
+    }
+
+    fun setVpnKillSwitch(enabled: Boolean) {
+        viewModelScope.launch { settingsRepo.setVpnKillSwitch(enabled) }
+    }
+
+    fun setVpnSplitTunnel(enabled: Boolean) {
+        viewModelScope.launch { settingsRepo.setVpnSplitTunnelLan(enabled) }
+    }
+
+    fun setVideo4kTarget(enabled: Boolean) {
+        viewModelScope.launch { settingsRepo.setVideoCall4kTarget(enabled) }
+    }
+
+    fun setAutoSeedSwarm(enabled: Boolean) {
+        viewModelScope.launch { settingsRepo.setAutoSeedSwarm(enabled) }
+    }
+
+    // Mesh VPN Control
+    fun startMeshVpnService() {
+        val s = settings.value
+        val intent = Intent(app, AetherMeshVpnService::class.java).apply {
+            action = AetherMeshVpnService.ACTION_START
+            putExtra(AetherMeshVpnService.EXTRA_TOR_MODE, s.torParanoidMode)
+            putExtra(AetherMeshVpnService.EXTRA_KILL_SWITCH, s.vpnKillSwitch)
+            putExtra(AetherMeshVpnService.EXTRA_SPLIT_LAN, s.vpnSplitTunnelLan)
+        }
+        app.startService(intent)
+        _snackbarEvents.tryEmit("Mesh VPN TUN 10.66.0.2/24 starting...")
+    }
+
+    fun stopMeshVpnService() {
+        val intent = Intent(app, AetherMeshVpnService::class.java).apply {
+            action = AetherMeshVpnService.ACTION_STOP
+        }
+        app.startService(intent)
+        _snackbarEvents.tryEmit("Mesh VPN disconnected")
+    }
+
+    // 4K Video, Audio & Screen Share Call Controls
+    fun startCall(chat: ChatEntity, isVideo: Boolean, isScreenShare: Boolean = false) {
+        val target4k = settings.value.videoCall4kTarget
+        _callOverlay.value = CallOverlayUiState(
+            isActive = true,
+            chatId = chat.chatId,
+            peerName = chat.title,
+            peerNodeId = chat.peerNodeId ?: identity.value?.nodeId ?: "mesh-group",
+            isVideo = isVideo,
+            isScreenShare = isScreenShare,
+            isMuted = false,
+            isSpeakerOn = isVideo || isScreenShare,
+            isFrontCamera = true,
+            target4kUhd = target4k
+        )
+        val intent = Intent(app, AetherMediaService::class.java).apply {
+            action = AetherMediaService.ACTION_START_CALL
+            putExtra(AetherMediaService.EXTRA_IS_VIDEO, isVideo)
+            putExtra(AetherMediaService.EXTRA_PEER_NAME, chat.title)
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                app.startForegroundService(intent)
+            } else {
+                app.startService(intent)
+            }
+        }
+    }
+
+    fun activateScreenShareWithProjection(resultCode: Int, dataIntent: Intent, peerName: String) {
+        val intent = Intent(app, AetherMediaService::class.java).apply {
+            action = AetherMediaService.ACTION_START_SCREEN_SHARE
+            putExtra(AetherMediaService.EXTRA_RESULT_CODE, resultCode)
+            putExtra(AetherMediaService.EXTRA_RESULT_DATA, dataIntent)
+            putExtra(AetherMediaService.EXTRA_PEER_NAME, peerName)
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                app.startForegroundService(intent)
+            } else {
+                app.startService(intent)
+            }
+        }
+        _callOverlay.value = _callOverlay.value.copy(isScreenShare = true)
+        _snackbarEvents.tryEmit("Live Screen Share encrypted over P2P stream")
+    }
+
+    fun toggleCallMute() {
+        _callOverlay.value = _callOverlay.value.copy(isMuted = !_callOverlay.value.isMuted)
+    }
+
+    fun toggleCallSpeaker() {
+        _callOverlay.value = _callOverlay.value.copy(isSpeakerOn = !_callOverlay.value.isSpeakerOn)
+    }
+
+    fun toggleCallCamera() {
+        _callOverlay.value = _callOverlay.value.copy(isFrontCamera = !_callOverlay.value.isFrontCamera)
+    }
+
+    fun toggleCallVideoEnabled() {
+        _callOverlay.value = _callOverlay.value.copy(isVideo = !_callOverlay.value.isVideo)
+    }
+
+    fun endCall() {
+        val current = _callOverlay.value
+        val chatId = current.chatId
+        val label = when {
+            current.isScreenShare -> "4K Screen Share session ended"
+            current.isVideo -> "4K Quantum Video Call ended"
+            else -> "Quantum Audio Call ended"
+        }
+        _callOverlay.value = CallOverlayUiState(isActive = false)
+        runCatching {
+            app.startService(Intent(app, AetherMediaService::class.java).apply {
+                action = AetherMediaService.ACTION_STOP_ALL
+            })
+        }
+        if (chatId != null) {
+            viewModelScope.launch {
+                repo.sendMessage(
+                    chatId = chatId,
+                    content = "$label • E2EE Verified",
+                    messageType = MessageType.CALL_LOG
+                )
+            }
+        }
+    }
+}

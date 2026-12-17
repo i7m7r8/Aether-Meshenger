@@ -1,0 +1,107 @@
+package com.example.data.repository
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+
+private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "aether_settings")
+
+data class SecurityAndNetworkSettings(
+    val torParanoidMode: Boolean = false,
+    val torSocksBridge: Boolean = false,
+    val torCircuitHops: Int = 3,
+    val screenshotProtection: Boolean = false,
+    val stripExifMetadata: Boolean = true,
+    val vpnKillSwitch: Boolean = true,
+    val vpnSplitTunnelLan: Boolean = true,
+    val videoCall4kTarget: Boolean = true,
+    val autoSeedSwarm: Boolean = true,
+    val lanDiscoveryEnabled: Boolean = true
+)
+
+class SettingsRepository(private val context: Context) {
+
+    private object Keys {
+        val TOR_PARANOID = booleanPreferencesKey("tor_paranoid_mode")
+        val TOR_SOCKS = booleanPreferencesKey("tor_socks_bridge")
+        val TOR_HOPS = intPreferencesKey("tor_circuit_hops")
+        val SCREENSHOT_PROTECTION = booleanPreferencesKey("screenshot_protection")
+        val STRIP_EXIF = booleanPreferencesKey("strip_exif")
+        val VPN_KILL_SWITCH = booleanPreferencesKey("vpn_kill_switch")
+        val VPN_SPLIT_LAN = booleanPreferencesKey("vpn_split_lan")
+        val VIDEO_4K = booleanPreferencesKey("video_4k_target")
+        val AUTO_SEED = booleanPreferencesKey("auto_seed_swarm")
+        val LAN_DISCOVERY = booleanPreferencesKey("lan_discovery")
+    }
+
+    val settingsFlow: Flow<SecurityAndNetworkSettings> = context.dataStore.data.map { prefs ->
+        val paranoid = prefs[Keys.TOR_PARANOID] ?: false
+        SecurityAndNetworkSettings(
+            torParanoidMode = paranoid,
+            torSocksBridge = prefs[Keys.TOR_SOCKS] ?: paranoid,
+            torCircuitHops = prefs[Keys.TOR_HOPS] ?: 3,
+            screenshotProtection = prefs[Keys.SCREENSHOT_PROTECTION] ?: paranoid,
+            stripExifMetadata = prefs[Keys.STRIP_EXIF] ?: true,
+            vpnKillSwitch = prefs[Keys.VPN_KILL_SWITCH] ?: true,
+            vpnSplitTunnelLan = prefs[Keys.VPN_SPLIT_LAN] ?: true,
+            videoCall4kTarget = prefs[Keys.VIDEO_4K] ?: true,
+            autoSeedSwarm = prefs[Keys.AUTO_SEED] ?: true,
+            lanDiscoveryEnabled = if (paranoid) false else (prefs[Keys.LAN_DISCOVERY] ?: true)
+        )
+    }
+
+    suspend fun setTorParanoidMode(enabled: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.TOR_PARANOID] = enabled
+            if (enabled) {
+                prefs[Keys.SCREENSHOT_PROTECTION] = true
+                prefs[Keys.LAN_DISCOVERY] = false
+                prefs[Keys.STRIP_EXIF] = true
+            } else {
+                prefs[Keys.LAN_DISCOVERY] = true
+            }
+        }
+    }
+
+    suspend fun setTorSocksBridge(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.TOR_SOCKS] = enabled }
+    }
+
+    suspend fun setTorCircuitHops(hops: Int) {
+        context.dataStore.edit { it[Keys.TOR_HOPS] = hops.coerceIn(3, 5) }
+    }
+
+    suspend fun setScreenshotProtection(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.SCREENSHOT_PROTECTION] = enabled }
+    }
+
+    suspend fun setStripExifMetadata(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.STRIP_EXIF] = enabled }
+    }
+
+    suspend fun setVpnKillSwitch(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.VPN_KILL_SWITCH] = enabled }
+    }
+
+    suspend fun setVpnSplitTunnelLan(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.VPN_SPLIT_LAN] = enabled }
+    }
+
+    suspend fun setVideoCall4kTarget(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.VIDEO_4K] = enabled }
+    }
+
+    suspend fun setAutoSeedSwarm(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.AUTO_SEED] = enabled }
+    }
+
+    suspend fun setLanDiscoveryEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.LAN_DISCOVERY] = enabled }
+    }
+}

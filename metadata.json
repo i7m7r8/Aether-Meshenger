@@ -1,0 +1,6 @@
+{
+  "name": "AetherMesh",
+  "description": "Serverless quantum-resistant P2P messenger with Telegram-style chats and channels, BitTorrent-style decentralized storage, Mesh VPN, 4K video/audio calls, screen share, and Tor paranoid mode.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,116 @@
+package com.example.data.local
+
+import androidx.room.Dao
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.Query
+import androidx.room.Update
+import kotlinx.coroutines.flow.Flow
+
+@Dao
+interface IdentityDao {
+    @Query("SELECT * FROM local_identity WHERE id = 1")
+    fun observeIdentity(): Flow<LocalIdentityEntity?>
+
+    @Query("SELECT * FROM local_identity WHERE id = 1")
+    suspend fun getIdentity(): LocalIdentityEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun saveIdentity(identity: LocalIdentityEntity)
+}
+
+@Dao
+interface PeerDao {
+    @Query("SELECT * FROM peers ORDER BY isOnline DESC, latencyMs ASC")
+    fun observeAllPeers(): Flow<List<PeerEntity>>
+
+    @Query("SELECT * FROM peers WHERE nodeId = :nodeId")
+    suspend fun getPeer(nodeId: String): PeerEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertPeer(peer: PeerEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertPeers(peers: List<PeerEntity>)
+
+    @Query("UPDATE peers SET isVerified = :verified WHERE nodeId = :nodeId")
+    suspend fun setVerified(nodeId: String, verified: Boolean)
+
+    @Query("DELETE FROM peers WHERE nodeId = :nodeId")
+    suspend fun deletePeer(nodeId: String)
+}
+
+@Dao
+interface ChatDao {
+    @Query("SELECT * FROM chats ORDER BY isPinned DESC, lastMessageTime DESC")
+    fun observeAllChats(): Flow<List<ChatEntity>>
+
+    @Query("SELECT * FROM chats WHERE chatId = :chatId")
+    fun observeChat(chatId: String): Flow<ChatEntity?>
+
+    @Query("SELECT * FROM chats WHERE chatId = :chatId")
+    suspend fun getChat(chatId: String): ChatEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertChat(chat: ChatEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertChats(chats: List<ChatEntity>)
+
+    @Update
+    suspend fun updateChat(chat: ChatEntity)
+
+    @Query("UPDATE chats SET unreadCount = 0 WHERE chatId = :chatId")
+    suspend fun clearUnread(chatId: String)
+
+    @Query("DELETE FROM chats WHERE chatId = :chatId")
+    suspend fun deleteChat(chatId: String)
+}
+
+@Dao
+interface MessageDao {
+    @Query("SELECT * FROM messages WHERE chatId = :chatId ORDER BY blockIndex ASC, timestamp ASC")
+    fun observeMessagesForChat(chatId: String): Flow<List<MessageEntity>>
+
+    @Query("SELECT * FROM messages WHERE chatId = :chatId ORDER BY blockIndex ASC")
+    suspend fun getMessagesForChatOnce(chatId: String): List<MessageEntity>
+
+    @Query("SELECT * FROM messages WHERE chatId = :chatId ORDER BY blockIndex DESC LIMIT 1")
+    suspend fun getLatestMessage(chatId: String): MessageEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertMessage(message: MessageEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertMessages(messages: List<MessageEntity>)
+
+    @Query("UPDATE messages SET reactions = :reactions WHERE messageId = :messageId")
+    suspend fun updateReactions(messageId: String, reactions: String)
+
+    @Query("UPDATE messages SET isPinned = :pinned WHERE messageId = :messageId")
+    suspend fun updatePinned(messageId: String, pinned: Boolean)
+
+    @Query("DELETE FROM messages WHERE expiresAt IS NOT NULL AND expiresAt <= :now")
+    suspend fun deleteExpiredMessages(now: Long)
+
+    @Query("DELETE FROM messages WHERE messageId = :messageId")
+    suspend fun deleteMessage(messageId: String)
+}
+
+@Dao
+interface SwarmFileDao {
+    @Query("SELECT * FROM swarm_files ORDER BY createdAt DESC")
+    fun observeAllFiles(): Flow<List<SwarmFileEntity>>
+
+    @Query("SELECT * FROM swarm_files WHERE cid = :cid")
+    suspend fun getFile(cid: String): SwarmFileEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertFile(file: SwarmFileEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertFiles(files: List<SwarmFileEntity>)
+
+    @Query("DELETE FROM swarm_files WHERE cid = :cid")
+    suspend fun deleteFile(cid: String)
+}

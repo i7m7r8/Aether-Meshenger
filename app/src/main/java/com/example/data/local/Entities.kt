@@ -1,0 +1,115 @@
+package com.example.data.local
+
+import androidx.room.Entity
+import androidx.room.PrimaryKey
+
+@Entity(tableName = "local_identity")
+data class LocalIdentityEntity(
+    @PrimaryKey val id: Int = 1,
+    val nodeId: String,
+    val onionAddress: String,
+    val displayName: String,
+    val bio: String,
+    val publicKeyHex: String,
+    val pqKemPublicKeyHex: String,
+    val fingerprint: String,
+    val listenPort: Int,
+    val createdAt: Long
+)
+
+@Entity(tableName = "peers")
+data class PeerEntity(
+    @PrimaryKey val nodeId: String,
+    val displayName: String,
+    val onionAddress: String,
+    val ipAddress: String,
+    val port: Int,
+    val meshVirtualIp: String,
+    val publicKeyHex: String,
+    val latencyMs: Int,
+    val isOnline: Boolean,
+    val isVerified: Boolean,
+    val hopCount: Int,
+    val lastSeenAt: Long,
+    val avatarColorHex: Long
+)
+
+enum class ChatType {
+    DIRECT, GROUP, CHANNEL, SECRET, VAULT
+}
+
+enum class ChatFolder {
+    ALL, DIRECT, GROUPS, CHANNELS, VAULT
+}
+
+@Entity(tableName = "chats")
+data class ChatEntity(
+    @PrimaryKey val chatId: String,
+    val title: String,
+    val subtitle: String,
+    val type: ChatType,
+    val peerNodeId: String?,
+    val folder: ChatFolder,
+    val lastMessagePreview: String,
+    val lastMessageTime: Long,
+    val unreadCount: Int,
+    val isPinned: Boolean,
+    val isMuted: Boolean,
+    val selfDestructSeconds: Int,
+    val chainHeadHash: String,
+    val blockHeight: Long,
+    val memberCount: Int,
+    val avatarColorHex: Long
+)
+
+enum class MessageType {
+    TEXT, VOICE, IMAGE, FILE, CALL_LOG, SYSTEM
+}
+
+@Entity(tableName = "messages")
+data class MessageEntity(
+    @PrimaryKey val messageId: String,
+    val chatId: String,
+    val senderNodeId: String,
+    val senderName: String,
+    val isFromMe: Boolean,
+    val content: String,
+    val messageType: MessageType,
+    val attachmentUri: String? = null,
+    val attachmentCid: String? = null,
+    val attachmentName: String? = null,
+    val attachmentSizeBytes: Long = 0L,
+    val voiceDurationSec: Int = 0,
+    val replyToMessageId: String? = null,
+    val replyToPreview: String? = null,
+    val reactions: String = "", // format: "🔥:2,⚡:1"
+    val isPinned: Boolean = false,
+    val timestamp: Long,
+    val expiresAt: Long? = null,
+    val blockIndex: Long,
+    val prevBlockHash: String,
+    val blockHash: String,
+    val pqAlgorithm: String = "ML-KEM-768 + ECDH + AES-256-GCM"
+)
+
+@Entity(tableName = "swarm_files")
+data class SwarmFileEntity(
+    @PrimaryKey val cid: String,
+    val fileName: String,
+    val mimeType: String,
+    val totalSizeBytes: Long,
+    val pieceSizeBytes: Int,
+    val totalPieces: Int,
+    val completedPieces: Int,
+    val pieceBitmap: String,
+    val seedersCount: Int,
+    val leechersCount: Int,
+    val uploadRateKbps: Int,
+    val downloadRateKbps: Int,
+    val isSeeding: Boolean,
+    val isPaused: Boolean,
+    val isPinnedLocal: Boolean,
+    val localUri: String? = null,
+    val chatId: String? = null,
+    val createdAt: Long
+)
