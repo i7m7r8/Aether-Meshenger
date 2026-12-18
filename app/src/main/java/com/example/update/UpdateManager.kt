@@ -131,7 +131,7 @@ class UpdateManager(private val context: Context) {
         scope.launch {
             try {
                 val apk = withContext(Dispatchers.IO) { obtainApk(update) }
-                if (!verifyApk(apk, update)) {
+                if (!withContext(Dispatchers.IO) { verifyApk(apk, update) }) {
                     apk.delete()
                     _state.value = UpdateState.Failed(
                         "Downloaded update failed verification (hash/signature). Not installed."
@@ -139,7 +139,7 @@ class UpdateManager(private val context: Context) {
                     return@launch
                 }
                 _state.value = UpdateState.Installing(update)
-                install(apk)
+                withContext(Dispatchers.IO) { install(apk) }
             } catch (e: Exception) {
                 _state.value = UpdateState.Failed(e.message ?: "Update download failed")
             }
