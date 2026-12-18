@@ -33,6 +33,8 @@ class AetherMeshApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        // First: capture even a crash in the init below for next launch.
+        CrashCapture.install(this)
         database = AppDatabase.getInstance(this)
         settingsRepository = SettingsRepository(this)
         p2pEngine = P2pNetworkEngine(this)

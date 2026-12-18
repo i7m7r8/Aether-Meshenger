@@ -263,4 +263,10 @@
     <string name="update_up_to_date">আপনি সর্বশেষ সংস্করণেই আছেন।</string>
     <string name="update_failed_title">আপডেট ব্যর্থ হয়েছে</string>
     <string name="update_checking">আপডেট চেক করা হচ্ছে…</string>
+    <string name="crash_report_title">গতবার অ্যাপটি ক্র্যাশ করেছিল</string>
+    <string name="crash_report_body">নিচের বিবরণ ঠিক করতে সাহায্য করবে। কপি করে বা শেয়ার করে ডেভেলপারকে পাঠান।</string>
+    <string name="crash_copy">কপি করুন</string>
+    <string name="crash_share">শেয়ার করুন</string>
+    <string name="crash_close">বন্ধ করুন</string>
+    <string name="crash_copied">ক্র্যাশের বিবরণ কপি হয়েছে</string>
 </resources>

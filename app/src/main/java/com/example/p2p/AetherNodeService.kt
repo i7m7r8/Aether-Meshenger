@@ -20,6 +20,20 @@ class AetherNodeService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    /**
+     * Android 15+ dataSync FGS time budget exhausted: the system calls
+     * this before killing us. Stop foreground + self cleanly instead of
+     * being force-stopped (which also blocks FGS restart from background).
+     * Signature exists since API 35; on older releases it is simply
+     * never invoked.
+     */
+    @Suppress("NewApi")
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Log.w(TAG, "FGS timeout (startId=$startId type=$fgsType); stopping node service")
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        stopSelf()
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         ensureChannel()
         val notification = buildNotification()

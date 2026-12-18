@@ -38,6 +38,10 @@ import org.webrtc.RtpTransceiver
 import org.webrtc.ScreenCapturerAndroid
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
+import org.webrtc.SoftwareVideoDecoderFactory
+import org.webrtc.SoftwareVideoEncoderFactory
+import org.webrtc.VideoDecoderFactory
+import org.webrtc.VideoEncoderFactory
 import org.webrtc.SurfaceTextureHelper
 import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
@@ -118,7 +122,7 @@ class WebRtcCallEngine(context: Context) {
             }
         }
         Log.i(TAG, summary)
-        listener?.onIceDiagnostics(summary)
+        runCatching { listener?.onIceDiagnostics(summary) }
     }
 
     private val appContext: Context = context.applicationContext
@@ -173,16 +177,51 @@ class WebRtcCallEngine(context: Context) {
     init {
         ensureNativeInitialized(appContext)
         eglBase = EglBase.create()
+        // Hardware AEC/NS OFF: enabling them makes JavaAudioDeviceModule
+        // call AudioEffect.create() asynchronously from a native
+        // @CalledByNative thread; on vendor HALs that throw there, the
+        // Java exception cannot unwind through JNI and native aborts the
+        // whole process (uncatchable SIGABRT). WebRTC's software AEC/NS
+        // still runs via the goog* audio constraints in
+        // ensurePeerConnection, so echo/noise handling is not lost.
         val adm = JavaAudioDeviceModule.builder(appContext)
-            .setUseHardwareAcousticEchoCanceler(true)
-            .setUseHardwareNoiseSuppressor(true)
+            .setUseHardwareAcousticEchoCanceler(false)
+            .setUseHardwareNoiseSuppressor(false)
             .createAudioDeviceModule()
         audioDeviceModule = adm
+        // Codec preflight, guarded: DefaultVideoEncoderFactory enumerates
+        // hardware codecs (MediaCodecList) and native later calls
+        // getSupportedCodecs() from @CalledByNative during createOffer —
+        // a throw there is an uncatchable native abort. Enumerate here,
+        // on our own thread inside the caller's guard; on any failure
+        // fall back to the pure-software VP8/VP9 factories.
+        var encoderFactory: VideoEncoderFactory = SoftwareVideoEncoderFactory()
+        var decoderFactory: VideoDecoderFactory = SoftwareVideoDecoderFactory()
+        try {
+            val hwEncoder = DefaultVideoEncoderFactory(eglContext, true, true)
+            val hwDecoder = DefaultVideoDecoderFactory(eglContext)
+            val encCodecs = hwEncoder.supportedCodecs
+            val decCodecs = hwDecoder.supportedCodecs
+            encoderFactory = hwEncoder
+            decoderFactory = hwDecoder
+            Log.i(TAG, "Codec preflight OK: ${encCodecs.size} encoders, ${decCodecs.size} decoders")
+        } catch (t: Throwable) {
+            Log.w(TAG, "Hardware codec preflight failed; using software codecs", t)
+        }
         factory = PeerConnectionFactory.builder()
-            .setOptions(PeerConnectionFactory.Options())
+            .setOptions(PeerConnectionFactory.Options().apply {
+                // disableNetworkMonitor: WebRTC's NetworkMonitorAutoDetect
+                // registers its own ConnectivityManager callbacks and
+                // delivers them into native; a throw in that path aborts
+                // the process. This app already owns network-change
+                // detection (P2pNetworkEngine NetworkCallback ->
+                // repository.networkChanged -> ViewModel ICE restart on
+                // network change), so native monitoring is redundant.
+                disableNetworkMonitor = true
+            })
             .setAudioDeviceModule(adm)
-            .setVideoEncoderFactory(DefaultVideoEncoderFactory(eglContext, true, true))
-            .setVideoDecoderFactory(DefaultVideoDecoderFactory(eglContext))
+            .setVideoEncoderFactory(encoderFactory)
+            .setVideoDecoderFactory(decoderFactory)
             .createPeerConnectionFactory()
     }
 
@@ -358,9 +397,10 @@ class WebRtcCallEngine(context: Context) {
      * network change or ICE failure. The peer answers via
      * [handleRestartOffer]; media tracks/senders are untouched.
      */
-    fun createRestartOffer(onSdp: (String) -> Unit) {
+    fun createRestartOffer(onSdp: (String) -> Unit, onFailure: () -> Unit = {}) {
         val pc = synchronized(lock) { peerConnection } ?: run {
             listener?.onError("ICE restart before call started")
+            runCatching { onFailure() }
             return
         }
         val constraints = MediaConstraints().apply {
@@ -372,6 +412,7 @@ class WebRtcCallEngine(context: Context) {
                     override fun onSetSuccess() { onSdp(description.description) }
                     override fun onSetFailure(error: String) {
                         listener?.onError("Failed to set restart offer: $error")
+                        runCatching { onFailure() }
                     }
                     override fun onCreateSuccess(d: SessionDescription) = Unit
                     override fun onCreateFailure(error: String) = Unit
@@ -379,6 +420,7 @@ class WebRtcCallEngine(context: Context) {
             }
             override fun onCreateFailure(error: String) {
                 listener?.onError("Failed to create restart offer: $error")
+                runCatching { onFailure() }
             }
             override fun onSetSuccess() = Unit
             override fun onSetFailure(error: String) = Unit
@@ -542,6 +584,10 @@ class WebRtcCallEngine(context: Context) {
                     return false
                 }
                 val helper = SurfaceTextureHelper.create("CameraCaptureThread", eglContext)
+                if (helper == null) {
+                    listener?.onError("Failed to create camera capture thread")
+                    return false
+                }
                 cameraHelper = helper
                 cameraCapturer?.initialize(helper, appContext, source.capturerObserver)
             }
@@ -584,15 +630,15 @@ class WebRtcCallEngine(context: Context) {
 
     private val cameraEventsHandler = object : CameraVideoCapturer.CameraEventsHandler {
         override fun onCameraError(error: String) {
-            listener?.onError("Camera error: $error")
+            runCatching { listener?.onError("Camera error: $error") }
         }
 
         override fun onCameraDisconnected() {
-            listener?.onError("Camera disconnected")
+            runCatching { listener?.onError("Camera disconnected") }
         }
 
         override fun onCameraFreezed(error: String) {
-            listener?.onError("Camera frozen: $error")
+            runCatching { listener?.onError("Camera frozen: $error") }
         }
 
         override fun onCameraOpening(cameraName: String) = Unit
@@ -636,6 +682,7 @@ class WebRtcCallEngine(context: Context) {
                     }
                 )
                 val helper = SurfaceTextureHelper.create("ScreenCaptureThread", eglContext)
+                    ?: throw IllegalStateException("Failed to create screen capture thread")
                 capturer.initialize(helper, appContext, source.capturerObserver)
                 val (width, height) = screenCaptureSize()
                 capturer.startCapture(width, height, SCREEN_FPS)
@@ -851,13 +898,11 @@ class WebRtcCallEngine(context: Context) {
         override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) {
             when (state) {
                 PeerConnection.IceConnectionState.FAILED -> {
-                    // No TURN relay exists to fall back to (see class docs):
-                    // surface this as a real, terminal error for the caller.
-                    listener?.onConnectionStateChanged("failed")
-                    listener?.onError(
-                        "Could not connect to peer. Both devices may be behind " +
-                            "carrier-grade NAT, which needs a TURN relay this app does not use."
-                    )
+                    // Deliberately NOT forwarded: onConnectionChange(FAILED)
+                    // fires for the same failure and is the single driver
+                    // of ICE restart / user error. Forwarding both raced
+                    // two restarts (and two error snackbars) per failure.
+                    Log.w(TAG, "ICE connection FAILED (handled via onConnectionChange)")
                 }
                 PeerConnection.IceConnectionState.DISCONNECTED ->
                     listener?.onConnectionStateChanged("disconnected")
@@ -954,11 +999,15 @@ class WebRtcCallEngine(context: Context) {
             if (nativeInitialized) return
             synchronized(WebRtcCallEngine::class.java) {
                 if (nativeInitialized) return
+                // Latch BEFORE initialize: if native init partially
+                // completes and then throws/aborts partway, a second
+                // initialize() call into half-initialized native state
+                // is itself an abort risk. One attempt per process.
+                nativeInitialized = true
                 PeerConnectionFactory.initialize(
                     PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)
                         .createInitializationOptions()
                 )
-                nativeInitialized = true
             }
         }
     }

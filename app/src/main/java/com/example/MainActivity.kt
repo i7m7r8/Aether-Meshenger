@@ -1,6 +1,9 @@
 package com.example
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
@@ -27,6 +30,9 @@ import androidx.compose.material.icons.outlined.CloudQueue
 import androidx.compose.material.icons.outlined.Hub
 import androidx.compose.material.icons.outlined.Security
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
 import androidx.compose.material3.AlertDialog
@@ -61,6 +67,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -180,6 +188,59 @@ private fun AetherMeshRoot(
     var currentTab by rememberSaveable { mutableStateOf(RootTab.CHATS) }
     val snackbarHostState = remember { SnackbarHostState() }
 
+    // Crash evidence from the previous process (Java trace and/or system
+    // exit reason for native/FGS kills), shown once with Copy + Share.
+    var crashReport by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(Unit) {
+        crashReport = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            runCatching { CrashCapture.consumePendingReport(context) }.getOrNull()
+        }
+    }
+    crashReport?.let { report ->
+        AlertDialog(
+            onDismissRequest = { crashReport = null },
+            title = { Text(stringResource(R.string.crash_report_title)) },
+            text = {
+                Column {
+                    Text(stringResource(R.string.crash_report_body))
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = report,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                        modifier = Modifier
+                            .heightIn(max = 360.dp)
+                            .verticalScroll(rememberScrollState())
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row {
+                        TextButton(onClick = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE)
+                                as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("crash", report))
+                            vm.emitSnackbar(context.getString(R.string.crash_copied))
+                        }) { Text(stringResource(R.string.crash_copy)) }
+                        TextButton(onClick = {
+                            val send = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_SUBJECT, "AetherMesh crash report")
+                                putExtra(Intent.EXTRA_TEXT, report)
+                            }
+                            runCatching {
+                                context.startActivity(Intent.createChooser(send, null))
+                            }
+                        }) { Text(stringResource(R.string.crash_share)) }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { crashReport = null }) {
+                    Text(stringResource(R.string.crash_close))
+                }
+            }
+        )
+    }
+
     UpdateDialog(
         state = updateState,
         onDownload = { vm.downloadAndInstallUpdate(it) },
@@ -266,6 +327,7 @@ private fun AetherMeshRoot(
     val totalChatBadge = remember(allChats, pendingIncomingRequests) {
         allChats.sumOf { it.unreadCount } + pendingIncomingRequests.size
     }
+    val callEglContext by vm.callEglContext.collectAsStateWithLifecycle()
     val localVideoTrack by vm.localVideoTrack.collectAsStateWithLifecycle()
     val remoteVideoTrack by vm.remoteVideoTrack.collectAsStateWithLifecycle()
 
@@ -290,7 +352,7 @@ private fun AetherMeshRoot(
                 localNodeId = identity?.nodeId ?: "local-node",
                 torParanoidMode = settings.torParanoidMode,
                 micAmplitude = micAmplitude,
-                eglContext = vm.callEglContext,
+                eglContext = callEglContext,
                 localVideoTrack = localVideoTrack,
                 remoteVideoTrack = remoteVideoTrack,
                 sasEmojis = vm.sasEmojisFor(callOverlay.peerNodeId),
@@ -304,6 +366,7 @@ private fun AetherMeshRoot(
                     vm.activateScreenShareWithProjection(code, data, callOverlay.peerName)
                 },
                 onStopScreenShare = vm::stopScreenShare,
+                onDisposeCallEngine = vm::disposeCallEngine,
                 onEndCall = vm::endCall
             )
         } else if (activeInvite != null) {

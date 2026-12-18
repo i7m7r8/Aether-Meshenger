@@ -65,8 +65,7 @@ class AetherMediaService : Service() {
         when (intent?.action) {
             ACTION_STOP_ALL -> {
                 resetSession()
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                promoteThenStop()
                 return START_NOT_STICKY
             }
             ACTION_START_CALL -> {
@@ -92,9 +91,7 @@ class AetherMediaService : Service() {
                     if (!inCall && !screenSharing) {
                         // Started via startForegroundService: must still call
                         // startForeground promptly or the system crashes us.
-                        promoteToForeground()
-                        stopForeground(STOP_FOREGROUND_REMOVE)
-                        stopSelf()
+                        promoteThenStop()
                     }
                     return START_NOT_STICKY
                 }
@@ -102,8 +99,14 @@ class AetherMediaService : Service() {
                 inCall = true
                 peerName = intent.getStringExtra(EXTRA_PEER_NAME) ?: peerName
                 if (callStartedAtMs == 0L) callStartedAtMs = System.currentTimeMillis()
-                promoteToForeground()
+                val promotedMask = promoteToForeground()
                 publishSessionState()
+                // Only NOW may the caller consume the single-use
+                // MediaProjection consent token: capture must not start
+                // until the mediaProjection FGS type is actually held.
+                val ready = promotedMask and
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION != 0
+                notifyScreenSharePromoted(ready)
             }
             ACTION_STOP_SCREEN_SHARE -> {
                 screenSharing = false
@@ -113,8 +116,7 @@ class AetherMediaService : Service() {
                     publishSessionState()
                 } else {
                     resetSession()
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
+                    promoteThenStop()
                 }
             }
             else -> {
@@ -124,9 +126,7 @@ class AetherMediaService : Service() {
                     promoteToForeground()
                     publishSessionState()
                 } else {
-                    promoteToForeground()
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
+                    promoteThenStop()
                 }
             }
         }
@@ -134,19 +134,40 @@ class AetherMediaService : Service() {
     }
 
     /**
-     * Calls startForeground with the union of FGS types the session needs,
-     * filtered by granted permissions. Falls back to smaller masks if the
-     * system rejects a type (e.g. permission revoked between check and call),
-     * because failing to call startForeground after startForegroundService
-     * crashes the app.
+     * Promote-then-stop: stopSelf() without a successful startForeground()
+     * after startForegroundService() is exactly what triggers
+     * ForegroundServiceDidNotStartInTimeException (process kill). If even
+     * the phoneCall-only fallback fails we stay alive (a later start
+     * command can still promote) rather than guaranteeing the kill.
      */
-    private fun promoteToForeground() {
+    private fun promoteThenStop() {
+        if (promoteToForeground() != 0) {
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            stopSelf()
+        } else {
+            Log.e(TAG, "Promotion failed; not calling stopSelf (would guarantee FGS kill)")
+        }
+    }
+
+    /**
+     * Calls startForeground with phoneCall as the ALWAYS-present base
+     * type (MANAGE_OWN_CALLS + FOREGROUND_SERVICE_PHONE_CALL), unioned
+     * with microphone/camera/mediaProjection as the session needs and
+     * permissions allow. The mask is never 0 and the two-arg overload
+     * (which on API 34+ claims every manifest type, prerequisites rarely
+     * all met) is never used on API 29+. Returns the mask actually
+     * promoted with, or 0 if every attempt failed (caller must then NOT
+     * stopSelf — see [promoteThenStop]).
+     */
+    private fun promoteToForeground(): Int {
         val notification = buildNotification()
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-            runCatching { startForeground(NOTIFICATION_ID, notification) }
-            return
+            return if (runCatching { startForeground(NOTIFICATION_ID, notification) }.isSuccess) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
+            } else 0
         }
-        var mask = 0
+        val phoneCall = ServiceInfo.FOREGROUND_SERVICE_TYPE_PHONE_CALL
+        var mask = phoneCall
         if (screenSharing) {
             mask = mask or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
         }
@@ -158,32 +179,36 @@ class AetherMediaService : Service() {
                 mask = mask or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
             }
         }
-        // Try the full mask first, then progressively drop types. The last
-        // resort is the two-arg call (manifest-declared types).
-        // On API 34+ the two-arg startForeground claims all manifest
-        // types (mediaProjection|camera|microphone) whose prerequisites
-        // are rarely all met; it can never succeed here and only masks
-        // the real error. Callers must not start this service when the
-        // computed mask would be 0.
+        // Ladder: full mask, then drop camera/mic (permission revoked
+        // mid-flight), then phoneCall (+mediaProjection if sharing),
+        // finally phoneCall only. Never 0, never two-arg.
         val attempts = listOf(
             mask,
-            mask and ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION.inv(),
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION.takeIf { screenSharing } ?: 0,
-            if (Build.VERSION.SDK_INT >= 34) -1 else 0
-        ).filter { it >= 0 }.distinct()
+            mask and ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA.inv() and
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE.inv(),
+            if (screenSharing) {
+                phoneCall or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            } else phoneCall,
+            phoneCall
+        ).distinct()
         for (typeMask in attempts) {
             try {
-                if (typeMask != 0) {
-                    startForeground(NOTIFICATION_ID, notification, typeMask)
-                } else {
-                    startForeground(NOTIFICATION_ID, notification)
-                }
-                return
+                startForeground(NOTIFICATION_ID, notification, typeMask)
+                return typeMask
             } catch (e: Exception) {
                 Log.w(TAG, "startForeground typeMask=$typeMask failed: ${e.message}")
             }
         }
-        Log.e(TAG, "Could not promote to foreground; stopping service")
+        Log.e(TAG, "Could not promote to foreground with any mask (incl. phoneCall-only)")
+        return 0
+    }
+
+    @Suppress("NewApi")
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        // Android 15+ FGS time budget: stop cleanly before force-stop.
+        Log.w(TAG, "FGS timeout (startId=$startId type=$fgsType); stopping media service")
+        resetSession()
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         stopSelf()
     }
 
@@ -242,6 +267,7 @@ class AetherMediaService : Service() {
     }
 
     override fun onDestroy() {
+        onScreenSharePromoted = null
         resetSession()
         super.onDestroy()
     }
@@ -264,6 +290,22 @@ class AetherMediaService : Service() {
          * [WebRtcCallEngine.startScreenShare].
          */
         const val EXTRA_RESULT_DATA = "extra_result_data"
+
+        /**
+         * One-shot screen-share promotion callback, set by the caller
+         * BEFORE startForegroundService(ACTION_START_SCREEN_SHARE) and
+         * invoked (then cleared) once promotion is confirmed or has
+         * failed. The caller must not consume the MediaProjection
+         * consent token until this fires with true.
+         */
+        @Volatile
+        var onScreenSharePromoted: ((Boolean) -> Unit)? = null
+
+        private fun notifyScreenSharePromoted(ready: Boolean) {
+            val cb = onScreenSharePromoted
+            onScreenSharePromoted = null
+            if (cb != null) runCatching { cb(ready) }
+        }
 
         private val _sessionState = MutableStateFlow(ActiveMediaSessionState())
         val sessionState: StateFlow<ActiveMediaSessionState> = _sessionState.asStateFlow()

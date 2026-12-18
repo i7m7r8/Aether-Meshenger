@@ -48,6 +48,7 @@ import com.example.tor.TorDaemonState
 import com.example.vpn.AetherMeshVpnService
 import com.example.vpn.MeshAddressing
 import com.example.vpn.MeshPeerRoute
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -107,7 +108,15 @@ class AetherRepository(
     val p2pEngine: P2pNetworkEngine,
     val torManager: EmbeddedTorManager
 ) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // Backstop handler: no repository coroutine may crash the process.
+    private val scopeExceptionHandler = CoroutineExceptionHandler { _, t ->
+        if (t !is kotlinx.coroutines.CancellationException) {
+            android.util.Log.e("AetherRepo", "Repository coroutine failed", t)
+        }
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + scopeExceptionHandler)
+    /** Consecutive "too far ahead" decrypt failures per peer (sessionMutex-guarded). */
+    private val decryptTooFarFailures = mutableMapOf<String, Int>()
     private val sessionMutex = Mutex()
 
     val identityFlow: Flow<LocalIdentityEntity?> = db.identityDao().observeIdentity()
@@ -498,6 +507,23 @@ class AetherRepository(
     }
 
     /**
+     * Encrypt [payload] exactly once, advancing the ratchet exactly once.
+     * Callers that retry delivery MUST resend this same envelope: each
+     * re-encryption burns a ratchet counter, and a peer that was offline
+     * through >MAX_SKIP (256) burned counters can never decrypt again
+     * ("Message too far ahead") — the session is bricked.
+     */
+    private suspend fun encryptSecureEnvelope(peer: PeerEntity, payload: JSONObject): String? {
+        val keys = PeerPublicKeys.decode(peer.publicBundle) ?: return null
+        return sessionMutex.withLock {
+            val mgr = sessionManager ?: return@withLock null
+            val env = mgr.encrypt(peer.nodeId, keys, payload.toString().toByteArray(Charsets.UTF_8))
+            persistSession(peer.nodeId)
+            env
+        }
+    }
+
+    /**
      * Encrypt [payload] for [peer] and deliver; on failure persist the exact
      * envelope in the outbox (retry resends the same envelope, receiver
      * dedups by envelope hash). Returns true on transport ACK.
@@ -525,12 +551,7 @@ class AetherRepository(
             )
             return false
         }
-        val envelope = sessionMutex.withLock {
-            val mgr = sessionManager ?: return false
-            val env = mgr.encrypt(peer.nodeId, keys, payload.toString().toByteArray(Charsets.UTF_8))
-            persistSession(peer.nodeId)
-            env
-        }
+        val envelope = encryptSecureEnvelope(peer, payload) ?: return false
         return deliverEnvelope(peer, envelope, messageId, queueOnFailure = queueOnFailure)
     }
 
@@ -816,14 +837,54 @@ class AetherRepository(
         if (peer != null && peer.publicBundle.isNotBlank() && peer.publicBundle != event.senderPublicBundle) {
             return // key mismatch for known contact: drop, never overwrite
         }
-        val plaintext = sessionMutex.withLock {
-            val mgr = sessionManager ?: return
-            val bytes = runCatching {
+        var reinitiateSession = false
+        val plaintext: ByteArray? = sessionMutex.withLock {
+            val mgr = sessionManager ?: return@withLock null
+            val result = runCatching {
                 mgr.decrypt(event.senderNodeId, keys, event.envelopeBase64)
-            }.getOrNull() ?: return
+            }
+            val bytes = result.getOrElse { e ->
+                // Session-brick recovery: repeated "too far ahead" means
+                // the sender burned >MAX_SKIP counters we never received;
+                // this session can never decrypt again. A single failure
+                // must NOT reset an established session (could be one
+                // stray/replayed envelope), so require a threshold.
+                if (e.message?.contains("too far ahead") == true) {
+                    val failures = (decryptTooFarFailures[event.senderNodeId] ?: 0) + 1
+                    decryptTooFarFailures[event.senderNodeId] = failures
+                    android.util.Log.w(
+                        "AetherRepo",
+                        "Decrypt too-far-ahead #$failures from ${event.senderNodeId.take(8)}"
+                    )
+                    if (failures >= DECRYPT_TOO_FAR_RESET_THRESHOLD) {
+                        decryptTooFarFailures.remove(event.senderNodeId)
+                        mgr.resetSession(event.senderNodeId)
+                        db.ratchetSessionDao().deleteSession(event.senderNodeId)
+                        reinitiateSession = true
+                        android.util.Log.w(
+                            "AetherRepo",
+                            "Reset bricked session with ${event.senderNodeId.take(8)}; re-initiating"
+                        )
+                    }
+                }
+                return@withLock null
+            }
+            decryptTooFarFailures.remove(event.senderNodeId)
             persistSession(event.senderNodeId)
             bytes
         }
+        if (reinitiateSession && peer != null) {
+            // Fresh initiation envelope: peer adopts it as responder and
+            // the unknown "session_reset" kind is ignored after decrypt.
+            scope.launch {
+                runCatching {
+                    sendSecurePayload(peer, JSONObject().put("kind", "session_reset"))
+                }.onFailure {
+                    android.util.Log.w("AetherRepo", "Session re-initiation failed: ${it.message}")
+                }
+            }
+        }
+        if (plaintext == null) return
         val payload = runCatching { JSONObject(String(plaintext, Charsets.UTF_8)) }.getOrNull() ?: return
         val senderPeer = peer ?: upsertPeerFromContact(
             event.senderNodeId, "Peer ${event.senderNodeId.take(6)}",
@@ -1702,13 +1763,18 @@ class AetherRepository(
         // with backoff, refreshing NAT/DHT routes between attempts — this
         // is what made mobile-data calls fail at the initial check while
         // manual "refresh network" fixed them.
+        // Encrypt ONCE, resend the SAME envelope on every retry. The old
+        // loop re-encrypted per attempt, burning 3 ratchet counters per
+        // call signal; offline-call retries could burn >256 counters and
+        // permanently brick the session (MAX_SKIP on the receiver).
+        val envelope = encryptSecureEnvelope(peer, payload) ?: return
         var attempt = 0
         while (attempt < CALL_SIGNAL_ATTEMPTS) {
             val freshPeer = db.peerDao().getPeer(peerNodeId) ?: peer
-            if (sendSecurePayload(freshPeer, payload, queueOnFailure = false)) return
+            if (deliverEnvelope(freshPeer, envelope, messageId = null, queueOnFailure = false)) return
             attempt++
             if (attempt < CALL_SIGNAL_ATTEMPTS) {
-                p2pEngine.refreshGlobalNat()
+                runCatching { p2pEngine.refreshGlobalNat() }
                 delay(ReconnectPolicy.backoffMs(attempt, peerNodeId.hashCode()))
             }
         }
@@ -1866,6 +1932,7 @@ class AetherRepository(
 
     companion object {
         private const val CALL_SIGNAL_ATTEMPTS = 3
+        private const val DECRYPT_TOO_FAR_RESET_THRESHOLD = 3
         private const val KEYSTORE_ALIAS = "aethermesh_identity_wrap"
         private const val INLINE_MEDIA_MAX_BYTES = 1_500_000
     }

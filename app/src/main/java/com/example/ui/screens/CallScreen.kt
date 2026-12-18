@@ -52,6 +52,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -118,9 +119,20 @@ fun CallScreen(
     onToggleVideo: () -> Unit,
     onScreenShareGranted: (Int, Intent) -> Unit,
     onStopScreenShare: () -> Unit = {},
+    /** Called when this screen leaves composition: renderers have
+     *  removed their sinks, so the engine/EGL may now be disposed. */
+    onDisposeCallEngine: () -> Unit = {},
     onEndCall: () -> Unit
 ) {
     BackHandler(onBack = onEndCall)
+
+    // Engine disposal is deferred until here: disposing engine/EGL/tracks
+    // while a SurfaceViewRenderer is still attached with a sink can abort
+    // natively. Child renderer effects dispose before this parent effect,
+    // so sinks are removed and renderers released first.
+    DisposableEffect(Unit) {
+        onDispose { runCatching { onDisposeCallEngine() } }
+    }
 
     val context = LocalContext.current
     var elapsedSec by remember { mutableLongStateOf(0L) }
@@ -421,27 +433,37 @@ private fun VideoTrackRenderer(
         return
     }
     val context = LocalContext.current
-    val renderer = remember(eglContext) {
-        SurfaceViewRenderer(context).apply {
-            runCatching {
-                init(eglContext, null)
-                setEnableHardwareScaler(true)
-                setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
-                setZOrderMediaOverlay(zOrderMediaOverlay)
+    // key(track, eglContext): a track or EGL change builds a fresh
+    // renderer; the old one's single DisposableEffect removes its sink
+    // BEFORE releasing it (never release-then-remove, never addSink to
+    // a released renderer).
+    key(track, eglContext) {
+        val (renderer, initOk) = remember(eglContext) {
+            var ok = false
+            val view = SurfaceViewRenderer(context).apply {
+                runCatching {
+                    init(eglContext, null)
+                    setEnableHardwareScaler(true)
+                    setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
+                    setZOrderMediaOverlay(zOrderMediaOverlay)
+                    ok = true
+                }
+            }
+            view to ok
+        }
+        AndroidView(
+            factory = { renderer },
+            update = { view -> view.setMirror(mirror) },
+            modifier = modifier
+        )
+        DisposableEffect(track, renderer) {
+            // Never addSink to a renderer whose init failed.
+            if (initOk) runCatching { track.addSink(renderer) }
+            onDispose {
+                runCatching { track.removeSink(renderer) }
+                runCatching { renderer.release() }
             }
         }
-    }
-    AndroidView(
-        factory = { renderer },
-        update = { view -> view.setMirror(mirror) },
-        modifier = modifier
-    )
-    DisposableEffect(track, renderer) {
-        runCatching { track.addSink(renderer) }
-        onDispose { runCatching { track.removeSink(renderer) } }
-    }
-    DisposableEffect(renderer) {
-        onDispose { runCatching { renderer.release() } }
     }
 }
 

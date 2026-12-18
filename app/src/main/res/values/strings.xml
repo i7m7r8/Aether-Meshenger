@@ -263,4 +263,10 @@
     <string name="update_up_to_date">You are on the latest version.</string>
     <string name="update_failed_title">Update failed</string>
     <string name="update_checking">Checking for updates…</string>
+    <string name="crash_report_title">The app crashed last time</string>
+    <string name="crash_report_body">Details below help fix it. Copy or share them with the developer.</string>
+    <string name="crash_copy">Copy</string>
+    <string name="crash_share">Share</string>
+    <string name="crash_close">Close</string>
+    <string name="crash_copied">Crash details copied</string>
 </resources>

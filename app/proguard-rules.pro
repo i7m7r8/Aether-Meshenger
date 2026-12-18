@@ -95,3 +95,13 @@
 -keepclasseswithmembernames,includedescriptorclasses,allowaccessmodification class ** {
     native <methods>;
 }
+
+# Diagnosability (v1.1.2): keep app media classes and every WebRTC
+# observer/sink implementation unrenamed, so a crash stack trace from a
+# release build names the real class/method instead of an obfuscated one.
+# R8 shrinking/optimization stays ON; this only pins names in this slice.
+-keep class com.example.media.** { *; }
+-keep class ** implements org.webrtc.PeerConnection$Observer { *; }
+-keep class ** implements org.webrtc.SdpObserver { *; }
+-keep class ** implements org.webrtc.VideoSink { *; }
+-keep class ** implements org.webrtc.CameraVideoCapturer$CameraEventsHandler { *; }

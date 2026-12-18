@@ -49,8 +49,12 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class CallOverlayUiState(
     val isActive: Boolean = false,
@@ -87,7 +91,11 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     // loads libjingle_peerconnection_so natively, which must never be able to
     // crash app startup / first frame.
     private var callEngine: WebRtcCallEngine? = null
-    val callEglContext get() = callEngine?.eglContext
+    /** Engine whose call UI is gone but whose disposal waits for the
+     *  CallScreen renderers to uncompose (see disposeCallEngine). */
+    @Volatile private var pendingDisposeEngine: WebRtcCallEngine? = null
+    private val _callEglContext = MutableStateFlow<org.webrtc.EglBase.Context?>(null)
+    val callEglContext: StateFlow<org.webrtc.EglBase.Context?> = _callEglContext.asStateFlow()
     private val _localVideoTrack = MutableStateFlow<org.webrtc.VideoTrack?>(null)
     val localVideoTrack: StateFlow<org.webrtc.VideoTrack?> = _localVideoTrack.asStateFlow()
     private val _remoteVideoTrack = MutableStateFlow<org.webrtc.VideoTrack?>(null)
@@ -96,15 +104,75 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     val isScreenSharing: StateFlow<Boolean> = _isScreenSharing.asStateFlow()
     private var callEngineJobs: List<kotlinx.coroutines.Job> = emptyList()
     private var callWatchdogJob: kotlinx.coroutines.Job? = null
+    private var callSetupJob: kotlinx.coroutines.Job? = null
     @Volatile private var callAnswered: Boolean = false
     @Volatile private var callIsOutgoing: Boolean = false
     @Volatile private var callRestartAttempts: Int = 0
+    @Volatile private var restartInFlight: Boolean = false
+    /** Bumped on every call start/end; listener callbacks tagged with an
+     *  older generation (stale engine) are dropped. */
+    @Volatile private var callGeneration: Int = 0
+
+    /** Backstop: a call-path coroutine failure logs + snackbars, never crashes. */
+    private val callExceptionHandler = CoroutineExceptionHandler { _, t ->
+        if (t !is CancellationException) {
+            android.util.Log.e("AetherCall", "Call coroutine failed", t)
+            _snackbarEvents.tryEmit("Call error: ${t.javaClass.simpleName}: ${t.message}")
+        }
+    }
+
+    private fun launchCall(block: suspend () -> Unit): kotlinx.coroutines.Job =
+        viewModelScope.launch(callExceptionHandler) {
+            try {
+                block()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                android.util.Log.e("AetherCall", "Call task failed", t)
+                _snackbarEvents.tryEmit("Call error: ${t.javaClass.simpleName}: ${t.message}")
+            }
+        }
+
+    /**
+     * Dispose the engine parked by end/abort. Called from CallScreen's
+     * DisposableEffect onDispose (renderers already sink-free) and from a
+     * post-frame fallback timer in case the screen never composed.
+     * Only ever disposes the PENDING engine, never a live call's.
+     */
+    fun disposeCallEngine() {
+        val engine = pendingDisposeEngine ?: return
+        pendingDisposeEngine = null
+        if (callEngine === engine) callEngine = null
+        if (_callEglContext.value === engine.eglContext) _callEglContext.value = null
+        runCatching { engine.dispose() }
+            .onFailure { android.util.Log.w("AetherCall", "Engine dispose failed: ${it.message}") }
+    }
+
+    /** Park [engine] for deferred disposal + schedule the fallback. */
+    private fun parkEngineForDispose(engine: WebRtcCallEngine?) {
+        if (engine == null) return
+        // A previously parked engine's screen is long gone: dispose now.
+        if (pendingDisposeEngine != null && pendingDisposeEngine !== engine) {
+            disposeCallEngine()
+        }
+        pendingDisposeEngine = engine
+        launchCall {
+            delay(600)
+            // Post-frame fallback: if CallScreen uncomposition did not
+            // already dispose it (e.g. setup aborted before composing).
+            if (pendingDisposeEngine === engine) disposeCallEngine()
+        }
+    }
 
     private fun freshCallEngine(): WebRtcCallEngine? {
         callEngineJobs.forEach { it.cancel() }
+        disposeCallEngine()
         runCatching { callEngine?.dispose() }
         callEngine = null
-        // Native WebRTC load happens here, on first dial (lazy engine).
+        _callEglContext.value = null
+        // Native WebRTC load happens here, on first dial (lazy engine),
+        // OFF the main thread (callers use Dispatchers.Default) so the
+        // foreground service can promote within its deadline.
         // Any failure — UnsatisfiedLinkError, JNI abort surfaced as Error,
         // EGL/ADM/factory throw — must become a diagnosable call error,
         // never an app crash. Catch Throwable: Errors are not Exceptions.
@@ -118,13 +186,18 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
             return null
         }
         callEngine = engine
+        _callEglContext.value = engine.eglContext
         _localVideoTrack.value = null
         _remoteVideoTrack.value = null
         _isScreenSharing.value = false
         callEngineJobs = listOf(
-            viewModelScope.launch { engine.localVideoTrack.collect { _localVideoTrack.value = it } },
-            viewModelScope.launch { engine.remoteVideoTrack.collect { _remoteVideoTrack.value = it } },
-            viewModelScope.launch {
+            viewModelScope.launch(callExceptionHandler) {
+                engine.localVideoTrack.collect { _localVideoTrack.value = it }
+            },
+            viewModelScope.launch(callExceptionHandler) {
+                engine.remoteVideoTrack.collect { _remoteVideoTrack.value = it }
+            },
+            viewModelScope.launch(callExceptionHandler) {
                 engine.isScreenSharing.collect { sharing ->
                     _isScreenSharing.value = sharing
                     if (!sharing && _callOverlay.value.isScreenShare) {
@@ -233,50 +306,74 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val snackbarEvents: SharedFlow<String> = _snackbarEvents.asSharedFlow()
 
-    private val callListener = object : WebRtcCallEngine.Listener {
-        override fun onLocalIceCandidate(candidateJson: String) {
-            val current = _callOverlay.value
-            if (!current.isActive) return
-            viewModelScope.launch {
-                repo.sendCallPayload(
-                    current.peerNodeId,
-                    org.json.JSONObject()
-                        .put("kind", "call").put("action", "ICE")
-                        .put("callId", current.callId)
-                        .put("candidate", candidateJson)
-                )
-            }
-        }
+    /**
+     * Listener tagged with the call generation + callId that created it.
+     * WebRTC invokes these on native threads; every callback is marshaled
+     * to the main thread (viewModelScope) and dropped if its engine/call
+     * is stale, so a dying engine can never mutate a newer call's state.
+     */
+    private fun makeCallListener(generation: Int, callId: String) =
+        object : WebRtcCallEngine.Listener {
+            private fun isStale(): Boolean =
+                generation != callGeneration || _callOverlay.value.callId != callId
 
-        override fun onConnectionStateChanged(state: String) {
-            val current = _callOverlay.value
-            if (!current.isActive) return
-            _callOverlay.value = current.copy(
-                connectionState = state,
-                isConnected = state.equals("CONNECTED", true) || current.isConnected &&
-                    !state.equals("DISCONNECTED", true) && !state.equals("FAILED", true)
-            )
-            if (state.equals("FAILED", true)) {
-                if (callIsOutgoing && callRestartAttempts < MAX_CALL_RESTARTS) {
-                    restartCallIce(reason = "ICE failed")
-                } else {
-                    _snackbarEvents.tryEmit("Call connection failed (NAT may block direct media; Tor cannot carry calls)")
+            override fun onLocalIceCandidate(candidateJson: String) {
+                launchCall {
+                    if (isStale()) return@launchCall
+                    val current = _callOverlay.value
+                    if (!current.isActive) return@launchCall
+                    repo.sendCallPayload(
+                        current.peerNodeId,
+                        org.json.JSONObject()
+                            .put("kind", "call").put("action", "ICE")
+                            .put("callId", current.callId)
+                            .put("candidate", candidateJson)
+                    )
+                }
+            }
+
+            override fun onConnectionStateChanged(state: String) {
+                launchCall {
+                    if (isStale()) return@launchCall
+                    val current = _callOverlay.value
+                    if (!current.isActive) return@launchCall
+                    if (state.equals("CONNECTED", true)) restartInFlight = false
+                    _callOverlay.value = current.copy(
+                        connectionState = state,
+                        isConnected = state.equals("CONNECTED", true) || current.isConnected &&
+                            !state.equals("DISCONNECTED", true) && !state.equals("FAILED", true)
+                    )
+                    // Single FAILED driver (engine no longer also forwards
+                    // ICE FAILED): restart or surface, exactly once.
+                    if (state.equals("FAILED", true)) {
+                        if (callIsOutgoing && callRestartAttempts < MAX_CALL_RESTARTS) {
+                            restartCallIce(reason = "ICE failed")
+                        } else {
+                            _snackbarEvents.tryEmit(
+                                "Call connection failed (NAT may block direct media; Tor cannot carry calls)"
+                            )
+                        }
+                    }
+                }
+            }
+
+            override fun onError(message: String) {
+                launchCall {
+                    if (!isStale()) _snackbarEvents.tryEmit(message)
+                }
+            }
+
+            override fun onIceDiagnostics(summary: String) {
+                if (!com.example.BuildConfig.DEBUG) return
+                launchCall {
+                    if (isStale()) return@launchCall
+                    val current = _callOverlay.value
+                    if (current.isActive) {
+                        _callOverlay.value = current.copy(iceDiagnostics = summary)
+                    }
                 }
             }
         }
-
-        override fun onError(message: String) {
-            _snackbarEvents.tryEmit(message)
-        }
-
-        override fun onIceDiagnostics(summary: String) {
-            if (!com.example.BuildConfig.DEBUG) return
-            val current = _callOverlay.value
-            if (current.isActive) {
-                _callOverlay.value = current.copy(iceDiagnostics = summary)
-            }
-        }
-    }
 
     init {
         // Auto update check on launch (throttled to 6h inside the manager)
@@ -298,8 +395,9 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
                 repo.clearIncomingCallState()
             }
         }
-        viewModelScope.launch {
+        viewModelScope.launch(callExceptionHandler) {
             repo.remoteCallSignals.collect { signal ->
+              try {
                 val current = _callOverlay.value
                 when (signal) {
                     is RemoteCallSignal.Accepted -> {
@@ -310,13 +408,14 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
                     is RemoteCallSignal.Answer -> {
                         if (current.isActive && current.peerNodeId == signal.peerNodeId) {
                             callAnswered = true
-                            callEngine?.setRemoteAnswer(signal.sdp)
+                            runCatching { callEngine?.setRemoteAnswer(signal.sdp) }
+                                .onFailure { android.util.Log.w("AetherCall", "setRemoteAnswer failed: ${it.message}") }
                             _callOverlay.value = current.copy(isConnected = true)
                         }
                     }
                     is RemoteCallSignal.Ice -> {
                         if (current.isActive && current.peerNodeId == signal.peerNodeId) {
-                            callEngine?.addRemoteIceCandidate(signal.candidateJson)
+                            runCatching { callEngine?.addRemoteIceCandidate(signal.candidateJson) }
                         }
                     }
                     is RemoteCallSignal.Offer -> {
@@ -326,8 +425,9 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
                         if (current.isActive && current.peerNodeId == signal.peerNodeId &&
                             signal.callId == current.callId
                         ) {
+                            runCatching {
                             callEngine?.handleRestartOffer(signal.sdp) { sdp ->
-                                viewModelScope.launch {
+                                launchCall {
                                     repo.sendCallPayload(
                                         signal.peerNodeId,
                                         org.json.JSONObject()
@@ -337,6 +437,9 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
                                             .put("sdp", sdp)
                                     )
                                 }
+                            }
+                            }.onFailure {
+                                android.util.Log.w("AetherCall", "handleRestartOffer failed: ${it.message}")
                             }
                             _callOverlay.value = current.copy(connectionState = "Reconnecting...")
                         }
@@ -348,12 +451,18 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     }
                 }
+              } catch (e: CancellationException) {
+                throw e
+              } catch (t: Throwable) {
+                // One bad signal must not kill the collector (or the app).
+                android.util.Log.e("AetherCall", "Remote call signal handling failed", t)
+              }
             }
         }
     }
 
     init {
-        viewModelScope.launch {
+        viewModelScope.launch(callExceptionHandler) {
             repo.networkChanged.collect {
                 val current = _callOverlay.value
                 if (current.isActive && callIsOutgoing &&
@@ -372,22 +481,50 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
      * needing a manual "refresh network" + redial.
      */
     private fun restartCallIce(reason: String) {
-        val current = _callOverlay.value
-        if (!current.isActive || current.peerNodeId.isBlank()) return
-        callRestartAttempts++
-        _callOverlay.value = current.copy(connectionState = "Reconnecting...")
-        repo.prepareCallRoute(current.peerNodeId)
-        callEngine?.createRestartOffer { sdp ->
-            viewModelScope.launch {
-                repo.sendCallPayload(
-                    current.peerNodeId,
-                    org.json.JSONObject()
-                        .put("kind", "call").put("action", "OFFER")
-                        .put("callId", current.callId).put("isVideo", current.isVideo)
-                        .put("restart", true)
-                        .put("sdp", sdp)
-                )
+        // Guarded + de-duplicated: callable from WebRTC callback threads,
+        // the watchdog, and network-change; overlapping restarts raced
+        // createOffer on the same PeerConnection.
+        runCatching {
+            val current = _callOverlay.value
+            if (!current.isActive || current.peerNodeId.isBlank()) return
+            if (restartInFlight) {
+                android.util.Log.i("AetherCall", "ICE restart already in flight ($reason); skipping")
+                return
             }
+            restartInFlight = true
+            callRestartAttempts++
+            _callOverlay.value = current.copy(connectionState = "Reconnecting...")
+            runCatching { repo.prepareCallRoute(current.peerNodeId) }
+                .onFailure { android.util.Log.w("AetherCall", "prepareCallRoute failed: ${it.message}") }
+            val engine = callEngine
+            if (engine == null) {
+                restartInFlight = false
+                return
+            }
+            engine.createRestartOffer(
+                onSdp = { sdp ->
+                    restartInFlight = false
+                    launchCall {
+                        repo.sendCallPayload(
+                            current.peerNodeId,
+                            org.json.JSONObject()
+                                .put("kind", "call").put("action", "OFFER")
+                                .put("callId", current.callId).put("isVideo", current.isVideo)
+                                .put("restart", true)
+                                .put("sdp", sdp)
+                        )
+                    }
+                },
+                onFailure = { restartInFlight = false }
+            )
+            // Safety: never leave the guard latched if native never replies.
+            launchCall {
+                delay(RESTART_GUARD_TIMEOUT_MS)
+                restartInFlight = false
+            }
+        }.onFailure {
+            restartInFlight = false
+            android.util.Log.e("AetherCall", "restartCallIce failed ($reason)", it)
         }
     }
 
@@ -772,6 +909,15 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     // Calls: WebRTC media, signaling inside the ratchet channel.
+    //
+    // Threading rule (v1.1.2): engine creation + createOffer/createAnswer
+    // run OFF the main thread. Previously they ran synchronously after
+    // startForegroundService(), blocking the looper that must deliver
+    // AetherMediaService.onStartCommand — the ~5s FGS promotion deadline
+    // could expire behind our own native init and the system killed the
+    // process (ForegroundServiceDidNotStartInTimeException). Now: set
+    // overlay (starting state) -> start FGS -> launch setup on
+    // Dispatchers.Default; the looper stays free to promote the FGS.
     fun startCall(chat: ChatEntity, isVideo: Boolean, isScreenShare: Boolean = false) {
         if (_callOverlay.value.isActive) return
         val peerNodeId = chat.peerNodeId
@@ -780,6 +926,8 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         val callId = java.util.UUID.randomUUID().toString()
+        val generation = ++callGeneration
+        restartInFlight = false
         _callOverlay.value = CallOverlayUiState(
             isActive = true,
             isConnected = false,
@@ -794,46 +942,68 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
             callId = callId,
             connectionState = "Calling..."
         )
-        CallNotificationManager.showOutgoingCall(app, peerNodeId, chat.title, isVideo)
+        runCatching {
+            CallNotificationManager.showOutgoingCall(app, peerNodeId, chat.title, isVideo)
+        }.onFailure { android.util.Log.w("AetherCall", "showOutgoingCall failed: ${it.message}") }
         syncCallServiceIfPermitted()
         callAnswered = false
         callIsOutgoing = true
         callRestartAttempts = 0
-        // Fresh STUN/DHT routes + synchronized hole-punch before the first
-        // offer: on mobile data the cached endpoint is often stale, which
-        // is exactly where the initial call check used to fail.
-        repo.prepareCallRoute(peerNodeId)
-        val engine = freshCallEngine() ?: run {
-            abortCallSetup()
-            return
-        }
-        engine.setSpeakerphone(isVideo)
-        runCatching {
-            engine.createOffer(isVideo, callListener) { sdp ->
-            viewModelScope.launch {
-                repo.sendCallPayload(
-                    peerNodeId,
-                    org.json.JSONObject()
-                        .put("kind", "call").put("action", "OFFER")
-                        .put("callId", callId).put("isVideo", isVideo)
-                        .put("sdp", sdp)
-                )
+        callSetupJob = launchCall {
+            val engine = withContext(Dispatchers.Default) {
+                // Fresh STUN/DHT routes + synchronized hole-punch before
+                // the first offer (mobile-data stale-endpoint fix).
+                runCatching { repo.prepareCallRoute(peerNodeId) }
+                    .onFailure {
+                        android.util.Log.w("AetherCall", "prepareCallRoute failed: ${it.message}")
+                    }
+                val created = freshCallEngine() ?: return@withContext null
+                runCatching { created.setSpeakerphone(isVideo) }
+                val offerResult = runCatching {
+                    created.createOffer(isVideo, makeCallListener(generation, callId)) { sdp ->
+                        launchCall {
+                            repo.sendCallPayload(
+                                peerNodeId,
+                                org.json.JSONObject()
+                                    .put("kind", "call").put("action", "OFFER")
+                                    .put("callId", callId).put("isVideo", isVideo)
+                                    .put("sdp", sdp)
+                            )
+                        }
+                    }
+                }
+                if (offerResult.isFailure) {
+                    android.util.Log.e("AetherCall", "createOffer failed", offerResult.exceptionOrNull())
+                }
+                if (offerResult.isFailure) null else created
             }
+            // Stale check: user hung up / a newer call superseded us while
+            // native init ran on Default (not cancellable mid-init).
+            if (generation != callGeneration || _callOverlay.value.callId != callId ||
+                !_callOverlay.value.isActive
+            ) {
+                if (engine != null && callEngine === engine) {
+                    callEngine = null
+                    parkEngineForDispose(engine)
+                }
+                return@launchCall
             }
-        }.onFailure { t ->
-            android.util.Log.e("AetherCall", "createOffer failed", t)
-            _snackbarEvents.tryEmit("Call failed to start: ${t.message}")
-            abortCallSetup()
-            return
+            if (engine == null) {
+                _snackbarEvents.tryEmit("Call failed to start")
+                abortCallSetup()
+                return@launchCall
+            }
+            if (isScreenShare) {
+                _snackbarEvents.tryEmit("Tap screen share in the call to start sharing")
+            }
+            startCallWatchdog(callId)
         }
-        if (isScreenShare) {
-            _snackbarEvents.tryEmit("Tap screen share in the call to start sharing")
-        }
-        startCallWatchdog(callId)
     }
 
     /** Tears down call UI/notification/FGS after a setup failure. */
     private fun abortCallSetup() {
+        callGeneration++
+        restartInFlight = false
         callWatchdogJob?.cancel()
         callWatchdogJob = null
         _callOverlay.value = CallOverlayUiState(isActive = false)
@@ -841,8 +1011,10 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
         _remoteVideoTrack.value = null
         val engine = callEngine
         callEngine = null
-        runCatching { engine?.dispose() }
-        CallNotificationManager.dismissAll(app)
+        // Deferred: CallScreen renderers uncompose first (fallback timer
+        // in parkEngineForDispose covers the never-composed case).
+        parkEngineForDispose(engine)
+        runCatching { CallNotificationManager.dismissAll(app) }
         runCatching { app.stopService(Intent(app, AetherMediaService::class.java)) }
     }
 
@@ -852,18 +1024,18 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
      */
     private fun startCallWatchdog(callId: String) {
         callWatchdogJob?.cancel()
-        callWatchdogJob = viewModelScope.launch {
+        callWatchdogJob = launchCall {
             while (true) {
                 delay(CALL_ANSWER_TIMEOUT_MS)
                 val current = _callOverlay.value
-                if (!current.isActive || current.callId != callId) return@launch
-                if (callAnswered && current.isConnected) return@launch
+                if (!current.isActive || current.callId != callId) return@launchCall
+                if (callAnswered && current.isConnected) return@launchCall
                 if (callRestartAttempts >= MAX_CALL_RESTARTS) {
                     _snackbarEvents.tryEmit(
                         "Call did not connect after retries (peer offline or NAT blocks direct media)"
                     )
                     endCallInternal(sendSignal = true, logContent = "Call did not connect")
-                    return@launch
+                    return@launchCall
                 }
                 restartCallIce(reason = "no answer")
             }
@@ -871,8 +1043,11 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun acceptIncomingCall(invite: IncomingCallInvite, asVideo: Boolean = invite.isVideo) {
-        repo.clearIncomingCallState()
+        if (_callOverlay.value.isActive) return
+        runCatching { repo.clearIncomingCallState() }
         val callId = invite.callId.ifBlank { java.util.UUID.randomUUID().toString() }
+        val generation = ++callGeneration
+        restartInFlight = false
         _callOverlay.value = CallOverlayUiState(
             isActive = true,
             isConnected = false,
@@ -887,19 +1062,61 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
             callId = callId,
             connectionState = "Connecting..."
         )
-        CallNotificationManager.showOutgoingCall(app, invite.peerNodeId, invite.peerName, asVideo)
+        runCatching {
+            CallNotificationManager.showOutgoingCall(app, invite.peerNodeId, invite.peerName, asVideo)
+        }.onFailure { android.util.Log.w("AetherCall", "showOutgoingCall failed: ${it.message}") }
         syncCallServiceIfPermitted()
         callAnswered = true
         callIsOutgoing = false
         callRestartAttempts = 0
-        val engine = freshCallEngine() ?: run {
-            abortCallSetup()
-            return
-        }
-        engine.setSpeakerphone(asVideo)
-        val offer = invite.offerSdp
-        if (offer.isNullOrBlank()) {
-            viewModelScope.launch {
+        // Engine init + createAnswer off the main thread, fully guarded:
+        // previously both ran unwrapped on main after startForegroundService.
+        callSetupJob = launchCall {
+            val offer = invite.offerSdp
+            val engine = withContext(Dispatchers.Default) {
+                val created = freshCallEngine() ?: return@withContext null
+                runCatching { created.setSpeakerphone(asVideo) }
+                    .onFailure {
+                        android.util.Log.w("AetherCall", "setSpeakerphone failed: ${it.message}")
+                    }
+                if (!offer.isNullOrBlank()) {
+                    val answerResult = runCatching {
+                        created.createAnswer(offer, asVideo, makeCallListener(generation, callId)) { sdp ->
+                            launchCall {
+                                repo.sendCallPayload(
+                                    invite.peerNodeId,
+                                    org.json.JSONObject()
+                                        .put("kind", "call").put("action", "ANSWER")
+                                        .put("callId", callId).put("isVideo", asVideo)
+                                        .put("sdp", sdp)
+                                )
+                            }
+                        }
+                    }
+                    if (answerResult.isFailure) {
+                        android.util.Log.e(
+                            "AetherCall", "createAnswer failed", answerResult.exceptionOrNull()
+                        )
+                        return@withContext null
+                    }
+                }
+                created
+            }
+            if (generation != callGeneration || _callOverlay.value.callId != callId ||
+                !_callOverlay.value.isActive
+            ) {
+                if (engine != null && callEngine === engine) {
+                    callEngine = null
+                    parkEngineForDispose(engine)
+                }
+                return@launchCall
+            }
+            if (engine == null) {
+                _snackbarEvents.tryEmit("Call failed to start")
+                abortCallSetup()
+                return@launchCall
+            }
+            if (offer.isNullOrBlank()) {
                 repo.sendCallPayload(
                     invite.peerNodeId,
                     org.json.JSONObject()
@@ -907,24 +1124,12 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
                         .put("callId", callId).put("isVideo", asVideo)
                 )
             }
-        } else {
-            engine.createAnswer(offer, asVideo, callListener) { sdp ->
-                viewModelScope.launch {
-                    repo.sendCallPayload(
-                        invite.peerNodeId,
-                        org.json.JSONObject()
-                            .put("kind", "call").put("action", "ANSWER")
-                            .put("callId", callId).put("isVideo", asVideo)
-                            .put("sdp", sdp)
-                    )
-                }
-            }
         }
     }
 
     fun declineIncomingCall(invite: IncomingCallInvite) {
-        repo.clearIncomingCallState()
-        viewModelScope.launch {
+        runCatching { repo.clearIncomingCallState() }
+        launchCall {
             repo.sendCallPayload(
                 invite.peerNodeId,
                 org.json.JSONObject()
@@ -970,7 +1175,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
             }
             CallNotificationManager.ACTION_DECLINE,
             CallNotificationManager.ACTION_HANGUP -> {
-                repo.clearIncomingCallState()
+                runCatching { repo.clearIncomingCallState() }
                 if (_callOverlay.value.isActive) {
                     endCallInternal(sendSignal = true, logContent = null)
                 }
@@ -981,13 +1186,11 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     fun syncCallServiceIfPermitted() {
         val current = _callOverlay.value
         if (!current.isActive) return
-        val hasAudio = ContextCompat.checkSelfPermission(app, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        val hasCamera = ContextCompat.checkSelfPermission(app, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-        // Only start the FGS when it can claim a non-zero type mask.
-        // Camera-granted + mic-denied + audio call would compute mask 0 in
-        // the service, never promote, and the system would kill the
-        // process with ForegroundServiceDidNotStartInTimeException.
-        if (!hasAudio && !(current.isVideo && hasCamera)) return
+        // phoneCall is the FGS base type now, so the service can always
+        // promote (mask never 0) even before mic/camera grants are known;
+        // camera type is only claimed when granted (service-side check).
+        val hasCamera = ContextCompat.checkSelfPermission(app, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
         val intent = Intent(app, AetherMediaService::class.java).apply {
             action = AetherMediaService.ACTION_START_CALL
             putExtra(AetherMediaService.EXTRA_IS_VIDEO, current.isVideo && hasCamera)
@@ -999,33 +1202,72 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
             } else {
                 app.startService(intent)
             }
-        }
+        }.onFailure { android.util.Log.w("AetherCall", "startForegroundService failed: ${it.message}") }
     }
 
     fun activateScreenShareWithProjection(resultCode: Int, dataIntent: Intent, peerName: String) {
-        // MediaProjection FGS must be running before getMediaProjection().
+        // Defer capture until the mediaProjection FGS promotion is
+        // CONFIRMED: the consent token is single-use on Android 14+ and
+        // must not be consumed before the service holds the type.
+        val generation = callGeneration
+        val callId = _callOverlay.value.callId
+        val settled = java.util.concurrent.atomic.AtomicBoolean(false)
+        AetherMediaService.onScreenSharePromoted = { ready ->
+            if (settled.compareAndSet(false, true)) {
+                launchCall {
+                    if (generation != callGeneration || _callOverlay.value.callId != callId ||
+                        !_callOverlay.value.isActive
+                    ) {
+                        return@launchCall // stale: token deliberately unconsumed
+                    }
+                    if (!ready) {
+                        _callOverlay.value = _callOverlay.value.copy(isScreenShare = false)
+                        _snackbarEvents.tryEmit("Screen share could not start (foreground service)")
+                        return@launchCall
+                    }
+                    val started = runCatching {
+                        callEngine?.startScreenShare(resultCode, dataIntent) ?: false
+                    }.getOrDefault(false)
+                    _callOverlay.value = _callOverlay.value.copy(isScreenShare = started)
+                    _snackbarEvents.tryEmit(
+                        if (started) "Screen sharing started" else "Screen share could not start"
+                    )
+                }
+            }
+        }
         val intent = Intent(app, AetherMediaService::class.java).apply {
             action = AetherMediaService.ACTION_START_SCREEN_SHARE
             putExtra(AetherMediaService.EXTRA_RESULT_CODE, resultCode)
             putExtra(AetherMediaService.EXTRA_RESULT_DATA, dataIntent)
             putExtra(AetherMediaService.EXTRA_PEER_NAME, peerName)
         }
-        runCatching {
+        val startedService = runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 app.startForegroundService(intent)
             } else {
                 app.startService(intent)
             }
         }
-        val started = callEngine?.startScreenShare(resultCode, dataIntent) ?: false
-        _callOverlay.value = _callOverlay.value.copy(isScreenShare = started)
-        _snackbarEvents.tryEmit(
-            if (started) "Screen sharing started" else "Screen share could not start"
-        )
+        if (startedService.isFailure) {
+            settled.set(true)
+            AetherMediaService.onScreenSharePromoted = null
+            _snackbarEvents.tryEmit("Screen share could not start")
+            return
+        }
+        // Timeout: if promotion never confirms, do not consume the token.
+        launchCall {
+            delay(SCREEN_SHARE_PROMOTION_TIMEOUT_MS)
+            if (settled.compareAndSet(false, true)) {
+                AetherMediaService.onScreenSharePromoted = null
+                if (generation == callGeneration && _callOverlay.value.isActive) {
+                    _snackbarEvents.tryEmit("Screen share could not start (service timeout)")
+                }
+            }
+        }
     }
 
     fun stopScreenShare() {
-        callEngine?.stopScreenShare()
+        runCatching { callEngine?.stopScreenShare() }
         _callOverlay.value = _callOverlay.value.copy(isScreenShare = false)
         runCatching {
             app.startService(
@@ -1039,26 +1281,26 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     fun toggleCallMute() {
         val muted = !_callOverlay.value.isMuted
         _callOverlay.value = _callOverlay.value.copy(isMuted = muted)
-        callEngine?.setMicEnabled(!muted)
+        runCatching { callEngine?.setMicEnabled(!muted) }
     }
 
     fun toggleCallSpeaker() {
         val speaker = !_callOverlay.value.isSpeakerOn
         _callOverlay.value = _callOverlay.value.copy(isSpeakerOn = speaker)
-        callEngine?.setSpeakerphone(speaker)
+        runCatching { callEngine?.setSpeakerphone(speaker) }
     }
 
     fun toggleCallCamera() {
         _callOverlay.value = _callOverlay.value.copy(
             isFrontCamera = !_callOverlay.value.isFrontCamera
         )
-        callEngine?.switchCamera()
+        runCatching { callEngine?.switchCamera() }
     }
 
     fun toggleCallVideoEnabled() {
         val video = !_callOverlay.value.isVideo
         _callOverlay.value = _callOverlay.value.copy(isVideo = video)
-        callEngine?.setCameraEnabled(video)
+        runCatching { callEngine?.setCameraEnabled(video) }
     }
 
     fun endCall() {
@@ -1072,50 +1314,64 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun endCallInternal(sendSignal: Boolean, logContent: String?) {
+        callGeneration++
+        restartInFlight = false
         callWatchdogJob?.cancel()
         callWatchdogJob = null
         val current = _callOverlay.value
         val chatId = current.chatId
         val peerNodeId = current.peerNodeId
-        // Uncompose call UI/renderers before disposing engine/EGL, and
-        // null the engine so callEglContext never returns a released
-        // context.
+        // Uncompose call UI/renderers BEFORE disposing engine/EGL/tracks:
+        // overlay off + tracks null now; engine parked until CallScreen's
+        // DisposableEffect (or the fallback timer) disposes it.
         _callOverlay.value = CallOverlayUiState(isActive = false)
         _localVideoTrack.value = null
         _remoteVideoTrack.value = null
         val engine = callEngine
         callEngine = null
-        runCatching { engine?.dispose() }
+        parkEngineForDispose(engine)
         _micAmplitude.value = 0f
-        CallNotificationManager.dismissAll(app)
+        runCatching { CallNotificationManager.dismissAll(app) }
         runCatching { app.stopService(Intent(app, AetherMediaService::class.java)) }
-        viewModelScope.launch {
+        launchCall {
             if (sendSignal && peerNodeId.isNotBlank()) {
-                repo.sendCallPayload(
-                    peerNodeId,
-                    org.json.JSONObject()
-                        .put("kind", "call").put("action", "END")
-                        .put("callId", current.callId).put("isVideo", current.isVideo)
-                )
+                runCatching {
+                    repo.sendCallPayload(
+                        peerNodeId,
+                        org.json.JSONObject()
+                            .put("kind", "call").put("action", "END")
+                            .put("callId", current.callId).put("isVideo", current.isVideo)
+                    )
+                }.onFailure {
+                    android.util.Log.w("AetherCall", "END signal failed: ${it.message}")
+                }
             }
             if (chatId != null && logContent != null) {
-                repo.sendMessage(
-                    chatId = chatId,
-                    content = logContent,
-                    messageType = MessageType.CALL_LOG
-                )
+                runCatching {
+                    repo.sendMessage(
+                        chatId = chatId,
+                        content = logContent,
+                        messageType = MessageType.CALL_LOG
+                    )
+                }.onFailure {
+                    android.util.Log.w("AetherCall", "Call-log message failed: ${it.message}")
+                }
             }
         }
     }
 
     override fun onCleared() {
+        disposeCallEngine()
         runCatching { callEngine?.dispose() }
         callEngine = null
+        _callEglContext.value = null
         super.onCleared()
     }
 
     companion object {
         private const val MAX_CALL_RESTARTS = 3
         private const val CALL_ANSWER_TIMEOUT_MS = 15_000L
+        private const val RESTART_GUARD_TIMEOUT_MS = 10_000L
+        private const val SCREEN_SHARE_PROMOTION_TIMEOUT_MS = 4_000L
     }
 }
