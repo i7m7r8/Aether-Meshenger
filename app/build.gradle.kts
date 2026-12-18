@@ -186,19 +186,19 @@ tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
 
 
 
-// CI uploads .../apk/debug/app-debug.apk; with ABI splits the arm64 APK is
-// named app-arm64-v8a-debug.apk, so copy it to the artifact name and print
-// every APK size as a CI annotation.
-val apkDebugDir = layout.buildDirectory.dir("outputs/apk/debug")
-tasks.matching { it.name == "assembleDebug" }.configureEach {
-  doLast {
-    val dir = apkDebugDir.get().asFile
-    val arm64 = java.io.File(dir, "app-arm64-v8a-debug.apk")
-    if (arm64.exists()) {
-      arm64.copyTo(java.io.File(dir, "app-debug.apk"), overwrite = true)
-    }
-    dir.listFiles()?.filter { it.extension == "apk" }?.sortedBy { it.name }?.forEach { apk ->
-      println("::notice::AETHER_APK_SIZE debug/" + apk.name + " = " + apk.length() + " bytes")
+
+// CI uploads .../apk/debug/app-debug.apk; copy the arm64 split there.
+gradle.projectsEvaluated {
+  tasks.named("assembleDebug").configure {
+    doLast {
+      val dir = layout.buildDirectory.dir("outputs/apk/debug").get().asFile
+      val arm64 = java.io.File(dir, "app-arm64-v8a-debug.apk")
+      if (arm64.exists()) {
+        arm64.copyTo(java.io.File(dir, "app-debug.apk"), overwrite = true)
+      }
+      dir.listFiles()?.filter { it.extension == "apk" }?.sortedBy { it.name }?.forEach { apk ->
+        println("::notice::AETHER_APK_SIZE debug/" + apk.name + " = " + apk.length() + " bytes")
+      }
     }
   }
 }
