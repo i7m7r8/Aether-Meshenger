@@ -43,6 +43,9 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import coil.request.CachePolicy
 import coil.request.ImageRequest
+import com.example.discover.StremioAddonClient
+import com.example.discover.StremioManifest
+import com.example.discover.StremioMeta
 import com.example.discover.TmdbApiClient
 import com.example.discover.TmdbTitle
 import kotlinx.coroutines.CancellationException
@@ -125,6 +128,7 @@ fun DiscoverScreen(directRequestsAllowed: Boolean, modifier: Modifier = Modifier
                 )
             }
         }
+        item { StremioAddonSection(directRequestsAllowed = directRequestsAllowed) }
         if (!directRequestsAllowed) {
             item {
                 Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
@@ -320,6 +324,165 @@ private fun TmdbTitleCard(title: TmdbTitle) {
                         overflow = TextOverflow.Ellipsis,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                }
+            }
+        }
+    }
+}
+
+
+@Composable
+private fun StremioAddonSection(directRequestsAllowed: Boolean) {
+    val api = remember { StremioAddonClient() }
+    val scope = rememberCoroutineScope()
+    var manifest by remember { mutableStateOf<StremioManifest?>(null) }
+    var selectedType by remember { mutableStateOf("movie") }
+    var selectedCatalog by remember { mutableStateOf("top") }
+    var search by remember { mutableStateOf("") }
+    var results by remember { mutableStateOf(emptyList<StremioMeta>()) }
+    var catalogLoaded by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var loading by remember { mutableStateOf(false) }
+    var requestJob by remember { mutableStateOf<Job?>(null) }
+
+    LaunchedEffect(directRequestsAllowed) {
+        if (!directRequestsAllowed) {
+            requestJob?.cancel()
+            requestJob = null
+            loading = false
+            manifest = null
+            results = emptyList()
+            catalogLoaded = false
+            error = null
+            search = ""
+        }
+    }
+
+    fun fetchManifest() {
+        if (!directRequestsAllowed || loading) return
+        loading = true
+        error = null
+        manifest = null
+        results = emptyList()
+        catalogLoaded = false
+        requestJob = scope.launch {
+            val thisJob = currentCoroutineContext()[Job]
+            try {
+                val fetched = api.fetchManifest(directRequestsAllowed)
+                if (requestJob === thisJob) {
+                    manifest = fetched
+                    fetched.catalogs.firstOrNull()?.let { selectedType = it.type; selectedCatalog = it.id }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (requestJob === thisJob) error = failure.message ?: "Could not read the addon manifest."
+            } finally {
+                if (requestJob === thisJob) { loading = false; requestJob = null }
+            }
+        }
+    }
+
+    fun fetchCatalog() {
+        val currentManifest = manifest ?: return
+        if (!directRequestsAllowed || loading || search.isBlank()) return
+        loading = true
+        error = null
+        results = emptyList()
+        requestJob = scope.launch {
+            val thisJob = currentCoroutineContext()[Job]
+            try {
+                val fetched = api.fetchCatalog(
+                    manifest = currentManifest,
+                    type = selectedType,
+                    catalogId = selectedCatalog,
+                    search = search,
+                    directRequestsAllowed = directRequestsAllowed
+                )
+                if (requestJob === thisJob) { results = fetched; catalogLoaded = true }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (requestJob === thisJob) error = failure.message ?: "Could not read this addon catalog."
+            } finally {
+                if (requestJob === thisJob) { loading = false; requestJob = null }
+            }
+        }
+    }
+
+    val selected = manifest?.catalogs?.firstOrNull { it.type == selectedType && it.id == selectedCatalog }
+    Card(
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(9.dp)
+        ) {
+            Text("Cinemeta catalog (early support)", style = MaterialTheme.typography.titleMedium)
+            Text(
+                "Loads the fixed official Cinemeta manifest—no TMDB key needed. Search works directly; its unfiltered catalog feed redirects to another hostname, so redirects are blocked and this section is search-only. Cinemeta receives your network address and search. Requests go directly (not through Tor); no custom addon URLs, streams, or full plugin runtime.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = ::fetchManifest, enabled = directRequestsAllowed && !loading) {
+                    Text(if (loading && manifest == null) "Reading…" else "Read Cinemeta manifest")
+                }
+                manifest?.let { Text("${it.name} · v${it.version}", modifier = Modifier.padding(top = 12.dp), style = MaterialTheme.typography.labelMedium) }
+            }
+            manifest?.let { loaded ->
+                if (loaded.catalogs.isEmpty()) {
+                    Text("This addon declares no catalogs.", style = MaterialTheme.typography.bodySmall)
+                } else {
+                    Text("Catalogs: ${loaded.catalogs.joinToString { "${it.type}/${it.id}" }}", style = MaterialTheme.typography.bodySmall)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(
+                            value = selectedType,
+                            onValueChange = { selectedType = it },
+                            modifier = Modifier.weight(1f),
+                            label = { Text("Type") },
+                            singleLine = true,
+                            enabled = directRequestsAllowed && !loading
+                        )
+                        OutlinedTextField(
+                            value = selectedCatalog,
+                            onValueChange = { selectedCatalog = it },
+                            modifier = Modifier.weight(1f),
+                            label = { Text("Catalog ID") },
+                            singleLine = true,
+                            enabled = directRequestsAllowed && !loading
+                        )
+                    }
+                    OutlinedTextField(
+                        value = search,
+                        onValueChange = { search = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text(if (selected?.supportsSearch == true) "Search catalog" else "Catalog search not declared") },
+                        singleLine = true,
+                        enabled = directRequestsAllowed && !loading && selected?.supportsSearch == true
+                    )
+                    OutlinedButton(onClick = ::fetchCatalog, enabled = directRequestsAllowed && !loading && selected?.supportsSearch == true && search.isNotBlank()) {
+                        Text(if (loading) "Searching…" else "Search catalog")
+                    }
+                }
+            }
+            if (loading) CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+            error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+            if (catalogLoaded && !loading && error == null && results.isEmpty()) {
+                Text("This catalog returned no results.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            results.forEach { meta ->
+                Column(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                    Text(meta.title, style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        listOfNotNull(meta.type, meta.year).joinToString(" · "),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (meta.description.isNotBlank()) {
+                        Text(meta.description, style = MaterialTheme.typography.bodySmall, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                    }
                 }
             }
         }
