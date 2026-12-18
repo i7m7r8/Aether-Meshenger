@@ -1139,7 +1139,206 @@ class AetherRepository(
     private suspend fun handleContactEvent(event: IncomingP2pEvent): Boolean {
         return runCatching {
             when (event) {
-                is IncomingP2pEvent.ContactRequestReceived,
+                is IncomingP2pEvent.ContactRequestReceived -> {
+                    val existingPeer = db.peerDao().getPeer(event.senderNodeId)
+                    val keyChanged = existingPeer != null &&
+                        existingPeer.publicBundle.isNotBlank() &&
+                        existingPeer.publicBundle != event.publicBundle
+                    if (keyChanged) {
+                        // Surface, never silent-drop: pending request is
+                        // the user-confirmed path to accept the new key.
+                        _keyChangeWarning.value =
+                            "Key changed for ${existingPeer.displayName}: " +
+                                "review the pending contact request before accepting."
+                        p2pEngine.recordSendDiagnostic(
+                            "KEY_CHANGED peer=${event.senderNodeId.take(8)} surfaced"
+                        )
+                    }
+                    val existingReq = db.contactRequestDao()
+                        .getRequestByPeer(event.senderNodeId)
+                    val now = System.currentTimeMillis()
+                    when {
+                        existingReq?.status == ContactRequestStatus.ACCEPTED &&
+                            existingReq.direction == ContactRequestDirection.INCOMING -> {
+                            // Duplicate after accept: resend ACCEPT.
+                            val peer = existingPeer ?: upsertPeerFromContact(
+                                event.senderNodeId, event.displayName,
+                                event.publicIp ?: event.ipAddress,
+                                if (event.publicPort > 0) event.publicPort else event.port,
+                                event.onionAddress, event.publicBundle
+                            )
+                            scope.launch {
+                                sendContactFrame(peer, "CONTACT_ACCEPT", existingReq.requestId)
+                            }
+                        }
+                        existingReq?.status == ContactRequestStatus.DECLINED &&
+                            existingReq.direction == ContactRequestDirection.INCOMING -> {
+                            val peer = existingPeer ?: upsertPeerFromContact(
+                                event.senderNodeId, event.displayName,
+                                event.publicIp ?: event.ipAddress,
+                                if (event.publicPort > 0) event.publicPort else event.port,
+                                event.onionAddress, event.publicBundle
+                            )
+                            scope.launch {
+                                sendContactFrame(peer, "CONTACT_DECLINE", existingReq.requestId)
+                            }
+                        }
+                        else -> {
+                            val row = ContactRequestEntity(
+                                requestId = event.requestId,
+                                peerNodeId = event.senderNodeId,
+                                displayName = event.displayName,
+                                bio = event.bio,
+                                ipAddress = event.ipAddress,
+                                port = event.port,
+                                publicIp = event.publicIp,
+                                publicPort = event.publicPort,
+                                onionAddress = event.onionAddress,
+                                publicKeyHex = "",
+                                publicBundle = event.publicBundle,
+                                direction = ContactRequestDirection.INCOMING,
+                                status = ContactRequestStatus.PENDING,
+                                listenPort = event.listenPort,
+                                createdAt = existingReq?.createdAt ?: now,
+                                updatedAt = now
+                            )
+                            db.contactRequestDao().upsertRequest(row)
+                            // Unique peerNodeId: merge duplicates away.
+                            db.contactRequestDao()
+                                .deleteOtherRequestsForPeer(event.senderNodeId, event.requestId)
+                            if (event.publicBundle.isNotBlank()) {
+                                knownBundles[event.senderNodeId] = event.publicBundle
+                            }
+                            // Repost on every duplicate PENDING arrival.
+                            CallNotificationManager.showContactRequestNotification(
+                                context, event.requestId, event.senderNodeId,
+                                event.displayName, event.bio
+                            )
+                        }
+                    }
+                    true
+                }
+                is IncomingP2pEvent.ContactRequestAccepted -> {
+                    val existingReq = db.contactRequestDao()
+                        .getRequestByPeer(event.peerNodeId)
+                    // No ACCEPTED downgrade / status semantics.
+                    if (existingReq?.status != ContactRequestStatus.ACCEPTED) {
+                        db.contactRequestDao().updateStatusForPeer(
+                            event.peerNodeId, ContactRequestStatus.ACCEPTED,
+                            System.currentTimeMillis()
+                        )
+                    }
+                    val peer = upsertPeerFromContact(
+                        event.peerNodeId, event.displayName,
+                        event.publicIp ?: event.ipAddress,
+                        when {
+                            EndpointPolicy.isUsableLanIp(event.ipAddress) &&
+                                event.listenPort > 0 -> event.listenPort
+                            event.publicPort > 0 -> event.publicPort
+                            else -> event.port
+                        },
+                        event.onionAddress, event.publicBundle
+                    )
+                    ensureDirectChat(peer)
+                    scope.launch { retryOutbox(forcePeerNodeId = event.peerNodeId) }
+                    true
+                }
+                is IncomingP2pEvent.ContactRequestDeclined -> {
+                    val existingReq = db.contactRequestDao()
+                        .getRequestByPeer(event.peerNodeId)
+                    if (existingReq?.status != ContactRequestStatus.ACCEPTED) {
+                        db.contactRequestDao().updateStatusForPeer(
+                            event.peerNodeId, ContactRequestStatus.DECLINED,
+                            System.currentTimeMillis()
+                        )
+                    }
+                    true
+                }
+                else -> true
+            }
+        }.getOrElse { e ->
+            android.util.Log.w("AetherRepo", "contact persist failed: ${e.message}")
+            false
+        }
+    }
+
+    private suspend fun handleEvent(event: IncomingP2pEvent) {
+        when (event) {
+            is IncomingP2pEvent.PeerDiscovered -> {
+                if (event.publicBundle.isNotBlank()) {
+                    knownBundles[event.nodeId] = event.publicBundle
+                }
+                val existing = db.peerDao().getPeer(event.nodeId)
+                if (existing != null) {
+                    // TCP ephemeral port never persisted; LAN row uses
+                    // listenPort; TCP non-LAN keeps the known pair.
+                    val rowIp = if (event.viaTcp && !event.isLan) {
+                        existing.ipAddress
+                    } else {
+                        event.ipAddress
+                    }
+                    val rowPort = TcpEndpointPolicy.rowPort(
+                        event.ipAddress, event.port, event.listenPort,
+                        event.viaTcp, knownPort = existing.port
+                    )
+                    val endpointChanged = existing.ipAddress != rowIp ||
+                        existing.port != rowPort
+                    val wasOffline = !PresencePolicy.isOnline(
+                        existing.lastSeenAt, System.currentTimeMillis()
+                    )
+                    val now = System.currentTimeMillis()
+                    val lastWrite = lastDiscoveryWriteMs[event.nodeId] ?: 0L
+                    if (endpointChanged || wasOffline || !existing.isOnline ||
+                        now - lastWrite >= 30_000L
+                    ) {
+                        lastDiscoveryWriteMs[event.nodeId] = now
+                        val updated = existing.copy(
+                            displayName = if (existing.displayName.isBlank()) {
+                                event.displayName
+                            } else {
+                                existing.displayName
+                            },
+                            ipAddress = rowIp,
+                            port = rowPort,
+                            onionAddress = event.onionAddress
+                                .takeIf { it.endsWith(".onion") }
+                                ?: existing.onionAddress,
+                            publicBundle = existing.publicBundle
+                                .ifBlank { event.publicBundle },
+                            isOnline = true,
+                            lastSeenAt = now
+                        )
+                        db.peerDao().upsertPeer(updated)
+                        registerPeerCandidate(updated)
+                    }
+                    scope.launch {
+                        val req = db.contactRequestDao().getRequestByPeer(event.nodeId)
+                        if (req != null &&
+                            req.direction == ContactRequestDirection.OUTGOING &&
+                            req.status == ContactRequestStatus.PENDING &&
+                            now - req.updatedAt > 60_000L
+                        ) {
+                            val peer = db.peerDao().getPeer(event.nodeId)
+                            if (peer != null) {
+                                // Fresh requestId on stale resend.
+                                val freshId = UUID.randomUUID().toString()
+                                db.contactRequestDao().upsertRequest(
+                                    req.copy(requestId = freshId, updatedAt = now)
+                                )
+                                db.contactRequestDao()
+                                    .deleteOtherRequestsForPeer(event.nodeId, freshId)
+                                sendContactFrame(peer, "CONTACT_REQ", freshId)
+                            }
+                        }
+                        if (wasOffline || endpointChanged ||
+                            db.outboxDao().getForPeer(event.nodeId).isNotEmpty()
+                        ) {
+                            retryOutbox(forcePeerNodeId = event.nodeId)
+                        }
+                    }
+                }
+            }
+            is IncomingP2pEvent.ContactRequestReceived,
             is IncomingP2pEvent.ContactRequestAccepted,
             is IncomingP2pEvent.ContactRequestDeclined -> {
                 handleContactEvent(event)
