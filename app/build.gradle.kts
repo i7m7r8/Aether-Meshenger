@@ -18,6 +18,17 @@ android {
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
 
+  // Per-ABI APKs: one ABI per install instead of all of them (native libs
+  // from libvlc/webrtc/tor/mlkit dominate size). arm64-v8a is primary.
+  splits {
+    abi {
+      isEnable = true
+      reset()
+      include("arm64-v8a", "armeabi-v7a", "x86_64")
+      isUniversalApk = false
+    }
+  }
+
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
   // and updating Android apps in AI Studio.
   signingConfigs {
@@ -171,4 +182,19 @@ tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
       }
     }
   })
+}
+
+
+// CI uploads .../apk/debug/app-debug.apk; name the arm64 split that way.
+androidComponents {
+  onVariants { variant ->
+    variant.outputs.forEach { output ->
+      val abi = output.filters
+        .firstOrNull { it.filterType == com.android.build.api.variant.FilterConfiguration.FilterType.ABI }
+        ?.identifier
+      if (abi == "arm64-v8a") {
+        output.outputFileName.set("app-${variant.buildType}.apk")
+      }
+    }
+  }
 }
