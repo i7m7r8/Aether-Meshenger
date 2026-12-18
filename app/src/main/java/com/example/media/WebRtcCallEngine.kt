@@ -124,8 +124,10 @@ class WebRtcCallEngine(context: Context) {
     private val appContext: Context = context.applicationContext
     private val lock = Any()
 
-    private val eglBase: EglBase = EglBase.create()
-    val eglContext: EglBase.Context = eglBase.eglBaseContext
+    // Created in init AFTER PeerConnectionFactory.initialize loads the
+    // native library (field initializers would run before it).
+    private val eglBase: EglBase
+    val eglContext: EglBase.Context get() = eglBase.eglBaseContext
 
     private val _localVideoTrack = MutableStateFlow<VideoTrack?>(null)
     val localVideoTrack: StateFlow<VideoTrack?> = _localVideoTrack.asStateFlow()
@@ -169,10 +171,8 @@ class WebRtcCallEngine(context: Context) {
     private var remoteDescriptionSet = false
 
     init {
-        PeerConnectionFactory.initialize(
-            PeerConnectionFactory.InitializationOptions.builder(appContext)
-                .createInitializationOptions()
-        )
+        ensureNativeInitialized(appContext)
+        eglBase = EglBase.create()
         val adm = JavaAudioDeviceModule.builder(appContext)
             .setUseHardwareAcousticEchoCanceler(true)
             .setUseHardwareNoiseSuppressor(true)
@@ -946,5 +946,20 @@ class WebRtcCallEngine(context: Context) {
         const val CAMERA_FPS = 30
         const val SCREEN_FPS = 15
         const val MAX_SCREEN_WIDTH = 1920
+
+        @Volatile private var nativeInitialized = false
+
+        /** Loads libjingle + Android globals exactly once per process. */
+        fun ensureNativeInitialized(context: Context) {
+            if (nativeInitialized) return
+            synchronized(WebRtcCallEngine::class.java) {
+                if (nativeInitialized) return
+                PeerConnectionFactory.initialize(
+                    PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)
+                        .createInitializationOptions()
+                )
+                nativeInitialized = true
+            }
+        }
     }
 }

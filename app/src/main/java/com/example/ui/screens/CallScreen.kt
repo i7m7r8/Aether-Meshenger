@@ -423,10 +423,12 @@ private fun VideoTrackRenderer(
     val context = LocalContext.current
     val renderer = remember(eglContext) {
         SurfaceViewRenderer(context).apply {
-            init(eglContext, null)
-            setEnableHardwareScaler(true)
-            setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
-            setZOrderMediaOverlay(zOrderMediaOverlay)
+            runCatching {
+                init(eglContext, null)
+                setEnableHardwareScaler(true)
+                setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
+                setZOrderMediaOverlay(zOrderMediaOverlay)
+            }
         }
     }
     AndroidView(
@@ -435,7 +437,7 @@ private fun VideoTrackRenderer(
         modifier = modifier
     )
     DisposableEffect(track, renderer) {
-        track.addSink(renderer)
+        runCatching { track.addSink(renderer) }
         onDispose { runCatching { track.removeSink(renderer) } }
     }
     DisposableEffect(renderer) {

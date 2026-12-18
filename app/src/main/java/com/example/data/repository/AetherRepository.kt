@@ -1681,6 +1681,14 @@ class AetherRepository(
     }
 
     suspend fun sendCallPayload(peerNodeId: String?, payload: JSONObject) {
+        // Call signaling must never crash the process: encrypt/session
+        // failures surface as a failed send, not an uncaught exception
+        // in viewModelScope.
+        runCatching { sendCallPayloadInternal(peerNodeId, payload) }
+            .onFailure { android.util.Log.w("AetherCall", "sendCallPayload failed: ${it.message}") }
+    }
+
+    private suspend fun sendCallPayloadInternal(peerNodeId: String?, payload: JSONObject) {
         if (peerNodeId.isNullOrBlank()) return
         val peer = db.peerDao().getPeer(peerNodeId) ?: return
         if (!payload.has("kind")) payload.put("kind", "call")

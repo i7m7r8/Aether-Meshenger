@@ -218,6 +218,37 @@ private fun AetherMeshRoot(
         }
     }
 
+    // Call permission gate: mic/camera must be granted BEFORE engine/FGS
+    // setup. Previously the request happened inside CallScreen after the
+    // offer, which created dead-media first calls and an FGS type-mask-0
+    // process kill (camera granted, mic not, audio call).
+    var pendingCallAction by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val callPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val action = pendingCallAction
+        pendingCallAction = null
+        if (results[Manifest.permission.RECORD_AUDIO] == true) {
+            action?.invoke()
+        } else if (action != null) {
+            vm.emitSnackbar("Microphone permission is required for calls")
+        }
+    }
+    fun gatedCall(isVideo: Boolean, action: () -> Unit) {
+        val needed = buildList {
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                add(Manifest.permission.RECORD_AUDIO)
+            }
+            if (isVideo && ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                add(Manifest.permission.CAMERA)
+            }
+        }
+        if (needed.isEmpty()) action() else {
+            pendingCallAction = action
+            callPermissionLauncher.launch(needed.toTypedArray())
+        }
+    }
+
     LaunchedEffect(Unit) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -280,8 +311,8 @@ private fun AetherMeshRoot(
                 invite = activeInvite,
                 localNodeId = identity?.nodeId ?: "local-node",
                 sasEmojis = vm.sasEmojisFor(activeInvite.peerNodeId),
-                onAcceptAudio = { vm.acceptIncomingCall(activeInvite, asVideo = false) },
-                onAcceptVideo = { vm.acceptIncomingCall(activeInvite, asVideo = true) },
+                onAcceptAudio = { gatedCall(false) { vm.acceptIncomingCall(activeInvite, asVideo = false) } },
+                onAcceptVideo = { gatedCall(true) { vm.acceptIncomingCall(activeInvite, asVideo = true) } },
                 onDecline = { vm.declineIncomingCall(activeInvite) }
             )
         } else if (showQrScanner) {
@@ -313,9 +344,9 @@ private fun AetherMeshRoot(
                 onTogglePin = vm::togglePinMessage,
                 onSetSelfDestruct = { sec -> vm.setSelfDestruct(chat.chatId, sec) },
                 onVerifyBlockchain = { vm.verifyBlockchain(chat.chatId) },
-                onStartVideoCall = { vm.startCall(chat, isVideo = true) },
-                onStartAudioCall = { vm.startCall(chat, isVideo = false) },
-                onStartScreenShare = { vm.startCall(chat, isVideo = false, isScreenShare = true) },
+                onStartVideoCall = { gatedCall(true) { vm.startCall(chat, isVideo = true) } },
+                onStartAudioCall = { gatedCall(false) { vm.startCall(chat, isVideo = false) } },
+                onStartScreenShare = { gatedCall(false) { vm.startCall(chat, isVideo = false, isScreenShare = true) } },
                 peerLastSeenAt = peers.firstOrNull { it.nodeId == chat.peerNodeId }?.lastSeenAt ?: 0L
             )
         } else {
@@ -463,9 +494,9 @@ private fun AetherMeshRoot(
                                                     onTogglePin = vm::togglePinMessage,
                                                     onSetSelfDestruct = { sec -> vm.setSelfDestruct(chat.chatId, sec) },
                                                     onVerifyBlockchain = { vm.verifyBlockchain(chat.chatId) },
-                                                    onStartVideoCall = { vm.startCall(chat, isVideo = true) },
-                                                    onStartAudioCall = { vm.startCall(chat, isVideo = false) },
-                                                    onStartScreenShare = { vm.startCall(chat, isVideo = false, isScreenShare = true) },
+                                                    onStartVideoCall = { gatedCall(true) { vm.startCall(chat, isVideo = true) } },
+                                                    onStartAudioCall = { gatedCall(false) { vm.startCall(chat, isVideo = false) } },
+                                                    onStartScreenShare = { gatedCall(false) { vm.startCall(chat, isVideo = false, isScreenShare = true) } },
                                                     peerLastSeenAt = peers.firstOrNull { it.nodeId == chat.peerNodeId }?.lastSeenAt ?: 0L
                                                 )
                                             } else {

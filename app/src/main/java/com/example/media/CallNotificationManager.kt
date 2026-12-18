@@ -348,6 +348,16 @@ object CallNotificationManager {
         peerName: String,
         isVideo: Boolean
     ) {
+        runCatching { showOutgoingCallInternal(context, peerNodeId, peerName, isVideo) }
+            .onFailure { Log.w(TAG, "Outgoing call notification failed: ${it.message}") }
+    }
+
+    private fun showOutgoingCallInternal(
+        context: Context,
+        peerNodeId: String,
+        peerName: String,
+        isVideo: Boolean
+    ) {
         ensureChannels(context)
         if (!hasPostNotificationsPermission(context)) return
 

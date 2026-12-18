@@ -160,12 +160,17 @@ class AetherMediaService : Service() {
         }
         // Try the full mask first, then progressively drop types. The last
         // resort is the two-arg call (manifest-declared types).
+        // On API 34+ the two-arg startForeground claims all manifest
+        // types (mediaProjection|camera|microphone) whose prerequisites
+        // are rarely all met; it can never succeed here and only masks
+        // the real error. Callers must not start this service when the
+        // computed mask would be 0.
         val attempts = listOf(
             mask,
             mask and ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION.inv(),
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION.takeIf { screenSharing } ?: 0,
-            0
-        ).distinct()
+            if (Build.VERSION.SDK_INT >= 34) -1 else 0
+        ).filter { it >= 0 }.distinct()
         for (typeMask in attempts) {
             try {
                 if (typeMask != 0) {

@@ -100,10 +100,23 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     @Volatile private var callIsOutgoing: Boolean = false
     @Volatile private var callRestartAttempts: Int = 0
 
-    private fun freshCallEngine(): WebRtcCallEngine {
+    private fun freshCallEngine(): WebRtcCallEngine? {
         callEngineJobs.forEach { it.cancel() }
         runCatching { callEngine?.dispose() }
-        val engine = WebRtcCallEngine(app)
+        callEngine = null
+        // Native WebRTC load happens here, on first dial (lazy engine).
+        // Any failure — UnsatisfiedLinkError, JNI abort surfaced as Error,
+        // EGL/ADM/factory throw — must become a diagnosable call error,
+        // never an app crash. Catch Throwable: Errors are not Exceptions.
+        val engine = try {
+            WebRtcCallEngine(app)
+        } catch (t: Throwable) {
+            android.util.Log.e("AetherCall", "Call engine creation failed", t)
+            _snackbarEvents.tryEmit(
+                "Call engine failed to start: ${t.javaClass.simpleName}: ${t.message}"
+            )
+            return null
+        }
         callEngine = engine
         _localVideoTrack.value = null
         _remoteVideoTrack.value = null
@@ -760,6 +773,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
 
     // Calls: WebRTC media, signaling inside the ratchet channel.
     fun startCall(chat: ChatEntity, isVideo: Boolean, isScreenShare: Boolean = false) {
+        if (_callOverlay.value.isActive) return
         val peerNodeId = chat.peerNodeId
         if (peerNodeId.isNullOrBlank() || chat.type != ChatType.DIRECT) {
             _snackbarEvents.tryEmit("Calls are 1:1 with a direct contact")
@@ -789,9 +803,13 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
         // offer: on mobile data the cached endpoint is often stale, which
         // is exactly where the initial call check used to fail.
         repo.prepareCallRoute(peerNodeId)
-        val engine = freshCallEngine()
+        val engine = freshCallEngine() ?: run {
+            abortCallSetup()
+            return
+        }
         engine.setSpeakerphone(isVideo)
-        engine.createOffer(isVideo, callListener) { sdp ->
+        runCatching {
+            engine.createOffer(isVideo, callListener) { sdp ->
             viewModelScope.launch {
                 repo.sendCallPayload(
                     peerNodeId,
@@ -801,11 +819,31 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
                         .put("sdp", sdp)
                 )
             }
+            }
+        }.onFailure { t ->
+            android.util.Log.e("AetherCall", "createOffer failed", t)
+            _snackbarEvents.tryEmit("Call failed to start: ${t.message}")
+            abortCallSetup()
+            return
         }
         if (isScreenShare) {
             _snackbarEvents.tryEmit("Tap screen share in the call to start sharing")
         }
         startCallWatchdog(callId)
+    }
+
+    /** Tears down call UI/notification/FGS after a setup failure. */
+    private fun abortCallSetup() {
+        callWatchdogJob?.cancel()
+        callWatchdogJob = null
+        _callOverlay.value = CallOverlayUiState(isActive = false)
+        _localVideoTrack.value = null
+        _remoteVideoTrack.value = null
+        val engine = callEngine
+        callEngine = null
+        runCatching { engine?.dispose() }
+        CallNotificationManager.dismissAll(app)
+        runCatching { app.stopService(Intent(app, AetherMediaService::class.java)) }
     }
 
     /**
@@ -854,7 +892,10 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
         callAnswered = true
         callIsOutgoing = false
         callRestartAttempts = 0
-        val engine = freshCallEngine()
+        val engine = freshCallEngine() ?: run {
+            abortCallSetup()
+            return
+        }
         engine.setSpeakerphone(asVideo)
         val offer = invite.offerSdp
         if (offer.isNullOrBlank()) {
@@ -942,7 +983,11 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
         if (!current.isActive) return
         val hasAudio = ContextCompat.checkSelfPermission(app, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         val hasCamera = ContextCompat.checkSelfPermission(app, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-        if (!hasAudio && !hasCamera) return
+        // Only start the FGS when it can claim a non-zero type mask.
+        // Camera-granted + mic-denied + audio call would compute mask 0 in
+        // the service, never promote, and the system would kill the
+        // process with ForegroundServiceDidNotStartInTimeException.
+        if (!hasAudio && !(current.isVideo && hasCamera)) return
         val intent = Intent(app, AetherMediaService::class.java).apply {
             action = AetherMediaService.ACTION_START_CALL
             putExtra(AetherMediaService.EXTRA_IS_VIDEO, current.isVideo && hasCamera)
@@ -1032,9 +1077,16 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
         val current = _callOverlay.value
         val chatId = current.chatId
         val peerNodeId = current.peerNodeId
-        callEngine?.dispose()
-        _micAmplitude.value = 0f
+        // Uncompose call UI/renderers before disposing engine/EGL, and
+        // null the engine so callEglContext never returns a released
+        // context.
         _callOverlay.value = CallOverlayUiState(isActive = false)
+        _localVideoTrack.value = null
+        _remoteVideoTrack.value = null
+        val engine = callEngine
+        callEngine = null
+        runCatching { engine?.dispose() }
+        _micAmplitude.value = 0f
         CallNotificationManager.dismissAll(app)
         runCatching { app.stopService(Intent(app, AetherMediaService::class.java)) }
         viewModelScope.launch {
@@ -1057,7 +1109,8 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     override fun onCleared() {
-        callEngine?.dispose()
+        runCatching { callEngine?.dispose() }
+        callEngine = null
         super.onCleared()
     }
 

@@ -77,3 +77,21 @@
 
 # Retrace readability
 -keepattributes SourceFile,LineNumberTable
+
+# Defensive jni_zero/WebRTC rules (Chromium upstream). Redundant while the
+# blanket org.webrtc/org.jni_zero keeps above exist, but they protect the
+# 112 classes using org.webrtc.CalledByNative if keeps are ever narrowed.
+-dontwarn org.webrtc.**
+-keepattributes RuntimeInvisibleAnnotations,RuntimeVisibleAnnotations
+-keepclasseswithmembers,includedescriptorclasses,allowaccessmodification,allowoptimization class ** {
+    @org.webrtc.CalledByNative <methods>;
+}
+-keepclasseswithmembers,includedescriptorclasses,allowaccessmodification,allowoptimization class ** {
+    @org.jni_zero.CalledByNativeUnchecked <methods>;
+}
+-keepclasseswithmembers,includedescriptorclasses,allowaccessmodification,allowoptimization class ** {
+    @org.webrtc.CalledByNativeUnchecked <methods>;
+}
+-keepclasseswithmembernames,includedescriptorclasses,allowaccessmodification class ** {
+    native <methods>;
+}
