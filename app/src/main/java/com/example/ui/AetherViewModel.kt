@@ -81,9 +81,11 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     private val settingsRepo = app.settingsRepository
     private val downloader = app.multiChunkDownloader
     private val torrentServer = app.torrentStreamServer
-    // One WebRTC engine per call; recreated for each call.
-    private var callEngine = WebRtcCallEngine(application)
-    val callEglContext get() = callEngine.eglContext
+    // One WebRTC engine per call; recreated for each call. Lazy: creating it
+    // loads libjingle_peerconnection_so natively, which must never be able to
+    // crash app startup / first frame.
+    private var callEngine: WebRtcCallEngine? = null
+    val callEglContext get() = callEngine?.eglContext
     private val _localVideoTrack = MutableStateFlow<org.webrtc.VideoTrack?>(null)
     val localVideoTrack: StateFlow<org.webrtc.VideoTrack?> = _localVideoTrack.asStateFlow()
     private val _remoteVideoTrack = MutableStateFlow<org.webrtc.VideoTrack?>(null)
@@ -98,7 +100,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun freshCallEngine(): WebRtcCallEngine {
         callEngineJobs.forEach { it.cancel() }
-        runCatching { callEngine.dispose() }
+        runCatching { callEngine?.dispose() }
         val engine = WebRtcCallEngine(app)
         callEngine = engine
         _localVideoTrack.value = null
@@ -277,13 +279,13 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
                     is RemoteCallSignal.Answer -> {
                         if (current.isActive && current.peerNodeId == signal.peerNodeId) {
                             callAnswered = true
-                            callEngine.setRemoteAnswer(signal.sdp)
+                            callEngine?.setRemoteAnswer(signal.sdp)
                             _callOverlay.value = current.copy(isConnected = true)
                         }
                     }
                     is RemoteCallSignal.Ice -> {
                         if (current.isActive && current.peerNodeId == signal.peerNodeId) {
-                            callEngine.addRemoteIceCandidate(signal.candidateJson)
+                            callEngine?.addRemoteIceCandidate(signal.candidateJson)
                         }
                     }
                     is RemoteCallSignal.Offer -> {
@@ -293,7 +295,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
                         if (current.isActive && current.peerNodeId == signal.peerNodeId &&
                             signal.callId == current.callId
                         ) {
-                            callEngine.handleRestartOffer(signal.sdp) { sdp ->
+                            callEngine?.handleRestartOffer(signal.sdp) { sdp ->
                                 viewModelScope.launch {
                                     repo.sendCallPayload(
                                         signal.peerNodeId,
@@ -344,7 +346,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
         callRestartAttempts++
         _callOverlay.value = current.copy(connectionState = "Reconnecting...")
         repo.prepareCallRoute(current.peerNodeId)
-        callEngine.createRestartOffer { sdp ->
+        callEngine?.createRestartOffer { sdp ->
             viewModelScope.launch {
                 repo.sendCallPayload(
                     current.peerNodeId,
@@ -936,7 +938,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
                 app.startService(intent)
             }
         }
-        val started = callEngine.startScreenShare(resultCode, dataIntent)
+        val started = callEngine?.startScreenShare(resultCode, dataIntent) ?: false
         _callOverlay.value = _callOverlay.value.copy(isScreenShare = started)
         _snackbarEvents.tryEmit(
             if (started) "Screen sharing started" else "Screen share could not start"
@@ -944,7 +946,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun stopScreenShare() {
-        callEngine.stopScreenShare()
+        callEngine?.stopScreenShare()
         _callOverlay.value = _callOverlay.value.copy(isScreenShare = false)
         runCatching {
             app.startService(
@@ -958,26 +960,26 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     fun toggleCallMute() {
         val muted = !_callOverlay.value.isMuted
         _callOverlay.value = _callOverlay.value.copy(isMuted = muted)
-        callEngine.setMicEnabled(!muted)
+        callEngine?.setMicEnabled(!muted)
     }
 
     fun toggleCallSpeaker() {
         val speaker = !_callOverlay.value.isSpeakerOn
         _callOverlay.value = _callOverlay.value.copy(isSpeakerOn = speaker)
-        callEngine.setSpeakerphone(speaker)
+        callEngine?.setSpeakerphone(speaker)
     }
 
     fun toggleCallCamera() {
         _callOverlay.value = _callOverlay.value.copy(
             isFrontCamera = !_callOverlay.value.isFrontCamera
         )
-        callEngine.switchCamera()
+        callEngine?.switchCamera()
     }
 
     fun toggleCallVideoEnabled() {
         val video = !_callOverlay.value.isVideo
         _callOverlay.value = _callOverlay.value.copy(isVideo = video)
-        callEngine.setCameraEnabled(video)
+        callEngine?.setCameraEnabled(video)
     }
 
     fun endCall() {
@@ -996,7 +998,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
         val current = _callOverlay.value
         val chatId = current.chatId
         val peerNodeId = current.peerNodeId
-        callEngine.dispose()
+        callEngine?.dispose()
         _micAmplitude.value = 0f
         _callOverlay.value = CallOverlayUiState(isActive = false)
         CallNotificationManager.dismissAll(app)
@@ -1021,7 +1023,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     override fun onCleared() {
-        callEngine.dispose()
+        callEngine?.dispose()
         super.onCleared()
     }
 

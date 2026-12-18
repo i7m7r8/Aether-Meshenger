@@ -43,3 +43,37 @@
 # kmp-tor process helpers reference desktop JVM management APIs (guarded at
 # runtime, absent on Android).
 -dontwarn java.lang.management.**
+
+# WebRTC: native JNI_OnLoad resolves org.jni_zero by name; the webrtc-sdk AAR
+# ships no consumer rules. Without this keep, R8 renames/removes
+# org.jni_zero.JniInit and libjingle_peerconnection_so aborts in JNI_OnLoad
+# (native crash on open, no Java dialog) — root cause of the run #44
+# arm64 auto-close. Eager at startup via ViewModel -> WebRtcCallEngine.
+-keep class org.jni_zero.** { *; }
+-dontwarn org.jni_zero.**
+-keepclasseswithmembers,includedescriptorclasses,allowaccessmodification,allowoptimization class ** {
+    @org.jni_zero.CalledByNative <methods>;
+}
+-keepclasseswithmembers,allowaccessmodification class ** {
+    @org.jni_zero.AccessedByNative <fields>;
+}
+
+# ML Kit / Firebase component discovery: MlKitInitProvider runs before
+# Application.onCreate; firebase-components 16.1.0 (via play-services-mlkit)
+# ships only a bare keep, which AGP 9 strict full mode no longer extends
+# to <init>().
+-keep class * implements com.google.firebase.components.ComponentRegistrar { <init>(); }
+-keep class com.google.firebase.components.** { *; }
+-keep class com.google.android.datatransport.** { *; }
+-dontwarn com.google.firebase.components.**
+-dontwarn com.google.android.datatransport.**
+
+# App Startup initializers are instantiated reflectively from merged-manifest
+# meta-data, which R8 does not treat as references.
+-keep class * extends androidx.startup.Initializer { <init>(); }
+-keep class androidx.startup.** { *; }
+-keep class androidx.profileinstaller.** { *; }
+-keep class androidx.emoji2.** { *; }
+
+# Retrace readability
+-keepattributes SourceFile,LineNumberTable
