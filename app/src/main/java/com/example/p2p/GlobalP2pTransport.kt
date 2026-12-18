@@ -36,6 +36,7 @@ data class GlobalEndpointInfo(
     val upnpMappedPort: Int = 0,
     val natTraversalReady: Boolean = false,
     val udpListenPort: Int = 42420,
+    val udpBindFallback: Boolean = false,
     val activeHolePunches: Int = 0,
     val dhtPeerCount: Int = 0,
     val publicDhtNodesCount: Int = 0,
@@ -251,7 +252,7 @@ class GlobalP2pTransport {
             isClearnetEnabled = allowClearnetDht
         )
 
-        _info.update { it.copy(udpListenPort = boundPort) }
+        _info.update { it.copy(udpListenPort = boundPort, udpBindFallback = boundPort != preferredPort) }
 
         if (receiveJob?.isActive != true) {
             receiveJob = scope.launch { receiveLoop() }
@@ -269,13 +270,18 @@ class GlobalP2pTransport {
     }
 
     private fun bindUdpSocket(preferredPort: Int): DatagramSocket {
+        // No SO_REUSEADDR (v1.1.6): reuse let a stale socket shadow
+        // the real listener; bind failure must surface as fallback.
         fun bind(port: Int): DatagramSocket = DatagramSocket(null).apply {
-            reuseAddress = true
             receiveBufferSize = 524_288
             sendBufferSize = 524_288
             bind(InetSocketAddress(port))
         }
-        return runCatching { bind(preferredPort) }.getOrElse { bind(0) }
+        return runCatching { bind(preferredPort) }.getOrElse { e ->
+            Log.w(TAG, "UDP bind $preferredPort failed (${e.message}); ephemeral fallback")
+            _info.update { it.copy(udpBindFallback = true) }
+            bind(0)
+        }
     }
 
     /**
@@ -390,10 +396,17 @@ class GlobalP2pTransport {
         while (scope.coroutineContext[Job]?.isActive == true) {
             delay(KEEPALIVE_TICK_MS)
             ticks++
-            if (!clearnetAllowed) continue
+            // Per-tick guard: a throwing tick never kills keepalive.
+            runCatching { keepAliveTick(ticks) }
+                .onFailure { Log.w(TAG, "keepalive tick failed: ${it.message}") }
+        }
+    }
+
+    private fun keepAliveTick(ticks: Int) {
+            if (!clearnetAllowed) return
             val nodeId = localNodeId
             val port = listenPort
-            if (nodeId.isBlank() || port <= 0) continue
+            if (nodeId.isBlank() || port <= 0) return
             punchKnownPeers(nodeId, port)
             if (ticks % 4 == 0) gossipDhtToPeers(nodeId)
             if (_info.value.publicIp == null || ticks % 8 == 0) {
@@ -406,7 +419,6 @@ class GlobalP2pTransport {
             if (!mainlineDht.status.value.isBootstrapped || ticks % 8 == 0) {
                 scope.launch { mainlineDht.bootstrapAndAnnounceSelf(nodeId, port) }
             }
-        }
     }
 
     fun setClearnetEnabled(enabled: Boolean, localNodeId: String?, listenPort: Int) {
@@ -523,7 +535,7 @@ class GlobalP2pTransport {
         if (sock.isClosed || host.isBlank() || port !in 1..65535 || host.endsWith(".onion", true)) return false
         return runCatching {
             val bytes = text.toByteArray(Charsets.UTF_8)
-            if (bytes.size > 60_000) return false
+            if (bytes.size > 60_000) { Log.w(TAG, "UDP frame oversize ${bytes.size}"); return false }
             val addr = InetAddress.getByName(host)
             sock.send(DatagramPacket(bytes, bytes.size, addr, port))
             true
@@ -613,7 +625,8 @@ class GlobalP2pTransport {
                     else -> 0
                 },
                 onionAddress = null,
-                publicKeyHex = frame.nodeId,
+                publicKeyHex = "", // PUNCH is unauthenticated: no identity claim
+                verified = false,
                 reachable = true,
                 lastPunchAckMs = now
             )
@@ -658,7 +671,8 @@ class GlobalP2pTransport {
                 publicIp = if (senderIsLan) null else senderIp,
                 publicPort = if (senderIsLan) 0 else senderPort,
                 onionAddress = null,
-                publicKeyHex = frame.nodeId,
+                publicKeyHex = "", // PUNCH is unauthenticated: no identity claim
+                verified = false,
                 reachable = true,
                 lastPunchAckMs = now
             )
@@ -671,6 +685,10 @@ class GlobalP2pTransport {
         if (!clearnetAllowed) return
         val sock = udpSocket ?: return
         if (sock.isClosed) return
+        if (text.length > FragPolicy.MAX_UDP_FRAME_CHARS) {
+            Log.w(TAG, "broadcast frame oversize (${text.length}); caller must fragment")
+            return
+        }
         runCatching {
             sock.broadcast = true
             val bytes = text.toByteArray(Charsets.UTF_8)

@@ -18,6 +18,7 @@ import com.example.data.local.ContactRequestEntity
 import com.example.data.local.LocalIdentityEntity
 import com.example.data.local.MessageEntity
 import com.example.data.local.MessageType
+import com.example.data.local.OutboxEntity
 import com.example.data.local.PeerEntity
 import com.example.data.local.SwarmFileEntity
 import com.example.data.repository.IncomingCallInvite
@@ -247,6 +248,10 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     val incomingCall: StateFlow<IncomingCallInvite?> = repo.incomingCall
     /** peerNodeId -> queued reason code for chat UI. */
     val queuedReasons: StateFlow<Map<String, String>> = repo.queuedReasons
+    /** Persisted outbox (DB-derived banner/diagnostics). */
+    val outboxEntries: StateFlow<List<OutboxEntity>> = repo.outboxFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val keyChangeWarning: StateFlow<String?> = repo.keyChangeWarning
     val bootstrapError: StateFlow<String?> = repo.bootstrapError
     val torrentStatus: StateFlow<TorrentStreamStatus> = torrentServer.status
 
@@ -578,10 +583,17 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setForegroundContext(inForeground: Boolean, chatsTabSelected: Boolean) {
+        val wasForeground = appInForeground
         appInForeground = inForeground
         onChatsTabVisible = chatsTabSelected
         syncVisibilityToRepo()
+        if (inForeground && !wasForeground) {
+            // Foreground self-heal: re-HELLO/re-announce + force outbox.
+            repo.onAppForeground()
+        }
     }
+
+    fun retryOutboxNow(peerNodeId: String?) = repo.retryOutboxNow(peerNodeId)
 
     private fun syncVisibilityToRepo() {
         val visibleChat = if (appInForeground && onChatsTabVisible) _activeChatId.value else null
@@ -590,6 +602,8 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
 
     fun onNotificationPermissionGranted() {
         repo.startNodeBackgroundServiceIfPermitted()
+        // Repost PENDING incoming notifications now permission exists.
+        viewModelScope.launch { repo.repostPendingContactNotifications() }
     }
 
     fun openQrScanner(open: Boolean) {

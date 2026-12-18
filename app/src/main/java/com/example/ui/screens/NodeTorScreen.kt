@@ -42,6 +42,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -51,6 +52,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
@@ -352,6 +354,115 @@ fun NodeTorScreen(
         }
 
         // Tor
+        item {
+            val context = LocalContext.current
+            val batteryExempt = remember(p2pTelemetry.lastFrameRxMs) {
+                runCatching {
+                    val pm = context.getSystemService(android.content.Context.POWER_SERVICE)
+                        as? android.os.PowerManager
+                    pm?.isIgnoringBatteryOptimizations(context.packageName) == true
+                }.getOrDefault(false)
+            }
+            SettingsSection(title = stringResource(R.string.diag_node_title)) {
+                val on = stringResource(R.string.diag_on)
+                val off = stringResource(R.string.diag_off)
+                val never = stringResource(R.string.diag_never)
+                fun fmtMs(ms: Long): String =
+                    if (ms <= 0L) never else java.text.SimpleDateFormat(
+                        "HH:mm:ss", java.util.Locale.US
+                    ).format(java.util.Date(ms))
+                Text(
+                    stringResource(
+                        R.string.diag_accept_loop,
+                        if (p2pTelemetry.acceptLoopAlive && p2pTelemetry.isListening) on else off
+                    ),
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Text(
+                    stringResource(
+                        R.string.diag_heartbeat,
+                        if (p2pTelemetry.heartbeatAlive) on else off
+                    ),
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Text(
+                    stringResource(
+                        R.string.diag_multicast,
+                        if (p2pTelemetry.multicastLockHeld) on else off
+                    ),
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Text(
+                    stringResource(
+                        R.string.diag_udp_port,
+                        p2pTelemetry.udpListenPort, p2pTelemetry.listenPort
+                    ) + if (p2pTelemetry.udpBindFallback) " (fallback)" else "",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Text(
+                    stringResource(R.string.diag_last_frame, fmtMs(p2pTelemetry.lastFrameRxMs)),
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Text(
+                    stringResource(R.string.diag_last_ack, fmtMs(p2pTelemetry.lastAckMs)),
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Text(
+                    stringResource(
+                        R.string.diag_last_nack,
+                        p2pTelemetry.lastNackReason.ifBlank { never }
+                    ),
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                if (p2pTelemetry.lastSendDiagnostic.isNotBlank()) {
+                    Text(
+                        p2pTelemetry.lastSendDiagnostic,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = scheme.onSurfaceVariant,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                HorizontalDivider()
+                Text(
+                    stringResource(R.string.battery_title),
+                    style = MaterialTheme.typography.titleSmall
+                )
+                Text(
+                    stringResource(
+                        if (batteryExempt) R.string.battery_exempt
+                        else R.string.battery_not_exempt
+                    ),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (batteryExempt) scheme.onSurfaceVariant else scheme.error
+                )
+                if (!batteryExempt) {
+                    OutlinedButton(onClick = {
+                        runCatching {
+                            context.startActivity(
+                                android.content.Intent(
+                                    android.provider.Settings
+                                        .ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                    android.net.Uri.parse("package:" + context.packageName)
+                                )
+                            )
+                        }.onFailure {
+                            runCatching {
+                                context.startActivity(
+                                    android.content.Intent(
+                                        android.provider.Settings
+                                            .ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS
+                                    )
+                                )
+                            }
+                        }
+                    }) {
+                        Text(stringResource(R.string.battery_allow))
+                    }
+                }
+            }
+        }
+
         item {
             SettingsSection(title = stringResource(R.string.account_section_tor)) {
                 Row(

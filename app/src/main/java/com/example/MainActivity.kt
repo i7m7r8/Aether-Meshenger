@@ -76,7 +76,11 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.data.local.ContactRequestDirection
+import com.example.data.local.ContactRequestStatus
+import com.example.data.repository.OutboxDiagnostics
 import com.example.media.CallNotificationManager
+import com.example.p2p.OutboxPolicy
 import com.example.update.UpdateState
 import com.example.ui.AetherViewModel
 import com.example.ui.components.MyQrCardSheet
@@ -160,6 +164,8 @@ private fun AetherMeshRoot(
     val identity by vm.identity.collectAsStateWithLifecycle()
     val peers by vm.peers.collectAsStateWithLifecycle()
     val queuedReasons by vm.queuedReasons.collectAsStateWithLifecycle()
+    val outboxEntries by vm.outboxEntries.collectAsStateWithLifecycle()
+    val keyChangeWarning by vm.keyChangeWarning.collectAsStateWithLifecycle()
     val filteredChats by vm.filteredChats.collectAsStateWithLifecycle()
     val contactRequests by vm.contactRequests.collectAsStateWithLifecycle()
     val pendingIncomingRequests by vm.pendingIncomingRequests.collectAsStateWithLifecycle()
@@ -188,6 +194,33 @@ private fun AetherMeshRoot(
 
     var currentTab by rememberSaveable { mutableStateOf(RootTab.CHATS) }
     val snackbarHostState = remember { SnackbarHostState() }
+
+    fun diagnosticsFor(peerNodeId: String?): OutboxDiagnostics? {
+        if (peerNodeId.isNullOrBlank()) return null
+        val mine = outboxEntries.filter { it.peerNodeId == peerNodeId }
+        if (mine.isEmpty()) return null
+        return OutboxDiagnostics(
+            peerNodeId = peerNodeId,
+            queuedCount = mine.size,
+            maxAttempts = mine.maxOfOrNull { it.attempts } ?: 0,
+            nextRetryAt = mine.minOfOrNull { it.nextRetryAt } ?: 0L,
+            lastError = mine.maxByOrNull { it.createdAt }?.lastError ?: "",
+            frameTypes = mine.map { it.frameType }.distinct(),
+            parked = mine.any { OutboxPolicy.isParked(it.attempts) }
+        )
+    }
+    fun contactStateFor(peerNodeId: String?): String? {
+        if (peerNodeId.isNullOrBlank()) return null
+        val req = contactRequests.firstOrNull {
+            it.peerNodeId == peerNodeId &&
+                it.direction == ContactRequestDirection.OUTGOING &&
+                it.status == ContactRequestStatus.PENDING
+        } ?: return null
+        val queued = outboxEntries.any {
+            it.peerNodeId == peerNodeId && it.frameType == "CONTACT_REQ"
+        }
+        return if (queued) "QUEUED" else "AWAITING_ACCEPT"
+    }
 
     // Crash evidence from the previous process (Java trace and/or system
     // exit reason for native/FGS kills), shown once with Copy + Share.
@@ -248,6 +281,9 @@ private fun AetherMeshRoot(
         onDismiss = { vm.dismissUpdate() }
     )
 
+    LaunchedEffect(keyChangeWarning) {
+        keyChangeWarning?.let { snackbarHostState.showSnackbar(it) }
+    }
     LaunchedEffect(Unit) {
         onRegisterSelectChatsTab { currentTab = RootTab.CHATS }
         vm.handleNotificationIntent(initialIntent) { currentTab = RootTab.CHATS }
@@ -412,7 +448,13 @@ private fun AetherMeshRoot(
                 onStartAudioCall = { gatedCall(false) { vm.startCall(chat, isVideo = false) } },
                 onStartScreenShare = { gatedCall(false) { vm.startCall(chat, isVideo = false, isScreenShare = true) } },
                 peerLastSeenAt = peers.firstOrNull { it.nodeId == chat.peerNodeId }?.lastSeenAt ?: 0L,
-                queuedReason = chat.peerNodeId?.let { queuedReasons[it] }
+                queuedReason = chat.peerNodeId?.let { queuedReasons[it] },
+                outboxDiagnostics = diagnosticsFor(chat.peerNodeId),
+                contactState = contactStateFor(chat.peerNodeId),
+                lastEndpoint = peers.firstOrNull { it.nodeId == chat.peerNodeId }
+                    ?.let { "${it.ipAddress}:${it.port}" } ?: "",
+                lastDiagnostic = p2pTelemetry.lastSendDiagnostic,
+                onRetryNow = { vm.retryOutboxNow(chat.peerNodeId) }
             )
         } else {
             Scaffold(
@@ -563,7 +605,13 @@ private fun AetherMeshRoot(
                                                     onStartAudioCall = { gatedCall(false) { vm.startCall(chat, isVideo = false) } },
                                                     onStartScreenShare = { gatedCall(false) { vm.startCall(chat, isVideo = false, isScreenShare = true) } },
                                                     peerLastSeenAt = peers.firstOrNull { it.nodeId == chat.peerNodeId }?.lastSeenAt ?: 0L,
-                                                    queuedReason = chat.peerNodeId?.let { queuedReasons[it] }
+                                                    queuedReason = chat.peerNodeId?.let { queuedReasons[it] },
+                                                    outboxDiagnostics = diagnosticsFor(chat.peerNodeId),
+                                                    contactState = contactStateFor(chat.peerNodeId),
+                                                    lastEndpoint = peers.firstOrNull { it.nodeId == chat.peerNodeId }
+                                                        ?.let { "${it.ipAddress}:${it.port}" } ?: "",
+                                                    lastDiagnostic = p2pTelemetry.lastSendDiagnostic,
+                                                    onRetryNow = { vm.retryOutboxNow(chat.peerNodeId) }
                                                 )
                                             } else {
                                                 Box(

@@ -73,6 +73,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -88,11 +89,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -106,6 +109,7 @@ import com.example.data.local.ChatType
 import com.example.data.local.LocalIdentityEntity
 import com.example.data.local.MessageEntity
 import com.example.data.local.MessageType
+import com.example.data.repository.OutboxDiagnostics
 import com.example.media.VoiceNoteRecorder
 import com.example.p2p.FileChunker
 import com.example.ui.components.DateSeparatorChip
@@ -143,6 +147,13 @@ fun ChatDetailScreen(
     peerLastSeenAt: Long = 0L,
     /** Queued reason code (OFFLINE/NO_ROUTE/SESSION/NO_KEYS) or null. */
     queuedReason: String? = null,
+    /** DB-derived outbox diagnostics (survives process death). */
+    outboxDiagnostics: OutboxDiagnostics? = null,
+    /** "QUEUED" | "AWAITING_ACCEPT" | null for contact pill. */
+    contactState: String? = null,
+    lastEndpoint: String = "",
+    lastDiagnostic: String = "",
+    onRetryNow: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     if (showBackButton) {
@@ -403,31 +414,121 @@ fun ChatDetailScreen(
                     .imePadding()
                     .padding(horizontal = 8.dp, vertical = 8.dp)
             ) {
-                if (queuedReason != null &&
-                    messages.any { it.isFromMe && it.deliveryStatus == "SENDING" }
-                ) {
-                    // User-visible queued reason: why the message has not
-                    // been ACKed yet (offline vs no route vs session).
+                // DB-derived banner: shows whenever the outbox has rows
+                // for this peer (incl. FAILED/parked and after process
+                // death), not only while a message is SENDING in memory.
+                val diag = outboxDiagnostics
+                val showBanner = (diag != null && diag.queuedCount > 0) ||
+                    contactState != null ||
+                    (queuedReason != null && messages.any {
+                        it.isFromMe && it.deliveryStatus in listOf("SENDING", "FAILED")
+                    })
+                if (showBanner) {
+                    var expanded by remember(chat.chatId) { mutableStateOf(false) }
+                    val clipboard = LocalClipboardManager.current
                     Surface(
                         color = scheme.surfaceContainerHigh,
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(bottom = 6.dp)
+                            .clickable { expanded = !expanded }
+                            .testTag("queued_banner")
                     ) {
-                        Text(
-                            text = stringResource(
-                                when (queuedReason) {
-                                    "OFFLINE" -> R.string.chat_queued_offline
-                                    "SESSION" -> R.string.chat_queued_session
-                                    "NO_KEYS" -> R.string.chat_queued_no_keys
-                                    else -> R.string.chat_queued_no_route
-                                }
-                            ),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = scheme.onSurfaceVariant,
+                        Column(
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                        )
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = when {
+                                        contactState == "AWAITING_ACCEPT" ->
+                                            stringResource(R.string.diag_awaiting_accept)
+                                        contactState == "QUEUED" ->
+                                            stringResource(R.string.diag_contact_queued)
+                                        else -> stringResource(
+                                            when (queuedReason ?: diag?.lastError) {
+                                                "OFFLINE" -> R.string.chat_queued_offline
+                                                "SESSION" -> R.string.chat_queued_session
+                                                "NO_KEYS" -> R.string.chat_queued_no_keys
+                                                else -> R.string.chat_queued_no_route
+                                            }
+                                        )
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = scheme.onSurfaceVariant,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (diag != null && diag.queuedCount > 0) {
+                                    StatusPill(
+                                        label = stringResource(
+                                            R.string.diag_queued_count, diag.queuedCount
+                                        ),
+                                        color = scheme.primary
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                }
+                                Text(
+                                    text = stringResource(R.string.diag_expand),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = scheme.primary
+                                )
+                            }
+                            if (expanded) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                if (diag != null) {
+                                    Text(
+                                        stringResource(R.string.diag_attempts, diag.maxAttempts),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = scheme.onSurfaceVariant
+                                    )
+                                    val retrySec = ((diag.nextRetryAt - nowMs) / 1000L)
+                                        .coerceAtLeast(0L)
+                                    Text(
+                                        stringResource(R.string.diag_next_retry, retrySec.toInt()),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = scheme.onSurfaceVariant
+                                    )
+                                    if (diag.lastError.isNotBlank()) {
+                                        Text(
+                                            stringResource(R.string.diag_last_error, diag.lastError),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = scheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                                if (lastEndpoint.isNotBlank()) {
+                                    Text(
+                                        stringResource(R.string.diag_last_endpoint, lastEndpoint),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = scheme.onSurfaceVariant
+                                    )
+                                }
+                                if (lastDiagnostic.isNotBlank()) {
+                                    Text(
+                                        lastDiagnostic,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = scheme.onSurfaceVariant,
+                                        maxLines = 3,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Row {
+                                    TextButton(onClick = onRetryNow) {
+                                        Text(stringResource(R.string.diag_retry_now))
+                                    }
+                                    TextButton(onClick = {
+                                        clipboard.setText(
+                                            AnnotatedString(
+                                                diag?.copyText(lastEndpoint, lastDiagnostic)
+                                                    ?: lastDiagnostic
+                                            )
+                                        )
+                                    }) {
+                                        Text(stringResource(R.string.diag_copy))
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 if (replyTarget != null) {

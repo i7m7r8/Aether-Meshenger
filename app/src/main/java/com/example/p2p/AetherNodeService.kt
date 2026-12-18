@@ -14,7 +14,7 @@ import androidx.core.app.NotificationCompat
 import com.example.R
 
 /**
- * Background DataSync Foreground Service keeping the serverless P2P node and Torrent Swarm seeder active.
+ * Background specialUse Foreground Service keeping the serverless P2P node and Torrent Swarm seeder active.
  */
 class AetherNodeService : Service() {
 
@@ -38,7 +38,15 @@ class AetherNodeService : Service() {
         ensureChannel()
         val notification = buildNotification()
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            if (Build.VERSION.SDK_INT >= 34) {
+                // specialUse: dataSync has a 6h/day cap (Android 15+)
+                // that killed the node; a serverless mesh node is the
+                // documented special-use case.
+                startForeground(
+                    NOTIFICATION_ID, notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                )
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
             } else {
                 startForeground(NOTIFICATION_ID, notification)
@@ -48,6 +56,13 @@ class AetherNodeService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        // Ensure bootstrap/engine/collector are alive: touching the
+        // Application repository + foreground self-heal restarts any
+        // dead accept/heartbeat/collector loops.
+        runCatching {
+            val app = application as? com.example.AetherMeshApp
+            app?.repository?.onAppForeground()
+        }.onFailure { Log.w(TAG, "node bootstrap ensure failed: ${it.message}") }
         return START_STICKY
     }
 

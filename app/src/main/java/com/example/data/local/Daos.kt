@@ -138,6 +138,15 @@ interface ContactRequestDao {
     @Query("SELECT * FROM contact_requests WHERE requestId = :requestId LIMIT 1")
     suspend fun getRequestById(requestId: String): ContactRequestEntity?
 
+    @Query("SELECT * FROM contact_requests WHERE peerNodeId = :peerNodeId ORDER BY updatedAt DESC")
+    suspend fun getRequestsByPeer(peerNodeId: String): List<ContactRequestEntity>
+
+    @Query("DELETE FROM contact_requests WHERE peerNodeId = :peerNodeId AND requestId != :keepRequestId")
+    suspend fun deleteOtherRequestsForPeer(peerNodeId: String, keepRequestId: String)
+
+    @Query("SELECT * FROM contact_requests WHERE direction = 'INCOMING' AND status = 'PENDING'")
+    suspend fun getPendingIncomingOnce(): List<ContactRequestEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertRequest(request: ContactRequestEntity)
 
@@ -186,6 +195,12 @@ interface OutboxDao {
 
     @Query("DELETE FROM outbox WHERE outboxId = :outboxId")
     suspend fun delete(outboxId: String)
+
+    @Query("SELECT * FROM outbox ORDER BY createdAt ASC")
+    fun observeAll(): Flow<List<OutboxEntity>>
+
+    @Query("DELETE FROM outbox WHERE peerNodeId = :peerNodeId AND frameType = :frameType AND outboxId != :keepId")
+    suspend fun deleteDuplicates(peerNodeId: String, frameType: String, keepId: String)
 
     @Query("DELETE FROM outbox WHERE messageId = :messageId")
     suspend fun deleteForMessage(messageId: String)

@@ -146,6 +146,8 @@ data class ContactRequestEntity(
     val direction: ContactRequestDirection,
     @ColumnInfo(defaultValue = "''") val publicBundle: String = "",
     val status: ContactRequestStatus = ContactRequestStatus.PENDING,
+    /** Advertised listen port (LAN pair), persisted on accept. */
+    @ColumnInfo(defaultValue = "0") val listenPort: Int = 0,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis()
 )
@@ -158,6 +160,8 @@ data class RatchetSessionEntity(
     val pqEpoch: Int = 1,
     val sendCount: Int = 0,
     val recvCount: Int = 0,
+    /** Persisted authenticated decrypt-failure counter toward reset. */
+    @ColumnInfo(defaultValue = "0") val decryptFailures: Int = 0,
     val updatedAt: Long = System.currentTimeMillis()
 )
 
@@ -173,6 +177,8 @@ data class OutboxEntity(
     val messageId: String? = null,
     val attempts: Int = 0,
     val nextRetryAt: Long = 0L,
+    /** Persisted last error/reason code for DB-derived diagnostics UI. */
+    @ColumnInfo(defaultValue = "''") val lastError: String = "",
     val createdAt: Long = System.currentTimeMillis()
 )
 

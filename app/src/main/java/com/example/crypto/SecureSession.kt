@@ -41,6 +41,8 @@ class SecureSessionManager(
     private val localNodeId: String
 ) {
     private val sessions = HashMap<String, SessionState>()
+    /** Replay tombstones surviving resetSession (v1.1.6). */
+    private val tombstones = HashMap<String, Triple<Set<String>, Set<String>, Set<String>>>()
 
     init {
         require(IdentityCrypto.nodeIdFor(local.ed25519Public) == localNodeId) {
@@ -99,7 +101,23 @@ class SecureSessionManager(
 
     @Synchronized
     fun resetSession(peerNodeId: String) {
-        sessions.remove(peerNodeId)
+        sessions.remove(peerNodeId)?.let { old ->
+            val prev = tombstones[peerNodeId]
+            tombstones[peerNodeId] = Triple(
+                (prev?.first ?: emptySet()) + old.seenInitFingerprints +
+                    listOfNotNull(old.initFingerprint),
+                (prev?.second ?: emptySet()) + old.losingInitFingerprints,
+                (prev?.third ?: emptySet()) + old.throwawayEnvelopeHashes
+            )
+        }
+    }
+
+    private fun applyTombstones(peerNodeId: String, state: SessionState) {
+        tombstones[peerNodeId]?.let { (seen, losing, thrown) ->
+            state.seenInitFingerprints.addAll(seen)
+            state.losingInitFingerprints.addAll(losing)
+            state.throwawayEnvelopeHashes.addAll(thrown)
+        }
     }
 
     /**
@@ -108,10 +126,10 @@ class SecureSessionManager(
      * @throws SecurityException if [peerKeys] does not belong to [peerNodeId].
      */
     @Synchronized
-    fun encrypt(peerNodeId: String, peerKeys: PeerPublicKeys, plaintext: ByteArray): String {
+    fun encrypt(peerNodeId: String, peerKeys: PeerPublicKeys, plaintext: ByteArray, forceAdopt: Boolean = false): String {
         checkPeerIdentity(peerNodeId, peerKeys)
         val state = sessions[peerNodeId] ?: createInitiatorSession(peerNodeId, peerKeys)
-            .also { sessions[peerNodeId] = it }
+            .also { applyTombstones(peerNodeId, it); sessions[peerNodeId] = it }
 
         if (state.needsSendRatchet) {
             val peerPub = state.peerRatchetPub
@@ -135,7 +153,8 @@ class SecureSessionManager(
             init = init,
             dhPub = myPub,
             n = state.sendCount,
-            pn = state.prevSendCount
+            pn = state.prevSendCount,
+            forceAdopt = forceAdopt && init != null
         )
         val headerBytes = header.toByteArray(Charsets.UTF_8)
         val ct = IdentityCrypto.aesGcmEncrypt(messageKey, plaintext, headerBytes)
@@ -192,6 +211,28 @@ class SecureSessionManager(
             working.established = true
             working.pendingInit = null
             sessions[peerNodeId] = working
+            return plaintext
+        }
+
+        if (parsed.forceAdopt) {
+            // session_reset force-adopt: sender explicitly reset; adopt
+            // as responder regardless of the simultaneous-initiation
+            // tie-break (which otherwise strands the reset session).
+            if (existing != null && fingerprint in existing.seenInitFingerprints &&
+                existing.initFingerprint != fingerprint
+            ) {
+                throw SecurityException("Replayed initiation block")
+            }
+            val responder = createResponderSession(peerNodeId, peerKeys, init)
+            if (existing != null) {
+                responder.seenInitFingerprints.addAll(existing.seenInitFingerprints)
+                responder.losingInitFingerprints.addAll(existing.losingInitFingerprints)
+                responder.throwawayEnvelopeHashes.addAll(existing.throwawayEnvelopeHashes)
+            }
+            applyTombstones(peerNodeId, responder)
+            responder.seenInitFingerprints.add(fingerprint)
+            val plaintext = decryptInSession(responder, parsed)
+            sessions[peerNodeId] = responder
             return plaintext
         }
 
@@ -254,6 +295,7 @@ class SecureSessionManager(
             responder.seenInitFingerprints.addAll(existing.seenInitFingerprints)
             responder.losingInitFingerprints.addAll(existing.losingInitFingerprints)
         }
+        applyTombstones(peerNodeId, responder)
         responder.seenInitFingerprints.add(fingerprint)
         trimSet(responder.seenInitFingerprints, MAX_SEEN_INITIATIONS)
         val plaintext = decryptInSession(responder, parsed)
@@ -565,13 +607,18 @@ class SecureSessionManager(
         val pn: Int,
         val headerBytes: ByteArray,
         val ciphertext: ByteArray,
-        val signature: ByteArray
+        val signature: ByteArray,
+        val forceAdopt: Boolean = false
     )
 
-    private fun buildHeader(init: Initiation?, dhPub: ByteArray, n: Int, pn: Int): String =
+    private fun buildHeader(
+        init: Initiation?, dhPub: ByteArray, n: Int, pn: Int,
+        forceAdopt: Boolean = false
+    ): String =
         listOf(
             "2",
-            if (init != null) "1" else "0",
+            // "2" = initiation + force-adopt (session_reset)
+            if (init != null && forceAdopt) "2" else if (init != null) "1" else "0",
             if (init != null) CryptoEncoding.encodeBase64(init.ephPub) else "-",
             if (init != null) CryptoEncoding.encodeBase64(init.mlkemCiphertext) else "-",
             CryptoEncoding.encodeBase64(dhPub),
@@ -590,7 +637,7 @@ class SecureSessionManager(
                     require(parts[2] == "-" && parts[3] == "-") { "Bad initiation fields" }
                     null
                 }
-                "1" -> {
+                "1", "2" -> {
                     val ephPub = CryptoEncoding.decodeBase64(parts[2])
                     val mlkemCt = CryptoEncoding.decodeBase64(parts[3])
                     require(ephPub.size == 32) { "Bad ephemeral key length" }
@@ -618,7 +665,8 @@ class SecureSessionManager(
                 pn = pn,
                 headerBytes = header.toByteArray(Charsets.UTF_8),
                 ciphertext = ciphertext,
-                signature = signature
+                signature = signature,
+                forceAdopt = parts[1] == "2"
             )
         } catch (e: SecurityException) {
             throw e
