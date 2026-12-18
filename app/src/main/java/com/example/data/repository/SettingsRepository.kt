@@ -48,14 +48,24 @@ class SettingsRepository(private val context: Context) {
         val LAN_DISCOVERY = booleanPreferencesKey("lan_discovery")
         val SHARE_PRESENCE = booleanPreferencesKey("share_presence")
         val AUTO_UPDATE = booleanPreferencesKey("auto_update_check")
+        /** v1.1.7 one-time sticky-Tor migration marker. */
+        val TOR_SOCKS_MIGRATED_V117 = booleanPreferencesKey("tor_socks_migrated_v117")
     }
 
     val settingsFlow: Flow<SecurityAndNetworkSettings> = context.dataStore.data.map { prefs ->
         val paranoid = prefs[Keys.TOR_PARANOID] ?: false
+        val torMigrated = prefs[Keys.TOR_SOCKS_MIGRATED_V117] ?: false
         SecurityAndNetworkSettings(
-            preloadTorDaemon = prefs[Keys.PRELOAD_TOR] ?: false,
+            // Read normalization (v1.1.7): a sticky pre-migration
+            // bridge/preload value is ignored outside paranoid mode
+            // until the migration runs or the user toggles manually.
+            preloadTorDaemon = TorPolicy.preloadNormalized(
+                paranoid, torMigrated, prefs[Keys.PRELOAD_TOR] ?: false
+            ),
             torParanoidMode = paranoid,
-            torSocksBridge = prefs[Keys.TOR_SOCKS] ?: paranoid,
+            torSocksBridge = TorPolicy.socksBridgeNormalized(
+                paranoid, torMigrated, prefs[Keys.TOR_SOCKS] ?: false
+            ),
             torCircuitHops = prefs[Keys.TOR_HOPS] ?: 3,
             screenshotProtection = prefs[Keys.SCREENSHOT_PROTECTION] ?: paranoid,
             stripExifMetadata = prefs[Keys.STRIP_EXIF] ?: true,
@@ -69,12 +79,36 @@ class SettingsRepository(private val context: Context) {
         )
     }
 
+    /**
+     * One-time v1.1.7 migration: clear sticky tor_socks_bridge /
+     * preload_tor_daemon left behind by an earlier paranoid-mode
+     * session, unless paranoid mode is currently on. Manual toggles
+     * mark the migration done so a deliberate choice is never cleared.
+     */
+    suspend fun migrateStickyTorSettingsV117() {
+        context.dataStore.edit { prefs ->
+            val migrated = prefs[Keys.TOR_SOCKS_MIGRATED_V117] ?: false
+            if (!migrated) {
+                val paranoid = prefs[Keys.TOR_PARANOID] ?: false
+                if (TorPolicy.shouldClearStickyTorOnMigration(paranoid, migrated)) {
+                    prefs[Keys.TOR_SOCKS] = false
+                    prefs[Keys.PRELOAD_TOR] = false
+                }
+                prefs[Keys.TOR_SOCKS_MIGRATED_V117] = true
+            }
+        }
+    }
+
     suspend fun setPreloadTorDaemon(enabled: Boolean) {
-        context.dataStore.edit { it[Keys.PRELOAD_TOR] = enabled }
+        context.dataStore.edit {
+            it[Keys.PRELOAD_TOR] = enabled
+            it[Keys.TOR_SOCKS_MIGRATED_V117] = true
+        }
     }
 
     suspend fun setTorParanoidMode(enabled: Boolean) {
         context.dataStore.edit { prefs ->
+            prefs[Keys.TOR_SOCKS_MIGRATED_V117] = true
             prefs[Keys.TOR_PARANOID] = enabled
             if (enabled) {
                 prefs[Keys.PRELOAD_TOR] = true
@@ -89,12 +123,18 @@ class SettingsRepository(private val context: Context) {
                 // disabled DHT fallback after paranoid mode was off.
                 prefs[Keys.TOR_SOCKS] =
                     TorPolicy.socksBridgeAfterParanoidToggle(false, prefs[Keys.TOR_SOCKS] ?: false)
+                // Paranoid mode forced preload on too; clear it so Tor
+                // does not keep preloading after paranoid mode is off.
+                prefs[Keys.PRELOAD_TOR] = false
             }
         }
     }
 
     suspend fun setTorSocksBridge(enabled: Boolean) {
-        context.dataStore.edit { it[Keys.TOR_SOCKS] = enabled }
+        context.dataStore.edit {
+            it[Keys.TOR_SOCKS] = enabled
+            it[Keys.TOR_SOCKS_MIGRATED_V117] = true
+        }
     }
 
     suspend fun setTorCircuitHops(hops: Int) {

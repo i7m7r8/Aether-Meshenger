@@ -270,9 +270,12 @@ class GlobalP2pTransport {
     }
 
     private fun bindUdpSocket(preferredPort: Int): DatagramSocket {
-        // No SO_REUSEADDR (v1.1.6): reuse let a stale socket shadow
-        // the real listener; bind failure must surface as fallback.
+        // v1.1.7: SO_REUSEADDR with the old socket closed first (see
+        // start()) so a rebind after process/network churn cannot
+        // black-hole on TIME_WAIT; bind failure still surfaces as
+        // ephemeral fallback.
         fun bind(port: Int): DatagramSocket = DatagramSocket(null).apply {
+            reuseAddress = true
             receiveBufferSize = 524_288
             sendBufferSize = 524_288
             bind(InetSocketAddress(port))
@@ -379,7 +382,18 @@ class GlobalP2pTransport {
 
     private fun forwardTextFrame(text: String, senderIp: String, senderPort: Int) {
         scope.launch {
+            // Handler exceptions must be visible, never swallowed: a
+            // throwing frame handler looked exactly like a LAN black
+            // hole (peer online, nothing arrives, no error anywhere).
             runCatching { onPacketReceived?.invoke(text, senderIp, senderPort) }
+                .onFailure { e ->
+                    Log.w(
+                        TAG,
+                        "forwardTextFrame handler failed from $senderIp:$senderPort " +
+                            "type=${text.split("|").getOrNull(1) ?: "?"}: ${e.message}",
+                        e
+                    )
+                }
         }
     }
 
@@ -606,8 +620,14 @@ class GlobalP2pTransport {
         // source is the NAT-mapped endpoint (paired with the source port).
         // Never file a public IP as lanIp or a listen port as publicPort.
         val senderIsLan = EndpointPolicy.isPrivateIp(senderIp)
+        // v1.1.7: prefer the real source pair over the advertised
+        // public pair (advertised can be stale/poisoned; the source is
+        // where the peer's live socket demonstrably is). Advertised is
+        // only used when the source is LAN, and never in poison shape.
         val advertisedPublicIp = frame.publicIp?.takeIf { EndpointPolicy.isUsablePublicIp(it) }
-        val advertisedPublicPort = frame.publicPort.takeIf { it in 1..65535 } ?: 0
+        val advertisedPublicPort = frame.publicPort.takeIf {
+            it in 1..65535 && it != EndpointPolicy.LISTEN_PORT
+        } ?: 0
         registerPeerCandidate(
             PeerEndpointCandidate(
                 nodeId = frame.nodeId,
@@ -618,10 +638,15 @@ class GlobalP2pTransport {
                 } else {
                     0
                 },
-                publicIp = advertisedPublicIp ?: if (senderIsLan) null else senderIp,
+                publicIp = if (senderIsLan) {
+                    advertisedPublicIp?.takeIf { advertisedPublicPort > 0 }
+                } else {
+                    senderIp
+                },
                 publicPort = when {
-                    advertisedPublicIp != null && advertisedPublicPort > 0 -> advertisedPublicPort
                     !senderIsLan -> senderPort
+                    advertisedPublicIp != null && advertisedPublicPort > 0 ->
+                        advertisedPublicPort
                     else -> 0
                 },
                 onionAddress = null,
@@ -642,6 +667,8 @@ class GlobalP2pTransport {
         }
         // Simultaneous open: if the peer advertised a different public
         // endpoint than its source, punch that too (rate-limited).
+        // Poison advertised pairs are already filtered above, and the
+        // source pair is the alternative that makes skipping safe.
         if (advertisedPublicIp != null && advertisedPublicPort > 0 &&
             (advertisedPublicIp != senderIp || advertisedPublicPort != senderPort)
         ) {
@@ -738,11 +765,9 @@ class GlobalP2pTransport {
             .sortedByDescending { it.lastHeardMs }
             .take(MAX_PUNCH_PEERS_PER_ROUND)
         for (peer in peers) {
-            val endpoints = LinkedHashSet<Pair<String, Int>>()
-            peer.lanIp?.takeIf { it.isNotBlank() && !it.endsWith(".onion", true) && peer.lanPort > 0 }
-                ?.let { endpoints.add(it to peer.lanPort) }
-            peer.publicIp?.takeIf { it.isNotBlank() && !it.endsWith(".onion", true) && peer.publicPort > 0 }
-                ?.let { endpoints.add(it to peer.publicPort) }
+            // Authenticated source first, LAN, public; poisoned public
+            // pair skipped when an alternative exists (v1.1.7).
+            val endpoints = EndpointPolicy.punchEndpoints(peer)
             for ((host, port) in endpoints) {
                 val started = startPunchBurst(
                     host, port, localNodeId, listenPort,
@@ -1015,6 +1040,8 @@ class GlobalP2pTransport {
                         (it.reachable || it.verified) &&
                         !it.publicIp.isNullOrBlank() &&
                         it.publicPort in 1..65535 &&
+                        // Never gossip the poison shape.
+                        !EndpointPolicy.isPoisonPublicPair(it.publicIp, it.publicPort) &&
                         isSafeGossipField(it.nodeId) &&
                         isSafeGossipField(it.publicIp ?: "")
                 }
@@ -1044,6 +1071,8 @@ class GlobalP2pTransport {
                     val port = cols[3].trim().toIntOrNull() ?: return@mapNotNull null
                     if (!isSafeGossipField(nodeId) || !isSafeGossipField(ip)) return@mapNotNull null
                     if (port !in 1..65535 || ip.endsWith(".onion", true)) return@mapNotNull null
+                    // Drop poison-shape gossip rows on receipt too.
+                    if (EndpointPolicy.isPoisonPublicPair(ip, port)) return@mapNotNull null
                     "$nodeId,,$ip,$port,"
                 }
                 .take(MAX_GOSSIP_ENTRIES)

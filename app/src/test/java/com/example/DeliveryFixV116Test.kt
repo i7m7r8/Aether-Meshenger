@@ -172,20 +172,38 @@ class DeliveryFixV116Test {
                 authIp = "203.0.113.7", authPort = 54321
             )
         )
-        // DHT/gossip/PUNCH hint with different endpoints: fill-only.
-        val after = EndpointPolicy.merge(
+        // v1.1.7 intentional change: a pure hint (unverified AND
+        // unreachable) is still fill-only against a fresh trusted
+        // pair, but a REACHABLE report is evidence and corrects it
+        // (the v1.1.6 fill-only-for-reachable rule locked poison in).
+        val hintAfter = EndpointPolicy.merge(
+            trusted,
+            candidate(
+                lanIp = "192.168.1.99", lanPort = 1111,
+                publicIp = "198.51.100.3", publicPort = 61000,
+                verified = false, reachable = false
+            ),
+            nowMs = 2_000L
+        )
+        assertEquals("192.168.1.5", hintAfter.lanIp)
+        assertEquals(42420, hintAfter.lanPort)
+        assertEquals("203.0.113.7", hintAfter.publicIp)
+        assertEquals(54321, hintAfter.publicPort)
+        assertEquals(54321, hintAfter.lastAuthenticatedPort)
+        val reachableAfter = EndpointPolicy.merge(
             trusted,
             candidate(
                 lanIp = "192.168.1.99", lanPort = 1111,
                 publicIp = "198.51.100.3", publicPort = 61000,
                 verified = false, reachable = true
-            )
+            ),
+            nowMs = 2_000L
         )
-        assertEquals("192.168.1.5", after.lanIp)
-        assertEquals(42420, after.lanPort)
-        assertEquals("203.0.113.7", after.publicIp)
-        assertEquals(54321, after.publicPort)
-        assertEquals(54321, after.lastAuthenticatedPort)
+        assertEquals("192.168.1.99", reachableAfter.lanIp)
+        assertEquals("198.51.100.3", reachableAfter.publicIp)
+        assertEquals(61000, reachableAfter.publicPort)
+        // Authenticated pair is never rewritten by unverified reports.
+        assertEquals(54321, reachableAfter.lastAuthenticatedPort)
         // Hint fills a missing pair.
         val filled = EndpointPolicy.merge(
             candidate(publicIp = "203.0.113.7", publicPort = 54321, verified = true),

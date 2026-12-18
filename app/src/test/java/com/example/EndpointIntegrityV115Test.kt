@@ -140,7 +140,7 @@ class EndpointIntegrityV115Test {
             publicIp = "203.0.113.7", publicPort = 54321,
             authIp = "203.0.113.7", authPort = 54321
         )
-        val ordered = EndpointPolicy.orderedEndpoints(c, "203.0.113.7", 42420)
+        val ordered = EndpointPolicy.orderedEndpoints(c, "203.0.113.7", 42420, nowMs = 2_000L)
         assertEquals("203.0.113.7" to 54321, ordered.first())
         assertEquals("203.0.113.7" to 42420, ordered.last())
         assertTrue(ordered.contains("192.168.1.5" to 42420))

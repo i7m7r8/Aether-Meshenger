@@ -24,6 +24,7 @@ import com.example.data.local.SwarmFileEntity
 import com.example.data.repository.IncomingCallInvite
 import com.example.data.repository.RemoteCallSignal
 import com.example.data.repository.SecurityAndNetworkSettings
+import com.example.data.repository.OutboxDiagnostics
 import com.example.download.MultiChunkDownloadItem
 import com.example.media.ActiveMediaSessionState
 import com.example.media.AetherMediaService
@@ -252,6 +253,21 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     val outboxEntries: StateFlow<List<OutboxEntity>> = repo.outboxFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val keyChangeWarning: StateFlow<String?> = repo.keyChangeWarning
+
+    /** Shared diagnostics builder (same as repository). */
+    fun diagnosticsFor(peerNodeId: String?): OutboxDiagnostics? {
+        if (peerNodeId.isNullOrBlank()) return null
+        val entries = outboxEntries.value
+        if (entries.none { it.peerNodeId == peerNodeId }) return null
+        return repo.diagnosticsFor(peerNodeId, entries)
+    }
+
+    /** Latest breadcrumb mentioning this peer, for the chat diag view. */
+    fun peerLastDiagnostic(peerNodeId: String?): String {
+        if (peerNodeId.isNullOrBlank()) return p2pTelemetry.value.lastSendDiagnostic
+        return repo.peerBreadcrumbs(peerNodeId).lastOrNull()
+            ?: p2pTelemetry.value.lastSendDiagnostic
+    }
     val bootstrapError: StateFlow<String?> = repo.bootstrapError
     val torrentStatus: StateFlow<TorrentStreamStatus> = torrentServer.status
 
@@ -752,8 +768,12 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     fun addDirectPeer(name: String, ip: String, port: Int, nodeId: String, onCreated: (String) -> Unit) {
         viewModelScope.launch {
             val chatId = repo.addDirectPeer(name, ip, port, nodeId)
-            _snackbarEvents.tryEmit("Peer added; discovering via LAN/DHT")
-            onCreated(chatId)
+            if (chatId.isBlank()) {
+                _snackbarEvents.tryEmit("Invalid peer node ID (must be 40 hex characters)")
+            } else {
+                _snackbarEvents.tryEmit("Peer added; discovering via LAN/DHT")
+                onCreated(chatId)
+            }
         }
     }
 

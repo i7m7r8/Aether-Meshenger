@@ -128,15 +128,21 @@ object CallNotificationManager {
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
     }
 
+    /** Returns false when the notification could not be shown
+     *  (permission missing / notify failure) so callers can record a
+     *  diagnostic instead of silently losing the request alert. */
     fun showContactRequestNotification(
         context: Context,
         requestId: String,
         peerNodeId: String,
         peerName: String,
         bio: String
-    ) {
+    ): Boolean {
         ensureChannels(context)
-        if (!hasPostNotificationsPermission(context)) return
+        if (!hasPostNotificationsPermission(context)) {
+            Log.w(TAG, "POST_NOTIFICATIONS not granted; contact request alert suppressed")
+            return false
+        }
 
         val notifyId = CONTACT_REQ_NOTIFY_BASE + (peerNodeId.hashCode() and 0x0FFF)
         val openSheetIntent = PendingIntent.getActivity(
@@ -195,8 +201,9 @@ object CallNotificationManager {
             .build()
 
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        runCatching { nm.notify(notifyId, notification) }
+        return runCatching { nm.notify(notifyId, notification); true }
             .onFailure { Log.w(TAG, "Failed to post contact request notification: ${it.message}") }
+            .getOrDefault(false)
     }
 
     fun dismissContactRequestNotification(context: Context, peerNodeId: String) {

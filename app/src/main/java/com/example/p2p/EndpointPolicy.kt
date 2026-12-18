@@ -27,6 +27,18 @@ object EndpointPolicy {
 
     const val LISTEN_PORT = 42420
 
+    /** A hint may not move a LAN pair heard from within this window. */
+    const val LAN_HINT_BLOCK_FRESH_MS = 120_000L
+
+    /** Authenticated source pair is deprioritized after this age when a
+     *  fresher alternative endpoint exists. */
+    const val AUTH_ENDPOINT_TTL_MS = 300_000L
+
+    /** The poisoned shape: a usable public IP paired with the bare
+     *  listen port (almost always a LAN listen port filed as public). */
+    fun isPoisonPublicPair(ip: String?, port: Int): Boolean =
+        isUsablePublicIp(ip) && port == LISTEN_PORT
+
     fun isPrivateIp(ip: String?): Boolean {
         if (ip.isNullOrBlank()) return false
         val host = ip.trim()
@@ -95,20 +107,38 @@ object EndpointPolicy {
         if (existing == null) return incoming
 
         val protectIdentity = existing.verified && !incoming.verified
-        // v1.1.6: an unverified hint (DHT/gossip/PUNCH/DB row) may only
-        // FILL a missing pair; it never overwrites a reachable or
-        // authenticated pair (that clobber killed same-WiFi delivery).
+        // v1.1.7 (endpoint lock-in fix): a pure hint is unverified AND
+        // unreachable. A reachable report (PUNCH/PUNCH_ACK source pair,
+        // DHT endpoint that just ACKed) is evidence, not a hint, and may
+        // correct a stale/poisoned pair. Even a hint may correct:
+        //  - a LAN pair that is stale (>=120s since last heard/auth), and
+        //  - a poisoned public pair (usable public IP + listen port).
+        // v1.1.6 blocked every hint forever once the existing candidate
+        // was trusted, so one poisoned/stale pair could never heal.
         val existingTrusted = existing.reachable || existing.verified ||
             (existing.lastAuthenticatedIp != null && existing.lastAuthenticatedPort > 0)
-        val hintOnly = !incoming.verified && existingTrusted
+        val hintOnly = !incoming.verified && !incoming.reachable && existingTrusted
+        val existingLanUsable = isUsableLanIp(existing.lanIp) && existing.lanPort > 0
+        val existingLanFresh = existingLanUsable &&
+            nowMs - maxOf(existing.lastHeardMs, existing.lastAuthenticatedMs) <
+            LAN_HINT_BLOCK_FRESH_MS
+        val lanHintBlocked = hintOnly && existingLanFresh
+        val existingPublicUsable = isUsablePublicIp(existing.publicIp) &&
+            existing.publicPort > 0
+        val existingPublicPoison = isUsablePublicIp(existing.publicIp) &&
+            existing.publicPort == LISTEN_PORT
+        val publicHintBlocked = hintOnly && existingPublicUsable &&
+            !existingPublicPoison
 
         // LAN: only moves when the report actually carries a LAN IP.
-        val lanIp = if (hintOnly && existing.lanIp != null) existing.lanIp
+        val lanIp = if (lanHintBlocked && incoming.lanIp != null) existing.lanIp
             else incoming.lanIp ?: existing.lanIp
         val lanPort = when {
-            hintOnly && existing.lanIp != null -> existing.lanPort
+            lanHintBlocked && incoming.lanIp != null -> existing.lanPort
             incoming.lanIp != null && incoming.lanPort > 0 -> incoming.lanPort
-            incoming.lanIp != null -> existing.lanPort
+            incoming.lanIp != null && incoming.lanIp == existing.lanIp ->
+                existing.lanPort
+            incoming.lanIp != null -> LISTEN_PORT
             else -> existing.lanPort
         }
 
@@ -125,7 +155,7 @@ object EndpointPolicy {
         val publicIp: String?
         val publicPort: Int
         when {
-            hintOnly && existing.publicIp != null -> {
+            publicHintBlocked && incoming.publicIp != null -> {
                 publicIp = existing.publicIp
                 publicPort = existing.publicPort
             }
@@ -141,10 +171,20 @@ object EndpointPolicy {
                 publicIp = incoming.publicIp
                 publicPort = incoming.publicPort
             }
+            existingPublicPoison && incoming.publicIp == existing.publicIp -> {
+                // DB re-seed of the poisoned IP with no port: de-poison
+                // to ip + unknown port instead of retaining :42420.
+                publicIp = incoming.publicIp
+                publicPort = 0
+            }
+            existing.publicIp == null -> {
+                publicIp = incoming.publicIp
+                publicPort = 0
+            }
             else -> {
                 // New public IP without a port: keep the old pair rather
                 // than pairing the new IP with a stale/listen port.
-                publicIp = existing.publicIp ?: incoming.publicIp
+                publicIp = existing.publicIp
                 publicPort = existing.publicPort
             }
         }
@@ -221,31 +261,51 @@ object EndpointPolicy {
     fun orderedEndpoints(
         candidate: PeerEndpointCandidate?,
         primaryHost: String?,
-        primaryPort: Int
+        primaryPort: Int,
+        nowMs: Long = System.currentTimeMillis()
     ): List<Pair<String, Int>> {
-        val out = linkedSetOf<Pair<String, Int>>()
-        candidate?.lastAuthenticatedIp?.takeIf { it.isNotBlank() }
-            ?.takeIf { candidate.lastAuthenticatedPort > 0 }
-            ?.let { out.add(it to candidate.lastAuthenticatedPort) }
+        val alternatives = linkedSetOf<Pair<String, Int>>()
         candidate?.lanIp?.takeIf { isUsableLanIp(it) && candidate.lanPort > 0 }
-            ?.let { out.add(it to candidate.lanPort) }
+            ?.let { alternatives.add(it to candidate.lanPort) }
         candidate?.publicIp?.takeIf { isUsablePublicIp(it) && candidate.publicPort > 0 }
-            ?.let { out.add(it to candidate.publicPort) }
+            ?.let { alternatives.add(it to candidate.publicPort) }
         if (!primaryHost.isNullOrBlank() && primaryPort in 1..65535 &&
             !isLoopbackIp(primaryHost) && !primaryHost.endsWith(".onion", true)
         ) {
-            out.add(primaryHost to primaryPort)
+            alternatives.add(primaryHost to primaryPort)
         }
+        val auth = candidate?.lastAuthenticatedIp?.takeIf { it.isNotBlank() }
+            ?.takeIf { candidate.lastAuthenticatedPort > 0 }
+            ?.let { it to candidate.lastAuthenticatedPort }
+        // v1.1.7: a stale authenticated pair (>300s, or no timestamp)
+        // must not shadow fresher LAN/public routes forever; it goes
+        // last (never dropped) when any alternative exists.
+        val authStale = candidate == null ||
+            candidate.lastAuthenticatedMs <= 0L ||
+            nowMs - candidate.lastAuthenticatedMs > AUTH_ENDPOINT_TTL_MS
+        val out = linkedSetOf<Pair<String, Int>>()
+        if (auth != null && !(authStale && alternatives.any { it != auth })) {
+            out.add(auth)
+        }
+        out.addAll(alternatives)
         // Deprioritize (never drop) a public listen-port endpoint when a
         // non-listen-port alternative exists: it is almost always the
         // poisoned shape, but on a LAN/port-forwarded peer it can work.
         val hasBetter = out.any { (h, p) -> p != LISTEN_PORT && isUsablePublicIp(h) } ||
             out.any { (h, _) -> isUsableLanIp(h) }
-        if (!hasBetter) return out.toList()
-        val (poisoned, rest) = out.partition { (h, p) ->
-            p == LISTEN_PORT && isUsablePublicIp(h)
+        val ordered = if (!hasBetter) {
+            out.toList()
+        } else {
+            val (poisoned, rest) = out.partition { (h, p) ->
+                p == LISTEN_PORT && isUsablePublicIp(h)
+            }
+            rest + poisoned
         }
-        return rest + poisoned
+        return if (auth != null && authStale && alternatives.any { it != auth }) {
+            ordered.filter { it != auth } + auth
+        } else {
+            ordered
+        }
     }
 
     /**
@@ -268,11 +328,31 @@ object EndpointPolicy {
             .filter { (ip, port) -> ip.isNotBlank() && port in 1..65535 }
             .distinct()
             .sortedWith(
-                compareByDescending<Pair<String, Int>> { it in known }
-                    .thenBy { (ip, port) ->
-                        if (port == LISTEN_PORT && isUsablePublicIp(ip)) 1 else 0
-                    }
+                // v1.1.7: poison penalty BEFORE the known bonus — a
+                // known poisoned pair must not outrank a fresh
+                // non-poison DHT endpoint.
+                compareBy<Pair<String, Int>> { (ip, port) ->
+                    if (isPoisonPublicPair(ip, port)) 1 else 0
+                }.thenByDescending { it in known }
             )
+    }
+
+    /** Punch targets for a candidate: authenticated first, then LAN,
+     *  then public; a poisoned public pair is skipped when any
+     *  alternative exists. */
+    fun punchEndpoints(
+        candidate: PeerEndpointCandidate?,
+        primaryHost: String? = null,
+        primaryPort: Int = 0,
+        nowMs: Long = System.currentTimeMillis()
+    ): List<Pair<String, Int>> {
+        val ordered = orderedEndpoints(candidate, primaryHost, primaryPort, nowMs)
+        val hasAlternative = ordered.any { (h, p) -> !isPoisonPublicPair(h, p) }
+        return if (hasAlternative) {
+            ordered.filter { (h, p) -> !isPoisonPublicPair(h, p) }
+        } else {
+            ordered
+        }
     }
 }
 
@@ -516,6 +596,10 @@ object TcpEndpointPolicy {
         return when {
             isLan && advertisedListenPort in 1..65535 -> advertisedListenPort
             viaTcp && knownPort in 1..65535 -> knownPort
+            // v1.1.7: TCP from a non-LAN source with no known port has
+            // NO usable row port (0) — inventing the listen port here
+            // created the publicIp:42420 poison pair.
+            viaTcp && !isLan -> 0
             viaTcp -> EndpointPolicy.LISTEN_PORT
             else -> remotePort
         }
@@ -536,4 +620,119 @@ object TorPolicy {
     /** Turning paranoid mode off must clear the SOCKS bridge it forced on. */
     fun socksBridgeAfterParanoidToggle(enabled: Boolean, previousBridge: Boolean): Boolean =
         if (enabled) true else false
+
+    /**
+     * v1.1.7 one-time sticky-Tor migration: installs that once enabled
+     * paranoid mode kept tor_socks_bridge/preload persisted forever.
+     * Until the migration has run (or the user toggles manually, which
+     * marks it run), a stored bridge/preload value is not trusted
+     * outside paranoid mode.
+     */
+    fun shouldClearStickyTorOnMigration(paranoid: Boolean, migrated: Boolean): Boolean =
+        !migrated && !paranoid
+
+    /** Read normalization for the SOCKS bridge toggle. */
+    fun socksBridgeNormalized(paranoid: Boolean, migrated: Boolean, stored: Boolean): Boolean =
+        paranoid || (migrated && stored)
+
+    /** Read normalization for the Tor preload toggle (same sticky bug). */
+    fun preloadNormalized(paranoid: Boolean, migrated: Boolean, stored: Boolean): Boolean =
+        paranoid || (migrated && stored)
+
+    /** Diagnostic route label for a send attempt. */
+    fun routeLabel(torParanoidMode: Boolean): String =
+        if (torParanoidMode) "socks-onion" else "direct-udp+tcp"
+}
+
+/** Pure node-id validation: nodeId = sha256(ed25519Public).take(40) hex. */
+object NodeIdPolicy {
+    fun isValidNodeId(raw: String?): Boolean {
+        val id = raw?.trim()?.lowercase() ?: return false
+        return id.length == 40 && id.all { it in '0'..'9' || it in 'a'..'f' }
+    }
+}
+
+/**
+ * Pure decrypt-failure counting policy (v1.1.7): only failures that
+ * indicate a genuinely desynced session count toward reset. Replays,
+ * malformed envelopes, signature failures and unknown-session frames
+ * must never brick a healthy session (a retrying peer replays by
+ * design, and forged/malformed frames are unauthenticated noise).
+ */
+object DecryptFailurePolicy {
+    fun shouldCount(failureMessage: String?, isIllegalArgument: Boolean = false): Boolean {
+        if (isIllegalArgument) return false
+        val msg = failureMessage?.lowercase() ?: return true
+        return when {
+            "replay" in msg -> false
+            "already-consumed" in msg -> false
+            "signature" in msg -> false
+            "unknown session" in msg -> false
+            "malformed" in msg -> false
+            "bad " in msg -> false
+            "unsupported" in msg -> false
+            "identity mismatch" in msg -> false
+            "does not belong" in msg -> false
+            else -> true
+        }
+    }
+}
+
+/** One outbox row as plain data for the shared diagnostics builder. */
+data class OutboxRowDiag(
+    val outboxId: String,
+    val peerNodeId: String,
+    val frameType: String,
+    val attempts: Int,
+    val nextRetryAt: Long,
+    val lastError: String,
+    val createdAt: Long,
+    val messageId: String? = null
+)
+
+/**
+ * Shared outbox-diagnostics builder (v1.1.7): repository and UI use
+ * this one implementation. lastError is the newest NON-BLANK error —
+ * the old builder took the newest row's error, which was often blank
+ * (owner saw lastError empty with 6 queued / 34 attempts).
+ */
+object DiagnosticsPolicy {
+    data class Summary(
+        val peerNodeId: String,
+        val queuedCount: Int,
+        val maxAttempts: Int,
+        val nextRetryAt: Long,
+        val lastError: String,
+        val frameTypes: List<String>,
+        val parked: Boolean,
+        val rowDetails: List<String>
+    )
+
+    fun newestNonBlankError(rows: List<OutboxRowDiag>): String =
+        rows.filter { it.lastError.isNotBlank() }
+            .maxByOrNull { it.createdAt }?.lastError ?: ""
+
+    fun summarize(peerNodeId: String, rows: List<OutboxRowDiag>): Summary {
+        val mine = rows.filter { it.peerNodeId == peerNodeId }
+            .sortedBy { it.createdAt }
+        return Summary(
+            peerNodeId = peerNodeId,
+            queuedCount = mine.size,
+            maxAttempts = mine.maxOfOrNull { it.attempts } ?: 0,
+            nextRetryAt = mine.minOfOrNull { it.nextRetryAt } ?: 0L,
+            lastError = newestNonBlankError(mine),
+            frameTypes = mine.map { it.frameType }.distinct(),
+            parked = mine.any { OutboxPolicy.isParked(it.attempts) },
+            rowDetails = mine.map { row ->
+                "row id=${row.outboxId} type=${row.frameType} " +
+                    "attempts=${row.attempts} nextRetryAt=${row.nextRetryAt} " +
+                    "createdAt=${row.createdAt} messageId=${row.messageId ?: "-"} " +
+                    "lastError=${row.lastError.ifBlank { "-" }}"
+            }
+        )
+    }
+
+    /** Breadcrumb lines mentioning this peer (full id or 8-char prefix). */
+    fun breadcrumbsForPeer(peerNodeId: String, lines: List<String>): List<String> =
+        lines.filter { it.contains(peerNodeId) || it.contains(peerNodeId.take(8)) }
 }

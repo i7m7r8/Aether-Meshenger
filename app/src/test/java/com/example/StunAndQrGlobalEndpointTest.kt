@@ -299,8 +299,11 @@ class StunAndQrGlobalEndpointTest {
             assertEquals(1234L, merged.lastPunchAckMs)
             assertEquals("04abcdef1234567890abcdef", merged.publicKeyHex)
 
-            // v1.1.6: a later unverified hint must not move a reachable/
-            // verified endpoint nor replace verified identity material.
+            // v1.1.7 intentional change: the existing public pair here
+            // is the poison shape (public IP + listen port), so an
+            // unverified hint MAY correct the endpoint — that lock-in
+            // was the same-WiFi delivery root cause. Verified identity
+            // material (name/onion/key) is still never replaced.
             transport.registerPeerCandidate(
                 hint.copy(
                     displayName = "Mallory",
@@ -311,8 +314,8 @@ class StunAndQrGlobalEndpointTest {
                 )
             )
             merged = transport.dhtPeers["peer_gamma_123"]!!
-            assertEquals("198.51.100.20", merged.publicIp)
-            assertEquals(42420, merged.publicPort)
+            assertEquals("203.0.113.99", merged.publicIp)
+            assertEquals(9999, merged.publicPort)
             assertEquals("Gamma", merged.displayName)
             assertEquals("gammaonion.onion", merged.onionAddress)
             assertEquals("04abcdef1234567890abcdef", merged.publicKeyHex)
