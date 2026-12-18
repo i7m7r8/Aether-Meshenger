@@ -2426,7 +2426,7 @@ class P2pNetworkEngine(private val context: Context) {
             val cm = connectivityManager
             val network = cm?.activeNetwork
             val props = network?.let { cm.getLinkProperties(it) }
-            val hasVpn = cm.getNetworkCapabilities(network)
+            val hasVpn = cm?.getNetworkCapabilities(network)
                 ?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
             val candidates = props?.linkAddresses
                 ?.mapNotNull { it.address as? Inet4Address }
