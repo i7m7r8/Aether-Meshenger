@@ -1,11 +1,7 @@
-import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
-
 plugins {
   alias(libs.plugins.android.application)
   alias(libs.plugins.kotlin.compose)
   alias(libs.plugins.google.devtools.ksp)
-  alias(libs.plugins.secrets)
-  alias(libs.plugins.google.services)
 }
 
 android {
@@ -76,15 +72,6 @@ android {
   }
 }
 
-// Configure the Secrets Gradle Plugin to use .env and .env.example files
-// to match the convention used in Web projects.
-secrets {
-  propertiesFileName = ".env"
-  defaultPropertiesFileName = ".env.example"
-  ignoreList.add("FIREBASE_APPCHECK_DEBUG_TOKEN")
-}
-
-googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }
 
 // Some unused dependencies are commented out below instead of being removed.
 // This makes it easy to add them back in the future if needed.
@@ -152,37 +139,3 @@ dependencies {
   "ksp"(libs.androidx.room.compiler)
   // "ksp"(libs.moshi.kotlin.codegen)
 }
-
-// Surface exact CI task failures as GitHub Actions annotations.
-gradle.taskGraph.addTaskExecutionListener(object : org.gradle.api.execution.TaskExecutionListener {
-  override fun beforeExecute(task: org.gradle.api.Task) {}
-  override fun afterExecute(task: org.gradle.api.Task, state: org.gradle.api.tasks.TaskState) {
-    state.failure?.let { f ->
-      val chain = generateSequence(f) { it.cause }.take(8)
-        .joinToString(" <- ") { it.toString() }
-      println("::error::AETHER_CI_TASK_FAIL " + task.path + " :: " +
-        chain.replace("\n", " | ").take(1800))
-    }
-  }
-})
-tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
-  addTestListener(object : org.gradle.api.tasks.testing.TestListener {
-    override fun beforeSuite(suite: org.gradle.api.tasks.testing.TestDescriptor) {}
-    override fun afterSuite(suite: org.gradle.api.tasks.testing.TestDescriptor,
-                            result: org.gradle.api.tasks.testing.TestResult) {}
-    override fun beforeTest(test: org.gradle.api.tasks.testing.TestDescriptor) {}
-    override fun afterTest(test: org.gradle.api.tasks.testing.TestDescriptor,
-                           result: org.gradle.api.tasks.testing.TestResult) {
-      if (result.resultType == org.gradle.api.tasks.testing.TestResult.ResultType.FAILURE) {
-        println("::error::AETHER_CI_TEST_FAIL " + test.className + "." + test.name +
-          " :: " + (result.exception?.toString() ?: "").replace("\n", " | ").take(900))
-      }
-    }
-  })
-}
-logging.addStandardOutputListener(org.gradle.api.logging.StandardOutputListener { msg ->
-  val t = msg.trim()
-  if (t.startsWith("e: ") || t.contains(": error:") || t.startsWith("error:")) {
-    println("::error::AETHER_COMPILE " + t.take(900))
-  }
-})

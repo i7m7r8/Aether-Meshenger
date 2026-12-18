@@ -19,7 +19,7 @@ data class LocalIdentityEntity(
     /** PeerPublicKeys.encode() bundle: Ed25519 + X25519 + ML-KEM-768 public keys. */
     @ColumnInfo(defaultValue = "''") val publicBundle: String = "",
     /** IdentityKeyMaterial private bundle, wrapped with Android Keystore AES-GCM. */
-    val privateKeyBundleWrapped: String = ""
+    @ColumnInfo(defaultValue = "''") val privateKeyBundleWrapped: String = ""
 )
 
 @Entity(tableName = "peers")
@@ -38,7 +38,7 @@ data class PeerEntity(
     val lastSeenAt: Long,
     val avatarColorHex: Long,
     /** PeerPublicKeys.encode() bundle; empty for legacy peers without real keys. */
-    val publicBundle: String = ""
+    @ColumnInfo(defaultValue = "''") val publicBundle: String = ""
 )
 
 enum class ChatType {
@@ -98,7 +98,7 @@ data class MessageEntity(
     val blockHash: String,
     val pqAlgorithm: String = "ML-KEM-768 + X25519 PQXDH + Double Ratchet + AES-256-GCM",
     /** SENDING | SENT | DELIVERED | READ | FAILED */
-    val deliveryStatus: String = "SENT"
+    @ColumnInfo(defaultValue = "'SENT'") val deliveryStatus: String = "SENT"
 )
 
 @Entity(tableName = "swarm_files")
