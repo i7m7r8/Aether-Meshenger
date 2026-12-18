@@ -299,8 +299,8 @@ class StunAndQrGlobalEndpointTest {
             assertEquals(1234L, merged.lastPunchAckMs)
             assertEquals("04abcdef1234567890abcdef", merged.publicKeyHex)
 
-            // A later unverified hint may move the endpoint (IP change) but
-            // must not replace the verified identity material.
+            // v1.1.6: a later unverified hint must not move a reachable/
+            // verified endpoint nor replace verified identity material.
             transport.registerPeerCandidate(
                 hint.copy(
                     displayName = "Mallory",
@@ -311,8 +311,8 @@ class StunAndQrGlobalEndpointTest {
                 )
             )
             merged = transport.dhtPeers["peer_gamma_123"]!!
-            assertEquals("203.0.113.99", merged.publicIp)
-            assertEquals(9999, merged.publicPort)
+            assertEquals("198.51.100.20", merged.publicIp)
+            assertEquals(42420, merged.publicPort)
             assertEquals("Gamma", merged.displayName)
             assertEquals("gammaonion.onion", merged.onionAddress)
             assertEquals("04abcdef1234567890abcdef", merged.publicKeyHex)

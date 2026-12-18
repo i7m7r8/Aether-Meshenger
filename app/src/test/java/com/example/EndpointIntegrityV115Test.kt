@@ -208,8 +208,10 @@ class EndpointIntegrityV115Test {
         assertFalse(
             OutboxPolicy.isDue("p2", 1, now + 10_000, now, forcePeerNodeId = "p1")
         )
-        // Parked FAILED entries only move on force.
-        assertFalse(OutboxPolicy.isDue("p1", 40, 0L, now))
+        // v1.1.6: parked FAILED entries timer-retry at cap interval
+        // (nextRetryAt in the past = due), and always move on force.
+        assertTrue(OutboxPolicy.isDue("p1", 40, 0L, now))
+        assertFalse(OutboxPolicy.isDue("p1", 40, now + 60_000, now))
         assertTrue(
             OutboxPolicy.isDue("p1", 40, 0L, now, forcePeerNodeId = "p1")
         )
