@@ -595,7 +595,7 @@ class P2pNetworkEngine(private val context: Context) {
             payload.put("bundle", me.publicBundle)
             bundleSignature().takeIf { it.isNotBlank() }?.let { payload.put("bundleSig", it) }
         }
-        return signFrame(type, payload.toByteArray(Charsets.UTF_8))
+        return signFrame(type, payload.toString().toByteArray(Charsets.UTF_8))
     }
 
     /** Directed HELLO: bundle only until the peer ACKs/sights us once. */
