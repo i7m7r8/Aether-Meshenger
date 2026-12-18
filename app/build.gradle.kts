@@ -18,18 +18,6 @@ android {
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
 
-  // Per-ABI APKs: a phone downloads/installs one ABI instead of all of
-  // them (libvlc/webrtc/tor/mlkit native libs dominate the 174 MB
-  // universal APK). arm64-v8a is the primary target.
-  splits {
-    abi {
-      isEnable = true
-      reset()
-      include("arm64-v8a", "armeabi-v7a", "x86_64")
-      isUniversalApk = false
-    }
-  }
-
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
   // and updating Android apps in AI Studio.
   signingConfigs {
@@ -50,28 +38,16 @@ android {
 
   buildTypes {
     release {
-      isCrunchPngs = true
-      // R8 + resource shrinking: the single biggest dex/resource win.
-      isMinifyEnabled = true
-      isShrinkResources = true
+      isCrunchPngs = false
+      isMinifyEnabled = false
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-      // Real upload key when provided; otherwise fall back to the stable
-      // debug keystore so CI release APKs stay installable by the owner.
-      signingConfig = if (System.getenv("KEYSTORE_PATH") != null ||
-        file("${rootDir}/my-upload-key.jks").exists()
-      ) {
-        signingConfigs.getByName("release")
-      } else {
-        signingConfigs.getByName("debugConfig")
-      }
+      // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
+      // AI Studio.
+      signingConfig = signingConfigs.getByName("release")
     }
     debug {
-      // The owner installs the CI debug APK, so it gets the same size
-      // treatment: R8 + resource shrinking + ABI splits + compressed
-      // native libs. Still debuggable and debug-signed.
-      isMinifyEnabled = true
-      isShrinkResources = true
-      proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+      // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
+      // AI Studio.
       signingConfig = signingConfigs.getByName("debugConfig")
     }
   }
@@ -86,8 +62,6 @@ android {
   testOptions { unitTests { isIncludeAndroidResources = true } }
   packaging {
     jniLibs {
-      // Legacy packaging stores .so compressed in the APK (extracted at
-      // install): smaller download than uncompressed direct-mmap storage.
       useLegacyPackaging = true
       pickFirsts += listOf("lib/**/libc++_shared.so")
     }
@@ -195,26 +169,12 @@ tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
   })
 }
 
-
-
-// Surface configuration-phase failures as annotations too (task listener
-// above only sees task failures; a config failure is otherwise invisible).
+// Surface configuration-phase failures as annotations too.
 gradle.buildFinished { result ->
   result.failure?.let { f ->
     val chain = generateSequence(f) { it.cause }.take(8)
       .joinToString(" <- ") { it.toString() }
     println("::error::AETHER_CI_BUILD_FAIL :: " +
       chain.replace("\n", " | ").replace("%", "%%").take(1800))
-  }
-  // CI uploads .../apk/debug/app-debug.apk; with ABI splits the arm64 APK
-  // has a split name, so copy it to the expected artifact name.
-  val debugDir = layout.buildDirectory.dir("outputs/apk/debug").get().asFile
-  val arm64Apk = java.io.File(debugDir, "app-arm64-v8a-debug.apk")
-  if (arm64Apk.exists()) {
-    arm64Apk.copyTo(java.io.File(debugDir, "app-debug.apk"), overwrite = true)
-  }
-  val apkDir = layout.buildDirectory.dir("outputs/apk").get().asFile
-  apkDir.walkTopDown().filter { it.extension == "apk" }.sortedBy { it.path }.forEach { apk ->
-    println("::notice::AETHER_APK_SIZE " + apk.relativeTo(apkDir).path + " = " + apk.length() + " bytes")
   }
 }
