@@ -236,7 +236,7 @@ class DeliveryFixV117Test {
         val lines = listOf(
             "100 send SECURE peer=peer1full endpoints=192.168.0.122:42420",
             "200 send SECURE peer=otherpeer endpoints=203.0.113.7:54321",
-            "300 queued peer=peer1fu reason=NO_ROUTE"
+            "300 queued peer=peer1ful reason=NO_ROUTE"
         )
         assertEquals(2, DiagnosticsPolicy.breadcrumbsForPeer("peer1full", lines).size)
     }
