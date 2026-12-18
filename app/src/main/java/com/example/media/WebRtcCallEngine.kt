@@ -231,16 +231,18 @@ class WebRtcCallEngine(context: Context) {
         pc.createOffer(object : SdpObserver {
             override fun onCreateSuccess(description: SessionDescription) {
                 pc.setLocalDescription(object : SdpObserver {
-                    override fun onSetSuccess() = onSdp(description.description)
-                    override fun onSetFailure(error: String) =
+                    override fun onSetSuccess() { onSdp(description.description) }
+                    override fun onSetFailure(error: String) {
                         listener.onError("Failed to set local offer: $error")
+                        }
                     override fun onCreateSuccess(d: SessionDescription) = Unit
                     override fun onCreateFailure(error: String) = Unit
                 }, description)
             }
 
-            override fun onCreateFailure(error: String) =
+            override fun onCreateFailure(error: String) {
                 listener.onError("Failed to create offer: $error")
+                }
 
             override fun onSetSuccess() = Unit
             override fun onSetFailure(error: String) = Unit
@@ -266,24 +268,27 @@ class WebRtcCallEngine(context: Context) {
                 pc.createAnswer(object : SdpObserver {
                     override fun onCreateSuccess(description: SessionDescription) {
                         pc.setLocalDescription(object : SdpObserver {
-                            override fun onSetSuccess() = onSdp(description.description)
-                            override fun onSetFailure(error: String) =
+                            override fun onSetSuccess() { onSdp(description.description) }
+                            override fun onSetFailure(error: String) {
                                 listener.onError("Failed to set local answer: $error")
+                                }
                             override fun onCreateSuccess(d: SessionDescription) = Unit
                             override fun onCreateFailure(error: String) = Unit
                         }, description)
                     }
 
-                    override fun onCreateFailure(error: String) =
+                    override fun onCreateFailure(error: String) {
                         listener.onError("Failed to create answer: $error")
+                        }
 
                     override fun onSetSuccess() = Unit
                     override fun onSetFailure(error: String) = Unit
                 }, MediaConstraints())
             }
 
-            override fun onSetFailure(error: String) =
+            override fun onSetFailure(error: String) {
                 listener.onError("Failed to set remote offer: $error")
+                }
 
             override fun onCreateSuccess(d: SessionDescription) = Unit
             override fun onCreateFailure(error: String) = Unit
@@ -298,9 +303,10 @@ class WebRtcCallEngine(context: Context) {
         }
         val answer = SessionDescription(SessionDescription.Type.ANSWER, sdp)
         pc.setRemoteDescription(object : SdpObserver {
-            override fun onSetSuccess() = onRemoteDescriptionSet()
-            override fun onSetFailure(error: String) =
+            override fun onSetSuccess() { onRemoteDescriptionSet() }
+            override fun onSetFailure(error: String) {
                 listener?.onError("Failed to set remote answer: $error")
+                }
 
             override fun onCreateSuccess(d: SessionDescription) = Unit
             override fun onCreateFailure(error: String) = Unit
