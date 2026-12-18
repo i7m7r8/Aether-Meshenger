@@ -182,6 +182,9 @@ class WebRtcCallEngine(context: Context) {
                 bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
                 rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
                 iceTransportsType = PeerConnection.IceTransportsType.ALL
+                // Keep gathering candidates so a WiFi<->mobile-data switch
+                // mid-call produces fresh candidates for ICE restart.
+                continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
                 // No TURN server: CGNAT/symmetric-NAT pairs may fail to connect.
             }
             val pc = pcFactory.createPeerConnection(config, peerConnectionObserver)
@@ -291,6 +294,74 @@ class WebRtcCallEngine(context: Context) {
                 listener.onError("Failed to set remote offer: $error")
                 }
 
+            override fun onCreateSuccess(d: SessionDescription) = Unit
+            override fun onCreateFailure(error: String) = Unit
+        }, offer)
+    }
+
+    /**
+     * ICE restart (caller side): new offer with fresh ICE ufrag/pwd after a
+     * network change or ICE failure. The peer answers via
+     * [handleRestartOffer]; media tracks/senders are untouched.
+     */
+    fun createRestartOffer(onSdp: (String) -> Unit) {
+        val pc = synchronized(lock) { peerConnection } ?: run {
+            listener?.onError("ICE restart before call started")
+            return
+        }
+        val constraints = MediaConstraints().apply {
+            mandatory.add(MediaConstraints.KeyValuePair("IceRestart", "true"))
+        }
+        pc.createOffer(object : SdpObserver {
+            override fun onCreateSuccess(description: SessionDescription) {
+                pc.setLocalDescription(object : SdpObserver {
+                    override fun onSetSuccess() { onSdp(description.description) }
+                    override fun onSetFailure(error: String) {
+                        listener?.onError("Failed to set restart offer: $error")
+                    }
+                    override fun onCreateSuccess(d: SessionDescription) = Unit
+                    override fun onCreateFailure(error: String) = Unit
+                }, description)
+            }
+            override fun onCreateFailure(error: String) {
+                listener?.onError("Failed to create restart offer: $error")
+            }
+            override fun onSetSuccess() = Unit
+            override fun onSetFailure(error: String) = Unit
+        }, constraints)
+    }
+
+    /** ICE restart (callee side): answer a restart offer on the live PC. */
+    fun handleRestartOffer(remoteOfferSdp: String, onSdp: (String) -> Unit) {
+        val pc = synchronized(lock) { peerConnection } ?: run {
+            listener?.onError("Restart offer before call started")
+            return
+        }
+        val offer = SessionDescription(SessionDescription.Type.OFFER, remoteOfferSdp)
+        pc.setRemoteDescription(object : SdpObserver {
+            override fun onSetSuccess() {
+                onRemoteDescriptionSet()
+                pc.createAnswer(object : SdpObserver {
+                    override fun onCreateSuccess(description: SessionDescription) {
+                        pc.setLocalDescription(object : SdpObserver {
+                            override fun onSetSuccess() { onSdp(description.description) }
+                            override fun onSetFailure(error: String) {
+                                listener?.onError("Failed to set restart answer: $error")
+                            }
+                            override fun onCreateSuccess(d: SessionDescription) = Unit
+                            override fun onCreateFailure(error: String) = Unit
+                        }, description)
+                    }
+                    override fun onCreateFailure(error: String) {
+                        listener?.onError("Failed to create restart answer: $error")
+                    }
+                    override fun onSetSuccess() = Unit
+                    override fun onSetFailure(error: String) = Unit
+                }, MediaConstraints())
+            }
+            override fun onSetFailure(error: String) {
+                listener?.onError("Failed to set restart offer: $error")
+            }
             override fun onCreateSuccess(d: SessionDescription) = Unit
             override fun onCreateFailure(error: String) = Unit
         }, offer)

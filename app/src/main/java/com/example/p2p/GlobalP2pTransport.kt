@@ -380,7 +380,11 @@ class GlobalP2pTransport {
             if (_info.value.publicIp == null || ticks % 8 == 0) {
                 scope.launch { probePublicStun() }
             }
-            if (!mainlineDht.status.value.isBootstrapped || ticks % 20 == 0) {
+            // Re-announce every 2 minutes (was 5): mobile-data NAT mappings
+            // and DHT peer-store entries churn faster than WiFi, and a fresh
+            // announce is what lets a peer's lookup find our current endpoint
+            // without anyone pressing "refresh network".
+            if (!mainlineDht.status.value.isBootstrapped || ticks % 8 == 0) {
                 scope.launch { mainlineDht.bootstrapAndAnnounceSelf(nodeId, port) }
             }
         }
@@ -413,6 +417,38 @@ class GlobalP2pTransport {
                 scope.launch { refreshNatDiscovery(port) }
                 scope.launch { mainlineDht.bootstrapAndAnnounceSelf(nodeId, port) }
             }
+        }
+    }
+
+    /**
+     * The default network changed (WiFi<->mobile data, VPN up/down, ...).
+     * Everything learned on the old network is stale: the STUN reflexive
+     * endpoint, UPnP mapping, punch rate-limit windows and pending STUN
+     * transactions. Drop them and immediately re-discover + re-announce +
+     * re-punch, exactly what the manual "refresh network" button did.
+     */
+    fun onNetworkChanged() {
+        lastPunchBurstAtMs.clear()
+        lastPunchAckAtMs.clear()
+        pendingStunTx.clear()
+        _info.update {
+            it.copy(
+                publicIp = null,
+                publicPort = 0,
+                upnpMappedPort = 0,
+                natTraversalReady = false,
+                routeStatus = "Network changed — rediscovering route..."
+            )
+        }
+        if (!clearnetAllowed) return
+        val nodeId = localNodeId
+        val port = listenPort
+        if (port <= 0) return
+        ensureScope()
+        scope.launch { refreshNatDiscovery(port, nodeId.takeIf { it.isNotBlank() }) }
+        if (nodeId.isNotBlank()) {
+            scope.launch { mainlineDht.bootstrapAndAnnounceSelf(nodeId, port) }
+            punchKnownPeers(nodeId, port)
         }
     }
 

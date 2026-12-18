@@ -1,8 +1,13 @@
 package com.example.p2p
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.os.Build
 import android.util.Log
 import com.example.crypto.IdentityCrypto
 import com.example.crypto.IdentityKeyMaterial
@@ -174,9 +179,30 @@ class P2pNetworkEngine(private val context: Context) {
     private val _events = MutableSharedFlow<IncomingP2pEvent>(extraBufferCapacity = 256)
     val events: SharedFlow<IncomingP2pEvent> = _events.asSharedFlow()
 
+    /**
+     * Emitted after an automatic network-change refresh (WiFi<->mobile
+     * data etc.) so the repository can retry the outbox, re-send presence
+     * heartbeats and ICE-restart any live call without user action.
+     */
+    private val _networkChanged = MutableSharedFlow<Unit>(extraBufferCapacity = 16)
+    val networkChanged: SharedFlow<Unit> = _networkChanged.asSharedFlow()
+
     @Volatile private var currentIdentity: LocalIdentityEntity? = null
     @Volatile private var identityMaterial: IdentityKeyMaterial? = null
     @Volatile private var clearnetEnabled: Boolean = true
+
+    /**
+     * Presence privacy toggle (Signal-style): when false we neither send
+     * HELLO heartbeats nor answer them with HELLO_ACK, so contacts see no
+     * online/last-seen for us. Messaging itself is unaffected.
+     */
+    @Volatile private var presenceSharingEnabled: Boolean = true
+
+    private val connectivityManager: ConnectivityManager? =
+        context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile private var lastFingerprint: NetworkFingerprint? = null
+    @Volatile private var lastNetworkRefreshMs: Long = 0L
 
     private var swarmPieceProvider: (suspend (requesterNodeId: String, cid: String, pieceIndex: Int) -> String?)? = null
 
@@ -234,8 +260,15 @@ class P2pNetworkEngine(private val context: Context) {
         return "$head|${QuantumCryptoEngine.encodeBase64(sig)}"
     }
 
+    fun setPresenceSharingEnabled(enabled: Boolean) {
+        presenceSharingEnabled = enabled
+    }
+
+    fun isPresenceSharingEnabled(): Boolean = presenceSharingEnabled
+
     fun startNode(identity: LocalIdentityEntity, enableLanDiscovery: Boolean, useTorSocks: Boolean) {
         currentIdentity = identity
+        startNetworkMonitor()
         if (acceptJob == null || acceptJob?.isActive != true) {
             startTcpAndUdpServers(identity, allowClearnetDht = !useTorSocks)
         }
@@ -287,6 +320,132 @@ class P2pNetworkEngine(private val context: Context) {
             currentIdentity?.let {
                 globalTransport.punchKnownPeers(it.nodeId, port)
                 broadcastLanAnnounce()
+            }
+        }
+    }
+
+    // ---------- auto-reconnect on network change ----------
+
+    private fun fingerprintOf(network: Network?, caps: NetworkCapabilities?): NetworkFingerprint? {
+        if (network == null) return null
+        return NetworkFingerprint(
+            networkId = network.toString().hashCode().toLong(),
+            hasWifi = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true,
+            hasCellular = caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true,
+            hasEthernet = caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true,
+            hasVpn = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true,
+            validated = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true,
+            hasInternet = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+        )
+    }
+
+    /**
+     * Watches the default network. This is the fix for "works on WiFi, on
+     * mobile data only after pressing refresh network": previously nothing
+     * re-ran STUN/DHT-announce/hole-punch when the network changed, so our
+     * announced endpoint and every cached peer route pointed at the old
+     * network. Now any material change triggers the full refresh
+     * automatically (see [ReconnectPolicy]).
+     */
+    private fun startNetworkMonitor() {
+        val cm = connectivityManager ?: return
+        if (networkCallback != null) return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) = evaluateNetwork()
+            override fun onLost(network: Network) = evaluateNetwork()
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) =
+                evaluateNetwork()
+        }
+        networkCallback = callback
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                cm.registerDefaultNetworkCallback(callback)
+            } else {
+                val request = NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build()
+                cm.registerNetworkCallback(request, callback)
+            }
+        }.onFailure { Log.w(TAG, "Network monitor registration failed: ${it.message}") }
+        // Seed the fingerprint so the first callback for the network we
+        // already started on does not count as a change.
+        lastFingerprint = fingerprintOf(cm.activeNetwork, cm.activeNetwork?.let { cm.getNetworkCapabilities(it) })
+    }
+
+    private fun evaluateNetwork() {
+        val cm = connectivityManager ?: return
+        val active = cm.activeNetwork
+        val current = fingerprintOf(active, active?.let { cm.getNetworkCapabilities(it) })
+        val action = ReconnectPolicy.decide(lastFingerprint, current)
+        lastFingerprint = current
+        when (action) {
+            ReconnectAction.NONE -> Unit
+            ReconnectAction.WENT_OFFLINE -> {
+                _telemetry.update {
+                    it.copy(
+                        natTraversalReady = false,
+                        publicIp = null,
+                        publicPort = 0,
+                        statusBanner = "Offline — will auto-reconnect when a network returns"
+                    )
+                }
+            }
+            ReconnectAction.FULL_REFRESH -> {
+                // Debounce: handover fires several callbacks in a burst.
+                val now = System.currentTimeMillis()
+                if (now - lastNetworkRefreshMs < NETWORK_REFRESH_DEBOUNCE_MS) return
+                lastNetworkRefreshMs = now
+                scope.launch { performNetworkRefresh() }
+            }
+        }
+    }
+
+    private suspend fun performNetworkRefresh() {
+        // Pooled TCP sockets are bound to the old route; drop them all.
+        tcpPool.values.forEach { it.closeQuietly() }
+        tcpPool.clear()
+        _telemetry.update {
+            it.copy(
+                activePooledLinks = 0,
+                localLanIp = resolveLocalIpv4(),
+                statusBanner = "Network changed — auto-reconnecting..."
+            )
+        }
+        globalTransport.onNetworkChanged()
+        currentIdentity?.let { me ->
+            if (clearnetEnabled) {
+                startNsd(me, _telemetry.value.listenPort)
+                broadcastLanAnnounce()
+            }
+        }
+        // Let the route settle, then tell the repository to retry the
+        // outbox / presence / call ICE restart on the fresh network.
+        delay(1_500)
+        _networkChanged.tryEmit(Unit)
+    }
+
+    /**
+     * Sends one signed HELLO presence heartbeat to a known peer endpoint
+     * (and punches first so the NAT mapping is open). No-op when presence
+     * sharing is off or in Tor-paranoid mode (clearnet disabled).
+     */
+    fun sendPresenceHello(peerNodeId: String, host: String?, port: Int) {
+        if (!presenceSharingEnabled || !clearnetEnabled) return
+        val hello = helloFrame() ?: return
+        val me = currentIdentity ?: return
+        scope.launch {
+            val candidate = globalTransport.dhtPeers[peerNodeId]
+            val endpoints = linkedSetOf<Pair<String, Int>>()
+            if (!host.isNullOrBlank() && port in 1..65535 && !host.endsWith(".onion", true)) {
+                endpoints.add(host to port)
+            }
+            candidate?.publicIp?.takeIf { it.isNotBlank() && candidate.publicPort > 0 }
+                ?.let { endpoints.add(it to candidate.publicPort) }
+            candidate?.lanIp?.takeIf { it.isNotBlank() && candidate.lanPort > 0 }
+                ?.let { endpoints.add(it to candidate.lanPort) }
+            for ((h, p) in endpoints) {
+                globalTransport.punchEndpoint(h, p, me.nodeId, _telemetry.value.listenPort)
+                globalTransport.sendUdpText(h, p, hello)
             }
         }
     }
@@ -400,7 +559,7 @@ class P2pNetworkEngine(private val context: Context) {
                 _telemetry.update {
                     it.copy(localLanIp = resolveLocalIpv4(), activePooledLinks = tcpPool.size)
                 }
-                if (!clearnetEnabled) continue
+                if (!clearnetEnabled || !presenceSharingEnabled) continue
                 val me = currentIdentity ?: continue
                 val hello = helloFrame() ?: continue
                 globalTransport.dhtPeers.values.forEach { peer ->
@@ -613,23 +772,29 @@ class P2pNetworkEngine(private val context: Context) {
                     )
                 )
                 if (frame.type == "HELLO") {
-                    helloFrame("HELLO_ACK")?.let { reply(it) }
+                    // Presence privacy: when sharing is off, never answer
+                    // presence heartbeats.
+                    if (presenceSharingEnabled) {
+                        helloFrame("HELLO_ACK")?.let { reply(it) }
+                    }
                 } else {
                     pendingAcks.remove("HELLO:${frame.senderNodeId}")?.complete(System.currentTimeMillis())
                 }
-                if (!markSeenIfDuplicate("HELLO:${frame.senderNodeId}:$remoteIp")) {
-                    _events.emit(
-                        IncomingP2pEvent.PeerDiscovered(
-                            nodeId = frame.senderNodeId,
-                            displayName = name,
-                            ipAddress = remoteIp,
-                            port = port,
-                            publicBundle = frame.senderBundle,
-                            onionAddress = onion,
-                            measuredLatencyMs = 0
-                        )
+                // Every authenticated HELLO is a presence sighting and must
+                // reach the repository to refresh last-seen — the old 5-min
+                // dedup here silently froze presence. The repository
+                // decides what else (outbox retry) a sighting triggers.
+                _events.emit(
+                    IncomingP2pEvent.PeerDiscovered(
+                        nodeId = frame.senderNodeId,
+                        displayName = name,
+                        ipAddress = remoteIp,
+                        port = port,
+                        publicBundle = frame.senderBundle,
+                        onionAddress = onion,
+                        measuredLatencyMs = 0
                     )
-                }
+                )
             }
             "CONTACT_REQ", "CONTACT_ACCEPT", "CONTACT_DECLINE" -> {
                 val obj = runCatching { JSONObject(payloadText) }.getOrNull() ?: return
@@ -1095,6 +1260,10 @@ class P2pNetworkEngine(private val context: Context) {
 
     fun shutdown() {
         heartbeatJob?.cancel()
+        networkCallback?.let { cb ->
+            runCatching { connectivityManager?.unregisterNetworkCallback(cb) }
+        }
+        networkCallback = null
         stopNsd()
         acceptJob?.cancel()
         tcpPool.values.forEach { it.closeQuietly() }
@@ -1132,6 +1301,7 @@ class P2pNetworkEngine(private val context: Context) {
     companion object {
         private const val TAG = "P2pNetworkEngine"
         private const val SERVICE_TYPE = "_aethermesh._tcp."
+        private const val NETWORK_REFRESH_DEBOUNCE_MS = 3_000L
         private const val MAX_UDP_FRAME_CHARS = 40_000
         private const val FRAG_CHUNK_CHARS = 24_000
     }

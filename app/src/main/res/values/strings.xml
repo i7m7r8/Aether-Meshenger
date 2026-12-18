@@ -237,4 +237,13 @@
     <string name="status_vpn_on">VPN on</string>
     <string name="status_vpn_off">VPN off</string>
     <string name="status_peers_count">%1$d peers</string>
+    <string name="presence_online">online</string>
+    <string name="presence_last_seen_just_now">last seen just now</string>
+    <string name="presence_last_seen_minutes">last seen %1$d min ago</string>
+    <string name="presence_last_seen_hours">last seen %1$d h ago</string>
+    <string name="presence_last_seen_yesterday">last seen yesterday</string>
+    <string name="presence_last_seen_date">last seen %1$s</string>
+    <string name="presence_share_title">Share online status</string>
+    <string name="presence_share_subtitle">Let contacts see when you are online and when you were last seen. Off hides both.</string>
+    <string name="call_reconnecting">Reconnecting…</string>
 </resources>

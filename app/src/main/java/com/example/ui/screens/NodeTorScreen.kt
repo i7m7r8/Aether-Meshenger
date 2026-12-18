@@ -93,6 +93,7 @@ fun NodeTorScreen(
     onToggleStripExif: (Boolean) -> Unit,
     onToggle4kVideo: (Boolean) -> Unit,
     onToggleAutoSeed: (Boolean) -> Unit,
+    onToggleSharePresence: (Boolean) -> Unit,
     onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -522,6 +523,13 @@ fun NodeTorScreen(
                     subtitle = stringResource(R.string.files_auto_share_subtitle),
                     checked = settings.autoSeedSwarm,
                     onCheckedChange = onToggleAutoSeed
+                )
+                HorizontalDivider(color = scheme.outlineVariant)
+                ToggleRow(
+                    title = stringResource(R.string.presence_share_title),
+                    subtitle = stringResource(R.string.presence_share_subtitle),
+                    checked = settings.sharePresence,
+                    onCheckedChange = onToggleSharePresence
                 )
             }
         }

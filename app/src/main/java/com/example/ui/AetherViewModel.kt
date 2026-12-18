@@ -47,6 +47,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 data class CallOverlayUiState(
@@ -88,6 +89,10 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     private val _isScreenSharing = MutableStateFlow(false)
     val isScreenSharing: StateFlow<Boolean> = _isScreenSharing.asStateFlow()
     private var callEngineJobs: List<kotlinx.coroutines.Job> = emptyList()
+    private var callWatchdogJob: kotlinx.coroutines.Job? = null
+    @Volatile private var callAnswered: Boolean = false
+    @Volatile private var callIsOutgoing: Boolean = false
+    @Volatile private var callRestartAttempts: Int = 0
 
     private fun freshCallEngine(): WebRtcCallEngine {
         callEngineJobs.forEach { it.cancel() }
@@ -230,7 +235,11 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
                     !state.equals("DISCONNECTED", true) && !state.equals("FAILED", true)
             )
             if (state.equals("FAILED", true)) {
-                _snackbarEvents.tryEmit("Call connection failed (NAT may block direct media; Tor cannot carry calls)")
+                if (callIsOutgoing && callRestartAttempts < MAX_CALL_RESTARTS) {
+                    restartCallIce(reason = "ICE failed")
+                } else {
+                    _snackbarEvents.tryEmit("Call connection failed (NAT may block direct media; Tor cannot carry calls)")
+                }
             }
         }
 
@@ -258,6 +267,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
                     }
                     is RemoteCallSignal.Answer -> {
                         if (current.isActive && current.peerNodeId == signal.peerNodeId) {
+                            callAnswered = true
                             callEngine.setRemoteAnswer(signal.sdp)
                             _callOverlay.value = current.copy(isConnected = true)
                         }
@@ -267,7 +277,28 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
                             callEngine.addRemoteIceCandidate(signal.candidateJson)
                         }
                     }
-                    is RemoteCallSignal.Offer -> Unit // surfaced as incoming invite
+                    is RemoteCallSignal.Offer -> {
+                        // Same call already active: this is the caller's ICE
+                        // restart offer (network change / retry), answer it
+                        // on the live peer connection.
+                        if (current.isActive && current.peerNodeId == signal.peerNodeId &&
+                            signal.callId == current.callId
+                        ) {
+                            callEngine.handleRestartOffer(signal.sdp) { sdp ->
+                                viewModelScope.launch {
+                                    repo.sendCallPayload(
+                                        signal.peerNodeId,
+                                        org.json.JSONObject()
+                                            .put("kind", "call").put("action", "ANSWER")
+                                            .put("callId", signal.callId)
+                                            .put("isVideo", current.isVideo)
+                                            .put("sdp", sdp)
+                                    )
+                                }
+                            }
+                            _callOverlay.value = current.copy(connectionState = "Reconnecting...")
+                        }
+                    }
                     is RemoteCallSignal.Ended -> {
                         if (current.isActive && current.peerNodeId == signal.peerNodeId) {
                             endCallInternal(sendSignal = false, logContent = "Peer ended call")
@@ -275,6 +306,45 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     }
                 }
+            }
+        }
+    }
+
+    init {
+        viewModelScope.launch {
+            repo.networkChanged.collect {
+                val current = _callOverlay.value
+                if (current.isActive && callIsOutgoing &&
+                    callRestartAttempts < MAX_CALL_RESTARTS
+                ) {
+                    restartCallIce(reason = "network changed")
+                }
+            }
+        }
+    }
+
+    /**
+     * Re-offers with ICE restart after refreshing NAT/DHT routes. Used by
+     * the no-answer watchdog, ICE FAILED, and network-change handling —
+     * the mobile-data initial-check failure now retries itself instead of
+     * needing a manual "refresh network" + redial.
+     */
+    private fun restartCallIce(reason: String) {
+        val current = _callOverlay.value
+        if (!current.isActive || current.peerNodeId.isBlank()) return
+        callRestartAttempts++
+        _callOverlay.value = current.copy(connectionState = "Reconnecting...")
+        repo.refreshGlobalNat()
+        callEngine.createRestartOffer { sdp ->
+            viewModelScope.launch {
+                repo.sendCallPayload(
+                    current.peerNodeId,
+                    org.json.JSONObject()
+                        .put("kind", "call").put("action", "OFFER")
+                        .put("callId", current.callId).put("isVideo", current.isVideo)
+                        .put("restart", true)
+                        .put("sdp", sdp)
+                )
             }
         }
     }
@@ -617,6 +687,10 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch { settingsRepo.setAutoSeedSwarm(enabled) }
     }
 
+    fun setSharePresence(enabled: Boolean) {
+        viewModelScope.launch { settingsRepo.setSharePresence(enabled) }
+    }
+
     // Mesh VPN Control
     fun startMeshVpnService() {
         val s = settings.value
@@ -663,6 +737,13 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
         )
         CallNotificationManager.showOutgoingCall(app, peerNodeId, chat.title, isVideo)
         syncCallServiceIfPermitted()
+        callAnswered = false
+        callIsOutgoing = true
+        callRestartAttempts = 0
+        // Fresh STUN/DHT routes before the first offer: on mobile data the
+        // cached endpoint is often stale, which is exactly where the
+        // initial call check used to fail.
+        repo.refreshGlobalNat()
         val engine = freshCallEngine()
         engine.setSpeakerphone(isVideo)
         engine.createOffer(isVideo, callListener) { sdp ->
@@ -678,6 +759,31 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
         }
         if (isScreenShare) {
             _snackbarEvents.tryEmit("Tap screen share in the call to start sharing")
+        }
+        startCallWatchdog(callId)
+    }
+
+    /**
+     * If the callee has not answered within the window, ICE-restart with
+     * fresh routes (up to [MAX_CALL_RESTARTS] times) before giving up.
+     */
+    private fun startCallWatchdog(callId: String) {
+        callWatchdogJob?.cancel()
+        callWatchdogJob = viewModelScope.launch {
+            while (true) {
+                delay(CALL_ANSWER_TIMEOUT_MS)
+                val current = _callOverlay.value
+                if (!current.isActive || current.callId != callId) return@launch
+                if (callAnswered && current.isConnected) return@launch
+                if (callRestartAttempts >= MAX_CALL_RESTARTS) {
+                    _snackbarEvents.tryEmit(
+                        "Call did not connect after retries (peer offline or NAT blocks direct media)"
+                    )
+                    endCallInternal(sendSignal = true, logContent = "Call did not connect")
+                    return@launch
+                }
+                restartCallIce(reason = "no answer")
+            }
         }
     }
 
@@ -700,6 +806,9 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
         )
         CallNotificationManager.showOutgoingCall(app, invite.peerNodeId, invite.peerName, asVideo)
         syncCallServiceIfPermitted()
+        callAnswered = true
+        callIsOutgoing = false
+        callRestartAttempts = 0
         val engine = freshCallEngine()
         engine.setSpeakerphone(asVideo)
         val offer = invite.offerSdp
@@ -873,6 +982,8 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun endCallInternal(sendSignal: Boolean, logContent: String?) {
+        callWatchdogJob?.cancel()
+        callWatchdogJob = null
         val current = _callOverlay.value
         val chatId = current.chatId
         val peerNodeId = current.peerNodeId
@@ -903,5 +1014,10 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     override fun onCleared() {
         callEngine.dispose()
         super.onCleared()
+    }
+
+    companion object {
+        private const val MAX_CALL_RESTARTS = 3
+        private const val CALL_ANSWER_TIMEOUT_MS = 15_000L
     }
 }

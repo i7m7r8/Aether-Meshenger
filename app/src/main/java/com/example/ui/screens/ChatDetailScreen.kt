@@ -109,6 +109,9 @@ import com.example.data.local.MessageType
 import com.example.media.VoiceNoteRecorder
 import com.example.p2p.FileChunker
 import com.example.ui.components.DateSeparatorChip
+import com.example.p2p.PresencePolicy
+import com.example.ui.components.presenceLabel
+import com.example.ui.components.rememberNowMs
 import com.example.ui.components.DeliveryStatusIcon
 import com.example.ui.components.KeyFingerprintCard
 import com.example.ui.components.NodeAvatar
@@ -137,6 +140,7 @@ fun ChatDetailScreen(
     onStartVideoCall: () -> Unit,
     onStartAudioCall: () -> Unit,
     onStartScreenShare: () -> Unit,
+    peerLastSeenAt: Long = 0L,
     modifier: Modifier = Modifier
 ) {
     if (showBackButton) {
@@ -144,6 +148,7 @@ fun ChatDetailScreen(
     }
 
     val scheme = MaterialTheme.colorScheme
+    val nowMs = rememberNowMs()
     val context = LocalContext.current
     val listState = rememberLazyListState()
 
@@ -245,7 +250,9 @@ fun ChatDetailScreen(
                             title = chat.title,
                             accentHex = chat.avatarColorHex,
                             chatType = chat.type,
-                            size = 40.dp
+                            size = 40.dp,
+                            isOnline = chat.type == ChatType.DIRECT &&
+                                PresencePolicy.isOnline(peerLastSeenAt, nowMs)
                         )
                         Spacer(modifier = Modifier.width(10.dp))
                         Column {
@@ -256,12 +263,18 @@ fun ChatDetailScreen(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
+                            val presence = if (chat.type == ChatType.DIRECT) {
+                                presenceLabel(peerLastSeenAt, nowMs)
+                            } else {
+                                null
+                            }
                             val subtitle = when {
                                 chat.type == ChatType.VAULT ->
                                     stringResource(R.string.chat_saved_messages)
                                 (chat.type == ChatType.GROUP || chat.type == ChatType.CHANNEL) &&
                                     chat.memberCount > 0 ->
                                     stringResource(R.string.chat_members_count, chat.memberCount)
+                                presence != null -> presence
                                 !chat.peerNodeId.isNullOrBlank() -> chat.peerNodeId.take(16)
                                 else -> null
                             }

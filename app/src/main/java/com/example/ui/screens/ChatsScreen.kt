@@ -80,6 +80,9 @@ import com.example.data.local.ContactRequestDirection
 import com.example.data.local.ContactRequestEntity
 import com.example.data.local.ContactRequestStatus
 import com.example.data.local.LocalIdentityEntity
+import com.example.data.local.PeerEntity
+import com.example.p2p.PresencePolicy
+import com.example.ui.components.rememberNowMs
 import com.example.p2p.P2pEngineTelemetry
 import com.example.tor.TorDaemonState
 import com.example.ui.components.ContactRequestBannerCard
@@ -103,6 +106,7 @@ fun ChatsScreen(
     torParanoid: Boolean,
     vpnConnected: Boolean,
     peerCount: Int,
+    peers: List<PeerEntity> = emptyList(),
     selectedChatId: String?,
     onSelectFolder: (ChatFolder) -> Unit,
     onSearchQueryChange: (String) -> Unit,
@@ -119,6 +123,7 @@ fun ChatsScreen(
     modifier: Modifier = Modifier
 ) {
     val scheme = MaterialTheme.colorScheme
+    val nowMs = rememberNowMs()
     var showNewDialog by rememberSaveable { mutableStateOf(false) }
     var dialogInitialMode by rememberSaveable { mutableIntStateOf(0) }
 
@@ -431,6 +436,11 @@ fun ChatsScreen(
                     items(chats, key = { it.chatId }) { chat ->
                         ChatRowItem(
                             chat = chat,
+                            peerOnline = chat.peerNodeId?.let { nodeId ->
+                                peers.firstOrNull { it.nodeId == nodeId }?.let { peer ->
+                                    PresencePolicy.isOnline(peer.lastSeenAt, nowMs)
+                                }
+                            } ?: false,
                             isSelected = chat.chatId == selectedChatId,
                             onClick = { onOpenChat(chat.chatId) }
                         )
@@ -485,6 +495,7 @@ fun ChatsScreen(
 @Composable
 private fun ChatRowItem(
     chat: ChatEntity,
+    peerOnline: Boolean,
     isSelected: Boolean,
     onClick: () -> Unit
 ) {
@@ -516,12 +527,12 @@ private fun ChatRowItem(
                 .padding(horizontal = 8.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // No presence data on ChatEntity, so no online dot here.
             NodeAvatar(
                 title = chat.title,
                 accentHex = chat.avatarColorHex,
                 chatType = chat.type,
-                size = 52.dp
+                size = 52.dp,
+                isOnline = peerOnline
             )
             Spacer(modifier = Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {

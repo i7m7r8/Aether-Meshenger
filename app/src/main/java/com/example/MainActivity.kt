@@ -300,7 +300,8 @@ private fun AetherMeshRoot(
                 onVerifyBlockchain = { vm.verifyBlockchain(chat.chatId) },
                 onStartVideoCall = { vm.startCall(chat, isVideo = true) },
                 onStartAudioCall = { vm.startCall(chat, isVideo = false) },
-                onStartScreenShare = { vm.startCall(chat, isVideo = false, isScreenShare = true) }
+                onStartScreenShare = { vm.startCall(chat, isVideo = false, isScreenShare = true) },
+                peerLastSeenAt = peers.firstOrNull { it.nodeId == chat.peerNodeId }?.lastSeenAt ?: 0L
             )
         } else {
             Scaffold(
@@ -406,6 +407,7 @@ private fun AetherMeshRoot(
                                             torParanoid = settings.torParanoidMode,
                                             vpnConnected = vpnState.isConnected,
                                             peerCount = peers.size,
+                                            peers = peers,
                                             selectedChatId = activeChatId,
                                             onSelectFolder = vm::selectFolder,
                                             onSearchQueryChange = vm::updateSearchQuery,
@@ -448,7 +450,8 @@ private fun AetherMeshRoot(
                                                     onVerifyBlockchain = { vm.verifyBlockchain(chat.chatId) },
                                                     onStartVideoCall = { vm.startCall(chat, isVideo = true) },
                                                     onStartAudioCall = { vm.startCall(chat, isVideo = false) },
-                                                    onStartScreenShare = { vm.startCall(chat, isVideo = false, isScreenShare = true) }
+                                                    onStartScreenShare = { vm.startCall(chat, isVideo = false, isScreenShare = true) },
+                                                    peerLastSeenAt = peers.firstOrNull { it.nodeId == chat.peerNodeId }?.lastSeenAt ?: 0L
                                                 )
                                             } else {
                                                 Box(
@@ -478,6 +481,7 @@ private fun AetherMeshRoot(
                                         torParanoid = settings.torParanoidMode,
                                         vpnConnected = vpnState.isConnected,
                                         peerCount = peers.size,
+                                            peers = peers,
                                         selectedChatId = activeChatId,
                                         onSelectFolder = vm::selectFolder,
                                         onSearchQueryChange = vm::updateSearchQuery,
@@ -556,6 +560,7 @@ private fun AetherMeshRoot(
                                     onToggleStripExif = vm::setStripExif,
                                     onToggle4kVideo = vm::setVideo4kTarget,
                                     onToggleAutoSeed = vm::setAutoSeedSwarm,
+                                    onToggleSharePresence = vm::setSharePresence,
                                     onShowMessage = vm::emitSnackbar
                                 )
                             }

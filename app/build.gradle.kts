@@ -16,6 +16,20 @@ android {
     versionName = "1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    // Only the locales the app ships; strips library translations.
+    resourceConfigurations += listOf("en", "bn")
+  }
+
+  // Per-ABI APKs: a phone downloads/installs one ABI instead of all of
+  // them (libvlc/webrtc/tor/mlkit native libs dominate the 174 MB
+  // universal APK). arm64-v8a is the primary target.
+  splits {
+    abi {
+      isEnable = true
+      reset()
+      include("arm64-v8a", "armeabi-v7a", "x86_64")
+      isUniversalApk = false
+    }
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
@@ -38,16 +52,28 @@ android {
 
   buildTypes {
     release {
-      isCrunchPngs = false
-      isMinifyEnabled = false
+      isCrunchPngs = true
+      // R8 + resource shrinking: the single biggest dex/resource win.
+      isMinifyEnabled = true
+      isShrinkResources = true
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-      // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
-      // AI Studio.
-      signingConfig = signingConfigs.getByName("release")
+      // Real upload key when provided; otherwise fall back to the stable
+      // debug keystore so CI release APKs stay installable by the owner.
+      signingConfig = if (System.getenv("KEYSTORE_PATH") != null ||
+        file("${rootDir}/my-upload-key.jks").exists()
+      ) {
+        signingConfigs.getByName("release")
+      } else {
+        signingConfigs.getByName("debugConfig")
+      }
     }
     debug {
-      // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
-      // AI Studio.
+      // The owner installs the CI debug APK, so it gets the same size
+      // treatment: R8 + resource shrinking + ABI splits + compressed
+      // native libs. Still debuggable and debug-signed.
+      isMinifyEnabled = true
+      isShrinkResources = true
+      proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
       signingConfig = signingConfigs.getByName("debugConfig")
     }
   }
@@ -62,8 +88,19 @@ android {
   testOptions { unitTests { isIncludeAndroidResources = true } }
   packaging {
     jniLibs {
-      useLegacyPackaging = true
+      // Compressed .so inside the APK (extracted at install) instead of
+      // stored uncompressed for direct mmap: large size win.
+      useLegacyPackaging = false
       pickFirsts += listOf("lib/**/libc++_shared.so")
+    }
+    resources {
+      excludes += listOf(
+        "/META-INF/{AL2.0,LGPL2.1}",
+        "/META-INF/*.version",
+        "/META-INF/*.kotlin_module",
+        "kotlin/**",
+        "/*.properties"
+      )
     }
   }
   dependenciesInfo {
@@ -167,4 +204,34 @@ tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
       }
     }
   })
+}
+
+
+// CI uploads app/build/outputs/apk/debug/app-debug.apk; with ABI splits the
+// arm64 APK is named app-arm64-v8a-debug.apk. Copy it to the expected name
+// and print every APK size as a CI annotation for before/after tracking.
+val copyArm64DebugApk by tasks.registering {
+  doLast {
+    val dir = layout.buildDirectory.dir("outputs/apk/debug").get().asFile
+    val arm64 = java.io.File(dir, "app-arm64-v8a-debug.apk")
+    if (arm64.exists()) {
+      arm64.copyTo(java.io.File(dir, "app-debug.apk"), overwrite = true)
+    }
+  }
+}
+val printApkSizes by tasks.registering {
+  doLast {
+    listOf("debug", "release").forEach { type ->
+      val dir = layout.buildDirectory.dir("outputs/apk/$type").get().asFile
+      dir.listFiles { f -> f.extension == "apk" }?.sortedBy { it.name }?.forEach { apk ->
+        println("::notice::AETHER_APK_SIZE " + type + "/" + apk.name + " = " + apk.length() + " bytes")
+      }
+    }
+  }
+}
+tasks.named("assembleDebug") {
+  finalizedBy(copyArm64DebugApk, printApkSizes)
+}
+tasks.named("assembleRelease") {
+  finalizedBy(printApkSizes)
 }

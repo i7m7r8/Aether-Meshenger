@@ -40,6 +40,8 @@ import com.example.p2p.IncomingP2pEvent
 import com.example.p2p.P2pEngineTelemetry
 import com.example.p2p.P2pNetworkEngine
 import com.example.p2p.ParsedPeerQr
+import com.example.p2p.PresencePolicy
+import com.example.p2p.ReconnectPolicy
 import com.example.p2p.PeerEndpointCandidate
 import com.example.tor.EmbeddedTorManager
 import com.example.tor.TorDaemonState
@@ -128,6 +130,9 @@ class AetherRepository(
     private val _remoteCallSignals = MutableSharedFlow<RemoteCallSignal>(extraBufferCapacity = 64)
     val remoteCallSignals: SharedFlow<RemoteCallSignal> = _remoteCallSignals.asSharedFlow()
 
+    /** Fires after an automatic network-change refresh (see engine). */
+    val networkChanged: SharedFlow<Unit> = p2pEngine.networkChanged
+
     fun observeChat(chatId: String): Flow<ChatEntity?> = db.chatDao().observeChat(chatId)
     fun observeMessages(chatId: String): Flow<List<MessageEntity>> = db.messageDao().observeMessagesForChat(chatId)
 
@@ -183,6 +188,45 @@ class AetherRepository(
                 runCatching { retryOutbox() }
             }
         }
+        // Presence heartbeat + last-seen sweeper. Serverless: signed HELLO
+        // to each known contact; their reply/sighting refreshes lastSeenAt.
+        scope.launch {
+            while (isActive) {
+                delay(PresencePolicy.HEARTBEAT_INTERVAL_MS)
+                runCatching { sendPresenceHeartbeats() }
+                runCatching { sweepStalePresence() }
+            }
+        }
+        // Auto-reconnect: after the engine refreshes routes on a network
+        // change, immediately retry queued messages and presence instead
+        // of waiting for the periodic timers.
+        scope.launch {
+            p2pEngine.networkChanged.collect {
+                runCatching { retryOutbox(force = true) }
+                runCatching { sendPresenceHeartbeats() }
+            }
+        }
+    }
+
+    private suspend fun sendPresenceHeartbeats() {
+        val settings = settingsRepository.settingsFlow.first()
+        if (!settings.sharePresence || settings.torParanoidMode) return
+        val me = db.identityDao().getIdentity() ?: return
+        db.peerDao().observeAllPeers().first()
+            .filter { it.nodeId != me.nodeId && it.publicBundle.isNotBlank() }
+            .forEach { peer ->
+                p2pEngine.sendPresenceHello(peer.nodeId, peer.ipAddress, peer.port)
+            }
+    }
+
+    /** Flips isOnline=false once the last sighting ages past the threshold. */
+    private suspend fun sweepStalePresence() {
+        val now = System.currentTimeMillis()
+        db.peerDao().observeAllPeers().first()
+            .filter { it.isOnline && !PresencePolicy.isOnline(it.lastSeenAt, now) }
+            .forEach { peer ->
+                db.peerDao().upsertPeer(peer.copy(isOnline = false))
+            }
     }
 
     // ---------- identity ----------
@@ -381,6 +425,7 @@ class AetherRepository(
                     ) {
                         torManager.preloadAndStart(p2pEngine.telemetry.value.listenPort)
                     }
+                    p2pEngine.setPresenceSharingEnabled(settings.sharePresence)
                     p2pEngine.updateTorEndpoint(
                         torParanoid = settings.torParanoidMode,
                         torSocksBridge = settings.torSocksBridge || settings.torParanoidMode,
@@ -460,9 +505,11 @@ class AetherRepository(
     private suspend fun sendSecurePayload(
         peer: PeerEntity,
         payload: JSONObject,
-        messageId: String? = null
+        messageId: String? = null,
+        queueOnFailure: Boolean = true
     ): Boolean {
         val keys = PeerPublicKeys.decode(peer.publicBundle)
+        if (keys == null && !queueOnFailure) return false
         if (keys == null) {
             // No verified keys yet (added by IP/nodeId only): queue plaintext
             // payload locally, encrypt once HELLO/contact gives us the bundle.
@@ -484,7 +531,7 @@ class AetherRepository(
             persistSession(peer.nodeId)
             env
         }
-        return deliverEnvelope(peer, envelope, messageId, queueOnFailure = true)
+        return deliverEnvelope(peer, envelope, messageId, queueOnFailure = queueOnFailure)
     }
 
     private suspend fun deliverEnvelope(
@@ -619,9 +666,17 @@ class AetherRepository(
                         isOnline = true,
                         lastSeenAt = System.currentTimeMillis()
                     )
+                    val wasOffline = !PresencePolicy.isOnline(
+                        existing.lastSeenAt, System.currentTimeMillis()
+                    )
+                    val endpointChanged = existing.ipAddress != updated.ipAddress ||
+                        existing.port != updated.port
                     db.peerDao().upsertPeer(updated)
                     registerPeerCandidate(updated)
-                    retryOutbox(force = true)
+                    // Presence heartbeats arrive every ~45s; only a peer
+                    // coming back online or moving endpoint is worth an
+                    // immediate outbox retry.
+                    if (wasOffline || endpointChanged) retryOutbox(force = true)
                 }
             }
             is IncomingP2pEvent.ContactRequestReceived -> {
@@ -868,6 +923,14 @@ class AetherRepository(
         val isVideo = payload.optBoolean("isVideo", false)
         when (action) {
             "INVITE", "OFFER" -> {
+                if (action == "OFFER" && payload.optBoolean("restart", false)) {
+                    // ICE-restart re-offer for a call already in progress:
+                    // route to the call engine, no new incoming-call UI.
+                    _remoteCallSignals.tryEmit(
+                        RemoteCallSignal.Offer(sender.nodeId, callId, payload.optString("sdp"), isVideo)
+                    )
+                    return
+                }
                 val invite = IncomingCallInvite(
                     peerNodeId = sender.nodeId,
                     peerName = sender.displayName,
@@ -1554,7 +1617,26 @@ class AetherRepository(
         if (peerNodeId.isNullOrBlank()) return
         val peer = db.peerDao().getPeer(peerNodeId) ?: return
         if (!payload.has("kind")) payload.put("kind", "call")
-        sendSecurePayload(peer, payload)
+        val action = payload.optString("action")
+        if (action == "END" || action.isBlank()) {
+            sendSecurePayload(peer, payload)
+            return
+        }
+        // Call setup signaling must not sit in the outbox: a stale OFFER/ICE
+        // delivered minutes later is worse than none. Retry immediately
+        // with backoff, refreshing NAT/DHT routes between attempts — this
+        // is what made mobile-data calls fail at the initial check while
+        // manual "refresh network" fixed them.
+        var attempt = 0
+        while (attempt < CALL_SIGNAL_ATTEMPTS) {
+            val freshPeer = db.peerDao().getPeer(peerNodeId) ?: peer
+            if (sendSecurePayload(freshPeer, payload, queueOnFailure = false)) return
+            attempt++
+            if (attempt < CALL_SIGNAL_ATTEMPTS) {
+                p2pEngine.refreshGlobalNat()
+                delay(ReconnectPolicy.backoffMs(attempt, peerNodeId.hashCode()))
+            }
+        }
     }
 
     // ---------- chat actions ----------
@@ -1708,6 +1790,7 @@ class AetherRepository(
     }
 
     companion object {
+        private const val CALL_SIGNAL_ATTEMPTS = 3
         private const val KEYSTORE_ALIAS = "aethermesh_identity_wrap"
         private const val INLINE_MEDIA_MAX_BYTES = 1_500_000
     }

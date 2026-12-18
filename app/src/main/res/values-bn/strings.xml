@@ -237,4 +237,13 @@
     <string name="status_vpn_on">VPN চালু</string>
     <string name="status_vpn_off">VPN বন্ধ</string>
     <string name="status_peers_count">%1$d জন পিয়ার</string>
+    <string name="presence_online">অনলাইন</string>
+    <string name="presence_last_seen_just_now">সদ্য সক্রিয় ছিলেন</string>
+    <string name="presence_last_seen_minutes">%1$d মিনিট আগে সক্রিয় ছিলেন</string>
+    <string name="presence_last_seen_hours">%1$d ঘণ্টা আগে সক্রিয় ছিলেন</string>
+    <string name="presence_last_seen_yesterday">গতকাল সক্রিয় ছিলেন</string>
+    <string name="presence_last_seen_date">%1$s তারিখে সক্রিয় ছিলেন</string>
+    <string name="presence_share_title">অনলাইন স্ট্যাটাস শেয়ার করুন</string>
+    <string name="presence_share_subtitle">কন্টাক্টরা দেখতে পাবে আপনি অনলাইন কিনা ও শেষ কখন সক্রিয় ছিলেন। বন্ধ করলে দুটোই লুকানো থাকবে।</string>
+    <string name="call_reconnecting">আবার সংযোগ হচ্ছে…</string>
 </resources>

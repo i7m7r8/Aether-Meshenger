@@ -23,7 +23,9 @@ data class SecurityAndNetworkSettings(
     val vpnSplitTunnelLan: Boolean = true,
     val videoCall4kTarget: Boolean = true,
     val autoSeedSwarm: Boolean = true,
-    val lanDiscoveryEnabled: Boolean = true
+    val lanDiscoveryEnabled: Boolean = true,
+    /** Share online/last-seen presence with contacts (Signal-style). */
+    val sharePresence: Boolean = true
 )
 
 class SettingsRepository(private val context: Context) {
@@ -40,6 +42,7 @@ class SettingsRepository(private val context: Context) {
         val VIDEO_4K = booleanPreferencesKey("video_4k_target")
         val AUTO_SEED = booleanPreferencesKey("auto_seed_swarm")
         val LAN_DISCOVERY = booleanPreferencesKey("lan_discovery")
+        val SHARE_PRESENCE = booleanPreferencesKey("share_presence")
     }
 
     val settingsFlow: Flow<SecurityAndNetworkSettings> = context.dataStore.data.map { prefs ->
@@ -55,7 +58,8 @@ class SettingsRepository(private val context: Context) {
             vpnSplitTunnelLan = prefs[Keys.VPN_SPLIT_LAN] ?: true,
             videoCall4kTarget = prefs[Keys.VIDEO_4K] ?: true,
             autoSeedSwarm = prefs[Keys.AUTO_SEED] ?: true,
-            lanDiscoveryEnabled = if (paranoid) false else (prefs[Keys.LAN_DISCOVERY] ?: true)
+            lanDiscoveryEnabled = if (paranoid) false else (prefs[Keys.LAN_DISCOVERY] ?: true),
+            sharePresence = prefs[Keys.SHARE_PRESENCE] ?: true
         )
     }
 
@@ -112,5 +116,9 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setLanDiscoveryEnabled(enabled: Boolean) {
         context.dataStore.edit { it[Keys.LAN_DISCOVERY] = enabled }
+    }
+
+    suspend fun setSharePresence(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.SHARE_PRESENCE] = enabled }
     }
 }

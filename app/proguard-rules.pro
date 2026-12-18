@@ -1,21 +1,41 @@
-# Add project specific ProGuard rules here.
-# You can control the set of applied configuration files using the
-# proguardFiles setting in build.gradle.
-#
-# For more details, see
-#   http://developer.android.com/guide/developing/tools/proguard.html
+# Aether-Meshenger R8 rules. Native/JNI libraries keep their entry points;
+# everything else is shrunk/obfuscated.
 
-# If your project uses WebView with JS, uncomment the following
-# and specify the fully qualified class name to the JavaScript interface
-# class:
-#-keepclassmembers class fqcn.of.javascript.interface.for.webview {
-#   public *;
-#}
+# WebRTC JNI
+-keep class org.webrtc.** { *; }
+-keep interface org.webrtc.** { *; }
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
+# LibVLC JNI
+-keep class org.videolan.** { *; }
 
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# kmp-tor (executes bundled tor binary, reflection on resource loaders)
+-keep class io.matthewnelson.** { *; }
+
+# BouncyCastle lightweight crypto (provider/service lookups)
+-keep class org.bouncycastle.** { *; }
+-dontwarn org.bouncycastle.**
+
+# ML Kit barcode + Play services internals
+-keep class com.google.mlkit.** { *; }
+-keep class com.google.android.gms.** { *; }
+-dontwarn com.google.mlkit.**
+-dontwarn com.google.android.gms.**
+
+# CameraX
+-keep class androidx.camera.** { *; }
+-dontwarn androidx.camera.**
+
+# ZXing
+-keep class com.google.zxing.** { *; }
+
+# Room: generated DAOs/databases + entities referenced by name in queries
+-keep class com.example.data.local.** { *; }
+-keep class * extends androidx.room.RoomDatabase { *; }
+-dontwarn androidx.room.**
+
+# Kotlin coroutines / serialization-free JSON (org.json is framework)
+-keepattributes Signature, InnerClasses, EnclosingMethod
+-keepattributes RuntimeVisibleAnnotations, RuntimeVisibleParameterAnnotations
+-dontwarn kotlinx.coroutines.**
+-dontwarn okhttp3.**
+-dontwarn okio.**
