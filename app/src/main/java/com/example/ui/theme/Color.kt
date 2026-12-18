@@ -2,19 +2,35 @@ package com.example.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-// Obsidian Cryptographic Mesh Palette
-val ObsidianBg = Color(0xFF090D16)
-val ObsidianSurface = Color(0xFF101726)
-val ObsidianSurfaceVariant = Color(0xFF172136)
-val ObsidianSurfaceHigh = Color(0xFF1E2B45)
-val ObsidianOutline = Color(0xFF2B3B5E)
+// Signal-inspired Clean Obsidian Charcoal + Jami P2P Luminous Teal/Cyan Palette
+val SignalBg = Color(0xFF0E1117)
+val SignalSurface = Color(0xFF151922)
+val SignalSurfaceVariant = Color(0xFF1B212D)
+val SignalSurfaceHigh = Color(0xFF222A39)
+val SignalOutline = Color(0xFF2D374A)
 
-val QuantumCyan = Color(0xFF00E5FF)
-val QuantumCyanDark = Color(0xFF0095B3)
-val QuantumCyanContainer = Color(0xFF073445)
+val SignalCobalt = Color(0xFF2C6BED)
+val SignalCobaltBright = Color(0xFF3B7BF6)
+val SignalCobaltContainer = Color(0xFF17326B)
+val SignalBubbleOutgoing = Color(0xFF2B67E5)
+val SignalBubbleIncoming = Color(0xFF1D2330)
 
-val MeshEmerald = Color(0xFF00FFA3)
-val MeshEmeraldContainer = Color(0xFF063B29)
+val JamiTeal = Color(0xFF00D09C)
+val JamiTealContainer = Color(0xFF06382B)
+
+// Legacy aliases harmonized to the Signal + Jami palette so existing screens stay cohesive
+val ObsidianBg = SignalBg
+val ObsidianSurface = SignalSurface
+val ObsidianSurfaceVariant = SignalSurfaceVariant
+val ObsidianSurfaceHigh = SignalSurfaceHigh
+val ObsidianOutline = SignalOutline
+
+val QuantumCyan = Color(0xFF00D8F5)
+val QuantumCyanDark = Color(0xFF0088A3)
+val QuantumCyanContainer = Color(0xFF0A3242)
+
+val MeshEmerald = JamiTeal
+val MeshEmeraldContainer = JamiTealContainer
 
 val TorViolet = Color(0xFFA855F7)
 val TorVioletContainer = Color(0xFF31144D)
@@ -22,15 +38,15 @@ val TorVioletContainer = Color(0xFF31144D)
 val AmberAlert = Color(0xFFFFB020)
 val CrimsonAlert = Color(0xFFFF4D6D)
 
-val TextPrimary = Color(0xFFF1F5F9)
-val TextSecondary = Color(0xFF94A3B8)
-val TextMuted = Color(0xFF64748B)
+val TextPrimary = Color(0xFFF3F6FC)
+val TextSecondary = Color(0xFF9BA7BC)
+val TextMuted = Color(0xFF6B778D)
 
-// Light mode complementary crisp palette
-val LightBg = Color(0xFFF4F7FB)
+// Light mode complementary crisp Signal palette
+val LightBg = Color(0xFFF5F7FB)
 val LightSurface = Color(0xFFFFFFFF)
-val LightSurfaceVariant = Color(0xFFE6EDF7)
-val LightOutline = Color(0xFFC8D5E8)
-val LightCyanPrimary = Color(0xFF006782)
-val LightEmeraldSecondary = Color(0xFF006D46)
+val LightSurfaceVariant = Color(0xFFE9EEF6)
+val LightOutline = Color(0xFFC9D4E6)
+val LightCobaltPrimary = Color(0xFF2C6BED)
+val LightEmeraldSecondary = Color(0xFF007B5E)
 val LightVioletTertiary = Color(0xFF6B21A8)

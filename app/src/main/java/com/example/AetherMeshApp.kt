@@ -5,7 +5,6 @@ import android.net.Uri
 import com.example.data.local.AppDatabase
 import com.example.data.repository.AetherRepository
 import com.example.data.repository.SettingsRepository
-import com.example.discover.ExtensionRepository
 import com.example.download.MultiChunkDownloader
 import com.example.p2p.FileChunker
 import com.example.p2p.P2pNetworkEngine
@@ -23,8 +22,6 @@ class AetherMeshApp : Application() {
     lateinit var torManager: EmbeddedTorManager
         private set
     lateinit var repository: AetherRepository
-        private set
-    lateinit var extensionRepository: ExtensionRepository
         private set
     lateinit var multiChunkDownloader: MultiChunkDownloader
         private set
@@ -44,7 +41,6 @@ class AetherMeshApp : Application() {
             p2pEngine = p2pEngine,
             torManager = torManager
         )
-        extensionRepository = ExtensionRepository(this)
         torrentStreamServer = TorrentStreamServer()
         multiChunkDownloader = MultiChunkDownloader(this) { downloadedFile, _ ->
             val swarmEntity = FileChunker.ingestUriToSwarm(

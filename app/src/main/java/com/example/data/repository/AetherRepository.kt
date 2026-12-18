@@ -1,20 +1,28 @@
 package com.example.data.repository
 
+import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.provider.OpenableColumns
+import androidx.core.content.ContextCompat
 import com.example.crypto.QuantumCryptoEngine
 import com.example.data.local.AppDatabase
 import com.example.data.local.ChatEntity
 import com.example.data.local.ChatFolder
 import com.example.data.local.ChatType
+import com.example.data.local.ContactRequestDirection
+import com.example.data.local.ContactRequestEntity
+import com.example.data.local.ContactRequestStatus
 import com.example.data.local.LocalIdentityEntity
 import com.example.data.local.MessageEntity
 import com.example.data.local.MessageType
 import com.example.data.local.PeerEntity
 import com.example.data.local.SwarmFileEntity
 import com.example.media.CallNotificationManager
+import com.example.p2p.AetherNodeService
 import com.example.p2p.FileChunker
 import com.example.p2p.IncomingP2pEvent
 import com.example.p2p.P2pEngineTelemetry
@@ -67,8 +75,16 @@ class AetherRepository(
     val peersFlow: Flow<List<PeerEntity>> = db.peerDao().observeAllPeers()
     val chatsFlow: Flow<List<ChatEntity>> = db.chatDao().observeAllChats()
     val swarmFilesFlow: Flow<List<SwarmFileEntity>> = db.swarmFileDao().observeAllFiles()
+    val contactRequestsFlow: Flow<List<ContactRequestEntity>> = db.contactRequestDao().observeAllRequests()
+    val pendingIncomingRequestsFlow: Flow<List<ContactRequestEntity>> = db.contactRequestDao().observePendingIncomingRequests()
     val p2pTelemetryFlow: StateFlow<P2pEngineTelemetry> = p2pEngine.telemetry
     val torStateFlow: StateFlow<TorDaemonState> = torManager.state
+
+    @Volatile
+    private var foregroundChatId: String? = null
+
+    @Volatile
+    private var isAppForeground: Boolean = true
 
     private val _incomingCall = MutableStateFlow<IncomingCallInvite?>(null)
     val incomingCall: StateFlow<IncomingCallInvite?> = _incomingCall.asStateFlow()
@@ -78,6 +94,28 @@ class AetherRepository(
 
     fun observeChat(chatId: String): Flow<ChatEntity?> = db.chatDao().observeChat(chatId)
     fun observeMessages(chatId: String): Flow<List<MessageEntity>> = db.messageDao().observeMessagesForChat(chatId)
+
+    fun updateForegroundVisibility(chatId: String?, appForeground: Boolean) {
+        foregroundChatId = chatId
+        isAppForeground = appForeground
+        if (chatId != null && appForeground) {
+            CallNotificationManager.dismissChatNotification(context, chatId)
+        }
+    }
+
+    fun startNodeBackgroundServiceIfPermitted() {
+        val hasNotifPerm = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        if (!hasNotifPerm && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) return
+        val svcIntent = Intent(context, AetherNodeService::class.java)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(svcIntent)
+            } else {
+                context.startService(svcIntent)
+            }
+        }
+    }
 
     fun clearIncomingCallState() {
         _incomingCall.value = null
@@ -141,6 +179,7 @@ class AetherRepository(
             enableLanDiscovery = settings.lanDiscoveryEnabled,
             useTorSocks = settings.torSocksBridge
         )
+        startNodeBackgroundServiceIfPermitted()
         if (!settings.torParanoidMode) {
             db.peerDao().observeAllPeers().first().forEach { peer ->
                 p2pEngine.registerKnownPeer(
@@ -272,6 +311,102 @@ class AetherRepository(
                             )
                         )
                     }
+                    is IncomingP2pEvent.ContactRequestReceived -> {
+                        val existingPeer = db.peerDao().getPeer(event.senderNodeId)
+                        if (existingPeer != null && existingPeer.isVerified) {
+                            // Already a verified contact: refresh endpoint + reply ACCEPT automatically
+                            db.peerDao().upsertPeer(
+                                existingPeer.copy(
+                                    ipAddress = event.ipAddress,
+                                    port = event.port,
+                                    publicKeyHex = event.publicKeyHex.ifBlank { existingPeer.publicKeyHex },
+                                    isOnline = true,
+                                    lastSeenAt = System.currentTimeMillis()
+                                )
+                            )
+                        } else {
+                            val now = System.currentTimeMillis()
+                            val req = ContactRequestEntity(
+                                requestId = event.requestId,
+                                peerNodeId = event.senderNodeId,
+                                displayName = event.displayName.ifBlank { "Peer ${event.senderNodeId.take(6)}" },
+                                bio = event.bio,
+                                ipAddress = event.ipAddress,
+                                port = event.port,
+                                publicIp = event.publicIp,
+                                publicPort = event.publicPort,
+                                onionAddress = event.onionAddress,
+                                publicKeyHex = event.publicKeyHex,
+                                direction = ContactRequestDirection.INCOMING,
+                                status = ContactRequestStatus.PENDING,
+                                createdAt = now,
+                                updatedAt = now
+                            )
+                            db.contactRequestDao().upsertRequest(req)
+                            CallNotificationManager.showContactRequestNotification(
+                                context = context,
+                                requestId = req.requestId,
+                                peerNodeId = req.peerNodeId,
+                                peerName = req.displayName,
+                                bio = req.bio
+                            )
+                        }
+                    }
+                    is IncomingP2pEvent.ContactRequestAccepted -> {
+                        val now = System.currentTimeMillis()
+                        db.contactRequestDao().updateStatusForPeer(
+                            peerNodeId = event.peerNodeId,
+                            status = ContactRequestStatus.ACCEPTED,
+                            updatedAt = now
+                        )
+                        val octet = (event.peerNodeId.hashCode() and 0x7F).coerceIn(12, 254)
+                        val peer = PeerEntity(
+                            nodeId = event.peerNodeId,
+                            displayName = event.displayName.ifBlank { "Peer ${event.peerNodeId.take(6)}" },
+                            onionAddress = event.onionAddress,
+                            ipAddress = event.ipAddress,
+                            port = event.port,
+                            meshVirtualIp = "10.66.0.$octet",
+                            publicKeyHex = event.publicKeyHex.ifBlank { event.peerNodeId },
+                            latencyMs = 4,
+                            isOnline = true,
+                            isVerified = true,
+                            hopCount = 1,
+                            lastSeenAt = now,
+                            avatarColorHex = 0xFF00FFA3
+                        )
+                        db.peerDao().upsertPeer(peer)
+                        val chatId = ensureDirectChatAndSyncPeer(
+                            rawChatId = "direct_${peer.nodeId.take(12)}",
+                            senderNodeId = peer.nodeId,
+                            senderName = peer.displayName,
+                            senderPublicKeyHex = peer.publicKeyHex,
+                            preview = "Contact request accepted • E2EE live",
+                            timestamp = now
+                        )
+                        appendIncomingMessage(
+                            chatId = chatId,
+                            messageId = UUID.randomUUID().toString(),
+                            senderNodeId = peer.nodeId,
+                            senderName = peer.displayName,
+                            content = "${peer.displayName} accepted your contact request.",
+                            messageType = MessageType.SYSTEM,
+                            timestamp = now
+                        )
+                        CallNotificationManager.showMessageNotification(
+                            context = context,
+                            chatId = chatId,
+                            senderName = peer.displayName,
+                            messagePreview = "Accepted your contact request • Tap to message"
+                        )
+                    }
+                    is IncomingP2pEvent.ContactRequestDeclined -> {
+                        db.contactRequestDao().updateStatusForPeer(
+                            peerNodeId = event.peerNodeId,
+                            status = ContactRequestStatus.DECLINED,
+                            updatedAt = System.currentTimeMillis()
+                        )
+                    }
                     is IncomingP2pEvent.MessageReceived -> {
                         val targetChatId = ensureDirectChatAndSyncPeer(
                             event.chatId,
@@ -290,6 +425,14 @@ class AetherRepository(
                             messageType = MessageType.TEXT,
                             timestamp = event.timestamp
                         )
+                        if (!isAppForeground || foregroundChatId != targetChatId) {
+                            CallNotificationManager.showMessageNotification(
+                                context = context,
+                                chatId = targetChatId,
+                                senderName = event.senderName,
+                                messagePreview = event.plaintextContent
+                            )
+                        }
                     }
                     is IncomingP2pEvent.MediaMessageReceived -> {
                         val mType = runCatching { MessageType.valueOf(event.mediaType) }.getOrDefault(MessageType.FILE)
@@ -332,6 +475,14 @@ class AetherRepository(
                             voiceDurationSec = event.voiceDurationSec,
                             timestamp = event.timestamp
                         )
+                        if (!isAppForeground || foregroundChatId != targetChatId) {
+                            CallNotificationManager.showMessageNotification(
+                                context = context,
+                                chatId = targetChatId,
+                                senderName = event.senderName,
+                                messagePreview = previewLabel
+                            )
+                        }
 
                         // If large media wasn't sent inline, pull its pieces from sender via P2P SWARM_PIECE_REQ
                         if (localSavedPath == null && !event.cid.isNullOrBlank() && event.totalSizeBytes > 0L) {
@@ -345,6 +496,9 @@ class AetherRepository(
                                 )
                             }
                         }
+                    }
+                    is IncomingP2pEvent.MeshPacketReceived -> {
+                        // Telemetry event handled by VPN/Mesh statistics
                     }
                     is IncomingP2pEvent.CallSignalReceived -> {
                         val chatId = "direct_${event.peerNodeId.take(12)}"
@@ -842,12 +996,226 @@ class AetherRepository(
                     "ENCMSG|$chatId|${identity.nodeId}|${identity.publicKeyHex}|${identity.displayName}|${msg.messageId}|${sealed.ciphertextBase64}|${sealed.blockHash}|$now|$peerKey"
                 }
 
-                val rtt = p2pEngine.sendPeerFrame(host, port, frame, useTor)
+                val rtt = p2pEngine.sendToPeerBestEffort(
+                    peerNodeId = peer.nodeId,
+                    primaryHost = host,
+                    primaryPort = port,
+                    frame = frame,
+                    useTorSocks = useTor,
+                    torParanoidMode = settings.torParanoidMode
+                )
                 if (rtt != null) {
                     db.peerDao().upsertPeer(peer.copy(latencyMs = rtt, isOnline = true, lastSeenAt = System.currentTimeMillis()))
                 }
             }
         }
+    }
+
+    suspend fun sendContactRequest(
+        alias: String,
+        hostOrOnionInput: String,
+        port: Int,
+        peerNodeIdInput: String
+    ): Pair<Boolean, String> {
+        val me = db.identityDao().getIdentity() ?: return (false to "Local identity unavailable")
+        val settings = settingsRepository.settingsFlow.first()
+        val cleanHost = hostOrOnionInput.trim()
+        val cleanNodeId = peerNodeIdInput.trim().ifEmpty {
+            if (cleanHost.isNotEmpty()) {
+                QuantumCryptoEngine.sha256Hex("$cleanHost:$port").take(32)
+            } else {
+                return (false to "Enter a peer Node ID or IP/.onion address")
+            }
+        }
+        val reqId = UUID.randomUUID().toString().take(12)
+        val now = System.currentTimeMillis()
+        val endpoint = p2pEngine.globalEndpointFlow.value
+        val myPort = p2pEngine.telemetry.value.listenPort
+
+        val effectiveHost = when {
+            cleanHost.isNotEmpty() -> cleanHost
+            !settings.torParanoidMode -> {
+                val resolved = p2pEngine.globalTransport.resolvePeerViaPublicDht(cleanNodeId)
+                resolved.firstOrNull()?.address?.hostAddress ?: ""
+            }
+            else -> "${cleanNodeId.take(16).lowercase()}.onion"
+        }
+        val effectivePort = when {
+            cleanHost.endsWith(".onion", true) -> 42420
+            cleanHost.isNotEmpty() -> port
+            !settings.torParanoidMode -> {
+                p2pEngine.globalTransport.dhtPeers[cleanNodeId]?.publicPort?.takeIf { it > 0 } ?: 42420
+            }
+            else -> 42420
+        }
+
+        val reqEntity = ContactRequestEntity(
+            requestId = reqId,
+            peerNodeId = cleanNodeId,
+            displayName = alias.trim().ifEmpty { "Peer ${cleanNodeId.take(6)}" },
+            bio = "Awaiting peer approval",
+            ipAddress = effectiveHost,
+            port = effectivePort,
+            publicIp = effectiveHost.takeIf { it.isNotBlank() && !it.endsWith(".onion", true) },
+            publicPort = effectivePort,
+            onionAddress = if (effectiveHost.endsWith(".onion", true)) effectiveHost else "${cleanNodeId.take(16).lowercase()}.onion",
+            publicKeyHex = cleanNodeId,
+            direction = ContactRequestDirection.OUTGOING,
+            status = ContactRequestStatus.PENDING,
+            createdAt = now,
+            updatedAt = now
+        )
+        db.contactRequestDao().upsertRequest(reqEntity)
+
+        val isOnion = effectiveHost.endsWith(".onion", true) || settings.torParanoidMode
+        val useTor = settings.torSocksBridge || isOnion
+        val safeBio = me.bio.replace("|", " ").take(80)
+        val frame = "CONTACT_REQ|$reqId|${me.nodeId}|${me.displayName}|$safeBio|$myPort|${endpoint.publicIp ?: ""}|${endpoint.publicPort}|${me.onionAddress}|${me.publicKeyHex}"
+        val rtt = p2pEngine.sendToPeerBestEffort(
+            peerNodeId = cleanNodeId,
+            primaryHost = effectiveHost.ifBlank { null },
+            primaryPort = effectivePort,
+            frame = frame,
+            useTorSocks = useTor,
+            torParanoidMode = settings.torParanoidMode
+        )
+        return if (rtt != null) {
+            true to "Contact request delivered in ${rtt}ms"
+        } else {
+            true to "Contact request queued (will deliver when peer appears on BEP-5 DHT / Mesh)"
+        }
+    }
+
+    suspend fun acceptContactRequest(requestId: String): String? {
+        val req = db.contactRequestDao().getRequestById(requestId) ?: return null
+        return acceptContactRequestEntity(req)
+    }
+
+    suspend fun acceptContactRequestByPeer(peerNodeId: String): String? {
+        val req = db.contactRequestDao().getRequestByPeer(peerNodeId) ?: return null
+        return acceptContactRequestEntity(req)
+    }
+
+    private suspend fun acceptContactRequestEntity(req: ContactRequestEntity): String {
+        val now = System.currentTimeMillis()
+        CallNotificationManager.dismissContactRequestNotification(context, req.peerNodeId)
+        db.contactRequestDao().updateStatusForPeer(req.peerNodeId, ContactRequestStatus.ACCEPTED, now)
+
+        val octet = (req.peerNodeId.hashCode() and 0x7F).coerceIn(12, 254)
+        val settings = settingsRepository.settingsFlow.first()
+        val useOnion = settings.torParanoidMode || req.ipAddress.endsWith(".onion", true)
+        val peer = PeerEntity(
+            nodeId = req.peerNodeId,
+            displayName = req.displayName,
+            onionAddress = req.onionAddress.ifBlank { "${req.peerNodeId.take(16).lowercase()}.onion" },
+            ipAddress = if (useOnion) req.onionAddress else req.ipAddress.ifBlank { req.publicIp ?: "127.0.0.1" },
+            port = if (useOnion) 42420 else req.port,
+            meshVirtualIp = "10.66.0.$octet",
+            publicKeyHex = req.publicKeyHex.ifBlank { req.peerNodeId },
+            latencyMs = 4,
+            isOnline = true,
+            isVerified = true,
+            hopCount = if (useOnion) 3 else 1,
+            lastSeenAt = now,
+            avatarColorHex = 0xFF00FFA3
+        )
+        db.peerDao().upsertPeer(peer)
+        if (!useOnion) {
+            p2pEngine.registerKnownPeer(
+                PeerEndpointCandidate(
+                    nodeId = peer.nodeId,
+                    displayName = peer.displayName,
+                    lanIp = peer.ipAddress,
+                    lanPort = peer.port,
+                    publicIp = req.publicIp ?: peer.ipAddress,
+                    publicPort = if (req.publicPort > 0) req.publicPort else peer.port,
+                    onionAddress = peer.onionAddress,
+                    publicKeyHex = peer.publicKeyHex
+                )
+            )
+        }
+
+        val chatId = "direct_${peer.nodeId.take(12)}"
+        if (db.chatDao().getChat(chatId) == null) {
+            db.chatDao().upsertChat(
+                ChatEntity(
+                    chatId = chatId,
+                    title = peer.displayName,
+                    subtitle = if (useOnion) "Tor Onion v3 • Verified" else "${peer.ipAddress}:${peer.port} • Verified",
+                    type = ChatType.DIRECT,
+                    peerNodeId = peer.nodeId,
+                    folder = ChatFolder.DIRECT,
+                    lastMessagePreview = "Contact request accepted • ML-KEM-768 paired",
+                    lastMessageTime = now,
+                    unreadCount = 0,
+                    isPinned = false,
+                    isMuted = false,
+                    selfDestructSeconds = if (settings.torParanoidMode) 300 else 0,
+                    chainHeadHash = QuantumCryptoEngine.GENESIS_PREV_HASH,
+                    blockHeight = 0L,
+                    memberCount = 2,
+                    avatarColorHex = peer.avatarColorHex
+                )
+            )
+            sendMessage(
+                chatId = chatId,
+                content = "Contact request accepted • ML-KEM-768 + ECDH encryption active.",
+                messageType = MessageType.SYSTEM
+            )
+        }
+
+        val me = db.identityDao().getIdentity()
+        if (me != null) {
+            scope.launch {
+                val ep = p2pEngine.globalEndpointFlow.value
+                val myPort = p2pEngine.telemetry.value.listenPort
+                val frame = "CONTACT_ACCEPT|${req.requestId}|${me.nodeId}|${me.displayName}|$myPort|${ep.publicIp ?: ""}|${ep.publicPort}|${me.onionAddress}|${me.publicKeyHex}"
+                p2pEngine.sendToPeerBestEffort(
+                    peerNodeId = peer.nodeId,
+                    primaryHost = peer.ipAddress,
+                    primaryPort = peer.port,
+                    frame = frame,
+                    useTorSocks = settings.torSocksBridge || useOnion,
+                    torParanoidMode = settings.torParanoidMode
+                )
+            }
+        }
+        return chatId
+    }
+
+    suspend fun declineContactRequest(requestId: String) {
+        val req = db.contactRequestDao().getRequestById(requestId) ?: return
+        declineContactRequestEntity(req)
+    }
+
+    suspend fun declineContactRequestByPeer(peerNodeId: String) {
+        val req = db.contactRequestDao().getRequestByPeer(peerNodeId) ?: return
+        declineContactRequestEntity(req)
+    }
+
+    private suspend fun declineContactRequestEntity(req: ContactRequestEntity) {
+        CallNotificationManager.dismissContactRequestNotification(context, req.peerNodeId)
+        db.contactRequestDao().updateStatusForPeer(
+            req.peerNodeId,
+            ContactRequestStatus.DECLINED,
+            System.currentTimeMillis()
+        )
+        val me = db.identityDao().getIdentity() ?: return
+        val settings = settingsRepository.settingsFlow.first()
+        scope.launch {
+            p2pEngine.sendToPeerBestEffort(
+                peerNodeId = req.peerNodeId,
+                primaryHost = req.ipAddress.ifBlank { null },
+                primaryPort = req.port,
+                frame = "CONTACT_DECLINE|${req.requestId}|${me.nodeId}",
+                useTorSocks = settings.torSocksBridge || settings.torParanoidMode,
+                torParanoidMode = settings.torParanoidMode
+            )
+        }
+    }
+
+    suspend fun deleteContactRequest(requestId: String) {
+        db.contactRequestDao().deleteRequest(requestId)
     }
 
     private fun readAttachmentBytesForWire(uriOrPath: String?, maxBytes: Int): ByteArray? {
@@ -893,12 +1261,14 @@ class AetherRepository(
             dhtPeer != null -> if (dhtPeer.publicIp != null && dhtPeer.publicPort > 0) dhtPeer.publicPort else dhtPeer.lanPort
             else -> 42420
         }
-        if (!host.isNullOrBlank()) {
-            val rtt = p2pEngine.sendPeerFrame(host, port, frame, useTor)
-            if (rtt == null && !settings.torParanoidMode && dhtPeer?.publicIp != null && dhtPeer.publicPort > 0 && dhtPeer.publicIp != host) {
-                p2pEngine.sendPeerFrame(dhtPeer.publicIp, dhtPeer.publicPort, frame, false)
-            }
-        }
+        p2pEngine.sendToPeerBestEffort(
+            peerNodeId = peerNodeId,
+            primaryHost = host,
+            primaryPort = port,
+            frame = frame,
+            useTorSocks = useTor,
+            torParanoidMode = settings.torParanoidMode
+        )
     }
 
     suspend fun sendVoiceAudioFrame(peerNodeId: String?, pcmBytes: ByteArray) {
@@ -999,6 +1369,7 @@ class AetherRepository(
     }
 
     suspend fun clearChatUnread(chatId: String) {
+        CallNotificationManager.dismissChatNotification(context, chatId)
         db.chatDao().clearUnread(chatId)
     }
 

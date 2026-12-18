@@ -23,18 +23,28 @@ object CallNotificationManager {
     private const val TAG = "CallNotificationMgr"
     const val CHANNEL_INCOMING_CALLS = "aether_incoming_calls_v2"
     const val CHANNEL_OUTGOING_CALLS = "aether_outgoing_calls_v2"
+    const val CHANNEL_CONTACT_REQUESTS = "aether_contact_requests_v1"
+    const val CHANNEL_MESSAGES = "aether_messages_v1"
+
     const val NOTIFICATION_ID_INCOMING = 4301
     const val NOTIFICATION_ID_OUTGOING = 4302
+    private const val CONTACT_REQ_NOTIFY_BASE = 4500
+    private const val MESSAGE_NOTIFY_BASE = 5000
 
     const val EXTRA_CALL_ACTION = "extra_call_action"
     const val EXTRA_PEER_NODE_ID = "extra_call_peer_node_id"
     const val EXTRA_PEER_NAME = "extra_call_peer_name"
     const val EXTRA_IS_VIDEO = "extra_call_is_video"
+    const val EXTRA_OPEN_CHAT_ID = "extra_open_chat_id"
+    const val EXTRA_OPEN_CONTACT_REQUESTS = "extra_open_contact_requests"
+    const val EXTRA_REQUEST_ID = "extra_contact_request_id"
 
     const val ACTION_SHOW_INCOMING = "SHOW_INCOMING"
     const val ACTION_ANSWER = "ANSWER"
     const val ACTION_DECLINE = "DECLINE"
     const val ACTION_HANGUP = "HANGUP"
+    const val ACTION_ACCEPT_CONTACT = "com.example.media.ACCEPT_CONTACT"
+    const val ACTION_DECLINE_CONTACT = "com.example.media.DECLINE_CONTACT"
 
     @Volatile
     private var activeRingtone: Ringtone? = null
@@ -71,6 +81,176 @@ object CallNotificationManager {
             )
             nm.createNotificationChannel(outgoingChannel)
         }
+
+        if (nm.getNotificationChannel(CHANNEL_CONTACT_REQUESTS) == null) {
+            val notifSound = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+            val audioAttrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build()
+            val contactChannel = NotificationChannel(
+                CHANNEL_CONTACT_REQUESTS,
+                "P2P Contact Requests",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Instant heads-up alerts for incoming serverless peer contact requests"
+                setSound(notifSound, audioAttrs)
+                enableVibration(true)
+                vibrationPattern = longArrayOf(0, 220, 120, 220)
+                lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
+            }
+            nm.createNotificationChannel(contactChannel)
+        }
+
+        if (nm.getNotificationChannel(CHANNEL_MESSAGES) == null) {
+            val notifSound = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+            val audioAttrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_NOTIFICATION_COMMUNICATION_INSTANT)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build()
+            val msgChannel = NotificationChannel(
+                CHANNEL_MESSAGES,
+                "Encrypted P2P Messages",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Instant alerts for incoming encrypted P2P texts, voice notes, photos, and videos"
+                setSound(notifSound, audioAttrs)
+                enableVibration(true)
+                lockscreenVisibility = android.app.Notification.VISIBILITY_PRIVATE
+            }
+            nm.createNotificationChannel(msgChannel)
+        }
+    }
+
+    private fun hasPostNotificationsPermission(context: Context): Boolean {
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+    }
+
+    fun showContactRequestNotification(
+        context: Context,
+        requestId: String,
+        peerNodeId: String,
+        peerName: String,
+        bio: String
+    ) {
+        ensureChannels(context)
+        if (!hasPostNotificationsPermission(context)) return
+
+        val notifyId = CONTACT_REQ_NOTIFY_BASE + (peerNodeId.hashCode() and 0x0FFF)
+        val openSheetIntent = PendingIntent.getActivity(
+            context,
+            notifyId,
+            Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(EXTRA_OPEN_CONTACT_REQUESTS, true)
+                putExtra(EXTRA_PEER_NODE_ID, peerNodeId)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val acceptIntent = PendingIntent.getBroadcast(
+            context,
+            notifyId + 10_000,
+            Intent(context, CallActionReceiver::class.java).apply {
+                action = ACTION_ACCEPT_CONTACT
+                putExtra(EXTRA_REQUEST_ID, requestId)
+                putExtra(EXTRA_PEER_NODE_ID, peerNodeId)
+                putExtra(EXTRA_PEER_NAME, peerName)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val declineIntent = PendingIntent.getBroadcast(
+            context,
+            notifyId + 20_000,
+            Intent(context, CallActionReceiver::class.java).apply {
+                action = ACTION_DECLINE_CONTACT
+                putExtra(EXTRA_REQUEST_ID, requestId)
+                putExtra(EXTRA_PEER_NODE_ID, peerNodeId)
+                putExtra(EXTRA_PEER_NAME, peerName)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val body = if (bio.isNotBlank()) {
+            "Node ${peerNodeId.take(10)} • $bio"
+        } else {
+            "Wants to connect over Quantum P2P (${peerNodeId.take(10)})"
+        }
+
+        val notification = NotificationCompat.Builder(context, CHANNEL_CONTACT_REQUESTS)
+            .setSmallIcon(R.drawable.ic_stat_aether)
+            .setContentTitle("New Contact Request • $peerName")
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setContentIntent(openSheetIntent)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_SOCIAL)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .setAutoCancel(true)
+            .addAction(0, "Accept", acceptIntent)
+            .addAction(0, "Decline", declineIntent)
+            .build()
+
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        runCatching { nm.notify(notifyId, notification) }
+            .onFailure { Log.w(TAG, "Failed to post contact request notification: ${it.message}") }
+    }
+
+    fun dismissContactRequestNotification(context: Context, peerNodeId: String) {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val notifyId = CONTACT_REQ_NOTIFY_BASE + (peerNodeId.hashCode() and 0x0FFF)
+        runCatching { nm.cancel(notifyId) }
+    }
+
+    fun showMessageNotification(
+        context: Context,
+        chatId: String,
+        senderName: String,
+        messagePreview: String
+    ) {
+        ensureChannels(context)
+        if (!hasPostNotificationsPermission(context)) return
+
+        val notifyId = MESSAGE_NOTIFY_BASE + (chatId.hashCode() and 0x0FFF)
+        val openChatIntent = PendingIntent.getActivity(
+            context,
+            notifyId,
+            Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(EXTRA_OPEN_CHAT_ID, chatId)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val person = Person.Builder()
+            .setName(senderName)
+            .build()
+
+        val notification = NotificationCompat.Builder(context, CHANNEL_MESSAGES)
+            .setSmallIcon(R.drawable.ic_stat_aether)
+            .setContentTitle(senderName)
+            .setContentText(messagePreview)
+            .setStyle(
+                NotificationCompat.MessagingStyle(person)
+                    .addMessage(messagePreview, System.currentTimeMillis(), person)
+            )
+            .setContentIntent(openChatIntent)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setAutoCancel(true)
+            .build()
+
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        runCatching { nm.notify(notifyId, notification) }
+            .onFailure { Log.w(TAG, "Failed to post message notification: ${it.message}") }
+    }
+
+    fun dismissChatNotification(context: Context, chatId: String) {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val notifyId = MESSAGE_NOTIFY_BASE + (chatId.hashCode() and 0x0FFF)
+        runCatching { nm.cancel(notifyId) }
     }
 
     fun showIncomingCall(
@@ -82,9 +262,7 @@ object CallNotificationManager {
         ensureChannels(context)
         startRingtone(context)
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
+        if (!hasPostNotificationsPermission(context)) {
             Log.w(TAG, "POST_NOTIFICATIONS not granted; ringtone played & in-app UI handles call")
             return
         }
@@ -165,11 +343,7 @@ object CallNotificationManager {
         isVideo: Boolean
     ) {
         ensureChannels(context)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            return
-        }
+        if (!hasPostNotificationsPermission(context)) return
 
         val callee = Person.Builder()
             .setName(peerName)

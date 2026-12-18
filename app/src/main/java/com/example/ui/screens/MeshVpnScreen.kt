@@ -210,7 +210,15 @@ fun MeshVpnScreen(
                     ) {
                         MetricTile("TX Encrypted", FileChunker.formatBytes(vpnState.txBytes), QuantumCyan)
                         MetricTile("Packets", vpnState.packetsEncrypted.toString(), MeshEmerald)
-                        MetricTile("MTU / Port", "${vpnState.mtu} / ${p2pTelemetry.listenPort}", TorViolet)
+                        MetricTile(
+                            label = if (vpnState.packetsDroppedKillSwitch > 0) "Blocked" else "MTU / Port",
+                            value = if (vpnState.packetsDroppedKillSwitch > 0) {
+                                "${vpnState.packetsDroppedKillSwitch} drop"
+                            } else {
+                                "${vpnState.mtu} / ${p2pTelemetry.listenPort}"
+                            },
+                            color = TorViolet
+                        )
                     }
                 }
             }

@@ -113,3 +113,41 @@ data class SwarmFileEntity(
     val chatId: String? = null,
     val createdAt: Long
 )
+
+enum class ContactRequestDirection {
+    INCOMING, OUTGOING
+}
+
+enum class ContactRequestStatus {
+    PENDING, ACCEPTED, DECLINED
+}
+
+@Entity(tableName = "contact_requests")
+data class ContactRequestEntity(
+    @PrimaryKey val requestId: String,
+    val peerNodeId: String,
+    val displayName: String,
+    val bio: String = "",
+    val ipAddress: String = "",
+    val port: Int = 42420,
+    val publicIp: String? = null,
+    val publicPort: Int = 0,
+    val onionAddress: String = "",
+    val publicKeyHex: String = "",
+    val direction: ContactRequestDirection,
+    val status: ContactRequestStatus = ContactRequestStatus.PENDING,
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "ratchet_sessions")
+data class RatchetSessionEntity(
+    @PrimaryKey val peerNodeId: String,
+    val sessionStateJson: String,
+    val dhGeneration: Int = 0,
+    val pqEpoch: Int = 1,
+    val sendCount: Int = 0,
+    val recvCount: Int = 0,
+    val updatedAt: Long = System.currentTimeMillis()
+)
+

@@ -66,10 +66,6 @@ object QuantumCryptoEngine {
         val combinedHash = sha256(pubBytes + pqPubBytes)
         val nodeId = combinedHash.toHex().take(40)
         val onionAddress = toBase32(sha256(combinedHash + "aether_onion_v3".toByteArray())).take(56).lowercase() + ".onion"
-        val fingerprint = combinedHash.take(16).chunked(2).joinToString(":") {
-            "%02X".format(it.first().toInt() and 0xFF)
-        }
-
         // Format readable colon-separated 16-byte fingerprint
         val fpBytes = combinedHash.take(16)
         val formattedFp = fpBytes.joinToString(":") { "%02X".format(it.toInt() and 0xFF) }
@@ -184,7 +180,11 @@ object QuantumCryptoEngine {
                 timestamp = block.timestamp,
                 payloadHash = expectedPayloadHash
             )
-            if (recomputedHash != block.blockHash) {
+            val hashMatches = MessageDigest.isEqual(
+                recomputedHash.toByteArray(Charsets.UTF_8),
+                block.blockHash.toByteArray(Charsets.UTF_8)
+            )
+            if (!hashMatches) {
                 return ChainVerificationResult(blocks.size, verified, false, block.blockIndex.toInt())
             }
             verified++

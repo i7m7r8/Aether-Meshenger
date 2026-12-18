@@ -33,7 +33,10 @@ data class GlobalEndpointInfo(
     val udpListenPort: Int = 42420,
     val activeHolePunches: Int = 0,
     val dhtPeerCount: Int = 0,
-    val routeStatus: String = "Probing standalone NAT/STUN..."
+    val publicDhtNodesCount: Int = 0,
+    val publicDhtBootstrapped: Boolean = false,
+    val publicDhtStatus: String = "Public BitTorrent DHT standby",
+    val routeStatus: String = "Probing serverless STUN, UPnP & BitTorrent DHT..."
 )
 
 data class PeerEndpointCandidate(
@@ -49,21 +52,26 @@ data class PeerEndpointCandidate(
 )
 
 /**
- * Standalone Global Serverless P2P Transport (Zero-Server, Tor-Optional):
+ * Standalone Global Serverless P2P Transport (Zero-Server, Zero-Domain, Tor-Optional):
  * 1. Dedicated SO_REUSEADDR UDP DatagramSocket on same port as TCP P2P listener.
- * 2. Fixes DatagramPacket length reset per-receive so large packets never truncate.
- * 3. RFC 5389 STUN Binding client for discovering Public IPv4 & External NAT Port.
- * 4. UPnP IGD SSDP + SOAP AddPortMapping for automatic router port forwarding.
- * 5. Bidirectional UDP Hole Punching, LAN Broadcast ANNOUNCE, DHT Gossip, & UDP voice frames.
+ * 2. Multiplexes RFC 5389 STUN, Mainline BitTorrent BEP-5 Kademlia DHT, LAN Broadcast, Hole-Punch,
+ *    and real-time PCM audio frames on ONE bound port so NAT external mappings match across protocols.
+ * 3. UPnP IGD SSDP + SOAP AddPortMapping for automatic router port forwarding.
+ * 4. Iterative BEP-5 `get_peers` + `announce_peer` lookup by Node ID (no domain or central server needed).
  */
 class GlobalP2pTransport {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val random = SecureRandom()
 
+    val mainlineDht = MainlineDhtClient()
+
     private var udpSocket: DatagramSocket? = null
     private var receiveJob: Job? = null
     private var keepAliveJob: Job? = null
+
+    @Volatile
+    private var clearnetAllowed: Boolean = true
 
     private val pendingStunTx = ConcurrentHashMap<String, (String, Int) -> Unit>()
     val dhtPeers = ConcurrentHashMap<String, PeerEndpointCandidate>()
@@ -74,32 +82,54 @@ class GlobalP2pTransport {
     private var onPacketReceived: (suspend (rawText: String, senderIp: String, senderPort: Int) -> Unit)? = null
     private var onAudioPacketReceived: ((senderNodeId: String, pcmBytes: ByteArray) -> Unit)? = null
 
+    init {
+        scope.launch {
+            mainlineDht.status.collect { dhtState ->
+                _info.update {
+                    it.copy(
+                        publicDhtNodesCount = dhtState.routingNodesCount,
+                        publicDhtBootstrapped = dhtState.isBootstrapped,
+                        publicDhtStatus = dhtState.statusText
+                    )
+                }
+            }
+        }
+    }
+
     fun start(
         preferredPort: Int,
         localNodeId: String,
+        allowClearnetDht: Boolean = true,
         onTextFrame: suspend (rawText: String, senderIp: String, senderPort: Int) -> Unit,
         onAudioFrame: (senderNodeId: String, pcmBytes: ByteArray) -> Unit
     ): Int {
         onPacketReceived = onTextFrame
         onAudioPacketReceived = onAudioFrame
+        clearnetAllowed = allowClearnetDht
 
         val sock = udpSocket ?: runCatching {
             DatagramSocket(null).apply {
                 reuseAddress = true
-                receiveBufferSize = 262_144
-                sendBufferSize = 262_144
+                receiveBufferSize = 524_288
+                sendBufferSize = 524_288
                 bind(InetSocketAddress(preferredPort))
             }
         }.getOrElse {
             DatagramSocket(null).apply {
                 reuseAddress = true
-                receiveBufferSize = 262_144
-                sendBufferSize = 262_144
+                receiveBufferSize = 524_288
+                sendBufferSize = 524_288
                 bind(InetSocketAddress(0))
             }
         }
         udpSocket = sock
         val boundPort = sock.localPort
+
+        mainlineDht.configure(
+            localNodeId = localNodeId,
+            socketProvider = { udpSocket },
+            isClearnetEnabled = allowClearnetDht
+        )
 
         _info.update { it.copy(udpListenPort = boundPort) }
 
@@ -109,7 +139,6 @@ class GlobalP2pTransport {
                 val packet = DatagramPacket(buf, buf.size)
                 while (isActive && !sock.isClosed) {
                     try {
-                        // CRITICAL: Reset packet buffer/length before every receive!
                         packet.setData(buf, 0, buf.size)
                         sock.receive(packet)
                         val len = packet.length
@@ -118,7 +147,7 @@ class GlobalP2pTransport {
                         val senderIp = packet.address?.hostAddress ?: continue
                         val senderPort = packet.port
 
-                        // RFC 5389 STUN Binding Response
+                        // 1. RFC 5389 STUN Binding Response
                         if (len >= 20 && (data[0].toInt() and 0xC0) == 0 &&
                             data[4] == 0x21.toByte() && data[5] == 0x12.toByte() &&
                             data[6] == 0xA4.toByte() && data[7] == 0x42.toByte()
@@ -127,7 +156,7 @@ class GlobalP2pTransport {
                             continue
                         }
 
-                        // Binary audio frame: "AUD0" + 16-byte nodeId prefix + PCM16
+                        // 2. Binary realtime voice audio frame: "AUD0" + 16-byte nodeId prefix + PCM16
                         if (len > 20 && data[0] == 'A'.code.toByte() && data[1] == 'U'.code.toByte() &&
                             data[2] == 'D'.code.toByte() && data[3] == '0'.code.toByte()
                         ) {
@@ -137,6 +166,14 @@ class GlobalP2pTransport {
                             continue
                         }
 
+                        // 3. BitTorrent Mainline BEP-5 DHT Bencode KRPC packet ('d' dictionary)
+                        if (data[0].toInt().toChar() == 'd' &&
+                            mainlineDht.onIncomingUdpPacket(data, len, senderIp, senderPort)
+                        ) {
+                            continue
+                        }
+
+                        // 4. AetherMesh text protocol frame
                         val text = String(data, Charsets.UTF_8).trim()
                         if (text.isNotEmpty()) {
                             scope.launch {
@@ -148,7 +185,7 @@ class GlobalP2pTransport {
                     } catch (e: Exception) {
                         if (!sock.isClosed) {
                             Log.w(TAG, "UDP receive warning: ${e.message}")
-                            delay(25)
+                            delay(20)
                         }
                     }
                 }
@@ -156,7 +193,10 @@ class GlobalP2pTransport {
         }
 
         scope.launch {
-            refreshNatDiscovery(boundPort)
+            if (clearnetAllowed) {
+                launch { refreshNatDiscovery(boundPort) }
+                launch { mainlineDht.bootstrapAndAnnounceSelf(localNodeId, boundPort) }
+            }
         }
 
         if (keepAliveJob == null || keepAliveJob?.isActive != true) {
@@ -165,10 +205,14 @@ class GlobalP2pTransport {
                 while (isActive && !sock.isClosed) {
                     delay(15_000)
                     ticks++
+                    if (!clearnetAllowed) continue
                     punchKnownPeers(localNodeId, boundPort)
                     gossipDhtToPeers(localNodeId)
                     if (_info.value.publicIp == null || ticks % 8 == 0) {
-                        probePublicStun()
+                        launch { probePublicStun() }
+                    }
+                    if (!mainlineDht.status.value.isBootstrapped || ticks % 4 == 0) {
+                        launch { mainlineDht.bootstrapAndAnnounceSelf(localNodeId, boundPort) }
                     }
                 }
             }
@@ -177,19 +221,35 @@ class GlobalP2pTransport {
         return boundPort
     }
 
-    suspend fun refreshNatDiscovery(boundPort: Int) {
-        _info.update { it.copy(routeStatus = "Discovering global IP via STUN + UPnP...") }
+    fun setClearnetEnabled(enabled: Boolean, localNodeId: String?, listenPort: Int) {
+        clearnetAllowed = enabled
+        mainlineDht.setClearnetEnabled(enabled)
+        if (enabled && !localNodeId.isNullOrBlank()) {
+            scope.launch {
+                launch { refreshNatDiscovery(listenPort) }
+                launch { mainlineDht.bootstrapAndAnnounceSelf(localNodeId, listenPort) }
+            }
+        }
+    }
+
+    suspend fun refreshNatDiscovery(boundPort: Int, localNodeId: String? = null) {
+        if (!clearnetAllowed) return
+        _info.update { it.copy(routeStatus = "Discovering global IP via STUN, UPnP & BitTorrent DHT...") }
         val stunMapped = probePublicStun()
         val upnpMapped = runCatching { tryUpnpPortMapping(boundPort) }.getOrNull()
+        if (!localNodeId.isNullOrBlank()) {
+            scope.launch { mainlineDht.bootstrapAndAnnounceSelf(localNodeId, boundPort) }
+        }
         _info.update { cur ->
             val pubIp = stunMapped?.first ?: cur.publicIp
             val pubPort = stunMapped?.second ?: cur.publicPort
-            val ready = pubIp != null || upnpMapped != null
+            val ready = pubIp != null || upnpMapped != null || cur.publicDhtBootstrapped
             val status = when {
-                pubIp != null && upnpMapped != null -> "Global P2P Ready ($pubIp:$pubPort • UPnP :$upnpMapped)"
-                pubIp != null -> "Global NAT Hole-Punch Ready ($pubIp:$pubPort)"
-                upnpMapped != null -> "UPnP Router Port Mapped (:$upnpMapped)"
-                else -> "LAN Mesh Active (STUN offline or blocked)"
+                pubIp != null && upnpMapped != null -> "Global P2P + BEP-5 DHT ($pubIp:$pubPort • UPnP :$upnpMapped)"
+                pubIp != null -> "Global NAT Hole-Punch + BEP-5 DHT ($pubIp:$pubPort)"
+                upnpMapped != null -> "UPnP + Public DHT Active (:$upnpMapped)"
+                cur.publicDhtBootstrapped -> "Public BitTorrent BEP-5 DHT Mesh Active (${cur.publicDhtNodesCount} nodes)"
+                else -> "LAN Mesh Active (Probing WAN/DHT)"
             }
             cur.copy(
                 publicIp = pubIp,
@@ -199,6 +259,11 @@ class GlobalP2pTransport {
                 routeStatus = status
             )
         }
+    }
+
+    suspend fun resolvePeerViaPublicDht(targetNodeId: String): List<InetSocketAddress> {
+        if (!clearnetAllowed) return emptyList()
+        return mainlineDht.lookupPeerEndpoints(targetNodeId)
     }
 
     fun registerPeerCandidate(candidate: PeerEndpointCandidate) {
@@ -235,6 +300,13 @@ class GlobalP2pTransport {
             sock.send(DatagramPacket(bytes, bytes.size, addr, port))
             true
         }.getOrDefault(false)
+    }
+
+    fun punchEndpoint(host: String, port: Int, localNodeId: String, listenPort: Int) {
+        if (!clearnetAllowed || host.isBlank() || port !in 1..65535 || host.endsWith(".onion", true)) return
+        val pub = _info.value
+        val frame = "PUNCH|$localNodeId|$listenPort|${pub.publicIp ?: ""}|${pub.publicPort}"
+        sendUdpText(host, port, frame)
     }
 
     fun broadcastLanFrame(port: Int, text: String) {
@@ -294,7 +366,7 @@ class GlobalP2pTransport {
         if (dhtPeers.isEmpty()) return
         val entries = dhtPeers.values
             .filter { it.nodeId != localNodeId && !it.publicIp.isNullOrBlank() && it.publicPort > 0 }
-            .take(10)
+            .take(12)
             .joinToString(";") { p ->
                 "${p.nodeId},${p.displayName.replace(",", " ").replace(";", " ")},${p.publicIp},${p.publicPort},${p.publicKeyHex}"
             }
@@ -329,9 +401,9 @@ class GlobalP2pTransport {
 
                 val addr = InetAddress.getByName(host)
                 sock.send(DatagramPacket(req, req.size, addr, port))
-                val deadline = System.currentTimeMillis() + 1_200L
+                val deadline = System.currentTimeMillis() + 1_100L
                 while (mapped == null && System.currentTimeMillis() < deadline) {
-                    delay(40)
+                    delay(30)
                 }
                 pendingStunTx.remove(txHex)
                 mapped
@@ -400,7 +472,7 @@ class GlobalP2pTransport {
 
         var locationUrl: String? = null
         MulticastSocket().use { ms ->
-            ms.soTimeout = 1_500
+            ms.soTimeout = 1_400
             val group = InetAddress.getByName("239.255.255.250")
             ms.send(DatagramPacket(msearch, msearch.size, group, 1900))
             val respBuf = ByteArray(4096)

@@ -21,13 +21,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.CloudQueue
 import androidx.compose.material.icons.filled.Hub
-import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.CloudQueue
 import androidx.compose.material.icons.outlined.Hub
-import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.Security
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -40,6 +40,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -48,11 +49,15 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.media.CallNotificationManager
@@ -61,7 +66,6 @@ import com.example.ui.components.MyQrCardSheet
 import com.example.ui.screens.CallScreen
 import com.example.ui.screens.ChatDetailScreen
 import com.example.ui.screens.ChatsScreen
-import com.example.ui.screens.DiscoverScreen
 import com.example.ui.screens.IncomingCallScreen
 import com.example.ui.screens.MeshVpnScreen
 import com.example.ui.screens.NodeTorScreen
@@ -69,6 +73,7 @@ import com.example.ui.screens.QrScannerScreen
 import com.example.ui.screens.SwarmScreen
 import com.example.ui.screens.VlcPlayerScreen
 import com.example.ui.theme.AetherMeshTheme
+import com.example.ui.theme.CrimsonAlert
 import com.example.ui.theme.ObsidianOutline
 
 enum class RootTab(
@@ -77,7 +82,6 @@ enum class RootTab(
     val unselectedIcon: ImageVector
 ) {
     CHATS("Chats", Icons.Filled.ChatBubble, Icons.Outlined.ChatBubbleOutline),
-    DISCOVER("Discover", Icons.Filled.Movie, Icons.Outlined.Movie),
     SWARM("Swarm", Icons.Filled.CloudQueue, Icons.Outlined.CloudQueue),
     MESH_VPN("Mesh VPN", Icons.Filled.Hub, Icons.Outlined.Hub),
     NODE_TOR("Node & Tor", Icons.Filled.Security, Icons.Outlined.Security)
@@ -86,6 +90,7 @@ enum class RootTab(
 class MainActivity : ComponentActivity() {
 
     private var boundViewModel: AetherViewModel? = null
+    private var selectChatsTabCallback: (() -> Unit)? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -95,10 +100,6 @@ class MainActivity : ComponentActivity() {
             val vm: AetherViewModel = viewModel()
             boundViewModel = vm
             val settings by vm.settings.collectAsStateWithLifecycle()
-
-            LaunchedEffect(Unit) {
-                vm.handleNotificationCallIntent(intent)
-            }
 
             LaunchedEffect(settings.screenshotProtection) {
                 if (settings.screenshotProtection) {
@@ -112,7 +113,11 @@ class MainActivity : ComponentActivity() {
                 darkTheme = true,
                 torModeActive = settings.torParanoidMode
             ) {
-                AetherMeshRoot(vm = vm)
+                AetherMeshRoot(
+                    vm = vm,
+                    initialIntent = intent,
+                    onRegisterSelectChatsTab = { cb -> selectChatsTabCallback = cb }
+                )
             }
         }
     }
@@ -120,19 +125,29 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        boundViewModel?.handleNotificationCallIntent(intent)
+        boundViewModel?.handleNotificationIntent(intent) {
+            selectChatsTabCallback?.invoke()
+        }
     }
 }
 
 @Composable
-private fun AetherMeshRoot(vm: AetherViewModel) {
+private fun AetherMeshRoot(
+    vm: AetherViewModel,
+    initialIntent: Intent?,
+    onRegisterSelectChatsTab: (() -> Unit) -> Unit
+) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+
     val identity by vm.identity.collectAsStateWithLifecycle()
     val peers by vm.peers.collectAsStateWithLifecycle()
     val filteredChats by vm.filteredChats.collectAsStateWithLifecycle()
+    val contactRequests by vm.contactRequests.collectAsStateWithLifecycle()
+    val pendingIncomingRequests by vm.pendingIncomingRequests.collectAsStateWithLifecycle()
+    val showRequestsSheet by vm.showRequestsSheet.collectAsStateWithLifecycle()
     val swarmFiles by vm.swarmFiles.collectAsStateWithLifecycle()
     val downloads by vm.downloads.collectAsStateWithLifecycle()
-    val extensions by vm.extensions.collectAsStateWithLifecycle()
     val settings by vm.settings.collectAsStateWithLifecycle()
     val p2pTelemetry by vm.p2pTelemetry.collectAsStateWithLifecycle()
     val globalEndpoint by vm.globalEndpoint.collectAsStateWithLifecycle()
@@ -155,19 +170,53 @@ private fun AetherMeshRoot(vm: AetherViewModel) {
     var currentTab by rememberSaveable { mutableStateOf(RootTab.CHATS) }
     val snackbarHostState = remember { SnackbarHostState() }
 
+    LaunchedEffect(Unit) {
+        onRegisterSelectChatsTab { currentTab = RootTab.CHATS }
+        vm.handleNotificationIntent(initialIntent) { currentTab = RootTab.CHATS }
+    }
+
+    LaunchedEffect(currentTab) {
+        vm.setForegroundContext(
+            inForeground = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED),
+            chatsTabSelected = currentTab == RootTab.CHATS
+        )
+    }
+
+    DisposableEffect(lifecycleOwner, currentTab) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> vm.setForegroundContext(true, currentTab == RootTab.CHATS)
+                Lifecycle.Event.ON_PAUSE -> vm.setForegroundContext(false, currentTab == RootTab.CHATS)
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) {}
+    ) { granted ->
+        if (granted) {
+            vm.onNotificationPermissionGranted()
+        }
+    }
 
     LaunchedEffect(Unit) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            vm.onNotificationPermissionGranted()
         }
         vm.snackbarEvents.collect { msg ->
             snackbarHostState.showSnackbar(msg)
         }
+    }
+
+    val totalChatBadge = remember(filteredChats, pendingIncomingRequests) {
+        filteredChats.sumOf { it.unreadCount } + pendingIncomingRequests.size
     }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
@@ -257,10 +306,25 @@ private fun AetherMeshRoot(vm: AetherViewModel) {
                                     selected = selected,
                                     onClick = { currentTab = tab },
                                     icon = {
-                                        Icon(
-                                            imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                            contentDescription = tab.label
-                                        )
+                                        if (tab == RootTab.CHATS && totalChatBadge > 0) {
+                                            BadgedBox(
+                                                badge = {
+                                                    Badge(containerColor = CrimsonAlert) {
+                                                        Text(totalChatBadge.toString(), color = Color.White)
+                                                    }
+                                                }
+                                            ) {
+                                                Icon(
+                                                    imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                                    contentDescription = tab.label
+                                                )
+                                            }
+                                        } else {
+                                            Icon(
+                                                imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                                contentDescription = tab.label
+                                            )
+                                        }
                                     },
                                     label = { Text(tab.label) },
                                     modifier = Modifier.testTag("nav_tab_${tab.name.lowercase()}")
@@ -285,10 +349,25 @@ private fun AetherMeshRoot(vm: AetherViewModel) {
                                     selected = selected,
                                     onClick = { currentTab = tab },
                                     icon = {
-                                        Icon(
-                                            imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                                            contentDescription = tab.label
-                                        )
+                                        if (tab == RootTab.CHATS && totalChatBadge > 0) {
+                                            BadgedBox(
+                                                badge = {
+                                                    Badge(containerColor = CrimsonAlert) {
+                                                        Text(totalChatBadge.toString(), color = Color.White)
+                                                    }
+                                                }
+                                            ) {
+                                                Icon(
+                                                    imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                                    contentDescription = tab.label
+                                                )
+                                            }
+                                        } else {
+                                            Icon(
+                                                imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                                                contentDescription = tab.label
+                                            )
+                                        }
                                     },
                                     label = { Text(tab.label) },
                                     modifier = Modifier.testTag("rail_tab_${tab.name.lowercase()}")
@@ -305,6 +384,9 @@ private fun AetherMeshRoot(vm: AetherViewModel) {
                                     Row(modifier = Modifier.fillMaxSize()) {
                                         ChatsScreen(
                                             chats = filteredChats,
+                                            contactRequests = contactRequests,
+                                            pendingIncomingRequests = pendingIncomingRequests,
+                                            showRequestsSheet = showRequestsSheet,
                                             selectedFolder = selectedFolder,
                                             searchQuery = searchQuery,
                                             identity = identity,
@@ -323,6 +405,13 @@ private fun AetherMeshRoot(vm: AetherViewModel) {
                                             onAddDirectPeer = { name, ip, port, nodeId ->
                                                 vm.addDirectPeer(name, ip, port, nodeId) { vm.openChat(it) }
                                             },
+                                            onSendContactRequest = vm::sendContactRequest,
+                                            onAcceptContactRequest = { reqId ->
+                                                vm.acceptContactRequest(reqId) { chatId -> vm.openChat(chatId) }
+                                            },
+                                            onDeclineContactRequest = vm::declineContactRequest,
+                                            onDeleteContactRequest = vm::deleteContactRequest,
+                                            onOpenRequestsSheet = vm::openRequestsSheet,
                                             onOpenQrScanner = { vm.openQrScanner(true) },
                                             onOpenMyQrCard = { vm.openMyQrSheet(true) },
                                             modifier = Modifier.weight(0.44f)
@@ -356,7 +445,7 @@ private fun AetherMeshRoot(vm: AetherViewModel) {
                                                     contentAlignment = Alignment.Center
                                                 ) {
                                                     Text(
-                                                        text = "Select an encrypted mesh chat or channel",
+                                                        text = "Select an encrypted chat or send a contact request",
                                                         style = MaterialTheme.typography.titleMedium,
                                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                                     )
@@ -367,6 +456,9 @@ private fun AetherMeshRoot(vm: AetherViewModel) {
                                 } else {
                                     ChatsScreen(
                                         chats = filteredChats,
+                                        contactRequests = contactRequests,
+                                        pendingIncomingRequests = pendingIncomingRequests,
+                                        showRequestsSheet = showRequestsSheet,
                                         selectedFolder = selectedFolder,
                                         searchQuery = searchQuery,
                                         identity = identity,
@@ -385,35 +477,17 @@ private fun AetherMeshRoot(vm: AetherViewModel) {
                                         onAddDirectPeer = { name, ip, port, nodeId ->
                                             vm.addDirectPeer(name, ip, port, nodeId) { vm.openChat(it) }
                                         },
+                                        onSendContactRequest = vm::sendContactRequest,
+                                        onAcceptContactRequest = { reqId ->
+                                            vm.acceptContactRequest(reqId) { chatId -> vm.openChat(chatId) }
+                                        },
+                                        onDeclineContactRequest = vm::declineContactRequest,
+                                        onDeleteContactRequest = vm::deleteContactRequest,
+                                        onOpenRequestsSheet = vm::openRequestsSheet,
                                         onOpenQrScanner = { vm.openQrScanner(true) },
                                         onOpenMyQrCard = { vm.openMyQrSheet(true) }
                                     )
                                 }
-                            }
-                            RootTab.DISCOVER -> {
-                                DiscoverScreen(
-                                    directRequestsAllowed = !settings.torParanoidMode,
-                                    extensionEngine = vm.extensionEngine,
-                                    extensions = extensions,
-                                    onInstallExtension = vm::installExtension,
-                                    onToggleExtension = vm::toggleExtension,
-                                    onToggleSubPlugin = vm::toggleSubPlugin,
-                                    onRemoveExtension = vm::removeExtension,
-                                    onPlayStreamInVlc = vm::openVlcPlayer,
-                                    onPlayTorrentInVlc = { stream, title ->
-                                        val hash = stream.infoHash
-                                        if (!hash.isNullOrBlank()) {
-                                            vm.playTorrentStreamInVlc(hash, title, stream.fileIdx, stream.sources)
-                                        }
-                                    },
-                                    buildTorrentMagnet = { hash, title, sources ->
-                                        vm.buildTorrentMagnet(hash, title, sources)
-                                    },
-                                    onStartMultiChunkDownload = { url, title, headers ->
-                                        vm.startMultiChunkDownload(url, title, headers)
-                                    },
-                                    onShowMessage = vm::emitSnackbar
-                                )
                             }
                             RootTab.SWARM -> {
                                 SwarmScreen(

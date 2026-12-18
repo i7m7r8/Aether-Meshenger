@@ -14,6 +14,7 @@ import com.example.crypto.QuantumCryptoEngine
 import com.example.data.local.ChatEntity
 import com.example.data.local.ChatFolder
 import com.example.data.local.ChatType
+import com.example.data.local.ContactRequestEntity
 import com.example.data.local.LocalIdentityEntity
 import com.example.data.local.MessageEntity
 import com.example.data.local.MessageType
@@ -22,9 +23,6 @@ import com.example.data.local.SwarmFileEntity
 import com.example.data.repository.IncomingCallInvite
 import com.example.data.repository.RemoteCallSignal
 import com.example.data.repository.SecurityAndNetworkSettings
-import com.example.discover.ExtensionEngine
-import com.example.discover.ExtensionKind
-import com.example.discover.InstalledExtension
 import com.example.download.MultiChunkDownloadItem
 import com.example.media.ActiveMediaSessionState
 import com.example.media.AetherMediaService
@@ -76,12 +74,9 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     private val app = application as AetherMeshApp
     private val repo = app.repository
     private val settingsRepo = app.settingsRepository
-    private val extensionRepo = app.extensionRepository
     private val downloader = app.multiChunkDownloader
     private val torrentServer = app.torrentStreamServer
     private val audioStreamer = P2pAudioStreamer()
-
-    val extensionEngine: ExtensionEngine = extensionRepo.engine
 
     val identity: StateFlow<LocalIdentityEntity?> = repo.identityFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
@@ -95,15 +90,14 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     val swarmFiles: StateFlow<List<SwarmFileEntity>> = repo.swarmFilesFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val contactRequests: StateFlow<List<ContactRequestEntity>> = repo.contactRequestsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val pendingIncomingRequests: StateFlow<List<ContactRequestEntity>> = repo.pendingIncomingRequestsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
     val settings: StateFlow<SecurityAndNetworkSettings> = settingsRepo.settingsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), SecurityAndNetworkSettings())
-
-    val extensions: StateFlow<List<InstalledExtension>> = extensionRepo.extensionsFlow
-        .stateIn(
-            viewModelScope,
-            SharingStarted.WhileSubscribed(5000),
-            listOf(ExtensionEngine.builtInCinemeta())
-        )
 
     val downloads: StateFlow<List<MultiChunkDownloadItem>> = downloader.downloads
 
@@ -138,6 +132,12 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     private val _activeChatId = MutableStateFlow<String?>(null)
     val activeChatId: StateFlow<String?> = _activeChatId.asStateFlow()
 
+    @Volatile
+    private var appInForeground: Boolean = true
+
+    @Volatile
+    private var onChatsTabVisible: Boolean = true
+
     @OptIn(ExperimentalCoroutinesApi::class)
     val activeChat: StateFlow<ChatEntity?> = _activeChatId.flatMapLatest { id ->
         if (id == null) flowOf(null) else repo.observeChat(id)
@@ -165,6 +165,9 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _showMyQrSheet = MutableStateFlow(false)
     val showMyQrSheet: StateFlow<Boolean> = _showMyQrSheet.asStateFlow()
+
+    private val _showRequestsSheet = MutableStateFlow(false)
+    val showRequestsSheet: StateFlow<Boolean> = _showRequestsSheet.asStateFlow()
 
     private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val snackbarEvents: SharedFlow<String> = _snackbarEvents.asSharedFlow()
@@ -210,9 +213,25 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     fun openChat(chatId: String?) {
         _activeChatId.value = chatId
         _chainVerification.value = null
+        syncVisibilityToRepo()
         if (chatId != null) {
             viewModelScope.launch { repo.clearChatUnread(chatId) }
         }
+    }
+
+    fun setForegroundContext(inForeground: Boolean, chatsTabSelected: Boolean) {
+        appInForeground = inForeground
+        onChatsTabVisible = chatsTabSelected
+        syncVisibilityToRepo()
+    }
+
+    private fun syncVisibilityToRepo() {
+        val visibleChat = if (appInForeground && onChatsTabVisible) _activeChatId.value else null
+        repo.updateForegroundVisibility(visibleChat, appInForeground)
+    }
+
+    fun onNotificationPermissionGranted() {
+        repo.startNodeBackgroundServiceIfPermitted()
     }
 
     fun openQrScanner(open: Boolean) {
@@ -223,6 +242,10 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
         _showMyQrSheet.value = open
     }
 
+    fun openRequestsSheet(open: Boolean) {
+        _showRequestsSheet.value = open
+    }
+
     fun onQrPeerScanned(parsed: ParsedPeerQr, onOpenChat: (String) -> Unit) {
         _showQrScanner.value = false
         viewModelScope.launch {
@@ -231,6 +254,44 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
             val routeLabel = if (paranoid || parsed.isParanoidQr) "Tor Onion v3" else "Direct Global P2P"
             _snackbarEvents.tryEmit("Verified & added ${parsed.displayName} ($routeLabel)")
             onOpenChat(chatId)
+        }
+    }
+
+    fun sendContactRequest(
+        alias: String,
+        hostOrOnion: String,
+        port: Int,
+        peerNodeId: String
+    ) {
+        viewModelScope.launch {
+            val (ok, msg) = repo.sendContactRequest(alias, hostOrOnion, port, peerNodeId)
+            _snackbarEvents.tryEmit(msg)
+            if (ok) {
+                _showRequestsSheet.value = false
+            }
+        }
+    }
+
+    fun acceptContactRequest(requestId: String, onOpenChat: (String) -> Unit = {}) {
+        viewModelScope.launch {
+            val chatId = repo.acceptContactRequest(requestId)
+            if (chatId != null) {
+                _snackbarEvents.tryEmit("Contact accepted • Encrypted channel ready")
+                onOpenChat(chatId)
+            }
+        }
+    }
+
+    fun declineContactRequest(requestId: String) {
+        viewModelScope.launch {
+            repo.declineContactRequest(requestId)
+            _snackbarEvents.tryEmit("Contact request declined")
+        }
+    }
+
+    fun deleteContactRequest(requestId: String) {
+        viewModelScope.launch {
+            repo.deleteContactRequest(requestId)
         }
     }
 
@@ -309,14 +370,14 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     fun addDirectPeer(name: String, ip: String, port: Int, nodeId: String, onCreated: (String) -> Unit) {
         viewModelScope.launch {
             val chatId = repo.addDirectPeer(name, ip, port, nodeId)
-            _snackbarEvents.tryEmit("Peer node registered in Global DHT & Mesh")
+            _snackbarEvents.tryEmit("Peer node registered in BitTorrent DHT & Mesh")
             onCreated(chatId)
         }
     }
 
     fun refreshGlobalNat() {
         repo.refreshGlobalNat()
-        _snackbarEvents.tryEmit("Probing public IP via STUN + UPnP...")
+        _snackbarEvents.tryEmit("Probing public IP via STUN, UPnP & BitTorrent BEP-5 DHT...")
     }
 
     fun toggleSwarmPause(file: SwarmFileEntity) {
@@ -362,65 +423,6 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
             _snackbarEvents.tryEmit("New ML-KEM-768 + ECDH keypair generated")
         }
     }
-
-    // Extensions & Multi-Chunk Downloader & LibVLC
-    fun installExtension(rawUrl: String, preferredKind: ExtensionKind?) {
-        viewModelScope.launch {
-            runCatching {
-                extensionRepo.installExtension(
-                    rawUrl = rawUrl,
-                    preferredKind = preferredKind,
-                    directRequestsAllowed = !settings.value.torParanoidMode
-                )
-            }.onSuccess { ext ->
-                val extra = when {
-                    ext.nuvioProviders.size > 1 -> " (${ext.nuvioProviders.size} sub-plugins)"
-                    ext.cloudStreamPlugins.isNotEmpty() -> " (${ext.cloudStreamPlugins.size} plugins)"
-                    else -> ""
-                }
-                _snackbarEvents.tryEmit("Installed ${ext.kind.badgeLabel}: ${ext.name}$extra")
-            }.onFailure { err ->
-                _snackbarEvents.tryEmit(err.message ?: "Failed to install extension")
-            }
-        }
-    }
-
-    fun toggleExtension(extensionId: String, enabled: Boolean) {
-        viewModelScope.launch {
-            extensionRepo.toggleExtensionEnabled(extensionId, enabled)
-        }
-    }
-
-    fun toggleSubPlugin(extensionId: String, subPluginId: String, enabled: Boolean) {
-        viewModelScope.launch {
-            extensionRepo.toggleSubPluginEnabled(extensionId, subPluginId, enabled)
-        }
-    }
-
-    fun removeExtension(extensionId: String) {
-        viewModelScope.launch {
-            extensionRepo.removeExtension(extensionId)
-            _snackbarEvents.tryEmit("Extension removed")
-        }
-    }
-
-    fun playTorrentStreamInVlc(
-        infoHash: String,
-        title: String,
-        fileIdx: Int?,
-        sources: List<String> = emptyList()
-    ) {
-        val cleanHash = infoHash.trim()
-        val streamUrl = torrentServer.prepareStreamUrl(cleanHash, title, fileIdx, sources)
-        _snackbarEvents.tryEmit("Connecting BitTorrent peers for LibVLC playback...")
-        openVlcPlayer(streamUrl, title)
-    }
-
-    fun buildTorrentMagnet(
-        infoHash: String,
-        title: String,
-        sources: List<String> = emptyList()
-    ): String = torrentServer.buildMagnetUri(infoHash, title, sources)
 
     fun startMultiChunkDownload(
         url: String,
@@ -478,7 +480,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
             }
             _snackbarEvents.tryEmit(
                 if (enabled) "Ultra-Paranoid Tor Mode Armed (FLAG_SECURE + Onion-Only)"
-                else "Standalone Serverless Global P2P Restored"
+                else "Standalone Serverless P2P + BitTorrent DHT Restored"
             )
         }
     }
@@ -605,8 +607,22 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun handleNotificationCallIntent(intent: Intent?) {
+    fun handleNotificationIntent(intent: Intent?, onSelectChatsTab: () -> Unit = {}) {
         intent ?: return
+
+        val openChatId = intent.getStringExtra(CallNotificationManager.EXTRA_OPEN_CHAT_ID)
+        if (!openChatId.isNullOrBlank()) {
+            intent.removeExtra(CallNotificationManager.EXTRA_OPEN_CHAT_ID)
+            onSelectChatsTab()
+            openChat(openChatId)
+        }
+
+        if (intent.getBooleanExtra(CallNotificationManager.EXTRA_OPEN_CONTACT_REQUESTS, false)) {
+            intent.removeExtra(CallNotificationManager.EXTRA_OPEN_CONTACT_REQUESTS)
+            onSelectChatsTab()
+            _showRequestsSheet.value = true
+        }
+
         val action = intent.getStringExtra(CallNotificationManager.EXTRA_CALL_ACTION) ?: return
         val peerNodeId = intent.getStringExtra(CallNotificationManager.EXTRA_PEER_NODE_ID) ?: return
         val peerName = intent.getStringExtra(CallNotificationManager.EXTRA_PEER_NAME) ?: "Peer"

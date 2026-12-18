@@ -42,8 +42,7 @@ data class TorrentStreamStatus(
 
 /**
  * Local Loopback BitTorrent HTTP Streaming Proxy + BEP-15 UDP Tracker + BEP-3/BEP-9 Peer Wire Client.
- * Bridges infoHash / magnet streams from Stremio/Nuvio/CloudStream addons directly into LibVLC via
- * http://127.0.0.1:<port>/stream/<infoHash>.
+ * Bridges infoHash / magnet streams into LibVLC via http://127.0.0.1:<port>/stream/<infoHash>.
  */
 class TorrentStreamServer {
 

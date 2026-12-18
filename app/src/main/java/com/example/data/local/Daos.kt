@@ -117,3 +117,46 @@ interface SwarmFileDao {
     @Query("DELETE FROM swarm_files WHERE cid = :cid")
     suspend fun deleteFile(cid: String)
 }
+
+@Dao
+interface ContactRequestDao {
+    @Query("SELECT * FROM contact_requests ORDER BY updatedAt DESC")
+    fun observeAllRequests(): Flow<List<ContactRequestEntity>>
+
+    @Query("SELECT * FROM contact_requests WHERE direction = 'INCOMING' AND status = 'PENDING' ORDER BY updatedAt DESC")
+    fun observePendingIncomingRequests(): Flow<List<ContactRequestEntity>>
+
+    @Query("SELECT * FROM contact_requests WHERE peerNodeId = :peerNodeId ORDER BY updatedAt DESC LIMIT 1")
+    suspend fun getRequestByPeer(peerNodeId: String): ContactRequestEntity?
+
+    @Query("SELECT * FROM contact_requests WHERE requestId = :requestId LIMIT 1")
+    suspend fun getRequestById(requestId: String): ContactRequestEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertRequest(request: ContactRequestEntity)
+
+    @Query("UPDATE contact_requests SET status = :status, updatedAt = :updatedAt WHERE peerNodeId = :peerNodeId")
+    suspend fun updateStatusForPeer(peerNodeId: String, status: ContactRequestStatus, updatedAt: Long)
+
+    @Query("DELETE FROM contact_requests WHERE requestId = :requestId")
+    suspend fun deleteRequest(requestId: String)
+}
+
+@Dao
+interface RatchetSessionDao {
+    @Query("SELECT * FROM ratchet_sessions ORDER BY updatedAt DESC")
+    fun observeAllSessions(): Flow<List<RatchetSessionEntity>>
+
+    @Query("SELECT * FROM ratchet_sessions WHERE peerNodeId = :peerNodeId LIMIT 1")
+    fun observeSession(peerNodeId: String): Flow<RatchetSessionEntity?>
+
+    @Query("SELECT * FROM ratchet_sessions WHERE peerNodeId = :peerNodeId LIMIT 1")
+    suspend fun getSession(peerNodeId: String): RatchetSessionEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertSession(session: RatchetSessionEntity)
+
+    @Query("DELETE FROM ratchet_sessions WHERE peerNodeId = :peerNodeId")
+    suspend fun deleteSession(peerNodeId: String)
+}
+
