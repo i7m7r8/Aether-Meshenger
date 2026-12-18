@@ -98,6 +98,12 @@ interface MessageDao {
 
     @Query("DELETE FROM messages WHERE messageId = :messageId")
     suspend fun deleteMessage(messageId: String)
+
+    @Query("UPDATE messages SET deliveryStatus = :status WHERE messageId = :messageId")
+    suspend fun updateDeliveryStatus(messageId: String, status: String)
+
+    @Query("SELECT * FROM messages WHERE messageId = :messageId LIMIT 1")
+    suspend fun getMessage(messageId: String): MessageEntity?
 }
 
 @Dao
@@ -160,3 +166,36 @@ interface RatchetSessionDao {
     suspend fun deleteSession(peerNodeId: String)
 }
 
+
+@Dao
+interface OutboxDao {
+    @Query("SELECT * FROM outbox ORDER BY createdAt ASC")
+    suspend fun getAll(): List<OutboxEntity>
+
+    @Query("SELECT * FROM outbox WHERE nextRetryAt <= :now ORDER BY createdAt ASC")
+    suspend fun getDue(now: Long): List<OutboxEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entry: OutboxEntity)
+
+    @Query("DELETE FROM outbox WHERE outboxId = :outboxId")
+    suspend fun delete(outboxId: String)
+
+    @Query("DELETE FROM outbox WHERE messageId = :messageId")
+    suspend fun deleteForMessage(messageId: String)
+}
+
+@Dao
+interface GroupMemberDao {
+    @Query("SELECT * FROM group_members WHERE chatId = :chatId")
+    suspend fun getMembers(chatId: String): List<GroupMemberEntity>
+
+    @Query("SELECT * FROM group_members WHERE chatId = :chatId")
+    fun observeMembers(chatId: String): Flow<List<GroupMemberEntity>>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(member: GroupMemberEntity)
+
+    @Query("DELETE FROM group_members WHERE chatId = :chatId AND peerNodeId = :peerNodeId")
+    suspend fun remove(chatId: String, peerNodeId: String)
+}

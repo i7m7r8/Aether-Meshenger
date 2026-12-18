@@ -103,6 +103,8 @@ dependencies {
   implementation(libs.kmp.tor.runtime)
   implementation(libs.kmp.tor.resource.exec)
   implementation(libs.libvlc.all)
+  implementation(libs.bouncycastle.prov)
+  implementation(libs.webrtc.android)
   implementation(libs.androidx.compose.material.icons.core)
   implementation(libs.androidx.compose.material.icons.extended)
   implementation(libs.androidx.compose.material3)

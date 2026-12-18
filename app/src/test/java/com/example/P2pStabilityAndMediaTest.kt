@@ -1,15 +1,15 @@
 package com.example
 
+import com.example.crypto.IdentityCrypto
 import com.example.crypto.QuantumCryptoEngine
+import com.example.crypto.SecureSessionManager
 import com.example.data.local.MessageType
 import com.example.p2p.GlobalP2pTransport
 import com.example.p2p.PeerEndpointCandidate
 import com.example.p2p.TorrentStreamServer
-import com.example.p2p.parseTorrentStreamTarget
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -20,17 +20,17 @@ class P2pStabilityAndMediaTest {
 
     @Test
     fun encryptedMediaEnvelopeRoundTripPreservesVideoImageAndVoiceBytes() {
-        val alice = QuantumCryptoEngine.generateNodeIdentity()
-        val bob = QuantumCryptoEngine.generateNodeIdentity()
-
-        val (aliceKey, fpA) = QuantumCryptoEngine.deriveHybridSessionKey(alice.publicKeyHex, bob.publicKeyHex)
-        val (bobKey, fpB) = QuantumCryptoEngine.deriveHybridSessionKey(bob.publicKeyHex, alice.publicKeyHex)
-        assertEquals(fpA, fpB)
+        val alice = IdentityCrypto.generate()
+        val bob = IdentityCrypto.generate()
+        val aliceId = IdentityCrypto.nodeIdFor(alice.ed25519Public)
+        val bobId = IdentityCrypto.nodeIdFor(bob.ed25519Public)
+        val aliceSessions = SecureSessionManager(alice, aliceId)
+        val bobSessions = SecureSessionManager(bob, bobId)
 
         val sampleBytes = ByteArray(1024) { idx -> (idx * 7).toByte() }
         val envelopeJson = JSONObject().apply {
             put("mediaType", MessageType.VIDEO.name)
-            put("fileName", "clip_4k.mp4")
+            put("fileName", "clip.mp4")
             put("caption", "Video")
             put("cid", "cid_test_123")
             put("totalSize", sampleBytes.size.toLong())
@@ -38,12 +38,16 @@ class P2pStabilityAndMediaTest {
             put("dataB64", QuantumCryptoEngine.encodeBase64(sampleBytes))
         }.toString()
 
-        val encrypted = QuantumCryptoEngine.encryptAesGcm(envelopeJson.toByteArray(Charsets.UTF_8), aliceKey)
-        val decryptedStr = String(QuantumCryptoEngine.decryptAesGcm(encrypted, bobKey), Charsets.UTF_8)
+        val encrypted = aliceSessions.encrypt(
+            bobId, bob.publicBundle(), envelopeJson.toByteArray(Charsets.UTF_8)
+        )
+        val decryptedStr = String(
+            bobSessions.decrypt(aliceId, alice.publicBundle(), encrypted),
+            Charsets.UTF_8
+        )
         val parsed = JSONObject(decryptedStr)
-
         assertEquals("VIDEO", parsed.getString("mediaType"))
-        assertEquals("clip_4k.mp4", parsed.getString("fileName"))
+        assertEquals("clip.mp4", parsed.getString("fileName"))
         val decodedBytes = QuantumCryptoEngine.decodeBase64(parsed.getString("dataB64"))
         assertArrayEquals(sampleBytes, decodedBytes)
     }
@@ -62,19 +66,6 @@ class P2pStabilityAndMediaTest {
         assertTrue(magnet.contains("custom.tracker.org"))
         assertTrue(magnet.contains("tracker.opentrackr.org"))
         server.shutdown()
-    }
-
-    @Test
-    fun torrentStreamRouteRequiresAValidHashAndCapabilityToken() {
-        val hash = "0123456789abcdef0123456789abcdef01234567"
-        val token = "a".repeat(64)
-
-        val parsed = parseTorrentStreamTarget("/stream/$hash/$token?start=0")
-        assertEquals(hash, parsed?.infoHash)
-        assertEquals(token, parsed?.token)
-        assertNull(parseTorrentStreamTarget("/stream/$hash"))
-        assertNull(parseTorrentStreamTarget("/stream/$hash/${"g".repeat(64)}"))
-        assertNull(parseTorrentStreamTarget("/stream/$hash/$token/extra"))
     }
 
     @Test

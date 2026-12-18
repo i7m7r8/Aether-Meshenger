@@ -110,7 +110,6 @@ class MainActivity : ComponentActivity() {
             }
 
             AetherMeshTheme(
-                darkTheme = true,
                 torModeActive = settings.torParanoidMode
             ) {
                 AetherMeshRoot(
@@ -215,9 +214,12 @@ private fun AetherMeshRoot(
         }
     }
 
-    val totalChatBadge = remember(filteredChats, pendingIncomingRequests) {
-        filteredChats.sumOf { it.unreadCount } + pendingIncomingRequests.size
+    val allChats by vm.allChats.collectAsStateWithLifecycle()
+    val totalChatBadge = remember(allChats, pendingIncomingRequests) {
+        allChats.sumOf { it.unreadCount } + pendingIncomingRequests.size
     }
+    val localVideoTrack by vm.localVideoTrack.collectAsStateWithLifecycle()
+    val remoteVideoTrack by vm.remoteVideoTrack.collectAsStateWithLifecycle()
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val isExpanded = maxWidth >= 600.dp
@@ -240,6 +242,11 @@ private fun AetherMeshRoot(
                 localNodeId = identity?.nodeId ?: "local-node",
                 torParanoidMode = settings.torParanoidMode,
                 micAmplitude = micAmplitude,
+                eglContext = vm.callEglContext,
+                localVideoTrack = localVideoTrack,
+                remoteVideoTrack = remoteVideoTrack,
+                sasEmojis = vm.sasEmojisFor(callOverlay.peerNodeId),
+                connectionState = callOverlay.connectionState,
                 onPermissionsReady = vm::syncCallServiceIfPermitted,
                 onToggleMute = vm::toggleCallMute,
                 onToggleSpeaker = vm::toggleCallSpeaker,
@@ -248,12 +255,14 @@ private fun AetherMeshRoot(
                 onScreenShareGranted = { code, data ->
                     vm.activateScreenShareWithProjection(code, data, callOverlay.peerName)
                 },
+                onStopScreenShare = vm::stopScreenShare,
                 onEndCall = vm::endCall
             )
         } else if (activeInvite != null) {
             IncomingCallScreen(
                 invite = activeInvite,
                 localNodeId = identity?.nodeId ?: "local-node",
+                sasEmojis = vm.sasEmojisFor(activeInvite.peerNodeId),
                 onAcceptAudio = { vm.acceptIncomingCall(activeInvite, asVideo = false) },
                 onAcceptVideo = { vm.acceptIncomingCall(activeInvite, asVideo = true) },
                 onDecline = { vm.declineIncomingCall(activeInvite) }

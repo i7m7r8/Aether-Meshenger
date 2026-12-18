@@ -14,7 +14,11 @@ data class LocalIdentityEntity(
     val pqKemPublicKeyHex: String,
     val fingerprint: String,
     val listenPort: Int,
-    val createdAt: Long
+    val createdAt: Long,
+    /** PeerPublicKeys.encode() bundle: Ed25519 + X25519 + ML-KEM-768 public keys. */
+    val publicBundle: String = "",
+    /** IdentityKeyMaterial private bundle, wrapped with Android Keystore AES-GCM. */
+    val privateKeyBundleWrapped: String = ""
 )
 
 @Entity(tableName = "peers")
@@ -31,7 +35,9 @@ data class PeerEntity(
     val isVerified: Boolean,
     val hopCount: Int,
     val lastSeenAt: Long,
-    val avatarColorHex: Long
+    val avatarColorHex: Long,
+    /** PeerPublicKeys.encode() bundle; empty for legacy peers without real keys. */
+    val publicBundle: String = ""
 )
 
 enum class ChatType {
@@ -89,7 +95,9 @@ data class MessageEntity(
     val blockIndex: Long,
     val prevBlockHash: String,
     val blockHash: String,
-    val pqAlgorithm: String = "ML-KEM-768 + ECDH + AES-256-GCM"
+    val pqAlgorithm: String = "ML-KEM-768 + X25519 PQXDH + Double Ratchet + AES-256-GCM",
+    /** SENDING | SENT | DELIVERED | READ | FAILED */
+    val deliveryStatus: String = "SENT"
 )
 
 @Entity(tableName = "swarm_files")
@@ -135,6 +143,7 @@ data class ContactRequestEntity(
     val onionAddress: String = "",
     val publicKeyHex: String = "",
     val direction: ContactRequestDirection,
+    val publicBundle: String = "",
     val status: ContactRequestStatus = ContactRequestStatus.PENDING,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis()
@@ -151,3 +160,24 @@ data class RatchetSessionEntity(
     val updatedAt: Long = System.currentTimeMillis()
 )
 
+
+/** Persistent offline queue: secure envelopes waiting for the peer to reappear (DHT/LAN/Tor). */
+@Entity(tableName = "outbox")
+data class OutboxEntity(
+    @PrimaryKey val outboxId: String,
+    val peerNodeId: String,
+    /** SECURE = ratchet envelope frame payload; CONTACT_REQ / CONTACT_ACCEPT / CONTACT_DECLINE = signed JSON payload */
+    val frameType: String,
+    val payload: String,
+    val messageId: String? = null,
+    val attempts: Int = 0,
+    val nextRetryAt: Long = 0L,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "group_members", primaryKeys = ["chatId", "peerNodeId"])
+data class GroupMemberEntity(
+    val chatId: String,
+    val peerNodeId: String,
+    val addedAt: Long = System.currentTimeMillis()
+)

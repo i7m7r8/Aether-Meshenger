@@ -14,19 +14,19 @@ class AetherTypeConverters {
     fun fromChatType(value: ChatType): String = value.name
 
     @TypeConverter
-    fun toChatType(value: String): ChatType = ChatType.valueOf(value)
+    fun toChatType(value: String): ChatType = runCatching { ChatType.valueOf(value) }.getOrDefault(ChatType.DIRECT)
 
     @TypeConverter
     fun fromChatFolder(value: ChatFolder): String = value.name
 
     @TypeConverter
-    fun toChatFolder(value: String): ChatFolder = ChatFolder.valueOf(value)
+    fun toChatFolder(value: String): ChatFolder = runCatching { ChatFolder.valueOf(value) }.getOrDefault(ChatFolder.ALL)
 
     @TypeConverter
     fun fromMessageType(value: MessageType): String = value.name
 
     @TypeConverter
-    fun toMessageType(value: String): MessageType = MessageType.valueOf(value)
+    fun toMessageType(value: String): MessageType = runCatching { MessageType.valueOf(value) }.getOrDefault(MessageType.TEXT)
 
     @TypeConverter
     fun fromContactRequestDirection(value: ContactRequestDirection): String = value.name
@@ -51,9 +51,11 @@ class AetherTypeConverters {
         MessageEntity::class,
         SwarmFileEntity::class,
         ContactRequestEntity::class,
-        RatchetSessionEntity::class
+        RatchetSessionEntity::class,
+        OutboxEntity::class,
+        GroupMemberEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 @TypeConverters(AetherTypeConverters::class)
@@ -65,6 +67,8 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun swarmFileDao(): SwarmFileDao
     abstract fun contactRequestDao(): ContactRequestDao
     abstract fun ratchetSessionDao(): RatchetSessionDao
+    abstract fun outboxDao(): OutboxDao
+    abstract fun groupMemberDao(): GroupMemberDao
 
     companion object {
         @Volatile
@@ -115,6 +119,25 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE local_identity ADD COLUMN publicBundle TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE local_identity ADD COLUMN privateKeyBundleWrapped TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE peers ADD COLUMN publicBundle TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE messages ADD COLUMN deliveryStatus TEXT NOT NULL DEFAULT 'SENT'")
+                db.execSQL("ALTER TABLE contact_requests ADD COLUMN publicBundle TEXT NOT NULL DEFAULT ''")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `outbox` (`outboxId` TEXT NOT NULL, `peerNodeId` TEXT NOT NULL, " +
+                        "`frameType` TEXT NOT NULL, `payload` TEXT NOT NULL, `messageId` TEXT, `attempts` INTEGER NOT NULL, " +
+                        "`nextRetryAt` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL, PRIMARY KEY(`outboxId`))"
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `group_members` (`chatId` TEXT NOT NULL, `peerNodeId` TEXT NOT NULL, " +
+                        "`addedAt` INTEGER NOT NULL, PRIMARY KEY(`chatId`, `peerNodeId`))"
+                )
+            }
+        }
+
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -122,7 +145,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "aethermesh_vault.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                     .build()
                     .also { INSTANCE = it }
             }

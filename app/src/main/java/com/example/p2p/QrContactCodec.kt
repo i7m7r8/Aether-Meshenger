@@ -39,13 +39,13 @@ object QrContactCodec {
     ): String {
         val onion = realOnionAddress?.takeIf { it.endsWith(".onion") } ?: identity.onionAddress
         val params = linkedMapOf(
-            "v" to "1",
+            "v" to "2",
             "mode" to if (paranoidQr) "paranoid" else "normal",
             "id" to identity.nodeId,
             "name" to identity.displayName,
             "onion" to onion,
             "port" to if (paranoidQr) "42420" else listenPort.toString(),
-            "pk" to identity.publicKeyHex,
+            "pk" to identity.publicBundle,
             "fp" to identity.fingerprint
         )
         if (!paranoidQr) {
@@ -76,9 +76,10 @@ object QrContactCodec {
                     val pubParts = queryParams["pub"]?.split(":")
                     val pubIp = pubParts?.getOrNull(0)?.takeIf { it.isNotBlank() }
                     val pubPort = pubParts?.getOrNull(1)?.toIntOrNull() ?: 0
-                    val onion = queryParams["onion"]?.takeIf { it.isNotBlank() }
-                        ?: "${nodeId.take(16).lowercase()}.onion"
-                    val pk = queryParams["pk"]?.takeIf { it.isNotBlank() } ?: nodeId
+                    val onion = queryParams["onion"]?.takeIf { it.isNotBlank() } ?: ""
+                    // pk carries the v2 public-key bundle (Ed25519+X25519+ML-KEM-768);
+                    // repository verifies nodeId binding before trusting it.
+                    val pk = queryParams["pk"]?.takeIf { it.isNotBlank() } ?: ""
                     val fp = queryParams["fp"] ?: ""
                     ParsedPeerQr(
                         nodeId = nodeId,
@@ -103,8 +104,8 @@ object QrContactCodec {
                         displayName = "Peer ${nodeId.take(6)}",
                         ipAddress = if (isOnion) null else host,
                         port = port,
-                        onionAddress = if (isOnion) host else "${nodeId.take(16).lowercase()}.onion",
-                        publicKeyHex = nodeId,
+                        onionAddress = if (isOnion) host else "",
+                        publicKeyHex = "",
                         fingerprint = "",
                         isParanoidQr = isOnion
                     )

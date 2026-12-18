@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import android.text.format.DateUtils
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -19,19 +20,22 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Campaign
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DoneAll
+import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PersonAdd
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Storage
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -41,100 +45,94 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.example.R
 import com.example.data.local.ChatType
 import com.example.data.local.ContactRequestEntity
 import com.example.p2p.P2pEngineTelemetry
-import com.example.ui.theme.JamiTeal
-import com.example.ui.theme.MeshEmerald
-import com.example.ui.theme.ObsidianOutline
-import com.example.ui.theme.ObsidianSurfaceHigh
-import com.example.ui.theme.QuantumCyan
-import com.example.ui.theme.SignalCobaltBright
-import com.example.ui.theme.SignalSurfaceHigh
-import com.example.ui.theme.TorViolet
+import com.example.ui.theme.JetBrainsMonoFontFamily
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
 
+/** Signal-style avatar colors, picked deterministically per contact. */
+private val AvatarPalette = listOf(
+    Color(0xFF2C6BED), Color(0xFF00A884), Color(0xFF7C4DFF), Color(0xFFD6336C),
+    Color(0xFFE8590C), Color(0xFF0B7285), Color(0xFF5F3DC4), Color(0xFF2B8A3E),
+    Color(0xFFA61E4D), Color(0xFF1971C2), Color(0xFF862E9C), Color(0xFF087F5B)
+)
+
+/**
+ * Circular avatar with initials on a solid color, like Signal/Jami.
+ *
+ * [accentHex] is used when it holds a real color; pass 0 to derive the color
+ * from [title] so the same contact always gets the same color.
+ * [isOnline] defaults to false: only pass true when presence is actually
+ * known, never as decoration.
+ */
 @Composable
 fun NodeAvatar(
     title: String,
     accentHex: Long,
     chatType: ChatType? = null,
     size: Dp = 48.dp,
-    isOnline: Boolean = true
+    isOnline: Boolean = false
 ) {
-    val accent = Color(accentHex)
+    val background = if (accentHex != 0L) {
+        Color(accentHex)
+    } else {
+        AvatarPalette[abs(title.hashCode()) % AvatarPalette.size]
+    }
     val initials = title
         .split(" ")
         .filter { it.isNotBlank() }
         .take(2)
         .joinToString("") { it.first().uppercaseChar().toString() }
-        .ifEmpty { "AM" }
+        .ifEmpty { "?" }
 
     Box(modifier = Modifier.size(size)) {
         Box(
             modifier = Modifier
                 .size(size)
                 .clip(CircleShape)
-                .background(
-                    Brush.linearGradient(
-                        listOf(accent.copy(alpha = 0.28f), accent.copy(alpha = 0.10f))
-                    )
-                )
-                .border(1.5.dp, accent.copy(alpha = 0.72f), CircleShape),
+                .background(background),
             contentAlignment = Alignment.Center
         ) {
+            val iconSize = size * 0.46f
             when (chatType) {
-                ChatType.CHANNEL -> Icon(
-                    Icons.Filled.Campaign,
-                    contentDescription = null,
-                    tint = accent,
-                    modifier = Modifier.size(size * 0.46f)
-                )
-                ChatType.GROUP -> Icon(
-                    Icons.Filled.Groups,
-                    contentDescription = null,
-                    tint = accent,
-                    modifier = Modifier.size(size * 0.46f)
-                )
-                ChatType.VAULT -> Icon(
-                    Icons.Filled.Storage,
-                    contentDescription = null,
-                    tint = accent,
-                    modifier = Modifier.size(size * 0.44f)
-                )
-                ChatType.SECRET -> Icon(
-                    Icons.Filled.Lock,
-                    contentDescription = null,
-                    tint = accent,
-                    modifier = Modifier.size(size * 0.42f)
-                )
+                ChatType.CHANNEL -> Icon(Icons.Filled.Campaign, null, tint = Color.White, modifier = Modifier.size(iconSize))
+                ChatType.GROUP -> Icon(Icons.Filled.Groups, null, tint = Color.White, modifier = Modifier.size(iconSize))
+                ChatType.VAULT -> Icon(Icons.Filled.Storage, null, tint = Color.White, modifier = Modifier.size(iconSize))
+                ChatType.SECRET -> Icon(Icons.Filled.Lock, null, tint = Color.White, modifier = Modifier.size(size * 0.42f))
                 else -> Text(
                     text = initials,
-                    style = MaterialTheme.typography.titleSmall,
+                    style = if (size >= 56.dp) {
+                        MaterialTheme.typography.titleLarge
+                    } else {
+                        MaterialTheme.typography.titleSmall
+                    },
                     fontWeight = FontWeight.SemiBold,
-                    color = accent
+                    color = Color.White
                 )
             }
         }
-        // Jami-inspired decentralized presence dot
         if (isOnline && chatType != ChatType.CHANNEL && chatType != ChatType.VAULT) {
-            val dotSize = (size * 0.25f).coerceIn(10.dp, 14.dp)
+            val dotSize = (size * 0.26f).coerceIn(10.dp, 15.dp)
             Box(
                 modifier = Modifier
                     .size(dotSize)
                     .align(Alignment.BottomEnd)
                     .clip(CircleShape)
-                    .background(JamiTeal)
-                    .border(2.dp, MaterialTheme.colorScheme.surface, CircleShape)
+                    .background(MaterialTheme.colorScheme.secondary)
+                    .border(2.dp, MaterialTheme.colorScheme.background, CircleShape)
             )
         }
     }
@@ -172,6 +170,11 @@ fun StatusPill(
     }
 }
 
+/**
+ * Compact connection status row. Every label comes from the telemetry passed
+ * in; nothing is invented. Not used on the chat list anymore (Signal keeps
+ * that screen clean) but kept for screens that want the detail.
+ */
 @Composable
 fun ServerlessDhtTelemetryBar(
     p2pTelemetry: P2pEngineTelemetry,
@@ -180,6 +183,7 @@ fun ServerlessDhtTelemetryBar(
     peerCount: Int,
     modifier: Modifier = Modifier
 ) {
+    val scheme = MaterialTheme.colorScheme
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -187,53 +191,54 @@ fun ServerlessDhtTelemetryBar(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        val dhtLabel = when {
-            torParanoid -> "TOR ONION ONLY"
-            p2pTelemetry.publicDhtNodesCount > 0 -> "BEP-5 DHT • ${p2pTelemetry.publicDhtNodesCount} nodes"
-            else -> "SERVERLESS P2P • :${p2pTelemetry.listenPort}"
-        }
-        val dhtColor = when {
-            torParanoid -> TorViolet
-            p2pTelemetry.publicDhtBootstrapped -> JamiTeal
-            else -> QuantumCyan
+        val (label, color) = when {
+            torParanoid -> stringResource(R.string.status_tor_only) to scheme.tertiary
+            p2pTelemetry.publicDhtNodesCount > 0 ->
+                stringResource(R.string.status_dht_nodes, p2pTelemetry.publicDhtNodesCount) to scheme.secondary
+            else ->
+                stringResource(R.string.status_listening_port, p2pTelemetry.listenPort) to scheme.onSurfaceVariant
         }
         StatusPill(
-            label = dhtLabel,
-            color = dhtColor,
+            label = label,
+            color = color,
             leadingIcon = {
                 Icon(
                     imageVector = if (torParanoid) Icons.Filled.Security else Icons.Filled.Hub,
                     contentDescription = null,
-                    tint = dhtColor,
+                    tint = color,
                     modifier = Modifier.size(13.dp)
                 )
             }
         )
 
-        if (!torParanoid && (p2pTelemetry.activePooledLinks > 0 || p2pTelemetry.lastRttMs > 0)) {
-            val rttText = if (p2pTelemetry.lastRttMs > 0) "${p2pTelemetry.lastRttMs}ms" else "0ms pool"
+        if (!torParanoid && p2pTelemetry.activePooledLinks > 0 && p2pTelemetry.lastRttMs > 0) {
             StatusPill(
-                label = "${p2pTelemetry.activePooledLinks} links • $rttText",
-                color = SignalCobaltBright
+                label = stringResource(
+                    R.string.status_links_rtt,
+                    p2pTelemetry.activePooledLinks,
+                    p2pTelemetry.lastRttMs
+                ),
+                color = scheme.primary
             )
         }
 
+        val vpnColor = if (vpnConnected) scheme.secondary else scheme.onSurfaceVariant
         StatusPill(
-            label = if (vpnConnected) "VPN ON" else "VPN OFF",
-            color = if (vpnConnected) MeshEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
+            label = stringResource(if (vpnConnected) R.string.status_vpn_on else R.string.status_vpn_off),
+            color = vpnColor,
             leadingIcon = {
                 Icon(
                     imageVector = Icons.Filled.Shield,
                     contentDescription = null,
-                    tint = if (vpnConnected) MeshEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
+                    tint = vpnColor,
                     modifier = Modifier.size(13.dp)
                 )
             }
         )
 
         StatusPill(
-            label = "$peerCount peers",
-            color = MaterialTheme.colorScheme.onSurfaceVariant
+            label = stringResource(R.string.status_peers_count, peerCount),
+            color = scheme.onSurfaceVariant
         )
     }
 }
@@ -245,15 +250,16 @@ fun ContactRequestBannerCard(
     onDecline: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val scheme = MaterialTheme.colorScheme
     Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
-        color = SignalSurfaceHigh,
-        border = BorderStroke(1.dp, SignalCobaltBright.copy(alpha = 0.45f))
+        shape = RoundedCornerShape(16.dp),
+        color = scheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, scheme.outlineVariant)
     ) {
         Column(
             modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -261,9 +267,8 @@ fun ContactRequestBannerCard(
             ) {
                 NodeAvatar(
                     title = request.displayName,
-                    accentHex = 0xFF3B7BF6,
-                    size = 44.dp,
-                    isOnline = true
+                    accentHex = 0L,
+                    size = 48.dp
                 )
                 Column(modifier = Modifier.weight(1f)) {
                     Row(
@@ -273,13 +278,13 @@ fun ContactRequestBannerCard(
                         Icon(
                             Icons.Filled.PersonAdd,
                             contentDescription = null,
-                            tint = JamiTeal,
+                            tint = scheme.secondary,
                             modifier = Modifier.size(14.dp)
                         )
                         Text(
-                            text = "Contact Request",
+                            text = stringResource(R.string.request_title),
                             style = MaterialTheme.typography.labelSmall,
-                            color = JamiTeal
+                            color = scheme.secondary
                         )
                     }
                     Text(
@@ -289,9 +294,18 @@ fun ContactRequestBannerCard(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "Node ${request.peerNodeId.take(12)} • ${request.bio.ifBlank { "Wants to chat securely" }}",
+                        text = request.bio.ifBlank {
+                            stringResource(R.string.request_wants_to_chat)
+                        },
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = scheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = stringResource(R.string.request_node_id, request.peerNodeId.take(16)),
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                        color = scheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -312,15 +326,11 @@ fun ContactRequestBannerCard(
                 ) {
                     Icon(Icons.Filled.Close, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Decline")
+                    Text(stringResource(R.string.action_decline))
                 }
                 Button(
                     onClick = onAccept,
                     shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = SignalCobaltBright,
-                        contentColor = Color.White
-                    ),
                     modifier = Modifier
                         .weight(1f)
                         .height(48.dp)
@@ -328,7 +338,7 @@ fun ContactRequestBannerCard(
                 ) {
                     Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Accept")
+                    Text(stringResource(R.string.action_accept))
                 }
             }
         }
@@ -341,6 +351,7 @@ fun TorrentPieceGrid(
     pieceBitmap: String,
     modifier: Modifier = Modifier
 ) {
+    val scheme = MaterialTheme.colorScheme
     val displayPieces = pieceBitmap.take(64)
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
         FlowRow(
@@ -348,20 +359,19 @@ fun TorrentPieceGrid(
             verticalArrangement = Arrangement.spacedBy(3.dp)
         ) {
             displayPieces.forEach { bit ->
-                val color = if (bit == '1') MeshEmerald else ObsidianOutline
                 Box(
                     modifier = Modifier
                         .size(9.dp)
                         .clip(RoundedCornerShape(2.dp))
-                        .background(color)
+                        .background(if (bit == '1') scheme.secondary else scheme.surfaceContainerHighest)
                 )
             }
         }
         if (pieceBitmap.length > 64) {
             Text(
-                text = "+${pieceBitmap.length - 64} more verified chunks",
+                text = stringResource(R.string.swarm_more_pieces, pieceBitmap.length - 64),
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                color = scheme.onSurfaceVariant
             )
         }
     }
@@ -371,34 +381,111 @@ fun TorrentPieceGrid(
 fun KeyFingerprintCard(
     title: String,
     value: String,
-    accent: Color = QuantumCyan
+    accent: Color = Color.Unspecified
 ) {
+    val scheme = MaterialTheme.colorScheme
+    val accentColor = if (accent == Color.Unspecified) scheme.primary else accent
     Surface(
         shape = RoundedCornerShape(12.dp),
-        color = ObsidianSurfaceHigh,
-        border = BorderStroke(1.dp, accent.copy(alpha = 0.25f)),
+        color = scheme.surfaceContainer,
+        border = BorderStroke(1.dp, scheme.outlineVariant),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(
                 text = title,
                 style = MaterialTheme.typography.labelSmall,
-                color = accent
+                color = accentColor
             )
+            SelectionContainer {
+                Text(
+                    text = value,
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                    color = scheme.onSurface
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Delivery ticks for an outgoing message, driven by
+ * [com.example.data.local.MessageEntity.deliveryStatus]:
+ * SENDING clock, SENT single check, DELIVERED double check,
+ * READ double check tinted, FAILED error icon.
+ */
+@Composable
+fun DeliveryStatusIcon(
+    deliveryStatus: String,
+    modifier: Modifier = Modifier,
+    tint: Color = MaterialTheme.colorScheme.onSurfaceVariant,
+    readTint: Color = MaterialTheme.colorScheme.secondary
+) {
+    val (icon, descriptionRes, color) = when (deliveryStatus) {
+        "SENDING" -> Triple(Icons.Filled.Schedule, R.string.chat_status_sending, tint)
+        "DELIVERED" -> Triple(Icons.Filled.DoneAll, R.string.chat_status_delivered, tint)
+        "READ" -> Triple(Icons.Filled.DoneAll, R.string.chat_status_read, readTint)
+        "FAILED" -> Triple(Icons.Filled.Error, R.string.chat_status_failed, MaterialTheme.colorScheme.error)
+        else -> Triple(Icons.Filled.Check, R.string.chat_status_sent, tint)
+    }
+    Icon(
+        imageVector = icon,
+        contentDescription = stringResource(descriptionRes),
+        tint = color,
+        modifier = modifier.size(15.dp)
+    )
+}
+
+/** Centered date chip shown between days in a conversation, Signal-style. */
+@Composable
+fun DateSeparatorChip(timestampMs: Long, modifier: Modifier = Modifier) {
+    val scheme = MaterialTheme.colorScheme
+    val label = when {
+        isSameDay(timestampMs, System.currentTimeMillis()) -> stringResource(R.string.common_today)
+        isSameDay(timestampMs, System.currentTimeMillis() - DateUtils.DAY_IN_MILLIS) ->
+            stringResource(R.string.common_yesterday)
+        else -> SimpleDateFormat("d MMMM yyyy", Locale.getDefault()).format(Date(timestampMs))
+    }
+    Box(modifier = modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        Surface(shape = RoundedCornerShape(50), color = scheme.surfaceContainerHigh) {
             Text(
-                text = value,
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurface
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = scheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
             )
         }
     }
 }
 
+fun isSameDay(aMs: Long, bMs: Long): Boolean {
+    val a = Calendar.getInstance().apply { timeInMillis = aMs }
+    val b = Calendar.getInstance().apply { timeInMillis = bMs }
+    return a.get(Calendar.YEAR) == b.get(Calendar.YEAR) &&
+        a.get(Calendar.DAY_OF_YEAR) == b.get(Calendar.DAY_OF_YEAR)
+}
+
+/**
+ * Chat-list timestamp: time today, localized "Yesterday"/relative day within
+ * the week (via Android, so Bengali works), short date after that.
+ */
 fun formatRelativeTime(timestampMs: Long): String {
-    val diff = System.currentTimeMillis() - timestampMs
+    if (timestampMs <= 0L) return ""
+    val now = System.currentTimeMillis()
     return when {
-        diff < 60_000 -> "now"
-        diff < 3_600_000 -> "${diff / 60_000}m"
-        else -> SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(timestampMs))
+        isSameDay(timestampMs, now) ->
+            SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(timestampMs))
+        now - timestampMs < 7 * DateUtils.DAY_IN_MILLIS ->
+            DateUtils.getRelativeTimeSpanString(
+                timestampMs,
+                now,
+                DateUtils.DAY_IN_MILLIS,
+                DateUtils.FORMAT_ABBREV_RELATIVE
+            ).toString()
+        else -> SimpleDateFormat("dd/MM/yyyy", Locale.getDefault()).format(Date(timestampMs))
     }
 }
+
+/** Clock time for a message bubble, e.g. 14:32. */
+fun formatMessageTime(timestampMs: Long): String =
+    SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(timestampMs))

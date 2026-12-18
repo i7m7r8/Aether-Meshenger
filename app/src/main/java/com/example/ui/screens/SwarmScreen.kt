@@ -3,6 +3,7 @@ package com.example.ui.screens
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -47,25 +48,24 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.R
 import com.example.data.local.SwarmFileEntity
 import com.example.download.DownloadStatus
 import com.example.download.MultiChunkDownloadItem
 import com.example.p2p.FileChunker
 import com.example.ui.components.StatusPill
 import com.example.ui.components.TorrentPieceGrid
-import com.example.ui.theme.CrimsonAlert
-import com.example.ui.theme.MeshEmerald
-import com.example.ui.theme.ObsidianSurfaceHigh
-import com.example.ui.theme.ObsidianSurfaceVariant
-import com.example.ui.theme.QuantumCyan
+import com.example.ui.theme.JetBrainsMonoFontFamily
 
 @Composable
 fun SwarmScreen(
@@ -83,21 +83,24 @@ fun SwarmScreen(
     onDeleteFile: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val scheme = MaterialTheme.colorScheme
     val filePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         uri?.let(onAddFileToSwarm)
     }
 
-    var showUrlDownloadDialog by remember { mutableStateOf(false) }
+    var showUrlDownloadDialog by rememberSaveable { mutableStateOf(false) }
 
+    // All counts below are computed from the lists passed in — local state,
+    // labelled as such. No seeder/rate numbers are shown for shared files.
     val totalSize = files.sumOf { it.totalSizeBytes }
-    val activeSeeds = files.count { it.isSeeding && !it.isPaused }
+    val sharingCount = files.count { it.isSeeding && !it.isPaused }
     val activeDownloads = downloads.count { it.status == DownloadStatus.DOWNLOADING }
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
-        containerColor = MaterialTheme.colorScheme.background,
+        containerColor = scheme.background,
         floatingActionButton = {
             Column(
                 horizontalAlignment = Alignment.End,
@@ -105,19 +108,25 @@ fun SwarmScreen(
             ) {
                 FloatingActionButton(
                     onClick = { showUrlDownloadDialog = true },
-                    containerColor = QuantumCyan,
-                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                    containerColor = scheme.primaryContainer,
+                    contentColor = scheme.onPrimaryContainer,
                     modifier = Modifier.testTag("add_multichunk_url_fab")
                 ) {
-                    Icon(Icons.Filled.CloudDownload, contentDescription = "Start multi-chunk URL download")
+                    Icon(
+                        Icons.Filled.CloudDownload,
+                        contentDescription = stringResource(R.string.files_add_from_url)
+                    )
                 }
                 FloatingActionButton(
                     onClick = { filePicker.launch(arrayOf("*/*")) },
-                    containerColor = MaterialTheme.colorScheme.secondary,
-                    contentColor = MaterialTheme.colorScheme.onSecondary,
+                    containerColor = scheme.primary,
+                    contentColor = scheme.onPrimary,
                     modifier = Modifier.testTag("add_swarm_file_fab")
                 ) {
-                    Icon(Icons.Filled.Add, contentDescription = "Seed file into decentralized swarm")
+                    Icon(
+                        Icons.Filled.Add,
+                        contentDescription = stringResource(R.string.files_add_file)
+                    )
                 }
             }
         }
@@ -128,33 +137,47 @@ fun SwarmScreen(
                 .padding(innerPadding)
                 .padding(horizontal = 16.dp)
         ) {
-            Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(12.dp))
             Text(
-                text = "Swarm & Multi-Chunk DL",
+                text = stringResource(R.string.files_title),
                 style = MaterialTheme.typography.headlineMedium
             )
             Text(
-                text = "Parallel HTTP Range Chunks • SHA-256 Merkle Swarm • Bundled VLC",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                text = stringResource(R.string.files_subtitle),
+                style = MaterialTheme.typography.bodyMedium,
+                color = scheme.onSurfaceVariant
             )
 
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(14.dp))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                StatusPill(label = "$activeDownloads ACTIVE DL", color = QuantumCyan)
-                StatusPill(label = "$activeSeeds SEEDING", color = MeshEmerald)
-                StatusPill(label = FileChunker.formatBytes(totalSize), color = MaterialTheme.colorScheme.tertiary)
+                StatusPill(
+                    label = stringResource(R.string.files_active_downloads, activeDownloads),
+                    color = scheme.primary
+                )
+                StatusPill(
+                    label = stringResource(R.string.files_sharing_count, sharingCount),
+                    color = scheme.secondary
+                )
+                StatusPill(
+                    label = stringResource(
+                        R.string.files_total_size,
+                        FileChunker.formatBytes(totalSize)
+                    ),
+                    color = scheme.onSurfaceVariant
+                )
             }
 
-            Spacer(modifier = Modifier.height(14.dp))
+            Spacer(modifier = Modifier.height(16.dp))
 
             if (files.isEmpty() && downloads.isEmpty()) {
                 Box(
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 24.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Column(
@@ -164,29 +187,30 @@ fun SwarmScreen(
                         Icon(
                             Icons.Filled.CloudUpload,
                             contentDescription = null,
-                            tint = MeshEmerald,
+                            tint = scheme.secondary,
                             modifier = Modifier.size(52.dp)
                         )
-                        Text("No Active Downloads or Swarm Blobs", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            text = "Start a 6-thread Multi-Chunk URL download or seed local files with SHA-256 Merkle chunks.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            stringResource(R.string.files_empty_title),
+                            style = MaterialTheme.typography.titleMedium,
+                            textAlign = TextAlign.Center
+                        )
+                        Text(
+                            text = stringResource(R.string.files_empty_body),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = scheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center
                         )
                     }
                 }
             } else {
                 LazyColumn(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
-                    contentPadding = PaddingValues(bottom = 120.dp)
+                    contentPadding = PaddingValues(bottom = 140.dp)
                 ) {
                     if (downloads.isNotEmpty()) {
                         item {
-                            Text(
-                                text = "Multi-Chunk Downloads",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = QuantumCyan
-                            )
+                            SectionTitle(stringResource(R.string.files_section_downloads))
                         }
                         items(downloads, key = { "dl_${it.id}" }) { dl ->
                             MultiChunkDownloadCard(
@@ -201,11 +225,7 @@ fun SwarmScreen(
 
                     if (files.isNotEmpty()) {
                         item {
-                            Text(
-                                text = "P2P Merkle Swarm Storage",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MeshEmerald
-                            )
+                            SectionTitle(stringResource(R.string.files_section_shared))
                         }
                         items(files, key = { it.cid }) { file ->
                             SwarmFileCard(
@@ -226,29 +246,29 @@ fun SwarmScreen(
     }
 
     if (showUrlDownloadDialog) {
-        var url by remember { mutableStateOf("") }
-        var name by remember { mutableStateOf("") }
+        var url by rememberSaveable { mutableStateOf("") }
+        var name by rememberSaveable { mutableStateOf("") }
         AlertDialog(
             onDismissRequest = { showUrlDownloadDialog = false },
-            title = { Text("New Multi-Chunk Download") },
+            title = { Text(stringResource(R.string.files_new_download_title)) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        "Splits file across 6 concurrent HTTP Range threads and auto-seeds completed media in Swarm.",
+                        stringResource(R.string.files_new_download_body),
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = scheme.onSurfaceVariant
                     )
                     OutlinedTextField(
                         value = url,
                         onValueChange = { url = it },
-                        label = { Text("Direct Video / File URL (https://...)") },
+                        label = { Text(stringResource(R.string.files_url_label)) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
                     OutlinedTextField(
                         value = name,
                         onValueChange = { name = it },
-                        label = { Text("Filename (optional)") },
+                        label = { Text(stringResource(R.string.files_filename_optional_label)) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -262,14 +282,26 @@ fun SwarmScreen(
                     },
                     enabled = url.startsWith("http", ignoreCase = true)
                 ) {
-                    Text("Download (6 Chunks)")
+                    Text(stringResource(R.string.files_action_download))
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showUrlDownloadDialog = false }) { Text("Cancel") }
+                TextButton(onClick = { showUrlDownloadDialog = false }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
             }
         )
     }
+}
+
+@Composable
+private fun SectionTitle(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.titleSmall,
+        color = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.padding(top = 4.dp)
+    )
 }
 
 @Composable
@@ -280,9 +312,11 @@ private fun MultiChunkDownloadCard(
     onDelete: () -> Unit,
     onPlayVlc: () -> Unit
 ) {
+    val scheme = MaterialTheme.colorScheme
     Card(
-        shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(containerColor = ObsidianSurfaceVariant),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = scheme.surfaceContainerLow),
+        border = BorderStroke(1.dp, scheme.outlineVariant),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
@@ -290,42 +324,80 @@ private fun MultiChunkDownloadCard(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Filled.CloudDownload, contentDescription = null, tint = QuantumCyan, modifier = Modifier.size(26.dp))
+                Icon(
+                    Icons.Filled.CloudDownload,
+                    contentDescription = null,
+                    tint = scheme.primary,
+                    modifier = Modifier.size(26.dp)
+                )
                 Spacer(Modifier.width(10.dp))
                 Column(modifier = Modifier.weight(1f)) {
-                    Text(item.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(
-                        text = "${FileChunker.formatBytes(item.downloadedBytes)} / ${FileChunker.formatBytes(item.totalBytes)} • ${item.chunks.size.coerceAtLeast(1)} Chunks",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = QuantumCyan
+                        item.title,
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    val progressText = stringResource(
+                        R.string.download_progress_of,
+                        FileChunker.formatBytes(item.downloadedBytes),
+                        FileChunker.formatBytes(item.totalBytes)
+                    )
+                    Text(
+                        text = if (item.chunks.size > 1) {
+                            "$progressText · " +
+                                stringResource(R.string.download_parts_count, item.chunks.size)
+                        } else {
+                            progressText
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = scheme.onSurfaceVariant
                     )
                 }
-                if (item.status == DownloadStatus.DOWNLOADING) {
-                    IconButton(onClick = onPause) {
-                        Icon(Icons.Filled.Pause, contentDescription = "Pause download", tint = QuantumCyan)
+                when (item.status) {
+                    DownloadStatus.DOWNLOADING -> IconButton(onClick = onPause) {
+                        Icon(
+                            Icons.Filled.Pause,
+                            contentDescription = stringResource(R.string.download_pause),
+                            tint = scheme.primary
+                        )
                     }
-                } else if (item.status == DownloadStatus.PAUSED || item.status == DownloadStatus.FAILED) {
-                    IconButton(onClick = onResume) {
-                        Icon(Icons.Filled.PlayArrow, contentDescription = "Resume download", tint = MeshEmerald)
+                    DownloadStatus.PAUSED, DownloadStatus.FAILED -> IconButton(onClick = onResume) {
+                        Icon(
+                            Icons.Filled.PlayArrow,
+                            contentDescription = stringResource(R.string.download_resume),
+                            tint = scheme.secondary
+                        )
                     }
-                }
-                if (item.status == DownloadStatus.COMPLETED) {
-                    IconButton(onClick = onPlayVlc) {
-                        Icon(Icons.Filled.PlayCircle, contentDescription = "Play in LibVLC", tint = MeshEmerald)
+                    DownloadStatus.COMPLETED -> IconButton(onClick = onPlayVlc) {
+                        Icon(
+                            Icons.Filled.PlayCircle,
+                            contentDescription = stringResource(R.string.download_play),
+                            tint = scheme.secondary
+                        )
                     }
+                    DownloadStatus.QUEUED -> Unit
                 }
                 IconButton(onClick = onDelete) {
-                    Icon(Icons.Filled.Delete, contentDescription = "Delete download", tint = CrimsonAlert)
+                    Icon(
+                        Icons.Filled.Delete,
+                        contentDescription = stringResource(R.string.download_delete),
+                        tint = scheme.error
+                    )
                 }
             }
 
             LinearProgressIndicator(
                 progress = { item.progress },
                 modifier = Modifier.fillMaxWidth(),
-                color = if (item.status == DownloadStatus.COMPLETED) MeshEmerald else QuantumCyan
+                color = if (item.status == DownloadStatus.COMPLETED) {
+                    scheme.secondary
+                } else {
+                    scheme.primary
+                },
+                trackColor = scheme.surfaceContainerHighest
             )
 
-            // Per-chunk concurrent progress strip
             if (item.chunks.size > 1) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -337,13 +409,19 @@ private fun MultiChunkDownloadCard(
                                 .weight(1f)
                                 .height(6.dp)
                                 .clip(RoundedCornerShape(3.dp))
-                                .background(ObsidianSurfaceHigh)
+                                .background(scheme.surfaceContainerHighest)
                         ) {
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth(chunk.progress)
                                     .height(6.dp)
-                                    .background(if (item.status == DownloadStatus.COMPLETED) MeshEmerald else QuantumCyan)
+                                    .background(
+                                        if (item.status == DownloadStatus.COMPLETED) {
+                                            scheme.secondary
+                                        } else {
+                                            scheme.primary
+                                        }
+                                    )
                             )
                         }
                     }
@@ -356,19 +434,34 @@ private fun MultiChunkDownloadCard(
             ) {
                 Text(
                     text = when (item.status) {
-                        DownloadStatus.DOWNLOADING -> "${FileChunker.formatBytes(item.speedBytesPerSec)}/s • ${if (item.supportsRanges) "Range Multi-Chunk" else "Single Stream"}"
-                        DownloadStatus.COMPLETED -> "Completed • Added to Swarm"
-                        DownloadStatus.PAUSED -> "Paused"
-                        DownloadStatus.QUEUED -> "Probing server..."
-                        DownloadStatus.FAILED -> item.errorMessage ?: "Failed"
+                        DownloadStatus.DOWNLOADING -> stringResource(
+                            if (item.supportsRanges) {
+                                R.string.download_speed_parallel
+                            } else {
+                                R.string.download_speed_single
+                            },
+                            "${FileChunker.formatBytes(item.speedBytesPerSec)}"
+                        )
+                        DownloadStatus.COMPLETED -> stringResource(R.string.download_completed)
+                        DownloadStatus.PAUSED -> stringResource(R.string.download_paused)
+                        DownloadStatus.QUEUED -> stringResource(R.string.download_queued)
+                        DownloadStatus.FAILED ->
+                            item.errorMessage ?: stringResource(R.string.download_failed)
                     },
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (item.status == DownloadStatus.FAILED) CrimsonAlert else MeshEmerald
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (item.status == DownloadStatus.FAILED) {
+                        scheme.error
+                    } else {
+                        scheme.onSurfaceVariant
+                    },
+                    modifier = Modifier.weight(1f),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
                 )
                 Text(
                     text = "${(item.progress * 100).toInt()}%",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = Color.White
+                    style = MaterialTheme.typography.labelMedium,
+                    color = scheme.onSurface
                 )
             }
         }
@@ -384,18 +477,23 @@ private fun SwarmFileCard(
     onPlayVlc: () -> Unit,
     onDelete: () -> Unit
 ) {
+    val scheme = MaterialTheme.colorScheme
     val progress = if (file.totalPieces > 0) {
         file.completedPieces.toFloat() / file.totalPieces.toFloat()
-    } else 1f
+    } else {
+        1f
+    }
     val isPlayableMedia = remember(file.fileName, file.mimeType) {
         file.mimeType.startsWith("video/", true) ||
             file.mimeType.startsWith("audio/", true) ||
-            listOf(".mp4", ".mkv", ".webm", ".avi", ".mov", ".m3u8", ".mp3").any { file.fileName.endsWith(it, true) }
+            listOf(".mp4", ".mkv", ".webm", ".avi", ".mov", ".m3u8", ".mp3")
+                .any { file.fileName.endsWith(it, true) }
     }
 
     Card(
-        shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(containerColor = ObsidianSurfaceVariant),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = scheme.surfaceContainerLow),
+        border = BorderStroke(1.dp, scheme.outlineVariant),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
@@ -406,7 +504,7 @@ private fun SwarmFileCard(
                 Icon(
                     Icons.Filled.FolderZip,
                     contentDescription = null,
-                    tint = QuantumCyan,
+                    tint = scheme.primary,
                     modifier = Modifier.size(28.dp)
                 )
                 Spacer(Modifier.width(10.dp))
@@ -418,9 +516,11 @@ private fun SwarmFileCard(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "CID: ${file.cid}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = QuantumCyan,
+                        text = stringResource(R.string.swarm_content_id, file.cid.take(24)),
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = JetBrainsMonoFontFamily
+                        ),
+                        color = scheme.onSurfaceVariant,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -429,37 +529,43 @@ private fun SwarmFileCard(
                     IconButton(onClick = onPlayVlc) {
                         Icon(
                             Icons.Filled.PlayCircle,
-                            contentDescription = "Play in LibVLC",
-                            tint = QuantumCyan
+                            contentDescription = stringResource(R.string.download_play),
+                            tint = scheme.primary
                         )
                     }
                 }
                 IconButton(onClick = onTogglePause) {
                     Icon(
                         if (file.isPaused) Icons.Filled.PlayArrow else Icons.Filled.Pause,
-                        contentDescription = if (file.isPaused) "Resume seeding" else "Pause seeding",
-                        tint = if (file.isPaused) MaterialTheme.colorScheme.onSurfaceVariant else MeshEmerald
+                        contentDescription = stringResource(
+                            if (file.isPaused) {
+                                R.string.swarm_resume_sharing
+                            } else {
+                                R.string.swarm_pause_sharing
+                            }
+                        ),
+                        tint = if (file.isPaused) scheme.onSurfaceVariant else scheme.secondary
                     )
                 }
                 IconButton(onClick = onVerify) {
                     Icon(
                         Icons.Filled.VerifiedUser,
-                        contentDescription = "Verify SHA-256 pieces",
-                        tint = MeshEmerald
+                        contentDescription = stringResource(R.string.swarm_verify_pieces),
+                        tint = scheme.secondary
                     )
                 }
                 IconButton(onClick = onTogglePin) {
                     Icon(
                         Icons.Filled.PushPin,
-                        contentDescription = "Pin locally",
-                        tint = if (file.isPinnedLocal) QuantumCyan else MaterialTheme.colorScheme.onSurfaceVariant
+                        contentDescription = stringResource(R.string.swarm_pin_local),
+                        tint = if (file.isPinnedLocal) scheme.primary else scheme.onSurfaceVariant
                     )
                 }
                 IconButton(onClick = onDelete) {
                     Icon(
                         Icons.Filled.Delete,
-                        contentDescription = "Remove from swarm",
-                        tint = CrimsonAlert
+                        contentDescription = stringResource(R.string.swarm_remove),
+                        tint = scheme.error
                     )
                 }
             }
@@ -467,21 +573,38 @@ private fun SwarmFileCard(
             LinearProgressIndicator(
                 progress = { progress },
                 modifier = Modifier.fillMaxWidth(),
-                color = if (file.isPaused) MaterialTheme.colorScheme.onSurfaceVariant else MeshEmerald
+                color = if (file.isPaused) scheme.onSurfaceVariant else scheme.secondary,
+                trackColor = scheme.surfaceContainerHighest
             )
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "${FileChunker.formatBytes(file.totalSizeBytes)} • ${file.completedPieces}/${file.totalPieces} pieces",
-                    style = MaterialTheme.typography.labelMedium
+                    text = stringResource(
+                        R.string.swarm_pieces_on_device,
+                        FileChunker.formatBytes(file.totalSizeBytes),
+                        file.completedPieces,
+                        file.totalPieces
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = scheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f)
                 )
+                // Local state only — the entity's seeder/rate fields are not
+                // measured from the network, so they are not displayed.
                 Text(
-                    text = if (file.isPaused) "PAUSED" else "SEEDING • ${file.seedersCount} seeds",
+                    text = stringResource(
+                        when {
+                            file.isPaused -> R.string.swarm_status_paused
+                            file.isSeeding -> R.string.swarm_status_sharing
+                            else -> R.string.swarm_status_stored
+                        }
+                    ),
                     style = MaterialTheme.typography.labelMedium,
-                    color = if (file.isPaused) MaterialTheme.colorScheme.onSurfaceVariant else MeshEmerald
+                    color = if (file.isPaused) scheme.onSurfaceVariant else scheme.secondary
                 )
             }
 

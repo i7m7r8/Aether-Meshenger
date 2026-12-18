@@ -21,7 +21,7 @@ import com.example.R
 object CallNotificationManager {
 
     private const val TAG = "CallNotificationMgr"
-    const val CHANNEL_INCOMING_CALLS = "aether_incoming_calls_v2"
+    const val CHANNEL_INCOMING_CALLS = "aether_incoming_calls_v3"
     const val CHANNEL_OUTGOING_CALLS = "aether_outgoing_calls_v2"
     const val CHANNEL_CONTACT_REQUESTS = "aether_contact_requests_v1"
     const val CHANNEL_MESSAGES = "aether_messages_v1"
@@ -53,19 +53,20 @@ object CallNotificationManager {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
+        // The v2 incoming-call channel had a channel sound AND showIncomingCall
+        // played a manual ringtone, so calls rang twice. Channels are
+        // immutable, so v3 is silent and the manual (looping, stoppable)
+        // ringtone is the only sound. Delete the old channel so it does not
+        // linger in system settings.
+        runCatching { nm.deleteNotificationChannel("aether_incoming_calls_v2") }
         if (nm.getNotificationChannel(CHANNEL_INCOMING_CALLS) == null) {
-            val ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
-            val audioAttrs = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                .build()
             val incomingChannel = NotificationChannel(
                 CHANNEL_INCOMING_CALLS,
-                "Incoming P2P Calls",
+                "Incoming Calls",
                 NotificationManager.IMPORTANCE_HIGH
             ).apply {
-                description = "High-priority alerts for incoming encrypted P2P audio & 4K video calls"
-                setSound(ringtoneUri, audioAttrs)
+                description = "Alerts for incoming audio and video calls"
+                setSound(null, null)
                 enableVibration(true)
                 vibrationPattern = longArrayOf(0, 600, 300, 600)
                 lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
@@ -93,7 +94,7 @@ object CallNotificationManager {
                 "P2P Contact Requests",
                 NotificationManager.IMPORTANCE_HIGH
             ).apply {
-                description = "Instant heads-up alerts for incoming serverless peer contact requests"
+                description = "Alerts for incoming peer contact requests"
                 setSound(notifSound, audioAttrs)
                 enableVibration(true)
                 vibrationPattern = longArrayOf(0, 220, 120, 220)
@@ -113,7 +114,7 @@ object CallNotificationManager {
                 "Encrypted P2P Messages",
                 NotificationManager.IMPORTANCE_HIGH
             ).apply {
-                description = "Instant alerts for incoming encrypted P2P texts, voice notes, photos, and videos"
+                description = "Alerts for incoming messages, voice notes, photos, and videos"
                 setSound(notifSound, audioAttrs)
                 enableVibration(true)
                 lockscreenVisibility = android.app.Notification.VISIBILITY_PRIVATE
@@ -176,7 +177,7 @@ object CallNotificationManager {
         val body = if (bio.isNotBlank()) {
             "Node ${peerNodeId.take(10)} • $bio"
         } else {
-            "Wants to connect over Quantum P2P (${peerNodeId.take(10)})"
+            "Wants to connect (${peerNodeId.take(10)})"
         }
 
         val notification = NotificationCompat.Builder(context, CHANNEL_CONTACT_REQUESTS)
@@ -310,12 +311,17 @@ object CallNotificationManager {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val callLabel = if (isVideo) "Incoming 4K Encrypted Video Call" else "Incoming Quantum Voice Call"
+        val callLabel = if (isVideo) "Incoming video call" else "Incoming voice call"
         val notification = NotificationCompat.Builder(context, CHANNEL_INCOMING_CALLS)
             .setSmallIcon(R.drawable.ic_stat_aether)
             .setContentTitle(peerName)
             .setContentText(callLabel)
             .setContentIntent(contentIntent)
+            // Rings through on the lock screen like a real call. On Android
+            // 14+ this needs the USE_FULL_SCREEN_INTENT permission (and the
+            // user-granted full-screen notification access for non-calling
+            // apps); without it the system downgrades to a heads-up alert.
+            .setFullScreenIntent(contentIntent, true)
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setCategory(NotificationCompat.CATEGORY_CALL)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
@@ -374,7 +380,7 @@ object CallNotificationManager {
         val notification = NotificationCompat.Builder(context, CHANNEL_OUTGOING_CALLS)
             .setSmallIcon(R.drawable.ic_stat_aether)
             .setContentTitle(peerName)
-            .setContentText(if (isVideo) "4K Quantum Video Call • P2P" else "Quantum Voice Call • P2P")
+            .setContentText(if (isVideo) "Video call" else "Voice call")
             .setContentIntent(contentIntent)
             .setCategory(NotificationCompat.CATEGORY_CALL)
             .setOngoing(true)

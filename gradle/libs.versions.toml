@@ -46,6 +46,8 @@ mlkitBarcode = "17.3.0"
 cameraMlkitVision = "1.5.0"
 zxingCore = "3.5.3"
 libvlcAll = "3.6.3"
+bouncyCastle = "1.81"
+webrtcSdk = "144.7559.15"
 
 
 [libraries]
@@ -91,6 +93,8 @@ zxing-core = { group = "com.google.zxing", name = "core", version.ref = "zxingCo
 kmp-tor-runtime = { group = "io.matthewnelson.kmp-tor", name = "runtime", version.ref = "kmpTor" }
 kmp-tor-resource-exec = { group = "io.matthewnelson.kmp-tor", name = "resource-exec-tor", version.ref = "kmpTorResource" }
 libvlc-all = { group = "org.videolan.android", name = "libvlc-all", version.ref = "libvlcAll" }
+bouncycastle-prov = { group = "org.bouncycastle", name = "bcprov-jdk18on", version.ref = "bouncyCastle" }
+webrtc-android = { group = "io.github.webrtc-sdk", name = "android", version.ref = "webrtcSdk" }
 logging-interceptor = { group = "com.squareup.okhttp3", name = "logging-interceptor", version.ref = "loggingInterceptor" }
 okhttp = { group = "com.squareup.okhttp3", name = "okhttp", version.ref = "okhttp" }
 moshi-kotlin = { group = "com.squareup.moshi", name = "moshi-kotlin", version.ref = "moshiKotlin" }

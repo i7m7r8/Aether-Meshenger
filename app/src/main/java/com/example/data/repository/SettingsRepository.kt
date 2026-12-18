@@ -109,4 +109,8 @@ class SettingsRepository(private val context: Context) {
     suspend fun setAutoSeedSwarm(enabled: Boolean) {
         context.dataStore.edit { it[Keys.AUTO_SEED] = enabled }
     }
+
+    suspend fun setLanDiscoveryEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.LAN_DISCOVERY] = enabled }
+    }
 }

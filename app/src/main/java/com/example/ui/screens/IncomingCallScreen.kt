@@ -40,7 +40,6 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
-import com.example.crypto.QuantumCryptoEngine
 import com.example.data.repository.IncomingCallInvite
 import com.example.ui.components.NodeAvatar
 import com.example.ui.components.StatusPill
@@ -50,17 +49,24 @@ import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.ObsidianSurfaceHigh
 import com.example.ui.theme.QuantumCyan
 
+/**
+ * Incoming call screen: answer with audio, answer with video, or decline.
+ *
+ * @param sasEmojis short authentication string computed by the caller from
+ *   the peers' public keys; shown only when non-blank. It is deliberately
+ *   not derived here from node ids, which would prove nothing.
+ */
 @Composable
 fun IncomingCallScreen(
     invite: IncomingCallInvite,
     localNodeId: String,
+    sasEmojis: String = "",
     onAcceptAudio: () -> Unit,
     onAcceptVideo: () -> Unit,
     onDecline: () -> Unit
 ) {
     BackHandler(onBack = onDecline)
 
-    val sasEmojis = QuantumCryptoEngine.deriveSasEmojis(localNodeId, invite.peerNodeId).joinToString(" ")
     val pulseTransition = rememberInfiniteTransition(label = "incoming_ring_pulse")
     val ringScale by pulseTransition.animateFloat(
         initialValue = 0.94f,
@@ -84,19 +90,21 @@ fun IncomingCallScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             StatusPill(
-                label = if (invite.isVideo) "INCOMING 4K P2P VIDEO CALL" else "INCOMING P2P AUDIO CALL",
+                label = if (invite.isVideo) "Incoming video call" else "Incoming voice call",
                 color = QuantumCyan
             )
-            Surface(
-                color = ObsidianSurfaceHigh,
-                shape = RoundedCornerShape(14.dp)
-            ) {
-                Text(
-                    text = "SAS E2EE Verification: $sasEmojis",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MeshEmerald,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
-                )
+            if (sasEmojis.isNotBlank()) {
+                Surface(
+                    color = ObsidianSurfaceHigh,
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Text(
+                        text = "Verify with your peer: $sasEmojis",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MeshEmerald,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                    )
+                }
             }
         }
 
@@ -184,11 +192,11 @@ fun IncomingCallScreen(
                             .fillMaxSize()
                             .testTag("incoming_accept_video_button")
                     ) {
-                        Icon(Icons.Filled.Videocam, contentDescription = "Answer 4K video call", tint = Color.Black)
+                        Icon(Icons.Filled.Videocam, contentDescription = "Answer video call", tint = Color.Black)
                     }
                 }
                 Spacer(Modifier.height(6.dp))
-                Text("4K Video", style = MaterialTheme.typography.labelMedium, color = QuantumCyan)
+                Text("Video", style = MaterialTheme.typography.labelMedium, color = QuantumCyan)
             }
         }
     }

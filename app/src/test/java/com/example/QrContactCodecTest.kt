@@ -21,7 +21,8 @@ class QrContactCodecTest {
         pqKemPublicKeyHex = "pq768deadbeef",
         fingerprint = "FP-1122-3344",
         listenPort = 42420,
-        createdAt = 1_700_000_000_000L
+        createdAt = 1_700_000_000_000L,
+        publicBundle = "v2.testbundle"
     )
 
     @Test
@@ -44,7 +45,7 @@ class QrContactCodecTest {
         assertEquals("192.168.1.77", parsed.ipAddress)
         assertEquals(42420, parsed.port)
         assertEquals(identity.onionAddress, parsed.onionAddress)
-        assertEquals(identity.publicKeyHex, parsed.publicKeyHex)
+        assertEquals(identity.publicBundle, parsed.publicKeyHex)
         assertEquals(identity.fingerprint, parsed.fingerprint)
     }
 

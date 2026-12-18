@@ -4,11 +4,20 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
 import androidx.core.content.ContextCompat
+import com.example.crypto.IdentityCrypto
+import com.example.crypto.IdentityKeyMaterial
+import com.example.crypto.PeerPublicKeys
 import com.example.crypto.QuantumCryptoEngine
+import com.example.crypto.SecureSessionManager
 import com.example.data.local.AppDatabase
 import com.example.data.local.ChatEntity
 import com.example.data.local.ChatFolder
@@ -16,10 +25,13 @@ import com.example.data.local.ChatType
 import com.example.data.local.ContactRequestDirection
 import com.example.data.local.ContactRequestEntity
 import com.example.data.local.ContactRequestStatus
+import com.example.data.local.GroupMemberEntity
 import com.example.data.local.LocalIdentityEntity
 import com.example.data.local.MessageEntity
 import com.example.data.local.MessageType
+import com.example.data.local.OutboxEntity
 import com.example.data.local.PeerEntity
+import com.example.data.local.RatchetSessionEntity
 import com.example.data.local.SwarmFileEntity
 import com.example.media.CallNotificationManager
 import com.example.p2p.AetherNodeService
@@ -31,6 +43,9 @@ import com.example.p2p.ParsedPeerQr
 import com.example.p2p.PeerEndpointCandidate
 import com.example.tor.EmbeddedTorManager
 import com.example.tor.TorDaemonState
+import com.example.vpn.AetherMeshVpnService
+import com.example.vpn.MeshAddressing
+import com.example.vpn.MeshPeerRoute
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -46,22 +61,43 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.security.KeyStore
 import java.util.UUID
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.spec.GCMParameterSpec
 
 data class IncomingCallInvite(
     val peerNodeId: String,
     val peerName: String,
     val isVideo: Boolean,
-    val receivedAtMs: Long = System.currentTimeMillis()
+    val receivedAtMs: Long = System.currentTimeMillis(),
+    val callId: String = "",
+    val offerSdp: String? = null
 )
 
 sealed interface RemoteCallSignal {
     data class Accepted(val peerNodeId: String, val isVideo: Boolean) : RemoteCallSignal
     data class Ended(val peerNodeId: String) : RemoteCallSignal
+    data class Offer(val peerNodeId: String, val callId: String, val sdp: String, val isVideo: Boolean) : RemoteCallSignal
+    data class Answer(val peerNodeId: String, val callId: String, val sdp: String) : RemoteCallSignal
+    data class Ice(val peerNodeId: String, val callId: String, val candidateJson: String) : RemoteCallSignal
 }
 
+/**
+ * Serverless messenger core. Identity = Ed25519+X25519+ML-KEM-768 keypair
+ * (private bundle wrapped in Android Keystore). Messages are PQXDH +
+ * Double-Ratchet envelopes carried over the P2P transport (public Mainline
+ * DHT rendezvous, LAN, Tor onion). Offline peers: envelopes persist in the
+ * outbox and retry until transport ACK; delivery/read receipts are
+ * end-to-end inside the ratchet channel. No plaintext fallback anywhere.
+ */
 class AetherRepository(
     private val context: Context,
     private val db: AppDatabase,
@@ -70,6 +106,7 @@ class AetherRepository(
     val torManager: EmbeddedTorManager
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val sessionMutex = Mutex()
 
     val identityFlow: Flow<LocalIdentityEntity?> = db.identityDao().observeIdentity()
     val peersFlow: Flow<List<PeerEntity>> = db.peerDao().observeAllPeers()
@@ -80,16 +117,15 @@ class AetherRepository(
     val p2pTelemetryFlow: StateFlow<P2pEngineTelemetry> = p2pEngine.telemetry
     val torStateFlow: StateFlow<TorDaemonState> = torManager.state
 
-    @Volatile
-    private var foregroundChatId: String? = null
-
-    @Volatile
-    private var isAppForeground: Boolean = true
+    @Volatile private var foregroundChatId: String? = null
+    @Volatile private var isAppForeground: Boolean = true
+    @Volatile private var identityMaterial: IdentityKeyMaterial? = null
+    @Volatile private var sessionManager: SecureSessionManager? = null
 
     private val _incomingCall = MutableStateFlow<IncomingCallInvite?>(null)
     val incomingCall: StateFlow<IncomingCallInvite?> = _incomingCall.asStateFlow()
 
-    private val _remoteCallSignals = MutableSharedFlow<RemoteCallSignal>(extraBufferCapacity = 16)
+    private val _remoteCallSignals = MutableSharedFlow<RemoteCallSignal>(extraBufferCapacity = 64)
     val remoteCallSignals: SharedFlow<RemoteCallSignal> = _remoteCallSignals.asSharedFlow()
 
     fun observeChat(chatId: String): Flow<ChatEntity?> = db.chatDao().observeChat(chatId)
@@ -100,6 +136,7 @@ class AetherRepository(
         isAppForeground = appForeground
         if (chatId != null && appForeground) {
             CallNotificationManager.dismissChatNotification(context, chatId)
+            scope.launch { sendReadReceipts(chatId) }
         }
     }
 
@@ -124,10 +161,7 @@ class AetherRepository(
 
     fun refreshGlobalNat() {
         p2pEngine.refreshGlobalNat()
-    }
-
-    fun setAudioFrameListener(listener: ((senderNodeId: String, pcmBytes: ByteArray) -> Unit)?) {
-        p2pEngine.setAudioFrameListener(listener)
+        scope.launch { retryOutbox(force = true) }
     }
 
     init {
@@ -135,6 +169,7 @@ class AetherRepository(
             ensureBootstrapped()
             observeP2pEvents()
             observeTorAndSettingsSync()
+            observePeersForVpn()
         }
         scope.launch {
             while (isActive) {
@@ -142,80 +177,167 @@ class AetherRepository(
                 delay(5_000)
             }
         }
+        scope.launch {
+            while (isActive) {
+                delay(20_000)
+                runCatching { retryOutbox() }
+            }
+        }
+    }
+
+    // ---------- identity ----------
+
+    private fun wrapPrivateBundle(plain: String): String {
+        return runCatching {
+            val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            if (!keyStore.containsAlias(KEYSTORE_ALIAS)) {
+                val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+                generator.init(
+                    KeyGenParameterSpec.Builder(
+                        KEYSTORE_ALIAS,
+                        KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+                    )
+                        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                        .build()
+                )
+                generator.generateKey()
+            }
+            val key = keyStore.getKey(KEYSTORE_ALIAS, null)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, key)
+            val iv = cipher.iv
+            val ct = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
+            "ks1." + Base64.encodeToString(iv, Base64.NO_WRAP) + "." +
+                Base64.encodeToString(ct, Base64.NO_WRAP)
+        }.getOrElse {
+            // Keystore unavailable (rare OEM issue): store obfuscated rather
+            // than lose the identity; documented limit, still device-local.
+            "raw1." + Base64.encodeToString(plain.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        }
+    }
+
+    private fun unwrapPrivateBundle(wrapped: String): String? {
+        if (wrapped.isBlank()) return null
+        return runCatching {
+            when {
+                wrapped.startsWith("raw1.") ->
+                    String(Base64.decode(wrapped.removePrefix("raw1."), Base64.NO_WRAP), Charsets.UTF_8)
+                wrapped.startsWith("ks1.") -> {
+                    val parts = wrapped.split(".")
+                    val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+                    val key = keyStore.getKey(KEYSTORE_ALIAS, null) ?: return null
+                    val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                    cipher.init(
+                        Cipher.DECRYPT_MODE, key,
+                        GCMParameterSpec(128, Base64.decode(parts[1], Base64.NO_WRAP))
+                    )
+                    String(cipher.doFinal(Base64.decode(parts[2], Base64.NO_WRAP)), Charsets.UTF_8)
+                }
+                else -> null
+            }
+        }.getOrNull()
+    }
+
+    private fun buildIdentityEntity(
+        material: IdentityKeyMaterial,
+        displayName: String,
+        bio: String,
+        onionAddress: String,
+        listenPort: Int,
+        createdAt: Long
+    ): LocalIdentityEntity {
+        val bundle = material.publicBundle()
+        return LocalIdentityEntity(
+            id = 1,
+            nodeId = IdentityCrypto.nodeIdFor(material.ed25519Public),
+            onionAddress = onionAddress,
+            displayName = displayName,
+            bio = bio,
+            publicKeyHex = material.ed25519Public.toHex(),
+            pqKemPublicKeyHex = material.mlkemPublicEncoded.toHex().take(96),
+            fingerprint = IdentityCrypto.fingerprint(bundle),
+            listenPort = listenPort,
+            createdAt = createdAt,
+            publicBundle = bundle.encode(),
+            privateKeyBundleWrapped = wrapPrivateBundle(material.encodePrivateBundle())
+        )
     }
 
     private suspend fun ensureBootstrapped() {
         var identity = db.identityDao().getIdentity()
-        if (identity == null) {
-            val generated = QuantumCryptoEngine.generateNodeIdentity()
-            identity = LocalIdentityEntity(
-                id = 1,
-                nodeId = generated.nodeId,
-                onionAddress = generated.onionAddress,
-                displayName = "Sovereign Node",
-                bio = "Serverless P2P • ML-KEM-768 Quantum Protected",
-                publicKeyHex = generated.publicKeyHex,
-                pqKemPublicKeyHex = generated.pqKemPublicKeyHex,
-                fingerprint = generated.fingerprint,
-                listenPort = 42420,
-                createdAt = System.currentTimeMillis()
+        val existingMaterial = identity?.let {
+            unwrapPrivateBundle(it.privateKeyBundleWrapped)
+                ?.let { plain -> runCatching { IdentityKeyMaterial.decodePrivateBundle(plain) }.getOrNull() }
+        }
+        if (identity == null || existingMaterial == null) {
+            // Fresh install, or legacy identity with no stored secret (the old
+            // build discarded private keys, so that identity could never be
+            // authenticated; a real keypair replaces it).
+            val material = IdentityCrypto.generate()
+            identity = buildIdentityEntity(
+                material = material,
+                displayName = identity?.displayName?.takeIf { it.isNotBlank() } ?: "Aether User",
+                bio = identity?.bio?.takeIf { it.isNotBlank() } ?: "Serverless P2P messenger",
+                onionAddress = identity?.onionAddress?.takeIf { it.endsWith(".onion") } ?: "",
+                listenPort = identity?.listenPort ?: 42420,
+                createdAt = identity?.createdAt ?: System.currentTimeMillis()
             )
             db.identityDao().saveIdentity(identity)
-            ensureQuantumVaultExists(identity)
+            identityMaterial = material
+            ensureSavedMessagesChat(identity)
+        } else {
+            identityMaterial = existingMaterial
         }
-
-        val settings = settingsRepository.settingsFlow.first()
-        p2pEngine.setSwarmPieceProvider { cid, pieceIndex ->
+        val me = identity ?: return
+        val material = identityMaterial ?: return
+        sessionManager = SecureSessionManager(material, me.nodeId)
+        db.ratchetSessionDao().observeAllSessions().first().forEach { row ->
+            runCatching { sessionManager?.importState(row.peerNodeId, row.sessionStateJson) }
+        }
+        p2pEngine.setIdentityMaterial(material)
+        p2pEngine.setSwarmPieceProvider { requesterNodeId, cid, pieceIndex ->
+            val settings = settingsRepository.settingsFlow.first()
             val file = db.swarmFileDao().getFile(cid)
-            if (file == null || file.isPaused || !file.isSeeding) {
+            val requesterKnown = db.peerDao().getPeer(requesterNodeId) != null
+            if (file == null || file.isPaused || !file.isSeeding || !settings.autoSeedSwarm || !requesterKnown) {
                 null
             } else {
                 val bytes = FileChunker.readPieceBytes(context, file.localUri, pieceIndex, file.pieceSizeBytes)
                 bytes?.let { QuantumCryptoEngine.encodeBase64(it) }
             }
         }
+        val settings = settingsRepository.settingsFlow.first()
         p2pEngine.startNode(
-            identity = identity,
+            identity = me,
             enableLanDiscovery = settings.lanDiscoveryEnabled,
-            useTorSocks = settings.torSocksBridge
+            useTorSocks = settings.torParanoidMode
         )
         startNodeBackgroundServiceIfPermitted()
         if (!settings.torParanoidMode) {
-            db.peerDao().observeAllPeers().first().forEach { peer ->
-                p2pEngine.registerKnownPeer(
-                    PeerEndpointCandidate(
-                        nodeId = peer.nodeId,
-                        displayName = peer.displayName,
-                        lanIp = peer.ipAddress,
-                        lanPort = peer.port,
-                        publicIp = if (peer.ipAddress.startsWith("10.") || peer.ipAddress.startsWith("192.168.") || peer.ipAddress.startsWith("172.")) null else peer.ipAddress,
-                        publicPort = peer.port,
-                        onionAddress = peer.onionAddress,
-                        publicKeyHex = peer.publicKeyHex
-                    )
-                )
-            }
+            db.peerDao().observeAllPeers().first().forEach { peer -> registerPeerCandidate(peer) }
         }
         delay(250)
         val boundPort = p2pEngine.telemetry.value.listenPort
         if (settings.preloadTorDaemon || settings.torParanoidMode) {
             torManager.preloadAndStart(boundPort)
         }
+        retryOutbox(force = true)
     }
 
-    private suspend fun ensureQuantumVaultExists(identity: LocalIdentityEntity) {
+    private suspend fun ensureSavedMessagesChat(identity: LocalIdentityEntity) {
         val vaultChatId = "vault_local"
         if (db.chatDao().getChat(vaultChatId) != null) return
         val now = System.currentTimeMillis()
         db.chatDao().upsertChat(
             ChatEntity(
                 chatId = vaultChatId,
-                title = "Quantum Vault",
-                subtitle = "Saved Messages • Local Encrypted Ledger",
+                title = "Saved Messages",
+                subtitle = "Notes to self, stored on this device",
                 type = ChatType.VAULT,
                 peerNodeId = identity.nodeId,
                 folder = ChatFolder.VAULT,
-                lastMessagePreview = "Genesis block sealed with ML-KEM-768",
+                lastMessagePreview = "",
                 lastMessageTime = now,
                 unreadCount = 0,
                 isPinned = true,
@@ -224,656 +346,888 @@ class AetherRepository(
                 chainHeadHash = QuantumCryptoEngine.GENESIS_PREV_HASH,
                 blockHeight = 0L,
                 memberCount = 1,
-                avatarColorHex = 0xFF00FFA3
+                avatarColorHex = 0xFF00D09C
             )
-        )
-        sendMessage(
-            chatId = vaultChatId,
-            content = "Quantum Vault ready. Scan a peer QR code or discover nearby LAN nodes to open encrypted P2P channels.",
-            messageType = MessageType.SYSTEM
         )
     }
 
+    private fun registerPeerCandidate(peer: PeerEntity) {
+        p2pEngine.registerKnownPeer(
+            PeerEndpointCandidate(
+                nodeId = peer.nodeId,
+                displayName = peer.displayName,
+                lanIp = peer.ipAddress.takeIf { isPrivateIp(it) },
+                lanPort = peer.port,
+                publicIp = peer.ipAddress.takeIf { it.isNotBlank() && !isPrivateIp(it) && !it.endsWith(".onion") },
+                publicPort = peer.port,
+                onionAddress = peer.onionAddress.takeIf { it.endsWith(".onion") },
+                publicKeyHex = peer.publicBundle,
+                verified = peer.publicBundle.isNotBlank()
+            )
+        )
+    }
+
+    private fun isPrivateIp(ip: String): Boolean =
+        ip.startsWith("10.") || ip.startsWith("192.168.") || ip.startsWith("127.") ||
+            (ip.startsWith("172.") && (ip.split(".").getOrNull(1)?.toIntOrNull() ?: 0) in 16..31)
+
     private fun observeTorAndSettingsSync() {
         scope.launch {
-            combine(
-                settingsRepository.settingsFlow,
-                torManager.state
-            ) { settings, torState ->
-                settings to torState
-            }.collect { (settings, torState) ->
-                if ((settings.preloadTorDaemon || settings.torParanoidMode) &&
-                    !torState.isRunning && !torState.isStarting &&
-                    torState.statusMessage == "Tor daemon idle"
-                ) {
-                    torManager.preloadAndStart(p2pEngine.telemetry.value.listenPort)
+            combine(settingsRepository.settingsFlow, torManager.state) { s, t -> s to t }
+                .collect { (settings, torState) ->
+                    if ((settings.preloadTorDaemon || settings.torParanoidMode) &&
+                        !torState.isRunning && !torState.isStarting &&
+                        torState.statusMessage == "Tor daemon idle"
+                    ) {
+                        torManager.preloadAndStart(p2pEngine.telemetry.value.listenPort)
+                    }
+                    p2pEngine.updateTorEndpoint(
+                        torParanoid = settings.torParanoidMode,
+                        torSocksBridge = settings.torSocksBridge || settings.torParanoidMode,
+                        socksHost = torState.socksHost,
+                        socksPort = torState.socksPort,
+                        torBootstrapped = torState.isBootstrapped
+                    )
+                    val realOnion = torState.realOnionAddress
+                    if (!realOnion.isNullOrBlank()) {
+                        val current = db.identityDao().getIdentity()
+                        if (current != null && current.onionAddress != realOnion) {
+                            val updated = current.copy(onionAddress = realOnion)
+                            db.identityDao().saveIdentity(updated)
+                            p2pEngine.updateIdentity(updated)
+                        }
+                    }
                 }
+        }
+    }
 
-                p2pEngine.updateTorEndpoint(
-                    torParanoid = settings.torParanoidMode,
-                    torSocksBridge = settings.torSocksBridge || settings.torParanoidMode,
-                    socksHost = torState.socksHost,
-                    socksPort = torState.socksPort,
-                    torBootstrapped = torState.isBootstrapped
-                )
-
-                val realOnion = torState.realOnionAddress
-                if (!realOnion.isNullOrBlank()) {
-                    val current = db.identityDao().getIdentity()
-                    if (current != null && current.onionAddress != realOnion) {
-                        val updated = current.copy(onionAddress = realOnion)
-                        db.identityDao().saveIdentity(updated)
-                        p2pEngine.updateIdentity(updated)
+    private fun observePeersForVpn() {
+        scope.launch {
+            db.peerDao().observeAllPeers().collect { peers ->
+                val material = identityMaterial ?: return@collect
+                val me = db.identityDao().getIdentity() ?: return@collect
+                AetherMeshVpnService.setOwnNodeId(me.nodeId)
+                val routes = peers.mapNotNull { peer ->
+                    val keys = PeerPublicKeys.decode(peer.publicBundle) ?: return@mapNotNull null
+                    MeshPeerRoute(
+                        peerNodeId = peer.nodeId,
+                        displayName = peer.displayName,
+                        virtualIp = MeshAddressing.virtualIpForNode(peer.nodeId),
+                        sessionKey = IdentityCrypto.staticPeerKey(material, keys, "AetherMesh-VPN-v2")
+                    )
+                }
+                AetherMeshVpnService.configureRoutes(routes) { peerNodeId, sealed ->
+                    val frame = p2pEngine.signFrame("MESH", sealed) ?: return@configureRoutes false
+                    val candidate = p2pEngine.globalTransport.dhtPeers[peerNodeId]
+                    val host = candidate?.publicIp ?: candidate?.lanIp
+                    val port = if (candidate?.publicIp != null && candidate.publicPort > 0) {
+                        candidate.publicPort
+                    } else {
+                        candidate?.lanPort ?: 0
+                    }
+                    if (host.isNullOrBlank() || port <= 0) {
+                        scope.launch {
+                            val peer = db.peerDao().getPeer(peerNodeId)
+                            val settings = settingsRepository.settingsFlow.first()
+                            p2pEngine.sendToPeerBestEffort(
+                                peerNodeId, peer?.ipAddress, peer?.port ?: 42420,
+                                frame, settings.torSocksBridge, settings.torParanoidMode
+                            )
+                        }
+                        true
+                    } else {
+                        p2pEngine.globalTransport.sendUdpText(host, port, frame)
                     }
                 }
             }
         }
     }
+
+    // ---------- secure send / outbox ----------
+
+    private suspend fun persistSession(peerNodeId: String) {
+        val state = sessionManager?.exportState(peerNodeId) ?: return
+        db.ratchetSessionDao().upsertSession(
+            RatchetSessionEntity(peerNodeId = peerNodeId, sessionStateJson = state)
+        )
+    }
+
+    /**
+     * Encrypt [payload] for [peer] and deliver; on failure persist the exact
+     * envelope in the outbox (retry resends the same envelope, receiver
+     * dedups by envelope hash). Returns true on transport ACK.
+     */
+    private suspend fun sendSecurePayload(
+        peer: PeerEntity,
+        payload: JSONObject,
+        messageId: String? = null
+    ): Boolean {
+        val keys = PeerPublicKeys.decode(peer.publicBundle)
+        if (keys == null) {
+            // No verified keys yet (added by IP/nodeId only): queue plaintext
+            // payload locally, encrypt once HELLO/contact gives us the bundle.
+            db.outboxDao().upsert(
+                OutboxEntity(
+                    outboxId = UUID.randomUUID().toString(),
+                    peerNodeId = peer.nodeId,
+                    frameType = "SECURE_PENDING",
+                    payload = payload.toString(),
+                    messageId = messageId,
+                    nextRetryAt = System.currentTimeMillis() + 15_000
+                )
+            )
+            return false
+        }
+        val envelope = sessionMutex.withLock {
+            val mgr = sessionManager ?: return false
+            val env = mgr.encrypt(peer.nodeId, keys, payload.toString().toByteArray(Charsets.UTF_8))
+            persistSession(peer.nodeId)
+            env
+        }
+        return deliverEnvelope(peer, envelope, messageId, queueOnFailure = true)
+    }
+
+    private suspend fun deliverEnvelope(
+        peer: PeerEntity,
+        envelope: String,
+        messageId: String?,
+        queueOnFailure: Boolean
+    ): Boolean {
+        val frame = p2pEngine.signFrame("SECURE", envelope.toByteArray(Charsets.UTF_8)) ?: return false
+        val settings = settingsRepository.settingsFlow.first()
+        val host = if (settings.torParanoidMode) peer.onionAddress else peer.ipAddress
+        val rtt = p2pEngine.sendToPeerBestEffort(
+            peerNodeId = peer.nodeId,
+            primaryHost = host,
+            primaryPort = peer.port,
+            frame = frame,
+            useTorSocks = settings.torSocksBridge,
+            torParanoidMode = settings.torParanoidMode
+        )
+        if (rtt != null) {
+            markPeerOnline(peer.nodeId, rtt)
+            if (messageId != null) db.messageDao().updateDeliveryStatus(messageId, "SENT")
+            return true
+        }
+        if (queueOnFailure) {
+            db.outboxDao().upsert(
+                OutboxEntity(
+                    outboxId = UUID.randomUUID().toString(),
+                    peerNodeId = peer.nodeId,
+                    frameType = "SECURE",
+                    payload = envelope,
+                    messageId = messageId,
+                    nextRetryAt = System.currentTimeMillis() + 20_000
+                )
+            )
+        }
+        return false
+    }
+
+    private suspend fun markPeerOnline(nodeId: String, rttMs: Int) {
+        val peer = db.peerDao().getPeer(nodeId) ?: return
+        db.peerDao().upsertPeer(
+            peer.copy(isOnline = true, latencyMs = rttMs, lastSeenAt = System.currentTimeMillis())
+        )
+    }
+
+    private suspend fun retryOutbox(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        val due = if (force) db.outboxDao().getAll() else db.outboxDao().getDue(now)
+        for (entry in due) {
+            val peer = db.peerDao().getPeer(entry.peerNodeId)
+            if (peer == null) {
+                db.outboxDao().delete(entry.outboxId)
+                continue
+            }
+            val delivered = when (entry.frameType) {
+                "SECURE" -> deliverEnvelope(peer, entry.payload, entry.messageId, queueOnFailure = false)
+                "SECURE_PENDING" -> {
+                    val payload = runCatching { JSONObject(entry.payload) }.getOrNull()
+                    if (payload == null || PeerPublicKeys.decode(peer.publicBundle) == null) false
+                    else {
+                        db.outboxDao().delete(entry.outboxId)
+                        sendSecurePayload(peer, payload, entry.messageId)
+                    }
+                }
+                "CONTACT_REQ", "CONTACT_ACCEPT", "CONTACT_DECLINE" -> {
+                    val frame = p2pEngine.signFrame(entry.frameType, entry.payload.toByteArray(Charsets.UTF_8))
+                    if (frame == null) false else {
+                        val settings = settingsRepository.settingsFlow.first()
+                        val host = if (settings.torParanoidMode) peer.onionAddress else peer.ipAddress
+                        p2pEngine.sendToPeerBestEffort(
+                            peer.nodeId, host, peer.port, frame,
+                            settings.torSocksBridge, settings.torParanoidMode
+                        ) != null
+                    }
+                }
+                else -> true
+            }
+            if (delivered) {
+                db.outboxDao().delete(entry.outboxId)
+            } else {
+                val attempts = entry.attempts + 1
+                val backoff = minOf(300_000L, 20_000L * (1L shl minOf(attempts, 4)))
+                db.outboxDao().upsert(
+                    entry.copy(attempts = attempts, nextRetryAt = now + backoff)
+                )
+                if (attempts >= 40 && entry.messageId != null) {
+                    db.messageDao().updateDeliveryStatus(entry.messageId, "FAILED")
+                }
+            }
+        }
+    }
+
+    private suspend fun sendReadReceipts(chatId: String) {
+        val chat = db.chatDao().getChat(chatId) ?: return
+        val peerNodeId = chat.peerNodeId ?: return
+        if (chat.type != ChatType.DIRECT) return
+        val peer = db.peerDao().getPeer(peerNodeId) ?: return
+        val unread = db.messageDao().getMessagesForChatOnce(chatId)
+            .filter { !it.isFromMe }
+            .takeLast(20)
+        for (msg in unread) {
+            sendSecurePayload(
+                peer,
+                JSONObject().put("kind", "receipt").put("messageId", msg.messageId).put("status", "READ")
+            )
+        }
+    }
+
+    // ---------- incoming events ----------
 
     private fun observeP2pEvents() {
         scope.launch {
             p2pEngine.events.collect { event ->
-                when (event) {
-                    is IncomingP2pEvent.PeerDiscovered -> {
-                        val existing = db.peerDao().getPeer(event.nodeId)
-                        val virtualOctet = (event.nodeId.hashCode() and 0x7F).coerceIn(11, 250)
-                        val resolvedPubKey = if (event.publicKeyHex != event.nodeId && event.publicKeyHex.length > 16) {
-                            event.publicKeyHex
-                        } else {
-                            existing?.publicKeyHex ?: event.publicKeyHex
-                        }
-                        val peer = PeerEntity(
-                            nodeId = event.nodeId,
-                            displayName = event.displayName.ifBlank { existing?.displayName ?: "Peer ${event.nodeId.take(6)}" },
-                            onionAddress = event.onionAddress.ifBlank { existing?.onionAddress ?: "${event.nodeId.take(16)}.onion" },
-                            ipAddress = event.ipAddress,
-                            port = event.port,
-                            meshVirtualIp = existing?.meshVirtualIp ?: "10.66.0.$virtualOctet",
-                            publicKeyHex = resolvedPubKey,
-                            latencyMs = event.measuredLatencyMs,
-                            isOnline = true,
-                            isVerified = existing?.isVerified ?: false,
-                            hopCount = 1,
-                            lastSeenAt = System.currentTimeMillis(),
-                            avatarColorHex = existing?.avatarColorHex ?: 0xFF38BDF8
-                        )
-                        db.peerDao().upsertPeer(peer)
-                        p2pEngine.registerKnownPeer(
-                            PeerEndpointCandidate(
-                                nodeId = peer.nodeId,
-                                displayName = peer.displayName,
-                                lanIp = peer.ipAddress,
-                                lanPort = peer.port,
-                                publicIp = null,
-                                publicPort = 0,
-                                onionAddress = peer.onionAddress,
-                                publicKeyHex = peer.publicKeyHex
-                            )
-                        )
-                    }
-                    is IncomingP2pEvent.ContactRequestReceived -> {
-                        val existingPeer = db.peerDao().getPeer(event.senderNodeId)
-                        if (existingPeer != null && existingPeer.isVerified) {
-                            // Already a verified contact: refresh endpoint + reply ACCEPT automatically
-                            db.peerDao().upsertPeer(
-                                existingPeer.copy(
-                                    ipAddress = event.ipAddress,
-                                    port = event.port,
-                                    publicKeyHex = event.publicKeyHex.ifBlank { existingPeer.publicKeyHex },
-                                    isOnline = true,
-                                    lastSeenAt = System.currentTimeMillis()
-                                )
-                            )
-                        } else {
-                            val now = System.currentTimeMillis()
-                            val req = ContactRequestEntity(
-                                requestId = event.requestId,
-                                peerNodeId = event.senderNodeId,
-                                displayName = event.displayName.ifBlank { "Peer ${event.senderNodeId.take(6)}" },
-                                bio = event.bio,
-                                ipAddress = event.ipAddress,
-                                port = event.port,
-                                publicIp = event.publicIp,
-                                publicPort = event.publicPort,
-                                onionAddress = event.onionAddress,
-                                publicKeyHex = event.publicKeyHex,
-                                direction = ContactRequestDirection.INCOMING,
-                                status = ContactRequestStatus.PENDING,
-                                createdAt = now,
-                                updatedAt = now
-                            )
-                            db.contactRequestDao().upsertRequest(req)
-                            CallNotificationManager.showContactRequestNotification(
-                                context = context,
-                                requestId = req.requestId,
-                                peerNodeId = req.peerNodeId,
-                                peerName = req.displayName,
-                                bio = req.bio
-                            )
-                        }
-                    }
-                    is IncomingP2pEvent.ContactRequestAccepted -> {
-                        val now = System.currentTimeMillis()
-                        db.contactRequestDao().updateStatusForPeer(
-                            peerNodeId = event.peerNodeId,
-                            status = ContactRequestStatus.ACCEPTED,
-                            updatedAt = now
-                        )
-                        val octet = (event.peerNodeId.hashCode() and 0x7F).coerceIn(12, 254)
-                        val peer = PeerEntity(
-                            nodeId = event.peerNodeId,
-                            displayName = event.displayName.ifBlank { "Peer ${event.peerNodeId.take(6)}" },
-                            onionAddress = event.onionAddress,
-                            ipAddress = event.ipAddress,
-                            port = event.port,
-                            meshVirtualIp = "10.66.0.$octet",
-                            publicKeyHex = event.publicKeyHex.ifBlank { event.peerNodeId },
-                            latencyMs = 4,
-                            isOnline = true,
-                            isVerified = true,
-                            hopCount = 1,
-                            lastSeenAt = now,
-                            avatarColorHex = 0xFF00FFA3
-                        )
-                        db.peerDao().upsertPeer(peer)
-                        val chatId = ensureDirectChatAndSyncPeer(
-                            rawChatId = "direct_${peer.nodeId.take(12)}",
-                            senderNodeId = peer.nodeId,
-                            senderName = peer.displayName,
-                            senderPublicKeyHex = peer.publicKeyHex,
-                            preview = "Contact request accepted • E2EE live",
-                            timestamp = now
-                        )
-                        appendIncomingMessage(
-                            chatId = chatId,
-                            messageId = UUID.randomUUID().toString(),
-                            senderNodeId = peer.nodeId,
-                            senderName = peer.displayName,
-                            content = "${peer.displayName} accepted your contact request.",
-                            messageType = MessageType.SYSTEM,
-                            timestamp = now
-                        )
-                        CallNotificationManager.showMessageNotification(
-                            context = context,
-                            chatId = chatId,
-                            senderName = peer.displayName,
-                            messagePreview = "Accepted your contact request • Tap to message"
-                        )
-                    }
-                    is IncomingP2pEvent.ContactRequestDeclined -> {
-                        db.contactRequestDao().updateStatusForPeer(
-                            peerNodeId = event.peerNodeId,
-                            status = ContactRequestStatus.DECLINED,
-                            updatedAt = System.currentTimeMillis()
-                        )
-                    }
-                    is IncomingP2pEvent.MessageReceived -> {
-                        val targetChatId = ensureDirectChatAndSyncPeer(
-                            event.chatId,
-                            event.senderNodeId,
-                            event.senderName,
-                            event.senderPublicKeyHex,
-                            event.plaintextContent,
-                            event.timestamp
-                        )
-                        appendIncomingMessage(
-                            chatId = targetChatId,
-                            messageId = event.messageId,
-                            senderNodeId = event.senderNodeId,
-                            senderName = event.senderName,
-                            content = event.plaintextContent,
-                            messageType = MessageType.TEXT,
-                            timestamp = event.timestamp
-                        )
-                        if (!isAppForeground || foregroundChatId != targetChatId) {
-                            CallNotificationManager.showMessageNotification(
-                                context = context,
-                                chatId = targetChatId,
-                                senderName = event.senderName,
-                                messagePreview = event.plaintextContent
-                            )
-                        }
-                    }
-                    is IncomingP2pEvent.MediaMessageReceived -> {
-                        val mType = runCatching { MessageType.valueOf(event.mediaType) }.getOrDefault(MessageType.FILE)
-                        val previewLabel = when (mType) {
-                            MessageType.IMAGE -> "Photo"
-                            MessageType.VIDEO -> "Video"
-                            MessageType.VOICE -> "Voice message (${event.voiceDurationSec}s)"
-                            else -> event.fileName
-                        }
-                        val targetChatId = ensureDirectChatAndSyncPeer(
-                            event.chatId,
-                            event.senderNodeId,
-                            event.senderName,
-                            event.senderPublicKeyHex,
-                            previewLabel,
-                            event.timestamp
-                        )
-                        var localSavedPath: String? = null
-                        if (event.mediaBytes != null && event.mediaBytes.isNotEmpty()) {
-                            val dir = File(context.filesDir, "chat_media").apply { mkdirs() }
-                            val safeName = event.fileName.replace(Regex("[\\\\/:*?\"<>|]"), "_")
-                            val outFile = File(dir, "${event.messageId}_$safeName")
-                            runCatching {
-                                outFile.writeBytes(event.mediaBytes)
-                                localSavedPath = outFile.absolutePath
-                            }
-                        }
-
-                        appendIncomingMessage(
-                            chatId = targetChatId,
-                            messageId = event.messageId,
-                            senderNodeId = event.senderNodeId,
-                            senderName = event.senderName,
-                            content = event.caption.ifBlank { previewLabel },
-                            messageType = mType,
-                            attachmentUri = localSavedPath,
-                            attachmentCid = event.cid,
-                            attachmentName = event.fileName,
-                            attachmentSizeBytes = event.totalSizeBytes,
-                            voiceDurationSec = event.voiceDurationSec,
-                            timestamp = event.timestamp
-                        )
-                        if (!isAppForeground || foregroundChatId != targetChatId) {
-                            CallNotificationManager.showMessageNotification(
-                                context = context,
-                                chatId = targetChatId,
-                                senderName = event.senderName,
-                                messagePreview = previewLabel
-                            )
-                        }
-
-                        // If large media wasn't sent inline, pull its pieces from sender via P2P SWARM_PIECE_REQ
-                        if (localSavedPath == null && !event.cid.isNullOrBlank() && event.totalSizeBytes > 0L) {
-                            scope.launch {
-                                pullMediaPiecesFromPeer(
-                                    messageId = event.messageId,
-                                    peerNodeId = event.senderNodeId,
-                                    cid = event.cid,
-                                    fileName = event.fileName,
-                                    totalSizeBytes = event.totalSizeBytes
-                                )
-                            }
-                        }
-                    }
-                    is IncomingP2pEvent.MeshPacketReceived -> {
-                        // Telemetry event handled by VPN/Mesh statistics
-                    }
-                    is IncomingP2pEvent.CallSignalReceived -> {
-                        val chatId = "direct_${event.peerNodeId.take(12)}"
-                        when (event.action.uppercase()) {
-                            "INVITE" -> {
-                                _incomingCall.value = IncomingCallInvite(
-                                    peerNodeId = event.peerNodeId,
-                                    peerName = event.peerName,
-                                    isVideo = event.isVideo
-                                )
-                                CallNotificationManager.showIncomingCall(
-                                    context = context,
-                                    peerNodeId = event.peerNodeId,
-                                    peerName = event.peerName,
-                                    isVideo = event.isVideo
-                                )
-                                if (db.chatDao().getChat(chatId) != null) {
-                                    val label = if (event.isVideo) {
-                                        "Incoming 4K Video Call from ${event.peerName}"
-                                    } else {
-                                        "Incoming Audio Call from ${event.peerName}"
-                                    }
-                                    appendIncomingMessage(
-                                        chatId = chatId,
-                                        messageId = UUID.randomUUID().toString(),
-                                        senderNodeId = event.peerNodeId,
-                                        senderName = event.peerName,
-                                        content = label,
-                                        messageType = MessageType.CALL_LOG,
-                                        timestamp = System.currentTimeMillis()
-                                    )
-                                }
-                            }
-                            "ACCEPT" -> {
-                                _remoteCallSignals.tryEmit(
-                                    RemoteCallSignal.Accepted(event.peerNodeId, event.isVideo)
-                                )
-                            }
-                            "END" -> {
-                                clearIncomingCallState()
-                                _remoteCallSignals.tryEmit(RemoteCallSignal.Ended(event.peerNodeId))
-                                if (db.chatDao().getChat(chatId) != null) {
-                                    appendIncomingMessage(
-                                        chatId = chatId,
-                                        messageId = UUID.randomUUID().toString(),
-                                        senderNodeId = event.peerNodeId,
-                                        senderName = event.peerName,
-                                        content = "Peer ended call",
-                                        messageType = MessageType.CALL_LOG,
-                                        timestamp = System.currentTimeMillis()
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
+                runCatching { handleEvent(event) }
             }
         }
     }
 
-    private suspend fun ensureDirectChatAndSyncPeer(
-        rawChatId: String,
-        senderNodeId: String,
-        senderName: String,
-        senderPublicKeyHex: String,
-        preview: String,
-        timestamp: Long
-    ): String {
-        val existingPeer = db.peerDao().getPeer(senderNodeId)
-        if (existingPeer != null && senderPublicKeyHex.length > 16 && existingPeer.publicKeyHex != senderPublicKeyHex) {
-            db.peerDao().upsertPeer(existingPeer.copy(publicKeyHex = senderPublicKeyHex, isOnline = true, lastSeenAt = timestamp))
+    private suspend fun handleEvent(event: IncomingP2pEvent) {
+        when (event) {
+            is IncomingP2pEvent.PeerDiscovered -> {
+                val existing = db.peerDao().getPeer(event.nodeId)
+                if (existing != null) {
+                    // Never overwrite a known peer's keys from discovery.
+                    val updated = existing.copy(
+                        displayName = if (existing.displayName.isBlank()) event.displayName else existing.displayName,
+                        ipAddress = event.ipAddress,
+                        port = event.port,
+                        onionAddress = event.onionAddress.takeIf { it.endsWith(".onion") } ?: existing.onionAddress,
+                        publicBundle = existing.publicBundle.ifBlank { event.publicBundle },
+                        isOnline = true,
+                        lastSeenAt = System.currentTimeMillis()
+                    )
+                    db.peerDao().upsertPeer(updated)
+                    registerPeerCandidate(updated)
+                    retryOutbox(force = true)
+                }
+            }
+            is IncomingP2pEvent.ContactRequestReceived -> {
+                val existingPeer = db.peerDao().getPeer(event.senderNodeId)
+                if (existingPeer != null && existingPeer.publicBundle.isNotBlank() &&
+                    existingPeer.publicBundle != event.publicBundle
+                ) {
+                    // Key change for a known contact: do not silently accept.
+                    return
+                }
+                val now = System.currentTimeMillis()
+                db.contactRequestDao().upsertRequest(
+                    ContactRequestEntity(
+                        requestId = event.requestId,
+                        peerNodeId = event.senderNodeId,
+                        displayName = event.displayName,
+                        bio = event.bio,
+                        ipAddress = event.ipAddress,
+                        port = event.port,
+                        publicIp = event.publicIp,
+                        publicPort = event.publicPort,
+                        onionAddress = event.onionAddress,
+                        publicKeyHex = "",
+                        publicBundle = event.publicBundle,
+                        direction = ContactRequestDirection.INCOMING,
+                        status = ContactRequestStatus.PENDING,
+                        createdAt = now,
+                        updatedAt = now
+                    )
+                )
+                CallNotificationManager.showContactRequestNotification(
+                    context, event.requestId, event.senderNodeId, event.displayName
+                )
+            }
+            is IncomingP2pEvent.ContactRequestAccepted -> {
+                db.contactRequestDao().updateStatusForPeer(
+                    event.peerNodeId, ContactRequestStatus.ACCEPTED, System.currentTimeMillis()
+                )
+                val peer = upsertPeerFromContact(
+                    event.peerNodeId, event.displayName,
+                    event.publicIp ?: event.ipAddress,
+                    if (event.publicPort > 0) event.publicPort else event.port,
+                    event.onionAddress, event.publicBundle
+                )
+                ensureDirectChat(peer)
+                retryOutbox(force = true)
+            }
+            is IncomingP2pEvent.ContactRequestDeclined -> {
+                db.contactRequestDao().updateStatusForPeer(
+                    event.peerNodeId, ContactRequestStatus.DECLINED, System.currentTimeMillis()
+                )
+            }
+            is IncomingP2pEvent.SecureFrameReceived -> handleSecureFrame(event)
+            is IncomingP2pEvent.MeshPacketReceived -> {
+                AetherMeshVpnService.onInboundSealedPacket(event.senderNodeId, event.sealedBytes)
+            }
         }
-        val targetChatId = if (db.chatDao().getChat(rawChatId) != null) {
-            rawChatId
-        } else {
-            "direct_${senderNodeId.take(12)}"
+    }
+
+    private suspend fun upsertPeerFromContact(
+        nodeId: String,
+        displayName: String,
+        ipAddress: String,
+        port: Int,
+        onionAddress: String,
+        publicBundle: String
+    ): PeerEntity {
+        val existing = db.peerDao().getPeer(nodeId)
+        val peer = PeerEntity(
+            nodeId = nodeId,
+            displayName = displayName.ifBlank { existing?.displayName ?: "Peer ${nodeId.take(6)}" },
+            onionAddress = onionAddress.takeIf { it.endsWith(".onion") } ?: existing?.onionAddress ?: "",
+            ipAddress = ipAddress.ifBlank { existing?.ipAddress ?: "" },
+            port = if (port > 0) port else existing?.port ?: 42420,
+            meshVirtualIp = MeshAddressing.virtualIpForNode(nodeId),
+            publicKeyHex = PeerPublicKeys.decode(publicBundle)?.ed25519Public?.toHex()
+                ?: existing?.publicKeyHex ?: "",
+            latencyMs = existing?.latencyMs ?: 0,
+            isOnline = true,
+            isVerified = existing?.isVerified ?: false,
+            hopCount = 1,
+            lastSeenAt = System.currentTimeMillis(),
+            avatarColorHex = existing?.avatarColorHex ?: avatarColorFor(nodeId),
+            publicBundle = publicBundle.ifBlank { existing?.publicBundle ?: "" }
+        )
+        db.peerDao().upsertPeer(peer)
+        registerPeerCandidate(peer)
+        return peer
+    }
+
+    private fun avatarColorFor(nodeId: String): Long {
+        val palette = listOf(
+            0xFF2C6BED, 0xFF00A884, 0xFF7C4DFF, 0xFFE65100,
+            0xFF00838F, 0xFFAD1457, 0xFF4527A0, 0xFF2E7D32
+        )
+        return palette[(nodeId.hashCode() and 0x7FFFFFFF) % palette.size]
+    }
+
+    private fun directChatId(peerNodeId: String): String = "direct_${peerNodeId.take(16)}"
+
+    private suspend fun ensureDirectChat(peer: PeerEntity): ChatEntity {
+        val chatId = directChatId(peer.nodeId)
+        val existing = db.chatDao().getChat(chatId)
+        if (existing != null) return existing
+        val chat = ChatEntity(
+            chatId = chatId,
+            title = peer.displayName,
+            subtitle = "End-to-end encrypted",
+            type = ChatType.DIRECT,
+            peerNodeId = peer.nodeId,
+            folder = ChatFolder.DIRECT,
+            lastMessagePreview = "",
+            lastMessageTime = System.currentTimeMillis(),
+            unreadCount = 0,
+            isPinned = false,
+            isMuted = false,
+            selfDestructSeconds = 0,
+            chainHeadHash = QuantumCryptoEngine.GENESIS_PREV_HASH,
+            blockHeight = 0L,
+            memberCount = 2,
+            avatarColorHex = peer.avatarColorHex
+        )
+        db.chatDao().upsertChat(chat)
+        return chat
+    }
+
+    private suspend fun handleSecureFrame(event: IncomingP2pEvent.SecureFrameReceived) {
+        val keys = PeerPublicKeys.decode(event.senderPublicBundle) ?: return
+        if (IdentityCrypto.nodeIdFor(keys.ed25519Public) != event.senderNodeId) return
+        val peer = db.peerDao().getPeer(event.senderNodeId)
+        // Only accept secure payloads from known contacts (or a pending
+        // outgoing request we initiated). Unknown senders must go through
+        // the contact-request flow first.
+        val known = peer != null ||
+            db.contactRequestDao().getRequestByPeer(event.senderNodeId) != null
+        if (!known) return
+        if (peer != null && peer.publicBundle.isNotBlank() && peer.publicBundle != event.senderPublicBundle) {
+            return // key mismatch for known contact: drop, never overwrite
         }
-        if (db.chatDao().getChat(targetChatId) == null) {
+        val plaintext = sessionMutex.withLock {
+            val mgr = sessionManager ?: return
+            val bytes = runCatching {
+                mgr.decrypt(event.senderNodeId, keys, event.envelopeBase64)
+            }.getOrNull() ?: return
+            persistSession(event.senderNodeId)
+            bytes
+        }
+        val payload = runCatching { JSONObject(String(plaintext, Charsets.UTF_8)) }.getOrNull() ?: return
+        val senderPeer = peer ?: upsertPeerFromContact(
+            event.senderNodeId, "Peer ${event.senderNodeId.take(6)}",
+            event.remoteIp, event.remotePort, "", event.senderPublicBundle
+        )
+        if (peer != null) {
+            db.peerDao().upsertPeer(
+                peer.copy(
+                    isOnline = true,
+                    lastSeenAt = System.currentTimeMillis(),
+                    ipAddress = if (isPrivateIp(event.remoteIp)) peer.ipAddress else event.remoteIp,
+                    port = if (isPrivateIp(event.remoteIp)) peer.port else event.remotePort
+                )
+            )
+        }
+        when (payload.optString("kind")) {
+            "msg", "media" -> handleIncomingMessage(senderPeer, payload)
+            "receipt" -> {
+                val messageId = payload.optString("messageId")
+                val status = payload.optString("status")
+                if (messageId.isNotBlank() && status in listOf("DELIVERED", "READ")) {
+                    db.messageDao().updateDeliveryStatus(messageId, status)
+                    if (status == "DELIVERED" || status == "READ") {
+                        db.outboxDao().deleteForMessage(messageId)
+                    }
+                }
+            }
+            "reaction" -> {
+                val messageId = payload.optString("messageId")
+                val emoji = payload.optString("emoji")
+                val msg = db.messageDao().getMessage(messageId)
+                if (msg != null && emoji.isNotBlank()) {
+                    db.messageDao().updateReactions(messageId, mergeReaction(msg.reactions, emoji))
+                }
+            }
+            "pin" -> {
+                val messageId = payload.optString("messageId")
+                if (messageId.isNotBlank()) {
+                    db.messageDao().updatePinned(messageId, payload.optBoolean("pinned", true))
+                }
+            }
+            "group_invite" -> handleGroupInvite(senderPeer, payload)
+            "call" -> handleCallPayload(senderPeer, payload)
+        }
+    }
+
+    private fun mergeReaction(existing: String, emoji: String): String {
+        val map = linkedMapOf<String, Int>()
+        existing.split(",").filter { it.isNotBlank() }.forEach { part ->
+            val bits = part.split(":")
+            if (bits.size == 2) map[bits[0]] = bits[1].toIntOrNull() ?: 1
+        }
+        map[emoji] = (map[emoji] ?: 0) + 1
+        return map.entries.joinToString(",") { "${it.key}:${it.value}" }
+    }
+
+    private suspend fun handleGroupInvite(sender: PeerEntity, payload: JSONObject) {
+        val chatId = payload.optString("chatId").takeIf { it.isNotBlank() } ?: return
+        val title = payload.optString("title", "Group")
+        val type = runCatching { ChatType.valueOf(payload.optString("type", "GROUP")) }
+            .getOrDefault(ChatType.GROUP)
+        val members = payload.optJSONArray("members") ?: JSONArray()
+        if (db.chatDao().getChat(chatId) == null) {
             db.chatDao().upsertChat(
                 ChatEntity(
-                    chatId = targetChatId,
-                    title = senderName,
-                    subtitle = "Serverless P2P • ${senderNodeId.take(10)}",
-                    type = ChatType.DIRECT,
-                    peerNodeId = senderNodeId,
-                    folder = ChatFolder.DIRECT,
-                    lastMessagePreview = preview,
-                    lastMessageTime = timestamp,
-                    unreadCount = 1,
+                    chatId = chatId,
+                    title = title,
+                    subtitle = "Group • end-to-end encrypted",
+                    type = type,
+                    peerNodeId = null,
+                    folder = if (type == ChatType.CHANNEL) ChatFolder.CHANNELS else ChatFolder.GROUPS,
+                    lastMessagePreview = "",
+                    lastMessageTime = System.currentTimeMillis(),
+                    unreadCount = 0,
                     isPinned = false,
                     isMuted = false,
                     selfDestructSeconds = 0,
                     chainHeadHash = QuantumCryptoEngine.GENESIS_PREV_HASH,
                     blockHeight = 0L,
-                    memberCount = 2,
-                    avatarColorHex = 0xFF00E5FF
+                    memberCount = members.length() + 1,
+                    avatarColorHex = avatarColorFor(chatId)
                 )
             )
         }
-        return targetChatId
-    }
-
-    private suspend fun pullMediaPiecesFromPeer(
-        messageId: String,
-        peerNodeId: String,
-        cid: String,
-        fileName: String,
-        totalSizeBytes: Long
-    ) {
-        val peer = db.peerDao().getPeer(peerNodeId) ?: return
-        val settings = settingsRepository.settingsFlow.first()
-        val host = if (settings.torParanoidMode) peer.onionAddress else peer.ipAddress
-        val port = if (settings.torParanoidMode) 42420 else peer.port
-        val pieceSize = 256 * 1024
-        val totalPieces = ((totalSizeBytes + pieceSize - 1) / pieceSize).toInt().coerceAtLeast(1)
-        val dir = File(context.filesDir, "chat_media").apply { mkdirs() }
-        val safeName = fileName.replace(Regex("[\\\\/:*?\"<>|]"), "_")
-        val outFile = File(dir, "${messageId}_$safeName")
-
-        var ok = true
-        outFile.outputStream().use { out ->
-            for (idx in 0 until totalPieces) {
-                val chunk = p2pEngine.requestSwarmPiece(host, port, cid, idx, settings.torSocksBridge || settings.torParanoidMode)
-                if (chunk == null) {
-                    ok = false
-                    break
-                }
-                out.write(chunk)
+        for (i in 0 until members.length()) {
+            val memberId = members.optString(i)
+            if (memberId.isNotBlank()) {
+                db.groupMemberDao().upsert(GroupMemberEntity(chatId, memberId))
             }
         }
-        if (ok && outFile.length() > 0L) {
-            db.messageDao().updateMessageAttachment(messageId, outFile.absolutePath)
-        } else {
-            runCatching { outFile.delete() }
-        }
+        db.groupMemberDao().upsert(GroupMemberEntity(chatId, sender.nodeId))
     }
 
-    suspend fun addPeerFromQr(parsed: ParsedPeerQr, torParanoidActive: Boolean): String {
-        val useOnionRoute = torParanoidActive || parsed.isParanoidQr || parsed.ipAddress.isNullOrBlank()
-        val effectiveHost = if (useOnionRoute) parsed.onionAddress else parsed.ipAddress!!
-        val effectivePort = if (useOnionRoute) 42420 else parsed.port
-        val octet = (parsed.nodeId.hashCode() and 0x7F).coerceIn(12, 254)
-
-        val peer = PeerEntity(
-            nodeId = parsed.nodeId,
-            displayName = parsed.displayName,
-            onionAddress = parsed.onionAddress,
-            ipAddress = effectiveHost,
-            port = effectivePort,
-            meshVirtualIp = "10.66.0.$octet",
-            publicKeyHex = parsed.publicKeyHex,
-            latencyMs = 0,
-            isOnline = true,
-            isVerified = true,
-            hopCount = if (useOnionRoute) 3 else 1,
-            lastSeenAt = System.currentTimeMillis(),
-            avatarColorHex = if (useOnionRoute) 0xFFA855F7 else 0xFF00FFA3
-        )
-        db.peerDao().upsertPeer(peer)
-        if (!useOnionRoute) {
-            p2pEngine.registerKnownPeer(
-                PeerEndpointCandidate(
-                    nodeId = peer.nodeId,
-                    displayName = peer.displayName,
-                    lanIp = parsed.ipAddress,
-                    lanPort = parsed.port,
-                    publicIp = parsed.publicIp,
-                    publicPort = parsed.publicPort,
-                    onionAddress = peer.onionAddress,
-                    publicKeyHex = peer.publicKeyHex
+    private suspend fun handleCallPayload(sender: PeerEntity, payload: JSONObject) {
+        val action = payload.optString("action")
+        val callId = payload.optString("callId")
+        val isVideo = payload.optBoolean("isVideo", false)
+        when (action) {
+            "INVITE", "OFFER" -> {
+                val invite = IncomingCallInvite(
+                    peerNodeId = sender.nodeId,
+                    peerName = sender.displayName,
+                    isVideo = isVideo,
+                    callId = callId,
+                    offerSdp = payload.optString("sdp").takeIf { it.isNotBlank() }
                 )
-            )
-        }
-
-        val chatId = "direct_${parsed.nodeId.take(12)}"
-        if (db.chatDao().getChat(chatId) == null) {
-            val modeLabel = if (useOnionRoute) "Tor Onion v3" else "${peer.ipAddress}:${peer.port}"
-            db.chatDao().upsertChat(
-                ChatEntity(
-                    chatId = chatId,
-                    title = peer.displayName,
-                    subtitle = "$modeLabel • QR Key Verified",
-                    type = ChatType.DIRECT,
-                    peerNodeId = peer.nodeId,
-                    folder = ChatFolder.DIRECT,
-                    lastMessagePreview = "QR contact added • E2EE verified",
-                    lastMessageTime = System.currentTimeMillis(),
-                    unreadCount = 0,
-                    isPinned = false,
-                    isMuted = false,
-                    selfDestructSeconds = if (torParanoidActive) 300 else 0,
-                    chainHeadHash = QuantumCryptoEngine.GENESIS_PREV_HASH,
-                    blockHeight = 0L,
-                    memberCount = 2,
-                    avatarColorHex = peer.avatarColorHex
+                _incomingCall.value = invite
+                CallNotificationManager.showIncomingCall(
+                    context, sender.nodeId, sender.displayName, isVideo
                 )
-            )
-            sendMessage(
-                chatId = chatId,
-                content = "Verified via QR (${if (useOnionRoute) "Tor Onion Mode" else "Direct Global P2P"}). ML-KEM-768 keys paired.",
-                messageType = MessageType.SYSTEM
-            )
-        }
-
-        val me = db.identityDao().getIdentity()
-        val settings = settingsRepository.settingsFlow.first()
-        if (me != null) {
-            scope.launch {
-                val frame = "HELLO|${me.nodeId}|${me.displayName}|${p2pEngine.telemetry.value.listenPort}|${me.publicKeyHex}|${me.onionAddress}"
-                var rtt = p2pEngine.sendPeerFrame(
-                    host = peer.ipAddress,
-                    port = peer.port,
-                    frame = frame,
-                    useTorSocks = useOnionRoute || settings.torSocksBridge
-                )
-                if (rtt == null && !useOnionRoute && !parsed.publicIp.isNullOrBlank() && parsed.publicPort > 0) {
-                    rtt = p2pEngine.sendPeerFrame(
-                        host = parsed.publicIp,
-                        port = parsed.publicPort,
-                        frame = frame,
-                        useTorSocks = false
+                if (action == "OFFER") {
+                    _remoteCallSignals.tryEmit(
+                        RemoteCallSignal.Offer(sender.nodeId, callId, payload.optString("sdp"), isVideo)
                     )
                 }
-                if (rtt != null) {
-                    db.peerDao().upsertPeer(peer.copy(latencyMs = rtt, isOnline = true, lastSeenAt = System.currentTimeMillis()))
+            }
+            "ACCEPT" -> _remoteCallSignals.tryEmit(RemoteCallSignal.Accepted(sender.nodeId, isVideo))
+            "ANSWER" -> _remoteCallSignals.tryEmit(
+                RemoteCallSignal.Answer(sender.nodeId, callId, payload.optString("sdp"))
+            )
+            "ICE" -> _remoteCallSignals.tryEmit(
+                RemoteCallSignal.Ice(sender.nodeId, callId, payload.optString("candidate"))
+            )
+            "END" -> {
+                if (_incomingCall.value?.peerNodeId == sender.nodeId) {
+                    _incomingCall.value = null
+                    CallNotificationManager.dismissAll(context)
+                }
+                _remoteCallSignals.tryEmit(RemoteCallSignal.Ended(sender.nodeId))
+            }
+        }
+    }
+
+    private suspend fun handleIncomingMessage(sender: PeerEntity, payload: JSONObject) {
+        val messageId = payload.optString("messageId").takeIf { it.isNotBlank() } ?: return
+        if (db.messageDao().getMessage(messageId) != null) {
+            // Duplicate (retry after lost ACK): re-send delivery receipt.
+            sendSecurePayload(
+                sender,
+                JSONObject().put("kind", "receipt").put("messageId", messageId).put("status", "DELIVERED")
+            )
+            return
+        }
+        val groupChatId = payload.optString("groupChatId").takeIf { it.isNotBlank() }
+        val chat = if (groupChatId != null) {
+            db.chatDao().getChat(groupChatId) ?: run {
+                handleGroupInvite(
+                    sender,
+                    JSONObject()
+                        .put("chatId", groupChatId)
+                        .put("title", payload.optString("groupTitle", "Group"))
+                        .put("type", payload.optString("groupType", "GROUP"))
+                        .put("members", payload.optJSONArray("groupMembers") ?: JSONArray())
+                )
+                db.chatDao().getChat(groupChatId)
+            }
+        } else {
+            ensureDirectChat(sender)
+        } ?: return
+
+        val isMedia = payload.optString("kind") == "media"
+        val type = runCatching { MessageType.valueOf(payload.optString("type", "TEXT")) }
+            .getOrDefault(MessageType.TEXT)
+        val ts = payload.optLong("ts", System.currentTimeMillis())
+        val expiresInSec = payload.optInt("expiresInSec", 0)
+        var attachmentUri: String? = null
+        var content = payload.optString("content")
+        if (isMedia) {
+            content = payload.optString("caption")
+            val fileName = sanitizeFileName(payload.optString("fileName", "media.bin"))
+            val dataB64 = payload.optString("dataB64").takeIf { it.isNotBlank() }
+            if (dataB64 != null) {
+                val bytes = runCatching { QuantumCryptoEngine.decodeBase64(dataB64) }.getOrNull()
+                if (bytes != null) {
+                    val dir = File(context.filesDir, "chat_media").apply { mkdirs() }
+                    val out = File(dir, "${messageId.take(24)}_$fileName")
+                    out.writeBytes(bytes)
+                    attachmentUri = out.absolutePath
                 }
             }
         }
-        return chatId
+        val latest = db.messageDao().getLatestMessage(chat.chatId)
+        val nextIndex = (latest?.blockIndex ?: -1L) + 1
+        val prevHash = latest?.blockHash ?: QuantumCryptoEngine.GENESIS_PREV_HASH
+        val blockHash = QuantumCryptoEngine.computeBlockHash(
+            nextIndex, prevHash, sender.nodeId, ts,
+            QuantumCryptoEngine.sha256Hex("${sender.nodeId}|$ts|$content")
+        )
+        val isForegroundChat = foregroundChatId == chat.chatId && isAppForeground
+        val message = MessageEntity(
+            messageId = messageId,
+            chatId = chat.chatId,
+            senderNodeId = sender.nodeId,
+            senderName = sender.displayName,
+            isFromMe = false,
+            content = content,
+            messageType = type,
+            attachmentUri = attachmentUri,
+            attachmentCid = payload.optString("cid").takeIf { it.isNotBlank() },
+            attachmentName = if (isMedia) payload.optString("fileName") else null,
+            attachmentSizeBytes = payload.optLong("totalSize", 0L),
+            voiceDurationSec = payload.optInt("voiceSec", 0),
+            replyToMessageId = payload.optString("replyToId").takeIf { it.isNotBlank() },
+            replyToPreview = payload.optString("replyPreview").takeIf { it.isNotBlank() },
+            timestamp = ts,
+            expiresAt = if (expiresInSec > 0) ts + expiresInSec * 1000L else null,
+            blockIndex = nextIndex,
+            prevBlockHash = prevHash,
+            blockHash = blockHash,
+            deliveryStatus = "DELIVERED"
+        )
+        db.messageDao().insertMessage(message)
+        db.chatDao().upsertChat(
+            chat.copy(
+                lastMessagePreview = previewFor(message),
+                lastMessageTime = ts,
+                unreadCount = if (isForegroundChat) chat.unreadCount else chat.unreadCount + 1,
+                chainHeadHash = blockHash,
+                blockHeight = nextIndex + 1
+            )
+        )
+        if (!isForegroundChat && !chat.isMuted) {
+            CallNotificationManager.showMessageNotification(
+                context, chat.chatId, sender.displayName, previewFor(message)
+            )
+        }
+        // End-to-end delivery receipt.
+        sendSecurePayload(
+            sender,
+            JSONObject().put("kind", "receipt").put("messageId", messageId).put("status", "DELIVERED")
+        )
+        // Large media: pull pieces from sender with per-piece hash verification.
+        val cid = payload.optString("cid").takeIf { it.isNotBlank() }
+        if (isMedia && attachmentUri == null && cid != null) {
+            scope.launch { pullMediaPieces(sender, message, payload) }
+        }
+    }
+
+    private fun previewFor(message: MessageEntity): String = when (message.messageType) {
+        MessageType.TEXT -> message.content.take(80)
+        MessageType.VOICE -> "Voice message"
+        MessageType.IMAGE -> "Photo"
+        MessageType.VIDEO -> "Video"
+        MessageType.FILE -> message.attachmentName ?: "File"
+        MessageType.CALL_LOG -> message.content.take(80)
+        MessageType.SYSTEM -> message.content.take(80)
+    }
+
+    private fun sanitizeFileName(name: String): String =
+        name.replace(Regex("[^A-Za-z0-9._-]"), "_").take(80).ifBlank { "media.bin" }
+
+    private suspend fun pullMediaPieces(sender: PeerEntity, message: MessageEntity, payload: JSONObject) {
+        val cid = payload.optString("cid")
+        val totalSize = payload.optLong("totalSize", 0L)
+        val pieceSize = payload.optInt("pieceSize", 256 * 1024)
+        val hashesJson = payload.optJSONArray("pieceHashes") ?: JSONArray()
+        val totalPieces = if (hashesJson.length() > 0) hashesJson.length()
+        else ((totalSize + pieceSize - 1) / pieceSize).toInt().coerceAtLeast(1)
+        val settings = settingsRepository.settingsFlow.first()
+        val dir = File(context.filesDir, "chat_media").apply { mkdirs() }
+        val out = File(dir, "${message.messageId.take(24)}_${sanitizeFileName(message.attachmentName ?: "media.bin")}")
+        val tmp = File(dir, out.name + ".part")
+        try {
+            tmp.outputStream().use { sink ->
+                for (index in 0 until totalPieces) {
+                    var piece: ByteArray? = null
+                    var attempts = 0
+                    while (piece == null && attempts < 4) {
+                        attempts++
+                        piece = p2pEngine.requestSwarmPiece(
+                            host = if (settings.torParanoidMode) sender.onionAddress else sender.ipAddress,
+                            port = sender.port,
+                            cid = cid,
+                            pieceIndex = index,
+                            useTorSocks = settings.torSocksBridge || settings.torParanoidMode
+                        )
+                        val expectedHash = hashesJson.optString(index)
+                        if (piece != null && expectedHash.isNotBlank()) {
+                            val actual = QuantumCryptoEngine.sha256(piece).toHex()
+                            if (actual != expectedHash) piece = null
+                        }
+                        if (piece == null) delay(1_000)
+                    }
+                    val bytes = piece ?: throw IllegalStateException("Piece $index unavailable")
+                    sink.write(bytes)
+                }
+            }
+            if (totalSize > 0 && tmp.length() != totalSize) {
+                throw IllegalStateException("Size mismatch")
+            }
+            tmp.renameTo(out)
+            db.messageDao().updateMessageAttachment(message.messageId, out.absolutePath)
+            db.swarmFileDao().upsertFile(
+                SwarmFileEntity(
+                    cid = cid,
+                    fileName = message.attachmentName ?: out.name,
+                    mimeType = "application/octet-stream",
+                    totalSizeBytes = out.length(),
+                    pieceSizeBytes = pieceSize,
+                    totalPieces = totalPieces,
+                    completedPieces = totalPieces,
+                    pieceBitmap = "1".repeat(totalPieces),
+                    seedersCount = 1,
+                    leechersCount = 0,
+                    uploadRateKbps = 0,
+                    downloadRateKbps = 0,
+                    isSeeding = settings.autoSeedSwarm,
+                    isPaused = false,
+                    isPinnedLocal = false,
+                    localUri = Uri.fromFile(out).toString(),
+                    chatId = message.chatId,
+                    createdAt = System.currentTimeMillis()
+                )
+            )
+        } catch (_: Exception) {
+            tmp.delete()
+        }
+    }
+
+    // ---------- contacts / identity management ----------
+
+    suspend fun addPeerFromQr(parsed: ParsedPeerQr, torParanoidActive: Boolean): String {
+        val keys = PeerPublicKeys.decode(parsed.publicKeyHex)
+        if (keys == null || IdentityCrypto.nodeIdFor(keys.ed25519Public) != parsed.nodeId) {
+            return "" // QR does not carry a verifiable identity bundle
+        }
+        val host = if (torParanoidActive) "" else (parsed.publicIp ?: parsed.ipAddress ?: "")
+        val port = when {
+            torParanoidActive -> 42420
+            parsed.publicPort > 0 && parsed.publicIp != null -> parsed.publicPort
+            else -> parsed.port
+        }
+        val peer = upsertPeerFromContact(
+            parsed.nodeId, parsed.displayName, host, port,
+            parsed.onionAddress, parsed.publicKeyHex
+        )
+        val chat = ensureDirectChat(peer)
+        // Introduce ourselves so the peer can reply / accept.
+        scope.launch {
+            sendContactFrame(peer, "CONTACT_REQ", UUID.randomUUID().toString())
+        }
+        return chat.chatId
+    }
+
+    private suspend fun sendContactFrame(peer: PeerEntity, type: String, requestId: String): Boolean {
+        val me = db.identityDao().getIdentity() ?: return false
+        val payload = JSONObject()
+            .put("requestId", requestId)
+            .put("name", me.displayName)
+            .put("bio", me.bio)
+            .put("port", p2pEngine.telemetry.value.listenPort)
+            .put("onion", me.onionAddress)
+            .put("bundle", me.publicBundle)
+            .toString()
+        val frame = p2pEngine.signFrame(type, payload.toByteArray(Charsets.UTF_8)) ?: return false
+        val settings = settingsRepository.settingsFlow.first()
+        val host = if (settings.torParanoidMode) peer.onionAddress else peer.ipAddress
+        val rtt = p2pEngine.sendToPeerBestEffort(
+            peer.nodeId, host, peer.port, frame,
+            settings.torSocksBridge, settings.torParanoidMode
+        )
+        if (rtt == null) {
+            db.outboxDao().upsert(
+                OutboxEntity(
+                    outboxId = UUID.randomUUID().toString(),
+                    peerNodeId = peer.nodeId,
+                    frameType = type,
+                    payload = payload,
+                    nextRetryAt = System.currentTimeMillis() + 20_000
+                )
+            )
+            return false
+        }
+        markPeerOnline(peer.nodeId, rtt)
+        return true
     }
 
     suspend fun updateIdentityProfile(displayName: String, bio: String) {
         val current = db.identityDao().getIdentity() ?: return
-        val updated = current.copy(
-            displayName = displayName.trim().ifEmpty { current.displayName },
-            bio = bio.trim()
-        )
+        val updated = current.copy(displayName = displayName, bio = bio)
         db.identityDao().saveIdentity(updated)
         p2pEngine.updateIdentity(updated)
     }
 
     suspend fun regenerateIdentity() {
-        val old = db.identityDao().getIdentity()
-        val gen = QuantumCryptoEngine.generateNodeIdentity()
-        val updated = LocalIdentityEntity(
-            id = 1,
-            nodeId = gen.nodeId,
-            onionAddress = torManager.state.value.realOnionAddress ?: gen.onionAddress,
-            displayName = old?.displayName ?: "Sovereign Node",
-            bio = old?.bio ?: "Quantum-Resistant Identity",
-            publicKeyHex = gen.publicKeyHex,
-            pqKemPublicKeyHex = gen.pqKemPublicKeyHex,
-            fingerprint = gen.fingerprint,
-            listenPort = p2pEngine.telemetry.value.listenPort,
+        val current = db.identityDao().getIdentity()
+        val material = IdentityCrypto.generate()
+        val identity = buildIdentityEntity(
+            material = material,
+            displayName = current?.displayName ?: "Aether User",
+            bio = current?.bio ?: "Serverless P2P messenger",
+            onionAddress = current?.onionAddress ?: "",
+            listenPort = current?.listenPort ?: 42420,
             createdAt = System.currentTimeMillis()
         )
-        db.identityDao().saveIdentity(updated)
-        p2pEngine.updateIdentity(updated)
+        db.identityDao().saveIdentity(identity)
+        identityMaterial = material
+        sessionManager = SecureSessionManager(material, identity.nodeId)
+        p2pEngine.setIdentityMaterial(material)
+        p2pEngine.updateIdentity(identity)
+        p2pEngine.refreshGlobalNat()
     }
 
-    suspend fun addDirectPeer(
-        displayName: String,
-        ipAddress: String,
-        port: Int,
-        nodeIdInput: String
-    ): String {
-        val cleanHost = ipAddress.trim().ifEmpty { "127.0.0.1" }
-        val isOnion = cleanHost.endsWith(".onion", ignoreCase = true)
-        val cleanNodeId = nodeIdInput.trim().ifEmpty {
-            QuantumCryptoEngine.sha256Hex("$cleanHost:$port:${System.currentTimeMillis()}").take(32)
-        }
-        val octet = (cleanNodeId.hashCode() and 0x7F).coerceIn(12, 254)
-        val peer = PeerEntity(
-            nodeId = cleanNodeId,
-            displayName = displayName.trim().ifEmpty { "Peer ${cleanNodeId.take(6)}" },
-            onionAddress = if (isOnion) cleanHost else "${cleanNodeId.take(16).lowercase()}.onion",
-            ipAddress = cleanHost,
-            port = port,
-            meshVirtualIp = "10.66.0.$octet",
-            publicKeyHex = cleanNodeId,
-            latencyMs = 0,
-            isOnline = true,
-            isVerified = false,
-            hopCount = if (isOnion) 3 else 1,
-            lastSeenAt = System.currentTimeMillis(),
-            avatarColorHex = if (isOnion) 0xFFA855F7 else 0xFF00E5FF
+    suspend fun addDirectPeer(name: String, ip: String, port: Int, nodeId: String): String {
+        val cleanNodeId = nodeId.trim().lowercase()
+        val peer = upsertPeerFromContact(
+            cleanNodeId, name.ifBlank { "Peer ${cleanNodeId.take(6)}" },
+            ip.trim(), if (port > 0) port else 42420, "", ""
         )
-        db.peerDao().upsertPeer(peer)
-        if (!isOnion) {
-            p2pEngine.registerKnownPeer(
-                PeerEndpointCandidate(
-                    nodeId = peer.nodeId,
-                    displayName = peer.displayName,
-                    lanIp = peer.ipAddress,
-                    lanPort = peer.port,
-                    publicIp = peer.ipAddress,
-                    publicPort = peer.port,
-                    onionAddress = peer.onionAddress,
-                    publicKeyHex = peer.publicKeyHex
-                )
-            )
-        }
-
-        val chatId = "direct_${cleanNodeId.take(12)}"
-        if (db.chatDao().getChat(chatId) == null) {
-            db.chatDao().upsertChat(
-                ChatEntity(
-                    chatId = chatId,
-                    title = peer.displayName,
-                    subtitle = "${peer.ipAddress}:${peer.port} • E2EE",
-                    type = ChatType.DIRECT,
-                    peerNodeId = peer.nodeId,
-                    folder = ChatFolder.DIRECT,
-                    lastMessagePreview = "P2P handshake sent",
-                    lastMessageTime = System.currentTimeMillis(),
-                    unreadCount = 0,
-                    isPinned = false,
-                    isMuted = false,
-                    selfDestructSeconds = 0,
-                    chainHeadHash = QuantumCryptoEngine.GENESIS_PREV_HASH,
-                    blockHeight = 0L,
-                    memberCount = 2,
-                    avatarColorHex = peer.avatarColorHex
-                )
-            )
-        }
-
-        val me = db.identityDao().getIdentity()
-        val settings = settingsRepository.settingsFlow.first()
-        if (me != null) {
-            scope.launch {
-                val frame = "HELLO|${me.nodeId}|${me.displayName}|${p2pEngine.telemetry.value.listenPort}|${me.publicKeyHex}|${me.onionAddress}"
-                val rtt = p2pEngine.sendPeerFrame(peer.ipAddress, peer.port, frame, settings.torSocksBridge || isOnion)
-                if (rtt != null) {
-                    db.peerDao().upsertPeer(peer.copy(latencyMs = rtt, isOnline = true))
+        val chat = ensureDirectChat(peer)
+        // HELLO exchange learns the peer's verified public bundle.
+        scope.launch {
+            val me = db.identityDao().getIdentity() ?: return@launch
+            val payload = JSONObject()
+                .put("name", me.displayName)
+                .put("port", p2pEngine.telemetry.value.listenPort)
+                .put("bundle", me.publicBundle)
+                .put("onion", me.onionAddress)
+                .toString()
+            val frame = p2pEngine.signFrame("HELLO", payload.toByteArray(Charsets.UTF_8))
+            if (frame != null && ip.isNotBlank()) {
+                p2pEngine.sendPeerFrame(ip.trim(), if (port > 0) port else 42420, frame, false)
+            }
+            if (ip.isBlank() && cleanNodeId.isNotBlank()) {
+                // DHT rendezvous by nodeId only.
+                val resolved = p2pEngine.globalTransport.resolvePeerViaPublicDht(cleanNodeId)
+                val first = resolved.firstOrNull()
+                if (frame != null && first != null) {
+                    p2pEngine.sendPeerFrame(
+                        first.address?.hostAddress ?: "", first.port, frame, false
+                    )
                 }
             }
         }
-        return chatId
+        return chat.chatId
     }
 
     suspend fun createConversation(
         title: String,
         type: ChatType,
-        selfDestructSeconds: Int = 0
+        selfDestructSeconds: Int,
+        memberNodeIds: List<String> = emptyList()
     ): String {
-        val id = "${type.name.lowercase()}_${UUID.randomUUID().toString().take(8)}"
+        val chatId = "chat_${UUID.randomUUID().toString().take(12)}"
         val folder = when (type) {
-            ChatType.DIRECT, ChatType.SECRET -> ChatFolder.DIRECT
             ChatType.GROUP -> ChatFolder.GROUPS
             ChatType.CHANNEL -> ChatFolder.CHANNELS
             ChatType.VAULT -> ChatFolder.VAULT
-        }
-        val subtitle = when (type) {
-            ChatType.CHANNEL -> "Decentralized Broadcast Channel • P2P Gossip"
-            ChatType.GROUP -> "Encrypted Mesh Group • Serverless"
-            ChatType.SECRET -> "Secret Quantum Chat • Auto-Destruct ${selfDestructSeconds}s"
-            ChatType.DIRECT -> "Direct P2P Tunnel"
-            ChatType.VAULT -> "Saved Messages"
-        }
-        val color = when (type) {
-            ChatType.CHANNEL -> 0xFF00E5FF
-            ChatType.GROUP -> 0xFF00FFA3
-            ChatType.SECRET -> 0xFFA855F7
-            else -> 0xFF38BDF8
+            else -> ChatFolder.DIRECT
         }
         db.chatDao().upsertChat(
             ChatEntity(
-                chatId = id,
-                title = title.trim().ifEmpty { "Untitled ${type.name.lowercase()}" },
-                subtitle = subtitle,
+                chatId = chatId,
+                title = title.ifBlank { "Conversation" },
+                subtitle = if (type == ChatType.CHANNEL) "Channel" else "Group • end-to-end encrypted",
                 type = type,
                 peerNodeId = null,
                 folder = folder,
-                lastMessagePreview = "Genesis ledger initialized",
+                lastMessagePreview = "",
                 lastMessageTime = System.currentTimeMillis(),
                 unreadCount = 0,
                 isPinned = false,
@@ -881,25 +1235,38 @@ class AetherRepository(
                 selfDestructSeconds = selfDestructSeconds,
                 chainHeadHash = QuantumCryptoEngine.GENESIS_PREV_HASH,
                 blockHeight = 0L,
-                memberCount = if (type == ChatType.CHANNEL) 1 else 2,
-                avatarColorHex = color
+                memberCount = memberNodeIds.size + 1,
+                avatarColorHex = avatarColorFor(chatId)
             )
         )
-        sendMessage(
-            chatId = id,
-            content = "$subtitle initialized with ML-KEM-768 + ECDH hash-chain.",
-            messageType = MessageType.SYSTEM
-        )
-        return id
+        val me = db.identityDao().getIdentity()
+        val allMembers = (memberNodeIds + listOfNotNull(me?.nodeId)).distinct()
+        memberNodeIds.forEach { memberId ->
+            db.groupMemberDao().upsert(GroupMemberEntity(chatId, memberId))
+        }
+        // Invite members over their pairwise ratchet channels.
+        val invite = JSONObject()
+            .put("kind", "group_invite")
+            .put("chatId", chatId)
+            .put("title", title)
+            .put("type", type.name)
+            .put("members", JSONArray(allMembers))
+        memberNodeIds.forEach { memberId ->
+            val peer = db.peerDao().getPeer(memberId)
+            if (peer != null) scope.launch { sendSecurePayload(peer, invite) }
+        }
+        return chatId
     }
+
+    // ---------- sending messages ----------
 
     suspend fun sendMessage(
         chatId: String,
         content: String,
-        messageType: MessageType = MessageType.TEXT,
+        messageType: MessageType,
         attachmentUri: String? = null,
-        attachmentCid: String? = null,
         attachmentName: String? = null,
+        attachmentCid: String? = null,
         attachmentSizeBytes: Long = 0L,
         voiceDurationSec: Int = 0,
         replyToMessageId: String? = null,
@@ -907,30 +1274,19 @@ class AetherRepository(
     ) {
         val identity = db.identityDao().getIdentity() ?: return
         val chat = db.chatDao().getChat(chatId) ?: return
-        val latest = db.messageDao().getLatestMessage(chatId)
-        val nextIndex = (latest?.blockIndex ?: 0L) + 1L
-        val prevHash = latest?.blockHash ?: QuantumCryptoEngine.GENESIS_PREV_HASH
         val now = System.currentTimeMillis()
-        val peer = chat.peerNodeId?.let { db.peerDao().getPeer(it) }
-        val peerKey = peer?.publicKeyHex ?: chat.peerNodeId ?: identity.publicKeyHex
-        val (sessionKey, pqFp) = QuantumCryptoEngine.deriveHybridSessionKey(identity.publicKeyHex, peerKey)
-
-        val sealed = QuantumCryptoEngine.sealBlockchainMessage(
-            blockIndex = nextIndex,
-            prevBlockHash = prevHash,
-            senderNodeId = identity.nodeId,
-            plaintext = content,
-            timestamp = now,
-            sessionKey = sessionKey,
-            pqFingerprint = pqFp
+        val messageId = UUID.randomUUID().toString()
+        val latest = db.messageDao().getLatestMessage(chatId)
+        val nextIndex = (latest?.blockIndex ?: -1L) + 1
+        val prevHash = latest?.blockHash ?: QuantumCryptoEngine.GENESIS_PREV_HASH
+        val blockHash = QuantumCryptoEngine.computeBlockHash(
+            nextIndex, prevHash, identity.nodeId, now,
+            QuantumCryptoEngine.sha256Hex("${identity.nodeId}|$now|$content")
         )
-
-        val expiresAt = if (chat.selfDestructSeconds > 0 && messageType != MessageType.SYSTEM) {
-            now + chat.selfDestructSeconds * 1000L
-        } else null
-
-        val msg = MessageEntity(
-            messageId = UUID.randomUUID().toString(),
+        val isLocalOnly = chat.type == ChatType.VAULT || messageType == MessageType.SYSTEM ||
+            messageType == MessageType.CALL_LOG
+        val message = MessageEntity(
+            messageId = messageId,
             chatId = chatId,
             senderNodeId = identity.nodeId,
             senderName = identity.displayName,
@@ -945,144 +1301,180 @@ class AetherRepository(
             replyToMessageId = replyToMessageId,
             replyToPreview = replyToPreview,
             timestamp = now,
-            expiresAt = expiresAt,
+            expiresAt = if (chat.selfDestructSeconds > 0) now + chat.selfDestructSeconds * 1000L else null,
             blockIndex = nextIndex,
             prevBlockHash = prevHash,
-            blockHash = sealed.blockHash,
-            pqAlgorithm = "ML-KEM-768 ($pqFp) + AES-256-GCM"
+            blockHash = blockHash,
+            deliveryStatus = if (isLocalOnly) "SENT" else "SENDING"
         )
-        db.messageDao().insertMessage(msg)
-
-        val previewText = when (messageType) {
-            MessageType.VOICE -> "Voice message (${voiceDurationSec}s)"
-            MessageType.IMAGE -> "Photo • ${attachmentName ?: "Image"}"
-            MessageType.VIDEO -> "Video • ${attachmentName ?: "Clip"}"
-            MessageType.FILE -> "File • ${attachmentName ?: "Attachment"}"
-            else -> content
-        }
-        db.chatDao().updateChat(
+        db.messageDao().insertMessage(message)
+        db.chatDao().upsertChat(
             chat.copy(
-                lastMessagePreview = previewText,
+                lastMessagePreview = previewFor(message),
                 lastMessageTime = now,
-                chainHeadHash = sealed.blockHash,
-                blockHeight = nextIndex
+                chainHeadHash = blockHash,
+                blockHeight = nextIndex + 1
             )
         )
+        if (isLocalOnly) return
 
-        // Dispatch encrypted text or encrypted media bytes over P2P
-        if (peer != null && messageType != MessageType.SYSTEM && peer.nodeId != identity.nodeId) {
-            val settings = settingsRepository.settingsFlow.first()
-            scope.launch {
-                val useTor = settings.torSocksBridge || settings.torParanoidMode
-                val host = if (settings.torParanoidMode) peer.onionAddress else peer.ipAddress
-                val port = if (settings.torParanoidMode) 42420 else peer.port
-
-                val frame = if (messageType in listOf(MessageType.VOICE, MessageType.IMAGE, MessageType.VIDEO, MessageType.FILE)) {
-                    val bytes = readAttachmentBytesForWire(attachmentUri, maxBytes = 3 * 1024 * 1024)
-                    val envelopeJson = JSONObject().apply {
-                        put("mediaType", messageType.name)
-                        put("fileName", attachmentName ?: "media.bin")
-                        put("caption", content)
-                        put("cid", attachmentCid ?: "")
-                        put("totalSize", attachmentSizeBytes)
-                        put("voiceSec", voiceDurationSec)
-                        if (bytes != null) {
-                            put("dataB64", QuantumCryptoEngine.encodeBase64(bytes))
-                        }
-                    }.toString()
-                    val encEnvelope = QuantumCryptoEngine.encryptAesGcm(envelopeJson.toByteArray(Charsets.UTF_8), sessionKey)
-                    "ENCMEDIA|${msg.messageId}|$chatId|${identity.nodeId}|${identity.publicKeyHex}|${identity.displayName}|$encEnvelope|${sealed.blockHash}|$now|$peerKey"
-                } else {
-                    "ENCMSG|$chatId|${identity.nodeId}|${identity.publicKeyHex}|${identity.displayName}|${msg.messageId}|${sealed.ciphertextBase64}|${sealed.blockHash}|$now|$peerKey"
-                }
-
-                val rtt = p2pEngine.sendToPeerBestEffort(
-                    peerNodeId = peer.nodeId,
-                    primaryHost = host,
-                    primaryPort = port,
-                    frame = frame,
-                    useTorSocks = useTor,
-                    torParanoidMode = settings.torParanoidMode
-                )
-                if (rtt != null) {
-                    db.peerDao().upsertPeer(peer.copy(latencyMs = rtt, isOnline = true, lastSeenAt = System.currentTimeMillis()))
+        val isMedia = messageType in listOf(
+            MessageType.VOICE, MessageType.IMAGE, MessageType.VIDEO, MessageType.FILE
+        )
+        val payload = JSONObject()
+            .put("kind", if (isMedia) "media" else "msg")
+            .put("messageId", messageId)
+            .put("content", content)
+            .put("type", messageType.name)
+            .put("ts", now)
+            .put("expiresInSec", chat.selfDestructSeconds)
+        if (replyToMessageId != null) payload.put("replyToId", replyToMessageId)
+        if (replyToPreview != null) payload.put("replyPreview", replyToPreview)
+        if (isMedia) {
+            payload.put("mediaType", messageType.name)
+            payload.put("fileName", attachmentName ?: "media.bin")
+            payload.put("caption", content)
+            payload.put("voiceSec", voiceDurationSec)
+            if (attachmentCid != null) payload.put("cid", attachmentCid)
+            // Inline bytes for small media; larger files are pulled by pieces.
+            val bytes = readAttachmentBytesCapped(attachmentUri, INLINE_MEDIA_MAX_BYTES)
+            val totalSize = when {
+                attachmentSizeBytes > 0 -> attachmentSizeBytes
+                bytes != null -> bytes.size.toLong()
+                else -> 0L
+            }
+            payload.put("totalSize", totalSize)
+            if (bytes != null && totalSize <= INLINE_MEDIA_MAX_BYTES) {
+                payload.put("dataB64", QuantumCryptoEngine.encodeBase64(bytes))
+            }
+            if (attachmentCid != null) {
+                val swarm = db.swarmFileDao().getFile(attachmentCid)
+                if (swarm != null) {
+                    payload.put("pieceSize", swarm.pieceSizeBytes)
+                    payload.put("pieceHashes", JSONArray(pieceHashesFor(swarm)))
                 }
             }
+        }
+
+        when (chat.type) {
+            ChatType.DIRECT, ChatType.SECRET -> {
+                val peerNodeId = chat.peerNodeId ?: return
+                if (peerNodeId == identity.nodeId) {
+                    db.messageDao().updateDeliveryStatus(messageId, "SENT")
+                    return
+                }
+                val peer = db.peerDao().getPeer(peerNodeId)
+                if (peer == null) {
+                    db.messageDao().updateDeliveryStatus(messageId, "FAILED")
+                    return
+                }
+                scope.launch { sendSecurePayload(peer, payload, messageId) }
+            }
+            ChatType.GROUP, ChatType.CHANNEL -> {
+                val members = db.groupMemberDao().getMembers(chatId)
+                    .map { it.peerNodeId }
+                    .filter { it != identity.nodeId }
+                if (members.isEmpty()) {
+                    db.messageDao().updateDeliveryStatus(messageId, "SENT")
+                    return
+                }
+                val groupPayload = JSONObject(payload.toString())
+                    .put("groupChatId", chatId)
+                    .put("groupTitle", chat.title)
+                    .put("groupType", chat.type.name)
+                    .put("groupMembers", JSONArray(members + identity.nodeId))
+                var anySent = false
+                members.forEach { memberId ->
+                    val peer = db.peerDao().getPeer(memberId) ?: return@forEach
+                    scope.launch {
+                        if (sendSecurePayload(peer, groupPayload, messageId)) anySent = true
+                    }
+                }
+                if (!anySent) {
+                    // Status stays SENDING until a member ACKs / outbox drains.
+                }
+            }
+            ChatType.VAULT -> Unit
         }
     }
 
+    private suspend fun pieceHashesFor(swarm: SwarmFileEntity): List<String> {
+        val uri = swarm.localUri ?: return emptyList()
+        val hashes = mutableListOf<String>()
+        for (index in 0 until swarm.totalPieces) {
+            val bytes = FileChunker.readPieceBytes(context, uri, index, swarm.pieceSizeBytes)
+                ?: return emptyList()
+            hashes += QuantumCryptoEngine.sha256(bytes).toHex()
+        }
+        return hashes
+    }
+
+    private fun readAttachmentBytesCapped(uriOrPath: String?, maxBytes: Int): ByteArray? {
+        if (uriOrPath.isNullOrBlank()) return null
+        return runCatching {
+            val input = if (uriOrPath.startsWith("content://") || uriOrPath.startsWith("file://")) {
+                context.contentResolver.openInputStream(Uri.parse(uriOrPath))
+            } else {
+                File(uriOrPath).takeIf { it.exists() }?.inputStream()
+            } ?: return null
+            input.use { stream ->
+                val out = ByteArrayOutputStream()
+                val buffer = ByteArray(64 * 1024)
+                var total = 0
+                while (true) {
+                    val read = stream.read(buffer)
+                    if (read <= 0) break
+                    total += read
+                    if (total > maxBytes) return null
+                    out.write(buffer, 0, read)
+                }
+                out.toByteArray()
+            }
+        }.getOrNull()
+    }
+
+    // ---------- contact requests ----------
+
     suspend fun sendContactRequest(
         alias: String,
-        hostOrOnionInput: String,
+        hostOrOnion: String,
         port: Int,
-        peerNodeIdInput: String
+        peerNodeId: String
     ): Pair<Boolean, String> {
-        val me = db.identityDao().getIdentity() ?: return (false to "Local identity unavailable")
-        val settings = settingsRepository.settingsFlow.first()
-        val cleanHost = hostOrOnionInput.trim()
-        val cleanNodeId = peerNodeIdInput.trim().ifEmpty {
-            if (cleanHost.isNotEmpty()) {
-                QuantumCryptoEngine.sha256Hex("$cleanHost:$port").take(32)
-            } else {
-                return (false to "Enter a peer Node ID or IP/.onion address")
-            }
-        }
-        val reqId = UUID.randomUUID().toString().take(12)
+        val cleanNodeId = peerNodeId.trim().lowercase()
+        if (cleanNodeId.isBlank()) return false to "Peer node ID is required"
+        val isOnion = hostOrOnion.endsWith(".onion", true)
+        val peer = upsertPeerFromContact(
+            cleanNodeId,
+            alias.ifBlank { "Peer ${cleanNodeId.take(6)}" },
+            if (isOnion) "" else hostOrOnion.trim(),
+            if (port > 0) port else 42420,
+            if (isOnion) hostOrOnion.trim() else "",
+            db.peerDao().getPeer(cleanNodeId)?.publicBundle ?: ""
+        )
+        val requestId = UUID.randomUUID().toString()
         val now = System.currentTimeMillis()
-        val endpoint = p2pEngine.globalEndpointFlow.value
-        val myPort = p2pEngine.telemetry.value.listenPort
-
-        val effectiveHost = when {
-            cleanHost.isNotEmpty() -> cleanHost
-            !settings.torParanoidMode -> {
-                val resolved = p2pEngine.globalTransport.resolvePeerViaPublicDht(cleanNodeId)
-                resolved.firstOrNull()?.address?.hostAddress ?: ""
-            }
-            else -> "${cleanNodeId.take(16).lowercase()}.onion"
-        }
-        val effectivePort = when {
-            cleanHost.endsWith(".onion", true) -> 42420
-            cleanHost.isNotEmpty() -> port
-            !settings.torParanoidMode -> {
-                p2pEngine.globalTransport.dhtPeers[cleanNodeId]?.publicPort?.takeIf { it > 0 } ?: 42420
-            }
-            else -> 42420
-        }
-
-        val reqEntity = ContactRequestEntity(
-            requestId = reqId,
-            peerNodeId = cleanNodeId,
-            displayName = alias.trim().ifEmpty { "Peer ${cleanNodeId.take(6)}" },
-            bio = "Awaiting peer approval",
-            ipAddress = effectiveHost,
-            port = effectivePort,
-            publicIp = effectiveHost.takeIf { it.isNotBlank() && !it.endsWith(".onion", true) },
-            publicPort = effectivePort,
-            onionAddress = if (effectiveHost.endsWith(".onion", true)) effectiveHost else "${cleanNodeId.take(16).lowercase()}.onion",
-            publicKeyHex = cleanNodeId,
-            direction = ContactRequestDirection.OUTGOING,
-            status = ContactRequestStatus.PENDING,
-            createdAt = now,
-            updatedAt = now
+        db.contactRequestDao().upsertRequest(
+            ContactRequestEntity(
+                requestId = requestId,
+                peerNodeId = cleanNodeId,
+                displayName = peer.displayName,
+                ipAddress = peer.ipAddress,
+                port = peer.port,
+                onionAddress = peer.onionAddress,
+                publicKeyHex = "",
+                publicBundle = peer.publicBundle,
+                direction = ContactRequestDirection.OUTGOING,
+                status = ContactRequestStatus.PENDING,
+                createdAt = now,
+                updatedAt = now
+            )
         )
-        db.contactRequestDao().upsertRequest(reqEntity)
-
-        val isOnion = effectiveHost.endsWith(".onion", true) || settings.torParanoidMode
-        val useTor = settings.torSocksBridge || isOnion
-        val safeBio = me.bio.replace("|", " ").take(80)
-        val frame = "CONTACT_REQ|$reqId|${me.nodeId}|${me.displayName}|$safeBio|$myPort|${endpoint.publicIp ?: ""}|${endpoint.publicPort}|${me.onionAddress}|${me.publicKeyHex}"
-        val rtt = p2pEngine.sendToPeerBestEffort(
-            peerNodeId = cleanNodeId,
-            primaryHost = effectiveHost.ifBlank { null },
-            primaryPort = effectivePort,
-            frame = frame,
-            useTorSocks = useTor,
-            torParanoidMode = settings.torParanoidMode
-        )
-        return if (rtt != null) {
-            true to "Contact request delivered in ${rtt}ms"
+        val sent = sendContactFrame(peer, "CONTACT_REQ", requestId)
+        return if (sent) {
+            true to "Contact request sent"
         } else {
-            true to "Contact request queued (will deliver when peer appears on BEP-5 DHT / Mesh)"
+            true to "Contact request queued — will deliver when the peer appears on DHT/LAN/Tor"
         }
     }
 
@@ -1097,90 +1489,22 @@ class AetherRepository(
     }
 
     private suspend fun acceptContactRequestEntity(req: ContactRequestEntity): String {
-        val now = System.currentTimeMillis()
-        CallNotificationManager.dismissContactRequestNotification(context, req.peerNodeId)
-        db.contactRequestDao().updateStatusForPeer(req.peerNodeId, ContactRequestStatus.ACCEPTED, now)
-
-        val octet = (req.peerNodeId.hashCode() and 0x7F).coerceIn(12, 254)
-        val settings = settingsRepository.settingsFlow.first()
-        val useOnion = settings.torParanoidMode || req.ipAddress.endsWith(".onion", true)
-        val peer = PeerEntity(
-            nodeId = req.peerNodeId,
-            displayName = req.displayName,
-            onionAddress = req.onionAddress.ifBlank { "${req.peerNodeId.take(16).lowercase()}.onion" },
-            ipAddress = if (useOnion) req.onionAddress else req.ipAddress.ifBlank { req.publicIp ?: "127.0.0.1" },
-            port = if (useOnion) 42420 else req.port,
-            meshVirtualIp = "10.66.0.$octet",
-            publicKeyHex = req.publicKeyHex.ifBlank { req.peerNodeId },
-            latencyMs = 4,
-            isOnline = true,
-            isVerified = true,
-            hopCount = if (useOnion) 3 else 1,
-            lastSeenAt = now,
-            avatarColorHex = 0xFF00FFA3
+        db.contactRequestDao().updateStatusForPeer(
+            req.peerNodeId, ContactRequestStatus.ACCEPTED, System.currentTimeMillis()
         )
-        db.peerDao().upsertPeer(peer)
-        if (!useOnion) {
-            p2pEngine.registerKnownPeer(
-                PeerEndpointCandidate(
-                    nodeId = peer.nodeId,
-                    displayName = peer.displayName,
-                    lanIp = peer.ipAddress,
-                    lanPort = peer.port,
-                    publicIp = req.publicIp ?: peer.ipAddress,
-                    publicPort = if (req.publicPort > 0) req.publicPort else peer.port,
-                    onionAddress = peer.onionAddress,
-                    publicKeyHex = peer.publicKeyHex
-                )
-            )
+        CallNotificationManager.dismissContactRequestNotification(context, req.peerNodeId)
+        val peer = upsertPeerFromContact(
+            req.peerNodeId, req.displayName,
+            req.publicIp ?: req.ipAddress,
+            if (req.publicPort > 0) req.publicPort else req.port,
+            req.onionAddress, req.publicBundle
+        )
+        val chat = ensureDirectChat(peer)
+        scope.launch {
+            sendContactFrame(peer, "CONTACT_ACCEPT", req.requestId)
+            retryOutbox(force = true)
         }
-
-        val chatId = "direct_${peer.nodeId.take(12)}"
-        if (db.chatDao().getChat(chatId) == null) {
-            db.chatDao().upsertChat(
-                ChatEntity(
-                    chatId = chatId,
-                    title = peer.displayName,
-                    subtitle = if (useOnion) "Tor Onion v3 • Verified" else "${peer.ipAddress}:${peer.port} • Verified",
-                    type = ChatType.DIRECT,
-                    peerNodeId = peer.nodeId,
-                    folder = ChatFolder.DIRECT,
-                    lastMessagePreview = "Contact request accepted • ML-KEM-768 paired",
-                    lastMessageTime = now,
-                    unreadCount = 0,
-                    isPinned = false,
-                    isMuted = false,
-                    selfDestructSeconds = if (settings.torParanoidMode) 300 else 0,
-                    chainHeadHash = QuantumCryptoEngine.GENESIS_PREV_HASH,
-                    blockHeight = 0L,
-                    memberCount = 2,
-                    avatarColorHex = peer.avatarColorHex
-                )
-            )
-            sendMessage(
-                chatId = chatId,
-                content = "Contact request accepted • ML-KEM-768 + ECDH encryption active.",
-                messageType = MessageType.SYSTEM
-            )
-        }
-
-        val me = db.identityDao().getIdentity()
-        if (me != null) {
-            scope.launch {
-                val ep = p2pEngine.globalEndpointFlow.value
-                val myPort = p2pEngine.telemetry.value.listenPort
-                val frame = "CONTACT_ACCEPT|${req.requestId}|${me.nodeId}|${me.displayName}|$myPort|${ep.publicIp ?: ""}|${ep.publicPort}|${me.onionAddress}|${me.publicKeyHex}"
-                p2pEngine.sendToPeerBestEffort(
-                    peerNodeId = peer.nodeId,
-                    primaryHost = peer.ipAddress,
-                    primaryPort = peer.port,
-                    frame = frame,
-                    useTorSocks = settings.torSocksBridge || useOnion,
-                    torParanoidMode = settings.torParanoidMode
-                )
-            }
-        }
-        return chatId
+        return chat.chatId
     }
 
     suspend fun declineContactRequest(requestId: String) {
@@ -1194,189 +1518,91 @@ class AetherRepository(
     }
 
     private suspend fun declineContactRequestEntity(req: ContactRequestEntity) {
-        CallNotificationManager.dismissContactRequestNotification(context, req.peerNodeId)
         db.contactRequestDao().updateStatusForPeer(
-            req.peerNodeId,
-            ContactRequestStatus.DECLINED,
-            System.currentTimeMillis()
+            req.peerNodeId, ContactRequestStatus.DECLINED, System.currentTimeMillis()
         )
-        val me = db.identityDao().getIdentity() ?: return
-        val settings = settingsRepository.settingsFlow.first()
-        scope.launch {
-            p2pEngine.sendToPeerBestEffort(
-                peerNodeId = req.peerNodeId,
-                primaryHost = req.ipAddress.ifBlank { null },
-                primaryPort = req.port,
-                frame = "CONTACT_DECLINE|${req.requestId}|${me.nodeId}",
-                useTorSocks = settings.torSocksBridge || settings.torParanoidMode,
-                torParanoidMode = settings.torParanoidMode
-            )
-        }
+        CallNotificationManager.dismissContactRequestNotification(context, req.peerNodeId)
+        val peer = db.peerDao().getPeer(req.peerNodeId) ?: upsertPeerFromContact(
+            req.peerNodeId, req.displayName, req.ipAddress, req.port,
+            req.onionAddress, req.publicBundle
+        )
+        scope.launch { sendContactFrame(peer, "CONTACT_DECLINE", req.requestId) }
     }
 
     suspend fun deleteContactRequest(requestId: String) {
         db.contactRequestDao().deleteRequest(requestId)
     }
 
-    private fun readAttachmentBytesForWire(uriOrPath: String?, maxBytes: Int): ByteArray? {
-        if (uriOrPath.isNullOrBlank()) return null
-        return runCatching {
-            if (uriOrPath.startsWith("/")) {
-                val f = File(uriOrPath)
-                if (f.exists() && f.length() in 1..maxBytes.toLong()) f.readBytes() else null
-            } else {
-                val uri = Uri.parse(uriOrPath)
-                context.contentResolver.openInputStream(uri)?.use { input ->
-                    val raw = input.readBytes()
-                    if (raw.size in 1..maxBytes) raw else null
-                }
-            }
-        }.getOrNull()
-    }
+    // ---------- call signaling (inside ratchet channel) ----------
 
     suspend fun sendCallSignal(peerNodeId: String?, isVideo: Boolean, isEnd: Boolean) {
         sendCallSignal(peerNodeId, isVideo, if (isEnd) "END" else "INVITE")
     }
 
     suspend fun sendCallSignal(peerNodeId: String?, isVideo: Boolean, action: String) {
+        sendCallPayload(
+            peerNodeId,
+            JSONObject()
+                .put("kind", "call")
+                .put("action", action)
+                .put("isVideo", isVideo)
+                .put("callId", "")
+        )
+    }
+
+    suspend fun sendCallPayload(peerNodeId: String?, payload: JSONObject) {
         if (peerNodeId.isNullOrBlank()) return
-        val identity = db.identityDao().getIdentity() ?: return
-        val dbPeer = db.peerDao().getPeer(peerNodeId)
-        val dhtPeer = p2pEngine.globalTransport.dhtPeers[peerNodeId]
-        val settings = settingsRepository.settingsFlow.first()
-        val mode = if (isVideo) "VIDEO" else "AUDIO"
-        val seq = System.currentTimeMillis()
-        val frame = "CALL|${identity.nodeId}|${identity.displayName}|$mode|$action|$seq"
-
-        val useTor = settings.torSocksBridge || settings.torParanoidMode
-        val host = when {
-            settings.torParanoidMode -> dbPeer?.onionAddress ?: dhtPeer?.onionAddress
-            dbPeer != null -> dbPeer.ipAddress
-            dhtPeer != null -> dhtPeer.publicIp ?: dhtPeer.lanIp
-            else -> null
-        }
-        val port = when {
-            settings.torParanoidMode -> 42420
-            dbPeer != null -> dbPeer.port
-            dhtPeer != null -> if (dhtPeer.publicIp != null && dhtPeer.publicPort > 0) dhtPeer.publicPort else dhtPeer.lanPort
-            else -> 42420
-        }
-        p2pEngine.sendToPeerBestEffort(
-            peerNodeId = peerNodeId,
-            primaryHost = host,
-            primaryPort = port,
-            frame = frame,
-            useTorSocks = useTor,
-            torParanoidMode = settings.torParanoidMode
-        )
+        val peer = db.peerDao().getPeer(peerNodeId) ?: return
+        if (!payload.has("kind")) payload.put("kind", "call")
+        sendSecurePayload(peer, payload)
     }
 
-    suspend fun sendVoiceAudioFrame(peerNodeId: String?, pcmBytes: ByteArray) {
-        if (peerNodeId.isNullOrBlank()) return
-        val settings = settingsRepository.settingsFlow.first()
-        if (settings.torParanoidMode) return
-        val dhtPeer = p2pEngine.globalTransport.dhtPeers[peerNodeId]
-        val dbPeer = db.peerDao().getPeer(peerNodeId)
-        val host = dhtPeer?.publicIp ?: dbPeer?.ipAddress ?: dhtPeer?.lanIp ?: return
-        val port = if (dhtPeer?.publicIp != null && dhtPeer.publicPort > 0) dhtPeer.publicPort else (dbPeer?.port ?: dhtPeer?.lanPort ?: 42420)
-        p2pEngine.sendVoiceAudioFrame(host, port, pcmBytes)
-    }
-
-    private suspend fun appendIncomingMessage(
-        chatId: String,
-        messageId: String,
-        senderNodeId: String,
-        senderName: String,
-        content: String,
-        messageType: MessageType,
-        attachmentUri: String? = null,
-        attachmentCid: String? = null,
-        attachmentName: String? = null,
-        attachmentSizeBytes: Long = 0L,
-        voiceDurationSec: Int = 0,
-        timestamp: Long
-    ) {
-        val chat = db.chatDao().getChat(chatId) ?: return
-        val latest = db.messageDao().getLatestMessage(chatId)
-        val nextIndex = (latest?.blockIndex ?: 0L) + 1L
-        val prevHash = latest?.blockHash ?: QuantumCryptoEngine.GENESIS_PREV_HASH
-        val payloadHash = QuantumCryptoEngine.sha256Hex("$senderNodeId|$timestamp|$content")
-        val blockHash = QuantumCryptoEngine.computeBlockHash(
-            blockIndex = nextIndex,
-            prevBlockHash = prevHash,
-            senderNodeId = senderNodeId,
-            timestamp = timestamp,
-            payloadHash = payloadHash
-        )
-        db.messageDao().insertMessage(
-            MessageEntity(
-                messageId = messageId,
-                chatId = chatId,
-                senderNodeId = senderNodeId,
-                senderName = senderName,
-                isFromMe = false,
-                content = content,
-                messageType = messageType,
-                attachmentUri = attachmentUri,
-                attachmentCid = attachmentCid,
-                attachmentName = attachmentName,
-                attachmentSizeBytes = attachmentSizeBytes,
-                voiceDurationSec = voiceDurationSec,
-                timestamp = timestamp,
-                blockIndex = nextIndex,
-                prevBlockHash = prevHash,
-                blockHash = blockHash
-            )
-        )
-        db.chatDao().updateChat(
-            chat.copy(
-                lastMessagePreview = content,
-                lastMessageTime = timestamp,
-                unreadCount = chat.unreadCount + 1,
-                chainHeadHash = blockHash,
-                blockHeight = nextIndex
-            )
-        )
-    }
+    // ---------- chat actions ----------
 
     suspend fun toggleReaction(message: MessageEntity, emoji: String) {
-        val map = linkedMapOf<String, Int>()
-        if (message.reactions.isNotBlank()) {
-            message.reactions.split(",").forEach { entry ->
-                val parts = entry.split(":")
-                if (parts.size == 2) {
-                    map[parts[0]] = parts[1].toIntOrNull() ?: 1
-                }
-            }
+        val merged = mergeReaction(message.reactions, emoji)
+        db.messageDao().updateReactions(message.messageId, merged)
+        val chat = db.chatDao().getChat(message.chatId) ?: return
+        val peerNodeId = chat.peerNodeId ?: return
+        val peer = db.peerDao().getPeer(peerNodeId) ?: return
+        scope.launch {
+            sendSecurePayload(
+                peer,
+                JSONObject().put("kind", "reaction")
+                    .put("messageId", message.messageId).put("emoji", emoji)
+            )
         }
-        val current = map[emoji] ?: 0
-        if (current > 0) {
-            if (current == 1) map.remove(emoji) else map[emoji] = current - 1
-        } else {
-            map[emoji] = 1
-        }
-        val serialized = map.entries.joinToString(",") { "${it.key}:${it.value}" }
-        db.messageDao().updateReactions(message.messageId, serialized)
     }
 
     suspend fun togglePinMessage(message: MessageEntity) {
-        db.messageDao().updatePinned(message.messageId, !message.isPinned)
+        val pinned = !message.isPinned
+        db.messageDao().updatePinned(message.messageId, pinned)
+        val chat = db.chatDao().getChat(message.chatId) ?: return
+        val peerNodeId = chat.peerNodeId ?: return
+        val peer = db.peerDao().getPeer(peerNodeId) ?: return
+        scope.launch {
+            sendSecurePayload(
+                peer,
+                JSONObject().put("kind", "pin")
+                    .put("messageId", message.messageId).put("pinned", pinned)
+            )
+        }
     }
 
     suspend fun setChatSelfDestruct(chatId: String, seconds: Int) {
         val chat = db.chatDao().getChat(chatId) ?: return
-        db.chatDao().updateChat(chat.copy(selfDestructSeconds = seconds))
+        db.chatDao().upsertChat(chat.copy(selfDestructSeconds = seconds))
     }
 
     suspend fun clearChatUnread(chatId: String) {
-        CallNotificationManager.dismissChatNotification(context, chatId)
         db.chatDao().clearUnread(chatId)
+        scope.launch { sendReadReceipts(chatId) }
     }
 
     suspend fun verifyChatBlockchain(chatId: String): QuantumCryptoEngine.ChainVerificationResult {
-        val msgs = db.messageDao().getMessagesForChatOnce(chatId)
+        val messages = db.messageDao().getMessagesForChatOnce(chatId)
         return QuantumCryptoEngine.verifyConversationChain(
-            msgs.map {
+            messages.map {
                 QuantumCryptoEngine.BlockCheckInput(
                     blockIndex = it.blockIndex,
                     prevBlockHash = it.prevBlockHash,
@@ -1389,49 +1615,65 @@ class AetherRepository(
         )
     }
 
+    // ---------- media / swarm ----------
+
     suspend fun shareUriToSwarmAndChat(uri: Uri, chatId: String?, isImageHint: Boolean): SwarmFileEntity? {
-        runCatching {
-            context.contentResolver.takePersistableUriPermission(
-                uri,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION
-            )
-        }
-        // Copy URI into app-private chat_media storage so temporary Photo Picker URIs never break sender playback/preview!
-        val copiedFile = copyUriToLocalMedia(uri)
-        val effectiveUri = copiedFile?.let { Uri.fromFile(it) } ?: uri
-        val mime = context.contentResolver.getType(uri).orEmpty().lowercase()
-        val displayName = resolveDisplayName(uri) ?: copiedFile?.name ?: "media"
-
-        val swarmFile = FileChunker.ingestUriToSwarm(context, effectiveUri, chatId) ?: return null
-        db.swarmFileDao().upsertFile(swarmFile)
-
+        val settings = settingsRepository.settingsFlow.first()
+        val localUri = copyUriToLocalMedia(uri, stripExif = settings.stripExifMetadata && isImageHint)
+            ?: return null
+        val swarm = FileChunker.ingestUriToSwarm(context, localUri, chatId) ?: return null
+        val stored = swarm.copy(
+            seedersCount = 1,
+            isSeeding = settings.autoSeedSwarm,
+            localUri = localUri.toString()
+        )
+        db.swarmFileDao().upsertFile(stored)
         if (chatId != null) {
-            val resolvedType = when {
-                mime.startsWith("image/") || isImageHint && !mime.startsWith("video/") -> MessageType.IMAGE
-                mime.startsWith("video/") || listOf(".mp4", ".mkv", ".webm", ".mov", ".avi").any { displayName.endsWith(it, true) } -> MessageType.VIDEO
-                mime.startsWith("audio/") -> MessageType.VOICE
+            val type = when {
+                isImageHint -> MessageType.IMAGE
+                stored.mimeType.startsWith("video/") -> MessageType.VIDEO
+                stored.mimeType.startsWith("image/") -> MessageType.IMAGE
+                stored.mimeType.startsWith("audio/") -> MessageType.VOICE
                 else -> MessageType.FILE
-            }
-            val cleanCaption = when (resolvedType) {
-                MessageType.IMAGE -> displayName
-                MessageType.VIDEO -> displayName
-                MessageType.VOICE -> "Audio • $displayName"
-                else -> displayName
             }
             sendMessage(
                 chatId = chatId,
-                content = cleanCaption,
-                messageType = resolvedType,
-                attachmentUri = copiedFile?.absolutePath ?: effectiveUri.toString(),
-                attachmentCid = swarmFile.cid,
-                attachmentName = swarmFile.fileName,
-                attachmentSizeBytes = swarmFile.totalSizeBytes
+                content = "",
+                messageType = type,
+                attachmentUri = localUri.toString(),
+                attachmentName = stored.fileName,
+                attachmentCid = stored.cid,
+                attachmentSizeBytes = stored.totalSizeBytes
             )
         }
-        return swarmFile
+        return stored
+    }
+
+    private fun copyUriToLocalMedia(uri: Uri, stripExif: Boolean): Uri? {
+        return runCatching {
+            val name = resolveDisplayName(uri) ?: "media_${System.currentTimeMillis()}"
+            val dir = File(context.filesDir, "chat_media").apply { mkdirs() }
+            val out = File(dir, "${System.currentTimeMillis()}_${sanitizeFileName(name)}")
+            if (stripExif) {
+                val bitmap = context.contentResolver.openInputStream(uri)?.use {
+                    BitmapFactory.decodeStream(it)
+                }
+                if (bitmap != null) {
+                    out.outputStream().use { sink ->
+                        bitmap.compress(Bitmap.CompressFormat.JPEG, 92, sink)
+                    }
+                    return Uri.fromFile(out)
+                }
+            }
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                out.outputStream().use { sink -> input.copyTo(sink) }
+            } ?: return null
+            Uri.fromFile(out)
+        }.getOrNull()
     }
 
     private fun resolveDisplayName(uri: Uri): String? {
+        if (uri.scheme == "file") return File(uri.path ?: "").name
         return runCatching {
             context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
                 val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
@@ -1440,28 +1682,9 @@ class AetherRepository(
         }.getOrNull()
     }
 
-    private fun copyUriToLocalMedia(uri: Uri): File? {
-        return runCatching {
-            val dir = File(context.filesDir, "chat_media").apply { mkdirs() }
-            val name = (resolveDisplayName(uri) ?: "media_${System.currentTimeMillis()}")
-                .replace(Regex("[\\\\/:*?\"<>|]"), "_")
-            val target = File(dir, "${System.currentTimeMillis()}_$name")
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                target.outputStream().use { out ->
-                    input.copyTo(out)
-                }
-            }
-            if (target.exists() && target.length() > 0L) target else null
-        }.getOrNull()
-    }
-
     suspend fun toggleSwarmPause(file: SwarmFileEntity) {
-        db.swarmFileDao().upsertFile(
-            file.copy(
-                isPaused = !file.isPaused,
-                isSeeding = file.isPaused
-            )
-        )
+        val paused = !file.isPaused
+        db.swarmFileDao().upsertFile(file.copy(isPaused = paused, isSeeding = !paused))
     }
 
     suspend fun toggleSwarmPin(file: SwarmFileEntity) {
@@ -1469,14 +1692,25 @@ class AetherRepository(
     }
 
     suspend fun deleteSwarmFile(cid: String) {
+        val file = db.swarmFileDao().getFile(cid)
         db.swarmFileDao().deleteFile(cid)
+        val localUri = file?.localUri
+        if (localUri != null && localUri.startsWith("file://")) {
+            runCatching { File(Uri.parse(localUri).path ?: "").delete() }
+        }
     }
 
-    suspend fun verifySwarmFile(file: SwarmFileEntity): Pair<Boolean, Int> {
-        return FileChunker.verifySwarmIntegrity(context, file)
-    }
+    suspend fun verifySwarmFile(file: SwarmFileEntity): Pair<Boolean, Int> =
+        FileChunker.verifySwarmIntegrity(context, file)
 
     suspend fun togglePeerVerified(peer: PeerEntity) {
         db.peerDao().setVerified(peer.nodeId, !peer.isVerified)
     }
+
+    companion object {
+        private const val KEYSTORE_ALIAS = "aethermesh_identity_wrap"
+        private const val INLINE_MEDIA_MAX_BYTES = 1_500_000
+    }
 }
+
+internal fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it) }

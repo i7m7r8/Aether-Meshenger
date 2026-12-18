@@ -1,6 +1,7 @@
 package com.example.p2p
 
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -12,6 +13,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.HttpURLConnection
@@ -24,6 +26,8 @@ import java.net.URL
 import java.nio.ByteBuffer
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 data class GlobalEndpointInfo(
     val publicIp: String? = null,
@@ -48,42 +52,131 @@ data class PeerEndpointCandidate(
     val publicPort: Int,
     val onionAddress: String?,
     val publicKeyHex: String,
-    val lastHeardMs: Long = System.currentTimeMillis()
+    val lastHeardMs: Long = System.currentTimeMillis(),
+    /**
+     * True only when the integrator has authenticated this candidate at the
+     * frame layer (known contact, QR exchange, signed HELLO). Candidates
+     * learned from DHT lookups, PUNCH frames, or DHT_SYNC gossip are
+     * unauthenticated endpoint hints and stay unverified until then; their
+     * endpoint may be used for punching, never as proof of identity.
+     */
+    val verified: Boolean = false,
+    /** True once a PUNCH/PUNCH_ACK from this peer proves the endpoint answers. */
+    val reachable: Boolean = false,
+    val lastPunchAckMs: Long = 0L
+)
+
+/** Parsed RFC 5389 Binding response mapped endpoint (pure, unit-testable). */
+data class StunMappedEndpoint(
+    val transactionIdHex: String,
+    val ip: String,
+    val port: Int,
+    val xorMapped: Boolean
+)
+
+/** Parsed `PUNCH` / `PUNCH_ACK` text frame (pure, unit-testable). */
+data class PunchFrame(
+    val nodeId: String,
+    val listenPort: Int,
+    val publicIp: String?,
+    val publicPort: Int,
+    val isAck: Boolean
 )
 
 /**
  * Standalone Global Serverless P2P Transport (Zero-Server, Zero-Domain, Tor-Optional):
- * 1. Dedicated SO_REUSEADDR UDP DatagramSocket on same port as TCP P2P listener.
- * 2. Multiplexes RFC 5389 STUN, Mainline BitTorrent BEP-5 Kademlia DHT, LAN Broadcast, Hole-Punch,
- *    and real-time PCM audio frames on ONE bound port so NAT external mappings match across protocols.
- * 3. UPnP IGD SSDP + SOAP AddPortMapping for automatic router port forwarding.
- * 4. Iterative BEP-5 `get_peers` + `announce_peer` lookup by Node ID (no domain or central server needed).
+ * 1. Dedicated SO_REUSEADDR UDP socket multiplexing RFC 5389 STUN, Mainline
+ *    BitTorrent BEP-5 Kademlia DHT, LAN broadcast, hole-punch bursts, and
+ *    realtime PCM audio frames on ONE bound port so NAT mappings match.
+ * 2. UPnP IGD SSDP + SOAP AddPortMapping for automatic router port forwarding.
+ * 3. Iterative BEP-5 `get_peers` + `announce_peer` rendezvous by node id via
+ *    [MainlineDhtClient] — public DHT bootstrap only, no Aether server.
+ *
+ * Clearnet gate semantics (no separate LAN flag exists yet — the engine
+ * passes `allowClearnetDht = enableLanDiscovery && !useTorSocks` at start and
+ * `!torParanoid` afterwards, so this one flag currently conflates LAN
+ * discovery with WAN clearnet): when clearnet is disabled the transport
+ * originates no STUN/DHT/PUNCH/DHT_SYNC/LAN-broadcast traffic and replies to
+ * none of it either — incoming DHT KRPC, PUNCH, PUNCH_ACK, DHT_SYNC, STUN
+ * responses, and clearnet audio frames are dropped in the receive path.
+ * Generic text frames (HELLO/ENCMSG/...) are still forwarded to the engine,
+ * which owns frame-layer policy in paranoid mode; [sendUdpText] likewise
+ * stays usable for engine-directed LAN replies. If LAN-only operation without
+ * WAN is ever wanted, the integrator should add a separate LAN flag rather
+ * than overloading this one.
+ *
+ * Honest limit: STUN + DHT + punching reach most cone-NAT peers, but CGNAT
+ * and symmetric NAT usually defeat hole punching; those peers need the Tor
+ * onion relay fallback. Nothing here fakes reachability — [PeerEndpointCandidate.reachable]
+ * is set only by an actual PUNCH/PUNCH_ACK from the peer.
  */
 class GlobalP2pTransport {
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile
+    private var scope: CoroutineScope = newScope()
+
     private val random = SecureRandom()
 
     val mainlineDht = MainlineDhtClient()
 
+    @Volatile
     private var udpSocket: DatagramSocket? = null
-    private var receiveJob: Job? = null
-    private var keepAliveJob: Job? = null
+
+    @Volatile
+    private var localNodeId: String = ""
+
+    @Volatile
+    private var listenPort: Int = 0
 
     @Volatile
     private var clearnetAllowed: Boolean = true
 
-    private val pendingStunTx = ConcurrentHashMap<String, (String, Int) -> Unit>()
+    private var receiveJob: Job? = null
+    private var keepAliveJob: Job? = null
+    private var dhtStatusJob: Job? = null
+
+    private class PendingStun(
+        val expectedServerIp: String,
+        val onMapped: (String, Int) -> Unit
+    )
+
+    private val pendingStunTx = ConcurrentHashMap<String, PendingStun>()
+    private val stunProbeInFlight = AtomicBoolean(false)
     val dhtPeers = ConcurrentHashMap<String, PeerEndpointCandidate>()
+
+    // Hole-punch burst bookkeeping: endpoint key "ip:port" -> running burst,
+    // last burst start (rate limit), last PUNCH_ACK seen (early burst stop).
+    private val punchBurstJobs = ConcurrentHashMap<String, Job>()
+    private val lastPunchBurstAtMs = ConcurrentHashMap<String, Long>()
+    private val lastPunchAckAtMs = ConcurrentHashMap<String, Long>()
+    private val lastPunchAckSentAtMs = ConcurrentHashMap<String, Long>()
 
     private val _info = MutableStateFlow(GlobalEndpointInfo())
     val info: StateFlow<GlobalEndpointInfo> = _info.asStateFlow()
 
+    @Volatile
     private var onPacketReceived: (suspend (rawText: String, senderIp: String, senderPort: Int) -> Unit)? = null
+
+    @Volatile
     private var onAudioPacketReceived: ((senderNodeId: String, pcmBytes: ByteArray) -> Unit)? = null
 
     init {
-        scope.launch {
+        startDhtStatusCollector()
+    }
+
+    private fun newScope(): CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private fun ensureScope(): CoroutineScope {
+        val current = scope
+        if (current.coroutineContext[Job]?.isActive == true) return current
+        val fresh = newScope()
+        scope = fresh
+        return fresh
+    }
+
+    private fun startDhtStatusCollector() {
+        if (dhtStatusJob?.isActive == true) return
+        dhtStatusJob = ensureScope().launch {
             mainlineDht.status.collect { dhtState ->
                 _info.update {
                     it.copy(
@@ -96,6 +189,16 @@ class GlobalP2pTransport {
         }
     }
 
+    fun isClearnetEnabled(): Boolean = clearnetAllowed
+
+    /**
+     * Starts (or rebinds) the transport. Re-entry always refreshes the
+     * callbacks, identity, and clearnet flag the receive/keepalive loops read
+     * — the loops consult the current fields on every packet/tick instead of
+     * capturing start-time values, so a restart with a new identity or port
+     * never leaves stale closures answering for the old one. A socket bound
+     * to a different port than [preferredPort] is closed and rebound.
+     */
     fun start(
         preferredPort: Int,
         localNodeId: String,
@@ -103,27 +206,25 @@ class GlobalP2pTransport {
         onTextFrame: suspend (rawText: String, senderIp: String, senderPort: Int) -> Unit,
         onAudioFrame: (senderNodeId: String, pcmBytes: ByteArray) -> Unit
     ): Int {
+        ensureScope()
+        startDhtStatusCollector()
         onPacketReceived = onTextFrame
         onAudioPacketReceived = onAudioFrame
         clearnetAllowed = allowClearnetDht
+        this.localNodeId = localNodeId
 
-        val sock = udpSocket ?: runCatching {
-            DatagramSocket(null).apply {
-                reuseAddress = true
-                receiveBufferSize = 524_288
-                sendBufferSize = 524_288
-                bind(InetSocketAddress(preferredPort))
-            }
-        }.getOrElse {
-            DatagramSocket(null).apply {
-                reuseAddress = true
-                receiveBufferSize = 524_288
-                sendBufferSize = 524_288
-                bind(InetSocketAddress(0))
-            }
+        val existing = udpSocket
+        val sock = if (existing != null && !existing.isClosed &&
+            (preferredPort <= 0 || existing.localPort == preferredPort)
+        ) {
+            existing
+        } else {
+            runCatching { existing?.close() }
+            bindUdpSocket(preferredPort)
         }
         udpSocket = sock
         val boundPort = sock.localPort
+        listenPort = boundPort
 
         mainlineDht.configure(
             localNodeId = localNodeId,
@@ -133,101 +234,184 @@ class GlobalP2pTransport {
 
         _info.update { it.copy(udpListenPort = boundPort) }
 
-        if (receiveJob == null || receiveJob?.isActive != true) {
-            receiveJob = scope.launch {
-                val buf = ByteArray(65_507)
-                val packet = DatagramPacket(buf, buf.size)
-                while (isActive && !sock.isClosed) {
-                    try {
-                        packet.setData(buf, 0, buf.size)
-                        sock.receive(packet)
-                        val len = packet.length
-                        if (len <= 0) continue
-                        val data = packet.data.copyOf(len)
-                        val senderIp = packet.address?.hostAddress ?: continue
-                        val senderPort = packet.port
-
-                        // 1. RFC 5389 STUN Binding Response
-                        if (len >= 20 && (data[0].toInt() and 0xC0) == 0 &&
-                            data[4] == 0x21.toByte() && data[5] == 0x12.toByte() &&
-                            data[6] == 0xA4.toByte() && data[7] == 0x42.toByte()
-                        ) {
-                            handleStunPacket(data)
-                            continue
-                        }
-
-                        // 2. Binary realtime voice audio frame: "AUD0" + 16-byte nodeId prefix + PCM16
-                        if (len > 20 && data[0] == 'A'.code.toByte() && data[1] == 'U'.code.toByte() &&
-                            data[2] == 'D'.code.toByte() && data[3] == '0'.code.toByte()
-                        ) {
-                            val senderNodePrefix = String(data, 4, 16, Charsets.UTF_8).trim()
-                            val pcm = data.copyOfRange(20, len)
-                            onAudioPacketReceived?.invoke(senderNodePrefix, pcm)
-                            continue
-                        }
-
-                        // 3. BitTorrent Mainline BEP-5 DHT Bencode KRPC packet ('d' dictionary)
-                        if (data[0].toInt().toChar() == 'd' &&
-                            mainlineDht.onIncomingUdpPacket(data, len, senderIp, senderPort)
-                        ) {
-                            continue
-                        }
-
-                        // 4. AetherMesh text protocol frame
-                        val text = String(data, Charsets.UTF_8).trim()
-                        if (text.isNotEmpty()) {
-                            scope.launch {
-                                runCatching {
-                                    onPacketReceived?.invoke(text, senderIp, senderPort)
-                                }
-                            }
-                        }
-                    } catch (e: Exception) {
-                        if (!sock.isClosed) {
-                            Log.w(TAG, "UDP receive warning: ${e.message}")
-                            delay(20)
-                        }
-                    }
-                }
-            }
+        if (receiveJob?.isActive != true) {
+            receiveJob = scope.launch { receiveLoop() }
+        }
+        if (keepAliveJob?.isActive != true) {
+            keepAliveJob = scope.launch { keepAliveLoop() }
         }
 
-        scope.launch {
-            if (clearnetAllowed) {
-                launch { refreshNatDiscovery(boundPort) }
-                launch { mainlineDht.bootstrapAndAnnounceSelf(localNodeId, boundPort) }
-            }
-        }
-
-        if (keepAliveJob == null || keepAliveJob?.isActive != true) {
-            keepAliveJob = scope.launch {
-                var ticks = 0
-                while (isActive && !sock.isClosed) {
-                    delay(15_000)
-                    ticks++
-                    if (!clearnetAllowed) continue
-                    punchKnownPeers(localNodeId, boundPort)
-                    gossipDhtToPeers(localNodeId)
-                    if (_info.value.publicIp == null || ticks % 8 == 0) {
-                        launch { probePublicStun() }
-                    }
-                    if (!mainlineDht.status.value.isBootstrapped || ticks % 4 == 0) {
-                        launch { mainlineDht.bootstrapAndAnnounceSelf(localNodeId, boundPort) }
-                    }
-                }
-            }
+        if (clearnetAllowed) {
+            scope.launch { refreshNatDiscovery(boundPort) }
+            scope.launch { mainlineDht.bootstrapAndAnnounceSelf(localNodeId, boundPort) }
         }
 
         return boundPort
     }
 
+    private fun bindUdpSocket(preferredPort: Int): DatagramSocket {
+        fun bind(port: Int): DatagramSocket = DatagramSocket(null).apply {
+            reuseAddress = true
+            receiveBufferSize = 524_288
+            sendBufferSize = 524_288
+            bind(InetSocketAddress(port))
+        }
+        return runCatching { bind(preferredPort) }.getOrElse { bind(0) }
+    }
+
+    /**
+     * Receive loop. Reads the current socket/callbacks/flags from fields for
+     * every datagram (see [start]); when the socket is rebound the old one is
+     * closed, the blocking receive throws, and the loop picks up the new one.
+     */
+    private suspend fun receiveLoop() {
+        val buf = ByteArray(65_507)
+        while (scope.coroutineContext[Job]?.isActive == true) {
+            val sock = udpSocket
+            if (sock == null || sock.isClosed) {
+                delay(100)
+                continue
+            }
+            try {
+                val packet = DatagramPacket(buf, buf.size)
+                sock.receive(packet)
+                val len = packet.length
+                if (len <= 0) continue
+                val data = packet.data.copyOf(len)
+                val senderIp = packet.address?.hostAddress ?: continue
+                val senderPort = packet.port
+                handleIncomingDatagram(data, len, senderIp, senderPort)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!sock.isClosed) {
+                    Log.w(TAG, "UDP receive warning: ${e.message}")
+                }
+                delay(20)
+            }
+        }
+    }
+
+    private fun handleIncomingDatagram(data: ByteArray, len: Int, senderIp: String, senderPort: Int) {
+        // 1. RFC 5389 STUN Binding response. Dropped outright in paranoid
+        //    mode: we originate no STUN then, so nothing legitimate arrives.
+        if (len >= 20 && (data[0].toInt() and 0xC0) == 0 &&
+            data[4] == 0x21.toByte() && data[5] == 0x12.toByte() &&
+            data[6] == 0xA4.toByte() && data[7] == 0x42.toByte()
+        ) {
+            if (clearnetAllowed) handleStunPacket(data, len, senderIp)
+            return
+        }
+
+        // 2. Binary realtime voice audio frame: "AUD0" + 16-byte nodeId prefix + PCM16.
+        //    Clearnet voice path only; silent in paranoid mode.
+        if (len > 20 && data[0] == 'A'.code.toByte() && data[1] == 'U'.code.toByte() &&
+            data[2] == 'D'.code.toByte() && data[3] == '0'.code.toByte()
+        ) {
+            if (clearnetAllowed) {
+                val senderNodePrefix = String(data, 4, 16, Charsets.UTF_8).trim()
+                val pcm = data.copyOfRange(20, len)
+                onAudioPacketReceived?.invoke(senderNodePrefix, pcm)
+            }
+            return
+        }
+
+        // 3. BitTorrent Mainline BEP-5 DHT KRPC ('d' dictionary). The DHT
+        //    client itself enforces the paranoid gate (consumes, never replies).
+        if (data[0].toInt().toChar() == 'd' &&
+            mainlineDht.onIncomingUdpPacket(data, len, senderIp, senderPort)
+        ) {
+            return
+        }
+
+        // 4. AetherMesh text protocol frame.
+        val text = String(data, 0, len, Charsets.UTF_8).trim()
+        if (text.isEmpty()) return
+        when {
+            text.startsWith("PUNCH|") || text.startsWith("PUNCH_ACK|") -> {
+                // Hole-punch frames are clearnet rendezvous: in paranoid mode
+                // they get no reply and teach us nothing.
+                if (!clearnetAllowed) return
+                parsePunchFrame(text)?.let { frame ->
+                    if (frame.isAck) {
+                        onPunchAckReceived(frame, senderIp, senderPort)
+                    } else {
+                        onPunchReceived(frame, senderIp, senderPort)
+                    }
+                }
+            }
+            text.startsWith("DHT_SYNC|") -> {
+                if (!clearnetAllowed) return
+                // Strip any third-party display names / public keys an older
+                // or hostile peer gossips before the engine sees the frame;
+                // only nodeId + endpoint hints may pass, still unverified.
+                val sanitized = sanitizeDhtSyncFrame(text) ?: return
+                forwardTextFrame(sanitized, senderIp, senderPort)
+            }
+            else -> forwardTextFrame(text, senderIp, senderPort)
+        }
+    }
+
+    private fun forwardTextFrame(text: String, senderIp: String, senderPort: Int) {
+        scope.launch {
+            runCatching { onPacketReceived?.invoke(text, senderIp, senderPort) }
+        }
+    }
+
+    /**
+     * Keepalive: 15s tick. Hole-punch bursts are rate-limited per peer (see
+     * [punchKnownPeers]), DHT_SYNC gossip runs once a minute, STUN re-probes
+     * every 2 minutes, and the DHT re-announce runs every 5 minutes — well
+     * inside the 30-minute peer-store expiry on announcing nodes (retrying
+     * every minute until first bootstrapped). All values are read from
+     * current fields each tick.
+     */
+    private suspend fun keepAliveLoop() {
+        var ticks = 0
+        while (scope.coroutineContext[Job]?.isActive == true) {
+            delay(KEEPALIVE_TICK_MS)
+            ticks++
+            if (!clearnetAllowed) continue
+            val nodeId = localNodeId
+            val port = listenPort
+            if (nodeId.isBlank() || port <= 0) continue
+            punchKnownPeers(nodeId, port)
+            if (ticks % 4 == 0) gossipDhtToPeers(nodeId)
+            if (_info.value.publicIp == null || ticks % 8 == 0) {
+                scope.launch { probePublicStun() }
+            }
+            if (!mainlineDht.status.value.isBootstrapped || ticks % 20 == 0) {
+                scope.launch { mainlineDht.bootstrapAndAnnounceSelf(nodeId, port) }
+            }
+        }
+    }
+
     fun setClearnetEnabled(enabled: Boolean, localNodeId: String?, listenPort: Int) {
         clearnetAllowed = enabled
+        if (!localNodeId.isNullOrBlank()) this.localNodeId = localNodeId
+        if (listenPort > 0) this.listenPort = listenPort
         mainlineDht.setClearnetEnabled(enabled)
-        if (enabled && !localNodeId.isNullOrBlank()) {
-            scope.launch {
-                launch { refreshNatDiscovery(listenPort) }
-                launch { mainlineDht.bootstrapAndAnnounceSelf(localNodeId, listenPort) }
+        if (!enabled) {
+            // Stop originating clearnet traffic immediately; the receive path
+            // gates replies. Outstanding STUN probes are abandoned.
+            punchBurstJobs.values.forEach { it.cancel() }
+            punchBurstJobs.clear()
+            pendingStunTx.clear()
+            _info.update {
+                it.copy(
+                    activeHolePunches = 0,
+                    natTraversalReady = false,
+                    routeStatus = "Ultra-Paranoid Tor Onion-only (clearnet DHT/STUN/punch off)"
+                )
+            }
+        } else {
+            ensureScope()
+            startDhtStatusCollector()
+            val nodeId = this.localNodeId
+            val port = this.listenPort
+            if (nodeId.isNotBlank() && port > 0) {
+                scope.launch { refreshNatDiscovery(port) }
+                scope.launch { mainlineDht.bootstrapAndAnnounceSelf(nodeId, port) }
             }
         }
     }
@@ -236,7 +420,9 @@ class GlobalP2pTransport {
         if (!clearnetAllowed) return
         _info.update { it.copy(routeStatus = "Discovering global IP via STUN, UPnP & BitTorrent DHT...") }
         val stunMapped = probePublicStun()
-        val upnpMapped = runCatching { tryUpnpPortMapping(boundPort) }.getOrNull()
+        val upnpMapped = withContext(Dispatchers.IO) {
+            runCatching { tryUpnpPortMapping(boundPort) }.getOrNull()
+        }
         if (!localNodeId.isNullOrBlank()) {
             scope.launch { mainlineDht.bootstrapAndAnnounceSelf(localNodeId, boundPort) }
         }
@@ -271,19 +457,36 @@ class GlobalP2pTransport {
         val merged = if (existing == null) {
             candidate
         } else {
+            // An unverified hint must not overwrite identity material of a
+            // verified contact; endpoint fields still merge so a peer whose
+            // IP changed can be re-punched (the frame layer authenticates).
+            val protectIdentity = existing.verified && !candidate.verified
             existing.copy(
-                displayName = candidate.displayName.ifBlank { existing.displayName },
+                displayName = if (protectIdentity) {
+                    existing.displayName
+                } else {
+                    candidate.displayName.ifBlank { existing.displayName }
+                },
                 lanIp = candidate.lanIp ?: existing.lanIp,
                 lanPort = if (candidate.lanPort > 0) candidate.lanPort else existing.lanPort,
                 publicIp = candidate.publicIp ?: existing.publicIp,
                 publicPort = if (candidate.publicPort > 0) candidate.publicPort else existing.publicPort,
-                onionAddress = candidate.onionAddress ?: existing.onionAddress,
-                publicKeyHex = if (candidate.publicKeyHex != candidate.nodeId && candidate.publicKeyHex.length > 16) {
+                onionAddress = if (protectIdentity) {
+                    existing.onionAddress
+                } else {
+                    candidate.onionAddress ?: existing.onionAddress
+                },
+                publicKeyHex = if (!protectIdentity &&
+                    candidate.publicKeyHex != candidate.nodeId && candidate.publicKeyHex.length > 16
+                ) {
                     candidate.publicKeyHex
                 } else {
                     existing.publicKeyHex
                 },
-                lastHeardMs = System.currentTimeMillis()
+                lastHeardMs = System.currentTimeMillis(),
+                verified = existing.verified || candidate.verified,
+                reachable = existing.reachable || candidate.reachable,
+                lastPunchAckMs = maxOf(existing.lastPunchAckMs, candidate.lastPunchAckMs)
             )
         }
         dhtPeers[candidate.nodeId] = merged
@@ -302,14 +505,128 @@ class GlobalP2pTransport {
         }.getOrDefault(false)
     }
 
+    /**
+     * Starts a hole-punch burst toward one endpoint: [PUNCH_BURST_COUNT]
+     * PUNCH datagrams spaced [PUNCH_BURST_INTERVAL_MS] apart (~2.4s), so the
+     * peer's simultaneous burst has many chances to cross once both NAT
+     * mappings open. Stops early when a PUNCH_ACK from that endpoint arrives.
+     * A second call for an endpoint already bursting is a no-op.
+     */
     fun punchEndpoint(host: String, port: Int, localNodeId: String, listenPort: Int) {
         if (!clearnetAllowed || host.isBlank() || port !in 1..65535 || host.endsWith(".onion", true)) return
-        val pub = _info.value
-        val frame = "PUNCH|$localNodeId|$listenPort|${pub.publicIp ?: ""}|${pub.publicPort}"
-        sendUdpText(host, port, frame)
+        startPunchBurst(host, port, localNodeId, listenPort, rateLimitMs = 0L)
+    }
+
+    private fun startPunchBurst(
+        host: String,
+        port: Int,
+        nodeId: String,
+        listenPort: Int,
+        rateLimitMs: Long
+    ): Boolean {
+        val key = "$host:$port"
+        val now = System.currentTimeMillis()
+        if (rateLimitMs > 0) {
+            val last = lastPunchBurstAtMs[key] ?: 0L
+            if (now - last < rateLimitMs) return false
+        }
+        if (punchBurstJobs[key]?.isActive == true) return false
+        lastPunchBurstAtMs[key] = now
+        val burstStartedAtMs = now
+        lateinit var job: Job
+        job = ensureScope().launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            try {
+                repeat(PUNCH_BURST_COUNT) { index ->
+                    if (!clearnetAllowed) return@launch
+                    if ((lastPunchAckAtMs[key] ?: 0L) > burstStartedAtMs) return@launch
+                    val pub = _info.value
+                    sendUdpText(host, port, buildPunchFrame(nodeId, listenPort, pub.publicIp, pub.publicPort))
+                    if (index < PUNCH_BURST_COUNT - 1) delay(PUNCH_BURST_INTERVAL_MS)
+                }
+            } finally {
+                // Remove only our own registration, never a successor burst's.
+                punchBurstJobs.remove(key, job)
+                updateActiveHolePunches()
+            }
+        }
+        punchBurstJobs[key] = job
+        job.start()
+        updateActiveHolePunches()
+        return true
+    }
+
+    private fun updateActiveHolePunches() {
+        val active = punchBurstJobs.values.count { it.isActive }
+        _info.update { it.copy(activeHolePunches = active) }
+    }
+
+    /** Incoming PUNCH: the peer is punching toward us — answer and record it. */
+    private fun onPunchReceived(frame: PunchFrame, senderIp: String, senderPort: Int) {
+        if (frame.nodeId.isBlank() || frame.nodeId == localNodeId) return
+        val now = System.currentTimeMillis()
+        // The actual source endpoint is what proved reachable; the advertised
+        // public endpoint is kept as the candidate's public hint.
+        registerPeerCandidate(
+            PeerEndpointCandidate(
+                nodeId = frame.nodeId,
+                displayName = "Mesh Node ${frame.nodeId.take(6)}",
+                lanIp = senderIp,
+                lanPort = frame.listenPort.takeIf { it in 1..65535 } ?: senderPort,
+                publicIp = frame.publicIp ?: senderIp,
+                publicPort = frame.publicPort.takeIf { it in 1..65535 } ?: senderPort,
+                onionAddress = null,
+                publicKeyHex = frame.nodeId,
+                reachable = true,
+                lastPunchAckMs = now
+            )
+        )
+        lastPunchAckAtMs["$senderIp:$senderPort"] = now
+        // Reply PUNCH_ACK to the real source (rate-limited per sender so a
+        // burst gets acks without turning us into a reflector).
+        val senderKey = "$senderIp:$senderPort"
+        val lastAckSent = lastPunchAckSentAtMs[senderKey] ?: 0L
+        if (now - lastAckSent >= PUNCH_ACK_MIN_INTERVAL_MS) {
+            lastPunchAckSentAtMs[senderKey] = now
+            sendUdpText(senderIp, senderPort, buildPunchAckFrame(localNodeId, listenPort))
+        }
+        // Simultaneous open: if the peer advertised a different public
+        // endpoint than its source, punch that too (rate-limited).
+        val advertisedIp = frame.publicIp
+        if (!advertisedIp.isNullOrBlank() && frame.publicPort in 1..65535 &&
+            (advertisedIp != senderIp || frame.publicPort != senderPort)
+        ) {
+            startPunchBurst(
+                advertisedIp, frame.publicPort, localNodeId, listenPort,
+                rateLimitMs = PUNCH_BURST_RATE_LIMIT_MS
+            )
+        }
+    }
+
+    /** Incoming PUNCH_ACK: our burst got through; the endpoint is reachable. */
+    private fun onPunchAckReceived(frame: PunchFrame, senderIp: String, senderPort: Int) {
+        if (frame.nodeId.isBlank() || frame.nodeId == localNodeId) return
+        val now = System.currentTimeMillis()
+        lastPunchAckAtMs["$senderIp:$senderPort"] = now
+        registerPeerCandidate(
+            PeerEndpointCandidate(
+                nodeId = frame.nodeId,
+                displayName = "Mesh Node ${frame.nodeId.take(6)}",
+                lanIp = senderIp,
+                lanPort = frame.listenPort.takeIf { it in 1..65535 } ?: senderPort,
+                publicIp = senderIp,
+                publicPort = senderPort,
+                onionAddress = null,
+                publicKeyHex = frame.nodeId,
+                reachable = true,
+                lastPunchAckMs = now
+            )
+        )
     }
 
     fun broadcastLanFrame(port: Int, text: String) {
+        // LAN broadcast announces identity to the local network; it is part of
+        // clearnet discovery and stays off in paranoid mode (see class doc).
+        if (!clearnetAllowed) return
         val sock = udpSocket ?: return
         if (sock.isClosed) return
         runCatching {
@@ -329,6 +646,7 @@ class GlobalP2pTransport {
     }
 
     fun sendUdpAudioFrame(host: String, port: Int, localNodeId: String, pcmBytes: ByteArray): Boolean {
+        if (!clearnetAllowed) return false
         val sock = udpSocket ?: return false
         if (sock.isClosed || host.isBlank() || port !in 1..65535 || host.endsWith(".onion", true)) return false
         return runCatching {
@@ -346,32 +664,52 @@ class GlobalP2pTransport {
         }.getOrDefault(false)
     }
 
+    /**
+     * Punches every known peer endpoint. Full bursts are rate-limited per
+     * endpoint ([PUNCH_BURST_RATE_LIMIT_MS]); between bursts a single PUNCH
+     * keepalive refreshes the NAT mapping. Most-recently-heard peers first,
+     * capped so a huge candidate table cannot flood the socket.
+     */
     fun punchKnownPeers(localNodeId: String, listenPort: Int) {
+        if (!clearnetAllowed) return
         val pub = _info.value
-        var punches = 0
-        dhtPeers.values.forEach { peer ->
-            if (peer.nodeId == localNodeId) return@forEach
-            val punchFrame = "PUNCH|$localNodeId|$listenPort|${pub.publicIp ?: ""}|${pub.publicPort}"
-            peer.lanIp?.takeIf { !it.endsWith(".onion", true) }?.let {
-                if (sendUdpText(it, peer.lanPort, punchFrame)) punches++
-            }
-            peer.publicIp?.takeIf { it.isNotBlank() && peer.publicPort > 0 && it != peer.lanIp }?.let {
-                if (sendUdpText(it, peer.publicPort, punchFrame)) punches++
+        val peers = dhtPeers.values
+            .filter { it.nodeId != localNodeId }
+            .sortedByDescending { it.lastHeardMs }
+            .take(MAX_PUNCH_PEERS_PER_ROUND)
+        for (peer in peers) {
+            val endpoints = LinkedHashSet<Pair<String, Int>>()
+            peer.lanIp?.takeIf { it.isNotBlank() && !it.endsWith(".onion", true) && peer.lanPort > 0 }
+                ?.let { endpoints.add(it to peer.lanPort) }
+            peer.publicIp?.takeIf { it.isNotBlank() && !it.endsWith(".onion", true) && peer.publicPort > 0 }
+                ?.let { endpoints.add(it to peer.publicPort) }
+            for ((host, port) in endpoints) {
+                val started = startPunchBurst(
+                    host, port, localNodeId, listenPort,
+                    rateLimitMs = PUNCH_BURST_RATE_LIMIT_MS
+                )
+                if (!started && punchBurstJobs["$host:$port"]?.isActive != true) {
+                    // Mapping keepalive between bursts.
+                    sendUdpText(
+                        host, port,
+                        buildPunchFrame(localNodeId, listenPort, pub.publicIp, pub.publicPort)
+                    )
+                }
             }
         }
-        _info.update { it.copy(activeHolePunches = punches) }
+        updateActiveHolePunches()
     }
 
+    /**
+     * Gossips endpoint hints for peers we have actually heard from
+     * (reachable or verified). Entries carry nodeId + public endpoint ONLY —
+     * no display names, no public keys: gossip is unauthenticated plaintext,
+     * and identity material must come from the authenticated frame layer, not
+     * from third-party relay. Receivers must treat these as unverified hints.
+     */
     private fun gossipDhtToPeers(localNodeId: String) {
-        if (dhtPeers.isEmpty()) return
-        val entries = dhtPeers.values
-            .filter { it.nodeId != localNodeId && !it.publicIp.isNullOrBlank() && it.publicPort > 0 }
-            .take(12)
-            .joinToString(";") { p ->
-                "${p.nodeId},${p.displayName.replace(",", " ").replace(";", " ")},${p.publicIp},${p.publicPort},${p.publicKeyHex}"
-            }
-        if (entries.isBlank()) return
-        val frame = "DHT_SYNC|$localNodeId|$entries"
+        if (!clearnetAllowed || dhtPeers.isEmpty()) return
+        val frame = buildDhtSyncFrame(localNodeId, dhtPeers.values.toList()) ?: return
         dhtPeers.values.forEach { peer ->
             if (peer.nodeId == localNodeId) return@forEach
             peer.publicIp?.takeIf { !it.endsWith(".onion", true) && peer.publicPort > 0 }?.let {
@@ -383,82 +721,68 @@ class GlobalP2pTransport {
         }
     }
 
+    /**
+     * RFC 5389 Binding requests against public STUN servers, in order, until
+     * one answers. Each server gets up to [STUN_ATTEMPTS_PER_SERVER]
+     * retransmissions of the same transaction id with growing waits, because
+     * a single dropped UDP datagram must not read as "no NAT mapping".
+     * Concurrent probes collapse into the one already running.
+     */
     private suspend fun probePublicStun(): Pair<String, Int>? {
+        if (!clearnetAllowed) return null
         val sock = udpSocket ?: return null
-        for ((host, port) in PUBLIC_STUN_SERVERS) {
-            val result = runCatching {
+        if (!stunProbeInFlight.compareAndSet(false, true)) return null
+        try {
+            for ((host, port) in PUBLIC_STUN_SERVERS) {
+                if (!clearnetAllowed || sock.isClosed) return null
+                val serverAddr = runCatching { InetAddress.getByName(host) }.getOrNull() ?: continue
+                val serverIp = serverAddr.hostAddress ?: continue
                 val txId = ByteArray(12).also { random.nextBytes(it) }
                 val txHex = txId.joinToString("") { "%02x".format(it) }
-                var mapped: Pair<String, Int>? = null
-                pendingStunTx[txHex] = { ip, p -> mapped = ip to p }
-
-                val req = ByteBuffer.allocate(20).apply {
-                    putShort(0x0001)
-                    putShort(0x0000)
-                    putInt(STUN_MAGIC_COOKIE)
-                    put(txId)
-                }.array()
-
-                val addr = InetAddress.getByName(host)
-                sock.send(DatagramPacket(req, req.size, addr, port))
-                val deadline = System.currentTimeMillis() + 1_100L
-                while (mapped == null && System.currentTimeMillis() < deadline) {
-                    delay(30)
+                val mapped = AtomicReference<Pair<String, Int>?>(null)
+                pendingStunTx[txHex] = PendingStun(serverIp) { ip, p -> mapped.set(ip to p) }
+                try {
+                    val req = buildStunBindingRequest(txId)
+                    var waitMs = STUN_FIRST_WAIT_MS
+                    var attempt = 0
+                    while (attempt < STUN_ATTEMPTS_PER_SERVER && mapped.get() == null) {
+                        attempt++
+                        runCatching {
+                            sock.send(DatagramPacket(req, req.size, serverAddr, port))
+                        }
+                        val deadline = System.currentTimeMillis() + waitMs
+                        while (mapped.get() == null && System.currentTimeMillis() < deadline) {
+                            delay(25)
+                        }
+                        waitMs *= 2
+                    }
+                } finally {
+                    pendingStunTx.remove(txHex)
                 }
-                pendingStunTx.remove(txHex)
-                mapped
-            }.getOrNull()
-            if (result != null) {
-                _info.update {
-                    it.copy(
-                        publicIp = result.first,
-                        publicPort = result.second,
-                        natTraversalReady = true
-                    )
+                val result = mapped.get()
+                if (result != null) {
+                    _info.update {
+                        it.copy(
+                            publicIp = result.first,
+                            publicPort = result.second,
+                            natTraversalReady = true
+                        )
+                    }
+                    return result
                 }
-                return result
             }
+            return null
+        } finally {
+            stunProbeInFlight.set(false)
         }
-        return null
     }
 
-    private fun handleStunPacket(data: ByteArray) {
-        if (data.size < 20) return
-        val buf = ByteBuffer.wrap(data)
-        val msgType = buf.short.toInt() and 0xFFFF
-        val msgLen = buf.short.toInt() and 0xFFFF
-        val magic = buf.int
-        val txId = ByteArray(12).also { buf.get(it) }
-        val txHex = txId.joinToString("") { "%02x".format(it) }
-
-        if (msgType != 0x0101 || magic != STUN_MAGIC_COOKIE) return
-
-        var offset = 20
-        val end = (20 + msgLen).coerceAtMost(data.size)
-        while (offset + 4 <= end) {
-            val attrType = ((data[offset].toInt() and 0xFF) shl 8) or (data[offset + 1].toInt() and 0xFF)
-            val attrLen = ((data[offset + 2].toInt() and 0xFF) shl 8) or (data[offset + 3].toInt() and 0xFF)
-            val valStart = offset + 4
-            if (valStart + attrLen > end) break
-
-            if ((attrType == 0x0020 || attrType == 0x0001) && attrLen >= 8 && data[valStart + 1] == 0x01.toByte()) {
-                val rawPort = ((data[valStart + 2].toInt() and 0xFF) shl 8) or (data[valStart + 3].toInt() and 0xFF)
-                val port = if (attrType == 0x0020) rawPort xor (STUN_MAGIC_COOKIE ushr 16) else rawPort
-                val ipBytes = ByteArray(4)
-                val cookieBytes = ByteBuffer.allocate(4).putInt(STUN_MAGIC_COOKIE).array()
-                for (i in 0 until 4) {
-                    val b = data[valStart + 4 + i].toInt() and 0xFF
-                    ipBytes[i] = if (attrType == 0x0020) (b xor (cookieBytes[i].toInt() and 0xFF)).toByte() else b.toByte()
-                }
-                val ip = InetAddress.getByAddress(ipBytes).hostAddress
-                if (!ip.isNullOrBlank() && port > 0) {
-                    pendingStunTx[txHex]?.invoke(ip, port)
-                    return
-                }
-            }
-            val paddedLen = (attrLen + 3) and 0xFFFC
-            offset = valStart + paddedLen
-        }
+    private fun handleStunPacket(data: ByteArray, length: Int, senderIp: String) {
+        val parsed = parseStunBindingResponse(data, length) ?: return
+        val pending = pendingStunTx[parsed.transactionIdHex] ?: return
+        // Only the server we asked may tell us our mapped endpoint.
+        if (senderIp != pending.expectedServerIp) return
+        pending.onMapped(parsed.ip, parsed.port)
     }
 
     private fun tryUpnpPortMapping(internalPort: Int): Int? {
@@ -546,21 +870,192 @@ class GlobalP2pTransport {
         }.getOrNull()
     }
 
+    /**
+     * Stops everything: keepalive/receive loops, punch bursts, the DHT
+     * client, and the transport scope itself. A later [start] recreates the
+     * scope, socket, and collectors, so shutdown/start cycles are clean.
+     */
     fun shutdown() {
         keepAliveJob?.cancel()
         receiveJob?.cancel()
+        dhtStatusJob?.cancel()
+        keepAliveJob = null
+        receiveJob = null
+        dhtStatusJob = null
+        punchBurstJobs.values.forEach { it.cancel() }
+        punchBurstJobs.clear()
+        pendingStunTx.clear()
+        mainlineDht.shutdown()
         runCatching { udpSocket?.close() }
         udpSocket = null
+        scope.coroutineContext[Job]?.cancel()
+        _info.update { it.copy(activeHolePunches = 0, natTraversalReady = false) }
     }
 
     companion object {
         private const val TAG = "GlobalP2pTransport"
         private const val STUN_MAGIC_COOKIE = 0x2112A442
+
+        const val PUNCH_BURST_COUNT: Int = 12
+        const val PUNCH_BURST_INTERVAL_MS: Long = 200L
+        const val PUNCH_BURST_RATE_LIMIT_MS: Long = 60_000L
+
+        private const val PUNCH_ACK_MIN_INTERVAL_MS: Long = 100L
+        private const val MAX_PUNCH_PEERS_PER_ROUND: Int = 24
+        private const val KEEPALIVE_TICK_MS: Long = 15_000L
+        private const val STUN_ATTEMPTS_PER_SERVER: Int = 3
+        private const val STUN_FIRST_WAIT_MS: Long = 500L
+        private const val MAX_GOSSIP_ENTRIES: Int = 12
+
         private val PUBLIC_STUN_SERVERS = listOf(
             "stun.l.google.com" to 19302,
             "stun1.l.google.com" to 19302,
             "stun.cloudflare.com" to 3478,
             "stun.stunprotocol.org" to 3478
         )
+
+        fun buildPunchFrame(
+            localNodeId: String,
+            listenPort: Int,
+            publicIp: String?,
+            publicPort: Int
+        ): String = "PUNCH|$localNodeId|$listenPort|${publicIp ?: ""}|$publicPort"
+
+        fun buildPunchAckFrame(localNodeId: String, listenPort: Int): String =
+            "PUNCH_ACK|$localNodeId|$listenPort"
+
+        fun parsePunchFrame(text: String): PunchFrame? {
+            val parts = text.split("|")
+            val isAck = when (parts.firstOrNull()) {
+                "PUNCH" -> false
+                "PUNCH_ACK" -> true
+                else -> return null
+            }
+            if (parts.size < 3) return null
+            val nodeId = parts[1].trim()
+            if (nodeId.isEmpty()) return null
+            val listenPort = parts[2].toIntOrNull() ?: return null
+            val publicIp = parts.getOrNull(3)?.trim()?.takeIf { it.isNotEmpty() }
+            val publicPort = parts.getOrNull(4)?.toIntOrNull() ?: 0
+            return PunchFrame(nodeId, listenPort, publicIp, publicPort, isAck)
+        }
+
+        /**
+         * Builds a DHT_SYNC gossip frame carrying nodeId + public endpoint
+         * only. The empty name/key columns keep the wire shape the engine's
+         * parser expects (`nodeId,name,ip,port,publicKeyHex`) while carrying
+         * no identity material. Only reachable/verified peers are gossiped,
+         * so unverified hints do not amplify through the mesh.
+         */
+        fun buildDhtSyncFrame(localNodeId: String, candidates: List<PeerEndpointCandidate>): String? {
+            val entries = candidates
+                .filter {
+                    it.nodeId != localNodeId &&
+                        (it.reachable || it.verified) &&
+                        !it.publicIp.isNullOrBlank() &&
+                        it.publicPort in 1..65535 &&
+                        isSafeGossipField(it.nodeId) &&
+                        isSafeGossipField(it.publicIp ?: "")
+                }
+                .take(MAX_GOSSIP_ENTRIES)
+                .joinToString(";") { p -> "${p.nodeId},,${p.publicIp},${p.publicPort}," }
+            if (entries.isBlank()) return null
+            return "DHT_SYNC|$localNodeId|$entries"
+        }
+
+        /**
+         * Rewrites an incoming DHT_SYNC frame to nodeId + endpoint only,
+         * dropping any display names / public keys a peer tried to gossip
+         * about third parties, and rejecting malformed rows. Returns null
+         * when nothing valid remains.
+         */
+        fun sanitizeDhtSyncFrame(text: String): String? {
+            val parts = text.split("|")
+            if (parts.size < 3 || parts[0] != "DHT_SYNC") return null
+            val senderNodeId = parts[1].trim()
+            if (!isSafeGossipField(senderNodeId)) return null
+            val rows = parts[2].split(";")
+                .mapNotNull { row ->
+                    val cols = row.split(",")
+                    if (cols.size < 4) return@mapNotNull null
+                    val nodeId = cols[0].trim()
+                    val ip = cols[2].trim()
+                    val port = cols[3].trim().toIntOrNull() ?: return@mapNotNull null
+                    if (!isSafeGossipField(nodeId) || !isSafeGossipField(ip)) return@mapNotNull null
+                    if (port !in 1..65535 || ip.endsWith(".onion", true)) return@mapNotNull null
+                    "$nodeId,,$ip,$port,"
+                }
+                .take(MAX_GOSSIP_ENTRIES)
+            if (rows.isEmpty()) return null
+            return "DHT_SYNC|$senderNodeId|${rows.joinToString(";")}"
+        }
+
+        private fun isSafeGossipField(value: String): Boolean =
+            value.isNotBlank() && value.none { it == '|' || it == ';' || it == ',' || it.isWhitespace() }
+
+        /** RFC 5389 Binding request: 20-byte header, no attributes. */
+        fun buildStunBindingRequest(transactionId: ByteArray): ByteArray {
+            require(transactionId.size == 12) { "STUN transaction id must be 12 bytes" }
+            return ByteBuffer.allocate(20).apply {
+                putShort(0x0001)
+                putShort(0x0000)
+                putInt(STUN_MAGIC_COOKIE)
+                put(transactionId)
+            }.array()
+        }
+
+        /**
+         * Parses a Binding success response, preferring XOR-MAPPED-ADDRESS
+         * (0x0020) over MAPPED-ADDRESS (0x0001) when both are present.
+         * Returns null for anything that is not a well-formed IPv4 response.
+         */
+        fun parseStunBindingResponse(data: ByteArray, length: Int = data.size): StunMappedEndpoint? {
+            if (length < 20 || length > data.size) return null
+            val buf = ByteBuffer.wrap(data, 0, length)
+            val msgType = buf.short.toInt() and 0xFFFF
+            val msgLen = buf.short.toInt() and 0xFFFF
+            val magic = buf.int
+            if (msgType != 0x0101 || magic != STUN_MAGIC_COOKIE) return null
+            val txId = ByteArray(12).also { buf.get(it) }
+            val txHex = txId.joinToString("") { "%02x".format(it) }
+
+            var xorMapped: StunMappedEndpoint? = null
+            var plainMapped: StunMappedEndpoint? = null
+            var offset = 20
+            val end = (20 + msgLen).coerceAtMost(length)
+            while (offset + 4 <= end) {
+                val attrType = ((data[offset].toInt() and 0xFF) shl 8) or (data[offset + 1].toInt() and 0xFF)
+                val attrLen = ((data[offset + 2].toInt() and 0xFF) shl 8) or (data[offset + 3].toInt() and 0xFF)
+                val valStart = offset + 4
+                if (valStart + attrLen > end) break
+
+                if ((attrType == 0x0020 || attrType == 0x0001) &&
+                    attrLen >= 8 && data[valStart + 1] == 0x01.toByte()
+                ) {
+                    val isXor = attrType == 0x0020
+                    val rawPort = ((data[valStart + 2].toInt() and 0xFF) shl 8) or
+                        (data[valStart + 3].toInt() and 0xFF)
+                    val port = if (isXor) rawPort xor (STUN_MAGIC_COOKIE ushr 16) else rawPort
+                    val ipBytes = ByteArray(4)
+                    val cookieBytes = ByteBuffer.allocate(4).putInt(STUN_MAGIC_COOKIE).array()
+                    for (i in 0 until 4) {
+                        val b = data[valStart + 4 + i].toInt() and 0xFF
+                        ipBytes[i] = if (isXor) {
+                            (b xor (cookieBytes[i].toInt() and 0xFF)).toByte()
+                        } else {
+                            b.toByte()
+                        }
+                    }
+                    val ip = runCatching { InetAddress.getByAddress(ipBytes).hostAddress }.getOrNull()
+                    if (!ip.isNullOrBlank() && port in 1..65535) {
+                        val endpoint = StunMappedEndpoint(txHex, ip, port, isXor)
+                        if (isXor) xorMapped = endpoint else plainMapped = endpoint
+                    }
+                }
+                val paddedLen = (attrLen + 3) and 0xFFFC
+                offset = valStart + paddedLen
+            }
+            return xorMapped ?: plainMapped
+        }
     }
 }
