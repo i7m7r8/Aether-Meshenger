@@ -180,3 +180,9 @@ tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
     }
   })
 }
+logging.addStandardOutputListener(org.gradle.api.logging.StandardOutputListener { msg ->
+  val t = msg.trim()
+  if (t.startsWith("e: ") || t.contains(": error:") || t.startsWith("error:")) {
+    println("::error::AETHER_COMPILE " + t.take(900))
+  }
+})

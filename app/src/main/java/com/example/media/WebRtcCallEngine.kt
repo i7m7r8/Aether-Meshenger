@@ -19,6 +19,7 @@ import org.json.JSONObject
 import org.webrtc.AudioSource
 import org.webrtc.AudioTrack
 import org.webrtc.Camera1Enumerator
+import org.webrtc.CandidatePairChangeEvent
 import org.webrtc.Camera2Enumerator
 import org.webrtc.CameraVideoCapturer
 import org.webrtc.DataChannel
@@ -792,7 +793,7 @@ class WebRtcCallEngine(context: Context) {
             )
         }
 
-        override fun onSelectedCandidatePairChanged(event: PeerConnection.CandidatePairChangeEvent) = Unit
+        override fun onSelectedCandidatePairChanged(event: CandidatePairChangeEvent) = Unit
     }
 
     private fun hasPermission(permission: String): Boolean =
