@@ -873,7 +873,6 @@ class P2pNetworkEngine(private val context: Context) {
         while (gen == listenerGeneration) {
             var ownSocket: ServerSocket? = null
             try {
-                try {
                     val ss = runCatching {
                         ServerSocket().apply {
                             reuseAddress = true
