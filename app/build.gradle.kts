@@ -154,14 +154,13 @@ dependencies {
 }
 
 // Surface exact build/test failures as GitHub Actions annotations.
-gradle.buildFinished {
-  failure?.let { f ->
-    val chain = generateSequence(f) { it.cause }.take(6)
-      .joinToString(" <- ") { it.toString() }
-    println("::error::AETHER_CI_ERROR " + chain.replace("\n", " | ").take(1500))
-  }
-}
 tasks.withType<Test>().configureEach {
+  afterTest { desc, result ->
+    if (result.resultType == org.gradle.api.tasks.testing.TestResult.ResultType.FAILURE) {
+      println("::error::AETHER_CI_TEST_FAIL " + desc.className + "." + desc.name +
+        " :: " + (result.exception?.toString() ?: "").replace("\n", " | ").take(800))
+    }
+  }
   afterSuite { desc, result ->
     if (desc.parent == null && result.failedTestCount > 0) {
       println("::error::AETHER_CI_TESTS failed=" + result.failedTestCount +
