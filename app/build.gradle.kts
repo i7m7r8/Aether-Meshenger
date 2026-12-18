@@ -139,3 +139,32 @@ dependencies {
   "ksp"(libs.androidx.room.compiler)
   // "ksp"(libs.moshi.kotlin.codegen)
 }
+
+// Surface exact CI task/test failures as GitHub Actions annotations.
+// Requires configuration cache off (see gradle.properties).
+gradle.taskGraph.addTaskExecutionListener(object : org.gradle.api.execution.TaskExecutionListener {
+  override fun beforeExecute(task: org.gradle.api.Task) {}
+  override fun afterExecute(task: org.gradle.api.Task, state: org.gradle.api.tasks.TaskState) {
+    state.failure?.let { f ->
+      val chain = generateSequence(f) { it.cause }.take(8)
+        .joinToString(" <- ") { it.toString() }
+      println("::error::AETHER_CI_TASK_FAIL " + task.path + " :: " +
+        chain.replace("\n", " | ").replace("%", "%%").take(1800))
+    }
+  }
+})
+tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+  addTestListener(object : org.gradle.api.tasks.testing.TestListener {
+    override fun beforeSuite(suite: org.gradle.api.tasks.testing.TestDescriptor) {}
+    override fun afterSuite(suite: org.gradle.api.tasks.testing.TestDescriptor,
+                            result: org.gradle.api.tasks.testing.TestResult) {}
+    override fun beforeTest(test: org.gradle.api.tasks.testing.TestDescriptor) {}
+    override fun afterTest(test: org.gradle.api.tasks.testing.TestDescriptor,
+                           result: org.gradle.api.tasks.testing.TestResult) {
+      if (result.resultType == org.gradle.api.tasks.testing.TestResult.ResultType.FAILURE) {
+        println("::error::AETHER_CI_TEST_FAIL " + test.className + "." + test.name +
+          " :: " + (result.exception?.toString() ?: "").replace("\n", " | ").take(900))
+      }
+    }
+  })
+}
