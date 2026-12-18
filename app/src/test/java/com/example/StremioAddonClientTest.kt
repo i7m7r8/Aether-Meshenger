@@ -58,6 +58,14 @@ class StremioAddonClientTest {
     }
 
     @Test
+    fun readsYearFromStandardStremioReleaseInfoWhenYearIsAbsent() {
+        val metas = StremioAddonClient.parseCatalog(
+            """{"metas":[{"id":"custom:film","type":"movie","name":"Release Info Film","releaseInfo":"2023-11-12"}]}"""
+        )
+        assertEquals("2023", metas.single().year)
+    }
+
+    @Test
     fun requestsArePinnedToCinemetaInsteadOfAcceptingAddonUrls() = runBlocking {
         var requestedUrl: URL? = null
         val client = StremioAddonClient { url -> requestedUrl = url; FakeConnection(MANIFEST_JSON) }
