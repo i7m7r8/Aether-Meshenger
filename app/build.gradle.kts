@@ -18,9 +18,16 @@ android {
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
 
-  // Only the locales the app ships; strips library translations.
-  androidResources {
-    localeFilters += listOf("en", "bn")
+  // Per-ABI APKs: a phone downloads/installs one ABI instead of all of
+  // them (libvlc/webrtc/tor/mlkit native libs dominate the 174 MB
+  // universal APK). arm64-v8a is the primary target.
+  splits {
+    abi {
+      isEnable = true
+      reset()
+      include("arm64-v8a", "armeabi-v7a", "x86_64")
+      isUniversalApk = false
+    }
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
@@ -50,9 +57,21 @@ android {
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
       // Real upload key when provided; otherwise fall back to the stable
       // debug keystore so CI release APKs stay installable by the owner.
-      signingConfig = signingConfigs.getByName("release")
+      signingConfig = if (System.getenv("KEYSTORE_PATH") != null ||
+        file("${rootDir}/my-upload-key.jks").exists()
+      ) {
+        signingConfigs.getByName("release")
+      } else {
+        signingConfigs.getByName("debugConfig")
+      }
     }
     debug {
+      // The owner installs the CI debug APK, so it gets the same size
+      // treatment: R8 + resource shrinking + ABI splits + compressed
+      // native libs. Still debuggable and debug-signed.
+      isMinifyEnabled = true
+      isShrinkResources = true
+      proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
       signingConfig = signingConfigs.getByName("debugConfig")
     }
   }
@@ -67,9 +86,9 @@ android {
   testOptions { unitTests { isIncludeAndroidResources = true } }
   packaging {
     jniLibs {
-      // Compressed .so inside the APK (extracted at install) instead of
-      // stored uncompressed for direct mmap: large size win.
-      useLegacyPackaging = false
+      // Legacy packaging stores .so compressed in the APK (extracted at
+      // install): smaller download than uncompressed direct-mmap storage.
+      useLegacyPackaging = true
       pickFirsts += listOf("lib/**/libc++_shared.so")
     }
   }
@@ -177,34 +196,25 @@ tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
 }
 
 
-// CI uploads app/build/outputs/apk/debug/app-debug.apk; with ABI splits the
-// arm64 APK is named app-arm64-v8a-debug.apk. Copy it to the expected name
-// and print every APK size as a CI annotation for before/after tracking.
-val apkOutputDir = layout.buildDirectory.dir("outputs/apk")
-val copyArm64DebugApk by tasks.registering {
-  doLast {
-    val dir = apkOutputDir.get().dir("debug").asFile
-    val arm64 = java.io.File(dir, "app-arm64-v8a-debug.apk")
-    if (arm64.exists()) {
-      arm64.copyTo(java.io.File(dir, "app-debug.apk"), overwrite = true)
-    }
+
+// Surface configuration-phase failures as annotations too (task listener
+// above only sees task failures; a config failure is otherwise invisible).
+gradle.buildFinished {
+  failure?.let { f ->
+    val chain = generateSequence(f) { it.cause }.take(8)
+      .joinToString(" <- ") { it.toString() }
+    println("::error::AETHER_CI_BUILD_FAIL :: " +
+      chain.replace("\n", " | ").replace("%", "%%").take(1800))
   }
-}
-val printApkSizes by tasks.registering {
-  doLast {
-    listOf("debug", "release").forEach { type ->
-      val dir = apkOutputDir.get().dir(type).asFile
-      dir.listFiles { f -> f.extension == "apk" }?.sortedBy { it.name }?.forEach { apk ->
-        println("::notice::AETHER_APK_SIZE " + type + "/" + apk.name + " = " + apk.length() + " bytes")
-      }
-    }
+  // CI uploads .../apk/debug/app-debug.apk; with ABI splits the arm64 APK
+  // has a split name, so copy it to the expected artifact name.
+  val debugDir = layout.buildDirectory.dir("outputs/apk/debug").get().asFile
+  val arm64Apk = java.io.File(debugDir, "app-arm64-v8a-debug.apk")
+  if (arm64Apk.exists()) {
+    arm64Apk.copyTo(java.io.File(debugDir, "app-debug.apk"), overwrite = true)
   }
-}
-// matching().configureEach: AGP registers assemble tasks after script
-// evaluation, so tasks.named() here would throw UnknownTaskException.
-tasks.matching { it.name == "assembleDebug" }.configureEach {
-  finalizedBy(copyArm64DebugApk, printApkSizes)
-}
-tasks.matching { it.name == "assembleRelease" }.configureEach {
-  finalizedBy(printApkSizes)
+  val apkDir = layout.buildDirectory.dir("outputs/apk").get().asFile
+  apkDir.walkTopDown().filter { it.extension == "apk" }.sortedBy { it.path }.forEach { apk ->
+    println("::notice::AETHER_APK_SIZE " + apk.relativeTo(apkDir).path + " = " + apk.length() + " bytes")
+  }
 }

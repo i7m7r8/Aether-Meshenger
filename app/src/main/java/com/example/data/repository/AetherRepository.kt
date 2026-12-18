@@ -923,6 +923,9 @@ class AetherRepository(
         val isVideo = payload.optBoolean("isVideo", false)
         when (action) {
             "INVITE", "OFFER" -> {
+                // Synchronized punching: open our NAT mapping toward the
+                // caller while their ICE checks run.
+                prepareCallRoute(sender.nodeId)
                 if (action == "OFFER" && payload.optBoolean("restart", false)) {
                     // ICE-restart re-offer for a call already in progress:
                     // route to the call engine, no new incoming-call UI.
@@ -1597,6 +1600,70 @@ class AetherRepository(
     }
 
     // ---------- call signaling (inside ratchet channel) ----------
+
+    /**
+     * Fresh route preparation immediately before call setup: re-run STUN +
+     * DHT re-announce (our reflexive endpoint may be stale after a
+     * WiFi->mobile-data switch), resolve the peer's newest DHT endpoint,
+     * and start synchronized hole-punch bursts. Both sides do this (caller
+     * on dial, callee on OFFER), so NAT mappings open simultaneously —
+     * the condition hole punching and ICE prflx learning need on carrier
+     * NAT. Without it, mobile-data calls failed at the initial check
+     * while messaging (which retries) eventually worked.
+     */
+    fun prepareCallRoute(peerNodeId: String) {
+        p2pEngine.refreshGlobalNat()
+        punchPeerForCall(peerNodeId)
+        scope.launch {
+            val resolved = runCatching {
+                p2pEngine.globalTransport.resolvePeerViaPublicDht(peerNodeId)
+            }.getOrDefault(emptyList())
+            val peer = db.peerDao().getPeer(peerNodeId)
+            for (addr in resolved.take(4)) {
+                val ip = addr.address?.hostAddress ?: continue
+                p2pEngine.registerKnownPeer(
+                    PeerEndpointCandidate(
+                        nodeId = peerNodeId,
+                        displayName = peer?.displayName ?: "Peer ${peerNodeId.take(6)}",
+                        lanIp = null,
+                        lanPort = addr.port,
+                        publicIp = ip,
+                        publicPort = addr.port,
+                        onionAddress = peer?.onionAddress,
+                        publicKeyHex = peer?.publicBundle ?: "",
+                        verified = peer?.publicBundle?.isNotBlank() == true
+                    )
+                )
+            }
+            punchPeerForCall(peerNodeId)
+        }
+    }
+
+    /** Repeated punch bursts over ~10s while ICE checks run. */
+    private fun punchPeerForCall(peerNodeId: String) {
+        scope.launch {
+            repeat(5) {
+                val peer = db.peerDao().getPeer(peerNodeId)
+                val candidate = p2pEngine.globalTransport.dhtPeers[peerNodeId]
+                val me = db.identityDao().getIdentity()
+                val myPort = p2pEngine.telemetry.value.listenPort
+                if (me != null) {
+                    val endpoints = linkedSetOf<Pair<String, Int>>()
+                    candidate?.publicIp?.takeIf { it.isNotBlank() && candidate.publicPort > 0 }
+                        ?.let { endpoints.add(it to candidate.publicPort) }
+                    candidate?.lanIp?.takeIf { it.isNotBlank() && candidate.lanPort > 0 }
+                        ?.let { endpoints.add(it to candidate.lanPort) }
+                    peer?.ipAddress?.takeIf {
+                        it.isNotBlank() && !it.endsWith(".onion") && peer.port > 0
+                    }?.let { endpoints.add(it to peer.port) }
+                    for ((host, port) in endpoints) {
+                        p2pEngine.globalTransport.punchEndpoint(host, port, me.nodeId, myPort)
+                    }
+                }
+                delay(2_000)
+            }
+        }
+    }
 
     suspend fun sendCallSignal(peerNodeId: String?, isVideo: Boolean, isEnd: Boolean) {
         sendCallSignal(peerNodeId, isVideo, if (isEnd) "END" else "INVITE")

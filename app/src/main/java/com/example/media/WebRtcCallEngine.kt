@@ -78,6 +78,45 @@ class WebRtcCallEngine(context: Context) {
         fun onLocalIceCandidate(candidateJson: String)
         fun onConnectionStateChanged(state: String)
         fun onError(message: String)
+        /** Human-readable ICE diagnostics: candidate types, selected pair. */
+        fun onIceDiagnostics(summary: String) {}
+    }
+
+    // ICE diagnostics state (candidate types seen, for the call UI/log so a
+    // failed mobile-data call shows exactly where it stopped).
+    private val localCandidateTypes = linkedSetOf<String>()
+    private val remoteCandidateTypes = linkedSetOf<String>()
+    @Volatile private var iceGatheringState: String = "new"
+    @Volatile private var selectedPairSummary: String = ""
+
+    private fun candidateTypeOf(sdp: String): String {
+        val typ = Regex(" typ (\\w+)").find(sdp)?.groupValues?.get(1) ?: "?"
+        val proto = when {
+            sdp.contains(" udp ", ignoreCase = true) -> "udp"
+            sdp.contains(" tcp ", ignoreCase = true) -> "tcp"
+            else -> "?"
+        }
+        return "$typ/$proto"
+    }
+
+    private fun emitDiagnostics() {
+        val local = synchronized(localCandidateTypes) { localCandidateTypes.toList() }
+        val remote = synchronized(remoteCandidateTypes) { remoteCandidateTypes.toList() }
+        val summary = buildString {
+            append("ICE gathering: ").append(iceGatheringState)
+            append(" | local: ")
+            append(if (local.isEmpty()) "none" else local.joinToString(","))
+            append(" | remote: ")
+            append(if (remote.isEmpty()) "none" else remote.joinToString(","))
+            if (selectedPairSummary.isNotBlank()) {
+                append(" | selected: ").append(selectedPairSummary)
+            }
+            if (iceGatheringState == "complete" && local.none { it.startsWith("srflx") }) {
+                append(" | no srflx: carrier may block STUN/UDP")
+            }
+        }
+        Log.i(TAG, summary)
+        listener?.onIceDiagnostics(summary)
     }
 
     private val appContext: Context = context.applicationContext
@@ -173,9 +212,15 @@ class WebRtcCallEngine(context: Context) {
                 listener?.onError("Microphone permission not granted")
             }
 
+            // Several STUN servers on 19302/3478/443: some carriers filter
+            // specific UDP ports/hosts, and srflx gathering must not depend
+            // on a single endpoint answering.
             val iceServers = listOf(
                 PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
-                PeerConnection.IceServer.builder("stun:stun.cloudflare.com:3478").createIceServer()
+                PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer(),
+                PeerConnection.IceServer.builder("stun:stun.cloudflare.com:3478").createIceServer(),
+                PeerConnection.IceServer.builder("stun:stun.nextcloud.com:443").createIceServer(),
+                PeerConnection.IceServer.builder("stun:stun.sipgate.net:3478").createIceServer()
             )
             val config = PeerConnection.RTCConfiguration(iceServers).apply {
                 sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
@@ -185,6 +230,13 @@ class WebRtcCallEngine(context: Context) {
                 // Keep gathering candidates so a WiFi<->mobile-data switch
                 // mid-call produces fresh candidates for ICE restart.
                 continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
+                // ICE-TCP candidates: when carrier UDP is blocked/throttled,
+                // a TCP candidate to the peer's reflexive endpoint can still
+                // carry media. ALL networks: do not suppress cellular.
+                tcpCandidatePolicy = PeerConnection.TcpCandidatePolicy.ENABLED
+                candidateNetworkPolicy = PeerConnection.CandidateNetworkPolicy.ALL
+                iceCandidatePoolSize = 10
+                stunCandidateKeepaliveIntervalMs = 5_000
                 // No TURN server: CGNAT/symmetric-NAT pairs may fail to connect.
             }
             val pc = pcFactory.createPeerConnection(config, peerConnectionObserver)
@@ -398,6 +450,8 @@ class WebRtcCallEngine(context: Context) {
             listener?.onError("Invalid remote ICE candidate: ${e.message}")
             return
         }
+        synchronized(remoteCandidateTypes) { remoteCandidateTypes.add(candidateTypeOf(candidate.sdp)) }
+        emitDiagnostics()
         synchronized(lock) {
             val pc = peerConnection
             if (pc == null || !remoteDescriptionSet) {
@@ -813,9 +867,14 @@ class WebRtcCallEngine(context: Context) {
 
         override fun onIceConnectionReceivingChange(receiving: Boolean) = Unit
 
-        override fun onIceGatheringChange(state: PeerConnection.IceGatheringState) = Unit
+        override fun onIceGatheringChange(state: PeerConnection.IceGatheringState) {
+            iceGatheringState = state.name.lowercase()
+            emitDiagnostics()
+        }
 
         override fun onIceCandidate(candidate: IceCandidate) {
+            synchronized(localCandidateTypes) { localCandidateTypes.add(candidateTypeOf(candidate.sdp)) }
+            emitDiagnostics()
             val json = JSONObject().apply {
                 put("sdpMid", candidate.sdpMid ?: JSONObject.NULL)
                 put("sdpMLineIndex", candidate.sdpMLineIndex)
@@ -864,7 +923,11 @@ class WebRtcCallEngine(context: Context) {
             )
         }
 
-        override fun onSelectedCandidatePairChanged(event: CandidatePairChangeEvent) = Unit
+        override fun onSelectedCandidatePairChanged(event: CandidatePairChangeEvent) {
+            selectedPairSummary =
+                "${candidateTypeOf(event.local.sdp)} -> ${candidateTypeOf(event.remote.sdp)}"
+            emitDiagnostics()
+        }
     }
 
     private fun hasPermission(permission: String): Boolean =

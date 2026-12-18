@@ -63,7 +63,9 @@ data class CallOverlayUiState(
     val isFrontCamera: Boolean = true,
     val target4kUhd: Boolean = true,
     val callId: String = "",
-    val connectionState: String = ""
+    val connectionState: String = "",
+    /** ICE diagnostics line (candidate types / selected pair), for support. */
+    val iceDiagnostics: String = ""
 )
 
 data class VlcPlaybackRequest(
@@ -246,6 +248,13 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
         override fun onError(message: String) {
             _snackbarEvents.tryEmit(message)
         }
+
+        override fun onIceDiagnostics(summary: String) {
+            val current = _callOverlay.value
+            if (current.isActive) {
+                _callOverlay.value = current.copy(iceDiagnostics = summary)
+            }
+        }
     }
 
     init {
@@ -334,7 +343,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
         if (!current.isActive || current.peerNodeId.isBlank()) return
         callRestartAttempts++
         _callOverlay.value = current.copy(connectionState = "Reconnecting...")
-        repo.refreshGlobalNat()
+        repo.prepareCallRoute(current.peerNodeId)
         callEngine.createRestartOffer { sdp ->
             viewModelScope.launch {
                 repo.sendCallPayload(
@@ -740,10 +749,10 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
         callAnswered = false
         callIsOutgoing = true
         callRestartAttempts = 0
-        // Fresh STUN/DHT routes before the first offer: on mobile data the
-        // cached endpoint is often stale, which is exactly where the
-        // initial call check used to fail.
-        repo.refreshGlobalNat()
+        // Fresh STUN/DHT routes + synchronized hole-punch before the first
+        // offer: on mobile data the cached endpoint is often stale, which
+        // is exactly where the initial call check used to fail.
+        repo.prepareCallRoute(peerNodeId)
         val engine = freshCallEngine()
         engine.setSpeakerphone(isVideo)
         engine.createOffer(isVideo, callListener) { sdp ->

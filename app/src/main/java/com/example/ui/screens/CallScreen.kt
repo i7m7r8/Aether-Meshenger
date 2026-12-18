@@ -267,6 +267,13 @@ fun CallScreen(
                         style = MaterialTheme.typography.titleLarge,
                         color = Color.White
                     )
+                    if (callState.iceDiagnostics.isNotBlank()) {
+                        Text(
+                            text = callState.iceDiagnostics,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White.copy(alpha = 0.75f)
+                        )
+                    }
                     if (sasEmojis.isNotBlank()) {
                         Text(
                             text = "Verify with your peer: $sasEmojis",
