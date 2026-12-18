@@ -15,6 +15,7 @@ import com.example.crypto.PeerPublicKeys
 import com.example.crypto.QuantumCryptoEngine
 import com.example.data.local.LocalIdentityEntity
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -160,7 +161,7 @@ private class PooledTcpConnection(
  */
 class P2pNetworkEngine(private val context: Context) {
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, t -> if (t !is kotlinx.coroutines.CancellationException) android.util.Log.e("AetherP2p", "IO coroutine failed", t) })
     private var serverSocket: ServerSocket? = null
     private var acceptJob: Job? = null
     private var heartbeatJob: Job? = null

@@ -164,7 +164,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private fun freshCallEngine(): WebRtcCallEngine? {
+    private fun freshCallEngine(wantVideo: Boolean): WebRtcCallEngine? {
         callEngineJobs.forEach { it.cancel() }
         disposeCallEngine()
         runCatching { callEngine?.dispose() }
@@ -177,7 +177,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
         // EGL/ADM/factory throw — must become a diagnosable call error,
         // never an app crash. Catch Throwable: Errors are not Exceptions.
         val engine = try {
-            WebRtcCallEngine(app)
+            WebRtcCallEngine(app, wantVideo = wantVideo)
         } catch (t: Throwable) {
             android.util.Log.e("AetherCall", "Call engine creation failed", t)
             _snackbarEvents.tryEmit(
@@ -186,11 +186,16 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
             return null
         }
         callEngine = engine
-        _callEglContext.value = engine.eglContext
+        _callEglContext.value = engine.eglContext // null for audio until video needed
         _localVideoTrack.value = null
         _remoteVideoTrack.value = null
         _isScreenSharing.value = false
         callEngineJobs = listOf(
+            viewModelScope.launch(callExceptionHandler) {
+                engine.eglContextFlow.collect { ctx ->
+                    if (ctx != null) _callEglContext.value = ctx
+                }
+            },
             viewModelScope.launch(callExceptionHandler) {
                 engine.localVideoTrack.collect { _localVideoTrack.value = it }
             },
@@ -957,7 +962,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
                     .onFailure {
                         android.util.Log.w("AetherCall", "prepareCallRoute failed: ${it.message}")
                     }
-                val created = freshCallEngine() ?: return@withContext null
+                val created = freshCallEngine(wantVideo = isVideo) ?: return@withContext null
                 runCatching { created.setSpeakerphone(isVideo) }
                 val offerResult = runCatching {
                     created.createOffer(isVideo, makeCallListener(generation, callId)) { sdp ->
@@ -1074,7 +1079,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
         callSetupJob = launchCall {
             val offer = invite.offerSdp
             val engine = withContext(Dispatchers.Default) {
-                val created = freshCallEngine() ?: return@withContext null
+                val created = freshCallEngine(wantVideo = asVideo) ?: return@withContext null
                 runCatching { created.setSpeakerphone(asVideo) }
                     .onFailure {
                         android.util.Log.w("AetherCall", "setSpeakerphone failed: ${it.message}")
@@ -1184,25 +1189,28 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun syncCallServiceIfPermitted() {
-        val current = _callOverlay.value
-        if (!current.isActive) return
-        // phoneCall is the FGS base type now, so the service can always
-        // promote (mask never 0) even before mic/camera grants are known;
-        // camera type is only claimed when granted (service-side check).
-        val hasCamera = ContextCompat.checkSelfPermission(app, Manifest.permission.CAMERA) ==
-            PackageManager.PERMISSION_GRANTED
-        val intent = Intent(app, AetherMediaService::class.java).apply {
-            action = AetherMediaService.ACTION_START_CALL
-            putExtra(AetherMediaService.EXTRA_IS_VIDEO, current.isVideo && hasCamera)
-            putExtra(AetherMediaService.EXTRA_PEER_NAME, current.peerName)
-        }
+        // Permission checks + Intent construction inside the guard too.
         runCatching {
+            val current = _callOverlay.value
+            if (!current.isActive) return
+            // phoneCall is the FGS base type now, so the service can always
+            // promote (mask never 0) even before mic/camera grants are known;
+            // camera type is only claimed when granted (service-side check).
+            val hasCamera = ContextCompat.checkSelfPermission(app, Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED
+            val intent = Intent(app, AetherMediaService::class.java).apply {
+                action = AetherMediaService.ACTION_START_CALL
+                putExtra(AetherMediaService.EXTRA_IS_VIDEO, current.isVideo && hasCamera)
+                putExtra(AetherMediaService.EXTRA_PEER_NAME, current.peerName)
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 app.startForegroundService(intent)
             } else {
                 app.startService(intent)
             }
-        }.onFailure { android.util.Log.w("AetherCall", "startForegroundService failed: ${it.message}") }
+        }.onFailure {
+            android.util.Log.w("AetherCall", "syncCallService failed: ${it.message}")
+        }
     }
 
     fun activateScreenShareWithProjection(resultCode: Int, dataIntent: Intent, peerName: String) {

@@ -1673,9 +1673,11 @@ class AetherRepository(
      * while messaging (which retries) eventually worked.
      */
     fun prepareCallRoute(peerNodeId: String) {
-        p2pEngine.refreshGlobalNat()
-        punchPeerForCall(peerNodeId)
+        runCatching { p2pEngine.refreshGlobalNat() }
+            .onFailure { android.util.Log.w("AetherCall", "refreshGlobalNat failed: ${it.message}") }
+        runCatching { punchPeerForCall(peerNodeId) }
         scope.launch {
+          try {
             val resolved = runCatching {
                 p2pEngine.globalTransport.resolvePeerViaPublicDht(peerNodeId)
             }.getOrDefault(emptyList())
@@ -1697,12 +1699,18 @@ class AetherRepository(
                 )
             }
             punchPeerForCall(peerNodeId)
+          } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+          } catch (t: Throwable) {
+            android.util.Log.w("AetherCall", "prepareCallRoute failed: ${t.message}")
+          }
         }
     }
 
     /** Repeated punch bursts over ~10s while ICE checks run. */
     private fun punchPeerForCall(peerNodeId: String) {
         scope.launch {
+          try {
             repeat(5) {
                 val peer = db.peerDao().getPeer(peerNodeId)
                 val candidate = p2pEngine.globalTransport.dhtPeers[peerNodeId]
@@ -1723,6 +1731,11 @@ class AetherRepository(
                 }
                 delay(2_000)
             }
+          } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+          } catch (t: Throwable) {
+            android.util.Log.w("AetherCall", "punchPeerForCall failed: ${t.message}")
+          }
         }
     }
 
@@ -1742,11 +1755,15 @@ class AetherRepository(
     }
 
     suspend fun sendCallPayload(peerNodeId: String?, payload: JSONObject) {
-        // Call signaling must never crash the process: encrypt/session
-        // failures surface as a failed send, not an uncaught exception
-        // in viewModelScope.
-        runCatching { sendCallPayloadInternal(peerNodeId, payload) }
-            .onFailure { android.util.Log.w("AetherCall", "sendCallPayload failed: ${it.message}") }
+        // Call signaling must never crash the process, and must never run
+        // on the caller's (main) thread: ratchet crypto, Tor SOCKS
+        // blocking sockets and DHT fallback all belong on IO — on main
+        // the DHT path died silently with NetworkOnMainThread.
+        runCatching {
+            kotlinx.coroutines.withContext(Dispatchers.IO) {
+                sendCallPayloadInternal(peerNodeId, payload)
+            }
+        }.onFailure { android.util.Log.w("AetherCall", "sendCallPayload failed: ${it.message}") }
     }
 
     private suspend fun sendCallPayloadInternal(peerNodeId: String?, payload: JSONObject) {

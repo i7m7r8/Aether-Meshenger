@@ -27,6 +27,7 @@ import org.webrtc.DefaultVideoDecoderFactory
 import org.webrtc.DefaultVideoEncoderFactory
 import org.webrtc.EglBase
 import org.webrtc.IceCandidate
+import org.webrtc.Logging
 import org.webrtc.MediaConstraints
 import org.webrtc.MediaStream
 import org.webrtc.PeerConnection
@@ -76,7 +77,7 @@ import org.webrtc.audio.JavaAudioDeviceModule
  * else may call getMediaProjection with the same result data — the engine's
  * [ScreenCapturerAndroid] is the sole consumer.
  */
-class WebRtcCallEngine(context: Context) {
+class WebRtcCallEngine(context: Context, private val wantVideo: Boolean = true) {
 
     interface Listener {
         fun onLocalIceCandidate(candidateJson: String)
@@ -129,9 +130,31 @@ class WebRtcCallEngine(context: Context) {
     private val lock = Any()
 
     // Created in init AFTER PeerConnectionFactory.initialize loads the
-    // native library (field initializers would run before it).
-    private val eglBase: EglBase
-    val eglContext: EglBase.Context get() = eglBase.eglBaseContext
+    // native library (field initializers would run before it). For an
+    // AUDIO call it is NOT created at dial time at all: EglBase.create()
+    // and HW codec enumeration are native/HAL paths an audio call does
+    // not need, and the reported failure is an immediate auto-close on
+    // dial. Created lazily on first video enable / remote video track /
+    // screen share (see ensureEglContext); mid-call video upgrade then
+    // uses the software codec factories chosen at construction.
+    @Volatile private var eglBase: EglBase? = null
+    val eglContext: EglBase.Context? get() = eglBase?.eglBaseContext
+    private val _eglContextFlow = MutableStateFlow<EglBase.Context?>(null)
+    val eglContextFlow: StateFlow<EglBase.Context?> = _eglContextFlow.asStateFlow()
+
+    /** Create EGL on first actual video need; null on failure (guarded). */
+    fun ensureEglContext(): EglBase.Context? {
+        eglBase?.let { return it.eglBaseContext }
+        return synchronized(lock) {
+            eglBase?.let { return@synchronized it.eglBaseContext }
+            val created = runCatching { EglBase.create() }
+                .onFailure { Log.w(TAG, "EglBase.create failed", it) }
+                .getOrNull() ?: return@synchronized null
+            eglBase = created
+            _eglContextFlow.value = created.eglBaseContext
+            created.eglBaseContext
+        }
+    }
 
     private val _localVideoTrack = MutableStateFlow<VideoTrack?>(null)
     val localVideoTrack: StateFlow<VideoTrack?> = _localVideoTrack.asStateFlow()
@@ -176,7 +199,10 @@ class WebRtcCallEngine(context: Context) {
 
     init {
         ensureNativeInitialized(appContext)
-        eglBase = EglBase.create()
+        if (wantVideo) {
+            eglBase = EglBase.create()
+            _eglContextFlow.value = eglBase?.eglBaseContext
+        }
         // Hardware AEC/NS OFF: enabling them makes JavaAudioDeviceModule
         // call AudioEffect.create() asynchronously from a native
         // @CalledByNative thread; on vendor HALs that throw there, the
@@ -187,6 +213,44 @@ class WebRtcCallEngine(context: Context) {
         val adm = JavaAudioDeviceModule.builder(appContext)
             .setUseHardwareAcousticEchoCanceler(false)
             .setUseHardwareNoiseSuppressor(false)
+            // Surface ADM init/start failures instead of silent dead audio
+            // (or an unlogged native-side error path).
+            .setAudioRecordErrorCallback(object :
+                JavaAudioDeviceModule.AudioRecordErrorCallback {
+                override fun onWebRtcAudioRecordInitError(errorMessage: String) {
+                    Log.e(TAG, "AudioRecord init error: $errorMessage")
+                    runCatching { listener?.onError("Microphone init failed: $errorMessage") }
+                }
+                override fun onWebRtcAudioRecordStartError(
+                    errorCode: JavaAudioDeviceModule.AudioRecordStartErrorCode,
+                    errorMessage: String
+                ) {
+                    Log.e(TAG, "AudioRecord start error $errorCode: $errorMessage")
+                    runCatching { listener?.onError("Microphone start failed: $errorMessage") }
+                }
+                override fun onWebRtcAudioRecordError(errorMessage: String) {
+                    Log.e(TAG, "AudioRecord error: $errorMessage")
+                    runCatching { listener?.onError("Microphone error: $errorMessage") }
+                }
+            })
+            .setAudioTrackErrorCallback(object :
+                JavaAudioDeviceModule.AudioTrackErrorCallback {
+                override fun onWebRtcAudioTrackInitError(errorMessage: String) {
+                    Log.e(TAG, "AudioTrack init error: $errorMessage")
+                    runCatching { listener?.onError("Speaker init failed: $errorMessage") }
+                }
+                override fun onWebRtcAudioTrackStartError(
+                    errorCode: JavaAudioDeviceModule.AudioTrackStartErrorCode,
+                    errorMessage: String
+                ) {
+                    Log.e(TAG, "AudioTrack start error $errorCode: $errorMessage")
+                    runCatching { listener?.onError("Speaker start failed: $errorMessage") }
+                }
+                override fun onWebRtcAudioTrackError(errorMessage: String) {
+                    Log.e(TAG, "AudioTrack error: $errorMessage")
+                    runCatching { listener?.onError("Speaker error: $errorMessage") }
+                }
+            })
             .createAudioDeviceModule()
         audioDeviceModule = adm
         // Codec preflight, guarded: DefaultVideoEncoderFactory enumerates
@@ -197,9 +261,17 @@ class WebRtcCallEngine(context: Context) {
         // fall back to the pure-software VP8/VP9 factories.
         var encoderFactory: VideoEncoderFactory = SoftwareVideoEncoderFactory()
         var decoderFactory: VideoDecoderFactory = SoftwareVideoDecoderFactory()
-        try {
-            val hwEncoder = DefaultVideoEncoderFactory(eglContext, true, true)
-            val hwDecoder = DefaultVideoDecoderFactory(eglContext)
+        // Audio dial: no EGL, no HW codec enumeration at all (software
+        // factories only). Video dial: preflight runs here, inside engine
+        // construction, which the ViewModel runs on Dispatchers.Default —
+        // never on main (ANR + abort surface). Software-only for video
+        // was considered; guarded off-main preflight + fallback keeps HW
+        // quality while converting Java throws, and any native HAL abort
+        // during preflight will now be captured by the exit-info dialog.
+        if (wantVideo) try {
+            val egl = eglContext ?: throw IllegalStateException("EGL unavailable")
+            val hwEncoder = DefaultVideoEncoderFactory(egl, true, true)
+            val hwDecoder = DefaultVideoDecoderFactory(egl)
             val encCodecs = hwEncoder.supportedCodecs
             val decCodecs = hwDecoder.supportedCodecs
             encoderFactory = hwEncoder
@@ -218,6 +290,9 @@ class WebRtcCallEngine(context: Context) {
                 // repository.networkChanged -> ViewModel ICE restart on
                 // network change), so native monitoring is redundant.
                 disableNetworkMonitor = true
+                // Passing an Options object at all overrides defaults;
+                // keep the default loopback-ignore explicitly.
+                networkIgnoreMask = PeerConnectionFactory.Options.ADAPTER_TYPE_LOOPBACK
             })
             .setAudioDeviceModule(adm)
             .setVideoEncoderFactory(encoderFactory)
@@ -313,9 +388,10 @@ class WebRtcCallEngine(context: Context) {
             }
 
             setAudioModeInCommunication()
-            if (isVideo && includeVideo) {
-                setCameraEnabledLocked(true)
-            }
+            // Camera capturer deliberately NOT started here: defer until
+            // after the offer/answer is created and set (createOffer /
+            // createAnswer), so a camera HAL failure cannot take down
+            // call setup before signaling even leaves the device.
             return pc
         }
     }
@@ -328,7 +404,10 @@ class WebRtcCallEngine(context: Context) {
         pc.createOffer(object : SdpObserver {
             override fun onCreateSuccess(description: SessionDescription) {
                 pc.setLocalDescription(object : SdpObserver {
-                    override fun onSetSuccess() { onSdp(description.description) }
+                    override fun onSetSuccess() {
+                        onSdp(description.description)
+                        if (isVideo) runCatching { setCameraEnabled(true) }
+                    }
                     override fun onSetFailure(error: String) {
                         listener.onError("Failed to set local offer: $error")
                         }
@@ -365,7 +444,10 @@ class WebRtcCallEngine(context: Context) {
                 pc.createAnswer(object : SdpObserver {
                     override fun onCreateSuccess(description: SessionDescription) {
                         pc.setLocalDescription(object : SdpObserver {
-                            override fun onSetSuccess() { onSdp(description.description) }
+                            override fun onSetSuccess() {
+                                onSdp(description.description)
+                                if (isVideo) runCatching { setCameraEnabled(true) }
+                            }
                             override fun onSetFailure(error: String) {
                                 listener.onError("Failed to set local answer: $error")
                                 }
@@ -583,7 +665,8 @@ class WebRtcCallEngine(context: Context) {
                     listener?.onError("No camera available on this device")
                     return false
                 }
-                val helper = SurfaceTextureHelper.create("CameraCaptureThread", eglContext)
+                val egl = ensureEglContext() ?: return false
+                val helper = SurfaceTextureHelper.create("CameraCaptureThread", egl)
                 if (helper == null) {
                     listener?.onError("Failed to create camera capture thread")
                     return false
@@ -594,8 +677,9 @@ class WebRtcCallEngine(context: Context) {
             cameraCapturer?.startCapture(CAMERA_WIDTH, CAMERA_HEIGHT, CAMERA_FPS)
             cameraCapturing = true
             return true
-        } catch (e: Exception) {
-            Log.w(TAG, "Camera start failed", e)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Camera start failed", t)
+            val e = t
             listener?.onError("Failed to start camera: ${e.message}")
             return false
         }
@@ -681,7 +765,9 @@ class WebRtcCallEngine(context: Context) {
                         }
                     }
                 )
-                val helper = SurfaceTextureHelper.create("ScreenCaptureThread", eglContext)
+                val egl = ensureEglContext()
+                    ?: throw IllegalStateException("EGL unavailable for screen share")
+                val helper = SurfaceTextureHelper.create("ScreenCaptureThread", egl)
                     ?: throw IllegalStateException("Failed to create screen capture thread")
                 capturer.initialize(helper, appContext, source.capturerObserver)
                 val (width, height) = screenCaptureSize()
@@ -885,7 +971,8 @@ class WebRtcCallEngine(context: Context) {
             factory = null
             runCatching { audioDeviceModule?.release() }
             audioDeviceModule = null
-            runCatching { eglBase.release() }
+            runCatching { eglBase?.release() }
+            _eglContextFlow.value = null
         }
         restoreAudioMode()
     }
@@ -941,7 +1028,10 @@ class WebRtcCallEngine(context: Context) {
         override fun onRenegotiationNeeded() = Unit
 
         override fun onAddTrack(receiver: RtpReceiver, streams: Array<out MediaStream>) {
-            (receiver.track() as? VideoTrack)?.let { _remoteVideoTrack.value = it }
+            (receiver.track() as? VideoTrack)?.let {
+                ensureEglContext() // renderer needs EGL even on audio-first calls
+                _remoteVideoTrack.value = it
+            }
         }
 
         override fun onRemoveTrack(receiver: RtpReceiver) {
@@ -953,6 +1043,7 @@ class WebRtcCallEngine(context: Context) {
 
         override fun onTrack(transceiver: RtpTransceiver) {
             (transceiver.receiver.track() as? VideoTrack)?.let {
+                ensureEglContext()
                 _remoteVideoTrack.value = it
             }
         }
@@ -1008,6 +1099,13 @@ class WebRtcCallEngine(context: Context) {
                     PeerConnectionFactory.InitializationOptions.builder(context.applicationContext)
                         .createInitializationOptions()
                 )
+                if (com.example.BuildConfig.DEBUG) {
+                    // Pre-abort native diagnostics in debug builds only;
+                    // release log-stripping is unaffected.
+                    runCatching {
+                        Logging.enableLogToDebugOutput(Logging.Severity.LS_INFO)
+                    }
+                }
             }
         }
     }

@@ -61,6 +61,19 @@ class AetherMediaService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Whole command guarded with Throwable: channel/notification
+        // build failures must not crash, and stopSelf must never run
+        // unpromoted (promoteThenStop owns that invariant).
+        try {
+            return onStartCommandGuarded(intent, flags, startId)
+        } catch (t: Throwable) {
+            Log.e(TAG, "onStartCommand failed", t)
+            runCatching { promoteThenStop() }
+            return START_NOT_STICKY
+        }
+    }
+
+    private fun onStartCommandGuarded(intent: Intent?, flags: Int, startId: Int): Int {
         ensureNotificationChannel()
         when (intent?.action) {
             ACTION_STOP_ALL -> {
@@ -195,8 +208,8 @@ class AetherMediaService : Service() {
             try {
                 startForeground(NOTIFICATION_ID, notification, typeMask)
                 return typeMask
-            } catch (e: Exception) {
-                Log.w(TAG, "startForeground typeMask=$typeMask failed: ${e.message}")
+            } catch (t: Throwable) {
+                Log.w(TAG, "startForeground typeMask=$typeMask failed: ${t.message}")
             }
         }
         Log.e(TAG, "Could not promote to foreground with any mask (incl. phoneCall-only)")
