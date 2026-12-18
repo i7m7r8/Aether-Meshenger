@@ -11,9 +11,7 @@
     public static int wtf(...);
     public static int println(...);
 }
--assumenosideeffects class java.io.PrintStream {
-    public void println(...);
-    public void print(...);
-}
+# NOTE: no PrintStream/PrintWriter rule — P2P protocol framing uses
+# writer.println(frame); a broad println strip would break messaging.
 # No source file / line numbers in release stack traces.
 -renamesourcefileattribute SourceFile

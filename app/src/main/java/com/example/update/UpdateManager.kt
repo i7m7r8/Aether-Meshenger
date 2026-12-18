@@ -6,7 +6,9 @@ import android.content.Intent
 import android.content.pm.PackageInfo
 import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import com.example.BuildConfig
 import java.io.File
 import java.io.FileOutputStream
@@ -318,6 +320,21 @@ class UpdateManager(private val context: Context) {
     }
 
     private fun install(apk: File) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            !context.packageManager.canRequestPackageInstalls()
+        ) {
+            // Send the user to the unknown-sources toggle for this app;
+            // they tap Download & install again after allowing it.
+            val intent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:${context.packageName}")
+            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(intent)
+            _state.value = UpdateState.Failed(
+                "Allow AetherMesh to install updates, then tap Download & install again."
+            )
+            return
+        }
         val installer = context.packageManager.packageInstaller
         val params = PackageInstaller.SessionParams(
             PackageInstaller.SessionParams.MODE_FULL_INSTALL

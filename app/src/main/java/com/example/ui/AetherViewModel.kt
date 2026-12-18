@@ -271,7 +271,10 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             delay(3_000)
             while (true) {
-                app.updateManager.maybeAutoCheck(viewModelScope, settings.value.autoUpdateCheck)
+                app.updateManager.maybeAutoCheck(
+                    viewModelScope,
+                    settings.value.autoUpdateCheck && !settings.value.torParanoidMode
+                )
                 delay(6L * 60 * 60 * 1000)
             }
         }
