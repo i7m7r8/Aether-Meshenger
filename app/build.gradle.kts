@@ -185,16 +185,3 @@ tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
 }
 
 
-// CI uploads .../apk/debug/app-debug.apk; name the arm64 split that way.
-androidComponents {
-  onVariants { variant ->
-    variant.outputs.forEach { output ->
-      val abi = output.filters
-        .firstOrNull { it.filterType == com.android.build.api.variant.FilterConfiguration.FilterType.ABI }
-        ?.identifier
-      if (abi == "arm64-v8a") {
-        output.outputFileName.set("app-${variant.buildType}.apk")
-      }
-    }
-  }
-}
