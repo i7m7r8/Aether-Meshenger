@@ -33,7 +33,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.resume
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -1829,13 +1828,13 @@ class P2pNetworkEngine(private val context: Context) {
                         runCatching {
                             manager.resolveService(service, object : NsdManager.ResolveListener {
                                 override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) {
-                                    if (cont.isActive) cont.resume(null) { _, _, _ -> }
+                                    if (cont.isActive) cont.resumeWith(Result.success(null))
                                 }
                                 override fun onServiceResolved(info: NsdServiceInfo) {
-                                    if (cont.isActive) cont.resume(info) { _, _, _ -> }
+                                    if (cont.isActive) cont.resumeWith(Result.success(info))
                                 }
                             })
-                        }.onFailure { if (cont.isActive) cont.resume(null) { _, _, _ -> } }
+                        }.onFailure { if (cont.isActive) cont.resumeWith(Result.success(null)) }
                     }
                     if (resolved != null) {
                         onNsdResolved(resolved)
