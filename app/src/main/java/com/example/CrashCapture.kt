@@ -27,6 +27,7 @@ import java.util.Locale
 object CrashCapture {
 
     private const val CRASH_FILE = "last_crash.txt"
+    private const val STAGE_FILE = "call_stage.txt"
     private const val PREFS = "crash_capture"
     private const val KEY_LAST_EXIT_SHOWN_MS = "last_exit_shown_ms"
 
@@ -65,6 +66,38 @@ object CrashCapture {
                 kotlin.system.exitProcess(10)
             }
         }
+    }
+
+    /**
+     * Persist the last native call stage reached (synchronously, with
+     * fsync) before entering a native WebRTC step. A SIGSEGV leaves no
+     * Java trace; on next launch the crash dialog shows this stage, which
+     * pinpoints the exact native call that died. Cleared on connect.
+     */
+    fun markStage(context: Context, stage: String) {
+        runCatching {
+            val file = File(context.filesDir, STAGE_FILE)
+            java.io.FileOutputStream(file).use { out ->
+                out.write((stage + "\n" + System.currentTimeMillis()).toByteArray())
+                out.fd.sync()
+            }
+        }
+    }
+
+    fun clearStage(context: Context) {
+        runCatching { File(context.filesDir, STAGE_FILE).delete() }
+    }
+
+    /** Pure formatter for the persisted stage (unit-tested). */
+    fun formatStage(raw: String?): String? {
+        val lines = raw?.trim()?.lines().orEmpty()
+        val stage = lines.firstOrNull()?.takeIf { it.isNotBlank() } ?: return null
+        val ts = lines.getOrNull(1)?.toLongOrNull()
+        val whenText = ts?.let {
+            SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(it))
+        }
+        return "Last call stage reached: " + stage +
+            (whenText?.let { " at " + it } ?: "")
     }
 
     /** Pure formatter (unit-tested). First line is machine-parseable. */
@@ -174,6 +207,15 @@ object CrashCapture {
                 }
             }
         }
+        if (parts.isNotEmpty()) {
+            runCatching {
+                val stageFile = File(context.filesDir, STAGE_FILE)
+                if (stageFile.exists()) {
+                    formatStage(stageFile.readText())?.let { parts += it }
+                }
+            }
+        }
+        runCatching { File(context.filesDir, STAGE_FILE).delete() }
         return parts.takeIf { it.isNotEmpty() }?.joinToString("\n\n---\n\n")
     }
 }

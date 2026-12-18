@@ -12,6 +12,7 @@ import android.os.Build
 import android.util.Log
 import android.view.WindowManager
 import androidx.core.content.ContextCompat
+import com.example.CrashCapture
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -198,7 +199,9 @@ class WebRtcCallEngine(context: Context, private val wantVideo: Boolean = true) 
     private var remoteDescriptionSet = false
 
     init {
+        CrashCapture.markStage(appContext, "engine-init")
         ensureNativeInitialized(appContext)
+        CrashCapture.markStage(appContext, "native-initialized")
         if (wantVideo) {
             eglBase = EglBase.create()
             _eglContextFlow.value = eglBase?.eglBaseContext
@@ -210,6 +213,7 @@ class WebRtcCallEngine(context: Context, private val wantVideo: Boolean = true) 
         // whole process (uncatchable SIGABRT). WebRTC's software AEC/NS
         // still runs via the goog* audio constraints in
         // ensurePeerConnection, so echo/noise handling is not lost.
+        CrashCapture.markStage(appContext, "adm-create")
         val adm = JavaAudioDeviceModule.builder(appContext)
             .setUseHardwareAcousticEchoCanceler(false)
             .setUseHardwareNoiseSuppressor(false)
@@ -280,6 +284,7 @@ class WebRtcCallEngine(context: Context, private val wantVideo: Boolean = true) 
         } catch (t: Throwable) {
             Log.w(TAG, "Hardware codec preflight failed; using software codecs", t)
         }
+        CrashCapture.markStage(appContext, "factory-create")
         factory = PeerConnectionFactory.builder()
             .setOptions(PeerConnectionFactory.Options().apply {
                 // disableNetworkMonitor: WebRTC's NetworkMonitorAutoDetect
@@ -352,9 +357,18 @@ class WebRtcCallEngine(context: Context, private val wantVideo: Boolean = true) 
                 tcpCandidatePolicy = PeerConnection.TcpCandidatePolicy.ENABLED
                 candidateNetworkPolicy = PeerConnection.CandidateNetworkPolicy.ALL
                 iceCandidatePoolSize = 10
-                stunCandidateKeepaliveIntervalMs = 5_000
+                // Do NOT set stunCandidateKeepaliveIntervalMs (or any other
+                // nullable Integer ICE field): in libwebrtc 144,
+                // P2PTransportChannel::SetIceConfig dereferences
+                // allocator_session() when the keepalive value differs from
+                // the channel default, but at first ApplyDescription the
+                // allocator_sessions_ vector is still empty -> null deref
+                // SIGSEGV on network_thread (owner tombstone 2026-12-18,
+                // pc 0x911fc8, both audio+video). Leave null: native
+                // default STUN keepalive applies.
                 // No TURN server: CGNAT/symmetric-NAT pairs may fail to connect.
             }
+            CrashCapture.markStage(appContext, "peerconnection-create")
             val pc = pcFactory.createPeerConnection(config, peerConnectionObserver)
             if (pc == null) {
                 listener?.onError("Failed to create PeerConnection")
@@ -401,6 +415,7 @@ class WebRtcCallEngine(context: Context, private val wantVideo: Boolean = true) 
     fun createOffer(isVideo: Boolean, listener: Listener, onSdp: (String) -> Unit) {
         this.listener = listener
         val pc = ensurePeerConnection(isVideo = isVideo, includeVideo = true) ?: return
+        CrashCapture.markStage(appContext, "offer-create")
         pc.createOffer(object : SdpObserver {
             override fun onCreateSuccess(description: SessionDescription) {
                 pc.setLocalDescription(object : SdpObserver {
@@ -437,6 +452,7 @@ class WebRtcCallEngine(context: Context, private val wantVideo: Boolean = true) 
         // an invalid answer. Our own offers always include video.
         val offerHasVideo = remoteOfferSdp.lineSequence().any { it.startsWith("m=video") }
         val pc = ensurePeerConnection(isVideo = isVideo, includeVideo = offerHasVideo) ?: return
+        CrashCapture.markStage(appContext, "answer-set-remote")
         val offer = SessionDescription(SessionDescription.Type.OFFER, remoteOfferSdp)
         pc.setRemoteDescription(object : SdpObserver {
             override fun onSetSuccess() {
@@ -1002,6 +1018,7 @@ class WebRtcCallEngine(context: Context, private val wantVideo: Boolean = true) 
         override fun onIceConnectionReceivingChange(receiving: Boolean) = Unit
 
         override fun onIceGatheringChange(state: PeerConnection.IceGatheringState) {
+            CrashCapture.markStage(appContext, "ice-gathering-" + state.name.lowercase())
             iceGatheringState = state.name.lowercase()
             emitDiagnostics()
         }
@@ -1049,6 +1066,11 @@ class WebRtcCallEngine(context: Context, private val wantVideo: Boolean = true) 
         }
 
         override fun onConnectionChange(state: PeerConnection.PeerConnectionState) {
+            if (state == PeerConnection.PeerConnectionState.CONNECTED) {
+                CrashCapture.clearStage(appContext)
+            } else {
+                CrashCapture.markStage(appContext, "connection-" + state.name.lowercase())
+            }
             listener?.onConnectionStateChanged(
                 when (state) {
                     PeerConnection.PeerConnectionState.NEW -> "new"

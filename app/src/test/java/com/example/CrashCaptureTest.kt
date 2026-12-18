@@ -59,4 +59,14 @@ class CrashCaptureTest {
         assertNull(CrashCapture.formatExitReason(11, 0, null, 1L))
         assertNull(CrashCapture.formatExitReason(16, 0, null, 1L))
     }
+
+    @Test
+    fun formatStage_showsLastNativeStage() {
+        val text = CrashCapture.formatStage("offer-create\n1700000000000")
+        assertTrue(text!!.contains("Last call stage reached: offer-create"))
+        assertNull(CrashCapture.formatStage(null))
+        assertNull(CrashCapture.formatStage("  "))
+        assertTrue(CrashCapture.formatStage("ice-gathering-gathering")!!
+            .contains("ice-gathering-gathering"))
+    }
 }
