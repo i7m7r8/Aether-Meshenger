@@ -3,6 +3,10 @@ name: Release AetherMesh
 permissions:
   contents: write
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 on:
   push:
     tags: ["v*"]
@@ -76,7 +80,7 @@ jobs:
           ls -l dist/
 
           # Previous release (for delta patches): newest tag != current.
-          PREV_TAG=$(gh release list --limit 10 --json tagName \
+          PREV_TAG=$(gh release list --limit 10 --exclude-drafts --exclude-pre-releases --json tagName \
             --jq "[.[] | select(.tagName != \"$TAG\")][0].tagName // empty" || true)
           if [ -n "$PREV_TAG" ]; then
             echo "Previous release: $PREV_TAG"
@@ -89,7 +93,7 @@ jobs:
             echo "DELTA_FROM_VERSION_CODE=$PREV_CODE" >> "$GITHUB_ENV"
             export DELTA_FROM_VERSION_CODE="$PREV_CODE"
             for abi in arm64-v8a armeabi-v7a x86_64; do
-              key="DELTA_FROM_SHA256_$(echo "$abi" | tr '-.' '__')"
+              key="DELTA_FROM_SHA256_$(echo "$abi" | tr '.-' '__')"
               sha=$(python3 -c "
           import json,sys
           m=json.load(open('prev/aether-update.json'))
@@ -126,14 +130,11 @@ jobs:
           VERSION_CODE: ${{ steps.version.outputs.version_code }}
         run: |
           cd dist
+          shopt -s nullglob
+          assets=(AetherMesh-v$VERSION_NAME-*.apk AetherMesh-v$VERSION_NAME-*.aedelta)
           python3 ../tools/make_update_manifest.py \
             "v$VERSION_NAME" "$VERSION_CODE" "$VERSION_NAME" \
-            "../docs/releases/v$VERSION_NAME.md" \
-            AetherMesh-v$VERSION_NAME-*.apk AetherMesh-v$VERSION_NAME-*.aedelta 2>/dev/null || \
-          python3 ../tools/make_update_manifest.py \
-            "v$VERSION_NAME" "$VERSION_CODE" "$VERSION_NAME" \
-            "../docs/releases/v$VERSION_NAME.md" \
-            AetherMesh-v$VERSION_NAME-*.apk
+            "../docs/releases/v$VERSION_NAME.md" "${assets[@]}"
           mv sha256sums.txt "AetherMesh-v$VERSION_NAME-sha256sums.txt"
           ls -l
 
@@ -160,9 +161,9 @@ jobs:
             fi
             echo "Release $TAG exists; uploading assets (clobber)."
           elif [ -f "$NOTES" ]; then
-            gh release create "$TAG" --title "AetherMesh $TAG" --notes-file "$NOTES"
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "AetherMesh $TAG" --notes-file "$NOTES"
           else
-            gh release create "$TAG" --title "AetherMesh $TAG" --generate-notes
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "AetherMesh $TAG" --generate-notes
           fi
           gh release upload "$TAG" dist/* --clobber
           gh release view "$TAG" --json url,assets \
