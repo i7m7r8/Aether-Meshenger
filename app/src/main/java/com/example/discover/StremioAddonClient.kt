@@ -216,6 +216,8 @@ class StremioAddonClient(
                 title = title.take(300),
                 description = item.optString("description").takeUnless { it == "null" }?.take(4_000).orEmpty(),
                 year = item.optString("year").takeIf { it.matches(Regex("[0-9]{4}")) }
+                    ?: item.optString("releaseInfo").takeIf { it.matches(Regex("[0-9]{4}(?:[-/].*)?")) }
+                        ?.take(4)
             )
         }
     }
