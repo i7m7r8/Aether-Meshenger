@@ -199,8 +199,8 @@ tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
 
 // Surface configuration-phase failures as annotations too (task listener
 // above only sees task failures; a config failure is otherwise invisible).
-gradle.buildFinished {
-  failure?.let { f ->
+gradle.buildFinished { result ->
+  result.failure?.let { f ->
     val chain = generateSequence(f) { it.cause }.take(8)
       .joinToString(" <- ") { it.toString() }
     println("::error::AETHER_CI_BUILD_FAIL :: " +
