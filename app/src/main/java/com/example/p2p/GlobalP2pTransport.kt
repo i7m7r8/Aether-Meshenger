@@ -17,6 +17,7 @@ import java.net.DatagramSocket
 import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.MulticastSocket
 import java.net.NetworkInterface
 import java.net.URL
@@ -43,15 +44,17 @@ data class PeerEndpointCandidate(
     val publicIp: String?,
     val publicPort: Int,
     val onionAddress: String?,
-    val publicKeyHex: String
+    val publicKeyHex: String,
+    val lastHeardMs: Long = System.currentTimeMillis()
 )
 
 /**
  * Standalone Global Serverless P2P Transport (Zero-Server, Tor-Optional):
- * 1. Dedicated UDP DatagramSocket on the same port as TCP P2P listener.
- * 2. RFC 5389 STUN Binding client for discovering Public IPv4 & External NAT Port.
- * 3. UPnP IGD SSDP + SOAP AddPortMapping for automatic router port forwarding.
- * 4. Bidirectional UDP Hole Punching + Peer DHT Gossip + binary UDP voice frames.
+ * 1. Dedicated SO_REUSEADDR UDP DatagramSocket on same port as TCP P2P listener.
+ * 2. Fixes DatagramPacket length reset per-receive so large packets never truncate.
+ * 3. RFC 5389 STUN Binding client for discovering Public IPv4 & External NAT Port.
+ * 4. UPnP IGD SSDP + SOAP AddPortMapping for automatic router port forwarding.
+ * 5. Bidirectional UDP Hole Punching, LAN Broadcast ANNOUNCE, DHT Gossip, & UDP voice frames.
  */
 class GlobalP2pTransport {
 
@@ -80,8 +83,21 @@ class GlobalP2pTransport {
         onPacketReceived = onTextFrame
         onAudioPacketReceived = onAudioFrame
 
-        val sock = udpSocket ?: runCatching { DatagramSocket(preferredPort) }
-            .getOrElse { DatagramSocket(0) }
+        val sock = udpSocket ?: runCatching {
+            DatagramSocket(null).apply {
+                reuseAddress = true
+                receiveBufferSize = 262_144
+                sendBufferSize = 262_144
+                bind(InetSocketAddress(preferredPort))
+            }
+        }.getOrElse {
+            DatagramSocket(null).apply {
+                reuseAddress = true
+                receiveBufferSize = 262_144
+                sendBufferSize = 262_144
+                bind(InetSocketAddress(0))
+            }
+        }
         udpSocket = sock
         val boundPort = sock.localPort
 
@@ -89,10 +105,12 @@ class GlobalP2pTransport {
 
         if (receiveJob == null || receiveJob?.isActive != true) {
             receiveJob = scope.launch {
-                val buf = ByteArray(16_384)
+                val buf = ByteArray(65_507)
                 val packet = DatagramPacket(buf, buf.size)
                 while (isActive && !sock.isClosed) {
                     try {
+                        // CRITICAL: Reset packet buffer/length before every receive!
+                        packet.setData(buf, 0, buf.size)
                         sock.receive(packet)
                         val len = packet.length
                         if (len <= 0) continue
@@ -121,11 +139,16 @@ class GlobalP2pTransport {
 
                         val text = String(data, Charsets.UTF_8).trim()
                         if (text.isNotEmpty()) {
-                            onPacketReceived?.invoke(text, senderIp, senderPort)
+                            scope.launch {
+                                runCatching {
+                                    onPacketReceived?.invoke(text, senderIp, senderPort)
+                                }
+                            }
                         }
                     } catch (e: Exception) {
                         if (!sock.isClosed) {
                             Log.w(TAG, "UDP receive warning: ${e.message}")
+                            delay(25)
                         }
                     }
                 }
@@ -138,10 +161,13 @@ class GlobalP2pTransport {
 
         if (keepAliveJob == null || keepAliveJob?.isActive != true) {
             keepAliveJob = scope.launch {
+                var ticks = 0
                 while (isActive && !sock.isClosed) {
-                    delay(25_000)
+                    delay(15_000)
+                    ticks++
                     punchKnownPeers(localNodeId, boundPort)
-                    if (_info.value.publicIp == null) {
+                    gossipDhtToPeers(localNodeId)
+                    if (_info.value.publicIp == null || ticks % 8 == 0) {
                         probePublicStun()
                     }
                 }
@@ -176,7 +202,26 @@ class GlobalP2pTransport {
     }
 
     fun registerPeerCandidate(candidate: PeerEndpointCandidate) {
-        dhtPeers[candidate.nodeId] = candidate
+        val existing = dhtPeers[candidate.nodeId]
+        val merged = if (existing == null) {
+            candidate
+        } else {
+            existing.copy(
+                displayName = candidate.displayName.ifBlank { existing.displayName },
+                lanIp = candidate.lanIp ?: existing.lanIp,
+                lanPort = if (candidate.lanPort > 0) candidate.lanPort else existing.lanPort,
+                publicIp = candidate.publicIp ?: existing.publicIp,
+                publicPort = if (candidate.publicPort > 0) candidate.publicPort else existing.publicPort,
+                onionAddress = candidate.onionAddress ?: existing.onionAddress,
+                publicKeyHex = if (candidate.publicKeyHex != candidate.nodeId && candidate.publicKeyHex.length > 16) {
+                    candidate.publicKeyHex
+                } else {
+                    existing.publicKeyHex
+                },
+                lastHeardMs = System.currentTimeMillis()
+            )
+        }
+        dhtPeers[candidate.nodeId] = merged
         _info.update { it.copy(dhtPeerCount = dhtPeers.size) }
     }
 
@@ -185,10 +230,30 @@ class GlobalP2pTransport {
         if (sock.isClosed || host.isBlank() || port !in 1..65535 || host.endsWith(".onion", true)) return false
         return runCatching {
             val bytes = text.toByteArray(Charsets.UTF_8)
+            if (bytes.size > 60_000) return false
             val addr = InetAddress.getByName(host)
             sock.send(DatagramPacket(bytes, bytes.size, addr, port))
             true
         }.getOrDefault(false)
+    }
+
+    fun broadcastLanFrame(port: Int, text: String) {
+        val sock = udpSocket ?: return
+        if (sock.isClosed) return
+        runCatching {
+            sock.broadcast = true
+            val bytes = text.toByteArray(Charsets.UTF_8)
+            sock.send(DatagramPacket(bytes, bytes.size, InetAddress.getByName("255.255.255.255"), port))
+            NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+                .filter { it.isUp && !it.isLoopback }
+                .flatMap { it.interfaceAddresses }
+                .mapNotNull { it.broadcast }
+                .forEach { bcast ->
+                    runCatching {
+                        sock.send(DatagramPacket(bytes, bytes.size, bcast, port))
+                    }
+                }
+        }
     }
 
     fun sendUdpAudioFrame(host: String, port: Int, localNodeId: String, pcmBytes: ByteArray): Boolean {
@@ -213,15 +278,37 @@ class GlobalP2pTransport {
         val pub = _info.value
         var punches = 0
         dhtPeers.values.forEach { peer ->
+            if (peer.nodeId == localNodeId) return@forEach
             val punchFrame = "PUNCH|$localNodeId|$listenPort|${pub.publicIp ?: ""}|${pub.publicPort}"
             peer.lanIp?.takeIf { !it.endsWith(".onion", true) }?.let {
                 if (sendUdpText(it, peer.lanPort, punchFrame)) punches++
             }
-            peer.publicIp?.takeIf { it.isNotBlank() && peer.publicPort > 0 }?.let {
+            peer.publicIp?.takeIf { it.isNotBlank() && peer.publicPort > 0 && it != peer.lanIp }?.let {
                 if (sendUdpText(it, peer.publicPort, punchFrame)) punches++
             }
         }
         _info.update { it.copy(activeHolePunches = punches) }
+    }
+
+    private fun gossipDhtToPeers(localNodeId: String) {
+        if (dhtPeers.isEmpty()) return
+        val entries = dhtPeers.values
+            .filter { it.nodeId != localNodeId && !it.publicIp.isNullOrBlank() && it.publicPort > 0 }
+            .take(10)
+            .joinToString(";") { p ->
+                "${p.nodeId},${p.displayName.replace(",", " ").replace(";", " ")},${p.publicIp},${p.publicPort},${p.publicKeyHex}"
+            }
+        if (entries.isBlank()) return
+        val frame = "DHT_SYNC|$localNodeId|$entries"
+        dhtPeers.values.forEach { peer ->
+            if (peer.nodeId == localNodeId) return@forEach
+            peer.publicIp?.takeIf { !it.endsWith(".onion", true) && peer.publicPort > 0 }?.let {
+                sendUdpText(it, peer.publicPort, frame)
+            }
+            peer.lanIp?.takeIf { !it.endsWith(".onion", true) && peer.lanPort > 0 }?.let {
+                sendUdpText(it, peer.lanPort, frame)
+            }
+        }
     }
 
     private suspend fun probePublicStun(): Pair<String, Int>? {

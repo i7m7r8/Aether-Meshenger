@@ -3,6 +3,7 @@ package com.example.data.repository
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.provider.OpenableColumns
 import com.example.crypto.QuantumCryptoEngine
 import com.example.data.local.AppDatabase
 import com.example.data.local.ChatEntity
@@ -37,6 +38,8 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import org.json.JSONObject
+import java.io.File
 import java.util.UUID
 
 data class IncomingCallInvite(
@@ -235,20 +238,25 @@ class AetherRepository(
                     is IncomingP2pEvent.PeerDiscovered -> {
                         val existing = db.peerDao().getPeer(event.nodeId)
                         val virtualOctet = (event.nodeId.hashCode() and 0x7F).coerceIn(11, 250)
+                        val resolvedPubKey = if (event.publicKeyHex != event.nodeId && event.publicKeyHex.length > 16) {
+                            event.publicKeyHex
+                        } else {
+                            existing?.publicKeyHex ?: event.publicKeyHex
+                        }
                         val peer = PeerEntity(
                             nodeId = event.nodeId,
-                            displayName = event.displayName,
-                            onionAddress = event.onionAddress,
+                            displayName = event.displayName.ifBlank { existing?.displayName ?: "Peer ${event.nodeId.take(6)}" },
+                            onionAddress = event.onionAddress.ifBlank { existing?.onionAddress ?: "${event.nodeId.take(16)}.onion" },
                             ipAddress = event.ipAddress,
                             port = event.port,
                             meshVirtualIp = existing?.meshVirtualIp ?: "10.66.0.$virtualOctet",
-                            publicKeyHex = event.publicKeyHex,
+                            publicKeyHex = resolvedPubKey,
                             latencyMs = event.measuredLatencyMs,
                             isOnline = true,
                             isVerified = existing?.isVerified ?: false,
                             hopCount = 1,
                             lastSeenAt = System.currentTimeMillis(),
-                            avatarColorHex = 0xFF38BDF8
+                            avatarColorHex = existing?.avatarColorHex ?: 0xFF38BDF8
                         )
                         db.peerDao().upsertPeer(peer)
                         p2pEngine.registerKnownPeer(
@@ -265,40 +273,78 @@ class AetherRepository(
                         )
                     }
                     is IncomingP2pEvent.MessageReceived -> {
-                        val targetChatId = if (db.chatDao().getChat(event.chatId) != null) {
-                            event.chatId
-                        } else {
-                            "direct_${event.senderNodeId.take(12)}"
-                        }
-                        if (db.chatDao().getChat(targetChatId) == null) {
-                            db.chatDao().upsertChat(
-                                ChatEntity(
-                                    chatId = targetChatId,
-                                    title = event.senderName,
-                                    subtitle = "Serverless P2P • ${event.senderNodeId.take(10)}",
-                                    type = ChatType.DIRECT,
-                                    peerNodeId = event.senderNodeId,
-                                    folder = ChatFolder.DIRECT,
-                                    lastMessagePreview = event.plaintextContent,
-                                    lastMessageTime = event.timestamp,
-                                    unreadCount = 1,
-                                    isPinned = false,
-                                    isMuted = false,
-                                    selfDestructSeconds = 0,
-                                    chainHeadHash = QuantumCryptoEngine.GENESIS_PREV_HASH,
-                                    blockHeight = 0L,
-                                    memberCount = 2,
-                                    avatarColorHex = 0xFF00E5FF
-                                )
-                            )
-                        }
+                        val targetChatId = ensureDirectChatAndSyncPeer(
+                            event.chatId,
+                            event.senderNodeId,
+                            event.senderName,
+                            event.senderPublicKeyHex,
+                            event.plaintextContent,
+                            event.timestamp
+                        )
                         appendIncomingMessage(
                             chatId = targetChatId,
+                            messageId = event.messageId,
                             senderNodeId = event.senderNodeId,
                             senderName = event.senderName,
                             content = event.plaintextContent,
+                            messageType = MessageType.TEXT,
                             timestamp = event.timestamp
                         )
+                    }
+                    is IncomingP2pEvent.MediaMessageReceived -> {
+                        val mType = runCatching { MessageType.valueOf(event.mediaType) }.getOrDefault(MessageType.FILE)
+                        val previewLabel = when (mType) {
+                            MessageType.IMAGE -> "Photo"
+                            MessageType.VIDEO -> "Video"
+                            MessageType.VOICE -> "Voice message (${event.voiceDurationSec}s)"
+                            else -> event.fileName
+                        }
+                        val targetChatId = ensureDirectChatAndSyncPeer(
+                            event.chatId,
+                            event.senderNodeId,
+                            event.senderName,
+                            event.senderPublicKeyHex,
+                            previewLabel,
+                            event.timestamp
+                        )
+                        var localSavedPath: String? = null
+                        if (event.mediaBytes != null && event.mediaBytes.isNotEmpty()) {
+                            val dir = File(context.filesDir, "chat_media").apply { mkdirs() }
+                            val safeName = event.fileName.replace(Regex("[\\\\/:*?\"<>|]"), "_")
+                            val outFile = File(dir, "${event.messageId}_$safeName")
+                            runCatching {
+                                outFile.writeBytes(event.mediaBytes)
+                                localSavedPath = outFile.absolutePath
+                            }
+                        }
+
+                        appendIncomingMessage(
+                            chatId = targetChatId,
+                            messageId = event.messageId,
+                            senderNodeId = event.senderNodeId,
+                            senderName = event.senderName,
+                            content = event.caption.ifBlank { previewLabel },
+                            messageType = mType,
+                            attachmentUri = localSavedPath,
+                            attachmentCid = event.cid,
+                            attachmentName = event.fileName,
+                            attachmentSizeBytes = event.totalSizeBytes,
+                            voiceDurationSec = event.voiceDurationSec,
+                            timestamp = event.timestamp
+                        )
+
+                        // If large media wasn't sent inline, pull its pieces from sender via P2P SWARM_PIECE_REQ
+                        if (localSavedPath == null && !event.cid.isNullOrBlank() && event.totalSizeBytes > 0L) {
+                            scope.launch {
+                                pullMediaPiecesFromPeer(
+                                    messageId = event.messageId,
+                                    peerNodeId = event.senderNodeId,
+                                    cid = event.cid,
+                                    fileName = event.fileName,
+                                    totalSizeBytes = event.totalSizeBytes
+                                )
+                            }
+                        }
                     }
                     is IncomingP2pEvent.CallSignalReceived -> {
                         val chatId = "direct_${event.peerNodeId.take(12)}"
@@ -323,9 +369,11 @@ class AetherRepository(
                                     }
                                     appendIncomingMessage(
                                         chatId = chatId,
+                                        messageId = UUID.randomUUID().toString(),
                                         senderNodeId = event.peerNodeId,
                                         senderName = event.peerName,
                                         content = label,
+                                        messageType = MessageType.CALL_LOG,
                                         timestamp = System.currentTimeMillis()
                                     )
                                 }
@@ -341,9 +389,11 @@ class AetherRepository(
                                 if (db.chatDao().getChat(chatId) != null) {
                                     appendIncomingMessage(
                                         chatId = chatId,
+                                        messageId = UUID.randomUUID().toString(),
                                         senderNodeId = event.peerNodeId,
                                         senderName = event.peerName,
                                         content = "Peer ended call",
+                                        messageType = MessageType.CALL_LOG,
                                         timestamp = System.currentTimeMillis()
                                     )
                                 }
@@ -352,6 +402,83 @@ class AetherRepository(
                     }
                 }
             }
+        }
+    }
+
+    private suspend fun ensureDirectChatAndSyncPeer(
+        rawChatId: String,
+        senderNodeId: String,
+        senderName: String,
+        senderPublicKeyHex: String,
+        preview: String,
+        timestamp: Long
+    ): String {
+        val existingPeer = db.peerDao().getPeer(senderNodeId)
+        if (existingPeer != null && senderPublicKeyHex.length > 16 && existingPeer.publicKeyHex != senderPublicKeyHex) {
+            db.peerDao().upsertPeer(existingPeer.copy(publicKeyHex = senderPublicKeyHex, isOnline = true, lastSeenAt = timestamp))
+        }
+        val targetChatId = if (db.chatDao().getChat(rawChatId) != null) {
+            rawChatId
+        } else {
+            "direct_${senderNodeId.take(12)}"
+        }
+        if (db.chatDao().getChat(targetChatId) == null) {
+            db.chatDao().upsertChat(
+                ChatEntity(
+                    chatId = targetChatId,
+                    title = senderName,
+                    subtitle = "Serverless P2P • ${senderNodeId.take(10)}",
+                    type = ChatType.DIRECT,
+                    peerNodeId = senderNodeId,
+                    folder = ChatFolder.DIRECT,
+                    lastMessagePreview = preview,
+                    lastMessageTime = timestamp,
+                    unreadCount = 1,
+                    isPinned = false,
+                    isMuted = false,
+                    selfDestructSeconds = 0,
+                    chainHeadHash = QuantumCryptoEngine.GENESIS_PREV_HASH,
+                    blockHeight = 0L,
+                    memberCount = 2,
+                    avatarColorHex = 0xFF00E5FF
+                )
+            )
+        }
+        return targetChatId
+    }
+
+    private suspend fun pullMediaPiecesFromPeer(
+        messageId: String,
+        peerNodeId: String,
+        cid: String,
+        fileName: String,
+        totalSizeBytes: Long
+    ) {
+        val peer = db.peerDao().getPeer(peerNodeId) ?: return
+        val settings = settingsRepository.settingsFlow.first()
+        val host = if (settings.torParanoidMode) peer.onionAddress else peer.ipAddress
+        val port = if (settings.torParanoidMode) 42420 else peer.port
+        val pieceSize = 256 * 1024
+        val totalPieces = ((totalSizeBytes + pieceSize - 1) / pieceSize).toInt().coerceAtLeast(1)
+        val dir = File(context.filesDir, "chat_media").apply { mkdirs() }
+        val safeName = fileName.replace(Regex("[\\\\/:*?\"<>|]"), "_")
+        val outFile = File(dir, "${messageId}_$safeName")
+
+        var ok = true
+        outFile.outputStream().use { out ->
+            for (idx in 0 until totalPieces) {
+                val chunk = p2pEngine.requestSwarmPiece(host, port, cid, idx, settings.torSocksBridge || settings.torParanoidMode)
+                if (chunk == null) {
+                    ok = false
+                    break
+                }
+                out.write(chunk)
+            }
+        }
+        if (ok && outFile.length() > 0L) {
+            db.messageDao().updateMessageAttachment(messageId, outFile.absolutePath)
+        } else {
+            runCatching { outFile.delete() }
         }
     }
 
@@ -371,7 +498,7 @@ class AetherRepository(
             publicKeyHex = parsed.publicKeyHex,
             latencyMs = 0,
             isOnline = true,
-            isVerified = true, // Verified via physical/out-of-band QR exchange
+            isVerified = true,
             hopCount = if (useOnionRoute) 3 else 1,
             lastSeenAt = System.currentTimeMillis(),
             avatarColorHex = if (useOnionRoute) 0xFFA855F7 else 0xFF00FFA3
@@ -674,8 +801,9 @@ class AetherRepository(
 
         val previewText = when (messageType) {
             MessageType.VOICE -> "Voice message (${voiceDurationSec}s)"
-            MessageType.IMAGE -> "Photo • ${attachmentName ?: "Encrypted"}"
-            MessageType.FILE -> "Swarm File • ${attachmentName ?: "CID"}"
+            MessageType.IMAGE -> "Photo • ${attachmentName ?: "Image"}"
+            MessageType.VIDEO -> "Video • ${attachmentName ?: "Clip"}"
+            MessageType.FILE -> "File • ${attachmentName ?: "Attachment"}"
             else -> content
         }
         db.chatDao().updateChat(
@@ -687,19 +815,55 @@ class AetherRepository(
             )
         )
 
-        // Dispatch AES-GCM encrypted wire frame over TCP / Tor SOCKS5
-        if (peer != null && messageType != MessageType.SYSTEM) {
+        // Dispatch encrypted text or encrypted media bytes over P2P
+        if (peer != null && messageType != MessageType.SYSTEM && peer.nodeId != identity.nodeId) {
             val settings = settingsRepository.settingsFlow.first()
             scope.launch {
+                val useTor = settings.torSocksBridge || settings.torParanoidMode
                 val host = if (settings.torParanoidMode) peer.onionAddress else peer.ipAddress
                 val port = if (settings.torParanoidMode) 42420 else peer.port
-                val frame = "ENCMSG|$chatId|${identity.nodeId}|${identity.publicKeyHex}|${identity.displayName}|${msg.messageId}|${sealed.ciphertextBase64}|${sealed.blockHash}|$now"
-                val rtt = p2pEngine.sendPeerFrame(host, port, frame, settings.torSocksBridge || settings.torParanoidMode)
+
+                val frame = if (messageType in listOf(MessageType.VOICE, MessageType.IMAGE, MessageType.VIDEO, MessageType.FILE)) {
+                    val bytes = readAttachmentBytesForWire(attachmentUri, maxBytes = 3 * 1024 * 1024)
+                    val envelopeJson = JSONObject().apply {
+                        put("mediaType", messageType.name)
+                        put("fileName", attachmentName ?: "media.bin")
+                        put("caption", content)
+                        put("cid", attachmentCid ?: "")
+                        put("totalSize", attachmentSizeBytes)
+                        put("voiceSec", voiceDurationSec)
+                        if (bytes != null) {
+                            put("dataB64", QuantumCryptoEngine.encodeBase64(bytes))
+                        }
+                    }.toString()
+                    val encEnvelope = QuantumCryptoEngine.encryptAesGcm(envelopeJson.toByteArray(Charsets.UTF_8), sessionKey)
+                    "ENCMEDIA|${msg.messageId}|$chatId|${identity.nodeId}|${identity.publicKeyHex}|${identity.displayName}|$encEnvelope|${sealed.blockHash}|$now|$peerKey"
+                } else {
+                    "ENCMSG|$chatId|${identity.nodeId}|${identity.publicKeyHex}|${identity.displayName}|${msg.messageId}|${sealed.ciphertextBase64}|${sealed.blockHash}|$now|$peerKey"
+                }
+
+                val rtt = p2pEngine.sendPeerFrame(host, port, frame, useTor)
                 if (rtt != null) {
                     db.peerDao().upsertPeer(peer.copy(latencyMs = rtt, isOnline = true, lastSeenAt = System.currentTimeMillis()))
                 }
             }
         }
+    }
+
+    private fun readAttachmentBytesForWire(uriOrPath: String?, maxBytes: Int): ByteArray? {
+        if (uriOrPath.isNullOrBlank()) return null
+        return runCatching {
+            if (uriOrPath.startsWith("/")) {
+                val f = File(uriOrPath)
+                if (f.exists() && f.length() in 1..maxBytes.toLong()) f.readBytes() else null
+            } else {
+                val uri = Uri.parse(uriOrPath)
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    val raw = input.readBytes()
+                    if (raw.size in 1..maxBytes) raw else null
+                }
+            }
+        }.getOrNull()
     }
 
     suspend fun sendCallSignal(peerNodeId: String?, isVideo: Boolean, isEnd: Boolean) {
@@ -713,7 +877,8 @@ class AetherRepository(
         val dhtPeer = p2pEngine.globalTransport.dhtPeers[peerNodeId]
         val settings = settingsRepository.settingsFlow.first()
         val mode = if (isVideo) "VIDEO" else "AUDIO"
-        val frame = "CALL|${identity.nodeId}|${identity.displayName}|$mode|$action"
+        val seq = System.currentTimeMillis()
+        val frame = "CALL|${identity.nodeId}|${identity.displayName}|$mode|$action|$seq"
 
         val useTor = settings.torSocksBridge || settings.torParanoidMode
         val host = when {
@@ -749,9 +914,16 @@ class AetherRepository(
 
     private suspend fun appendIncomingMessage(
         chatId: String,
+        messageId: String,
         senderNodeId: String,
         senderName: String,
         content: String,
+        messageType: MessageType,
+        attachmentUri: String? = null,
+        attachmentCid: String? = null,
+        attachmentName: String? = null,
+        attachmentSizeBytes: Long = 0L,
+        voiceDurationSec: Int = 0,
         timestamp: Long
     ) {
         val chat = db.chatDao().getChat(chatId) ?: return
@@ -768,13 +940,18 @@ class AetherRepository(
         )
         db.messageDao().insertMessage(
             MessageEntity(
-                messageId = UUID.randomUUID().toString(),
+                messageId = messageId,
                 chatId = chatId,
                 senderNodeId = senderNodeId,
                 senderName = senderName,
                 isFromMe = false,
                 content = content,
-                messageType = MessageType.TEXT,
+                messageType = messageType,
+                attachmentUri = attachmentUri,
+                attachmentCid = attachmentCid,
+                attachmentName = attachmentName,
+                attachmentSizeBytes = attachmentSizeBytes,
+                voiceDurationSec = voiceDurationSec,
                 timestamp = timestamp,
                 blockIndex = nextIndex,
                 prevBlockHash = prevHash,
@@ -841,27 +1018,70 @@ class AetherRepository(
         )
     }
 
-    suspend fun shareUriToSwarmAndChat(uri: Uri, chatId: String?, isImage: Boolean): SwarmFileEntity? {
+    suspend fun shareUriToSwarmAndChat(uri: Uri, chatId: String?, isImageHint: Boolean): SwarmFileEntity? {
         runCatching {
             context.contentResolver.takePersistableUriPermission(
                 uri,
                 Intent.FLAG_GRANT_READ_URI_PERMISSION
             )
         }
-        val swarmFile = FileChunker.ingestUriToSwarm(context, uri, chatId) ?: return null
+        // Copy URI into app-private chat_media storage so temporary Photo Picker URIs never break sender playback/preview!
+        val copiedFile = copyUriToLocalMedia(uri)
+        val effectiveUri = copiedFile?.let { Uri.fromFile(it) } ?: uri
+        val mime = context.contentResolver.getType(uri).orEmpty().lowercase()
+        val displayName = resolveDisplayName(uri) ?: copiedFile?.name ?: "media"
+
+        val swarmFile = FileChunker.ingestUriToSwarm(context, effectiveUri, chatId) ?: return null
         db.swarmFileDao().upsertFile(swarmFile)
+
         if (chatId != null) {
+            val resolvedType = when {
+                mime.startsWith("image/") || isImageHint && !mime.startsWith("video/") -> MessageType.IMAGE
+                mime.startsWith("video/") || listOf(".mp4", ".mkv", ".webm", ".mov", ".avi").any { displayName.endsWith(it, true) } -> MessageType.VIDEO
+                mime.startsWith("audio/") -> MessageType.VOICE
+                else -> MessageType.FILE
+            }
+            val cleanCaption = when (resolvedType) {
+                MessageType.IMAGE -> displayName
+                MessageType.VIDEO -> displayName
+                MessageType.VOICE -> "Audio • $displayName"
+                else -> displayName
+            }
             sendMessage(
                 chatId = chatId,
-                content = if (isImage) "Shared encrypted photo (${FileChunker.formatBytes(swarmFile.totalSizeBytes)})" else "Shared decentralized file via P2P Swarm",
-                messageType = if (isImage) MessageType.IMAGE else MessageType.FILE,
-                attachmentUri = uri.toString(),
+                content = cleanCaption,
+                messageType = resolvedType,
+                attachmentUri = copiedFile?.absolutePath ?: effectiveUri.toString(),
                 attachmentCid = swarmFile.cid,
                 attachmentName = swarmFile.fileName,
                 attachmentSizeBytes = swarmFile.totalSizeBytes
             )
         }
         return swarmFile
+    }
+
+    private fun resolveDisplayName(uri: Uri): String? {
+        return runCatching {
+            context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (cursor.moveToFirst() && idx >= 0) cursor.getString(idx) else null
+            }
+        }.getOrNull()
+    }
+
+    private fun copyUriToLocalMedia(uri: Uri): File? {
+        return runCatching {
+            val dir = File(context.filesDir, "chat_media").apply { mkdirs() }
+            val name = (resolveDisplayName(uri) ?: "media_${System.currentTimeMillis()}")
+                .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+            val target = File(dir, "${System.currentTimeMillis()}_$name")
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                target.outputStream().use { out ->
+                    input.copyTo(out)
+                }
+            }
+            if (target.exists() && target.length() > 0L) target else null
+        }.getOrNull()
     }
 
     suspend fun toggleSwarmPause(file: SwarmFileEntity) {

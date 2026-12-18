@@ -63,7 +63,7 @@ data class ChatEntity(
 )
 
 enum class MessageType {
-    TEXT, VOICE, IMAGE, FILE, CALL_LOG, SYSTEM
+    TEXT, VOICE, IMAGE, VIDEO, FILE, CALL_LOG, SYSTEM
 }
 
 @Entity(tableName = "messages")

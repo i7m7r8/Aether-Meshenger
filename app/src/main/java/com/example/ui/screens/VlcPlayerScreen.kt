@@ -50,6 +50,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.example.p2p.TorrentStreamStatus
 import com.example.ui.VlcPlaybackRequest
 import com.example.ui.components.StatusPill
 import com.example.ui.theme.CrimsonAlert
@@ -66,6 +67,7 @@ import java.io.File
 @Composable
 fun VlcPlayerScreen(
     request: VlcPlaybackRequest,
+    torrentStatus: TorrentStreamStatus? = null,
     onStartMultiChunkDownload: ((url: String, title: String, headers: Map<String, String>) -> Unit)?,
     onBack: () -> Unit
 ) {
@@ -180,8 +182,11 @@ fun VlcPlayerScreen(
         }
     }
 
-    val isRemoteHttp = request.urlOrPath.startsWith("http://", true) ||
-        request.urlOrPath.startsWith("https://", true)
+    val isLocalTorrentBridge = request.urlOrPath.startsWith("http://127.0.0.1", true)
+    val isRemoteHttp = !isLocalTorrentBridge && (
+        request.urlOrPath.startsWith("http://", true) ||
+            request.urlOrPath.startsWith("https://", true)
+        )
 
     Box(
         modifier = Modifier
@@ -194,10 +199,26 @@ fun VlcPlayerScreen(
         )
 
         if (isBuffering && errorMessage == null) {
-            CircularProgressIndicator(
-                color = QuantumCyan,
-                modifier = Modifier.align(Alignment.Center)
-            )
+            Column(
+                modifier = Modifier.align(Alignment.Center),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                CircularProgressIndicator(color = QuantumCyan)
+                if (isLocalTorrentBridge && torrentStatus != null) {
+                    Surface(
+                        color = ObsidianBg.copy(alpha = 0.78f),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text(
+                            text = "${torrentStatus.message} (${torrentStatus.peerCount} peers)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = QuantumCyan,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+            }
         }
 
         errorMessage?.let { err ->
@@ -250,7 +271,11 @@ fun VlcPlayerScreen(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "Bundled LibVLC 3.6 Engine",
+                        text = if (isLocalTorrentBridge && torrentStatus != null) {
+                            "LibVLC • BitTorrent P2P (${torrentStatus.peerCount} peers)"
+                        } else {
+                            "Bundled LibVLC 3.6 Engine"
+                        },
                         style = MaterialTheme.typography.labelSmall,
                         color = MeshEmerald
                     )

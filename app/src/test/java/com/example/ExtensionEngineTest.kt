@@ -134,7 +134,126 @@ class ExtensionEngineTest {
         assertEquals("1080p", parsed[0].quality)
         assertEquals("https://media.example.com/", parsed[0].headers["Referer"])
         assertFalse(parsed[1].isDirectPlayable)
+        assertTrue(parsed[1].isTorrentStream)
         assertEquals("2160p", parsed[1].quality)
+    }
+
+    @Test
+    fun expandsNuvioBundleWithMultipleRealSubPlugins() = runBlocking {
+        val engine = ExtensionEngine()
+
+        // Object bundle format (providers[])
+        val bundleJson = """
+            {
+              "id": "nuvio.mega.bundle",
+              "name": "Nuvio Community Bundle",
+              "version": "3.1.0",
+              "providers": [
+                {
+                  "id": "sub_hd_1",
+                  "name": "VidSrc Edge",
+                  "streamEndpoint": "https://vid.example.com/stream/{type}/{id}.json",
+                  "formats": ["movie", "series"]
+                },
+                {
+                  "id": "sub_4k_2",
+                  "name": "TorrentHub Nuvio",
+                  "streamEndpoint": "https://thub.example.com/stream/{type}/{id}.json",
+                  "formats": ["movie"]
+                },
+                {
+                  "id": "sub_off_3",
+                  "name": "Disabled Sub",
+                  "streamEndpoint": "https://off.example.com/stream/{type}/{id}.json",
+                  "enabled": false
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val ext = engine.parseExtensionPayload(
+            sourceUrl = "https://repo.example.com/nuvio-bundle.json",
+            rawJson = bundleJson,
+            preferredKind = null,
+            directRequestsAllowed = false
+        )
+        assertEquals(ExtensionKind.NUVIO, ext.kind)
+        assertEquals(3, ext.nuvioProviders.size)
+        assertEquals("VidSrc Edge", ext.nuvioProviders[0].name)
+        assertTrue(ext.nuvioProviders[0].isEnabled)
+        assertEquals("TorrentHub Nuvio", ext.nuvioProviders[1].name)
+        assertFalse(ext.nuvioProviders[2].isEnabled)
+
+        // Array bundle format ([{...}, {...}])
+        val arrayBundleJson = """
+            [
+              {
+                "id": "showbox",
+                "name": "ShowBox Nuvio",
+                "formats": ["movie", "tv"],
+                "apiUrl": "https://sb.example.com/stream/{type}/{id}.json"
+              },
+              {
+                "id": "anime_edge",
+                "name": "Anime Edge",
+                "manifestUrl": "providers/anime/manifest.json",
+                "formats": ["tv"]
+              }
+            ]
+        """.trimIndent()
+
+        val arrayExt = engine.parseExtensionPayload(
+            sourceUrl = "https://raw.example.com/nuvio/providers.json",
+            rawJson = arrayBundleJson,
+            preferredKind = null,
+            directRequestsAllowed = false
+        )
+        assertEquals(ExtensionKind.NUVIO, arrayExt.kind)
+        assertEquals(2, arrayExt.nuvioProviders.size)
+        assertEquals("https://sb.example.com/stream/{type}/{id}.json", arrayExt.nuvioProviders[0].streamEndpointTemplate)
+        assertEquals("https://raw.example.com/nuvio/providers/anime/manifest.json", arrayExt.nuvioProviders[1].manifestUrl)
+    }
+
+    @Test
+    fun searchesCloudStreamUniversallyAcrossInstalledPlugins() = runBlocking {
+        val engine = ExtensionEngine()
+        val csJson = """
+            {
+              "name": "Universal CS Repo",
+              "plugins": [
+                {
+                  "name": "AnimePahe Declarative",
+                  "internalName": "animepahe_dec",
+                  "description": "Anime HD streams",
+                  "tvTypes": ["Anime", "TvSeries"],
+                  "language": "en",
+                  "streamEndpoint": "https://anime.example.com/stream?q={query}"
+                },
+                {
+                  "name": "CineZone",
+                  "internalName": "cinezone",
+                  "description": "Latest Hollywood movies",
+                  "tvTypes": ["Movie"],
+                  "language": "en"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val csExt = engine.parseExtensionPayload(
+            sourceUrl = "https://cs.example.com/repo.json",
+            rawJson = csJson,
+            preferredKind = ExtensionKind.CLOUDSTREAM,
+            directRequestsAllowed = true
+        )
+
+        val results = engine.searchCloudStreamUniversal(
+            extensions = listOf(csExt),
+            query = "Anime",
+            directRequestsAllowed = true
+        )
+        assertTrue(results.any { it.pluginName == "AnimePahe Declarative" })
+        assertFalse(results.any { it.pluginName == "CineZone" })
     }
 
     @Test

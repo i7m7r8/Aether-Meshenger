@@ -148,6 +148,7 @@ private fun AetherMeshRoot(vm: AetherViewModel) {
     val incomingCall by vm.incomingCall.collectAsStateWithLifecycle()
     val micAmplitude by vm.micAmplitude.collectAsStateWithLifecycle()
     val vlcPlayback by vm.vlcPlayback.collectAsStateWithLifecycle()
+    val torrentStatus by vm.torrentStatus.collectAsStateWithLifecycle()
     val showQrScanner by vm.showQrScanner.collectAsStateWithLifecycle()
     val showMyQrSheet by vm.showMyQrSheet.collectAsStateWithLifecycle()
 
@@ -178,6 +179,7 @@ private fun AetherMeshRoot(vm: AetherViewModel) {
         if (activeVlc != null) {
             VlcPlayerScreen(
                 request = activeVlc,
+                torrentStatus = torrentStatus,
                 onStartMultiChunkDownload = { url, title, headers ->
                     vm.startMultiChunkDownload(url, title, headers)
                 },
@@ -231,6 +233,7 @@ private fun AetherMeshRoot(vm: AetherViewModel) {
                 onSendText = { text, reply -> vm.sendTextMessage(chat.chatId, text, reply) },
                 onSendVoiceNote = { path, sec -> vm.sendVoiceNote(chat.chatId, path, sec) },
                 onShareMediaOrFile = { uri, isImg -> vm.shareMediaOrFile(uri, chat.chatId, isImg) },
+                onPlayVideoInVlc = { pathOrUri, title -> vm.openVlcPlayer(pathOrUri, title) },
                 onToggleReaction = vm::toggleReaction,
                 onTogglePin = vm::togglePinMessage,
                 onSetSelfDestruct = { sec -> vm.setSelfDestruct(chat.chatId, sec) },
@@ -338,6 +341,7 @@ private fun AetherMeshRoot(vm: AetherViewModel) {
                                                     onSendText = { text, reply -> vm.sendTextMessage(chat.chatId, text, reply) },
                                                     onSendVoiceNote = { path, sec -> vm.sendVoiceNote(chat.chatId, path, sec) },
                                                     onShareMediaOrFile = { uri, isImg -> vm.shareMediaOrFile(uri, chat.chatId, isImg) },
+                                                    onPlayVideoInVlc = { pathOrUri, title -> vm.openVlcPlayer(pathOrUri, title) },
                                                     onToggleReaction = vm::toggleReaction,
                                                     onTogglePin = vm::togglePinMessage,
                                                     onSetSelfDestruct = { sec -> vm.setSelfDestruct(chat.chatId, sec) },
@@ -393,8 +397,18 @@ private fun AetherMeshRoot(vm: AetherViewModel) {
                                     extensions = extensions,
                                     onInstallExtension = vm::installExtension,
                                     onToggleExtension = vm::toggleExtension,
+                                    onToggleSubPlugin = vm::toggleSubPlugin,
                                     onRemoveExtension = vm::removeExtension,
                                     onPlayStreamInVlc = vm::openVlcPlayer,
+                                    onPlayTorrentInVlc = { stream, title ->
+                                        val hash = stream.infoHash
+                                        if (!hash.isNullOrBlank()) {
+                                            vm.playTorrentStreamInVlc(hash, title, stream.fileIdx, stream.sources)
+                                        }
+                                    },
+                                    buildTorrentMagnet = { hash, title, sources ->
+                                        vm.buildTorrentMagnet(hash, title, sources)
+                                    },
                                     onStartMultiChunkDownload = { url, title, headers ->
                                         vm.startMultiChunkDownload(url, title, headers)
                                     },

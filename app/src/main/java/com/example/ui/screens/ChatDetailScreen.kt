@@ -45,6 +45,7 @@ import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.ScreenShare
 import androidx.compose.material.icons.filled.Shield
@@ -54,6 +55,7 @@ import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -84,6 +86,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import coil.compose.AsyncImage
 import com.example.crypto.QuantumCryptoEngine
@@ -98,11 +102,13 @@ import com.example.ui.components.StatusPill
 import com.example.ui.components.formatRelativeTime
 import com.example.ui.theme.CrimsonAlert
 import com.example.ui.theme.MeshEmerald
+import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.ObsidianOutline
 import com.example.ui.theme.ObsidianSurfaceHigh
 import com.example.ui.theme.ObsidianSurfaceVariant
 import com.example.ui.theme.QuantumCyan
 import com.example.ui.theme.TorViolet
+import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
@@ -116,6 +122,7 @@ fun ChatDetailScreen(
     onSendText: (String, MessageEntity?) -> Unit,
     onSendVoiceNote: (String, Int) -> Unit,
     onShareMediaOrFile: (Uri, Boolean) -> Unit,
+    onPlayVideoInVlc: (pathOrUri: String, title: String) -> Unit,
     onToggleReaction: (MessageEntity, String) -> Unit,
     onTogglePin: (MessageEntity) -> Unit,
     onSetSelfDestruct: (Int) -> Unit,
@@ -136,6 +143,7 @@ fun ChatDetailScreen(
     var showTimerMenu by remember { mutableStateOf(false) }
     var showLedgerSheet by remember { mutableStateOf(false) }
     var selectedMessageForActions by remember { mutableStateOf<MessageEntity?>(null) }
+    var previewImageUri by remember { mutableStateOf<String?>(null) }
 
     val voiceRecorder = remember(context) { VoiceNoteRecorder(context) }
     var isRecordingVoice by remember { mutableStateOf(false) }
@@ -337,12 +345,12 @@ fun ChatDetailScreen(
                     IconButton(
                         onClick = {
                             photoPickerLauncher.launch(
-                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
                             )
                         },
                         modifier = Modifier.testTag("attach_photo_button")
                     ) {
-                        Icon(Icons.Filled.Image, contentDescription = "Pick photo")
+                        Icon(Icons.Filled.Image, contentDescription = "Pick photo or video")
                     }
                     IconButton(
                         onClick = { filePickerLauncher.launch(arrayOf("*/*")) },
@@ -454,16 +462,51 @@ fun ChatDetailScreen(
                 items(messages, key = { it.messageId }) { msg ->
                     MessageBubble(
                         message = msg,
-                        isPlayingVoice = playingVoicePath == msg.attachmentUri,
+                        isPlayingVoice = playingVoicePath == msg.attachmentUri?.removePrefix("file://"),
                         onLongPress = { selectedMessageForActions = msg },
                         onToggleReaction = { emoji -> onToggleReaction(msg, emoji) },
+                        onOpenImage = { uri -> previewImageUri = uri },
+                        onPlayVideo = onPlayVideoInVlc,
                         onToggleVoicePlay = { path ->
-                            val started = voiceRecorder.togglePlayback(path) {
+                            val cleanPath = path.removePrefix("file://")
+                            val started = voiceRecorder.togglePlayback(cleanPath) {
                                 playingVoicePath = null
                             }
-                            playingVoicePath = if (started) path else null
+                            playingVoicePath = if (started) cleanPath else null
                         }
                     )
+                }
+            }
+        }
+    }
+
+    previewImageUri?.let { imgUri ->
+        Dialog(
+            onDismissRequest = { previewImageUri = null },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(ObsidianBg.copy(alpha = 0.96f))
+                    .clickable { previewImageUri = null },
+                contentAlignment = Alignment.Center
+            ) {
+                AsyncImage(
+                    model = if (imgUri.startsWith("/")) File(imgUri) else imgUri,
+                    contentDescription = "Full screen image preview",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(16.dp)
+                )
+                IconButton(
+                    onClick = { previewImageUri = null },
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(20.dp)
+                ) {
+                    Icon(Icons.Filled.Close, contentDescription = "Close image preview", tint = Color.White)
                 }
             }
         }
@@ -610,6 +653,8 @@ private fun MessageBubble(
     isPlayingVoice: Boolean,
     onLongPress: () -> Unit,
     onToggleReaction: (String) -> Unit,
+    onOpenImage: (String) -> Unit,
+    onPlayVideo: (String, String) -> Unit,
     onToggleVoicePlay: (String) -> Unit
 ) {
     if (message.messageType == MessageType.SYSTEM || message.messageType == MessageType.CALL_LOG) {
@@ -684,20 +729,99 @@ private fun MessageBubble(
 
                 when (message.messageType) {
                     MessageType.IMAGE -> {
-                        if (!message.attachmentUri.isNullOrBlank()) {
+                        val uri = message.attachmentUri
+                        if (!uri.isNullOrBlank()) {
                             AsyncImage(
-                                model = message.attachmentUri,
-                                contentDescription = message.attachmentName ?: "Encrypted image",
+                                model = if (uri.startsWith("/")) File(uri) else uri,
+                                contentDescription = message.attachmentName ?: "Photo",
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(170.dp)
+                                    .height(190.dp)
                                     .clip(RoundedCornerShape(12.dp))
+                                    .clickable { onOpenImage(uri) }
                             )
+                        } else {
+                            Surface(
+                                color = ObsidianSurfaceHigh,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(110.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center
+                                ) {
+                                    CircularProgressIndicator(modifier = Modifier.size(20.dp), color = QuantumCyan)
+                                    Spacer(Modifier.width(10.dp))
+                                    Text("Receiving encrypted photo...", style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
                         }
-                        Text(text = message.content, style = MaterialTheme.typography.bodyMedium)
+                        if (message.content.isNotBlank()) {
+                            Text(text = message.content, style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                    MessageType.VIDEO -> {
+                        val uri = message.attachmentUri
+                        val title = message.attachmentName ?: message.content.ifBlank { "Video" }
+                        Surface(
+                            color = ObsidianSurfaceHigh,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable(enabled = !uri.isNullOrBlank()) {
+                                    if (!uri.isNullOrBlank()) onPlayVideo(uri, title)
+                                }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                if (!uri.isNullOrBlank()) {
+                                    Icon(
+                                        Icons.Filled.PlayCircle,
+                                        contentDescription = "Play video in VLC",
+                                        tint = QuantumCyan,
+                                        modifier = Modifier.size(40.dp)
+                                    )
+                                } else {
+                                    CircularProgressIndicator(modifier = Modifier.size(28.dp), color = QuantumCyan)
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = title,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = if (!uri.isNullOrBlank()) {
+                                            val sz = FileChunker.formatBytes(message.attachmentSizeBytes)
+                                            if (message.attachmentSizeBytes > 0L) "$sz • Tap to play" else "Tap to play"
+                                        } else {
+                                            "Receiving video from peer..."
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MeshEmerald
+                                    )
+                                }
+                            }
+                        }
                     }
                     MessageType.FILE -> {
+                        val uri = message.attachmentUri
+                        val fileName = message.attachmentName ?: "Attachment"
+                        val lower = fileName.lowercase()
+                        val isPlayableMedia = !uri.isNullOrBlank() && (
+                            lower.endsWith(".mp4") || lower.endsWith(".mkv") || lower.endsWith(".webm") ||
+                                lower.endsWith(".mov") || lower.endsWith(".avi") || lower.endsWith(".m4a") ||
+                                lower.endsWith(".mp3") || lower.endsWith(".aac") || lower.endsWith(".flac")
+                            )
                         Surface(
                             color = ObsidianSurfaceHigh,
                             shape = RoundedCornerShape(10.dp),
@@ -708,16 +832,26 @@ private fun MessageBubble(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Icon(Icons.Filled.Description, contentDescription = null, tint = MeshEmerald)
+                                if (isPlayableMedia && uri != null) {
+                                    IconButton(onClick = { onPlayVideo(uri, fileName) }) {
+                                        Icon(Icons.Filled.PlayCircle, contentDescription = "Play media", tint = QuantumCyan)
+                                    }
+                                } else {
+                                    Icon(Icons.Filled.Description, contentDescription = null, tint = MeshEmerald)
+                                }
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = message.attachmentName ?: "Swarm Blob",
+                                        text = fileName,
                                         style = MaterialTheme.typography.titleSmall,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = "${FileChunker.formatBytes(message.attachmentSizeBytes)} • ${message.attachmentCid?.take(12) ?: ""}",
+                                        text = if (!uri.isNullOrBlank()) {
+                                            FileChunker.formatBytes(message.attachmentSizeBytes)
+                                        } else {
+                                            "Receiving file chunks..."
+                                        },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MeshEmerald
                                     )
@@ -730,15 +864,17 @@ private fun MessageBubble(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
+                            val voiceUri = message.attachmentUri
                             IconButton(
                                 onClick = {
-                                    message.attachmentUri?.let(onToggleVoicePlay)
-                                }
+                                    voiceUri?.let(onToggleVoicePlay)
+                                },
+                                enabled = !voiceUri.isNullOrBlank()
                             ) {
                                 Icon(
                                     imageVector = if (isPlayingVoice) Icons.Filled.Pause else Icons.Filled.PlayArrow,
                                     contentDescription = "Play voice note",
-                                    tint = MeshEmerald
+                                    tint = if (!voiceUri.isNullOrBlank()) MeshEmerald else MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                             Icon(
@@ -747,7 +883,11 @@ private fun MessageBubble(
                                 tint = QuantumCyan
                             )
                             Text(
-                                text = "${message.voiceDurationSec}s Voice",
+                                text = if (!voiceUri.isNullOrBlank()) {
+                                    "Voice note • ${message.voiceDurationSec}s"
+                                } else {
+                                    "Receiving voice note..."
+                                },
                                 style = MaterialTheme.typography.labelMedium
                             )
                         }

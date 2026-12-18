@@ -93,6 +93,9 @@ interface MessageDao {
     @Query("DELETE FROM messages WHERE expiresAt IS NOT NULL AND expiresAt <= :now")
     suspend fun deleteExpiredMessages(now: Long)
 
+    @Query("UPDATE messages SET attachmentUri = :attachmentUri WHERE messageId = :messageId")
+    suspend fun updateMessageAttachment(messageId: String, attachmentUri: String)
+
     @Query("DELETE FROM messages WHERE messageId = :messageId")
     suspend fun deleteMessage(messageId: String)
 }

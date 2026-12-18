@@ -1,5 +1,7 @@
 package com.example.ui.screens
 
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -27,10 +29,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Extension
 import androidx.compose.material.icons.filled.LiveTv
 import androidx.compose.material.icons.filled.Movie
@@ -39,7 +44,9 @@ import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.TravelExplore
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -71,6 +78,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -78,6 +86,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import com.example.discover.CloudStreamSearchResult
 import com.example.discover.EpisodeItem
 import com.example.discover.ExtensionEngine
 import com.example.discover.ExtensionKind
@@ -115,8 +124,11 @@ fun DiscoverScreen(
     extensions: List<InstalledExtension>,
     onInstallExtension: (rawUrl: String, preferredKind: ExtensionKind?) -> Unit,
     onToggleExtension: (id: String, enabled: Boolean) -> Unit,
+    onToggleSubPlugin: (extensionId: String, subPluginId: String, enabled: Boolean) -> Unit,
     onRemoveExtension: (id: String) -> Unit,
     onPlayStreamInVlc: (url: String, title: String, headers: Map<String, String>) -> Unit,
+    onPlayTorrentInVlc: (stream: PlayableStreamSource, title: String) -> Unit,
+    buildTorrentMagnet: (infoHash: String, title: String, sources: List<String>) -> String,
     onStartMultiChunkDownload: (url: String, title: String, headers: Map<String, String>) -> Unit,
     onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier
@@ -127,6 +139,13 @@ fun DiscoverScreen(
     var selectedSort by remember { mutableStateOf(CinemetaCatalogSort.TOP) }
     var searchQuery by remember { mutableStateOf("") }
     var submittedQuery by remember { mutableStateOf("") }
+
+    // Dedicated CloudStream Universal Search Bar state
+    var csSearchQuery by remember { mutableStateOf("") }
+    var csSubmittedQuery by remember { mutableStateOf("") }
+    var csResults by remember { mutableStateOf<List<CloudStreamSearchResult>>(emptyList()) }
+    var isSearchingCs by remember { mutableStateOf(false) }
+    var csStatusMessage by remember { mutableStateOf<String?>(null) }
 
     var items by remember { mutableStateOf<List<MediaTitleItem>>(emptyList()) }
     var isLoading by remember { mutableStateOf(false) }
@@ -142,6 +161,44 @@ fun DiscoverScreen(
 
     val enabledProvidersCount = remember(extensions) {
         extensions.count { it.isEnabled && it.id != ExtensionEngine.CINEMETA_EXTENSION_ID }
+    }
+    val enabledCloudStreamRepos = remember(extensions) {
+        extensions.filter { it.isEnabled && it.kind == ExtensionKind.CLOUDSTREAM }
+    }
+
+    fun runCloudStreamUniversalSearch() {
+        val clean = csSearchQuery.trim()
+        if (clean.isBlank()) {
+            csSubmittedQuery = ""
+            csResults = emptyList()
+            csStatusMessage = null
+            return
+        }
+        csSubmittedQuery = clean
+        if (enabledCloudStreamRepos.isEmpty()) {
+            csResults = emptyList()
+            csStatusMessage = "No CloudStream repository enabled yet. Open Addons to install one."
+            return
+        }
+        scope.launch {
+            isSearchingCs = true
+            csStatusMessage = null
+            runCatching {
+                extensionEngine.searchCloudStreamUniversal(
+                    extensions = extensions,
+                    query = clean,
+                    directRequestsAllowed = directRequestsAllowed
+                )
+            }.onSuccess { found ->
+                csResults = found
+                if (found.isEmpty()) {
+                    csStatusMessage = "No CloudStream results for \"$clean\" across ${enabledCloudStreamRepos.size} repo(s)."
+                }
+            }.onFailure { err ->
+                csStatusMessage = err.message ?: "CloudStream search failed"
+            }
+            isSearchingCs = false
+        }
     }
 
     fun loadCatalog() {
@@ -206,7 +263,7 @@ fun DiscoverScreen(
 
         Spacer(Modifier.height(10.dp))
 
-        // Search input
+        // Cinemeta Catalog Search Input
         OutlinedTextField(
             value = searchQuery,
             onValueChange = {
@@ -221,7 +278,7 @@ fun DiscoverScreen(
                         searchQuery = ""
                         submittedQuery = ""
                     }) {
-                        Icon(Icons.Filled.Close, contentDescription = "Clear search")
+                        Icon(Icons.Filled.Close, contentDescription = "Clear Cinemeta search")
                     }
                 }
             },
@@ -233,6 +290,62 @@ fun DiscoverScreen(
                 .fillMaxWidth()
                 .testTag("discover_search_input")
         )
+
+        Spacer(Modifier.height(6.dp))
+
+        // Separate CloudStream Universal Search Bar
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedTextField(
+                value = csSearchQuery,
+                onValueChange = {
+                    csSearchQuery = it
+                    if (it.isBlank()) {
+                        csSubmittedQuery = ""
+                        csResults = emptyList()
+                        csStatusMessage = null
+                    }
+                },
+                placeholder = {
+                    Text(
+                        if (enabledCloudStreamRepos.isEmpty()) "CloudStream Universal Search (install repo)..."
+                        else "CloudStream Universal Search (${enabledCloudStreamRepos.size} repo)..."
+                    )
+                },
+                leadingIcon = {
+                    Icon(Icons.Filled.TravelExplore, contentDescription = null, tint = TorViolet)
+                },
+                trailingIcon = {
+                    if (csSearchQuery.isNotEmpty()) {
+                        IconButton(onClick = {
+                            csSearchQuery = ""
+                            csSubmittedQuery = ""
+                            csResults = emptyList()
+                            csStatusMessage = null
+                        }) {
+                            Icon(Icons.Filled.Close, contentDescription = "Clear CloudStream search")
+                        }
+                    }
+                },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { runCloudStreamUniversalSearch() }),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("cloudstream_universal_search_input")
+            )
+            Button(
+                onClick = { runCloudStreamUniversalSearch() },
+                colors = ButtonDefaults.buttonColors(containerColor = TorViolet, contentColor = Color.White),
+                modifier = Modifier.testTag("cloudstream_search_button")
+            ) {
+                Text("CS Search")
+            }
+        }
 
         Spacer(Modifier.height(8.dp))
 
@@ -317,6 +430,38 @@ fun DiscoverScreen(
                     }
                 }
             }
+            csSubmittedQuery.isNotBlank() -> {
+                CloudStreamUniversalResultsView(
+                    query = csSubmittedQuery,
+                    isSearching = isSearchingCs,
+                    statusMessage = csStatusMessage,
+                    results = csResults,
+                    onPlayDirect = { res ->
+                        res.directMediaUrl?.let { url ->
+                            onPlayStreamInVlc(url, res.title, res.headers)
+                        }
+                    },
+                    onMultiChunk = { res ->
+                        res.directMediaUrl?.let { url ->
+                            onStartMultiChunkDownload(url, "${res.title}.mp4", res.headers)
+                        }
+                    },
+                    onSelectResult = { res ->
+                        selectedItem = MediaTitleItem(
+                            id = res.id,
+                            type = res.type,
+                            title = res.title,
+                            posterUrl = res.posterUrl,
+                            backgroundUrl = null,
+                            year = res.year,
+                            rating = res.rating,
+                            description = res.description.ifBlank { "CloudStream plugin: ${res.pluginName}" },
+                            addonSource = res.pluginName
+                        )
+                    },
+                    onOpenAddons = { showExtensionsSheet = true }
+                )
+            }
             isLoading -> {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(color = QuantumCyan)
@@ -382,6 +527,11 @@ fun DiscoverScreen(
                 selectedItem = null
                 onPlayStreamInVlc(url, title, headers)
             },
+            onPlayTorrentInVlc = { stream, title ->
+                selectedItem = null
+                onPlayTorrentInVlc(stream, title)
+            },
+            buildTorrentMagnet = buildTorrentMagnet,
             onMultiChunkDownload = { url, title, headers ->
                 onStartMultiChunkDownload(url, title, headers)
             },
@@ -395,8 +545,134 @@ fun DiscoverScreen(
             onDismiss = { showExtensionsSheet = false },
             onInstallExtension = onInstallExtension,
             onToggleExtension = onToggleExtension,
+            onToggleSubPlugin = onToggleSubPlugin,
             onRemoveExtension = onRemoveExtension
         )
+    }
+}
+
+@Composable
+private fun CloudStreamUniversalResultsView(
+    query: String,
+    isSearching: Boolean,
+    statusMessage: String?,
+    results: List<CloudStreamSearchResult>,
+    onPlayDirect: (CloudStreamSearchResult) -> Unit,
+    onMultiChunk: (CloudStreamSearchResult) -> Unit,
+    onSelectResult: (CloudStreamSearchResult) -> Unit,
+    onOpenAddons: () -> Unit
+) {
+    Column(
+        modifier = Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            StatusPill(label = "CLOUDSTREAM UNIVERSAL • \"$query\"", color = TorViolet)
+            Text(
+                text = "${results.size} result(s)",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+
+        if (isSearching) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = TorViolet)
+            }
+        } else if (statusMessage != null && results.isEmpty()) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.padding(24.dp)
+                ) {
+                    Text(statusMessage, color = AmberAlert, style = MaterialTheme.typography.bodyMedium)
+                    OutlinedButton(onClick = onOpenAddons) {
+                        Icon(Icons.Filled.Extension, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Manage CloudStream Addons")
+                    }
+                }
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(bottom = 84.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                items(results, key = { "${it.extensionId}_${it.pluginName}_${it.id}" }) { res ->
+                    Card(
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.cardColors(containerColor = ObsidianSurfaceVariant),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onSelectResult(res) }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (res.posterUrl != null) {
+                                AsyncImage(
+                                    model = res.posterUrl,
+                                    contentDescription = res.title,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .width(56.dp)
+                                        .height(80.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(ObsidianSurfaceHigh)
+                                )
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .width(56.dp)
+                                        .height(80.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(ObsidianSurfaceHigh),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(Icons.Filled.TravelExplore, contentDescription = null, tint = TorViolet)
+                                }
+                            }
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(res.title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                StatusPill(label = res.pluginName, color = TorViolet)
+                                if (res.description.isNotBlank()) {
+                                    Text(
+                                        text = res.description,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (res.directMediaUrl != null) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Button(onClick = { onPlayDirect(res) }) {
+                                            Icon(Icons.Filled.PlayCircle, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Play VLC")
+                                        }
+                                        OutlinedButton(onClick = { onMultiChunk(res) }) {
+                                            Icon(Icons.Filled.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -492,12 +768,15 @@ private fun TitleDetailAndStreamsSheet(
     onDismiss: () -> Unit,
     onOpenExtensions: () -> Unit,
     onPlayInVlc: (url: String, title: String, headers: Map<String, String>) -> Unit,
+    onPlayTorrentInVlc: (stream: PlayableStreamSource, title: String) -> Unit,
+    buildTorrentMagnet: (infoHash: String, title: String, sources: List<String>) -> String,
     onMultiChunkDownload: (url: String, title: String, headers: Map<String, String>) -> Unit,
     onShowMessage: (String) -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     @Suppress("DEPRECATION")
     val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     var detail by remember(item.id) { mutableStateOf<MediaTitleDetail?>(null) }
@@ -799,15 +1078,53 @@ private fun TitleDetailAndStreamsSheet(
                                     Spacer(Modifier.width(6.dp))
                                     Text("Multi-Chunk")
                                 }
-                            } else if (stream.infoHash != null) {
+                            } else if (stream.isTorrentStream) {
+                                val resolvedHash = stream.infoHash
+                                    ?: stream.url?.let {
+                                        Regex("btih:([a-fA-F0-9]{40}|[A-Za-z2-7]{32})", RegexOption.IGNORE_CASE)
+                                            .find(it)?.groupValues?.get(1)
+                                    }
+                                val magnetUri = when {
+                                    stream.url?.startsWith("magnet:", true) == true -> stream.url
+                                    !resolvedHash.isNullOrBlank() -> buildTorrentMagnet(resolvedHash, displayTitle, stream.sources)
+                                    else -> ""
+                                }
+                                if (!resolvedHash.isNullOrBlank()) {
+                                    Button(
+                                        onClick = {
+                                            onPlayTorrentInVlc(
+                                                stream.copy(infoHash = resolvedHash),
+                                                displayTitle
+                                            )
+                                        },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("play_torrent_vlc_button")
+                                    ) {
+                                        Icon(Icons.Filled.PlayCircle, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Play VLC")
+                                    }
+                                }
                                 OutlinedButton(
                                     onClick = {
-                                        clipboard.setText(AnnotatedString("magnet:?xt=urn:btih:${stream.infoHash}"))
-                                        onShowMessage("Copied torrent magnet InfoHash")
+                                        if (magnetUri.isNotBlank()) {
+                                            clipboard.setText(AnnotatedString(magnetUri))
+                                            val launched = runCatching {
+                                                context.startActivity(
+                                                    Intent(Intent.ACTION_VIEW, Uri.parse(magnetUri))
+                                                )
+                                            }.isSuccess
+                                            if (!launched) {
+                                                onShowMessage("Magnet link copied to clipboard")
+                                            }
+                                        }
                                     },
-                                    modifier = Modifier.fillMaxWidth()
+                                    modifier = if (resolvedHash.isNullOrBlank()) Modifier.fillMaxWidth() else Modifier.weight(0.75f)
                                 ) {
-                                    Text("Copy Magnet InfoHash (${stream.infoHash.take(10)}...)")
+                                    Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Magnet")
                                 }
                             }
                         }
@@ -825,11 +1142,13 @@ private fun ExtensionsManagerSheet(
     onDismiss: () -> Unit,
     onInstallExtension: (rawUrl: String, preferredKind: ExtensionKind?) -> Unit,
     onToggleExtension: (id: String, enabled: Boolean) -> Unit,
+    onToggleSubPlugin: (extensionId: String, subPluginId: String, enabled: Boolean) -> Unit,
     onRemoveExtension: (id: String) -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var urlInput by remember { mutableStateOf("") }
     var selectedKind by remember { mutableStateOf<ExtensionKind?>(null) }
+    var expandedExtIds by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -843,7 +1162,7 @@ private fun ExtensionsManagerSheet(
         ) {
             Text("Stremio, Nuvio & CloudStream Addons", style = MaterialTheme.typography.titleLarge)
             Text(
-                text = "Paste an addon manifest/repo URL (https://, stremio://, nuvio://, cloudstream://). Declarative CloudStream JSON/Regex repos run safely inside the app sandbox without DEX code loading.",
+                text = "Paste an addon or Nuvio bundle URL (https://, stremio://, nuvio://, cloudstream://). Bundles auto-expand all sub-plugins so you can toggle each provider.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -876,7 +1195,7 @@ private fun ExtensionsManagerSheet(
                 OutlinedTextField(
                     value = urlInput,
                     onValueChange = { urlInput = it },
-                    label = { Text("Manifest / Repo JSON URL") },
+                    label = { Text("Manifest / Bundle / Repo JSON URL") },
                     singleLine = true,
                     modifier = Modifier
                         .weight(1f)
@@ -901,11 +1220,13 @@ private fun ExtensionsManagerSheet(
             LazyColumn(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(300.dp),
+                    .height(320.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 contentPadding = PaddingValues(bottom = 24.dp)
             ) {
                 items(extensions, key = { it.id }) { ext ->
+                    val subCount = ext.nuvioProviders.size + ext.cloudStreamPlugins.size
+                    val isExpanded = expandedExtIds.contains(ext.id)
                     Card(
                         shape = RoundedCornerShape(14.dp),
                         colors = CardDefaults.cardColors(containerColor = ObsidianSurfaceVariant),
@@ -915,45 +1236,132 @@ private fun ExtensionsManagerSheet(
                         ),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Row(
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Text(ext.name, style = MaterialTheme.typography.titleSmall)
-                                    StatusPill(
-                                        label = ext.kind.badgeLabel,
-                                        color = when (ext.kind) {
-                                            ExtensionKind.STREMIO -> QuantumCyan
-                                            ExtensionKind.NUVIO -> MeshEmerald
-                                            ExtensionKind.CLOUDSTREAM -> TorViolet
-                                        }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = ext.name,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
+                                        StatusPill(
+                                            label = ext.kind.badgeLabel,
+                                            color = when (ext.kind) {
+                                                ExtensionKind.STREMIO -> QuantumCyan
+                                                ExtensionKind.NUVIO -> MeshEmerald
+                                                ExtensionKind.CLOUDSTREAM -> TorViolet
+                                            }
+                                        )
+                                    }
+                                    Text(
+                                        text = ext.description.ifBlank { ext.sourceUrl },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
-                                Text(
-                                    text = ext.description.ifBlank { ext.sourceUrl },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
+                                if (subCount > 0) {
+                                    IconButton(
+                                        onClick = {
+                                            expandedExtIds = if (isExpanded) expandedExtIds - ext.id else expandedExtIds + ext.id
+                                        },
+                                        modifier = Modifier.testTag("expand_subplugins_${ext.id}")
+                                    ) {
+                                        Icon(
+                                            imageVector = if (isExpanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                                            contentDescription = "Toggle sub-plugins list",
+                                            tint = MeshEmerald
+                                        )
+                                    }
+                                }
+                                if (!ext.isBuiltIn) {
+                                    IconButton(onClick = { onRemoveExtension(ext.id) }) {
+                                        Icon(Icons.Filled.Delete, contentDescription = "Remove addon", tint = CrimsonAlert)
+                                    }
+                                }
+                                Switch(
+                                    checked = ext.isEnabled,
+                                    onCheckedChange = { onToggleExtension(ext.id, it) }
                                 )
                             }
-                            if (!ext.isBuiltIn) {
-                                IconButton(onClick = { onRemoveExtension(ext.id) }) {
-                                    Icon(Icons.Filled.Delete, contentDescription = "Remove addon", tint = CrimsonAlert)
+
+                            if (subCount > 0 && !isExpanded) {
+                                val enabledSubs = ext.nuvioProviders.count { it.isEnabled } +
+                                    ext.cloudStreamPlugins.count { it.isEnabled }
+                                Text(
+                                    text = "$enabledSubs / $subCount sub-plugins enabled • Tap arrow to configure",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = QuantumCyan
+                                )
+                            }
+
+                            if (isExpanded) {
+                                HorizontalDivider(color = ObsidianOutline.copy(alpha = 0.5f))
+                                ext.nuvioProviders.forEach { np ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 2.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(np.name, style = MaterialTheme.typography.labelLarge)
+                                            Text(
+                                                text = np.description.ifBlank { np.supportedTypes.joinToString(", ") },
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Switch(
+                                            checked = np.isEnabled,
+                                            onCheckedChange = { onToggleSubPlugin(ext.id, np.id, it) }
+                                        )
+                                    }
+                                }
+                                ext.cloudStreamPlugins.forEach { csPlugin ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 2.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(csPlugin.name, style = MaterialTheme.typography.labelLarge)
+                                            Text(
+                                                text = "${csPlugin.language.uppercase()} • ${csPlugin.tvTypes.joinToString(", ").ifBlank { "Stream" }}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Switch(
+                                            checked = csPlugin.isEnabled,
+                                            onCheckedChange = { onToggleSubPlugin(ext.id, csPlugin.internalName, it) }
+                                        )
+                                    }
                                 }
                             }
-                            Switch(
-                                checked = ext.isEnabled,
-                                onCheckedChange = { onToggleExtension(ext.id, it) }
-                            )
                         }
                     }
                 }

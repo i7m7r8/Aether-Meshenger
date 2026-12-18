@@ -33,6 +33,7 @@ import com.example.media.P2pAudioStreamer
 import com.example.p2p.GlobalEndpointInfo
 import com.example.p2p.P2pEngineTelemetry
 import com.example.p2p.ParsedPeerQr
+import com.example.p2p.TorrentStreamStatus
 import com.example.tor.TorDaemonState
 import com.example.vpn.AetherMeshVpnService
 import com.example.vpn.MeshVpnState
@@ -77,6 +78,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     private val settingsRepo = app.settingsRepository
     private val extensionRepo = app.extensionRepository
     private val downloader = app.multiChunkDownloader
+    private val torrentServer = app.torrentStreamServer
     private val audioStreamer = P2pAudioStreamer()
 
     val extensionEngine: ExtensionEngine = extensionRepo.engine
@@ -111,6 +113,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     val vpnState: StateFlow<MeshVpnState> = AetherMeshVpnService.vpnState
     val mediaSession: StateFlow<ActiveMediaSessionState> = AetherMediaService.sessionState
     val incomingCall: StateFlow<IncomingCallInvite?> = repo.incomingCall
+    val torrentStatus: StateFlow<TorrentStreamStatus> = torrentServer.status
 
     private val _selectedFolder = MutableStateFlow(ChatFolder.ALL)
     val selectedFolder: StateFlow<ChatFolder> = _selectedFolder.asStateFlow()
@@ -370,7 +373,12 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
                     directRequestsAllowed = !settings.value.torParanoidMode
                 )
             }.onSuccess { ext ->
-                _snackbarEvents.tryEmit("Installed ${ext.kind.badgeLabel}: ${ext.name}")
+                val extra = when {
+                    ext.nuvioProviders.size > 1 -> " (${ext.nuvioProviders.size} sub-plugins)"
+                    ext.cloudStreamPlugins.isNotEmpty() -> " (${ext.cloudStreamPlugins.size} plugins)"
+                    else -> ""
+                }
+                _snackbarEvents.tryEmit("Installed ${ext.kind.badgeLabel}: ${ext.name}$extra")
             }.onFailure { err ->
                 _snackbarEvents.tryEmit(err.message ?: "Failed to install extension")
             }
@@ -383,12 +391,36 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun toggleSubPlugin(extensionId: String, subPluginId: String, enabled: Boolean) {
+        viewModelScope.launch {
+            extensionRepo.toggleSubPluginEnabled(extensionId, subPluginId, enabled)
+        }
+    }
+
     fun removeExtension(extensionId: String) {
         viewModelScope.launch {
             extensionRepo.removeExtension(extensionId)
             _snackbarEvents.tryEmit("Extension removed")
         }
     }
+
+    fun playTorrentStreamInVlc(
+        infoHash: String,
+        title: String,
+        fileIdx: Int?,
+        sources: List<String> = emptyList()
+    ) {
+        val cleanHash = infoHash.trim()
+        val streamUrl = torrentServer.prepareStreamUrl(cleanHash, title, fileIdx, sources)
+        _snackbarEvents.tryEmit("Connecting BitTorrent peers for LibVLC playback...")
+        openVlcPlayer(streamUrl, title)
+    }
+
+    fun buildTorrentMagnet(
+        infoHash: String,
+        title: String,
+        sources: List<String> = emptyList()
+    ): String = torrentServer.buildMagnetUri(infoHash, title, sources)
 
     fun startMultiChunkDownload(
         url: String,

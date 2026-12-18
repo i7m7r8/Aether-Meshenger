@@ -45,6 +45,27 @@ class ExtensionRepository(private val context: Context) {
         }
     }
 
+    suspend fun toggleSubPluginEnabled(extensionId: String, subPluginId: String, enabled: Boolean) {
+        context.extensionsStore.edit { prefs ->
+            val current = ensureInitializedList(prefs[extensionsKey])
+            val updated = current.map { ext ->
+                if (ext.id != extensionId) {
+                    ext
+                } else {
+                    ext.copy(
+                        nuvioProviders = ext.nuvioProviders.map { p ->
+                            if (p.id == subPluginId) p.copy(isEnabled = enabled) else p
+                        },
+                        cloudStreamPlugins = ext.cloudStreamPlugins.map { p ->
+                            if (p.internalName == subPluginId || p.name == subPluginId) p.copy(isEnabled = enabled) else p
+                        }
+                    )
+                }
+            }
+            prefs[extensionsKey] = encodeExtensions(updated)
+        }
+    }
+
     suspend fun removeExtension(extensionId: String) {
         if (extensionId == ExtensionEngine.CINEMETA_EXTENSION_ID) return
         context.extensionsStore.edit { prefs ->
@@ -99,7 +120,26 @@ class ExtensionRepository(private val context: Context) {
                             put("tvTypes", JSONArray(p.tvTypes))
                             put("language", p.language)
                             put("streamEndpointTemplate", p.streamEndpointTemplate ?: "")
+                            put("searchEndpointTemplate", p.searchEndpointTemplate ?: "")
                             put("regexExtractor", p.regexExtractor ?: "")
+                            put("isEnabled", p.isEnabled)
+                        })
+                    }
+                })
+                put("nuvioProviders", JSONArray().apply {
+                    ext.nuvioProviders.forEach { np ->
+                        put(JSONObject().apply {
+                            put("id", np.id)
+                            put("name", np.name)
+                            put("description", np.description)
+                            put("version", np.version)
+                            put("manifestUrl", np.manifestUrl ?: "")
+                            put("streamEndpointTemplate", np.streamEndpointTemplate ?: "")
+                            put("searchEndpointTemplate", np.searchEndpointTemplate ?: "")
+                            put("regexPattern", np.regexPattern ?: "")
+                            put("supportedTypes", JSONArray(np.supportedTypes))
+                            put("isEnabled", np.isEnabled)
+                            put("headers", JSONObject(np.headers))
                         })
                     }
                 })
@@ -145,7 +185,32 @@ class ExtensionRepository(private val context: Context) {
                         tvTypes = (0 until tv.length()).mapNotNull { tv.optString(it).takeIf { s -> s.isNotBlank() } },
                         language = p.optString("language", "en"),
                         streamEndpointTemplate = p.optString("streamEndpointTemplate").takeIf { it.isNotBlank() },
-                        regexExtractor = p.optString("regexExtractor").takeIf { it.isNotBlank() }
+                        searchEndpointTemplate = p.optString("searchEndpointTemplate").takeIf { it.isNotBlank() },
+                        regexExtractor = p.optString("regexExtractor").takeIf { it.isNotBlank() },
+                        isEnabled = p.optBoolean("isEnabled", true)
+                    )
+                }
+                val npArr = obj.optJSONArray("nuvioProviders") ?: JSONArray()
+                val nuvioProviders = (0 until npArr.length()).mapNotNull { idx ->
+                    val np = npArr.optJSONObject(idx) ?: return@mapNotNull null
+                    val stArr = np.optJSONArray("supportedTypes") ?: JSONArray()
+                    val hdrMap = mutableMapOf<String, String>()
+                    np.optJSONObject("headers")?.let { h ->
+                        h.keys().forEach { k -> hdrMap[k] = h.optString(k) }
+                    }
+                    NuvioProviderEntry(
+                        id = np.optString("id"),
+                        name = np.optString("name"),
+                        description = np.optString("description"),
+                        version = np.optString("version", "1.0.0"),
+                        manifestUrl = np.optString("manifestUrl").takeIf { it.isNotBlank() },
+                        streamEndpointTemplate = np.optString("streamEndpointTemplate").takeIf { it.isNotBlank() },
+                        searchEndpointTemplate = np.optString("searchEndpointTemplate").takeIf { it.isNotBlank() },
+                        regexPattern = np.optString("regexPattern").takeIf { it.isNotBlank() },
+                        supportedTypes = (0 until stArr.length()).mapNotNull { stArr.optString(it).takeIf { s -> s.isNotBlank() } }
+                            .ifEmpty { listOf("movie", "series") },
+                        isEnabled = np.optBoolean("isEnabled", true),
+                        headers = hdrMap
                     )
                 }
                 val specObj = obj.optJSONObject("extractor")
@@ -174,6 +239,7 @@ class ExtensionRepository(private val context: Context) {
                         catalogs = cats,
                         resources = res,
                         cloudStreamPlugins = csPlugins,
+                        nuvioProviders = nuvioProviders,
                         extractor = extractor
                     )
                 )
