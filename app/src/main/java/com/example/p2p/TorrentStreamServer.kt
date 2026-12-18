@@ -26,9 +26,27 @@ import java.net.Socket
 import java.net.URL
 import java.net.URLEncoder
 import java.nio.ByteBuffer
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.min
+
+internal data class TorrentStreamRoute(val infoHash: String, val token: String)
+
+internal fun parseTorrentStreamTarget(target: String): TorrentStreamRoute? {
+    val path = target.substringBefore('?')
+    val prefix = "/stream/"
+    if (!path.startsWith(prefix)) return null
+
+    val segments = path.removePrefix(prefix).split('/')
+    if (segments.size != 2) return null
+
+    val infoHash = segments[0].lowercase()
+    val token = segments[1]
+    if (infoHash.length != 40 || infoHash.any { it !in "0123456789abcdef" }) return null
+    if (token.length != 64 || token.any { it !in "0123456789abcdef" }) return null
+    return TorrentStreamRoute(infoHash, token)
+}
 
 data class TorrentStreamStatus(
     val infoHash: String = "",
@@ -64,9 +82,9 @@ class TorrentStreamServer {
         val fileIdx: Int?,
         val sources: List<String>,
         val displayName: String,
+        val streamToken: String,
         val peers: MutableSet<InetSocketAddress> = ConcurrentHashMap.newKeySet(),
-        val pieceCache: ConcurrentHashMap<Int, ByteArray> = ConcurrentHashMap(),
-        @Volatile var metadata: ParsedTorrentMeta? = null
+        val pieceCache: ConcurrentHashMap<Int, ByteArray> = ConcurrentHashMap(),@Volatile var metadata: ParsedTorrentMeta? = null
     )
 
     private data class TorrentFileSlice(
@@ -121,7 +139,8 @@ class TorrentStreamServer {
                 infoHashHex = cleanHash,
                 fileIdx = fileIdx,
                 sources = sources,
-                displayName = title
+                displayName = title,
+                streamToken = newStreamToken()
             )
         }
         _status.value = TorrentStreamStatus(
@@ -131,7 +150,7 @@ class TorrentStreamServer {
         scope.launch {
             discoverPeersAndMetadata(session)
         }
-        return "http://127.0.0.1:$port/stream/$cleanHash"
+        return "http://127.0.0.1:$port/stream/$cleanHash/${session.streamToken}"
     }
 
     fun buildMagnetUri(infoHash: String, title: String, sources: List<String> = emptyList()): String {
@@ -165,10 +184,14 @@ class TorrentStreamServer {
             }
             val requestLine = headerLines.firstOrNull() ?: return
             val path = requestLine.split(" ").getOrNull(1) ?: return
-            val hash = path.removePrefix("/stream/").substringBefore("?").lowercase()
-            val session = sessions[hash]
             val out = BufferedOutputStream(s.getOutputStream())
-            if (session == null) {
+            val route = parseTorrentStreamTarget(path)
+            val session = route?.let { sessions[it.infoHash] }
+            val validToken = route != null && session != null && MessageDigest.isEqual(
+                route.token.toByteArray(Charsets.US_ASCII),
+                session.streamToken.toByteArray(Charsets.US_ASCII)
+            )
+            if (!validToken || session == null) {
                 out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".toByteArray())
                 out.flush()
                 return
@@ -389,8 +412,7 @@ class TorrentStreamServer {
                             }
                         }
                     }
-                    null
-                }
+                    null}
             }.getOrNull()
             if (fetched != null) {
                 if (session.pieceCache.size > 24) {
@@ -474,7 +496,7 @@ class TorrentStreamServer {
             val connId = b1.long
             if (action1 != 0 || rxTx1 != tx1) return emptyList()
 
-            val tx2 = random.nextInt()
+            val tx2 =random.nextInt()
             val annReq = ByteBuffer.allocate(98)
                 .putLong(connId)
                 .putInt(1)
@@ -644,6 +666,16 @@ class TorrentStreamServer {
         if (clean.length % 2 != 0) return ByteArray(0)
         return ByteArray(clean.length / 2) { i ->
             clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+        }
+    }
+
+    private fun newStreamToken(): String {
+        val bytes = ByteArray(32)
+        random.nextBytes(bytes)
+        return buildString(bytes.size * 2) {
+            bytes.forEach { byte ->
+                append(byte.toUByte().toString(16).padStart(2, '0'))
+            }
         }
     }
 
