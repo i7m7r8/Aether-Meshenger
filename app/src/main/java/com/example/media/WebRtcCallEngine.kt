@@ -100,6 +100,8 @@ class WebRtcCallEngine(context: Context) {
     }
 
     private fun emitDiagnostics() {
+        // Diagnostics are debug-only; release builds capture no logs.
+        if (!com.example.BuildConfig.DEBUG) return
         val local = synchronized(localCandidateTypes) { localCandidateTypes.toList() }
         val remote = synchronized(remoteCandidateTypes) { remoteCandidateTypes.toList() }
         val summary = buildString {

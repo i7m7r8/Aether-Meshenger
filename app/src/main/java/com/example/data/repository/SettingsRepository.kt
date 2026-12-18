@@ -25,7 +25,9 @@ data class SecurityAndNetworkSettings(
     val autoSeedSwarm: Boolean = true,
     val lanDiscoveryEnabled: Boolean = true,
     /** Share online/last-seen presence with contacts (Signal-style). */
-    val sharePresence: Boolean = true
+    val sharePresence: Boolean = true,
+    /** Automatically check GitHub Releases for app updates. */
+    val autoUpdateCheck: Boolean = true
 )
 
 class SettingsRepository(private val context: Context) {
@@ -43,6 +45,7 @@ class SettingsRepository(private val context: Context) {
         val AUTO_SEED = booleanPreferencesKey("auto_seed_swarm")
         val LAN_DISCOVERY = booleanPreferencesKey("lan_discovery")
         val SHARE_PRESENCE = booleanPreferencesKey("share_presence")
+        val AUTO_UPDATE = booleanPreferencesKey("auto_update_check")
     }
 
     val settingsFlow: Flow<SecurityAndNetworkSettings> = context.dataStore.data.map { prefs ->
@@ -59,7 +62,8 @@ class SettingsRepository(private val context: Context) {
             videoCall4kTarget = prefs[Keys.VIDEO_4K] ?: true,
             autoSeedSwarm = prefs[Keys.AUTO_SEED] ?: true,
             lanDiscoveryEnabled = if (paranoid) false else (prefs[Keys.LAN_DISCOVERY] ?: true),
-            sharePresence = prefs[Keys.SHARE_PRESENCE] ?: true
+            sharePresence = prefs[Keys.SHARE_PRESENCE] ?: true,
+            autoUpdateCheck = prefs[Keys.AUTO_UPDATE] ?: true
         )
     }
 
@@ -120,5 +124,9 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setSharePresence(enabled: Boolean) {
         context.dataStore.edit { it[Keys.SHARE_PRESENCE] = enabled }
+    }
+
+    suspend fun setAutoUpdateCheck(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.AUTO_UPDATE] = enabled }
     }
 }

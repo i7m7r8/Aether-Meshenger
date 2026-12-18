@@ -33,6 +33,8 @@ import com.example.p2p.P2pEngineTelemetry
 import com.example.p2p.ParsedPeerQr
 import com.example.p2p.TorrentStreamStatus
 import com.example.tor.TorDaemonState
+import com.example.update.AvailableUpdate
+import com.example.update.UpdateState
 import com.example.vpn.AetherMeshVpnService
 import com.example.vpn.MeshVpnState
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -212,6 +214,9 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     private val _showRequestsSheet = MutableStateFlow(false)
     val showRequestsSheet: StateFlow<Boolean> = _showRequestsSheet.asStateFlow()
 
+    val updateState: StateFlow<UpdateState> = app.updateManager.state
+    val installedVersionName: String get() = app.updateManager.installedVersionName()
+
     private val _snackbarEvents = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val snackbarEvents: SharedFlow<String> = _snackbarEvents.asSharedFlow()
 
@@ -252,6 +257,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         override fun onIceDiagnostics(summary: String) {
+            if (!com.example.BuildConfig.DEBUG) return
             val current = _callOverlay.value
             if (current.isActive) {
                 _callOverlay.value = current.copy(iceDiagnostics = summary)
@@ -260,6 +266,15 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     init {
+        // Auto update check on launch (throttled to 6h inside the manager)
+        // and periodically while the app stays alive.
+        viewModelScope.launch {
+            delay(3_000)
+            while (true) {
+                app.updateManager.maybeAutoCheck(viewModelScope, settings.value.autoUpdateCheck)
+                delay(6L * 60 * 60 * 1000)
+            }
+        }
         com.example.media.CallActionHooks.onHangupRequested = {
             if (_callOverlay.value.isActive) {
                 endCallInternal(sendSignal = true, logContent = null)
@@ -700,6 +715,22 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
 
     fun setSharePresence(enabled: Boolean) {
         viewModelScope.launch { settingsRepo.setSharePresence(enabled) }
+    }
+
+    fun setAutoUpdateCheck(enabled: Boolean) {
+        viewModelScope.launch { settingsRepo.setAutoUpdateCheck(enabled) }
+    }
+
+    fun checkForUpdates() {
+        app.updateManager.check(viewModelScope, userInitiated = true)
+    }
+
+    fun downloadAndInstallUpdate(update: AvailableUpdate) {
+        app.updateManager.downloadAndInstall(viewModelScope, update)
+    }
+
+    fun dismissUpdate() {
+        app.updateManager.dismiss()
     }
 
     // Mesh VPN Control

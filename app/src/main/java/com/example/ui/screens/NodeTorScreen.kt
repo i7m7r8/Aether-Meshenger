@@ -94,6 +94,9 @@ fun NodeTorScreen(
     onToggle4kVideo: (Boolean) -> Unit,
     onToggleAutoSeed: (Boolean) -> Unit,
     onToggleSharePresence: (Boolean) -> Unit,
+    onToggleAutoUpdate: (Boolean) -> Unit,
+    onCheckForUpdates: () -> Unit,
+    installedVersionName: String,
     onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -532,6 +535,32 @@ fun NodeTorScreen(
                     onCheckedChange = onToggleSharePresence
                 )
             }
+        }
+
+        // App updates (GitHub Releases, delta download)
+        item {
+        SettingsSection(title = stringResource(R.string.update_section_title)) {
+            ToggleRow(
+                title = stringResource(R.string.update_auto_title),
+                subtitle = stringResource(R.string.update_auto_subtitle),
+                checked = settings.autoUpdateCheck,
+                onCheckedChange = onToggleAutoUpdate
+            )
+            HorizontalDivider(color = scheme.outlineVariant)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = stringResource(R.string.update_current_version, installedVersionName),
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedButton(onClick = onCheckForUpdates) {
+                    Text(stringResource(R.string.update_check_now))
+                }
+            }
+        }
         }
     }
 

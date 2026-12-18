@@ -246,4 +246,21 @@
     <string name="presence_share_title">Share online status</string>
     <string name="presence_share_subtitle">Let contacts see when you are online and when you were last seen. Off hides both.</string>
     <string name="call_reconnecting">Reconnecting…</string>
+
+    <string name="update_section_title">App updates</string>
+    <string name="update_auto_title">Automatic update check</string>
+    <string name="update_auto_subtitle">Check GitHub Releases for a newer version. Downloads only the changed bytes (delta) when possible.</string>
+    <string name="update_check_now">Check for updates</string>
+    <string name="update_current_version">Version %1$s</string>
+    <string name="update_available_title">Update available: %1$s</string>
+    <string name="update_available_body">A new version is ready. Download size: %1$s. Android will ask you to confirm the install.</string>
+    <string name="update_delta_size">%1$s delta (full %2$s)</string>
+    <string name="update_download_install">Download &amp; install</string>
+    <string name="update_later">Later</string>
+    <string name="update_downloading">Downloading update… %1$d%%</string>
+    <string name="update_downloading_delta">Downloading delta update… %1$d%%</string>
+    <string name="update_installing">Installing update…</string>
+    <string name="update_up_to_date">You are on the latest version.</string>
+    <string name="update_failed_title">Update failed</string>
+    <string name="update_checking">Checking for updates…</string>
 </resources>

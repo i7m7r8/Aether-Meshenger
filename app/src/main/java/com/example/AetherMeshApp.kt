@@ -10,6 +10,7 @@ import com.example.p2p.FileChunker
 import com.example.p2p.P2pNetworkEngine
 import com.example.p2p.TorrentStreamServer
 import com.example.tor.EmbeddedTorManager
+import com.example.update.UpdateManager
 
 class AetherMeshApp : Application() {
 
@@ -27,6 +28,8 @@ class AetherMeshApp : Application() {
         private set
     lateinit var torrentStreamServer: TorrentStreamServer
         private set
+    lateinit var updateManager: UpdateManager
+        private set
 
     override fun onCreate() {
         super.onCreate()
@@ -42,6 +45,7 @@ class AetherMeshApp : Application() {
             torManager = torManager
         )
         torrentStreamServer = TorrentStreamServer()
+        updateManager = UpdateManager(this)
         multiChunkDownloader = MultiChunkDownloader(this) { downloadedFile, _ ->
             val swarmEntity = FileChunker.ingestUriToSwarm(
                 context = this,

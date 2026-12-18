@@ -246,4 +246,21 @@
     <string name="presence_share_title">অনলাইন স্ট্যাটাস শেয়ার করুন</string>
     <string name="presence_share_subtitle">কন্টাক্টরা দেখতে পাবে আপনি অনলাইন কিনা ও শেষ কখন সক্রিয় ছিলেন। বন্ধ করলে দুটোই লুকানো থাকবে।</string>
     <string name="call_reconnecting">আবার সংযোগ হচ্ছে…</string>
+
+    <string name="update_section_title">অ্যাপ আপডেট</string>
+    <string name="update_auto_title">স্বয়ংক্রিয় আপডেট চেক</string>
+    <string name="update_auto_subtitle">নতুন সংস্করণের জন্য GitHub Releases চেক করে। সম্ভব হলে শুধু পরিবর্তিত অংশটুকু (delta) ডাউনলোড হয়।</string>
+    <string name="update_check_now">আপডেট চেক করুন</string>
+    <string name="update_current_version">সংস্করণ %1$s</string>
+    <string name="update_available_title">আপডেট পাওয়া গেছে: %1$s</string>
+    <string name="update_available_body">নতুন সংস্করণ প্রস্তুত। ডাউনলোডের আকার: %1$s। ইনস্টলের সময় Android নিশ্চিতকরণ চাইবে।</string>
+    <string name="update_delta_size">%1$s delta (সম্পূর্ণ %2$s)</string>
+    <string name="update_download_install">ডাউনলোড ও ইনস্টল</string>
+    <string name="update_later">পরে</string>
+    <string name="update_downloading">আপডেট ডাউনলোড হচ্ছে… %1$d%%</string>
+    <string name="update_downloading_delta">Delta আপডেট ডাউনলোড হচ্ছে… %1$d%%</string>
+    <string name="update_installing">আপডেট ইনস্টল হচ্ছে…</string>
+    <string name="update_up_to_date">আপনি সর্বশেষ সংস্করণেই আছেন।</string>
+    <string name="update_failed_title">আপডেট ব্যর্থ হয়েছে</string>
+    <string name="update_checking">আপডেট চেক করা হচ্ছে…</string>
 </resources>

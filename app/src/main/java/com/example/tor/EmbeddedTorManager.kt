@@ -208,6 +208,8 @@ class EmbeddedTorManager(private val context: Context) {
     }
 
     private fun appendLog(line: String) {
+        // Log capture is debug-only; release builds keep no Tor log lines.
+        if (!com.example.BuildConfig.DEBUG) return
         _state.update { s ->
             val updated = (s.recentLogs + line).takeLast(14)
             s.copy(recentLogs = updated)

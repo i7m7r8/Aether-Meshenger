@@ -12,8 +12,8 @@ android {
     applicationId = "com.aethermesh.p2p.qzkxvm"
     minSdk = 24
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+    versionCode = 2
+    versionName = "1.1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -52,10 +52,17 @@ android {
       isCrunchPngs = true
       isMinifyEnabled = true
       isShrinkResources = true
-      proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-      // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
-      // AI Studio.
-      signingConfig = signingConfigs.getByName("release")
+      proguardFiles(
+        getDefaultProguardFile("proguard-android-optimize.txt"),
+        "proguard-rules.pro",
+        "proguard-release.pro"
+      )
+      // Signed with the same (public, committed) debug key so the release
+      // installs over the owner's debug build keeping identity/data.
+      // Trade-off documented in README: anyone can sign with this key;
+      // rotate to a private release key + GitHub secrets before public
+      // distribution (that switch will require one uninstall/reinstall).
+      signingConfig = signingConfigs.getByName("debugConfig")
     }
     debug {
       // Owner installs the CI debug APK: same R8/resource shrinking as

@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Generate aether-update.json + sha256sums for a GitHub Release.
+
+Usage: make_update_manifest.py TAG VERSION_CODE VERSION_NAME CHANGELOG_FILE ASSET...
+Each ASSET is a local file; delta files (*.aedelta) are matched to their APK
+by stripping the suffix. URLs are tag-pinned GitHub release download URLs.
+Previous-release info for deltas comes from env DELTA_FROM_VERSION_CODE and
+per-ABI env DELTA_FROM_SHA256_<ABI with - and . as _> (set by CI).
+"""
+import hashlib
+import json
+import os
+import sys
+
+REPO = "i7m7r8/Aether-Meshenger"
+ABIS = ("arm64-v8a", "armeabi-v7a", "x86_64")
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def main(argv):
+    tag, version_code, version_name, changelog_file = argv[1:5]
+    files = argv[5:]
+    changelog = ""
+    if changelog_file and os.path.exists(changelog_file):
+        changelog = open(changelog_file, encoding="utf-8").read().strip()
+
+    def url(name):
+        return f"https://github.com/{REPO}/releases/download/{tag}/{name}"
+
+    assets = []
+    sums = []
+    by_name = {os.path.basename(f): f for f in files}
+    for name, path in sorted(by_name.items()):
+        sums.append(f"{sha256(path)}  {name}")
+        if not name.endswith(".apk"):
+            continue
+        abi = next((a for a in ABIS if a in name), None)
+        if abi is None:
+            continue
+        entry = {
+            "abi": abi,
+            "file": name,
+            "size": os.path.getsize(path),
+            "sha256": sha256(path),
+            "url": url(name),
+            "delta": None,
+        }
+        delta_name = name[: -len(".apk")] + ".aedelta"
+        if delta_name in by_name:
+            env_key = "DELTA_FROM_SHA256_" + abi.replace("-", "_").replace(".", "_")
+            entry["delta"] = {
+                "file": delta_name,
+                "size": os.path.getsize(by_name[delta_name]),
+                "url": url(delta_name),
+                "fromVersionCode": int(os.environ.get("DELTA_FROM_VERSION_CODE", "-1")),
+                "fromSha256": os.environ.get(env_key, ""),
+            }
+        assets.append(entry)
+
+    manifest = {
+        "applicationId": "com.aethermesh.p2p.qzkxvm",
+        "versionCode": int(version_code),
+        "versionName": version_name,
+        "tag": tag,
+        "changelog": changelog,
+        "assets": assets,
+    }
+    with open("aether-update.json", "w", encoding="utf-8") as f:
+        json.dump(manifest, f, indent=2, ensure_ascii=False)
+    with open("sha256sums.txt", "w", encoding="utf-8") as f:
+        f.write("\n".join(sorted(sums)) + "\n")
+    print(json.dumps(manifest, indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))
