@@ -1,10 +1,16 @@
 package com.example
 
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
@@ -43,20 +49,25 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.media.CallNotificationManager
 import com.example.ui.AetherViewModel
 import com.example.ui.components.MyQrCardSheet
 import com.example.ui.screens.CallScreen
 import com.example.ui.screens.ChatDetailScreen
 import com.example.ui.screens.ChatsScreen
 import com.example.ui.screens.DiscoverScreen
+import com.example.ui.screens.IncomingCallScreen
 import com.example.ui.screens.MeshVpnScreen
 import com.example.ui.screens.NodeTorScreen
 import com.example.ui.screens.QrScannerScreen
 import com.example.ui.screens.SwarmScreen
+import com.example.ui.screens.VlcPlayerScreen
 import com.example.ui.theme.AetherMeshTheme
 import com.example.ui.theme.ObsidianOutline
 
@@ -73,12 +84,21 @@ enum class RootTab(
 }
 
 class MainActivity : ComponentActivity() {
+
+    private var boundViewModel: AetherViewModel? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        CallNotificationManager.ensureChannels(this)
         setContent {
             val vm: AetherViewModel = viewModel()
+            boundViewModel = vm
             val settings by vm.settings.collectAsStateWithLifecycle()
+
+            LaunchedEffect(Unit) {
+                vm.handleNotificationCallIntent(intent)
+            }
 
             LaunchedEffect(settings.screenshotProtection) {
                 if (settings.screenshotProtection) {
@@ -96,16 +116,26 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        boundViewModel?.handleNotificationCallIntent(intent)
+    }
 }
 
 @Composable
 private fun AetherMeshRoot(vm: AetherViewModel) {
+    val context = LocalContext.current
     val identity by vm.identity.collectAsStateWithLifecycle()
     val peers by vm.peers.collectAsStateWithLifecycle()
     val filteredChats by vm.filteredChats.collectAsStateWithLifecycle()
     val swarmFiles by vm.swarmFiles.collectAsStateWithLifecycle()
+    val downloads by vm.downloads.collectAsStateWithLifecycle()
+    val extensions by vm.extensions.collectAsStateWithLifecycle()
     val settings by vm.settings.collectAsStateWithLifecycle()
     val p2pTelemetry by vm.p2pTelemetry.collectAsStateWithLifecycle()
+    val globalEndpoint by vm.globalEndpoint.collectAsStateWithLifecycle()
     val torState by vm.torState.collectAsStateWithLifecycle()
     val vpnState by vm.vpnState.collectAsStateWithLifecycle()
     val selectedFolder by vm.selectedFolder.collectAsStateWithLifecycle()
@@ -115,13 +145,25 @@ private fun AetherMeshRoot(vm: AetherViewModel) {
     val activeMessages by vm.activeMessages.collectAsStateWithLifecycle()
     val chainVerification by vm.chainVerification.collectAsStateWithLifecycle()
     val callOverlay by vm.callOverlay.collectAsStateWithLifecycle()
+    val incomingCall by vm.incomingCall.collectAsStateWithLifecycle()
+    val micAmplitude by vm.micAmplitude.collectAsStateWithLifecycle()
+    val vlcPlayback by vm.vlcPlayback.collectAsStateWithLifecycle()
     val showQrScanner by vm.showQrScanner.collectAsStateWithLifecycle()
     val showMyQrSheet by vm.showMyQrSheet.collectAsStateWithLifecycle()
 
     var currentTab by rememberSaveable { mutableStateOf(RootTab.CHATS) }
     val snackbarHostState = remember { SnackbarHostState() }
 
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {}
+
     LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
         vm.snackbarEvents.collect { msg ->
             snackbarHostState.showSnackbar(msg)
         }
@@ -130,11 +172,23 @@ private fun AetherMeshRoot(vm: AetherViewModel) {
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val isExpanded = maxWidth >= 600.dp
 
-        if (callOverlay.isActive) {
+        val activeVlc = vlcPlayback
+        val activeInvite = incomingCall
+
+        if (activeVlc != null) {
+            VlcPlayerScreen(
+                request = activeVlc,
+                onStartMultiChunkDownload = { url, title, headers ->
+                    vm.startMultiChunkDownload(url, title, headers)
+                },
+                onBack = vm::closeVlcPlayer
+            )
+        } else if (callOverlay.isActive) {
             CallScreen(
                 callState = callOverlay,
                 localNodeId = identity?.nodeId ?: "local-node",
                 torParanoidMode = settings.torParanoidMode,
+                micAmplitude = micAmplitude,
                 onPermissionsReady = vm::syncCallServiceIfPermitted,
                 onToggleMute = vm::toggleCallMute,
                 onToggleSpeaker = vm::toggleCallSpeaker,
@@ -144,6 +198,14 @@ private fun AetherMeshRoot(vm: AetherViewModel) {
                     vm.activateScreenShareWithProjection(code, data, callOverlay.peerName)
                 },
                 onEndCall = vm::endCall
+            )
+        } else if (activeInvite != null) {
+            IncomingCallScreen(
+                invite = activeInvite,
+                localNodeId = identity?.nodeId ?: "local-node",
+                onAcceptAudio = { vm.acceptIncomingCall(activeInvite, asVideo = false) },
+                onAcceptVideo = { vm.acceptIncomingCall(activeInvite, asVideo = true) },
+                onDecline = { vm.declineIncomingCall(activeInvite) }
             )
         } else if (showQrScanner) {
             QrScannerScreen(
@@ -325,12 +387,32 @@ private fun AetherMeshRoot(vm: AetherViewModel) {
                                 }
                             }
                             RootTab.DISCOVER -> {
-                                DiscoverScreen(directRequestsAllowed = !settings.torParanoidMode)
+                                DiscoverScreen(
+                                    directRequestsAllowed = !settings.torParanoidMode,
+                                    extensionEngine = vm.extensionEngine,
+                                    extensions = extensions,
+                                    onInstallExtension = vm::installExtension,
+                                    onToggleExtension = vm::toggleExtension,
+                                    onRemoveExtension = vm::removeExtension,
+                                    onPlayStreamInVlc = vm::openVlcPlayer,
+                                    onStartMultiChunkDownload = { url, title, headers ->
+                                        vm.startMultiChunkDownload(url, title, headers)
+                                    },
+                                    onShowMessage = vm::emitSnackbar
+                                )
                             }
                             RootTab.SWARM -> {
                                 SwarmScreen(
                                     files = swarmFiles,
+                                    downloads = downloads,
                                     onAddFileToSwarm = { uri -> vm.shareMediaOrFile(uri, null, false) },
+                                    onStartMultiChunkUrlDownload = { url, title ->
+                                        vm.startMultiChunkDownload(url, title)
+                                    },
+                                    onPauseDownload = vm::pauseDownload,
+                                    onResumeDownload = vm::resumeDownload,
+                                    onRemoveDownload = vm::removeDownload,
+                                    onPlayInVlc = { urlOrPath, title -> vm.openVlcPlayer(urlOrPath, title) },
                                     onTogglePause = vm::toggleSwarmPause,
                                     onTogglePin = vm::toggleSwarmPin,
                                     onVerifyFile = vm::verifySwarmFile,
@@ -358,10 +440,12 @@ private fun AetherMeshRoot(vm: AetherViewModel) {
                                 NodeTorScreen(
                                     identity = identity,
                                     p2pTelemetry = p2pTelemetry,
+                                    globalEndpoint = globalEndpoint,
                                     torState = torState,
                                     settings = settings,
                                     onUpdateProfile = vm::updateIdentityProfile,
                                     onRotateKeys = vm::rotateQuantumKeys,
+                                    onRefreshGlobalNat = vm::refreshGlobalNat,
                                     onOpenMyQrCard = { vm.openMyQrSheet(true) },
                                     onOpenQrScanner = { vm.openQrScanner(true) },
                                     onTogglePreloadTor = vm::setPreloadTorDaemon,
@@ -388,6 +472,8 @@ private fun AetherMeshRoot(vm: AetherViewModel) {
             identity = identity!!,
             lanIp = p2pTelemetry.localLanIp,
             listenPort = p2pTelemetry.listenPort,
+            publicIp = globalEndpoint.publicIp,
+            publicPort = globalEndpoint.publicPort,
             realOnionAddress = torState.realOnionAddress,
             defaultParanoid = settings.torParanoidMode,
             onDismiss = { vm.openMyQrSheet(false) },

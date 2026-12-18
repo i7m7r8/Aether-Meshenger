@@ -1,11 +1,16 @@
 package com.example.ui.screens
 
-import androidx.compose.foundation.Image
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -13,475 +18,943 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Extension
+import androidx.compose.material.icons.filled.LiveTv
+import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.PlayCircle
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import com.example.R
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
-import coil.request.CachePolicy
-import coil.request.ImageRequest
-import com.example.discover.StremioAddonClient
-import com.example.discover.StremioManifest
-import com.example.discover.StremioMeta
-import com.example.discover.TmdbApiClient
-import com.example.discover.TmdbTitle
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.currentCoroutineContext
+import com.example.discover.EpisodeItem
+import com.example.discover.ExtensionEngine
+import com.example.discover.ExtensionKind
+import com.example.discover.InstalledExtension
+import com.example.discover.MediaTitleDetail
+import com.example.discover.MediaTitleItem
+import com.example.discover.PlayableStreamSource
+import com.example.ui.components.StatusPill
+import com.example.ui.theme.AmberAlert
+import com.example.ui.theme.CrimsonAlert
+import com.example.ui.theme.MeshEmerald
+import com.example.ui.theme.ObsidianBg
+import com.example.ui.theme.ObsidianOutline
+import com.example.ui.theme.ObsidianSurfaceHigh
+import com.example.ui.theme.ObsidianSurfaceVariant
+import com.example.ui.theme.QuantumCyan
+import com.example.ui.theme.TorViolet
 import kotlinx.coroutines.launch
-import java.util.Locale
+
+private enum class DiscoverCategory(val label: String, val cinemetaType: String) {
+    MOVIES("Movies", "movie"),
+    SERIES("TV Series", "series")
+}
+
+private enum class CinemetaCatalogSort(val catalogId: String, val label: String) {
+    TOP("top", "Popular"),
+    YEAR("year", "New Releases"),
+    RATING("imdbRating", "Top Rated")
+}
 
 @Composable
-fun DiscoverScreen(directRequestsAllowed: Boolean, modifier: Modifier = Modifier) {
-    val api = remember { TmdbApiClient() }
+fun DiscoverScreen(
+    directRequestsAllowed: Boolean,
+    extensionEngine: ExtensionEngine,
+    extensions: List<InstalledExtension>,
+    onInstallExtension: (rawUrl: String, preferredKind: ExtensionKind?) -> Unit,
+    onToggleExtension: (id: String, enabled: Boolean) -> Unit,
+    onRemoveExtension: (id: String) -> Unit,
+    onPlayStreamInVlc: (url: String, title: String, headers: Map<String, String>) -> Unit,
+    onStartMultiChunkDownload: (url: String, title: String, headers: Map<String, String>) -> Unit,
+    onShowMessage: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
     val scope = rememberCoroutineScope()
-    var accessToken by remember { mutableStateOf("") }
-    var query by remember { mutableStateOf("") }
-    var titles by remember { mutableStateOf(emptyList<TmdbTitle>()) }
-    var error by remember { mutableStateOf<String?>(null) }
+
+    var selectedCategory by remember { mutableStateOf(DiscoverCategory.MOVIES) }
+    var selectedSort by remember { mutableStateOf(CinemetaCatalogSort.TOP) }
+    var searchQuery by remember { mutableStateOf("") }
+    var submittedQuery by remember { mutableStateOf("") }
+
+    var items by remember { mutableStateOf<List<MediaTitleItem>>(emptyList()) }
     var isLoading by remember { mutableStateOf(false) }
-    var hasLoaded by remember { mutableStateOf(false) }
-    var requestJob by remember { mutableStateOf<Job?>(null) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(directRequestsAllowed) {
-        if (!directRequestsAllowed) {
-            requestJob?.cancel()
-            requestJob = null
-            isLoading = false
-            accessToken = ""
-            query = ""
-            titles = emptyList()
-            error = null
-            hasLoaded = false
-        }
+    var selectedItem by remember { mutableStateOf<MediaTitleItem?>(null) }
+    var showExtensionsSheet by remember { mutableStateOf(false) }
+
+    val cinemetaExtension = remember(extensions) {
+        extensions.firstOrNull { it.id == ExtensionEngine.CINEMETA_EXTENSION_ID }
+            ?: ExtensionEngine.builtInCinemeta()
     }
 
-    fun load(searchQuery: String?) {
-        if (!directRequestsAllowed || accessToken.isBlank() || isLoading) return
-        isLoading = true
-        error = null
-        hasLoaded = false
-        titles = emptyList()
-        val requestToken = accessToken
-        requestJob = scope.launch {
-            val thisJob = currentCoroutineContext()[Job]
-            try {
-                val results = if (searchQuery.isNullOrBlank()) {
-                    api.trending(requestToken)
-                } else {
-                    api.search(requestToken, searchQuery)
-                }
-                if (requestJob === thisJob) {
-                    titles = results
-                    hasLoaded = true
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Exception) {
-                if (requestJob === thisJob) {
-                    error = failure.message ?: "Could not load TMDB results. Check your connection and retry."
-                }
-            } finally {
-                if (requestJob === thisJob) {
-                    isLoading = false
-                    requestJob = null
-                }
+    val enabledProvidersCount = remember(extensions) {
+        extensions.count { it.isEnabled && it.id != ExtensionEngine.CINEMETA_EXTENSION_ID }
+    }
+
+    fun loadCatalog() {
+        scope.launch {
+            isLoading = true
+            errorMessage = null
+            runCatching {
+                extensionEngine.fetchCatalog(
+                    extension = cinemetaExtension,
+                    type = selectedCategory.cinemetaType,
+                    catalogId = selectedSort.catalogId,
+                    searchQuery = submittedQuery.takeIf { it.isNotBlank() },
+                    directRequestsAllowed = directRequestsAllowed
+                )
+            }.onSuccess { result ->
+                items = result
+            }.onFailure { err ->
+                errorMessage = err.message ?: "Failed to load Cinemeta catalog"
             }
+            isLoading = false
         }
     }
 
-    LazyColumn(
-        modifier = modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-        contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 16.dp, vertical = 12.dp)
+    LaunchedEffect(selectedCategory, selectedSort, submittedQuery, directRequestsAllowed) {
+        loadCatalog()
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .padding(horizontal = 16.dp)
     ) {
-        item {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("Discover", style = MaterialTheme.typography.headlineMedium)
+        Spacer(Modifier.height(8.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    "Trending films and series, with search powered by TMDB.",
-                    style = MaterialTheme.typography.bodyMedium,
+                    text = "Discover",
+                    style = MaterialTheme.typography.headlineMedium
+                )
+                Text(
+                    text = "Cinemeta Built-In • Stremio, Nuvio & CloudStream",
+                    style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
+
+            OutlinedButton(
+                onClick = { showExtensionsSheet = true },
+                modifier = Modifier.testTag("manage_extensions_button")
+            ) {
+                Icon(Icons.Filled.Extension, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Addons (${extensions.size})")
+            }
         }
-        item { StremioAddonSection(directRequestsAllowed = directRequestsAllowed) }
-        if (!directRequestsAllowed) {
-            item {
-                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
+
+        Spacer(Modifier.height(10.dp))
+
+        // Search input
+        OutlinedTextField(
+            value = searchQuery,
+            onValueChange = {
+                searchQuery = it
+                if (it.isBlank()) submittedQuery = ""
+            },
+            placeholder = { Text("Search movies & TV series on Cinemeta...") },
+            leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+            trailingIcon = {
+                if (searchQuery.isNotEmpty()) {
+                    IconButton(onClick = {
+                        searchQuery = ""
+                        submittedQuery = ""
+                    }) {
+                        Icon(Icons.Filled.Close, contentDescription = "Clear search")
+                    }
+                }
+            },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions(onSearch = { submittedQuery = searchQuery.trim() }),
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("discover_search_input")
+        )
+
+        Spacer(Modifier.height(8.dp))
+
+        // Category + Catalog chips
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            DiscoverCategory.entries.forEach { cat ->
+                FilterChip(
+                    selected = selectedCategory == cat,
+                    onClick = { selectedCategory = cat },
+                    leadingIcon = {
+                        Icon(
+                            if (cat == DiscoverCategory.MOVIES) Icons.Filled.Movie else Icons.Filled.LiveTv,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    },
+                    label = { Text(cat.label) },
+                    modifier = Modifier.testTag("discover_cat_${cat.name.lowercase()}")
+                )
+            }
+            CinemetaCatalogSort.entries.forEach { sort ->
+                FilterChip(
+                    selected = selectedSort == sort,
+                    onClick = { selectedSort = sort },
+                    label = { Text(sort.label) }
+                )
+            }
+        }
+
+        if (enabledProvidersCount == 0) {
+            Surface(
+                color = ObsidianSurfaceVariant,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
                     Text(
-                        "Discover is paused in Tor Paranoid Mode. Requests are not routed through Tor. The token, query, and visible results are cleared; in-flight requests may not stop immediately. Turn off Tor Paranoid Mode to use Discover.",
-                        modifier = Modifier.fillMaxWidth().padding(14.dp),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onErrorContainer
+                        text = "Install Stremio, Nuvio or CloudStream addons to stream & multi-chunk download.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = QuantumCyan,
+                        modifier = Modifier.weight(1f)
                     )
+                    Spacer(Modifier.width(8.dp))
+                    OutlinedButton(onClick = { showExtensionsSheet = true }) {
+                        Text("Install")
+                    }
                 }
             }
         }
-        item {
-            Card(
-                shape = RoundedCornerShape(18.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(12.dp),
-                    verticalAlignment = Alignment.CenterVertically
+
+        Spacer(Modifier.height(8.dp))
+
+        when {
+            !directRequestsAllowed -> {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
                 ) {
-                    Image(
-                        painter = painterResource(R.drawable.tmdb_logo),
-                        contentDescription = "TMDB logo",
-                        modifier = Modifier.size(width = 112.dp, height = 48.dp)
-                    )
-                    Spacer(Modifier.width(12.dp))
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text("Credits", style = MaterialTheme.typography.titleSmall)
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(24.dp)
+                    ) {
+                        StatusPill(label = "TOR PARANOID MODE ACTIVE", color = TorViolet)
                         Text(
-                            "This product uses TMDB and the TMDB APIs but is not endorsed, certified, or otherwise approved by TMDB.",
-                            style = MaterialTheme.typography.bodySmall,
+                            text = "Clearnet Cinemeta & Extension HTTP fetches are paused while Ultra-Paranoid Tor Mode is enabled. Switch to Standalone P2P to browse.",
+                            style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
             }
-        }
-        item {
-            Card(
-                shape = RoundedCornerShape(18.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
-            ) {
-                Column(
-                    modifier = Modifier.fillMaxWidth().padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text("Connect to TMDB", style = MaterialTheme.typography.titleMedium)
+            isLoading -> {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = QuantumCyan)
+                }
+            }
+            errorMessage != null -> {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.padding(24.dp)
+                    ) {
+                        Text(errorMessage ?: "", color = CrimsonAlert, style = MaterialTheme.typography.bodyMedium)
+                        Button(onClick = { loadCatalog() }) {
+                            Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Retry Cinemeta")
+                        }
+                    }
+                }
+            }
+            items.isEmpty() -> {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Text(
-                        "Enter your TMDB API Read Access Token. It stays in screen memory and is not saved by the app. Requests go directly to TMDB and its image CDN; TMDB receives your search query and network address. Get a token from themoviedb.org/settings/api.",
-                        style = MaterialTheme.typography.bodySmall,
+                        text = "No titles matched on Cinemeta.",
+                        style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    OutlinedTextField(
-                        value = accessToken,
-                        onValueChange = { accessToken = it },
-                        modifier = Modifier.fillMaxWidth(),
-                        label = { Text("TMDB API Read Access Token") },
-                        singleLine = true,
-                        visualTransformation = PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                        enabled = directRequestsAllowed && !isLoading
-                    )
-                    OutlinedTextField(
-                        value = query,
-                        onValueChange = { query = it },
-                        modifier = Modifier.fillMaxWidth(),
-                        label = { Text("Search films or TV") },
-                        singleLine = true,
-                        enabled = directRequestsAllowed && !isLoading
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = { load(query.trim().ifEmpty { null }) },
-                            enabled = directRequestsAllowed && accessToken.isNotBlank() && !isLoading
+                }
+            }
+            else -> {
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(148.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    contentPadding = PaddingValues(bottom = 84.dp),
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    items(items, key = { "${it.type}_${it.id}" }) { item ->
+                        MediaPosterCard(
+                            item = item,
+                            onClick = { selectedItem = item }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    selectedItem?.let { item ->
+        TitleDetailAndStreamsSheet(
+            item = item,
+            cinemetaExtension = cinemetaExtension,
+            extensions = extensions,
+            extensionEngine = extensionEngine,
+            directRequestsAllowed = directRequestsAllowed,
+            onDismiss = { selectedItem = null },
+            onOpenExtensions = {
+                selectedItem = null
+                showExtensionsSheet = true
+            },
+            onPlayInVlc = { url, title, headers ->
+                selectedItem = null
+                onPlayStreamInVlc(url, title, headers)
+            },
+            onMultiChunkDownload = { url, title, headers ->
+                onStartMultiChunkDownload(url, title, headers)
+            },
+            onShowMessage = onShowMessage
+        )
+    }
+
+    if (showExtensionsSheet) {
+        ExtensionsManagerSheet(
+            extensions = extensions,
+            onDismiss = { showExtensionsSheet = false },
+            onInstallExtension = onInstallExtension,
+            onToggleExtension = onToggleExtension,
+            onRemoveExtension = onRemoveExtension
+        )
+    }
+}
+
+@Composable
+private fun MediaPosterCard(
+    item: MediaTitleItem,
+    onClick: () -> Unit
+) {
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = ObsidianSurfaceVariant),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .testTag("discover_card_${item.id}")
+    ) {
+        Column {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(0.68f)
+                    .background(ObsidianSurfaceHigh)
+            ) {
+                AsyncImage(
+                    model = item.posterUrl,
+                    contentDescription = item.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(60.dp)
+                        .align(Alignment.BottomCenter)
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(Color.Transparent, Color.Black.copy(alpha = 0.85f))
+                            )
+                        )
+                )
+                item.rating?.let { rating ->
+                    Surface(
+                        color = ObsidianBg.copy(alpha = 0.82f),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
                         ) {
-                            Text(if (query.isBlank()) "Load trending" else "Search")
+                            Icon(Icons.Filled.Star, contentDescription = null, tint = AmberAlert, modifier = Modifier.size(12.dp))
+                            Text(rating, style = MaterialTheme.typography.labelSmall, color = Color.White)
                         }
-                        OutlinedButton(
-                            onClick = { query = ""; load(null) },
-                            enabled = directRequestsAllowed && accessToken.isNotBlank() && !isLoading
+                    }
+                }
+            }
+            Column(
+                modifier = Modifier.padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                Text(
+                    text = item.title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = listOfNotNull(
+                        item.year,
+                        if (item.type == "series") "Series" else "Movie"
+                    ).joinToString(" • ").ifBlank { item.addonSource },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = QuantumCyan,
+                    maxLines = 1
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun TitleDetailAndStreamsSheet(
+    item: MediaTitleItem,
+    cinemetaExtension: InstalledExtension,
+    extensions: List<InstalledExtension>,
+    extensionEngine: ExtensionEngine,
+    directRequestsAllowed: Boolean,
+    onDismiss: () -> Unit,
+    onOpenExtensions: () -> Unit,
+    onPlayInVlc: (url: String, title: String, headers: Map<String, String>) -> Unit,
+    onMultiChunkDownload: (url: String, title: String, headers: Map<String, String>) -> Unit,
+    onShowMessage: (String) -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    @Suppress("DEPRECATION")
+    val clipboard = LocalClipboardManager.current
+    val scope = rememberCoroutineScope()
+
+    var detail by remember(item.id) { mutableStateOf<MediaTitleDetail?>(null) }
+    var isLoadingDetail by remember(item.id) { mutableStateOf(true) }
+    var selectedSeason by remember(item.id) { mutableIntStateOf(1) }
+    var selectedEpisode by remember(item.id) { mutableStateOf<EpisodeItem?>(null) }
+
+    var streams by remember(item.id) { mutableStateOf<List<PlayableStreamSource>>(emptyList()) }
+    var isLoadingStreams by remember(item.id) { mutableStateOf(false) }
+    var streamStatus by remember(item.id) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(item.id) {
+        isLoadingDetail = true
+        runCatching {
+            extensionEngine.fetchMetaDetail(
+                extension = cinemetaExtension,
+                type = item.type,
+                id = item.id,
+                directRequestsAllowed = directRequestsAllowed
+            )
+        }.onSuccess { loaded ->
+            detail = loaded
+            val seasons = loaded.episodes.map { it.season }.distinct().sorted()
+            val firstSeason = seasons.firstOrNull { it > 0 } ?: seasons.firstOrNull() ?: 1
+            selectedSeason = firstSeason
+            selectedEpisode = loaded.episodes.firstOrNull { it.season == firstSeason }
+        }
+        isLoadingDetail = false
+    }
+
+    fun queryStreams(episodeOverride: EpisodeItem? = selectedEpisode) {
+        val enabledStreamAddons = extensions.filter { it.isEnabled && it.id != ExtensionEngine.CINEMETA_EXTENSION_ID }
+        if (enabledStreamAddons.isEmpty()) {
+            streamStatus = "No Stremio, Nuvio, or CloudStream extensions installed yet."
+            return
+        }
+        scope.launch {
+            isLoadingStreams = true
+            streamStatus = null
+            val targetId = if (item.type == "series" && episodeOverride != null) {
+                episodeOverride.id
+            } else {
+                item.id
+            }
+            runCatching {
+                extensionEngine.fetchStreamsFromExtensions(
+                    extensions = enabledStreamAddons,
+                    type = item.type,
+                    streamId = targetId,
+                    titleQuery = item.title,
+                    season = episodeOverride?.season,
+                    episode = episodeOverride?.episode,
+                    directRequestsAllowed = directRequestsAllowed
+                )
+            }.onSuccess { found ->
+                streams = found
+                if (found.isEmpty()) {
+                    streamStatus = "No streams returned by ${enabledStreamAddons.size} enabled addon(s)."
+                }
+            }.onFailure { err ->
+                streamStatus = err.message ?: "Extension stream query failed"
+            }
+            isLoadingStreams = false
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState
+    ) {
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp),
+            contentPadding = PaddingValues(bottom = 36.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    AsyncImage(
+                        model = item.posterUrl,
+                        contentDescription = item.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .width(96.dp)
+                            .height(140.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(ObsidianSurfaceHigh)
+                    )
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(item.title, style = MaterialTheme.typography.titleLarge)
+                        Text(
+                            text = listOfNotNull(
+                                item.year,
+                                detail?.runtime,
+                                item.rating?.let { "IMDb $it" }
+                            ).joinToString(" • "),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = QuantumCyan
+                        )
+                        if (item.genres.isNotEmpty()) {
+                            Text(
+                                text = item.genres.joinToString(" • "),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MeshEmerald
+                            )
+                        }
+                        Text(
+                            text = detail?.item?.description?.ifBlank { item.description } ?: item.description,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 4,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            if (isLoadingDetail) {
+                item {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(24.dp), color = QuantumCyan)
+                    }
+                }
+            }
+
+            // TV Series Seasons & Episodes from Cinemeta
+            val episodes = detail?.episodes.orEmpty()
+            if (item.type == "series" && episodes.isNotEmpty()) {
+                val seasons = episodes.map { it.season }.distinct().sorted()
+                item {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Seasons", style = MaterialTheme.typography.titleSmall, color = QuantumCyan)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Text("Trending")
+                            seasons.forEach { s ->
+                                FilterChip(
+                                    selected = selectedSeason == s,
+                                    onClick = {
+                                        selectedSeason = s
+                                        selectedEpisode = episodes.firstOrNull { it.season == s }
+                                    },
+                                    label = { Text(if (s == 0) "Specials" else "Season $s") }
+                                )
+                            }
                         }
-                        if (accessToken.isNotEmpty()) {
-                            OutlinedButton(
-                                onClick = {
-                                    accessToken = ""
-                                    query = ""
-                                    titles = emptyList()
-                                    error = null
-                                    hasLoaded = false
-                                },
-                                enabled = directRequestsAllowed && !isLoading
-                            ) {
-                                Text("Clear token")
+                        val seasonEps = episodes.filter { it.season == selectedSeason }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            seasonEps.forEach { ep ->
+                                val isSel = selectedEpisode?.id == ep.id
+                                FilterChip(
+                                    selected = isSel,
+                                    onClick = {
+                                        selectedEpisode = ep
+                                        queryStreams(ep)
+                                    },
+                                    label = { Text("E${ep.episode} • ${ep.title.take(18)}") }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = { queryStreams() },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("fetch_extension_streams_button")
+                    ) {
+                        Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            if (selectedEpisode != null) {
+                                "Load S${selectedEpisode!!.season}E${selectedEpisode!!.episode} Streams"
+                            } else {
+                                "Load Streams from Addons"
+                            }
+                        )
+                    }
+                    OutlinedButton(onClick = onOpenExtensions) {
+                        Icon(Icons.Filled.Extension, contentDescription = "Manage extensions")
+                    }
+                }
+            }
+
+            if (isLoadingStreams) {
+                item {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(28.dp), color = MeshEmerald)
+                    }
+                }
+            }
+
+            streamStatus?.let { msg ->
+                item {
+                    Surface(
+                        color = ObsidianSurfaceHigh,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = msg,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = AmberAlert,
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    }
+                }
+            }
+
+            items(streams, key = { "${it.addonName}_${it.id}_${it.url ?: it.infoHash}" }) { stream ->
+                val epSuffix = selectedEpisode?.let { " S${it.season}E${it.episode}" } ?: ""
+                val displayTitle = "${item.title}$epSuffix"
+
+                Card(
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = ObsidianSurfaceVariant),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = stream.title,
+                                style = MaterialTheme.typography.titleSmall,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            StatusPill(
+                                label = "${stream.addonKind.badgeLabel} • ${stream.quality ?: "HD"}",
+                                color = when (stream.addonKind) {
+                                    ExtensionKind.STREMIO -> QuantumCyan
+                                    ExtensionKind.NUVIO -> MeshEmerald
+                                    ExtensionKind.CLOUDSTREAM -> TorViolet
+                                }
+                            )
+                        }
+                        Text(
+                            text = stream.subtitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (stream.isDirectPlayable && stream.url != null) {
+                                Button(
+                                    onClick = { onPlayInVlc(stream.url, displayTitle, stream.headers) },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(Icons.Filled.PlayCircle, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Play VLC")
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        onMultiChunkDownload(stream.url, "$displayTitle.mp4", stream.headers)
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Icon(Icons.Filled.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Multi-Chunk")
+                                }
+                            } else if (stream.infoHash != null) {
+                                OutlinedButton(
+                                    onClick = {
+                                        clipboard.setText(AnnotatedString("magnet:?xt=urn:btih:${stream.infoHash}"))
+                                        onShowMessage("Copied torrent magnet InfoHash")
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("Copy Magnet InfoHash (${stream.infoHash.take(10)}...)")
+                                }
                             }
                         }
                     }
                 }
             }
         }
-
-        if (isLoading) {
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
-                    Spacer(Modifier.width(12.dp))
-                    Text("Loading from TMDB…", style = MaterialTheme.typography.bodyMedium)
-                }
-            }
-        }
-        error?.let { message ->
-            item {
-                Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
-                    Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("Could not load results", style = MaterialTheme.typography.titleSmall)
-                        Text(message, style = MaterialTheme.typography.bodySmall)
-                        OutlinedButton(onClick = { load(query.trim().ifEmpty { null }) }, enabled = !isLoading) {
-                            Text("Retry")
-                        }
-                    }
-                }
-            }
-        }
-        if (hasLoaded && titles.isEmpty()) {
-            item { Text("TMDB returned no matching films or TV shows.", color = MaterialTheme.colorScheme.onSurfaceVariant) }
-        }
-        items(if (directRequestsAllowed) titles else emptyList(), key = { "${it.mediaType}-${it.id}" }) { title ->
-            TmdbTitleCard(title)
-        }
-        item {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    "Discovery only: torrent sources and media playback are not included.",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun TmdbTitleCard(title: TmdbTitle) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(12.dp),
-            verticalAlignment = Alignment.Top
-        ) {
-            if (title.posterUrl != null) {
-                AsyncImage(
-                    model = ImageRequest.Builder(LocalContext.current)
-                        .data(title.posterUrl)
-                        .memoryCachePolicy(CachePolicy.DISABLED)
-                        .diskCachePolicy(CachePolicy.DISABLED)
-                        .build(),
-                    contentDescription = "Poster for ${title.title}",
-                    modifier = Modifier.size(width = 82.dp, height = 122.dp)
-                )
-            } else {
-                Box(
-                    modifier = Modifier.size(width = 82.dp, height = 122.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text("No poster", style = MaterialTheme.typography.labelSmall)
-                }
-            }
-            Spacer(Modifier.width(12.dp))
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(title.title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                val year = title.releaseDate?.take(4)
-                val metadata = buildList {
-                    add(if (title.mediaType == "movie") "Film" else "TV series")
-                    if (!year.isNullOrBlank()) add(year)
-                    title.rating?.takeIf { it > 0.0 }?.let { add("★ ${String.format(Locale.US, "%.1f", it)}") }
-                }.joinToString(" · ")
-                Text(metadata, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                if (title.overview.isNotBlank()) {
-                    Text(
-                        title.overview,
-                        style = MaterialTheme.typography.bodySmall,
-                        maxLines = 4,
-                        overflow = TextOverflow.Ellipsis,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-        }
-    }
-}
+private fun ExtensionsManagerSheet(
+    extensions: List<InstalledExtension>,
+    onDismiss: () -> Unit,
+    onInstallExtension: (rawUrl: String, preferredKind: ExtensionKind?) -> Unit,
+    onToggleExtension: (id: String, enabled: Boolean) -> Unit,
+    onRemoveExtension: (id: String) -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var urlInput by remember { mutableStateOf("") }
+    var selectedKind by remember { mutableStateOf<ExtensionKind?>(null) }
 
-
-@Composable
-private fun StremioAddonSection(directRequestsAllowed: Boolean) {
-    val api = remember { StremioAddonClient() }
-    val scope = rememberCoroutineScope()
-    var manifest by remember { mutableStateOf<StremioManifest?>(null) }
-    var selectedType by remember { mutableStateOf("movie") }
-    var selectedCatalog by remember { mutableStateOf("top") }
-    var search by remember { mutableStateOf("") }
-    var results by remember { mutableStateOf(emptyList<StremioMeta>()) }
-    var catalogLoaded by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-    var loading by remember { mutableStateOf(false) }
-    var requestJob by remember { mutableStateOf<Job?>(null) }
-
-    LaunchedEffect(directRequestsAllowed) {
-        if (!directRequestsAllowed) {
-            requestJob?.cancel()
-            requestJob = null
-            loading = false
-            manifest = null
-            results = emptyList()
-            catalogLoaded = false
-            error = null
-            search = ""
-        }
-    }
-
-    fun fetchManifest() {
-        if (!directRequestsAllowed || loading) return
-        loading = true
-        error = null
-        manifest = null
-        results = emptyList()
-        catalogLoaded = false
-        requestJob = scope.launch {
-            val thisJob = currentCoroutineContext()[Job]
-            try {
-                val fetched = api.fetchManifest(directRequestsAllowed)
-                if (requestJob === thisJob) {
-                    manifest = fetched
-                    fetched.catalogs.firstOrNull()?.let { selectedType = it.type; selectedCatalog = it.id }
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Exception) {
-                if (requestJob === thisJob) error = failure.message ?: "Could not read the addon manifest."
-            } finally {
-                if (requestJob === thisJob) { loading = false; requestJob = null }
-            }
-        }
-    }
-
-    fun fetchCatalog() {
-        val currentManifest = manifest ?: return
-        if (!directRequestsAllowed || loading || search.isBlank()) return
-        loading = true
-        error = null
-        results = emptyList()
-        requestJob = scope.launch {
-            val thisJob = currentCoroutineContext()[Job]
-            try {
-                val fetched = api.fetchCatalog(
-                    manifest = currentManifest,
-                    type = selectedType,
-                    catalogId = selectedCatalog,
-                    search = search,
-                    directRequestsAllowed = directRequestsAllowed
-                )
-                if (requestJob === thisJob) { results = fetched; catalogLoaded = true }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Exception) {
-                if (requestJob === thisJob) error = failure.message ?: "Could not read this addon catalog."
-            } finally {
-                if (requestJob === thisJob) { loading = false; requestJob = null }
-            }
-        }
-    }
-
-    val selected = manifest?.catalogs?.firstOrNull { it.type == selectedType && it.id == selectedCatalog }
-    Card(
-        shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState
     ) {
         Column(
-            modifier = Modifier.fillMaxWidth().padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(9.dp)
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text("Cinemeta catalog (early support)", style = MaterialTheme.typography.titleMedium)
+            Text("Stremio, Nuvio & CloudStream Addons", style = MaterialTheme.typography.titleLarge)
             Text(
-                "Loads the fixed official Cinemeta manifest—no TMDB key needed. Search works directly; its unfiltered catalog feed redirects to another hostname, so redirects are blocked and this section is search-only. Cinemeta receives your network address and search. Requests go directly (not through Tor); no custom addon URLs, streams, or full plugin runtime.",
+                text = "Paste an addon manifest/repo URL (https://, stremio://, nuvio://, cloudstream://). Declarative CloudStream JSON/Regex repos run safely inside the app sandbox without DEX code loading.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = ::fetchManifest, enabled = directRequestsAllowed && !loading) {
-                    Text(if (loading && manifest == null) "Reading…" else "Read Cinemeta manifest")
-                }
-                manifest?.let { Text("${it.name} · v${it.version}", modifier = Modifier.padding(top = 12.dp), style = MaterialTheme.typography.labelMedium) }
-            }
-            manifest?.let { loaded ->
-                if (loaded.catalogs.isEmpty()) {
-                    Text("This addon declares no catalogs.", style = MaterialTheme.typography.bodySmall)
-                } else {
-                    Text("Catalogs: ${loaded.catalogs.joinToString { "${it.type}/${it.id}" }}", style = MaterialTheme.typography.bodySmall)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(
-                            value = selectedType,
-                            onValueChange = { selectedType = it },
-                            modifier = Modifier.weight(1f),
-                            label = { Text("Type") },
-                            singleLine = true,
-                            enabled = directRequestsAllowed && !loading
-                        )
-                        OutlinedTextField(
-                            value = selectedCatalog,
-                            onValueChange = { selectedCatalog = it },
-                            modifier = Modifier.weight(1f),
-                            label = { Text("Catalog ID") },
-                            singleLine = true,
-                            enabled = directRequestsAllowed && !loading
-                        )
-                    }
-                    OutlinedTextField(
-                        value = search,
-                        onValueChange = { search = it },
-                        modifier = Modifier.fillMaxWidth(),
-                        label = { Text(if (selected?.supportsSearch == true) "Search catalog" else "Catalog search not declared") },
-                        singleLine = true,
-                        enabled = directRequestsAllowed && !loading && selected?.supportsSearch == true
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilterChip(
+                    selected = selectedKind == null,
+                    onClick = { selectedKind = null },
+                    label = { Text("Auto Detect") }
+                )
+                ExtensionKind.entries.forEach { kind ->
+                    FilterChip(
+                        selected = selectedKind == kind,
+                        onClick = { selectedKind = kind },
+                        label = { Text(kind.badgeLabel) }
                     )
-                    OutlinedButton(onClick = ::fetchCatalog, enabled = directRequestsAllowed && !loading && selected?.supportsSearch == true && search.isNotBlank()) {
-                        Text(if (loading) "Searching…" else "Search catalog")
-                    }
                 }
             }
-            if (loading) CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
-            error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
-            if (catalogLoaded && !loading && error == null && results.isEmpty()) {
-                Text("This catalog returned no results.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = urlInput,
+                    onValueChange = { urlInput = it },
+                    label = { Text("Manifest / Repo JSON URL") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("extension_url_input")
+                )
+                Button(
+                    onClick = {
+                        if (urlInput.isNotBlank()) {
+                            onInstallExtension(urlInput.trim(), selectedKind)
+                            urlInput = ""
+                        }
+                    },
+                    enabled = urlInput.isNotBlank(),
+                    modifier = Modifier.testTag("install_extension_button")
+                ) {
+                    Icon(Icons.Filled.Add, contentDescription = "Install extension")
+                }
             }
-            results.forEach { meta ->
-                Column(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
-                    Text(meta.title, style = MaterialTheme.typography.titleSmall)
-                    Text(
-                        listOfNotNull(meta.type, meta.year).joinToString(" · "),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    if (meta.description.isNotBlank()) {
-                        Text(meta.description, style = MaterialTheme.typography.bodySmall, maxLines = 3, overflow = TextOverflow.Ellipsis)
+
+            HorizontalDivider(color = ObsidianOutline)
+
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(300.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(bottom = 24.dp)
+            ) {
+                items(extensions, key = { it.id }) { ext ->
+                    Card(
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.cardColors(containerColor = ObsidianSurfaceVariant),
+                        border = BorderStroke(
+                            1.dp,
+                            if (ext.isEnabled) QuantumCyan.copy(alpha = 0.35f) else ObsidianOutline
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(ext.name, style = MaterialTheme.typography.titleSmall)
+                                    StatusPill(
+                                        label = ext.kind.badgeLabel,
+                                        color = when (ext.kind) {
+                                            ExtensionKind.STREMIO -> QuantumCyan
+                                            ExtensionKind.NUVIO -> MeshEmerald
+                                            ExtensionKind.CLOUDSTREAM -> TorViolet
+                                        }
+                                    )
+                                }
+                                Text(
+                                    text = ext.description.ifBlank { ext.sourceUrl },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (!ext.isBuiltIn) {
+                                IconButton(onClick = { onRemoveExtension(ext.id) }) {
+                                    Icon(Icons.Filled.Delete, contentDescription = "Remove addon", tint = CrimsonAlert)
+                                }
+                            }
+                            Switch(
+                                checked = ext.isEnabled,
+                                onCheckedChange = { onToggleExtension(ext.id, it) }
+                            )
+                        }
                     }
                 }
             }

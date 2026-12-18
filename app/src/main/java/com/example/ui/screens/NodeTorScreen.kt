@@ -21,6 +21,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Refresh
@@ -57,6 +58,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import com.example.data.local.LocalIdentityEntity
 import com.example.data.repository.SecurityAndNetworkSettings
+import com.example.p2p.GlobalEndpointInfo
 import com.example.p2p.P2pEngineTelemetry
 import com.example.tor.TorDaemonState
 import com.example.ui.components.KeyFingerprintCard
@@ -74,10 +76,12 @@ import com.example.ui.theme.TorVioletContainer
 fun NodeTorScreen(
     identity: LocalIdentityEntity?,
     p2pTelemetry: P2pEngineTelemetry,
+    globalEndpoint: GlobalEndpointInfo,
     torState: TorDaemonState,
     settings: SecurityAndNetworkSettings,
     onUpdateProfile: (String, String) -> Unit,
     onRotateKeys: () -> Unit,
+    onRefreshGlobalNat: () -> Unit,
     onOpenMyQrCard: () -> Unit,
     onOpenQrScanner: () -> Unit,
     onTogglePreloadTor: (Boolean) -> Unit,
@@ -104,9 +108,9 @@ fun NodeTorScreen(
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         item {
-            Text("Node Identity & Tor", style = MaterialTheme.typography.headlineMedium)
+            Text("Node Identity & Global P2P", style = MaterialTheme.typography.headlineMedium)
             Text(
-                text = "Sovereign Cryptographic Keys • Bundled Real Tor",
+                text = "Standalone Serverless NAT/STUN/UPnP • Optional Tor",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -145,13 +149,17 @@ fun NodeTorScreen(
                     }
 
                     KeyFingerprintCard(
-                        title = "SERVERLESS P2P MULTIADDR",
-                        value = "aether://${identity?.nodeId ?: "..."}@${p2pTelemetry.localLanIp}:${p2pTelemetry.listenPort}",
+                        title = "STANDALONE GLOBAL P2P ENDPOINT",
+                        value = if (globalEndpoint.publicIp != null && globalEndpoint.publicPort > 0) {
+                            "aether://${identity?.nodeId ?: "..."}@${globalEndpoint.publicIp}:${globalEndpoint.publicPort}"
+                        } else {
+                            "aether://${identity?.nodeId ?: "..."}@${p2pTelemetry.localLanIp}:${p2pTelemetry.listenPort}"
+                        },
                         accent = QuantumCyan
                     )
 
                     KeyFingerprintCard(
-                        title = if (torState.realOnionAddress != null) "LIVE TOR ONION v3 HIDDEN SERVICE" else "TOR ONION v3 RENDEZVOUS",
+                        title = if (torState.realOnionAddress != null) "LIVE TOR ONION v3 HIDDEN SERVICE" else "TOR ONION v3 RENDEZVOUS (OPTIONAL)",
                         value = torState.realOnionAddress ?: identity?.onionAddress ?: "generating...",
                         accent = TorViolet
                     )
@@ -190,9 +198,11 @@ fun NodeTorScreen(
                     ) {
                         OutlinedButton(
                             onClick = {
-                                val addr = "aether://${identity?.nodeId}@${p2pTelemetry.localLanIp}:${p2pTelemetry.listenPort}"
+                                val host = globalEndpoint.publicIp ?: p2pTelemetry.localLanIp
+                                val port = if (globalEndpoint.publicIp != null && globalEndpoint.publicPort > 0) globalEndpoint.publicPort else p2pTelemetry.listenPort
+                                val addr = "aether://${identity?.nodeId}@$host:$port"
                                 clipboard.setText(AnnotatedString(addr))
-                                onShowMessage("Copied P2P Multiaddr to clipboard")
+                                onShowMessage("Copied Global P2P Multiaddr to clipboard")
                             },
                             modifier = Modifier.weight(1f)
                         ) {
@@ -215,7 +225,87 @@ fun NodeTorScreen(
             }
         }
 
-        // Real Embedded Tor Daemon Preload & Circuit Card
+        // Standalone Global Serverless P2P NAT Traversal Card (STUN + UPnP + Hole-Punch DHT)
+        item {
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = ObsidianSurfaceVariant),
+                border = androidx.compose.foundation.BorderStroke(
+                    1.dp,
+                    if (globalEndpoint.natTraversalReady) MeshEmerald.copy(alpha = 0.65f) else QuantumCyan.copy(alpha = 0.45f)
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .clip(CircleShape)
+                                    .background(QuantumCyan.copy(alpha = 0.2f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(Icons.Filled.Public, contentDescription = null, tint = QuantumCyan)
+                            }
+                            Column {
+                                Text("Standalone Global P2P", style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    text = "Direct WAN Hole-Punching without Tor",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        StatusPill(
+                            label = if (globalEndpoint.natTraversalReady) "WAN READY" else "LAN / PROBING",
+                            color = if (globalEndpoint.natTraversalReady) MeshEmerald else QuantumCyan
+                        )
+                    }
+
+                    Text(
+                        text = globalEndpoint.routeStatus,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = QuantumCyan
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        StatusPill(label = "UDP :${globalEndpoint.udpListenPort}", color = MeshEmerald)
+                        StatusPill(label = "DHT Peers: ${globalEndpoint.dhtPeerCount}", color = QuantumCyan)
+                        if (globalEndpoint.upnpMappedPort > 0) {
+                            StatusPill(label = "UPnP :${globalEndpoint.upnpMappedPort}", color = MeshEmerald)
+                        }
+                    }
+
+                    OutlinedButton(
+                        onClick = onRefreshGlobalNat,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("refresh_nat_button")
+                    ) {
+                        Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Refresh STUN / UPnP & Punch NAT Peers")
+                    }
+                }
+            }
+        }
+
+        // Optional Embedded Tor Daemon Preload & Circuit Card
         item {
             Card(
                 shape = RoundedCornerShape(22.dp),
@@ -254,7 +344,7 @@ fun NodeTorScreen(
                             Column {
                                 Text("Ultra-Paranoid Tor Mode", style = MaterialTheme.typography.titleMedium)
                                 Text(
-                                    text = "Onion-only routing, mDNS lock, FLAG_SECURE",
+                                    text = "Optional onion-only routing, mDNS lock, FLAG_SECURE",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -286,14 +376,14 @@ fun NodeTorScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text("EMBEDDED TOR DAEMON", style = MaterialTheme.typography.labelSmall, color = TorViolet)
+                                Text("OPTIONAL EMBEDDED TOR", style = MaterialTheme.typography.labelSmall, color = TorViolet)
                                 StatusPill(
                                     label = if (torState.isBootstrapped) {
                                         "100% • SOCKS5 :${torState.socksPort}"
                                     } else if (torState.isRunning || torState.isStarting) {
                                         "BOOTSTRAP ${torState.bootstrapPercent}%"
                                     } else {
-                                        "IDLE"
+                                        "STANDBY (OFF)"
                                     },
                                     color = if (torState.isBootstrapped) MeshEmerald else TorViolet
                                 )
@@ -355,14 +445,14 @@ fun NodeTorScreen(
                     }
 
                     ToggleRow(
-                        title = "Preload Real Tor on Launch",
-                        subtitle = "Keep embedded C Tor daemon bootstrapped and ready",
+                        title = "Enable & Preload Tor Daemon",
+                        subtitle = "Optional: off by default so standalone P2P starts instantly",
                         checked = settings.preloadTorDaemon,
                         onCheckedChange = onTogglePreloadTor
                     )
                     ToggleRow(
                         title = "Route Peer Traffic via Tor SOCKS5",
-                        subtitle = if (torState.socksPort > 0) "Active on ${torState.socksHost}:${torState.socksPort}" else "Waiting for Tor bootstrap...",
+                        subtitle = if (torState.socksPort > 0) "Active on ${torState.socksHost}:${torState.socksPort}" else "Direct Global P2P active",
                         checked = settings.torSocksBridge,
                         onCheckedChange = onToggleTorSocks
                     )
@@ -467,7 +557,7 @@ private fun OnionCircuitBar(hops: Int, active: Boolean, socksPort: Int) {
             ) {
                 Text("ONION ROUTE", style = MaterialTheme.typography.labelSmall, color = accent)
                 StatusPill(
-                    label = if (socksPort > 0) "SOCKS5 :$socksPort" else "PRELOADING",
+                    label = if (socksPort > 0) "SOCKS5 :$socksPort" else "OPTIONAL STANDBY",
                     color = if (socksPort > 0) MeshEmerald else accent
                 )
             }

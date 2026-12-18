@@ -13,7 +13,7 @@ import kotlinx.coroutines.flow.map
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "aether_settings")
 
 data class SecurityAndNetworkSettings(
-    val preloadTorDaemon: Boolean = true,
+    val preloadTorDaemon: Boolean = false,
     val torParanoidMode: Boolean = false,
     val torSocksBridge: Boolean = false,
     val torCircuitHops: Int = 3,
@@ -45,7 +45,7 @@ class SettingsRepository(private val context: Context) {
     val settingsFlow: Flow<SecurityAndNetworkSettings> = context.dataStore.data.map { prefs ->
         val paranoid = prefs[Keys.TOR_PARANOID] ?: false
         SecurityAndNetworkSettings(
-            preloadTorDaemon = prefs[Keys.PRELOAD_TOR] ?: true,
+            preloadTorDaemon = prefs[Keys.PRELOAD_TOR] ?: false,
             torParanoidMode = paranoid,
             torSocksBridge = prefs[Keys.TOR_SOCKS] ?: paranoid,
             torCircuitHops = prefs[Keys.TOR_HOPS] ?: 3,

@@ -13,11 +13,13 @@ import com.example.data.local.MessageEntity
 import com.example.data.local.MessageType
 import com.example.data.local.PeerEntity
 import com.example.data.local.SwarmFileEntity
+import com.example.media.CallNotificationManager
 import com.example.p2p.FileChunker
 import com.example.p2p.IncomingP2pEvent
 import com.example.p2p.P2pEngineTelemetry
 import com.example.p2p.P2pNetworkEngine
 import com.example.p2p.ParsedPeerQr
+import com.example.p2p.PeerEndpointCandidate
 import com.example.tor.EmbeddedTorManager
 import com.example.tor.TorDaemonState
 import kotlinx.coroutines.CoroutineScope
@@ -25,12 +27,29 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.UUID
+
+data class IncomingCallInvite(
+    val peerNodeId: String,
+    val peerName: String,
+    val isVideo: Boolean,
+    val receivedAtMs: Long = System.currentTimeMillis()
+)
+
+sealed interface RemoteCallSignal {
+    data class Accepted(val peerNodeId: String, val isVideo: Boolean) : RemoteCallSignal
+    data class Ended(val peerNodeId: String) : RemoteCallSignal
+}
 
 class AetherRepository(
     private val context: Context,
@@ -48,8 +67,27 @@ class AetherRepository(
     val p2pTelemetryFlow: StateFlow<P2pEngineTelemetry> = p2pEngine.telemetry
     val torStateFlow: StateFlow<TorDaemonState> = torManager.state
 
+    private val _incomingCall = MutableStateFlow<IncomingCallInvite?>(null)
+    val incomingCall: StateFlow<IncomingCallInvite?> = _incomingCall.asStateFlow()
+
+    private val _remoteCallSignals = MutableSharedFlow<RemoteCallSignal>(extraBufferCapacity = 16)
+    val remoteCallSignals: SharedFlow<RemoteCallSignal> = _remoteCallSignals.asSharedFlow()
+
     fun observeChat(chatId: String): Flow<ChatEntity?> = db.chatDao().observeChat(chatId)
     fun observeMessages(chatId: String): Flow<List<MessageEntity>> = db.messageDao().observeMessagesForChat(chatId)
+
+    fun clearIncomingCallState() {
+        _incomingCall.value = null
+        CallNotificationManager.dismissAll(context)
+    }
+
+    fun refreshGlobalNat() {
+        p2pEngine.refreshGlobalNat()
+    }
+
+    fun setAudioFrameListener(listener: ((senderNodeId: String, pcmBytes: ByteArray) -> Unit)?) {
+        p2pEngine.setAudioFrameListener(listener)
+    }
 
     init {
         scope.launch {
@@ -100,7 +138,22 @@ class AetherRepository(
             enableLanDiscovery = settings.lanDiscoveryEnabled,
             useTorSocks = settings.torSocksBridge
         )
-        // Wait briefly for ServerSocket to bind its actual TCP port, then preload embedded Tor daemon
+        if (!settings.torParanoidMode) {
+            db.peerDao().observeAllPeers().first().forEach { peer ->
+                p2pEngine.registerKnownPeer(
+                    PeerEndpointCandidate(
+                        nodeId = peer.nodeId,
+                        displayName = peer.displayName,
+                        lanIp = peer.ipAddress,
+                        lanPort = peer.port,
+                        publicIp = if (peer.ipAddress.startsWith("10.") || peer.ipAddress.startsWith("192.168.") || peer.ipAddress.startsWith("172.")) null else peer.ipAddress,
+                        publicPort = peer.port,
+                        onionAddress = peer.onionAddress,
+                        publicKeyHex = peer.publicKeyHex
+                    )
+                )
+            }
+        }
         delay(250)
         val boundPort = p2pEngine.telemetry.value.listenPort
         if (settings.preloadTorDaemon || settings.torParanoidMode) {
@@ -198,6 +251,18 @@ class AetherRepository(
                             avatarColorHex = 0xFF38BDF8
                         )
                         db.peerDao().upsertPeer(peer)
+                        p2pEngine.registerKnownPeer(
+                            PeerEndpointCandidate(
+                                nodeId = peer.nodeId,
+                                displayName = peer.displayName,
+                                lanIp = peer.ipAddress,
+                                lanPort = peer.port,
+                                publicIp = null,
+                                publicPort = 0,
+                                onionAddress = peer.onionAddress,
+                                publicKeyHex = peer.publicKeyHex
+                            )
+                        )
                     }
                     is IncomingP2pEvent.MessageReceived -> {
                         val targetChatId = if (db.chatDao().getChat(event.chatId) != null) {
@@ -237,21 +302,52 @@ class AetherRepository(
                     }
                     is IncomingP2pEvent.CallSignalReceived -> {
                         val chatId = "direct_${event.peerNodeId.take(12)}"
-                        if (db.chatDao().getChat(chatId) != null) {
-                            val label = if (event.isEnd) {
-                                "Peer ended call"
-                            } else if (event.isVideo) {
-                                "Incoming 4K Video Call signal from ${event.peerName}"
-                            } else {
-                                "Incoming Audio Call signal from ${event.peerName}"
+                        when (event.action.uppercase()) {
+                            "INVITE" -> {
+                                _incomingCall.value = IncomingCallInvite(
+                                    peerNodeId = event.peerNodeId,
+                                    peerName = event.peerName,
+                                    isVideo = event.isVideo
+                                )
+                                CallNotificationManager.showIncomingCall(
+                                    context = context,
+                                    peerNodeId = event.peerNodeId,
+                                    peerName = event.peerName,
+                                    isVideo = event.isVideo
+                                )
+                                if (db.chatDao().getChat(chatId) != null) {
+                                    val label = if (event.isVideo) {
+                                        "Incoming 4K Video Call from ${event.peerName}"
+                                    } else {
+                                        "Incoming Audio Call from ${event.peerName}"
+                                    }
+                                    appendIncomingMessage(
+                                        chatId = chatId,
+                                        senderNodeId = event.peerNodeId,
+                                        senderName = event.peerName,
+                                        content = label,
+                                        timestamp = System.currentTimeMillis()
+                                    )
+                                }
                             }
-                            appendIncomingMessage(
-                                chatId = chatId,
-                                senderNodeId = event.peerNodeId,
-                                senderName = event.peerName,
-                                content = label,
-                                timestamp = System.currentTimeMillis()
-                            )
+                            "ACCEPT" -> {
+                                _remoteCallSignals.tryEmit(
+                                    RemoteCallSignal.Accepted(event.peerNodeId, event.isVideo)
+                                )
+                            }
+                            "END" -> {
+                                clearIncomingCallState()
+                                _remoteCallSignals.tryEmit(RemoteCallSignal.Ended(event.peerNodeId))
+                                if (db.chatDao().getChat(chatId) != null) {
+                                    appendIncomingMessage(
+                                        chatId = chatId,
+                                        senderNodeId = event.peerNodeId,
+                                        senderName = event.peerName,
+                                        content = "Peer ended call",
+                                        timestamp = System.currentTimeMillis()
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -281,6 +377,20 @@ class AetherRepository(
             avatarColorHex = if (useOnionRoute) 0xFFA855F7 else 0xFF00FFA3
         )
         db.peerDao().upsertPeer(peer)
+        if (!useOnionRoute) {
+            p2pEngine.registerKnownPeer(
+                PeerEndpointCandidate(
+                    nodeId = peer.nodeId,
+                    displayName = peer.displayName,
+                    lanIp = parsed.ipAddress,
+                    lanPort = parsed.port,
+                    publicIp = parsed.publicIp,
+                    publicPort = parsed.publicPort,
+                    onionAddress = peer.onionAddress,
+                    publicKeyHex = peer.publicKeyHex
+                )
+            )
+        }
 
         val chatId = "direct_${parsed.nodeId.take(12)}"
         if (db.chatDao().getChat(chatId) == null) {
@@ -307,23 +417,30 @@ class AetherRepository(
             )
             sendMessage(
                 chatId = chatId,
-                content = "Verified via QR (${if (useOnionRoute) "Tor Onion Mode" else "Direct Mesh"}). ML-KEM-768 keys paired.",
+                content = "Verified via QR (${if (useOnionRoute) "Tor Onion Mode" else "Direct Global P2P"}). ML-KEM-768 keys paired.",
                 messageType = MessageType.SYSTEM
             )
         }
 
-        // Send live TCP HELLO handshake and measure real RTT
         val me = db.identityDao().getIdentity()
         val settings = settingsRepository.settingsFlow.first()
         if (me != null) {
             scope.launch {
                 val frame = "HELLO|${me.nodeId}|${me.displayName}|${p2pEngine.telemetry.value.listenPort}|${me.publicKeyHex}|${me.onionAddress}"
-                val rtt = p2pEngine.sendPeerFrame(
+                var rtt = p2pEngine.sendPeerFrame(
                     host = peer.ipAddress,
                     port = peer.port,
                     frame = frame,
                     useTorSocks = useOnionRoute || settings.torSocksBridge
                 )
+                if (rtt == null && !useOnionRoute && !parsed.publicIp.isNullOrBlank() && parsed.publicPort > 0) {
+                    rtt = p2pEngine.sendPeerFrame(
+                        host = parsed.publicIp,
+                        port = parsed.publicPort,
+                        frame = frame,
+                        useTorSocks = false
+                    )
+                }
                 if (rtt != null) {
                     db.peerDao().upsertPeer(peer.copy(latencyMs = rtt, isOnline = true, lastSeenAt = System.currentTimeMillis()))
                 }
@@ -389,6 +506,20 @@ class AetherRepository(
             avatarColorHex = if (isOnion) 0xFFA855F7 else 0xFF00E5FF
         )
         db.peerDao().upsertPeer(peer)
+        if (!isOnion) {
+            p2pEngine.registerKnownPeer(
+                PeerEndpointCandidate(
+                    nodeId = peer.nodeId,
+                    displayName = peer.displayName,
+                    lanIp = peer.ipAddress,
+                    lanPort = peer.port,
+                    publicIp = peer.ipAddress,
+                    publicPort = peer.port,
+                    onionAddress = peer.onionAddress,
+                    publicKeyHex = peer.publicKeyHex
+                )
+            )
+        }
 
         val chatId = "direct_${cleanNodeId.take(12)}"
         if (db.chatDao().getChat(chatId) == null) {
@@ -572,16 +703,48 @@ class AetherRepository(
     }
 
     suspend fun sendCallSignal(peerNodeId: String?, isVideo: Boolean, isEnd: Boolean) {
+        sendCallSignal(peerNodeId, isVideo, if (isEnd) "END" else "INVITE")
+    }
+
+    suspend fun sendCallSignal(peerNodeId: String?, isVideo: Boolean, action: String) {
         if (peerNodeId.isNullOrBlank()) return
         val identity = db.identityDao().getIdentity() ?: return
-        val peer = db.peerDao().getPeer(peerNodeId) ?: return
+        val dbPeer = db.peerDao().getPeer(peerNodeId)
+        val dhtPeer = p2pEngine.globalTransport.dhtPeers[peerNodeId]
         val settings = settingsRepository.settingsFlow.first()
-        val host = if (settings.torParanoidMode) peer.onionAddress else peer.ipAddress
-        val port = if (settings.torParanoidMode) 42420 else peer.port
         val mode = if (isVideo) "VIDEO" else "AUDIO"
-        val action = if (isEnd) "END" else "INVITE"
         val frame = "CALL|${identity.nodeId}|${identity.displayName}|$mode|$action"
-        p2pEngine.sendPeerFrame(host, port, frame, settings.torSocksBridge || settings.torParanoidMode)
+
+        val useTor = settings.torSocksBridge || settings.torParanoidMode
+        val host = when {
+            settings.torParanoidMode -> dbPeer?.onionAddress ?: dhtPeer?.onionAddress
+            dbPeer != null -> dbPeer.ipAddress
+            dhtPeer != null -> dhtPeer.publicIp ?: dhtPeer.lanIp
+            else -> null
+        }
+        val port = when {
+            settings.torParanoidMode -> 42420
+            dbPeer != null -> dbPeer.port
+            dhtPeer != null -> if (dhtPeer.publicIp != null && dhtPeer.publicPort > 0) dhtPeer.publicPort else dhtPeer.lanPort
+            else -> 42420
+        }
+        if (!host.isNullOrBlank()) {
+            val rtt = p2pEngine.sendPeerFrame(host, port, frame, useTor)
+            if (rtt == null && !settings.torParanoidMode && dhtPeer?.publicIp != null && dhtPeer.publicPort > 0 && dhtPeer.publicIp != host) {
+                p2pEngine.sendPeerFrame(dhtPeer.publicIp, dhtPeer.publicPort, frame, false)
+            }
+        }
+    }
+
+    suspend fun sendVoiceAudioFrame(peerNodeId: String?, pcmBytes: ByteArray) {
+        if (peerNodeId.isNullOrBlank()) return
+        val settings = settingsRepository.settingsFlow.first()
+        if (settings.torParanoidMode) return
+        val dhtPeer = p2pEngine.globalTransport.dhtPeers[peerNodeId]
+        val dbPeer = db.peerDao().getPeer(peerNodeId)
+        val host = dhtPeer?.publicIp ?: dbPeer?.ipAddress ?: dhtPeer?.lanIp ?: return
+        val port = if (dhtPeer?.publicIp != null && dhtPeer.publicPort > 0) dhtPeer.publicPort else (dbPeer?.port ?: dhtPeer?.lanPort ?: 42420)
+        p2pEngine.sendVoiceAudioFrame(host, port, pcmBytes)
     }
 
     private suspend fun appendIncomingMessage(

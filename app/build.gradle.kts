@@ -67,6 +67,7 @@ android {
   packaging {
     jniLibs {
       useLegacyPackaging = true
+      pickFirsts += listOf("lib/**/libc++_shared.so")
     }
   }
   dependenciesInfo {
@@ -101,6 +102,7 @@ dependencies {
   implementation(libs.zxing.core)
   implementation(libs.kmp.tor.runtime)
   implementation(libs.kmp.tor.resource.exec)
+  implementation(libs.libvlc.all)
   implementation(libs.androidx.compose.material.icons.core)
   implementation(libs.androidx.compose.material.icons.extended)
   implementation(libs.androidx.compose.material3)
@@ -129,7 +131,7 @@ dependencies {
   implementation(libs.kotlinx.coroutines.core)
   // implementation(libs.logging.interceptor)
   // implementation(libs.moshi.kotlin)
-  // implementation(libs.okhttp)
+  implementation(libs.okhttp)
   // implementation(libs.play.services.location)
   // implementation(libs.retrofit)
   testImplementation(libs.androidx.compose.ui.test.junit4)

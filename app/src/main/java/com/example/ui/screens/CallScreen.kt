@@ -1,15 +1,11 @@
 package com.example.ui.screens
 
 import android.Manifest
-import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.media.AudioFormat
 import android.media.AudioManager
-import android.media.AudioRecord
-import android.media.MediaRecorder
 import android.media.projection.MediaProjectionManager
 import android.util.Size
 import androidx.activity.compose.BackHandler
@@ -61,7 +57,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -82,24 +77,22 @@ import com.example.crypto.QuantumCryptoEngine
 import com.example.ui.CallOverlayUiState
 import com.example.ui.components.NodeAvatar
 import com.example.ui.components.StatusPill
+import com.example.ui.theme.AmberAlert
 import com.example.ui.theme.CrimsonAlert
 import com.example.ui.theme.MeshEmerald
 import com.example.ui.theme.ObsidianBg
 import com.example.ui.theme.ObsidianSurfaceHigh
 import com.example.ui.theme.QuantumCyan
 import com.example.ui.theme.TorViolet
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.withContext
 import java.util.concurrent.Executors
-import kotlin.math.sqrt
 
 @Composable
 fun CallScreen(
     callState: CallOverlayUiState,
     localNodeId: String,
     torParanoidMode: Boolean,
+    micAmplitude: Float,
     onPermissionsReady: () -> Unit,
     onToggleMute: () -> Unit,
     onToggleSpeaker: () -> Unit,
@@ -114,7 +107,6 @@ fun CallScreen(
     var elapsedSec by remember { mutableLongStateOf(0L) }
     var liveResolution by remember { mutableStateOf(if (callState.target4kUhd) "3840x2160" else "1920x1080") }
     var liveFps by remember { mutableIntStateOf(0) }
-    var micAmplitude by remember { mutableFloatStateOf(0f) }
 
     var hasCameraPermission by remember {
         mutableStateOf(
@@ -144,7 +136,6 @@ fun CallScreen(
         }
     }
 
-    // Real AudioManager speakerphone routing
     DisposableEffect(callState.isSpeakerOn) {
         val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         runCatching {
@@ -158,49 +149,6 @@ fun CallScreen(
                 @Suppress("DEPRECATION")
                 am?.isSpeakerphoneOn = false
             }
-        }
-    }
-
-    // Real AudioRecord RMS meter when RECORD_AUDIO is granted and unmuted
-    LaunchedEffect(hasAudioPermission, callState.isMuted) {
-        if (hasAudioPermission && !callState.isMuted) {
-            withContext(Dispatchers.IO) {
-                runCatching {
-                    val bufSize = AudioRecord.getMinBufferSize(
-                        16000,
-                        AudioFormat.CHANNEL_IN_MONO,
-                        AudioFormat.ENCODING_PCM_16BIT
-                    ).coerceAtLeast(1024)
-                    @SuppressLint("MissingPermission")
-                    val recorder = AudioRecord(
-                        MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                        16000,
-                        AudioFormat.CHANNEL_IN_MONO,
-                        AudioFormat.ENCODING_PCM_16BIT,
-                        bufSize
-                    )
-                    if (recorder.state == AudioRecord.STATE_INITIALIZED) {
-                        recorder.startRecording()
-                        val buf = ShortArray(bufSize / 2)
-                        while (isActive) {
-                            val read = recorder.read(buf, 0, buf.size)
-                            if (read > 0) {
-                                var sum = 0.0
-                                for (i in 0 until read) {
-                                    sum += buf[i] * buf[i].toDouble()
-                                }
-                                val rms = sqrt(sum / read).toFloat()
-                                micAmplitude = (rms / 6000f).coerceIn(0f, 1f)
-                            }
-                            delay(60)
-                        }
-                        runCatching { recorder.stop() }
-                    }
-                    runCatching { recorder.release() }
-                }
-            }
-        } else {
-            micAmplitude = 0f
         }
     }
 
@@ -245,7 +193,8 @@ fun CallScreen(
             AudioCallPulseCenter(
                 peerName = callState.peerName,
                 isScreenShare = callState.isScreenShare,
-                micAmplitude = micAmplitude,
+                isConnected = callState.isConnected,
+                micAmplitude = if (callState.isMuted) 0f else micAmplitude,
                 modifier = Modifier.align(Alignment.Center)
             )
         }
@@ -267,9 +216,14 @@ fun CallScreen(
                     label = when {
                         callState.isScreenShare -> "SCREEN SHARE LIVE • E2EE"
                         callState.isVideo -> "$liveResolution • ${liveFps}fps"
-                        else -> "QUANTUM AUDIO • OPUS"
+                        callState.isConnected -> "DUPLEX P2P VOICE • LIVE"
+                        else -> "RINGING PEER • P2P"
                     },
-                    color = if (torParanoidMode) TorViolet else MeshEmerald
+                    color = when {
+                        torParanoidMode -> TorViolet
+                        callState.isConnected -> MeshEmerald
+                        else -> AmberAlert
+                    }
                 )
                 StatusPill(
                     label = formattedTime,
@@ -405,6 +359,7 @@ private fun CallControlCircle(
 private fun AudioCallPulseCenter(
     peerName: String,
     isScreenShare: Boolean,
+    isConnected: Boolean,
     micAmplitude: Float,
     modifier: Modifier = Modifier
 ) {
@@ -433,9 +388,13 @@ private fun AudioCallPulseCenter(
             NodeAvatar(title = peerName, accentHex = 0xFF00E5FF, size = 104.dp)
         }
         Text(
-            text = if (isScreenShare) "Encrypting Display Framebuffer..." else "Direct P2P Opus Voice Stream",
+            text = when {
+                isScreenShare -> "Encrypting Display Framebuffer..."
+                isConnected -> "Full-Duplex 16kHz PCM Over P2P UDP"
+                else -> "Ringing peer via P2P signaling..."
+            },
             style = MaterialTheme.typography.bodyMedium,
-            color = MeshEmerald
+            color = if (isConnected) MeshEmerald else AmberAlert
         )
     }
 }

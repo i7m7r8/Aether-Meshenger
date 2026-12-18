@@ -18,13 +18,11 @@ data class ParsedPeerQr(
     val onionAddress: String,
     val publicKeyHex: String,
     val fingerprint: String,
-    val isParanoidQr: Boolean
+    val isParanoidQr: Boolean,
+    val publicIp: String? = null,
+    val publicPort: Int = 0
 )
 
-/**
- * Encodes and parses AetherMesh QR Contact Cards in both Normal (LAN + Onion)
- * and Ultra-Paranoid (Onion-Only, IP stripped) modes.
- */
 object QrContactCodec {
 
     private fun enc(value: String): String = URLEncoder.encode(value, "UTF-8")
@@ -35,7 +33,9 @@ object QrContactCodec {
         lanIp: String,
         listenPort: Int,
         realOnionAddress: String?,
-        paranoidQr: Boolean
+        paranoidQr: Boolean,
+        publicIp: String? = null,
+        publicPort: Int = 0
     ): String {
         val onion = realOnionAddress?.takeIf { it.endsWith(".onion") } ?: identity.onionAddress
         val params = linkedMapOf(
@@ -48,9 +48,11 @@ object QrContactCodec {
             "pk" to identity.publicKeyHex,
             "fp" to identity.fingerprint
         )
-        // Never embed clearnet LAN/public IP inside Paranoid QR cards
-        if (!paranoidQr && lanIp.isNotBlank()) {
-            params["ip"] = lanIp
+        if (!paranoidQr) {
+            if (lanIp.isNotBlank()) params["ip"] = lanIp
+            if (!publicIp.isNullOrBlank() && publicPort > 0) {
+                params["pub"] = "$publicIp:$publicPort"
+            }
         }
         val query = params.entries.joinToString("&") { "${enc(it.key)}=${enc(it.value)}" }
         return "aethermesh://peer?$query"
@@ -71,6 +73,9 @@ object QrContactCodec {
                     val mode = queryParams["mode"] ?: "normal"
                     val ip = queryParams["ip"]?.takeIf { it.isNotBlank() }
                     val port = queryParams["port"]?.toIntOrNull() ?: 42420
+                    val pubParts = queryParams["pub"]?.split(":")
+                    val pubIp = pubParts?.getOrNull(0)?.takeIf { it.isNotBlank() }
+                    val pubPort = pubParts?.getOrNull(1)?.toIntOrNull() ?: 0
                     val onion = queryParams["onion"]?.takeIf { it.isNotBlank() }
                         ?: "${nodeId.take(16).lowercase()}.onion"
                     val pk = queryParams["pk"]?.takeIf { it.isNotBlank() } ?: nodeId
@@ -78,16 +83,17 @@ object QrContactCodec {
                     ParsedPeerQr(
                         nodeId = nodeId,
                         displayName = name,
-                        ipAddress = ip,
-                        port = port,
+                        ipAddress = ip ?: pubIp,
+                        port = if (ip != null) port else if (pubPort > 0) pubPort else port,
                         onionAddress = onion,
                         publicKeyHex = pk,
                         fingerprint = fp,
-                        isParanoidQr = mode == "paranoid" || ip == null
+                        isParanoidQr = mode == "paranoid" || (ip == null && pubIp == null),
+                        publicIp = pubIp,
+                        publicPort = pubPort
                     )
                 }
                 "aether" -> {
-                    // Multiaddr format: aether://<nodeId>@<host>:<port>
                     val nodeId = uri.userInfo?.takeIf { it.isNotBlank() } ?: return null
                     val host = uri.host?.takeIf { it.isNotBlank() } ?: return null
                     val port = if (uri.port > 0) uri.port else 42420

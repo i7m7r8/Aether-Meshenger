@@ -1,7 +1,6 @@
 package com.example.ui.components
 
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,7 +33,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -55,6 +53,8 @@ fun MyQrCardSheet(
     identity: LocalIdentityEntity,
     lanIp: String,
     listenPort: Int,
+    publicIp: String?,
+    publicPort: Int,
     realOnionAddress: String?,
     defaultParanoid: Boolean,
     onDismiss: () -> Unit,
@@ -65,13 +65,15 @@ fun MyQrCardSheet(
     val clipboard = LocalClipboardManager.current
     var shareParanoidQr by remember(defaultParanoid) { mutableStateOf(defaultParanoid) }
 
-    val qrUri = remember(identity, lanIp, listenPort, realOnionAddress, shareParanoidQr) {
+    val qrUri = remember(identity, lanIp, listenPort, publicIp, publicPort, realOnionAddress, shareParanoidQr) {
         QrContactCodec.buildContactUri(
             identity = identity,
             lanIp = lanIp,
             listenPort = listenPort,
             realOnionAddress = realOnionAddress,
-            paranoidQr = shareParanoidQr
+            paranoidQr = shareParanoidQr,
+            publicIp = publicIp,
+            publicPort = publicPort
         )
     }
 
@@ -96,7 +98,7 @@ fun MyQrCardSheet(
                 FilterChip(
                     selected = !shareParanoidQr,
                     onClick = { shareParanoidQr = false },
-                    label = { Text("Normal (LAN + Onion)") },
+                    label = { Text("Normal (Global P2P)") },
                     leadingIcon = { Icon(Icons.Filled.Shield, null, Modifier.size(16.dp)) },
                     modifier = Modifier.testTag("qr_mode_normal_chip")
                 )
@@ -129,10 +131,10 @@ fun MyQrCardSheet(
             }
 
             StatusPill(
-                label = if (shareParanoidQr) {
-                    "IP STRIPPED • TOR ONION v3 ONLY"
-                } else {
-                    "DIRECT LAN $lanIp:$listenPort + ONION"
+                label = when {
+                    shareParanoidQr -> "IP STRIPPED • TOR ONION v3 ONLY"
+                    !publicIp.isNullOrBlank() && publicPort > 0 -> "GLOBAL $publicIp:$publicPort + LAN $lanIp:$listenPort"
+                    else -> "DIRECT LAN $lanIp:$listenPort + ONION"
                 },
                 color = if (shareParanoidQr) TorViolet else MeshEmerald
             )
@@ -159,7 +161,7 @@ fun MyQrCardSheet(
                 OutlinedButton(
                     onClick = {
                         clipboard.setText(AnnotatedString(qrUri))
-                        onCopied("Copied ${if (shareParanoidQr) "Paranoid Onion" else "Normal"} QR URI")
+                        onCopied("Copied ${if (shareParanoidQr) "Paranoid Onion" else "Global P2P"} QR URI")
                     },
                     modifier = Modifier.weight(1f)
                 ) {
