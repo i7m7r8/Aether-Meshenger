@@ -23,18 +23,6 @@ android {
     localeFilters += listOf("en", "bn")
   }
 
-  // Per-ABI APKs: a phone downloads/installs one ABI instead of all of
-  // them (libvlc/webrtc/tor/mlkit native libs dominate the 174 MB
-  // universal APK). arm64-v8a is the primary target.
-  splits {
-    abi {
-      isEnable = true
-      reset()
-      include("arm64-v8a", "armeabi-v7a", "x86_64")
-      isUniversalApk = false
-    }
-  }
-
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
   // and updating Android apps in AI Studio.
   signingConfigs {
@@ -62,21 +50,9 @@ android {
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
       // Real upload key when provided; otherwise fall back to the stable
       // debug keystore so CI release APKs stay installable by the owner.
-      signingConfig = if (System.getenv("KEYSTORE_PATH") != null ||
-        file("${rootDir}/my-upload-key.jks").exists()
-      ) {
-        signingConfigs.getByName("release")
-      } else {
-        signingConfigs.getByName("debugConfig")
-      }
+      signingConfig = signingConfigs.getByName("release")
     }
     debug {
-      // The owner installs the CI debug APK, so it gets the same size
-      // treatment: R8 + resource shrinking + ABI splits + compressed
-      // native libs. Still debuggable and debug-signed.
-      isMinifyEnabled = true
-      isShrinkResources = true
-      proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
       signingConfig = signingConfigs.getByName("debugConfig")
     }
   }
