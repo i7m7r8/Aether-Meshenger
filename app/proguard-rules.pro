@@ -39,3 +39,7 @@
 -dontwarn kotlinx.coroutines.**
 -dontwarn okhttp3.**
 -dontwarn okio.**
+
+# kmp-tor process helpers reference desktop JVM management APIs (guarded at
+# runtime, absent on Android).
+-dontwarn java.lang.management.**
