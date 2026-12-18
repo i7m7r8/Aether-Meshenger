@@ -115,6 +115,11 @@
     <string name="chat_status_delivered">পৌঁছেছে</string>
     <string name="chat_status_read">পড়া হয়েছে</string>
     <string name="chat_status_failed">পাঠানো যায়নি</string>
+    <string name="chat_queued_offline">অপেক্ষমাণ — পিয়ার অফলাইন, এলে পাঠানো হবে</string>
+    <string name="chat_queued_no_route">অপেক্ষমাণ — পিয়ার অনলাইন কিন্তু রুট নিশ্চিত হয়নি, আবার চেষ্টা চলছে</string>
+    <string name="chat_queued_session">অপেক্ষমাণ — সিকিউর সেশন এখনো প্রস্তুত নয়, আবার চেষ্টা চলছে</string>
+    <string name="chat_queued_no_keys">অপেক্ষমাণ — পিয়ারের কী-এর অপেক্ষায় (কন্টাক্ট এখনো গৃহীত হয়নি)</string>
+    <string name="call_signaling_not_acked">সিগন্যালিং এখনো নিশ্চিত হয়নি — স্বল্প সময়ের জন্য অপেক্ষমাণ, আবার চেষ্টা চলছে</string>
     <string name="chat_receiving_photo">ছবি আসছে…</string>
     <string name="chat_photo">ছবি</string>
     <string name="chat_video">ভিডিও</string>

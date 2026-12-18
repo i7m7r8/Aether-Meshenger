@@ -71,7 +71,9 @@ data class P2pEngineTelemetry(
     val torSocksConnected: Boolean = false,
     val torSocksHost: String = "127.0.0.1",
     val torSocksPort: Int = 0,
-    val statusBanner: String = "Serverless P2P initializing..."
+    val statusBanner: String = "Serverless P2P initializing...",
+    /** Last send-path diagnostic breadcrumb (release-visible, persisted). */
+    val lastSendDiagnostic: String = ""
 )
 
 /**
@@ -85,11 +87,19 @@ sealed interface IncomingP2pEvent {
     data class PeerDiscovered(
         val nodeId: String,
         val displayName: String,
+        /** Authenticated source IP of the HELLO frame. */
         val ipAddress: String,
+        /** Authenticated source (remote/NAT-mapped) port — NEVER the
+         *  advertised listen port; writing the listen port into a public
+         *  peer row was the v1.1.4 message-delivery root cause. */
         val port: Int,
         val publicBundle: String,
         val onionAddress: String,
-        val measuredLatencyMs: Int
+        val measuredLatencyMs: Int,
+        /** Advertised listen port (valid only paired with a LAN IP). */
+        val listenPort: Int = 0,
+        /** True when [ipAddress] is a private/LAN address. */
+        val isLan: Boolean = false
     ) : IncomingP2pEvent
 
     data class ContactRequestReceived(
@@ -102,7 +112,8 @@ sealed interface IncomingP2pEvent {
         val publicIp: String?,
         val publicPort: Int,
         val onionAddress: String,
-        val publicBundle: String
+        val publicBundle: String,
+        val listenPort: Int = 0
     ) : IncomingP2pEvent
 
     data class ContactRequestAccepted(
@@ -114,7 +125,8 @@ sealed interface IncomingP2pEvent {
         val publicIp: String?,
         val publicPort: Int,
         val onionAddress: String,
-        val publicBundle: String
+        val publicBundle: String,
+        val listenPort: Int = 0
     ) : IncomingP2pEvent
 
     data class ContactRequestDeclined(
@@ -207,8 +219,28 @@ class P2pNetworkEngine(private val context: Context) {
 
     private var swarmPieceProvider: (suspend (requesterNodeId: String, cid: String, pieceIndex: Int) -> String?)? = null
 
+    /** Repository DB bundle lookup for verifyFrame fallback (peer row),
+     *  so a SECURE frame is not dropped pre-ACK just because the
+     *  in-memory candidate cache has an empty publicKeyHex. */
+    @Volatile private var peerBundleProvider: ((String) -> String?)? = null
+
+    /**
+     * Repository SECURE handler for ACK-after-decrypt: returns true only
+     * when the envelope decrypted and was handled (or was an already
+     * handled duplicate). The engine ACKs on true, NACKs on false, and
+     * only marks the dedup cache after success — a frame that failed to
+     * decrypt can be retried instead of being ACKed-and-dropped.
+     */
+    @Volatile private var secureFrameHandler:
+        (suspend (IncomingP2pEvent.SecureFrameReceived) -> Boolean)? = null
+
+    private var networkRefreshJob: Job? = null
+
     private val dedupCache = ConcurrentHashMap<String, Long>()
-    private val pendingAcks = ConcurrentHashMap<String, CompletableDeferred<Long>>()
+    /** Shared-deferred ACK registry: parallel endpoint sends / overlapping
+     *  retries for one frame share a single deferred; cleanup removes only
+     *  the caller's own registration. */
+    private val pendingAcks = PendingAckRegistry()
     private val pendingSwarmPieces = ConcurrentHashMap<String, CompletableDeferred<String?>>()
     private val tcpPool = ConcurrentHashMap<String, PooledTcpConnection>()
     private val poolConnectMutexes = ConcurrentHashMap<String, Mutex>()
@@ -247,6 +279,38 @@ class P2pNetworkEngine(private val context: Context) {
     fun setSwarmPieceProvider(provider: suspend (requesterNodeId: String, cid: String, pieceIndex: Int) -> String?) {
         swarmPieceProvider = provider
     }
+
+    fun setPeerBundleProvider(provider: (String) -> String?) {
+        peerBundleProvider = provider
+    }
+
+    fun setSecureFrameHandler(
+        handler: suspend (IncomingP2pEvent.SecureFrameReceived) -> Boolean
+    ) {
+        secureFrameHandler = handler
+    }
+
+    /**
+     * Persisted send-path breadcrumbs (release-visible, not Log): stage,
+     * endpoints tried, per-endpoint result, ACK timeout, DHT fallback.
+     * Surfaced in telemetry and kept across process death for support.
+     */
+    fun recordSendDiagnostic(stage: String) {
+        val line = "${System.currentTimeMillis()} $stage"
+        _telemetry.update { it.copy(lastSendDiagnostic = line) }
+        runCatching {
+            val prefs = context.getSharedPreferences(SEND_DIAG_PREFS, Context.MODE_PRIVATE)
+            val prev = prefs.getString(SEND_DIAG_KEY, "") ?: ""
+            val lines = (prev.split("\n").filter { it.isNotBlank() } + line).takeLast(50)
+            prefs.edit().putString(SEND_DIAG_KEY, lines.joinToString("\n")).apply()
+        }
+    }
+
+    fun sendDiagnostics(): List<String> = runCatching {
+        context.getSharedPreferences(SEND_DIAG_PREFS, Context.MODE_PRIVATE)
+            .getString(SEND_DIAG_KEY, "")?.split("\n")?.filter { it.isNotBlank() }
+            ?: emptyList()
+    }.getOrDefault(emptyList())
 
     fun setIdentityMaterial(material: IdentityKeyMaterial) {
         identityMaterial = material
@@ -330,7 +394,9 @@ class P2pNetworkEngine(private val context: Context) {
     private fun fingerprintOf(network: Network?, caps: NetworkCapabilities?): NetworkFingerprint? {
         if (network == null) return null
         return NetworkFingerprint(
-            networkId = network.toString().hashCode().toLong(),
+            // Unsigned: a negative hashCode previously read as "no
+            // network" (isUsable requires >= 0) and suppressed refresh.
+            networkId = network.toString().hashCode().toLong() and 0xFFFFFFFFL,
             hasWifi = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true,
             hasCellular = caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true,
             hasEthernet = caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true,
@@ -358,6 +424,13 @@ class P2pNetworkEngine(private val context: Context) {
                 evaluateNetwork()
         }
         networkCallback = callback
+        // Seed the fingerprint BEFORE registering: registration fires an
+        // immediate callback for the current network, and seeding after
+        // registration raced it into a spurious full refresh.
+        lastFingerprint = fingerprintOf(
+            cm.activeNetwork,
+            cm.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+        )
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 cm.registerDefaultNetworkCallback(callback)
@@ -367,10 +440,10 @@ class P2pNetworkEngine(private val context: Context) {
                     .build()
                 cm.registerNetworkCallback(request, callback)
             }
-        }.onFailure { Log.w(TAG, "Network monitor registration failed: ${it.message}") }
-        // Seed the fingerprint so the first callback for the network we
-        // already started on does not count as a change.
-        lastFingerprint = fingerprintOf(cm.activeNetwork, cm.activeNetwork?.let { cm.getNetworkCapabilities(it) })
+        }.onFailure {
+            Log.w(TAG, "Network monitor registration failed: ${it.message}")
+            networkCallback = null
+        }
     }
 
     private fun evaluateNetwork() {
@@ -392,22 +465,38 @@ class P2pNetworkEngine(private val context: Context) {
                 }
             }
             ReconnectAction.FULL_REFRESH -> {
-                // Debounce: handover fires several callbacks in a burst.
+                // Trailing-edge debounce: handover fires several callbacks
+                // in a burst; the LAST state must still refresh. Dropping
+                // a refresh inside the window lost needed re-announces.
                 val now = System.currentTimeMillis()
-                if (now - lastNetworkRefreshMs < NETWORK_REFRESH_DEBOUNCE_MS) return
-                lastNetworkRefreshMs = now
-                scope.launch { performNetworkRefresh() }
+                val elapsed = now - lastNetworkRefreshMs
+                networkRefreshJob?.cancel()
+                if (elapsed >= NETWORK_REFRESH_DEBOUNCE_MS) {
+                    lastNetworkRefreshMs = now
+                    scope.launch { performNetworkRefresh() }
+                } else {
+                    networkRefreshJob = scope.launch {
+                        delay(NETWORK_REFRESH_DEBOUNCE_MS - elapsed)
+                        lastNetworkRefreshMs = System.currentTimeMillis()
+                        performNetworkRefresh()
+                    }
+                }
             }
         }
     }
 
     private suspend fun performNetworkRefresh() {
-        // Pooled TCP sockets are bound to the old route; drop them all.
-        tcpPool.values.forEach { it.closeQuietly() }
-        tcpPool.clear()
+        // Evict only dead pooled sockets; healthy pooled TCP links survive
+        // a refresh (closing the whole pool forced cold reconnects and
+        // lost in-flight ACK paths on every handover callback burst).
+        tcpPool.entries.removeIf { (_, conn) ->
+            val dead = !conn.isAlive()
+            if (dead) conn.closeQuietly()
+            dead
+        }
         _telemetry.update {
             it.copy(
-                activePooledLinks = 0,
+                activePooledLinks = tcpPool.size,
                 localLanIp = resolveLocalIpv4(),
                 statusBanner = "Network changed — auto-reconnecting..."
             )
@@ -415,6 +504,9 @@ class P2pNetworkEngine(private val context: Context) {
         globalTransport.onNetworkChanged()
         currentIdentity?.let { me ->
             if (clearnetEnabled) {
+                // NSD registrations are bound to the old network's
+                // interfaces: stop + start, never just start.
+                stopNsd()
                 startNsd(me, _telemetry.value.listenPort)
                 broadcastLanAnnounce()
             }
@@ -436,14 +528,7 @@ class P2pNetworkEngine(private val context: Context) {
         val me = currentIdentity ?: return
         scope.launch {
             val candidate = globalTransport.dhtPeers[peerNodeId]
-            val endpoints = linkedSetOf<Pair<String, Int>>()
-            if (!host.isNullOrBlank() && port in 1..65535 && !host.endsWith(".onion", true)) {
-                endpoints.add(host to port)
-            }
-            candidate?.publicIp?.takeIf { it.isNotBlank() && candidate.publicPort > 0 }
-                ?.let { endpoints.add(it to candidate.publicPort) }
-            candidate?.lanIp?.takeIf { it.isNotBlank() && candidate.lanPort > 0 }
-                ?.let { endpoints.add(it to candidate.lanPort) }
+            val endpoints = EndpointPolicy.orderedEndpoints(candidate, host, port)
             for ((h, p) in endpoints) {
                 globalTransport.punchEndpoint(h, p, me.nodeId, _telemetry.value.listenPort)
                 globalTransport.sendUdpText(h, p, hello)
@@ -560,14 +645,18 @@ class P2pNetworkEngine(private val context: Context) {
                 _telemetry.update {
                     it.copy(localLanIp = resolveLocalIpv4(), activePooledLinks = tcpPool.size)
                 }
-                if (!clearnetEnabled || !presenceSharingEnabled) continue
+                if (!clearnetEnabled) continue
+                // Periodic LAN broadcast: NSD alone misses peers when
+                // multicast is filtered; a signed HELLO broadcast every
+                // heartbeat keeps same-WiFi discovery alive.
+                broadcastLanAnnounce()
+                if (!presenceSharingEnabled) continue
                 val me = currentIdentity ?: continue
                 val hello = helloFrame() ?: continue
                 globalTransport.dhtPeers.values.forEach { peer ->
                     if (peer.nodeId == me.nodeId) return@forEach
-                    val host = peer.publicIp ?: peer.lanIp
-                    val port = if (peer.publicIp != null && peer.publicPort > 0) peer.publicPort else peer.lanPort
-                    if (!host.isNullOrBlank() && !host.endsWith(".onion", true)) {
+                    // Authenticated endpoint first, then LAN, then public.
+                    EndpointPolicy.orderedEndpoints(peer, null, 0).forEach { (host, port) ->
                         globalTransport.sendUdpText(host, port, hello)
                     }
                 }
@@ -620,8 +709,16 @@ class P2pNetworkEngine(private val context: Context) {
         val payload = runCatching { QuantumCryptoEngine.decodeBase64(payloadB64) }.getOrNull() ?: return null
         val bundle = runCatching {
             JSONObject(String(payload, Charsets.UTF_8)).optString("bundle").takeIf { it.isNotBlank() }
-        }.getOrNull() ?: globalTransport.dhtPeers[senderNodeId]?.publicKeyHex?.takeIf { it.isNotBlank() }
-        ?: return null
+        }.getOrNull()
+            // In-memory candidate cache: only a real bundle counts (an
+            // entry seeded from PUNCH/DHT gossip carries publicKeyHex =
+            // nodeId or "" and must not shadow the DB row).
+            ?: globalTransport.dhtPeers[senderNodeId]?.publicKeyHex
+                ?.takeIf { it.isNotBlank() && it != senderNodeId && it.length > 16 }
+            // Repository peer-DB row bundle fallback.
+            ?: peerBundleProvider?.invoke(senderNodeId)
+                ?.takeIf { it.isNotBlank() && it != senderNodeId && it.length > 16 }
+            ?: return null
         val keys = PeerPublicKeys.decode(bundle) ?: return null
         if (IdentityCrypto.nodeIdFor(keys.ed25519Public) != senderNodeId) return null
         val head = "A2|$type|$senderNodeId|$payloadB64"
@@ -653,27 +750,36 @@ class P2pNetworkEngine(private val context: Context) {
                 return
             }
             "PONG" -> {
-                pendingAcks.remove("PING:${parts.getOrNull(2) ?: ""}")?.complete(System.currentTimeMillis())
+                pendingAcks.complete("PING:${parts.getOrNull(2) ?: ""}")
                 return
             }
             "PUNCH" -> {
                 if (parts.size >= 3 && clearnetEnabled) {
                     val peerNode = parts[1]
                     if (peerNode == currentIdentity?.nodeId) return
-                    val peerPort = parts[2].toIntOrNull() ?: remotePort
-                    val advertisedPubIp = parts.getOrNull(3)?.takeIf { it.isNotBlank() } ?: remoteIp
-                    val advertisedPubPort = parts.getOrNull(4)?.toIntOrNull()?.takeIf { it > 0 } ?: remotePort
+                    val peerListenPort = parts[2].toIntOrNull() ?: remotePort
+                    val senderIsLan = EndpointPolicy.isPrivateIp(remoteIp)
+                    val advertisedPubIp = parts.getOrNull(3)
+                        ?.takeIf { EndpointPolicy.isUsablePublicIp(it) }
+                    val advertisedPubPort = parts.getOrNull(4)?.toIntOrNull()
+                        ?.takeIf { it in 1..65535 } ?: 0
                     val existing = globalTransport.dhtPeers[peerNode]
                     globalTransport.registerPeerCandidate(
                         PeerEndpointCandidate(
                             nodeId = peerNode,
                             displayName = existing?.displayName ?: "Peer ${peerNode.take(6)}",
-                            lanIp = remoteIp,
-                            lanPort = peerPort,
-                            publicIp = advertisedPubIp,
-                            publicPort = advertisedPubPort,
+                            lanIp = if (senderIsLan) remoteIp else null,
+                            lanPort = if (senderIsLan) peerListenPort else 0,
+                            publicIp = advertisedPubIp ?: if (senderIsLan) null else remoteIp,
+                            publicPort = when {
+                                advertisedPubIp != null && advertisedPubPort > 0 -> advertisedPubPort
+                                !senderIsLan -> remotePort
+                                else -> 0
+                            },
                             onionAddress = existing?.onionAddress,
-                            publicKeyHex = existing?.publicKeyHex ?: ""
+                            publicKeyHex = existing?.publicKeyHex ?: "",
+                            reachable = true,
+                            lastPunchAckMs = System.currentTimeMillis()
                         )
                     )
                     reply("PUNCH_ACK|${currentIdentity?.nodeId ?: ""}|${_telemetry.value.listenPort}")
@@ -688,8 +794,17 @@ class P2pNetworkEngine(private val context: Context) {
                     val peerNode = parts[1]
                     val existing = globalTransport.dhtPeers[peerNode]
                     if (existing != null && peerNode != currentIdentity?.nodeId) {
+                        val senderIsLan = EndpointPolicy.isPrivateIp(remoteIp)
+                        val peerListenPort = parts[2].toIntOrNull() ?: remotePort
                         globalTransport.registerPeerCandidate(
-                            existing.copy(publicIp = remoteIp, publicPort = remotePort)
+                            existing.copy(
+                                lanIp = if (senderIsLan) remoteIp else null,
+                                lanPort = if (senderIsLan) peerListenPort else 0,
+                                publicIp = if (senderIsLan) null else remoteIp,
+                                publicPort = if (senderIsLan) 0 else remotePort,
+                                reachable = true,
+                                lastPunchAckMs = System.currentTimeMillis()
+                            )
                         )
                     }
                 }
@@ -703,15 +818,18 @@ class P2pNetworkEngine(private val context: Context) {
                 if (cols.size >= 4 && cols[0].isNotBlank() &&
                     cols[0] != currentIdentity?.nodeId && cols[2].isNotBlank()
                 ) {
+                    // Gossip carries a public endpoint only; never file
+                    // its port as a LAN port, and drop private-IP rows.
+                    if (!EndpointPolicy.isUsablePublicIp(cols[2])) return@forEach
                     val existing = globalTransport.dhtPeers[cols[0]]
                     globalTransport.registerPeerCandidate(
                         PeerEndpointCandidate(
                             nodeId = cols[0],
                             displayName = existing?.displayName ?: "Peer ${cols[0].take(6)}",
-                            lanIp = existing?.lanIp,
-                            lanPort = existing?.lanPort ?: (cols[3].toIntOrNull() ?: 42420),
+                            lanIp = null,
+                            lanPort = 0,
                             publicIp = cols[2],
-                            publicPort = cols[3].toIntOrNull() ?: 42420,
+                            publicPort = cols[3].toIntOrNull()?.takeIf { it in 1..65535 } ?: 0,
                             onionAddress = existing?.onionAddress,
                             publicKeyHex = existing?.publicKeyHex ?: ""
                         )
@@ -744,7 +862,15 @@ class P2pNetworkEngine(private val context: Context) {
 
         if (parts.getOrNull(1) == "ACK") {
             val ackKey = parts.getOrNull(3) ?: return
-            pendingAcks.remove(ackKey)?.complete(System.currentTimeMillis())
+            pendingAcks.complete(ackKey)
+            return
+        }
+        if (parts.getOrNull(1) == "NACK") {
+            // Receiver could not decrypt/handle: fail fast so the sender
+            // queues + retries instead of waiting out the ACK timeout.
+            val ackKey = parts.getOrNull(3) ?: return
+            recordSendDiagnostic("NACK received key=$ackKey from $remoteIp:$remotePort")
+            pendingAcks.fail(ackKey)
             return
         }
 
@@ -755,21 +881,27 @@ class P2pNetworkEngine(private val context: Context) {
         when (frame.type) {
             "HELLO", "HELLO_ACK" -> {
                 val obj = runCatching { JSONObject(payloadText) }.getOrNull() ?: return
-                val port = obj.optInt("port", remotePort)
+                // Advertised listen port: valid ONLY paired with a LAN IP.
+                val listenPort = obj.optInt("port", 0).takeIf { it in 1..65535 } ?: 0
                 val name = obj.optString("name", "Peer ${frame.senderNodeId.take(6)}")
                 val onion = obj.optString("onion", "")
-                val isLan = isPrivateIp(remoteIp)
-                val existing = globalTransport.dhtPeers[frame.senderNodeId]
+                val isLan = EndpointPolicy.isPrivateIp(remoteIp)
                 globalTransport.registerPeerCandidate(
                     PeerEndpointCandidate(
                         nodeId = frame.senderNodeId,
                         displayName = name,
-                        lanIp = if (isLan) remoteIp else existing?.lanIp,
-                        lanPort = port,
-                        publicIp = if (isLan) existing?.publicIp else remoteIp,
-                        publicPort = if (isLan) (existing?.publicPort ?: 0) else remotePort,
+                        lanIp = if (isLan) remoteIp else null,
+                        lanPort = if (isLan) listenPort else 0,
+                        publicIp = if (isLan) null else remoteIp,
+                        // Remote (NAT-mapped) port, never the listen port.
+                        publicPort = if (isLan) 0 else remotePort,
                         onionAddress = onion.takeIf { it.endsWith(".onion") },
-                        publicKeyHex = frame.senderBundle
+                        publicKeyHex = frame.senderBundle,
+                        verified = true,
+                        reachable = true,
+                        lastAuthenticatedIp = remoteIp,
+                        lastAuthenticatedPort = remotePort,
+                        lastAuthenticatedMs = System.currentTimeMillis()
                     )
                 )
                 if (frame.type == "HELLO") {
@@ -779,21 +911,24 @@ class P2pNetworkEngine(private val context: Context) {
                         helloFrame("HELLO_ACK")?.let { reply(it) }
                     }
                 } else {
-                    pendingAcks.remove("HELLO:${frame.senderNodeId}")?.complete(System.currentTimeMillis())
+                    pendingAcks.complete("HELLO:${frame.senderNodeId}")
                 }
                 // Every authenticated HELLO is a presence sighting and must
                 // reach the repository to refresh last-seen — the old 5-min
                 // dedup here silently froze presence. The repository
-                // decides what else (outbox retry) a sighting triggers.
+                // decides what else (outbox retry) a sighting triggers,
+                // and throttles its DB writes.
                 _events.emit(
                     IncomingP2pEvent.PeerDiscovered(
                         nodeId = frame.senderNodeId,
                         displayName = name,
                         ipAddress = remoteIp,
-                        port = port,
+                        port = remotePort,
                         publicBundle = frame.senderBundle,
                         onionAddress = onion,
-                        measuredLatencyMs = 0
+                        measuredLatencyMs = 0,
+                        listenPort = listenPort,
+                        isLan = isLan
                     )
                 )
             }
@@ -804,35 +939,40 @@ class P2pNetworkEngine(private val context: Context) {
                 reply("A2|ACK|${currentIdentity?.nodeId ?: ""}|CONTACT:$requestId|")
                 if (markSeenIfDuplicate("${frame.type}:$requestId")) return
                 val name = obj.optString("name", "Peer ${frame.senderNodeId.take(6)}")
-                val port = obj.optInt("port", remotePort)
+                val listenPort = obj.optInt("port", 0).takeIf { it in 1..65535 } ?: 0
                 val onion = obj.optString("onion", "")
-                val isLan = isPrivateIp(remoteIp)
+                val isLan = EndpointPolicy.isPrivateIp(remoteIp)
                 globalTransport.registerPeerCandidate(
                     PeerEndpointCandidate(
                         nodeId = frame.senderNodeId,
                         displayName = name,
                         lanIp = if (isLan) remoteIp else null,
-                        lanPort = port,
+                        lanPort = if (isLan) listenPort else 0,
                         publicIp = if (isLan) null else remoteIp,
                         publicPort = if (isLan) 0 else remotePort,
                         onionAddress = onion.takeIf { it.endsWith(".onion") },
-                        publicKeyHex = frame.senderBundle
+                        publicKeyHex = frame.senderBundle,
+                        verified = true,
+                        reachable = true,
+                        lastAuthenticatedIp = remoteIp,
+                        lastAuthenticatedPort = remotePort,
+                        lastAuthenticatedMs = System.currentTimeMillis()
                     )
                 )
                 when (frame.type) {
                     "CONTACT_REQ" -> _events.emit(
                         IncomingP2pEvent.ContactRequestReceived(
                             requestId, frame.senderNodeId, name, obj.optString("bio", ""),
-                            remoteIp, port,
+                            remoteIp, remotePort,
                             if (isLan) null else remoteIp, if (isLan) 0 else remotePort,
-                            onion, frame.senderBundle
+                            onion, frame.senderBundle, listenPort
                         )
                     )
                     "CONTACT_ACCEPT" -> _events.emit(
                         IncomingP2pEvent.ContactRequestAccepted(
-                            requestId, frame.senderNodeId, name, remoteIp, port,
+                            requestId, frame.senderNodeId, name, remoteIp, remotePort,
                             if (isLan) null else remoteIp, if (isLan) 0 else remotePort,
-                            onion, frame.senderBundle
+                            onion, frame.senderBundle, listenPort
                         )
                     )
                     else -> _events.emit(
@@ -843,13 +983,56 @@ class P2pNetworkEngine(private val context: Context) {
             "SECURE" -> {
                 val envelope = payloadText
                 val ackKey = "SEC:" + QuantumCryptoEngine.sha256Hex(envelope).take(16)
-                reply("A2|ACK|${currentIdentity?.nodeId ?: ""}|$ackKey|")
-                if (markSeenIfDuplicate(ackKey)) return
-                _events.emit(
-                    IncomingP2pEvent.SecureFrameReceived(
-                        frame.senderNodeId, frame.senderBundle, envelope, remoteIp, remotePort
+                // Dedup check only; marking happens after successful
+                // decrypt so a failed frame stays retryable.
+                val seenAt = dedupCache[ackKey]
+                if (seenAt != null && System.currentTimeMillis() - seenAt < 300_000L) {
+                    reply("A2|ACK|${currentIdentity?.nodeId ?: ""}|$ackKey|")
+                    return
+                }
+                // Authenticated source endpoint: best reply route.
+                val secureIsLan = EndpointPolicy.isPrivateIp(remoteIp)
+                globalTransport.registerPeerCandidate(
+                    PeerEndpointCandidate(
+                        nodeId = frame.senderNodeId,
+                        displayName = globalTransport.dhtPeers[frame.senderNodeId]
+                            ?.displayName ?: "Peer ${frame.senderNodeId.take(6)}",
+                        lanIp = if (secureIsLan) remoteIp else null,
+                        lanPort = if (secureIsLan) remotePort else 0,
+                        publicIp = if (secureIsLan) null else remoteIp,
+                        publicPort = if (secureIsLan) 0 else remotePort,
+                        onionAddress = null,
+                        publicKeyHex = frame.senderBundle,
+                        verified = true,
+                        reachable = true,
+                        lastAuthenticatedIp = remoteIp,
+                        lastAuthenticatedPort = remotePort,
+                        lastAuthenticatedMs = System.currentTimeMillis()
                     )
                 )
+                val event = IncomingP2pEvent.SecureFrameReceived(
+                    frame.senderNodeId, frame.senderBundle, envelope, remoteIp, remotePort
+                )
+                val handler = secureFrameHandler
+                if (handler != null) {
+                    // ACK-after-decrypt (compat: senders already wait for
+                    // the ACK; older receivers ACKed immediately).
+                    val handled = runCatching { handler(event) }.getOrDefault(false)
+                    if (handled) {
+                        dedupCache[ackKey] = System.currentTimeMillis()
+                        reply("A2|ACK|${currentIdentity?.nodeId ?: ""}|$ackKey|")
+                    } else {
+                        recordSendDiagnostic(
+                            "SECURE not handled (decrypt/unknown sender) from " +
+                                "${frame.senderNodeId.take(8)} $remoteIp:$remotePort; NACK sent"
+                        )
+                        reply("A2|NACK|${currentIdentity?.nodeId ?: ""}|$ackKey|")
+                    }
+                } else {
+                    dedupCache[ackKey] = System.currentTimeMillis()
+                    reply("A2|ACK|${currentIdentity?.nodeId ?: ""}|$ackKey|")
+                    _events.emit(event)
+                }
             }
             "MESH" -> {
                 _events.emit(IncomingP2pEvent.MeshPacketReceived(frame.senderNodeId, frame.payload))
@@ -877,10 +1060,6 @@ class P2pNetworkEngine(private val context: Context) {
             }
         }
     }
-
-    private fun isPrivateIp(ip: String): Boolean =
-        ip.startsWith("10.") || ip.startsWith("192.168.") || ip.startsWith("127.") ||
-            (ip.startsWith("172.") && (ip.split(".").getOrNull(1)?.toIntOrNull() ?: 0) in 16..31)
 
     private fun sendUdpMaybeFragmented(host: String, port: Int, frame: String): Boolean {
         if (frame.length <= MAX_UDP_FRAME_CHARS) {
@@ -937,36 +1116,47 @@ class P2pNetworkEngine(private val context: Context) {
         torParanoidMode: Boolean
     ): Int? {
         val candidate = peerNodeId?.let { globalTransport.dhtPeers[it] }
-        val endpoints = linkedSetOf<Pair<String, Int>>()
-        if (torParanoidMode) {
+        val frameType = frame.split("|").getOrNull(1) ?: "?"
+        val endpoints: List<Pair<String, Int>> = if (torParanoidMode) {
             val onion = candidate?.onionAddress?.takeIf { it.endsWith(".onion", true) }
                 ?: primaryHost?.takeIf { it.endsWith(".onion", true) }
-            if (onion != null) endpoints.add(onion to 42420)
+            if (onion != null) listOf(onion to EndpointPolicy.LISTEN_PORT) else emptyList()
         } else {
-            if (!primaryHost.isNullOrBlank() && primaryPort in 1..65535 &&
-                !primaryHost.endsWith(".onion", true)
-            ) {
-                endpoints.add(primaryHost to primaryPort)
-            }
-            if (candidate != null) {
-                candidate.lanIp?.takeIf { it.isNotBlank() && candidate.lanPort > 0 }?.let {
-                    endpoints.add(it to candidate.lanPort)
-                }
-                candidate.publicIp?.takeIf { it.isNotBlank() && candidate.publicPort > 0 }?.let {
-                    endpoints.add(it to candidate.publicPort)
-                }
-            }
+            // Authenticated source first, LAN, public, primary last;
+            // poisoned publicIp:listenPort deprioritized. SOCKS bridge
+            // toggle does NOT reroute clearnet hosts through Tor.
+            EndpointPolicy.orderedEndpoints(candidate, primaryHost, primaryPort)
         }
+        recordSendDiagnostic(
+            "send $frameType peer=${peerNodeId?.take(8)} endpoints=" +
+                endpoints.joinToString(",") { "${it.first}:${it.second}" } +
+                " paranoid=$torParanoidMode socksBridge=$useTorSocks"
+        )
         if (endpoints.isNotEmpty()) {
-            val fastResult = if (!useTorSocks && !torParanoidMode && endpoints.size > 1) {
+            // Punch on the message fast path too (presence already did):
+            // opens our NAT mapping toward every target before the
+            // ACK-required frame goes out.
+            if (!torParanoidMode) {
+                currentIdentity?.let { me ->
+                    endpoints.forEach { (h, p) ->
+                        globalTransport.punchEndpoint(h, p, me.nodeId, _telemetry.value.listenPort)
+                    }
+                }
+            }
+            val fastResult = if (!torParanoidMode && endpoints.size > 1) {
+                // First-success race across endpoints (shared ACK deferred
+                // makes parallel attempts safe).
                 coroutineScope {
                     val jobs = endpoints.map { (h, p) ->
                         async { sendPeerFrame(h, p, frame, useTorSocks = false) }
-                    }
+                    }.toMutableList()
                     var best: Int? = null
-                    for (j in jobs) {
-                        val r = j.await()
-                        if (r != null) { best = r; break }
+                    while (jobs.isNotEmpty() && best == null) {
+                        val (done, result) = select<Pair<kotlinx.coroutines.Deferred<Int?>, Int?>> {
+                            jobs.forEach { job -> job.onAwait { job to it } }
+                        }
+                        jobs.remove(done)
+                        if (result != null) best = result
                     }
                     jobs.forEach { it.cancel() }
                     best
@@ -974,39 +1164,56 @@ class P2pNetworkEngine(private val context: Context) {
             } else {
                 var firstOk: Int? = null
                 for ((h, p) in endpoints) {
-                    val r = sendPeerFrame(h, p, frame, useTorSocks || torParanoidMode)
+                    val r = sendPeerFrame(h, p, frame, torParanoidMode)
                     if (r != null) { firstOk = r; break }
                 }
                 firstOk
             }
-            if (fastResult != null) return fastResult
+            if (fastResult != null) {
+                recordSendDiagnostic("send $frameType ACK rtt=${fastResult}ms")
+                return fastResult
+            }
+            recordSendDiagnostic("send $frameType no ACK from known endpoints (timeout/NACK)")
         }
-        if (!torParanoidMode && !useTorSocks && !peerNodeId.isNullOrBlank()) {
+        // DHT fallback whenever not paranoid — a sticky SOCKS bridge
+        // toggle must not disable rendezvous.
+        if (TorPolicy.dhtFallbackAllowed(torParanoidMode) && !peerNodeId.isNullOrBlank()) {
             val resolved = globalTransport.resolvePeerViaPublicDht(peerNodeId)
+                .mapNotNull { addr ->
+                    addr.address?.hostAddress?.let { it to addr.port }
+                }
+            val ranked = EndpointPolicy.rankResolvedEndpoints(resolved, candidate)
+            recordSendDiagnostic(
+                "DHT fallback peer=${peerNodeId.take(8)} resolved=${resolved.size} " +
+                    "trying=" + ranked.take(8).joinToString(",") { "${it.first}:${it.second}" }
+            )
             val me = currentIdentity
             val myPort = _telemetry.value.listenPort
-            for (sockAddr in resolved.take(4)) {
-                val ip = sockAddr.address?.hostAddress ?: continue
-                val p = sockAddr.port
+            for ((ip, p) in ranked.take(8)) {
                 if (me != null) globalTransport.punchEndpoint(ip, p, me.nodeId, myPort)
                 delay(150)
                 val rtt = sendPeerFrame(ip, p, frame, useTorSocks = false)
                 if (rtt != null) {
+                    val isLan = EndpointPolicy.isPrivateIp(ip)
                     globalTransport.registerPeerCandidate(
                         PeerEndpointCandidate(
                             nodeId = peerNodeId,
                             displayName = candidate?.displayName ?: "Peer ${peerNodeId.take(6)}",
-                            lanIp = candidate?.lanIp,
-                            lanPort = candidate?.lanPort ?: p,
-                            publicIp = ip,
-                            publicPort = p,
+                            lanIp = if (isLan) ip else null,
+                            lanPort = if (isLan) p else 0,
+                            publicIp = if (isLan) null else ip,
+                            publicPort = if (isLan) 0 else p,
                             onionAddress = candidate?.onionAddress,
-                            publicKeyHex = candidate?.publicKeyHex ?: ""
+                            publicKeyHex = candidate?.publicKeyHex ?: "",
+                            reachable = true,
+                            lastPunchAckMs = System.currentTimeMillis()
                         )
                     )
+                    recordSendDiagnostic("DHT fallback ACK $ip:$p rtt=${rtt}ms")
                     return rtt
                 }
             }
+            recordSendDiagnostic("DHT fallback exhausted, no ACK (queued by caller)")
         }
         return null
     }
@@ -1045,7 +1252,11 @@ class P2pNetworkEngine(private val context: Context) {
         val socksPort = _telemetry.value.torSocksPort
         val socksHost = _telemetry.value.torSocksHost
         val isOnionHost = host.endsWith(".onion", ignoreCase = true)
-        val shouldUseSocks = (useTorSocks || isOnionHost) && socksPort > 0
+        // SOCKS only for onion hosts or paranoid mode; a clearnet host
+        // never goes through Tor just because the bridge toggle is on.
+        // useTorSocks is accepted for call-site compatibility; routing is
+        // decided by host class + paranoid (clearnetEnabled) state only.
+        val shouldUseSocks = TorPolicy.shouldUseSocks(host, !clearnetEnabled, socksPort)
         if (isOnionHost && socksPort <= 0) return null
         if (!clearnetEnabled && !isOnionHost) return null
 
@@ -1054,39 +1265,51 @@ class P2pNetworkEngine(private val context: Context) {
         fun rttMs() = ((System.nanoTime() - startNs) / 1_000_000L).toInt().coerceAtLeast(1)
 
         if (!shouldUseSocks && !isOnionHost) {
-            val sharedAck = ackKey?.let { key ->
-                CompletableDeferred<Long>().also { pendingAcks[key] = it }
-            }
-            val resultRtt = coroutineScope {
-                val udpJob = async(Dispatchers.IO) {
-                    val sent = sendUdpMaybeFragmented(host, port, frame)
-                    if (!sent) return@async null
-                    if (sharedAck != null) {
-                        if (withTimeoutOrNull(2_500L) { sharedAck.await() } != null) rttMs() else null
-                    } else 1
+            // Shared deferred: parallel endpoint sends + overlapping
+            // retries for this frame all wait on the same ACK.
+            val sharedAck = ackKey?.let { pendingAcks.acquire(it) }
+            try {
+                val resultRtt = coroutineScope {
+                    val udpJob = async(Dispatchers.IO) {
+                        val sent = sendUdpMaybeFragmented(host, port, frame)
+                        if (!sent) return@async null
+                        if (sharedAck != null) {
+                            val ack = withTimeoutOrNull(2_500L) { sharedAck.await() }
+                            if (ack != null && ack > 0) rttMs() else null
+                        } else 1
+                    }
+                    val tcpJob = async(Dispatchers.IO) {
+                        val sentTcp = sendViaPooledTcp(host, port, frame)
+                        if (!sentTcp) return@async null
+                        if (sharedAck != null) {
+                            val ack = withTimeoutOrNull(3_500L) { sharedAck.await() }
+                            if (ack != null && ack > 0) rttMs() else null
+                        } else rttMs()
+                    }
+                    select<Int?> {
+                        udpJob.onAwait { res -> if (res != null) { tcpJob.cancel(); res } else tcpJob.await() }
+                        tcpJob.onAwait { res -> if (res != null) { udpJob.cancel(); res } else udpJob.await() }
+                    }
                 }
-                val tcpJob = async(Dispatchers.IO) {
-                    val sentTcp = sendViaPooledTcp(host, port, frame)
-                    if (!sentTcp) return@async null
-                    if (sharedAck != null) {
-                        if (withTimeoutOrNull(3_500L) { sharedAck.await() } != null) rttMs() else null
-                    } else rttMs()
+                if (resultRtt != null) {
+                    _telemetry.update { it.copy(lastRttMs = resultRtt, activePooledLinks = tcpPool.size) }
+                } else if (ackKey != null) {
+                    // ACK timeout/NACK: evict the pooled TCP link to this
+                    // endpoint — it is dead or half-open and must not be
+                    // reused for the next attempt.
+                    tcpPool.remove("$host:$port")?.closeQuietly()
+                    recordSendDiagnostic("ACK timeout/NACK $host:$port key=$ackKey; pooled TCP evicted")
                 }
-                select<Int?> {
-                    udpJob.onAwait { res -> if (res != null) { tcpJob.cancel(); res } else tcpJob.await() }
-                    tcpJob.onAwait { res -> if (res != null) { udpJob.cancel(); res } else udpJob.await() }
+                return resultRtt
+            } finally {
+                // Remove only our own registration, never another waiter's.
+                if (ackKey != null && sharedAck != null) {
+                    pendingAcks.release(ackKey, sharedAck)
                 }
             }
-            ackKey?.let { pendingAcks.remove(it) }
-            if (resultRtt != null) {
-                _telemetry.update { it.copy(lastRttMs = resultRtt, activePooledLinks = tcpPool.size) }
-            }
-            return resultRtt
         }
 
-        val ackDeferred = ackKey?.let { key ->
-            CompletableDeferred<Long>().also { pendingAcks[key] = it }
-        }
+        val ackDeferred = ackKey?.let { pendingAcks.acquire(it) }
         return try {
             val socket = Socket(Proxy(Proxy.Type.SOCKS, InetSocketAddress(socksHost, socksPort)))
             socket.use { s ->
@@ -1106,14 +1329,22 @@ class P2pNetworkEngine(private val context: Context) {
                     if (ackKey == null) break
                 }
             }
-            val acked = ackKey == null || ackDeferred?.isCompleted == true
-            ackKey?.let { pendingAcks.remove(it) }
+            val ackValue = if (ackDeferred?.isCompleted == true) {
+                // Completed normally (ACK > 0 or NACK -1).
+                withTimeoutOrNull(1L) { ackDeferred.await() }
+            } else {
+                null
+            }
+            val acked = ackKey == null || (ackValue != null && ackValue > 0)
             if (!acked) return null
             _telemetry.update { it.copy(packetsTx = it.packetsTx + 1, lastRttMs = rttMs()) }
             rttMs()
         } catch (_: Exception) {
-            ackKey?.let { pendingAcks.remove(it) }
             null
+        } finally {
+            if (ackKey != null && ackDeferred != null) {
+                pendingAcks.release(ackKey, ackDeferred)
+            }
         }
     }
 
@@ -1126,7 +1357,8 @@ class P2pNetworkEngine(private val context: Context) {
                     existing.writer.println(frame)
                     existing.writer.flush()
                     if (existing.writer.checkError()) error("Pooled socket write error")
-                    existing.lastUsedMs = System.currentTimeMillis()
+                    // lastUsedMs refreshes on reads only: an unacked write
+                    // into a half-open socket must not keep it "fresh".
                 }
                 true
             }.getOrDefault(false)
@@ -1175,7 +1407,6 @@ class P2pNetworkEngine(private val context: Context) {
                 conn.writer.println(frame)
                 conn.writer.flush()
                 if (conn.writer.checkError()) error("Fresh socket write error")
-                conn.lastUsedMs = System.currentTimeMillis()
             }
             _telemetry.update { it.copy(packetsTx = it.packetsTx + 1) }
             true
@@ -1200,9 +1431,11 @@ class P2pNetworkEngine(private val context: Context) {
                 }
                 override fun onRegistrationFailed(info: NsdServiceInfo, errorCode: Int) {
                     _telemetry.update { it.copy(nsdAdvertising = false) }
+                    registrationListener = null
                 }
                 override fun onServiceUnregistered(info: NsdServiceInfo) {
                     _telemetry.update { it.copy(nsdAdvertising = false) }
+                    registrationListener = null
                 }
                 override fun onUnregistrationFailed(info: NsdServiceInfo, errorCode: Int) {}
             }
@@ -1224,9 +1457,11 @@ class P2pNetworkEngine(private val context: Context) {
                 override fun onServiceLost(service: NsdServiceInfo) {}
                 override fun onDiscoveryStopped(serviceType: String) {
                     _telemetry.update { it.copy(nsdDiscovering = false) }
+                    discoveryListener = null
                 }
                 override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
                     _telemetry.update { it.copy(nsdDiscovering = false) }
+                    discoveryListener = null
                 }
                 override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
             }
@@ -1303,6 +1538,8 @@ class P2pNetworkEngine(private val context: Context) {
         private const val TAG = "P2pNetworkEngine"
         private const val SERVICE_TYPE = "_aethermesh._tcp."
         private const val NETWORK_REFRESH_DEBOUNCE_MS = 3_000L
+        private const val SEND_DIAG_PREFS = "aether_send_diag"
+        private const val SEND_DIAG_KEY = "breadcrumbs"
         private const val MAX_UDP_FRAME_CHARS = 40_000
         private const val FRAG_CHUNK_CHARS = 24_000
     }

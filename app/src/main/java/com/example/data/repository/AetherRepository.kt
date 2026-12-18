@@ -42,6 +42,8 @@ import com.example.p2p.P2pNetworkEngine
 import com.example.p2p.ParsedPeerQr
 import com.example.p2p.PresencePolicy
 import com.example.p2p.ReconnectPolicy
+import com.example.p2p.EndpointPolicy
+import com.example.p2p.OutboxPolicy
 import com.example.p2p.PeerEndpointCandidate
 import com.example.tor.EmbeddedTorManager
 import com.example.tor.TorDaemonState
@@ -61,7 +63,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -118,6 +123,41 @@ class AetherRepository(
     /** Consecutive "too far ahead" decrypt failures per peer (sessionMutex-guarded). */
     private val decryptTooFarFailures = mutableMapOf<String, Int>()
     private val sessionMutex = Mutex()
+
+    /** Outbox retry serialization: one retry pass at a time, per-peer
+     *  in-flight guard inside the pass. Overlapping triggers (timer,
+     *  sighting, network change, accept) coalesce instead of racing the
+     *  same entries through parallel sends. */
+    private val outboxMutex = Mutex()
+    private val outboxInFlightPeers = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /** Peer DB bundles for engine verifyFrame fallback. */
+    private val knownBundles = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    /** Last PeerDiscovered DB write per peer (throttle heartbeat writes). */
+    private val lastDiscoveryWriteMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    private val _bootstrapError = MutableStateFlow<String?>(null)
+    /** Surfaced bootstrap failure (identity guard, engine start, ...). */
+    val bootstrapError: StateFlow<String?> = _bootstrapError.asStateFlow()
+
+    private val _queuedReasons = MutableStateFlow<Map<String, String>>(emptyMap())
+    /** peerNodeId -> queued reason code (OFFLINE / NO_ROUTE / SESSION /
+     *  NO_KEYS) for user-visible chat UI. */
+    val queuedReasons: StateFlow<Map<String, String>> = _queuedReasons.asStateFlow()
+
+    private val _callSignalingWarning = MutableStateFlow<String?>(null)
+    /** Set when call signaling was not ACKed (short-TTL queued). */
+    val callSignalingWarning: StateFlow<String?> = _callSignalingWarning.asStateFlow()
+
+    private fun setQueuedReason(peerNodeId: String, reason: String?) {
+        _queuedReasons.update { cur ->
+            if (reason == null) cur - peerNodeId else cur + (peerNodeId to reason)
+        }
+        if (reason != null) {
+            p2pEngine.recordSendDiagnostic("queued peer=${peerNodeId.take(8)} reason=$reason")
+        }
+    }
 
     val identityFlow: Flow<LocalIdentityEntity?> = db.identityDao().observeIdentity()
     val peersFlow: Flow<List<PeerEntity>> = db.peerDao().observeAllPeers()
@@ -179,15 +219,37 @@ class AetherRepository(
     }
 
     init {
+        // Event collector FIRST and independent: a bootstrap failure must
+        // never kill it (previously observeP2pEvents only started after
+        // ensureBootstrapped returned, in the same launch).
+        p2pEngine.setPeerBundleProvider { nodeId -> knownBundles[nodeId] }
+        p2pEngine.setSecureFrameHandler { event -> handleSecureFrame(event) }
+        observeP2pEvents()
+        scope.launch { runCatching { observeTorAndSettingsSync() }
+            .onFailure { _bootstrapError.value = "Settings/Tor sync failed: ${it.message}" } }
+        scope.launch { runCatching { observePeersForVpn() }
+            .onFailure { _bootstrapError.value = "VPN peer sync failed: ${it.message}" } }
         scope.launch {
-            ensureBootstrapped()
-            observeP2pEvents()
-            observeTorAndSettingsSync()
-            observePeersForVpn()
+            // Bootstrap with retry; each stage inside is guarded and the
+            // failure is surfaced instead of silently dying.
+            var attempt = 0
+            while (isActive && attempt < 3) {
+                attempt++
+                val result = runCatching { ensureBootstrapped() }
+                if (result.isSuccess) {
+                    _bootstrapError.value = null
+                    break
+                }
+                val error = result.exceptionOrNull()
+                _bootstrapError.value =
+                    "Startup failed (attempt $attempt/3): ${error?.message ?: "unknown"}"
+                p2pEngine.recordSendDiagnostic("bootstrap failed attempt=$attempt ${error?.message}")
+                if (attempt < 3) delay(2_000L * attempt)
+            }
         }
         scope.launch {
             while (isActive) {
-                db.messageDao().deleteExpiredMessages(System.currentTimeMillis())
+                runCatching { db.messageDao().deleteExpiredMessages(System.currentTimeMillis()) }
                 delay(5_000)
             }
         }
@@ -323,6 +385,20 @@ class AetherRepository(
             unwrapPrivateBundle(it.privateKeyBundleWrapped)
                 ?.let { plain -> runCatching { IdentityKeyMaterial.decodePrivateBundle(plain) }.getOrNull() }
         }
+        if (identity != null && existingMaterial == null &&
+            identity.privateKeyBundleWrapped.isNotBlank()
+        ) {
+            // Identity regen guard: a row with a wrapped private bundle
+            // exists but cannot be unwrapped/decoded (keystore loss,
+            // corruption). NEVER silently regenerate — that changes the
+            // nodeId and bricks every contact/session. Surface and stop;
+            // regeneration requires the explicit confirmed action.
+            throw IllegalStateException(
+                "Stored identity cannot be unlocked; refusing to silently " +
+                    "regenerate. Use the explicit rotate-keys action to " +
+                    "create a new identity."
+            )
+        }
         if (identity == null || existingMaterial == null) {
             // Fresh install, or legacy identity with no stored secret (the old
             // build discarded private keys, so that identity could never be
@@ -367,15 +443,22 @@ class AetherRepository(
             useTorSocks = settings.torParanoidMode
         )
         startNodeBackgroundServiceIfPermitted()
-        if (!settings.torParanoidMode) {
-            db.peerDao().observeAllPeers().first().forEach { peer -> registerPeerCandidate(peer) }
+        db.peerDao().observeAllPeers().first().forEach { peer ->
+            if (peer.publicBundle.isNotBlank()) knownBundles[peer.nodeId] = peer.publicBundle
+            if (!settings.torParanoidMode) registerPeerCandidate(peer)
         }
         delay(250)
         val boundPort = p2pEngine.telemetry.value.listenPort
         if (settings.preloadTorDaemon || settings.torParanoidMode) {
-            torManager.preloadAndStart(boundPort)
+            runCatching { torManager.preloadAndStart(boundPort) }
+                .onFailure {
+                    _bootstrapError.value = "Tor preload failed: ${it.message}"
+                }
         }
-        retryOutbox(force = true)
+        runCatching { retryOutbox(force = true) }
+            .onFailure {
+                _bootstrapError.value = "Outbox retry failed: ${it.message}"
+            }
     }
 
     private suspend fun ensureSavedMessagesChat(identity: LocalIdentityEntity) {
@@ -405,14 +488,22 @@ class AetherRepository(
     }
 
     private fun registerPeerCandidate(peer: PeerEntity) {
+        if (peer.publicBundle.isNotBlank()) knownBundles[peer.nodeId] = peer.publicBundle
+        // Peer row holds ONE ip/port pair. Classify it: a private IP is a
+        // LAN endpoint (port = listen port, valid there); a public IP's
+        // port is only trusted when it is not the bare listen port shape
+        // left by older poisoned rows — EndpointPolicy merge additionally
+        // refuses to downgrade a reachable mapped port.
+        val ip = peer.ipAddress
+        val isLan = EndpointPolicy.isPrivateIp(ip)
         p2pEngine.registerKnownPeer(
             PeerEndpointCandidate(
                 nodeId = peer.nodeId,
                 displayName = peer.displayName,
-                lanIp = peer.ipAddress.takeIf { isPrivateIp(it) },
-                lanPort = peer.port,
-                publicIp = peer.ipAddress.takeIf { it.isNotBlank() && !isPrivateIp(it) && !it.endsWith(".onion") },
-                publicPort = peer.port,
+                lanIp = ip.takeIf { isLan },
+                lanPort = if (isLan) peer.port else 0,
+                publicIp = ip.takeIf { EndpointPolicy.isUsablePublicIp(it) },
+                publicPort = if (EndpointPolicy.isUsablePublicIp(ip)) peer.port else 0,
                 onionAddress = peer.onionAddress.takeIf { it.endsWith(".onion") },
                 publicKeyHex = peer.publicBundle,
                 verified = peer.publicBundle.isNotBlank()
@@ -420,9 +511,7 @@ class AetherRepository(
         )
     }
 
-    private fun isPrivateIp(ip: String): Boolean =
-        ip.startsWith("10.") || ip.startsWith("192.168.") || ip.startsWith("127.") ||
-            (ip.startsWith("172.") && (ip.split(".").getOrNull(1)?.toIntOrNull() ?: 0) in 16..31)
+    private fun isPrivateIp(ip: String): Boolean = EndpointPolicy.isPrivateIp(ip)
 
     private fun observeTorAndSettingsSync() {
         scope.launch {
@@ -535,10 +624,11 @@ class AetherRepository(
         queueOnFailure: Boolean = true
     ): Boolean {
         val keys = PeerPublicKeys.decode(peer.publicBundle)
-        if (keys == null && !queueOnFailure) return false
         if (keys == null) {
-            // No verified keys yet (added by IP/nodeId only): queue plaintext
-            // payload locally, encrypt once HELLO/contact gives us the bundle.
+            if (!queueOnFailure) return false
+            // No verified keys yet (added by IP/nodeId only): queue
+            // plaintext payload locally, encrypt once HELLO/contact
+            // gives us the bundle. Never silently drop.
             db.outboxDao().upsert(
                 OutboxEntity(
                     outboxId = UUID.randomUUID().toString(),
@@ -549,19 +639,84 @@ class AetherRepository(
                     nextRetryAt = System.currentTimeMillis() + 15_000
                 )
             )
+            setQueuedReason(peer.nodeId, "NO_KEYS")
             return false
         }
-        val envelope = encryptSecureEnvelope(peer, payload) ?: return false
+        if (sessionManager == null) {
+            // Session manager not ready (bootstrap pending/failed): queue
+            // instead of dropping on the floor.
+            if (!queueOnFailure) return false
+            db.outboxDao().upsert(
+                OutboxEntity(
+                    outboxId = UUID.randomUUID().toString(),
+                    peerNodeId = peer.nodeId,
+                    frameType = "SECURE_PENDING",
+                    payload = payload.toString(),
+                    messageId = messageId,
+                    nextRetryAt = System.currentTimeMillis() + 15_000
+                )
+            )
+            setQueuedReason(peer.nodeId, "SESSION")
+            return false
+        }
+        val envelope = runCatching { encryptSecureEnvelope(peer, payload) }.getOrNull()
+        if (envelope == null) {
+            if (!queueOnFailure) return false
+            db.outboxDao().upsert(
+                OutboxEntity(
+                    outboxId = UUID.randomUUID().toString(),
+                    peerNodeId = peer.nodeId,
+                    frameType = "SECURE_PENDING",
+                    payload = payload.toString(),
+                    messageId = messageId,
+                    nextRetryAt = System.currentTimeMillis() + 15_000
+                )
+            )
+            setQueuedReason(peer.nodeId, "SESSION")
+            if (messageId != null) {
+                p2pEngine.recordSendDiagnostic(
+                    "encrypt failed peer=${peer.nodeId.take(8)} message queued SECURE_PENDING"
+                )
+            }
+            return false
+        }
         return deliverEnvelope(peer, envelope, messageId, queueOnFailure = queueOnFailure)
     }
 
+    /**
+     * Queue-first delivery: the envelope is persisted in the outbox
+     * BEFORE the first attempt and deleted on transport ACK, so process
+     * death mid-send cannot lose a message. [existingOutboxId] is set on
+     * retries (the row already exists).
+     */
     private suspend fun deliverEnvelope(
         peer: PeerEntity,
         envelope: String,
         messageId: String?,
-        queueOnFailure: Boolean
+        queueOnFailure: Boolean,
+        existingOutboxId: String? = null
     ): Boolean {
-        val frame = p2pEngine.signFrame("SECURE", envelope.toByteArray(Charsets.UTF_8)) ?: return false
+        var outboxId = existingOutboxId
+        if (queueOnFailure && outboxId == null) {
+            outboxId = UUID.randomUUID().toString()
+            db.outboxDao().upsert(
+                OutboxEntity(
+                    outboxId = outboxId,
+                    peerNodeId = peer.nodeId,
+                    frameType = "SECURE",
+                    payload = envelope,
+                    messageId = messageId,
+                    nextRetryAt = System.currentTimeMillis() + 20_000
+                )
+            )
+        }
+        val frame = p2pEngine.signFrame("SECURE", envelope.toByteArray(Charsets.UTF_8))
+        if (frame == null) {
+            // Signing unavailable (identity not loaded): keep the queued
+            // row (queue-first) or surface failure; never drop silently.
+            setQueuedReason(peer.nodeId, "SESSION")
+            return false
+        }
         val settings = settingsRepository.settingsFlow.first()
         val host = if (settings.torParanoidMode) peer.onionAddress else peer.ipAddress
         val rtt = p2pEngine.sendToPeerBestEffort(
@@ -573,22 +728,20 @@ class AetherRepository(
             torParanoidMode = settings.torParanoidMode
         )
         if (rtt != null) {
+            if (outboxId != null) db.outboxDao().delete(outboxId)
+            setQueuedReason(peer.nodeId, null)
             markPeerOnline(peer.nodeId, rtt)
             if (messageId != null) db.messageDao().updateDeliveryStatus(messageId, "SENT")
             return true
         }
-        if (queueOnFailure) {
-            db.outboxDao().upsert(
-                OutboxEntity(
-                    outboxId = UUID.randomUUID().toString(),
-                    peerNodeId = peer.nodeId,
-                    frameType = "SECURE",
-                    payload = envelope,
-                    messageId = messageId,
-                    nextRetryAt = System.currentTimeMillis() + 20_000
-                )
-            )
+        val reason = if (peer.isOnline ||
+            PresencePolicy.isOnline(peer.lastSeenAt, System.currentTimeMillis())
+        ) {
+            "NO_ROUTE"
+        } else {
+            "OFFLINE"
         }
+        setQueuedReason(peer.nodeId, reason)
         return false
     }
 
@@ -599,51 +752,135 @@ class AetherRepository(
         )
     }
 
-    private suspend fun retryOutbox(force: Boolean = false) {
-        val now = System.currentTimeMillis()
-        val due = if (force) db.outboxDao().getAll() else db.outboxDao().getDue(now)
-        for (entry in due) {
-            val peer = db.peerDao().getPeer(entry.peerNodeId)
-            if (peer == null) {
-                db.outboxDao().delete(entry.outboxId)
-                continue
-            }
-            val delivered = when (entry.frameType) {
-                "SECURE" -> deliverEnvelope(peer, entry.payload, entry.messageId, queueOnFailure = false)
-                "SECURE_PENDING" -> {
-                    val payload = runCatching { JSONObject(entry.payload) }.getOrNull()
-                    if (payload == null || PeerPublicKeys.decode(peer.publicBundle) == null) false
-                    else {
-                        db.outboxDao().delete(entry.outboxId)
-                        sendSecurePayload(peer, payload, entry.messageId)
-                    }
-                }
-                "CONTACT_REQ", "CONTACT_ACCEPT", "CONTACT_DECLINE" -> {
-                    val frame = p2pEngine.signFrame(entry.frameType, entry.payload.toByteArray(Charsets.UTF_8))
-                    if (frame == null) false else {
-                        val settings = settingsRepository.settingsFlow.first()
-                        val host = if (settings.torParanoidMode) peer.onionAddress else peer.ipAddress
-                        p2pEngine.sendToPeerBestEffort(
-                            peer.nodeId, host, peer.port, frame,
-                            settings.torSocksBridge, settings.torParanoidMode
-                        ) != null
-                    }
-                }
-                else -> true
-            }
-            if (delivered) {
-                db.outboxDao().delete(entry.outboxId)
-            } else {
-                val attempts = entry.attempts + 1
-                val backoff = minOf(300_000L, 20_000L * (1L shl minOf(attempts, 4)))
-                db.outboxDao().upsert(
-                    entry.copy(attempts = attempts, nextRetryAt = now + backoff)
+    /**
+     * Serialized outbox retry. One pass at a time (tryLock: overlapping
+     * triggers coalesce), per-peer parallelism inside the pass with a
+     * per-peer in-flight guard, first-failure skips the rest of that
+     * peer's queue (ordering + no timeout multiplication), backoff
+     * honored except for the explicitly forced peer, FAILED entries
+     * parked until a force for their peer.
+     */
+    private suspend fun retryOutbox(
+        force: Boolean = false,
+        forcePeerNodeId: String? = null
+    ) {
+        if (!outboxMutex.tryLock()) return
+        try {
+            val now = System.currentTimeMillis()
+            val all = db.outboxDao().getAll()
+            val due = all.filter { entry ->
+                OutboxPolicy.isDue(
+                    peerNodeId = entry.peerNodeId,
+                    attempts = entry.attempts,
+                    nextRetryAt = entry.nextRetryAt,
+                    nowMs = now,
+                    forceAll = force,
+                    forcePeerNodeId = forcePeerNodeId
                 )
-                if (attempts >= 40 && entry.messageId != null) {
-                    db.messageDao().updateDeliveryStatus(entry.messageId, "FAILED")
+            }
+            if (due.isEmpty()) return
+            coroutineScope {
+                due.groupBy { it.peerNodeId }.map { (peerNodeId, entries) ->
+                    async {
+                        if (!outboxInFlightPeers.add(peerNodeId)) return@async
+                        try {
+                            for (entry in entries) {
+                                val delivered = retryOutboxEntry(entry)
+                                if (!delivered) break // first-failure skip
+                            }
+                        } finally {
+                            outboxInFlightPeers.remove(peerNodeId)
+                        }
+                    }
+                }.forEach { it.await() }
+            }
+        } finally {
+            outboxMutex.unlock()
+        }
+    }
+
+    private suspend fun retryOutboxEntry(entry: OutboxEntity): Boolean {
+        val peer = db.peerDao().getPeer(entry.peerNodeId)
+        if (peer == null) {
+            db.outboxDao().delete(entry.outboxId)
+            return true
+        }
+        val delivered = when (entry.frameType) {
+            "SECURE" -> deliverEnvelope(
+                peer, entry.payload, entry.messageId,
+                queueOnFailure = true, existingOutboxId = entry.outboxId
+            )
+            "SECURE_PENDING" -> {
+                val payload = runCatching { JSONObject(entry.payload) }.getOrNull()
+                if (payload == null) {
+                    db.outboxDao().delete(entry.outboxId)
+                    true
+                } else if (PeerPublicKeys.decode(peer.publicBundle) == null ||
+                    sessionManager == null
+                ) {
+                    setQueuedReason(
+                        peer.nodeId,
+                        if (sessionManager == null) "SESSION" else "NO_KEYS"
+                    )
+                    false
+                } else {
+                    db.outboxDao().delete(entry.outboxId)
+                    sendSecurePayload(peer, payload, entry.messageId)
                 }
+            }
+            "CONTACT_REQ", "CONTACT_ACCEPT", "CONTACT_DECLINE" -> {
+                val frame = p2pEngine.signFrame(
+                    entry.frameType, entry.payload.toByteArray(Charsets.UTF_8)
+                )
+                if (frame == null) false else {
+                    val settings = settingsRepository.settingsFlow.first()
+                    val host = if (settings.torParanoidMode) peer.onionAddress else peer.ipAddress
+                    p2pEngine.sendToPeerBestEffort(
+                        peer.nodeId, host, peer.port, frame,
+                        settings.torSocksBridge, settings.torParanoidMode
+                    ) != null
+                }
+            }
+            "CALL_SIGNAL" -> {
+                // Short-TTL call signaling: drop once expired instead of
+                // delivering a stale OFFER/ICE minutes later.
+                if (System.currentTimeMillis() - entry.createdAt > CALL_SIGNAL_TTL_MS) {
+                    db.outboxDao().delete(entry.outboxId)
+                    true
+                } else {
+                    deliverEnvelope(
+                        peer, entry.payload, null,
+                        queueOnFailure = true, existingOutboxId = entry.outboxId
+                    )
+                }
+            }
+            else -> true
+        }
+        if (delivered) {
+            db.outboxDao().delete(entry.outboxId)
+            if (db.outboxDao().getForPeer(entry.peerNodeId).isEmpty()) {
+                setQueuedReason(entry.peerNodeId, null)
+            }
+        } else if (db.outboxDao().getForPeer(entry.peerNodeId)
+                .any { it.outboxId == entry.outboxId }
+        ) {
+            // Only reschedule rows that still exist: SECURE_PENDING
+            // conversion deletes its row and queues a SECURE row instead;
+            // resurrecting it would duplicate (and re-encrypt) the payload.
+            val attempts = entry.attempts + 1
+            db.outboxDao().upsert(
+                entry.copy(
+                    attempts = attempts,
+                    nextRetryAt = System.currentTimeMillis() +
+                        OutboxPolicy.backoffMs(attempts)
+                )
+            )
+            if (OutboxPolicy.isParked(attempts) && entry.messageId != null) {
+                db.messageDao().updateDeliveryStatus(entry.messageId, "FAILED")
+                setQueuedReason(entry.peerNodeId, "NO_ROUTE")
             }
         }
+        return delivered
     }
 
     private suspend fun sendReadReceipts(chatId: String) {
@@ -675,29 +912,86 @@ class AetherRepository(
     private suspend fun handleEvent(event: IncomingP2pEvent) {
         when (event) {
             is IncomingP2pEvent.PeerDiscovered -> {
+                if (event.publicBundle.isNotBlank()) {
+                    knownBundles[event.nodeId] = event.publicBundle
+                }
                 val existing = db.peerDao().getPeer(event.nodeId)
                 if (existing != null) {
-                    // Never overwrite a known peer's keys from discovery.
-                    val updated = existing.copy(
-                        displayName = if (existing.displayName.isBlank()) event.displayName else existing.displayName,
-                        ipAddress = event.ipAddress,
-                        port = event.port,
-                        onionAddress = event.onionAddress.takeIf { it.endsWith(".onion") } ?: existing.onionAddress,
-                        publicBundle = existing.publicBundle.ifBlank { event.publicBundle },
-                        isOnline = true,
-                        lastSeenAt = System.currentTimeMillis()
-                    )
+                    // Endpoint integrity: the peer row's ip/port pair is
+                    // only ever the authenticated source endpoint (remote
+                    // IP + remote/NAT-mapped port for public, LAN IP +
+                    // listen port for LAN). The advertised listen port is
+                    // NEVER written against a public IP — that was the
+                    // root cause of queued-forever messages.
+                    val rowIp = event.ipAddress
+                    val rowPort = if (event.isLan && event.listenPort > 0) {
+                        event.listenPort
+                    } else {
+                        event.port
+                    }
+                    val endpointChanged = existing.ipAddress != rowIp ||
+                        existing.port != rowPort
                     val wasOffline = !PresencePolicy.isOnline(
                         existing.lastSeenAt, System.currentTimeMillis()
                     )
-                    val endpointChanged = existing.ipAddress != updated.ipAddress ||
-                        existing.port != updated.port
-                    db.peerDao().upsertPeer(updated)
-                    registerPeerCandidate(updated)
-                    // Presence heartbeats arrive every ~45s; only a peer
-                    // coming back online or moving endpoint is worth an
-                    // immediate outbox retry.
-                    if (wasOffline || endpointChanged) retryOutbox(force = true)
+                    val now = System.currentTimeMillis()
+                    val lastWrite = lastDiscoveryWriteMs[event.nodeId] ?: 0L
+                    // Throttle heartbeat DB writes: presence sightings
+                    // arrive every ~20-45s per peer; only material
+                    // changes (or a 30s refresh) hit the DB.
+                    if (endpointChanged || wasOffline || !existing.isOnline ||
+                        now - lastWrite >= 30_000L
+                    ) {
+                        lastDiscoveryWriteMs[event.nodeId] = now
+                        val updated = existing.copy(
+                            displayName = if (existing.displayName.isBlank()) {
+                                event.displayName
+                            } else {
+                                existing.displayName
+                            },
+                            ipAddress = rowIp,
+                            port = rowPort,
+                            onionAddress = event.onionAddress
+                                .takeIf { it.endsWith(".onion") }
+                                ?: existing.onionAddress,
+                            publicBundle = existing.publicBundle
+                                .ifBlank { event.publicBundle },
+                            isOnline = true,
+                            lastSeenAt = now
+                        )
+                        db.peerDao().upsertPeer(updated)
+                        registerPeerCandidate(updated)
+                    }
+                    // Retry work is LAUNCHED, never inline in the event
+                    // collector (a slow outbox pass previously blocked
+                    // every subsequent event, including call signaling).
+                    scope.launch {
+                        // Stale outgoing contact request: re-send on
+                        // sighting so a request lost to the old endpoint
+                        // bug (or an offline peer) goes out now.
+                        val req = db.contactRequestDao().getRequestByPeer(event.nodeId)
+                        if (req != null &&
+                            req.direction == ContactRequestDirection.OUTGOING &&
+                            req.status == ContactRequestStatus.PENDING &&
+                            now - req.updatedAt > 60_000L
+                        ) {
+                            val peer = db.peerDao().getPeer(event.nodeId)
+                            if (peer != null) {
+                                db.contactRequestDao().upsertRequest(
+                                    req.copy(updatedAt = now)
+                                )
+                                sendContactFrame(peer, "CONTACT_REQ", req.requestId)
+                            }
+                        }
+                        // Force-flush this peer's outbox on sighting if
+                        // anything is queued for them (backoff honored
+                        // for every other peer).
+                        if (wasOffline || endpointChanged ||
+                            db.outboxDao().getForPeer(event.nodeId).isNotEmpty()
+                        ) {
+                            retryOutbox(forcePeerNodeId = event.nodeId)
+                        }
+                    }
                 }
             }
             is IncomingP2pEvent.ContactRequestReceived -> {
@@ -743,14 +1037,14 @@ class AetherRepository(
                     event.onionAddress, event.publicBundle
                 )
                 ensureDirectChat(peer)
-                retryOutbox(force = true)
+                scope.launch { retryOutbox(forcePeerNodeId = event.peerNodeId) }
             }
             is IncomingP2pEvent.ContactRequestDeclined -> {
                 db.contactRequestDao().updateStatusForPeer(
                     event.peerNodeId, ContactRequestStatus.DECLINED, System.currentTimeMillis()
                 )
             }
-            is IncomingP2pEvent.SecureFrameReceived -> handleSecureFrame(event)
+            is IncomingP2pEvent.SecureFrameReceived -> { handleSecureFrame(event) }
             is IncomingP2pEvent.MeshPacketReceived -> {
                 AetherMeshVpnService.onInboundSealedPacket(event.senderNodeId, event.sealedBytes)
             }
@@ -766,12 +1060,22 @@ class AetherRepository(
         publicBundle: String
     ): PeerEntity {
         val existing = db.peerDao().getPeer(nodeId)
+        if (publicBundle.isNotBlank()) knownBundles[nodeId] = publicBundle
+        // Never downgrade a known public endpoint to publicIp:listenPort.
+        val poisonedPair = EndpointPolicy.isUsablePublicIp(ipAddress) &&
+            port == EndpointPolicy.LISTEN_PORT &&
+            existing != null && existing.ipAddress == ipAddress &&
+            existing.port > 0 && existing.port != EndpointPolicy.LISTEN_PORT
         val peer = PeerEntity(
             nodeId = nodeId,
             displayName = displayName.ifBlank { existing?.displayName ?: "Peer ${nodeId.take(6)}" },
             onionAddress = onionAddress.takeIf { it.endsWith(".onion") } ?: existing?.onionAddress ?: "",
             ipAddress = ipAddress.ifBlank { existing?.ipAddress ?: "" },
-            port = if (port > 0) port else existing?.port ?: 42420,
+            port = when {
+                poisonedPair -> existing!!.port
+                port > 0 -> port
+                else -> existing?.port ?: 42420
+            },
             meshVirtualIp = MeshAddressing.virtualIpForNode(nodeId),
             publicKeyHex = PeerPublicKeys.decode(publicBundle)?.ed25519Public?.toHex()
                 ?: existing?.publicKeyHex ?: "",
@@ -824,18 +1128,55 @@ class AetherRepository(
         return chat
     }
 
-    private suspend fun handleSecureFrame(event: IncomingP2pEvent.SecureFrameReceived) {
-        val keys = PeerPublicKeys.decode(event.senderPublicBundle) ?: return
-        if (IdentityCrypto.nodeIdFor(keys.ed25519Public) != event.senderNodeId) return
+    /**
+     * Returns true only when the envelope decrypted and was handled;
+     * the engine ACKs after decrypt and NACKs on false (dedup marked
+     * only on success, so retries stay possible).
+     */
+    private suspend fun handleSecureFrame(event: IncomingP2pEvent.SecureFrameReceived): Boolean {
+        val keys = PeerPublicKeys.decode(event.senderPublicBundle) ?: return false
+        if (IdentityCrypto.nodeIdFor(keys.ed25519Public) != event.senderNodeId) return false
         val peer = db.peerDao().getPeer(event.senderNodeId)
         // Only accept secure payloads from known contacts (or a pending
         // outgoing request we initiated). Unknown senders must go through
         // the contact-request flow first.
         val known = peer != null ||
             db.contactRequestDao().getRequestByPeer(event.senderNodeId) != null
-        if (!known) return
+        if (!known) {
+            // Unknown sender: do not ACK-and-drop silently. The frame is
+            // authenticated and carries a verified bundle, so create a
+            // pending contact request for the user to accept; NACK so
+            // the sender keeps the message queued until then.
+            val now = System.currentTimeMillis()
+            val isLan = EndpointPolicy.isPrivateIp(event.remoteIp)
+            db.contactRequestDao().upsertRequest(
+                ContactRequestEntity(
+                    requestId = "secure-${event.senderNodeId.take(24)}",
+                    peerNodeId = event.senderNodeId,
+                    displayName = "Peer ${event.senderNodeId.take(6)}",
+                    bio = "",
+                    ipAddress = event.remoteIp,
+                    port = event.remotePort,
+                    publicIp = if (isLan) null else event.remoteIp,
+                    publicPort = if (isLan) 0 else event.remotePort,
+                    onionAddress = "",
+                    publicKeyHex = "",
+                    publicBundle = event.senderPublicBundle,
+                    direction = ContactRequestDirection.INCOMING,
+                    status = ContactRequestStatus.PENDING,
+                    createdAt = now,
+                    updatedAt = now
+                )
+            )
+            knownBundles[event.senderNodeId] = event.senderPublicBundle
+            CallNotificationManager.showContactRequestNotification(
+                context, "secure-${event.senderNodeId.take(24)}",
+                event.senderNodeId, "Peer ${event.senderNodeId.take(6)}", ""
+            )
+            return false
+        }
         if (peer != null && peer.publicBundle.isNotBlank() && peer.publicBundle != event.senderPublicBundle) {
-            return // key mismatch for known contact: drop, never overwrite
+            return false // key mismatch for known contact: NACK, never overwrite
         }
         var reinitiateSession = false
         val plaintext: ByteArray? = sessionMutex.withLock {
@@ -884,19 +1225,22 @@ class AetherRepository(
                 }
             }
         }
-        if (plaintext == null) return
-        val payload = runCatching { JSONObject(String(plaintext, Charsets.UTF_8)) }.getOrNull() ?: return
+        if (plaintext == null) return false
+        val payload = runCatching { JSONObject(String(plaintext, Charsets.UTF_8)) }.getOrNull()
+            ?: return false
         val senderPeer = peer ?: upsertPeerFromContact(
             event.senderNodeId, "Peer ${event.senderNodeId.take(6)}",
             event.remoteIp, event.remotePort, "", event.senderPublicBundle
         )
         if (peer != null) {
+            // Authenticated source endpoint (remote IP + remote port as a
+            // pair, LAN or public) is the freshest known route.
             db.peerDao().upsertPeer(
                 peer.copy(
                     isOnline = true,
                     lastSeenAt = System.currentTimeMillis(),
-                    ipAddress = if (isPrivateIp(event.remoteIp)) peer.ipAddress else event.remoteIp,
-                    port = if (isPrivateIp(event.remoteIp)) peer.port else event.remotePort
+                    ipAddress = event.remoteIp,
+                    port = event.remotePort
                 )
             )
         }
@@ -929,6 +1273,7 @@ class AetherRepository(
             "group_invite" -> handleGroupInvite(senderPeer, payload)
             "call" -> handleCallPayload(senderPeer, payload)
         }
+        return true
     }
 
     private fun mergeReaction(existing: String, emoji: String): String {
@@ -1032,11 +1377,17 @@ class AetherRepository(
     private suspend fun handleIncomingMessage(sender: PeerEntity, payload: JSONObject) {
         val messageId = payload.optString("messageId").takeIf { it.isNotBlank() } ?: return
         if (db.messageDao().getMessage(messageId) != null) {
-            // Duplicate (retry after lost ACK): re-send delivery receipt.
-            sendSecurePayload(
-                sender,
-                JSONObject().put("kind", "receipt").put("messageId", messageId).put("status", "DELIVERED")
-            )
+            // Duplicate (retry after lost ACK): re-send delivery receipt
+            // async so ACK-after-decrypt is not delayed by the receipt.
+            scope.launch {
+                runCatching {
+                    sendSecurePayload(
+                        sender,
+                        JSONObject().put("kind", "receipt")
+                            .put("messageId", messageId).put("status", "DELIVERED")
+                    )
+                }
+            }
             return
         }
         val groupChatId = payload.optString("groupChatId").takeIf { it.isNotBlank() }
@@ -1122,11 +1473,16 @@ class AetherRepository(
                 context, chat.chatId, sender.displayName, previewFor(message)
             )
         }
-        // End-to-end delivery receipt.
-        sendSecurePayload(
-            sender,
-            JSONObject().put("kind", "receipt").put("messageId", messageId).put("status", "DELIVERED")
-        )
+        // End-to-end delivery receipt (async: ACK-after-decrypt first).
+        scope.launch {
+            runCatching {
+                sendSecurePayload(
+                    sender,
+                    JSONObject().put("kind", "receipt")
+                        .put("messageId", messageId).put("status", "DELIVERED")
+                )
+            }
+        }
         // Large media: pull pieces from sender with per-piece hash verification.
         val cid = payload.optString("cid").takeIf { it.isNotBlank() }
         if (isMedia && attachmentUri == null && cid != null) {
@@ -1232,16 +1588,79 @@ class AetherRepository(
             parsed.nodeId, parsed.displayName, host, port,
             parsed.onionAddress, parsed.publicKeyHex
         )
+        // Register BOTH LAN and public candidates from the QR (the row
+        // holds only one pair; same-WiFi peers must be reachable by LAN
+        // even when the row carries the public endpoint, and vice versa).
+        if (!torParanoidActive) {
+            val lanIp = parsed.ipAddress?.takeIf { EndpointPolicy.isPrivateIp(it) }
+            val publicIp = parsed.publicIp?.takeIf { EndpointPolicy.isUsablePublicIp(it) }
+                ?: parsed.ipAddress?.takeIf { EndpointPolicy.isUsablePublicIp(it) }
+            p2pEngine.registerKnownPeer(
+                PeerEndpointCandidate(
+                    nodeId = parsed.nodeId,
+                    displayName = parsed.displayName,
+                    lanIp = lanIp,
+                    lanPort = if (lanIp != null) parsed.port else 0,
+                    publicIp = publicIp,
+                    publicPort = when {
+                        publicIp == null -> 0
+                        parsed.publicPort > 0 -> parsed.publicPort
+                        publicIp == parsed.ipAddress -> parsed.port
+                        else -> 0
+                    },
+                    onionAddress = parsed.onionAddress.takeIf { it.endsWith(".onion") },
+                    publicKeyHex = parsed.publicKeyHex,
+                    verified = true
+                )
+            )
+        }
         val chat = ensureDirectChat(peer)
+        // Outgoing contact-request row so sightings can re-send a stale
+        // request and the UI can show it pending (QR path previously
+        // created no row, so a lost CONTACT_REQ was never retried).
+        val requestId = UUID.randomUUID().toString()
+        val now = System.currentTimeMillis()
+        val existingReq = db.contactRequestDao().getRequestByPeer(parsed.nodeId)
+        if (existingReq == null ||
+            existingReq.status != ContactRequestStatus.ACCEPTED
+        ) {
+            db.contactRequestDao().upsertRequest(
+                ContactRequestEntity(
+                    requestId = existingReq?.requestId ?: requestId,
+                    peerNodeId = parsed.nodeId,
+                    displayName = parsed.displayName,
+                    ipAddress = peer.ipAddress,
+                    port = peer.port,
+                    publicIp = parsed.publicIp,
+                    publicPort = parsed.publicPort,
+                    onionAddress = parsed.onionAddress,
+                    publicKeyHex = "",
+                    publicBundle = parsed.publicKeyHex,
+                    direction = ContactRequestDirection.OUTGOING,
+                    status = ContactRequestStatus.PENDING,
+                    createdAt = existingReq?.createdAt ?: now,
+                    updatedAt = now
+                )
+            )
+        }
         // Introduce ourselves so the peer can reply / accept.
         scope.launch {
-            sendContactFrame(peer, "CONTACT_REQ", UUID.randomUUID().toString())
+            sendContactFrame(peer, "CONTACT_REQ", existingReq?.requestId ?: requestId)
         }
         return chat.chatId
     }
 
-    private suspend fun sendContactFrame(peer: PeerEntity, type: String, requestId: String): Boolean {
-        val me = db.identityDao().getIdentity() ?: return false
+    /**
+     * Queue-first contact frame: persisted before the attempt, deleted
+     * on ACK. Returns null on ACK, or the real failure reason.
+     */
+    private suspend fun sendContactFrameWithReason(
+        peer: PeerEntity,
+        type: String,
+        requestId: String
+    ): String? {
+        val me = db.identityDao().getIdentity()
+            ?: return "identity not loaded yet"
         val payload = JSONObject()
             .put("requestId", requestId)
             .put("name", me.displayName)
@@ -1250,7 +1669,18 @@ class AetherRepository(
             .put("onion", me.onionAddress)
             .put("bundle", me.publicBundle)
             .toString()
-        val frame = p2pEngine.signFrame(type, payload.toByteArray(Charsets.UTF_8)) ?: return false
+        val outboxId = UUID.randomUUID().toString()
+        db.outboxDao().upsert(
+            OutboxEntity(
+                outboxId = outboxId,
+                peerNodeId = peer.nodeId,
+                frameType = type,
+                payload = payload,
+                nextRetryAt = System.currentTimeMillis() + 20_000
+            )
+        )
+        val frame = p2pEngine.signFrame(type, payload.toByteArray(Charsets.UTF_8))
+            ?: return "signing unavailable (identity material not loaded); queued"
         val settings = settingsRepository.settingsFlow.first()
         val host = if (settings.torParanoidMode) peer.onionAddress else peer.ipAddress
         val rtt = p2pEngine.sendToPeerBestEffort(
@@ -1258,20 +1688,26 @@ class AetherRepository(
             settings.torSocksBridge, settings.torParanoidMode
         )
         if (rtt == null) {
-            db.outboxDao().upsert(
-                OutboxEntity(
-                    outboxId = UUID.randomUUID().toString(),
-                    peerNodeId = peer.nodeId,
-                    frameType = type,
-                    payload = payload,
-                    nextRetryAt = System.currentTimeMillis() + 20_000
-                )
+            val reason = if (peer.isOnline ||
+                PresencePolicy.isOnline(peer.lastSeenAt, System.currentTimeMillis())
+            ) {
+                "peer seen online but no route ACKed (endpoint/NAT); queued for retry"
+            } else {
+                "peer offline / not found on DHT or LAN yet; queued for retry"
+            }
+            setQueuedReason(peer.nodeId, "NO_ROUTE")
+            p2pEngine.recordSendDiagnostic(
+                "contact $type peer=${peer.nodeId.take(8)} queued: $reason"
             )
-            return false
+            return reason
         }
+        db.outboxDao().delete(outboxId)
         markPeerOnline(peer.nodeId, rtt)
-        return true
+        return null
     }
+
+    private suspend fun sendContactFrame(peer: PeerEntity, type: String, requestId: String): Boolean =
+        sendContactFrameWithReason(peer, type, requestId) == null
 
     suspend fun updateIdentityProfile(displayName: String, bio: String) {
         val current = db.identityDao().getIdentity() ?: return
@@ -1280,8 +1716,20 @@ class AetherRepository(
         p2pEngine.updateIdentity(updated)
     }
 
-    suspend fun regenerateIdentity() {
+    /**
+     * Explicit identity regeneration. Refuses (returns false) when a
+     * stored identity with a wrapped private bundle exists and
+     * [confirmed] is false — silent regeneration changes the nodeId and
+     * bricks every contact. On regeneration, ratchet sessions, outbox
+     * and contact requests (all bound to the old identity) are cleared.
+     */
+    suspend fun regenerateIdentity(confirmed: Boolean = false): Boolean {
         val current = db.identityDao().getIdentity()
+        if (current != null && current.privateKeyBundleWrapped.isNotBlank() && !confirmed) {
+            _bootstrapError.value =
+                "Identity regeneration requires explicit confirmation"
+            return false
+        }
         val material = IdentityCrypto.generate()
         val identity = buildIdentityEntity(
             material = material,
@@ -1292,11 +1740,18 @@ class AetherRepository(
             createdAt = System.currentTimeMillis()
         )
         db.identityDao().saveIdentity(identity)
+        db.ratchetSessionDao().deleteAllSessions()
+        db.outboxDao().deleteAll()
+        db.contactRequestDao().deleteAllRequests()
+        decryptTooFarFailures.clear()
+        _queuedReasons.value = emptyMap()
         identityMaterial = material
         sessionManager = SecureSessionManager(material, identity.nodeId)
         p2pEngine.setIdentityMaterial(material)
         p2pEngine.updateIdentity(identity)
         p2pEngine.refreshGlobalNat()
+        _bootstrapError.value = null
+        return true
     }
 
     suspend fun addDirectPeer(name: String, ip: String, port: Int, nodeId: String): String {
@@ -1597,11 +2052,11 @@ class AetherRepository(
                 updatedAt = now
             )
         )
-        val sent = sendContactFrame(peer, "CONTACT_REQ", requestId)
-        return if (sent) {
+        val failureReason = sendContactFrameWithReason(peer, "CONTACT_REQ", requestId)
+        return if (failureReason == null) {
             true to "Contact request sent"
         } else {
-            true to "Contact request queued — will deliver when the peer appears on DHT/LAN/Tor"
+            true to "Contact request queued — $failureReason"
         }
     }
 
@@ -1682,16 +2137,25 @@ class AetherRepository(
                 p2pEngine.globalTransport.resolvePeerViaPublicDht(peerNodeId)
             }.getOrDefault(emptyList())
             val peer = db.peerDao().getPeer(peerNodeId)
-            for (addr in resolved.take(4)) {
-                val ip = addr.address?.hostAddress ?: continue
+            val ranked = EndpointPolicy.rankResolvedEndpoints(
+                resolved.mapNotNull { addr ->
+                    addr.address?.hostAddress?.let { it to addr.port }
+                },
+                p2pEngine.globalTransport.dhtPeers[peerNodeId]
+            )
+            for ((ip, port) in ranked.take(8)) {
+                // DHT endpoints are public pairs only: never pair the
+                // mapped port with a LAN IP (lanIp/lanPort stay empty
+                // unless the resolved IP itself is private).
+                val isLan = EndpointPolicy.isPrivateIp(ip)
                 p2pEngine.registerKnownPeer(
                     PeerEndpointCandidate(
                         nodeId = peerNodeId,
                         displayName = peer?.displayName ?: "Peer ${peerNodeId.take(6)}",
-                        lanIp = null,
-                        lanPort = addr.port,
-                        publicIp = ip,
-                        publicPort = addr.port,
+                        lanIp = if (isLan) ip else null,
+                        lanPort = if (isLan) port else 0,
+                        publicIp = if (isLan) null else ip,
+                        publicPort = if (isLan) 0 else port,
                         onionAddress = peer?.onionAddress,
                         publicKeyHex = peer?.publicBundle ?: "",
                         verified = peer?.publicBundle?.isNotBlank() == true
@@ -1784,17 +2248,45 @@ class AetherRepository(
         // loop re-encrypted per attempt, burning 3 ratchet counters per
         // call signal; offline-call retries could burn >256 counters and
         // permanently brick the session (MAX_SKIP on the receiver).
-        val envelope = encryptSecureEnvelope(peer, payload) ?: return
+        val envelope = runCatching { encryptSecureEnvelope(peer, payload) }.getOrNull()
+        if (envelope == null) {
+            _callSignalingWarning.value =
+                "Signaling not ACKed: session/encrypt error"
+            p2pEngine.recordSendDiagnostic(
+                "call signaling encrypt failed peer=${peerNodeId.take(8)} action=$action"
+            )
+            return
+        }
         var attempt = 0
         while (attempt < CALL_SIGNAL_ATTEMPTS) {
             val freshPeer = db.peerDao().getPeer(peerNodeId) ?: peer
-            if (deliverEnvelope(freshPeer, envelope, messageId = null, queueOnFailure = false)) return
+            if (deliverEnvelope(freshPeer, envelope, messageId = null, queueOnFailure = false)) {
+                _callSignalingWarning.value = null
+                return
+            }
             attempt++
             if (attempt < CALL_SIGNAL_ATTEMPTS) {
                 runCatching { p2pEngine.refreshGlobalNat() }
                 delay(ReconnectPolicy.backoffMs(attempt, peerNodeId.hashCode()))
             }
         }
+        // Short-TTL queue instead of dropping: a sighting/outbox pass
+        // within the TTL can still deliver the OFFER/ICE; after the TTL
+        // the entry is discarded (stale signaling is worse than none).
+        db.outboxDao().upsert(
+            OutboxEntity(
+                outboxId = UUID.randomUUID().toString(),
+                peerNodeId = peerNodeId,
+                frameType = "CALL_SIGNAL",
+                payload = envelope,
+                nextRetryAt = System.currentTimeMillis() + 5_000
+            )
+        )
+        _callSignalingWarning.value =
+            "Signaling not ACKed yet — queued briefly, retrying"
+        p2pEngine.recordSendDiagnostic(
+            "call signaling not ACKed peer=${peerNodeId.take(8)} action=$action; TTL-queued"
+        )
     }
 
     // ---------- chat actions ----------
@@ -1949,6 +2441,7 @@ class AetherRepository(
 
     companion object {
         private const val CALL_SIGNAL_ATTEMPTS = 3
+        private const val CALL_SIGNAL_TTL_MS = 60_000L
         private const val DECRYPT_TOO_FAR_RESET_THRESHOLD = 3
         private const val KEYSTORE_ALIAS = "aethermesh_identity_wrap"
         private const val INLINE_MEDIA_MAX_BYTES = 1_500_000

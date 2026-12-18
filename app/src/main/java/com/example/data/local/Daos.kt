@@ -146,6 +146,9 @@ interface ContactRequestDao {
 
     @Query("DELETE FROM contact_requests WHERE requestId = :requestId")
     suspend fun deleteRequest(requestId: String)
+
+    @Query("DELETE FROM contact_requests")
+    suspend fun deleteAllRequests()
 }
 
 @Dao
@@ -164,6 +167,9 @@ interface RatchetSessionDao {
 
     @Query("DELETE FROM ratchet_sessions WHERE peerNodeId = :peerNodeId")
     suspend fun deleteSession(peerNodeId: String)
+
+    @Query("DELETE FROM ratchet_sessions")
+    suspend fun deleteAllSessions()
 }
 
 
@@ -183,6 +189,12 @@ interface OutboxDao {
 
     @Query("DELETE FROM outbox WHERE messageId = :messageId")
     suspend fun deleteForMessage(messageId: String)
+
+    @Query("SELECT * FROM outbox WHERE peerNodeId = :peerNodeId ORDER BY createdAt ASC")
+    suspend fun getForPeer(peerNodeId: String): List<OutboxEntity>
+
+    @Query("DELETE FROM outbox")
+    suspend fun deleteAll()
 }
 
 @Dao

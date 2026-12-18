@@ -71,7 +71,9 @@ data class CallOverlayUiState(
     val callId: String = "",
     val connectionState: String = "",
     /** ICE diagnostics line (candidate types / selected pair), for support. */
-    val iceDiagnostics: String = ""
+    val iceDiagnostics: String = "",
+    /** "Signaling not ACKed" warning while OFFER/ICE is TTL-queued. */
+    val signalingWarning: String = ""
 )
 
 data class VlcPlaybackRequest(
@@ -243,6 +245,9 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     val vpnState: StateFlow<MeshVpnState> = AetherMeshVpnService.vpnState
     val mediaSession: StateFlow<ActiveMediaSessionState> = AetherMediaService.sessionState
     val incomingCall: StateFlow<IncomingCallInvite?> = repo.incomingCall
+    /** peerNodeId -> queued reason code for chat UI. */
+    val queuedReasons: StateFlow<Map<String, String>> = repo.queuedReasons
+    val bootstrapError: StateFlow<String?> = repo.bootstrapError
     val torrentStatus: StateFlow<TorrentStreamStatus> = torrentServer.status
 
     private val _selectedFolder = MutableStateFlow(ChatFolder.ALL)
@@ -398,6 +403,20 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
                 endCallInternal(sendSignal = true, logContent = null)
             } else {
                 repo.clearIncomingCallState()
+            }
+        }
+        viewModelScope.launch {
+            repo.callSignalingWarning.collect { warning ->
+                val current = _callOverlay.value
+                if (current.isActive) {
+                    _callOverlay.value = current.copy(signalingWarning = warning ?: "")
+                }
+                if (!warning.isNullOrBlank()) _snackbarEvents.tryEmit(warning)
+            }
+        }
+        viewModelScope.launch {
+            repo.bootstrapError.collect { error ->
+                if (!error.isNullOrBlank()) _snackbarEvents.tryEmit(error)
             }
         }
         viewModelScope.launch(callExceptionHandler) {
@@ -767,9 +786,17 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun rotateQuantumKeys() {
+        // Explicit user action = confirmed regeneration (guard in repo
+        // refuses unconfirmed regeneration over a stored identity).
         viewModelScope.launch {
-            repo.regenerateIdentity()
-            _snackbarEvents.tryEmit("New identity generated — contacts must re-add you with the new QR")
+            val done = repo.regenerateIdentity(confirmed = true)
+            _snackbarEvents.tryEmit(
+                if (done) {
+                    "New identity generated — contacts must re-add you with the new QR"
+                } else {
+                    "Identity regeneration refused: confirmation required"
+                }
+            )
         }
     }
 

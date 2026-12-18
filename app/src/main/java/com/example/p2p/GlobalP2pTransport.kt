@@ -64,7 +64,15 @@ data class PeerEndpointCandidate(
     val verified: Boolean = false,
     /** True once a PUNCH/PUNCH_ACK from this peer proves the endpoint answers. */
     val reachable: Boolean = false,
-    val lastPunchAckMs: Long = 0L
+    val lastPunchAckMs: Long = 0L,
+    /**
+     * Source endpoint of the last authenticated (signed) frame from this
+     * peer — the single most trusted route: it is where the peer's live
+     * socket actually was. Tried first for messages and signaling.
+     */
+    val lastAuthenticatedIp: String? = null,
+    val lastAuthenticatedPort: Int = 0,
+    val lastAuthenticatedMs: Long = 0L
 )
 
 /** Parsed RFC 5389 Binding response mapped endpoint (pure, unit-testable). */
@@ -143,6 +151,16 @@ class GlobalP2pTransport {
 
     private val pendingStunTx = ConcurrentHashMap<String, PendingStun>()
     private val stunProbeInFlight = AtomicBoolean(false)
+    @Volatile private var stunProbeGeneration: Long = 0L
+
+    /** Cancel any in-flight STUN probe and allow a fresh one immediately;
+     *  the abandoned probe's finally-block cannot clear the new probe's
+     *  in-flight flag (generation check). */
+    fun cancelStunProbe() {
+        stunProbeGeneration++
+        pendingStunTx.clear()
+        stunProbeInFlight.set(false)
+    }
     val dhtPeers = ConcurrentHashMap<String, PeerEndpointCandidate>()
 
     // Hole-punch burst bookkeeping: endpoint key "ip:port" -> running burst,
@@ -401,7 +419,7 @@ class GlobalP2pTransport {
             // gates replies. Outstanding STUN probes are abandoned.
             punchBurstJobs.values.forEach { it.cancel() }
             punchBurstJobs.clear()
-            pendingStunTx.clear()
+            cancelStunProbe()
             _info.update {
                 it.copy(
                     activeHolePunches = 0,
@@ -431,7 +449,7 @@ class GlobalP2pTransport {
     fun onNetworkChanged() {
         lastPunchBurstAtMs.clear()
         lastPunchAckAtMs.clear()
-        pendingStunTx.clear()
+        cancelStunProbe()
         _info.update {
             it.copy(
                 publicIp = null,
@@ -490,43 +508,13 @@ class GlobalP2pTransport {
     }
 
     fun registerPeerCandidate(candidate: PeerEndpointCandidate) {
-        val existing = dhtPeers[candidate.nodeId]
-        val merged = if (existing == null) {
-            candidate
-        } else {
-            // An unverified hint must not overwrite identity material of a
-            // verified contact; endpoint fields still merge so a peer whose
-            // IP changed can be re-punched (the frame layer authenticates).
-            val protectIdentity = existing.verified && !candidate.verified
-            existing.copy(
-                displayName = if (protectIdentity) {
-                    existing.displayName
-                } else {
-                    candidate.displayName.ifBlank { existing.displayName }
-                },
-                lanIp = candidate.lanIp ?: existing.lanIp,
-                lanPort = if (candidate.lanPort > 0) candidate.lanPort else existing.lanPort,
-                publicIp = candidate.publicIp ?: existing.publicIp,
-                publicPort = if (candidate.publicPort > 0) candidate.publicPort else existing.publicPort,
-                onionAddress = if (protectIdentity) {
-                    existing.onionAddress
-                } else {
-                    candidate.onionAddress ?: existing.onionAddress
-                },
-                publicKeyHex = if (!protectIdentity &&
-                    candidate.publicKeyHex != candidate.nodeId && candidate.publicKeyHex.length > 16
-                ) {
-                    candidate.publicKeyHex
-                } else {
-                    existing.publicKeyHex
-                },
-                lastHeardMs = System.currentTimeMillis(),
-                verified = existing.verified || candidate.verified,
-                reachable = existing.reachable || candidate.reachable,
-                lastPunchAckMs = maxOf(existing.lastPunchAckMs, candidate.lastPunchAckMs)
-            )
+        // All merging goes through EndpointPolicy: a port is only written
+        // with its own IP, LAN/public fields only accept matching IP
+        // classes, and a reachable mapped port is never downgraded to the
+        // listen port (the v1.1.4 presence-poisoning root cause).
+        dhtPeers.compute(candidate.nodeId) { _, existing ->
+            EndpointPolicy.merge(existing, candidate)
         }
-        dhtPeers[candidate.nodeId] = merged
         _info.update { it.copy(dhtPeerCount = dhtPeers.size) }
     }
 
@@ -601,16 +589,29 @@ class GlobalP2pTransport {
     private fun onPunchReceived(frame: PunchFrame, senderIp: String, senderPort: Int) {
         if (frame.nodeId.isBlank() || frame.nodeId == localNodeId) return
         val now = System.currentTimeMillis()
-        // The actual source endpoint is what proved reachable; the advertised
-        // public endpoint is kept as the candidate's public hint.
+        // Classify the real source before filing it: a private source is a
+        // LAN endpoint (paired with the advertised listen port), a public
+        // source is the NAT-mapped endpoint (paired with the source port).
+        // Never file a public IP as lanIp or a listen port as publicPort.
+        val senderIsLan = EndpointPolicy.isPrivateIp(senderIp)
+        val advertisedPublicIp = frame.publicIp?.takeIf { EndpointPolicy.isUsablePublicIp(it) }
+        val advertisedPublicPort = frame.publicPort.takeIf { it in 1..65535 } ?: 0
         registerPeerCandidate(
             PeerEndpointCandidate(
                 nodeId = frame.nodeId,
                 displayName = "Mesh Node ${frame.nodeId.take(6)}",
-                lanIp = senderIp,
-                lanPort = frame.listenPort.takeIf { it in 1..65535 } ?: senderPort,
-                publicIp = frame.publicIp ?: senderIp,
-                publicPort = frame.publicPort.takeIf { it in 1..65535 } ?: senderPort,
+                lanIp = if (senderIsLan) senderIp else null,
+                lanPort = if (senderIsLan) {
+                    frame.listenPort.takeIf { it in 1..65535 } ?: senderPort
+                } else {
+                    0
+                },
+                publicIp = advertisedPublicIp ?: if (senderIsLan) null else senderIp,
+                publicPort = when {
+                    advertisedPublicIp != null && advertisedPublicPort > 0 -> advertisedPublicPort
+                    !senderIsLan -> senderPort
+                    else -> 0
+                },
                 onionAddress = null,
                 publicKeyHex = frame.nodeId,
                 reachable = true,
@@ -628,12 +629,11 @@ class GlobalP2pTransport {
         }
         // Simultaneous open: if the peer advertised a different public
         // endpoint than its source, punch that too (rate-limited).
-        val advertisedIp = frame.publicIp
-        if (!advertisedIp.isNullOrBlank() && frame.publicPort in 1..65535 &&
-            (advertisedIp != senderIp || frame.publicPort != senderPort)
+        if (advertisedPublicIp != null && advertisedPublicPort > 0 &&
+            (advertisedPublicIp != senderIp || advertisedPublicPort != senderPort)
         ) {
             startPunchBurst(
-                advertisedIp, frame.publicPort, localNodeId, listenPort,
+                advertisedPublicIp, advertisedPublicPort, localNodeId, listenPort,
                 rateLimitMs = PUNCH_BURST_RATE_LIMIT_MS
             )
         }
@@ -644,14 +644,19 @@ class GlobalP2pTransport {
         if (frame.nodeId.isBlank() || frame.nodeId == localNodeId) return
         val now = System.currentTimeMillis()
         lastPunchAckAtMs["$senderIp:$senderPort"] = now
+        val senderIsLan = EndpointPolicy.isPrivateIp(senderIp)
         registerPeerCandidate(
             PeerEndpointCandidate(
                 nodeId = frame.nodeId,
                 displayName = "Mesh Node ${frame.nodeId.take(6)}",
-                lanIp = senderIp,
-                lanPort = frame.listenPort.takeIf { it in 1..65535 } ?: senderPort,
-                publicIp = senderIp,
-                publicPort = senderPort,
+                lanIp = if (senderIsLan) senderIp else null,
+                lanPort = if (senderIsLan) {
+                    frame.listenPort.takeIf { it in 1..65535 } ?: senderPort
+                } else {
+                    0
+                },
+                publicIp = if (senderIsLan) null else senderIp,
+                publicPort = if (senderIsLan) 0 else senderPort,
                 onionAddress = null,
                 publicKeyHex = frame.nodeId,
                 reachable = true,
@@ -769,9 +774,10 @@ class GlobalP2pTransport {
         if (!clearnetAllowed) return null
         val sock = udpSocket ?: return null
         if (!stunProbeInFlight.compareAndSet(false, true)) return null
+        val generation = stunProbeGeneration
         try {
             for ((host, port) in PUBLIC_STUN_SERVERS) {
-                if (!clearnetAllowed || sock.isClosed) return null
+                if (!clearnetAllowed || sock.isClosed || generation != stunProbeGeneration) return null
                 val serverAddr = runCatching { InetAddress.getByName(host) }.getOrNull() ?: continue
                 val serverIp = serverAddr.hostAddress ?: continue
                 val txId = ByteArray(12).also { random.nextBytes(it) }
@@ -810,7 +816,7 @@ class GlobalP2pTransport {
             }
             return null
         } finally {
-            stunProbeInFlight.set(false)
+            if (generation == stunProbeGeneration) stunProbeInFlight.set(false)
         }
     }
 

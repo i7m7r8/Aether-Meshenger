@@ -115,6 +115,11 @@
     <string name="chat_status_delivered">Delivered</string>
     <string name="chat_status_read">Read</string>
     <string name="chat_status_failed">Failed to send</string>
+    <string name="chat_queued_offline">Queued — peer offline, will send when they appear</string>
+    <string name="chat_queued_no_route">Queued — peer online but no route ACKed yet, retrying</string>
+    <string name="chat_queued_session">Queued — secure session not ready yet, retrying</string>
+    <string name="chat_queued_no_keys">Queued — waiting for peer keys (contact not accepted yet)</string>
+    <string name="call_signaling_not_acked">Signaling not ACKed yet — queued briefly, retrying</string>
     <string name="chat_receiving_photo">Receiving photo…</string>
     <string name="chat_photo">Photo</string>
     <string name="chat_video">Video</string>

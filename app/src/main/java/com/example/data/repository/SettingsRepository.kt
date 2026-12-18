@@ -1,5 +1,7 @@
 package com.example.data.repository
 
+import com.example.p2p.TorPolicy
+
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
@@ -82,6 +84,11 @@ class SettingsRepository(private val context: Context) {
                 prefs[Keys.STRIP_EXIF] = true
             } else {
                 prefs[Keys.LAN_DISCOVERY] = true
+                // Clear the SOCKS bridge paranoid mode forced on; leaving
+                // it sticky rerouted clearnet sends through Tor and
+                // disabled DHT fallback after paranoid mode was off.
+                prefs[Keys.TOR_SOCKS] =
+                    TorPolicy.socksBridgeAfterParanoidToggle(false, prefs[Keys.TOR_SOCKS] ?: false)
             }
         }
     }

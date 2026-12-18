@@ -141,6 +141,8 @@ fun ChatDetailScreen(
     onStartAudioCall: () -> Unit,
     onStartScreenShare: () -> Unit,
     peerLastSeenAt: Long = 0L,
+    /** Queued reason code (OFFLINE/NO_ROUTE/SESSION/NO_KEYS) or null. */
+    queuedReason: String? = null,
     modifier: Modifier = Modifier
 ) {
     if (showBackButton) {
@@ -401,6 +403,33 @@ fun ChatDetailScreen(
                     .imePadding()
                     .padding(horizontal = 8.dp, vertical = 8.dp)
             ) {
+                if (queuedReason != null &&
+                    messages.any { it.isFromMe && it.deliveryStatus == "SENDING" }
+                ) {
+                    // User-visible queued reason: why the message has not
+                    // been ACKed yet (offline vs no route vs session).
+                    Surface(
+                        color = scheme.surfaceContainerHigh,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 6.dp)
+                    ) {
+                        Text(
+                            text = stringResource(
+                                when (queuedReason) {
+                                    "OFFLINE" -> R.string.chat_queued_offline
+                                    "SESSION" -> R.string.chat_queued_session
+                                    "NO_KEYS" -> R.string.chat_queued_no_keys
+                                    else -> R.string.chat_queued_no_route
+                                }
+                            ),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = scheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        )
+                    }
+                }
                 if (replyTarget != null) {
                     Surface(
                         color = scheme.surfaceContainerHigh,

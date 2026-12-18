@@ -159,6 +159,7 @@ private fun AetherMeshRoot(
 
     val identity by vm.identity.collectAsStateWithLifecycle()
     val peers by vm.peers.collectAsStateWithLifecycle()
+    val queuedReasons by vm.queuedReasons.collectAsStateWithLifecycle()
     val filteredChats by vm.filteredChats.collectAsStateWithLifecycle()
     val contactRequests by vm.contactRequests.collectAsStateWithLifecycle()
     val pendingIncomingRequests by vm.pendingIncomingRequests.collectAsStateWithLifecycle()
@@ -410,7 +411,8 @@ private fun AetherMeshRoot(
                 onStartVideoCall = { gatedCall(true) { vm.startCall(chat, isVideo = true) } },
                 onStartAudioCall = { gatedCall(false) { vm.startCall(chat, isVideo = false) } },
                 onStartScreenShare = { gatedCall(false) { vm.startCall(chat, isVideo = false, isScreenShare = true) } },
-                peerLastSeenAt = peers.firstOrNull { it.nodeId == chat.peerNodeId }?.lastSeenAt ?: 0L
+                peerLastSeenAt = peers.firstOrNull { it.nodeId == chat.peerNodeId }?.lastSeenAt ?: 0L,
+                queuedReason = chat.peerNodeId?.let { queuedReasons[it] }
             )
         } else {
             Scaffold(
@@ -560,7 +562,8 @@ private fun AetherMeshRoot(
                                                     onStartVideoCall = { gatedCall(true) { vm.startCall(chat, isVideo = true) } },
                                                     onStartAudioCall = { gatedCall(false) { vm.startCall(chat, isVideo = false) } },
                                                     onStartScreenShare = { gatedCall(false) { vm.startCall(chat, isVideo = false, isScreenShare = true) } },
-                                                    peerLastSeenAt = peers.firstOrNull { it.nodeId == chat.peerNodeId }?.lastSeenAt ?: 0L
+                                                    peerLastSeenAt = peers.firstOrNull { it.nodeId == chat.peerNodeId }?.lastSeenAt ?: 0L,
+                                                    queuedReason = chat.peerNodeId?.let { queuedReasons[it] }
                                                 )
                                             } else {
                                                 Box(

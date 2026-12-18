@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.net.DatagramPacket
@@ -379,6 +380,12 @@ class MainlineDhtClient {
     private val peerStore = DhtPeerStore()
     private val tokenIssuer = DhtWriteToken.random()
     private val bootstrapInFlight = AtomicBoolean(false)
+    /** Set when an announce is requested while one is already running
+     *  (e.g. network changed mid-announce): the running announce reruns
+     *  once instead of the request collapsing into a stale announce. */
+    private val announceDirty = AtomicBoolean(false)
+    @Volatile private var pendingAnnounceNodeId: String = ""
+    @Volatile private var pendingAnnouncePort: Int = 0
 
     /** One outstanding KRPC query, bound to the node it was sent to. */
     private class PendingQuery(
@@ -646,11 +653,39 @@ class MainlineDhtClient {
      * nodes closest to each. Safe to call periodically as the re-announce
      * keepalive (the transport does so every 5 minutes, inside the ~30 minute
      * peer-store expiry of the nodes holding our announce); overlapping calls
-     * collapse into the one already running.
+     * set a dirty flag and rerun once instead of collapsing into a stale
+     * announce (network-change mid-announce).
      */
     suspend fun bootstrapAndAnnounceSelf(localNodeId: String, listenPort: Int) {
         if (!enabled || listenPort !in 1..65535) return
-        if (!bootstrapInFlight.compareAndSet(false, true)) return
+        if (!bootstrapInFlight.compareAndSet(false, true)) {
+            pendingAnnounceNodeId = localNodeId
+            pendingAnnouncePort = listenPort
+            announceDirty.set(true)
+            return
+        }
+        try {
+            do {
+                announceDirty.set(false)
+                announceOnce(localNodeId, listenPort)
+            } while (announceDirty.get() && enabled && pendingAnnouncePort in 1..65535)
+        } finally {
+            bootstrapInFlight.set(false)
+            // A request that arrived in the tiny window after the loop
+            // check must not be lost.
+            if (announceDirty.compareAndSet(true, false) && enabled &&
+                pendingAnnouncePort in 1..65535 && pendingAnnounceNodeId.isNotBlank()
+            ) {
+                val nodeId = pendingAnnounceNodeId
+                val port = pendingAnnouncePort
+                CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                    bootstrapAndAnnounceSelf(nodeId, port)
+                }
+            }
+        }
+    }
+
+    private suspend fun announceOnce(localNodeId: String, listenPort: Int) {
         try {
             localDhtId = deriveDhtSelfId(localNodeId)
             _status.update { it.copy(statusText = "Bootstrapping free public BitTorrent DHT routers...") }
@@ -703,8 +738,6 @@ class MainlineDhtClient {
                     statusText = "Public DHT bootstrap error (${e.message ?: "unknown"})"
                 )
             }
-        } finally {
-            bootstrapInFlight.set(false)
         }
     }
 

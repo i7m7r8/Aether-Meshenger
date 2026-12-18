@@ -58,6 +58,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.res.stringResource
+import com.example.R
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
@@ -279,6 +281,13 @@ fun CallScreen(
                         style = MaterialTheme.typography.titleLarge,
                         color = Color.White
                     )
+                    if (callState.signalingWarning.isNotBlank()) {
+                        Text(
+                            text = stringResource(R.string.call_signaling_not_acked),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = AmberAlert
+                        )
+                    }
                     if (callState.iceDiagnostics.isNotBlank()) {
                         Text(
                             text = callState.iceDiagnostics,
