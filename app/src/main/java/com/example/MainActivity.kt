@@ -165,6 +165,8 @@ private fun AetherMeshRoot(
     val queuedReasons by vm.queuedReasons.collectAsStateWithLifecycle()
     val outboxEntries by vm.outboxEntries.collectAsStateWithLifecycle()
     val keyChangeWarning by vm.keyChangeWarning.collectAsStateWithLifecycle()
+    val notificationWarning by vm.notificationWarning.collectAsStateWithLifecycle()
+    val identityChangedWarning by vm.identityChangedWarning.collectAsStateWithLifecycle()
     val filteredChats by vm.filteredChats.collectAsStateWithLifecycle()
     val contactRequests by vm.contactRequests.collectAsStateWithLifecycle()
     val pendingIncomingRequests by vm.pendingIncomingRequests.collectAsStateWithLifecycle()
@@ -270,6 +272,26 @@ private fun AetherMeshRoot(
         onDismiss = { vm.dismissUpdate() }
     )
 
+    LaunchedEffect(notificationWarning) {
+        notificationWarning?.let { msg ->
+            val result = snackbarHostState.showSnackbar(
+                message = msg, actionLabel = "Settings", withDismissAction = true
+            )
+            if (result == androidx.compose.material3.SnackbarResult.ActionPerformed) {
+                runCatching {
+                    val intent = android.content.Intent(
+                        android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS
+                    ).putExtra(
+                        android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName
+                    )
+                    context.startActivity(intent)
+                }
+            }
+        }
+    }
+    LaunchedEffect(identityChangedWarning) {
+        identityChangedWarning?.let { snackbarHostState.showSnackbar(it) }
+    }
     LaunchedEffect(keyChangeWarning) {
         keyChangeWarning?.let { snackbarHostState.showSnackbar(it) }
     }
@@ -443,7 +465,11 @@ private fun AetherMeshRoot(
                 lastEndpoint = peers.firstOrNull { it.nodeId == chat.peerNodeId }
                     ?.let { "${it.ipAddress}:${it.port}" } ?: "",
                 lastDiagnostic = vm.peerLastDiagnostic(chat.peerNodeId),
-                onRetryNow = { vm.retryOutboxNow(chat.peerNodeId) }
+                onRetryNow = { vm.retryOutboxNow(chat.peerNodeId) },
+                onEditMessage = vm::editMessage,
+                onDeleteForEveryone = vm::deleteMessageForEveryone,
+                onDeleteForMe = vm::deleteMessageForMe,
+                dhtDiagnostic = vm.dhtDiagnosticsLine()
             )
         } else {
             Scaffold(
@@ -600,7 +626,11 @@ private fun AetherMeshRoot(
                                                     lastEndpoint = peers.firstOrNull { it.nodeId == chat.peerNodeId }
                                                         ?.let { "${it.ipAddress}:${it.port}" } ?: "",
                                                     lastDiagnostic = vm.peerLastDiagnostic(chat.peerNodeId),
-                                                    onRetryNow = { vm.retryOutboxNow(chat.peerNodeId) }
+                                                    onRetryNow = { vm.retryOutboxNow(chat.peerNodeId) },
+                                                    onEditMessage = vm::editMessage,
+                                                    onDeleteForEveryone = vm::deleteMessageForEveryone,
+                                                    onDeleteForMe = vm::deleteMessageForMe,
+                                                    dhtDiagnostic = vm.dhtDiagnosticsLine()
                                                 )
                                             } else {
                                                 Box(
@@ -732,6 +762,7 @@ private fun AetherMeshRoot(
             publicPort = globalEndpoint.publicPort,
             realOnionAddress = torState.realOnionAddress,
             defaultParanoid = settings.torParanoidMode,
+            bundleSig = vm.bundleSignature(),
             onDismiss = { vm.openMyQrSheet(false) },
             onOpenScanner = { vm.openQrScanner(true) },
             onCopied = vm::emitSnackbar

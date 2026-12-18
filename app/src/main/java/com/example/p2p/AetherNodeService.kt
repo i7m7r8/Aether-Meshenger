@@ -56,12 +56,15 @@ class AetherNodeService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        // Ensure bootstrap/engine/collector are alive: touching the
-        // Application repository + foreground self-heal restarts any
-        // dead accept/heartbeat/collector loops.
+        // v1.1.8 ROOT FIX: this used to call repository.onAppForeground(),
+        // which unconditionally startForegroundService()s THIS service —
+        // a self-restart loop (NSD teardown/re-register, STUN/DHT/LAN
+        // broadcast flood) that starved the very contact frames it was
+        // meant to deliver. The service now only ensures the node is
+        // started (idempotent, never starts a service).
         runCatching {
             val app = application as? com.example.AetherMeshApp
-            app?.repository?.onAppForeground()
+            app?.repository?.ensureNodeStarted()
         }.onFailure { Log.w(TAG, "node bootstrap ensure failed: ${it.message}") }
         return START_STICKY
     }

@@ -57,6 +57,7 @@ fun MyQrCardSheet(
     publicPort: Int,
     realOnionAddress: String?,
     defaultParanoid: Boolean,
+    bundleSig: String = "",
     onDismiss: () -> Unit,
     onOpenScanner: () -> Unit,
     onCopied: (String) -> Unit
@@ -73,7 +74,8 @@ fun MyQrCardSheet(
             realOnionAddress = realOnionAddress,
             paranoidQr = shareParanoidQr,
             publicIp = publicIp,
-            publicPort = publicPort
+            publicPort = publicPort,
+            bundleSig = bundleSig
         )
     }
 

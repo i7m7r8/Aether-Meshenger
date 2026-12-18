@@ -123,6 +123,25 @@ object CallNotificationManager {
         }
     }
 
+    /**
+     * v1.1.8: permission alone is not enough — the user can disable all
+     * notifications or this channel in system settings, and notify()
+     * then silently drops. Report that honestly (false) so callers show
+     * the in-app banner instead of believing an alert was posted.
+     */
+    fun notificationsUsable(context: Context, channelId: String): Boolean {
+        if (!hasPostNotificationsPermission(context)) return false
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (!nm.areNotificationsEnabled()) return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = nm.getNotificationChannel(channelId)
+            if (channel != null && channel.importance == NotificationManager.IMPORTANCE_NONE) {
+                return false
+            }
+        }
+        return true
+    }
+
     private fun hasPostNotificationsPermission(context: Context): Boolean {
         return Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
@@ -139,8 +158,8 @@ object CallNotificationManager {
         bio: String
     ): Boolean {
         ensureChannels(context)
-        if (!hasPostNotificationsPermission(context)) {
-            Log.w(TAG, "POST_NOTIFICATIONS not granted; contact request alert suppressed")
+        if (!notificationsUsable(context, CHANNEL_CONTACT_REQUESTS)) {
+            Log.w(TAG, "Notifications disabled/channel off; contact request alert suppressed")
             return false
         }
 
@@ -217,9 +236,9 @@ object CallNotificationManager {
         chatId: String,
         senderName: String,
         messagePreview: String
-    ) {
+    ): Boolean {
         ensureChannels(context)
-        if (!hasPostNotificationsPermission(context)) return
+        if (!notificationsUsable(context, CHANNEL_MESSAGES)) return false
 
         val notifyId = MESSAGE_NOTIFY_BASE + (chatId.hashCode() and 0x0FFF)
         val openChatIntent = PendingIntent.getActivity(
@@ -251,8 +270,9 @@ object CallNotificationManager {
             .build()
 
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        runCatching { nm.notify(notifyId, notification) }
+        return runCatching { nm.notify(notifyId, notification); true }
             .onFailure { Log.w(TAG, "Failed to post message notification: ${it.message}") }
+            .getOrDefault(false)
     }
 
     fun dismissChatNotification(context: Context, chatId: String) {

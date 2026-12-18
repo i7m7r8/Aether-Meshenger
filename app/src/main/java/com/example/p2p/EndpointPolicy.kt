@@ -57,6 +57,15 @@ object EndpointPolicy {
         !ip.isNullOrBlank() && isPrivateIp(ip) && !ip.startsWith("127.") &&
             !ip.endsWith(".onion", true)
 
+    /** RFC1918 only: QR LAN hint must be a WiFi/Ethernet address, never
+     *  CGNAT (100.64/10, carrier) or link-local. */
+    fun isWifiLanIp(ip: String?): Boolean {
+        if (ip.isNullOrBlank()) return false
+        val second = ip.trim().split(".").getOrNull(1)?.toIntOrNull() ?: return false
+        return ip.startsWith("192.168.") || ip.startsWith("10.") ||
+            (ip.startsWith("172.") && second in 16..31)
+    }
+
     fun isLoopbackIp(ip: String?): Boolean =
         ip.isNullOrBlank() || ip.startsWith("127.") || ip == "::1"
 
@@ -119,7 +128,14 @@ object EndpointPolicy {
             (existing.lastAuthenticatedIp != null && existing.lastAuthenticatedPort > 0)
         val hintOnly = !incoming.verified && !incoming.reachable && existingTrusted
         val existingLanUsable = isUsableLanIp(existing.lanIp) && existing.lanPort > 0
-        val existingLanFresh = existingLanUsable &&
+        // v1.1.8: block a LAN hint only when the existing LAN pair is
+        // reachable/authenticated, not merely fresh — a hint-seeded pair
+        // refreshed lastHeardMs and then blocked every correcting hint.
+        val existingLanProven = existing.reachable ||
+            (existing.lastAuthenticatedIp == existing.lanIp &&
+                existing.lastAuthenticatedPort == existing.lanPort &&
+                existing.lastAuthenticatedPort > 0)
+        val existingLanFresh = existingLanUsable && existingLanProven &&
             nowMs - maxOf(existing.lastHeardMs, existing.lastAuthenticatedMs) <
             LAN_HINT_BLOCK_FRESH_MS
         val lanHintBlocked = hintOnly && existingLanFresh
@@ -518,10 +534,19 @@ object FragPolicy {
         if (parts.size < 7 || parts[0] != "A2" || parts[1] != "FRAG") return null
         val idx = parts[4].toIntOrNull() ?: return null
         val total = parts[5].toIntOrNull() ?: return null
-        if (total <= 0 || total > 512 || idx !in 0 until total) return null
-        return FragParts(parts[3], idx, total, parts[6])
+        if (total <= 0 || total > MAX_FRAG_TOTAL || idx !in 0 until total) return null
+        if (parts[3].isBlank() || parts[6].length > FRAG_CHUNK_CHARS + 64) return null
+        return FragParts(parts[3], idx, total, parts[6], senderNodeId = parts[2])
     }
-    data class FragParts(val fragId: String, val idx: Int, val total: Int, val chunk: String)
+    const val MAX_FRAG_TOTAL = 128
+    /** Reassembly key: sender-scoped so two peers reusing a fragId (or a
+     *  hostile peer spraying a victim's fragId) cannot corrupt buffers. */
+    fun bufferKey(senderNodeId: String, fragId: String): String =
+        "${NodeIdPolicy.canonical(senderNodeId) ?: senderNodeId.trim().lowercase()}|$fragId"
+    data class FragParts(
+        val fragId: String, val idx: Int, val total: Int, val chunk: String,
+        val senderNodeId: String = ""
+    )
 }
 
 /** Typed send outcome / NACK reasons (v1.1.6: no silent drops). */
@@ -639,6 +664,16 @@ object TorPolicy {
     fun preloadNormalized(paranoid: Boolean, migrated: Boolean, stored: Boolean): Boolean =
         paranoid || (migrated && stored)
 
+    /**
+     * v1.1.8: a paranoid QR/onion contact is honored even when the
+     * scanner is not in paranoid mode — scanning a paranoid QR must not
+     * silently downgrade that contact to clearnet. Onion is used when
+     * we are paranoid, the QR was paranoid, or only an onion is known.
+     */
+    fun useOnionForContact(
+        scannerParanoid: Boolean, qrParanoid: Boolean, hasOnion: Boolean, hasClearnetEndpoint: Boolean
+    ): Boolean = hasOnion && (scannerParanoid || qrParanoid || !hasClearnetEndpoint)
+
     /** Diagnostic route label for a send attempt. */
     fun routeLabel(torParanoidMode: Boolean): String =
         if (torParanoidMode) "socks-onion" else "direct-udp+tcp"
@@ -649,6 +684,38 @@ object NodeIdPolicy {
     fun isValidNodeId(raw: String?): Boolean {
         val id = raw?.trim()?.lowercase() ?: return false
         return id.length == 40 && id.all { it in '0'..'9' || it in 'a'..'f' }
+    }
+    /** The ONE canonical form (trim+lowercase, 40 hex) used at every
+     *  boundary: QR, DHT infohash, NSD TXT, PUNCH, DB rows. Mixed-case
+     *  ids previously split one peer into two candidates/rows. */
+    fun canonical(raw: String?): String? =
+        raw?.trim()?.lowercase()?.takeIf { isValidNodeId(it) }
+}
+
+/** Pure contact-frame acceptance policy (v1.1.8). */
+object ContactPolicy {
+    /**
+     * CONTACT_ACCEPT/DECLINE only apply to an outgoing PENDING request
+     * with the matching requestId. A stray/forged ACCEPT for a peer we
+     * never asked (or an old requestId) must not create trust.
+     * Already-ACCEPTED with same requestId is idempotent-true.
+     */
+    fun acceptDeclineApplies(
+        direction: String?, status: String?, storedRequestId: String?, frameRequestId: String
+    ): Boolean {
+        if (storedRequestId.isNullOrBlank() || storedRequestId != frameRequestId) return false
+        return (direction == "OUTGOING" && status == "PENDING") || status == "ACCEPTED"
+    }
+    /** SECURE known gate: known peer, or outgoing pending/accepted we
+     *  initiated. An incoming-only/declined row is NOT trust. */
+    fun secureSenderKnown(hasPeer: Boolean, direction: String?, status: String?): Boolean =
+        hasPeer || (direction == "OUTGOING" && (status == "PENDING" || status == "ACCEPTED"))
+    /** Broadcast CONTACT frames carry a recipient binding; receivers
+     *  ignore frames addressed to someone else (LAN broadcast fallback). */
+    fun addressedToMe(toField: String?, myNodeId: String?): Boolean {
+        if (toField.isNullOrBlank()) return true // legacy unicast frame
+        val me = NodeIdPolicy.canonical(myNodeId) ?: return false
+        return NodeIdPolicy.canonical(toField) == me
     }
 }
 

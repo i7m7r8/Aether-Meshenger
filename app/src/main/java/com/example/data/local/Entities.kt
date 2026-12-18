@@ -98,7 +98,22 @@ data class MessageEntity(
     val blockHash: String,
     val pqAlgorithm: String = "ML-KEM-768 + X25519 PQXDH + Double Ratchet + AES-256-GCM",
     /** SENDING | SENT | DELIVERED | READ | FAILED */
-    @ColumnInfo(defaultValue = "'SENT'") val deliveryStatus: String = "SENT"
+    @ColumnInfo(defaultValue = "'SENT'") val deliveryStatus: String = "SENT",
+    @ColumnInfo(defaultValue = "0") val editedAt: Long = 0L,
+    @ColumnInfo(defaultValue = "0") val deletedAt: Long = 0L,
+    @ColumnInfo(defaultValue = "0") val hiddenForMe: Boolean = false
+)
+
+/** Edit/delete op received before its original message (applied on arrival). */
+@Entity(tableName = "pending_message_ops")
+data class PendingMessageOpEntity(
+    @PrimaryKey val opId: String,
+    val messageId: String,
+    val senderNodeId: String,
+    val kind: String,
+    val content: String = "",
+    val opAt: Long = 0L,
+    val createdAt: Long = System.currentTimeMillis()
 )
 
 @Entity(tableName = "swarm_files")

@@ -53,9 +53,10 @@ class AetherTypeConverters {
         ContactRequestEntity::class,
         RatchetSessionEntity::class,
         OutboxEntity::class,
-        GroupMemberEntity::class
+        GroupMemberEntity::class,
+        PendingMessageOpEntity::class
     ],
-    version = 5,
+    version = 6,
     exportSchema = false
 )
 @TypeConverters(AetherTypeConverters::class)
@@ -69,6 +70,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun ratchetSessionDao(): RatchetSessionDao
     abstract fun outboxDao(): OutboxDao
     abstract fun groupMemberDao(): GroupMemberDao
+    abstract fun pendingMessageOpDao(): PendingMessageOpDao
 
     companion object {
         @Volatile
@@ -146,6 +148,20 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE messages ADD COLUMN editedAt INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE messages ADD COLUMN deletedAt INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE messages ADD COLUMN hiddenForMe INTEGER NOT NULL DEFAULT 0")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `pending_message_ops` (`opId` TEXT NOT NULL, " +
+                        "`messageId` TEXT NOT NULL, `senderNodeId` TEXT NOT NULL, `kind` TEXT NOT NULL, " +
+                        "`content` TEXT NOT NULL, `opAt` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL, " +
+                        "PRIMARY KEY(`opId`))"
+                )
+            }
+        }
+
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -153,7 +169,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "aethermesh_vault.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                     .build()
                     .also { INSTANCE = it }
             }

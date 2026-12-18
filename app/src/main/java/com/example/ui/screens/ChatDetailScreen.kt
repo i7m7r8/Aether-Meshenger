@@ -58,6 +58,7 @@ import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -154,6 +155,10 @@ fun ChatDetailScreen(
     lastEndpoint: String = "",
     lastDiagnostic: String = "",
     onRetryNow: () -> Unit = {},
+    onEditMessage: (MessageEntity, String) -> Unit = { _, _ -> },
+    onDeleteForEveryone: (MessageEntity) -> Unit = {},
+    onDeleteForMe: (MessageEntity) -> Unit = {},
+    dhtDiagnostic: String = "",
     modifier: Modifier = Modifier
 ) {
     if (showBackButton) {
@@ -176,6 +181,8 @@ fun ChatDetailScreen(
     var showSafetySheet by remember { mutableStateOf(false) }
     var showAttachMenu by remember { mutableStateOf(false) }
     var selectedMessageForActions by remember { mutableStateOf<MessageEntity?>(null) }
+    var editingMessageId by rememberSaveable(chat.chatId) { mutableStateOf<String?>(null) }
+    var deleteConfirmTarget by remember { mutableStateOf<MessageEntity?>(null) }
     var previewImageUri by remember { mutableStateOf<String?>(null) }
 
     val voiceRecorder = remember(context) { VoiceNoteRecorder(context) }
@@ -519,7 +526,7 @@ fun ChatDetailScreen(
                                     TextButton(onClick = {
                                         clipboard.setText(
                                             AnnotatedString(
-                                                diag?.copyText(lastEndpoint, lastDiagnostic)
+                                                diag?.copyText(lastEndpoint, lastDiagnostic, dhtDiagnostic)
                                                     ?: lastDiagnostic
                                             )
                                         )
@@ -527,6 +534,32 @@ fun ChatDetailScreen(
                                         Text(stringResource(R.string.diag_copy))
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+                if (editingMessageId != null) {
+                    Surface(
+                        color = scheme.surfaceContainerHigh,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = stringResource(R.string.msg_editing),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = scheme.primary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(onClick = { editingMessageId = null; draftText = "" }) {
+                                Icon(
+                                    Icons.Filled.Close,
+                                    contentDescription = stringResource(R.string.msg_cancel_edit),
+                                    modifier = Modifier.size(16.dp)
+                                )
                             }
                         }
                     }
@@ -658,7 +691,14 @@ fun ChatDetailScreen(
                         ) {
                             IconButton(
                                 onClick = {
-                                    onSendText(draftText, replyTarget)
+                                    val editId = editingMessageId
+                                    val editTarget = messages.firstOrNull { it.messageId == editId }
+                                    if (editTarget != null) {
+                                        onEditMessage(editTarget, draftText)
+                                        editingMessageId = null
+                                    } else {
+                                        onSendText(draftText, replyTarget)
+                                    }
                                     draftText = ""
                                     replyTargetId = null
                                 },
@@ -939,6 +979,31 @@ fun ChatDetailScreen(
                     Spacer(Modifier.width(8.dp))
                     Text(stringResource(R.string.action_reply))
                 }
+                if (targetMsg.isFromMe && targetMsg.deletedAt <= 0L &&
+                    targetMsg.messageType == MessageType.TEXT
+                ) {
+                    Button(
+                        onClick = {
+                            editingMessageId = targetMsg.messageId
+                            draftText = targetMsg.content
+                            selectedMessageForActions = null
+                        },
+                        modifier = Modifier.fillMaxWidth().testTag("msg_edit_button")
+                    ) {
+                        Text(stringResource(R.string.msg_edit))
+                    }
+                }
+                if (targetMsg.deletedAt <= 0L) {
+                    Button(
+                        onClick = {
+                            deleteConfirmTarget = targetMsg
+                            selectedMessageForActions = null
+                        },
+                        modifier = Modifier.fillMaxWidth().testTag("msg_delete_button")
+                    ) {
+                        Text(stringResource(R.string.msg_delete))
+                    }
+                }
                 Button(
                     onClick = {
                         onTogglePin(targetMsg)
@@ -961,6 +1026,31 @@ fun ChatDetailScreen(
                 Spacer(Modifier.height(16.dp))
             }
         }
+    }
+
+    deleteConfirmTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deleteConfirmTarget = null },
+            title = { Text(stringResource(R.string.msg_delete_confirm_title)) },
+            text = { Text(stringResource(R.string.msg_delete_confirm_body)) },
+            confirmButton = {
+                Column {
+                    if (target.isFromMe) {
+                        TextButton(onClick = {
+                            onDeleteForEveryone(target); deleteConfirmTarget = null
+                        }) { Text(stringResource(R.string.msg_delete_for_everyone)) }
+                    }
+                    TextButton(onClick = {
+                        onDeleteForMe(target); deleteConfirmTarget = null
+                    }) { Text(stringResource(R.string.msg_delete_for_me)) }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteConfirmTarget = null }) {
+                    Text(stringResource(R.string.common_back))
+                }
+            }
+        )
     }
 
     // Safety number verification. Only values that come from the identity /
@@ -1094,6 +1184,28 @@ private fun MessageBubble(
                     scheme.onSurfaceVariant
                 }
             )
+        }
+        return
+    }
+
+    if (message.deletedAt > 0L) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = if (message.isFromMe) Alignment.End else Alignment.Start
+        ) {
+            Surface(
+                color = scheme.surfaceVariant,
+                shape = RoundedCornerShape(18.dp),
+                modifier = Modifier.widthIn(max = 312.dp)
+                    .combinedClickable(onClick = {}, onLongClick = onLongPress)
+            ) {
+                Text(
+                    text = stringResource(R.string.msg_deleted_tombstone),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = scheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                )
+            }
         }
         return
     }
@@ -1416,6 +1528,14 @@ private fun MessageBubble(
                             contentDescription = stringResource(R.string.common_disappearing_messages),
                             tint = metaColor,
                             modifier = Modifier.size(12.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                    }
+                    if (message.editedAt > 0L) {
+                        Text(
+                            text = stringResource(R.string.msg_edited_marker),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = metaColor
                         )
                         Spacer(Modifier.width(4.dp))
                     }

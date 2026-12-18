@@ -253,6 +253,12 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     val outboxEntries: StateFlow<List<OutboxEntity>> = repo.outboxFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val keyChangeWarning: StateFlow<String?> = repo.keyChangeWarning
+    val notificationWarning: StateFlow<String?> = repo.notificationWarning
+    val identityChangedWarning: StateFlow<String?> = repo.identityChangedWarning
+    /** DHT diagnostics line for Copy diagnostics. */
+    fun bundleSignature(): String = repo.bundleSignature()
+    fun dhtDiagnosticsLine(): String =
+        repo.p2pEngine.globalTransport.mainlineDht.status.value.diagnosticsLine()
 
     /** Shared diagnostics builder (same as repository). */
     fun diagnosticsFor(peerNodeId: String?): OutboxDiagnostics? {
@@ -640,7 +646,9 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
             val paranoid = settings.value.torParanoidMode
             val chatId = repo.addPeerFromQr(parsed, paranoid)
             if (chatId.isBlank()) {
-                _snackbarEvents.tryEmit("QR rejected: it does not carry a verifiable identity key")
+                _snackbarEvents.tryEmit(
+                    repo.qrRejection.value ?: "QR rejected: it does not carry a verifiable identity key"
+                )
             } else {
                 val routeLabel = if (paranoid || parsed.isParanoidQr) "Tor onion" else "direct P2P + DHT"
                 _snackbarEvents.tryEmit("Added ${parsed.displayName} ($routeLabel)")
@@ -735,6 +743,22 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
 
     fun togglePinMessage(message: MessageEntity) {
         viewModelScope.launch { repo.togglePinMessage(message) }
+    }
+
+    fun editMessage(message: MessageEntity, newContent: String) {
+        viewModelScope.launch {
+            repo.editMessage(message, newContent)?.let { _snackbarEvents.tryEmit(it) }
+        }
+    }
+
+    fun deleteMessageForEveryone(message: MessageEntity) {
+        viewModelScope.launch {
+            repo.deleteMessageForEveryone(message)?.let { _snackbarEvents.tryEmit(it) }
+        }
+    }
+
+    fun deleteMessageForMe(message: MessageEntity) {
+        viewModelScope.launch { repo.deleteMessageForMe(message) }
     }
 
     fun setSelfDestruct(chatId: String, seconds: Int) {

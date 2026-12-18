@@ -231,7 +231,7 @@ class GlobalP2pTransport {
         onPacketReceived = onTextFrame
         onAudioPacketReceived = onAudioFrame
         clearnetAllowed = allowClearnetDht
-        this.localNodeId = localNodeId
+        this.localNodeId = NodeIdPolicy.canonical(localNodeId) ?: localNodeId
 
         val existing = udpSocket
         val sock = if (existing != null && !existing.isClosed &&
@@ -437,8 +437,11 @@ class GlobalP2pTransport {
 
     fun setClearnetEnabled(enabled: Boolean, localNodeId: String?, listenPort: Int) {
         clearnetAllowed = enabled
-        if (!localNodeId.isNullOrBlank()) this.localNodeId = localNodeId
-        if (listenPort > 0) this.listenPort = listenPort
+        if (!localNodeId.isNullOrBlank()) {
+            this.localNodeId = NodeIdPolicy.canonical(localNodeId) ?: localNodeId
+        }
+        // v1.1.8: transport listenPort only from bind (start()); a caller
+        // passing telemetry's stale port previously poisoned announces.
         mainlineDht.setClearnetEnabled(enabled)
         if (!enabled) {
             // Stop originating clearnet traffic immediately; the receive path
@@ -533,7 +536,36 @@ class GlobalP2pTransport {
         return mainlineDht.lookupPeerEndpoints(targetNodeId)
     }
 
-    fun registerPeerCandidate(candidate: PeerEndpointCandidate) {
+    fun isUdpAlive(): Boolean = udpSocket?.isClosed == false
+
+    /** Identity propagation (v1.1.8): canonical id to DHT + immediate
+     *  re-announce on the ACTUAL bound port. */
+    fun setLocalIdentity(nodeId: String, boundPort: Int, clearnet: Boolean) {
+        val canon = NodeIdPolicy.canonical(nodeId) ?: nodeId
+        val changed = localNodeId != canon
+        localNodeId = canon
+        // listenPort comes only from bind (start()); never from callers.
+        val port = udpSocket?.localPort?.takeIf { it in 1..65535 } ?: listenPort
+        if (changed && clearnet && port > 0) {
+            mainlineDht.configure(canon, { udpSocket }, true)
+            ensureScope().launch { mainlineDht.bootstrapAndAnnounceSelf(canon, port) }
+        }
+    }
+
+    fun invalidateLanCandidateByPrefix(prefix: String) {
+        val p = prefix.lowercase()
+        dhtPeers.entries.forEach { (id, cand) ->
+            if (id.startsWith(p) && cand.lanIp != null && !cand.verified) {
+                dhtPeers.compute(id) { _, cur ->
+                    cur?.copy(lanIp = null, lanPort = 0, reachable = false)
+                }
+            }
+        }
+    }
+
+    fun registerPeerCandidate(candidateRaw: PeerEndpointCandidate) {
+        val candidate = NodeIdPolicy.canonical(candidateRaw.nodeId)
+            ?.let { candidateRaw.copy(nodeId = it) } ?: candidateRaw
         // All merging goes through EndpointPolicy: a port is only written
         // with its own IP, LAN/public fields only accept matching IP
         // classes, and a reachable mapped port is never downgraded to the

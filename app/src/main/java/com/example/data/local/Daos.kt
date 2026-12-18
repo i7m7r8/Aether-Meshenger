@@ -69,7 +69,7 @@ interface ChatDao {
 
 @Dao
 interface MessageDao {
-    @Query("SELECT * FROM messages WHERE chatId = :chatId ORDER BY blockIndex ASC, timestamp ASC")
+    @Query("SELECT * FROM messages WHERE chatId = :chatId AND hiddenForMe = 0 ORDER BY blockIndex ASC, timestamp ASC")
     fun observeMessagesForChat(chatId: String): Flow<List<MessageEntity>>
 
     @Query("SELECT * FROM messages WHERE chatId = :chatId ORDER BY blockIndex ASC")
@@ -104,6 +104,30 @@ interface MessageDao {
 
     @Query("SELECT * FROM messages WHERE messageId = :messageId LIMIT 1")
     suspend fun getMessage(messageId: String): MessageEntity?
+    @Query("UPDATE messages SET content = :content, editedAt = :editedAt WHERE messageId = :messageId")
+    suspend fun applyEdit(messageId: String, content: String, editedAt: Long)
+    @Query("UPDATE messages SET content = '', attachmentUri = NULL, reactions = '', deletedAt = :deletedAt, isPinned = 0 WHERE messageId = :messageId")
+    suspend fun applyDeleteTombstone(messageId: String, deletedAt: Long)
+    @Query("UPDATE messages SET hiddenForMe = 1 WHERE messageId = :messageId")
+    suspend fun hideForMe(messageId: String)
+    @Query("UPDATE messages SET replyToPreview = :preview WHERE replyToMessageId = :messageId")
+    suspend fun updateReplyPreviews(messageId: String, preview: String?)
+    @Query("SELECT * FROM messages WHERE chatId = :chatId AND hiddenForMe = 0 ORDER BY blockIndex DESC LIMIT 1")
+    suspend fun getLatestVisibleMessage(chatId: String): MessageEntity?
+}
+
+@Dao
+interface PendingMessageOpDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(op: PendingMessageOpEntity)
+    @Query("SELECT * FROM pending_message_ops WHERE messageId = :messageId ORDER BY opAt ASC")
+    suspend fun getForMessage(messageId: String): List<PendingMessageOpEntity>
+    @Query("DELETE FROM pending_message_ops WHERE messageId = :messageId")
+    suspend fun deleteForMessage(messageId: String)
+    @Query("DELETE FROM pending_message_ops WHERE createdAt < :cutoff")
+    suspend fun deleteOlderThan(cutoff: Long)
+    @Query("DELETE FROM pending_message_ops")
+    suspend fun deleteAll()
 }
 
 @Dao
@@ -179,6 +203,8 @@ interface RatchetSessionDao {
 
     @Query("DELETE FROM ratchet_sessions")
     suspend fun deleteAllSessions()
+    @Query("SELECT COUNT(*) FROM ratchet_sessions")
+    suspend fun countSessions(): Int
 }
 
 
@@ -210,6 +236,8 @@ interface OutboxDao {
 
     @Query("DELETE FROM outbox")
     suspend fun deleteAll()
+    @Query("SELECT * FROM outbox WHERE messageId = :messageId")
+    suspend fun getForMessage(messageId: String): List<OutboxEntity>
 }
 
 @Dao

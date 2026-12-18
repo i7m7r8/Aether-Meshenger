@@ -322,6 +322,31 @@ object IdentityCrypto {
     }
 
     /**
+     * Signed bundle v3 (v1.1.8): Ed25519 signature over the v2 bundle
+     * string, carried as a SEPARATE field (payload "bundleSig" / QR
+     * "bsig") so v1.1.7 peers still parse the bundle and ignore the
+     * extra field. Receivers verify when present; absence = legacy
+     * unsigned bundle, accepted with a diagnostic (never silently
+     * trusted more than before: nodeId binding still checked).
+     */
+    fun bundleSignature(material: IdentityKeyMaterial): String {
+        val bundle = material.publicBundle().encode()
+        val sig = sign(material.ed25519Private, "AETHER-BUNDLE-V3|$bundle".toByteArray(Charsets.UTF_8))
+        return CryptoEncoding.encodeBase64(sig)
+    }
+
+    fun verifyBundleSignature(bundle: String, signatureB64: String?): Boolean {
+        if (signatureB64.isNullOrBlank()) return false
+        val keys = PeerPublicKeys.decode(bundle) ?: return false
+        val sig = runCatching { CryptoEncoding.decodeBase64(signatureB64.trim()) }.getOrNull()
+            ?: return false
+        return verify(
+            keys.ed25519Public,
+            "AETHER-BUNDLE-V3|$bundle".toByteArray(Charsets.UTF_8), sig
+        )
+    }
+
+    /**
      * X25519 agreement. @throws SecurityException if the peer public key is
      * a low-order point producing an all-zero shared secret (RFC 7748 §6.1).
      */

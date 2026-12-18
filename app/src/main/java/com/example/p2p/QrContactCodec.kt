@@ -20,7 +20,8 @@ data class ParsedPeerQr(
     val fingerprint: String,
     val isParanoidQr: Boolean,
     val publicIp: String? = null,
-    val publicPort: Int = 0
+    val publicPort: Int = 0,
+    val bundleSig: String = ""
 )
 
 object QrContactCodec {
@@ -35,7 +36,8 @@ object QrContactCodec {
         realOnionAddress: String?,
         paranoidQr: Boolean,
         publicIp: String? = null,
-        publicPort: Int = 0
+        publicPort: Int = 0,
+        bundleSig: String = ""
     ): String {
         val onion = realOnionAddress?.takeIf { it.endsWith(".onion") } ?: identity.onionAddress
         val params = linkedMapOf(
@@ -48,8 +50,10 @@ object QrContactCodec {
             "pk" to identity.publicBundle,
             "fp" to identity.fingerprint
         )
+        if (bundleSig.isNotBlank()) params["bsig"] = bundleSig
         if (!paranoidQr) {
-            if (lanIp.isNotBlank()) params["ip"] = lanIp
+            // Only advertise a usable LAN IP (never VPN/CGNAT/loopback).
+            if (EndpointPolicy.isWifiLanIp(lanIp)) params["ip"] = lanIp
             if (!publicIp.isNullOrBlank() && publicPort > 0) {
                 params["pub"] = "$publicIp:$publicPort"
             }
@@ -68,7 +72,7 @@ object QrContactCodec {
                 "aethermesh" -> {
                     if (uri.authority != "peer") return null
                     val queryParams = parseQuery(uri.rawQuery)
-                    val nodeId = queryParams["id"]?.takeIf { it.isNotBlank() } ?: return null
+                    val nodeId = NodeIdPolicy.canonical(queryParams["id"]) ?: return null
                     val name = queryParams["name"]?.takeIf { it.isNotBlank() } ?: "Peer ${nodeId.take(6)}"
                     val mode = queryParams["mode"] ?: "normal"
                     val ip = queryParams["ip"]?.takeIf { it.isNotBlank() }
@@ -91,11 +95,12 @@ object QrContactCodec {
                         fingerprint = fp,
                         isParanoidQr = mode == "paranoid" || (ip == null && pubIp == null),
                         publicIp = pubIp,
-                        publicPort = pubPort
+                        publicPort = pubPort,
+                        bundleSig = queryParams["bsig"] ?: ""
                     )
                 }
                 "aether" -> {
-                    val nodeId = uri.userInfo?.takeIf { it.isNotBlank() } ?: return null
+                    val nodeId = NodeIdPolicy.canonical(uri.userInfo) ?: return null
                     val host = uri.host?.takeIf { it.isNotBlank() } ?: return null
                     val port = if (uri.port > 0) uri.port else 42420
                     val isOnion = host.endsWith(".onion", ignoreCase = true)

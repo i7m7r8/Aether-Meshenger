@@ -29,7 +29,10 @@ object QuantumCryptoEngine {
         val blockHash: String,
         val senderNodeId: String,
         val timestamp: Long,
-        val content: String
+        val content: String,
+        /** Edited/deleted/hidden: content legitimately differs from the
+         *  hashed original; verify linkage only, not content hash. */
+        val skipContentHash: Boolean = false
     )
 
     fun sha256(bytes: ByteArray): ByteArray = IdentityCrypto.sha256(bytes)
@@ -93,7 +96,7 @@ object QuantumCryptoEngine {
                 recomputedHash.toByteArray(Charsets.UTF_8),
                 block.blockHash.toByteArray(Charsets.UTF_8)
             )
-            if (!hashMatches) {
+            if (!hashMatches && !block.skipContentHash) {
                 return ChainVerificationResult(blocks.size, verified, false, block.blockIndex.toInt())
             }
             verified++

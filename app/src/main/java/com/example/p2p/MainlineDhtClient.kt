@@ -180,8 +180,18 @@ data class PublicDhtStatus(
     val announcedSwarmKeys: Int = 0,
     val resolvedPeersCount: Int = 0,
     val lastAnnounceAtMs: Long = 0L,
-    val statusText: String = "Public BitTorrent BEP-5 DHT standby"
-)
+    val statusText: String = "Public BitTorrent BEP-5 DHT standby",
+    /** v1.1.8 diagnostics: last lookup result count/endpoints, announce acks. */
+    val lastLookupCount: Int = 0,
+    val lastLookupEndpoints: String = "",
+    val lastAnnounceAcks: Int = 0,
+    val lastLookupAtMs: Long = 0L
+) {
+    fun diagnosticsLine(): String =
+        "dht nodes=$routingNodesCount bootstrapped=$isBootstrapped " +
+            "lastLookup=$lastLookupCount endpoints=$lastLookupEndpoints " +
+            "announceAcks=$lastAnnounceAcks lastAnnounceAt=$lastAnnounceAtMs"
+}
 
 private fun ByteArray.toHexString(): String = joinToString("") { "%02x".format(it) }
 
@@ -375,7 +385,9 @@ class MainlineDhtClient {
 
     private val routingTable = ConcurrentHashMap<String, DhtNodeEntry>()
     private val nodeFailures = ConcurrentHashMap<String, Int>()
-    private val writeTokens = ConcurrentHashMap<String, ByteArray>()
+    /** Referral candidates (unverified): never admitted to routing,
+     *  never refresh lastSeen; only a direct response verifies. */
+    private val referralCandidates = ConcurrentHashMap<String, DhtNodeEntry>()
     private val discoveredEndpointsByInfoHash = ConcurrentHashMap<String, MutableSet<InetSocketAddress>>()
     private val peerStore = DhtPeerStore()
     private val tokenIssuer = DhtWriteToken.random()
@@ -434,7 +446,7 @@ class MainlineDhtClient {
             // tokens so nothing clearnet-shaped lingers or completes later.
             pendingQueries.values.forEach { it.deferred.cancel() }
             pendingQueries.clear()
-            writeTokens.clear()
+            referralCandidates.clear()
             _status.update {
                 it.copy(
                     isBootstrapped = false,
@@ -500,13 +512,12 @@ class MainlineDhtClient {
                 if (remoteId != null && remoteId.size == 20) {
                     addRoutingNode(DhtNodeEntry(remoteId, senderIp, senderPort))
                 }
-                val token = (rDict.entries["token"] as? BencodeValue.BBytes)?.bytes
-                if (token != null && token.isNotEmpty()) {
-                    writeTokens["$senderIp:$senderPort"] = token
-                }
+                // Referrals are NOT verified: cache as candidates only
+                // (capped), never routing admission / lastSeen refresh.
                 val compactNodes = (rDict.entries["nodes"] as? BencodeValue.BBytes)?.bytes
                 if (compactNodes != null) {
-                    decodeCompactNodes(compactNodes).forEach { addRoutingNode(it) }
+                    decodeCompactNodes(compactNodes).take(MAX_NODES_PER_RESPONSE)
+                        .forEach { noteReferral(it) }
                 }
                 pending.deferred.complete(rDict)
             }
@@ -665,10 +676,16 @@ class MainlineDhtClient {
             return
         }
         try {
+            var runNodeId = localNodeId
+            var runPort = listenPort
             do {
                 announceDirty.set(false)
-                announceOnce(localNodeId, listenPort)
-            } while (announceDirty.get() && enabled && pendingAnnouncePort in 1..65535)
+                announceOnce(runNodeId, runPort)
+                // Dirty rerun uses the PENDING (newest) identity/port,
+                // not the stale values this run started with.
+                if (pendingAnnounceNodeId.isNotBlank()) runNodeId = pendingAnnounceNodeId
+                if (pendingAnnouncePort in 1..65535) runPort = pendingAnnouncePort
+            } while (announceDirty.get() && enabled && runPort in 1..65535)
         } finally {
             bootstrapInFlight.set(false)
             // A request that arrived in the tiny window after the loop
@@ -701,8 +718,11 @@ class MainlineDhtClient {
             evictDeadRoutingNodes()
 
             val ownInfoHash = derivePeerInfoHash(localNodeId)
-            val ownAcks = announceInfoHash(ownInfoHash, listenPort)
-            val meshAcks = announceInfoHash(GLOBAL_MESH_INFO_HASH, listenPort)
+            val (ownAcks, meshAcks) = coroutineScope {
+                val own = async(Dispatchers.IO) { announceInfoHash(ownInfoHash, listenPort) }
+                val mesh = async(Dispatchers.IO) { announceInfoHash(GLOBAL_MESH_INFO_HASH, listenPort) }
+                own.await() to mesh.await()
+            }
             val totalAcks = ownAcks + meshAcks
             val announcedKeys = listOf(ownAcks, meshAcks).count { it > 0 }
 
@@ -713,6 +733,7 @@ class MainlineDhtClient {
                     isBootstrapped = ok,
                     routingNodesCount = nodeCount,
                     announcedSwarmKeys = announcedKeys,
+                    lastAnnounceAcks = totalAcks,
                     lastAnnounceAtMs = if (totalAcks > 0) {
                         System.currentTimeMillis()
                     } else {
@@ -759,7 +780,16 @@ class MainlineDhtClient {
                 .getOrPut(infoHash.toHexString()) { ConcurrentHashMap.newKeySet() }
                 .addAll(found)
         }
-        _status.update { it.copy(resolvedPeersCount = found.size) }
+        _status.update {
+            it.copy(
+                resolvedPeersCount = found.size,
+                lastLookupCount = found.size,
+                lastLookupEndpoints = found.take(8).joinToString(",") { a ->
+                    "${a.address?.hostAddress}:${a.port}"
+                },
+                lastLookupAtMs = System.currentTimeMillis()
+            )
+        }
         return found.toList()
     }
 
@@ -814,7 +844,10 @@ class MainlineDhtClient {
         method: String,
         seedNodes: List<DhtNodeEntry>,
         seedRetries: Int,
-        timeoutMs: Long
+        timeoutMs: Long,
+        /** Peer lookups may return early once values are in hand;
+         *  announce lookups must NOT (they need closest token holders). */
+        earlyValueReturn: Boolean = true
     ): LookupResult {
         val known = LinkedHashMap<String, DhtNodeEntry>()
         closestNodes(target, ROUTING_TABLE_MAX).forEach { known[it.key] = it }
@@ -880,6 +913,14 @@ class MainlineDhtClient {
                 nodeFailures.remove(node.key)
                 // Prefer the id the node itself reported over any placeholder.
                 val reportedId = (r.entries["id"] as? BencodeValue.BBytes)?.bytes
+                if (node.key !in seedKeys && !isPlaceholderId(node.nodeId) &&
+                    reportedId != null && reportedId.size == 20 &&
+                    !reportedId.contentEquals(node.nodeId)
+                ) {
+                    // r.id mismatch from a known node: spoof/misdirected,
+                    // ignore the whole response.
+                    continue
+                }
                 val responder = if (reportedId != null && reportedId.size == 20) {
                     DhtNodeEntry(reportedId, node.ip, node.port)
                 } else {
@@ -893,10 +934,16 @@ class MainlineDhtClient {
                 if (token != null && token.isNotEmpty()) {
                     tokensByNode[node.key] = token
                 }
-                values.addAll(extractCompactValues(r))
+                // Values: public-IP only (private/CGNAT values are
+                // unreachable poison), capped per response.
+                values.addAll(
+                    extractCompactValues(r).take(MAX_VALUES_PER_RESPONSE)
+                        .filter { isPublicIpv4(it.address?.hostAddress ?: "") }
+                )
                 val nodesBytes = (r.entries["nodes"] as? BencodeValue.BBytes)?.bytes
                 if (nodesBytes != null) {
-                    for (candidate in decodeCompactNodes(nodesBytes)) {
+                    for (candidate in decodeCompactNodes(nodesBytes).take(MAX_NODES_PER_RESPONSE)) {
+                        noteReferral(candidate)
                         if (isPlaceholderId(candidate.nodeId)) continue
                         if (candidate.nodeId.contentEquals(localDhtId)) continue
                         if (!isPublicIpv4(candidate.ip)) continue
@@ -905,6 +952,7 @@ class MainlineDhtClient {
                 }
             }
 
+            if (earlyValueReturn && values.isNotEmpty() && round >= 2) break
             if (values.size >= MAX_VALUES_PER_LOOKUP) break
 
             // Stabilization: the closest-K set did not change this round and
@@ -938,14 +986,24 @@ class MainlineDhtClient {
      */
     private suspend fun announceInfoHash(infoHash: ByteArray, listenPort: Int): Int {
         if (!enabled) return 0
-        val lookup = iterativeLookup(
+        var lookup = iterativeLookup(
             target = infoHash,
             method = "get_peers",
             seedNodes = emptyList(),
             seedRetries = 0,
-            timeoutMs = LOOKUP_QUERY_TIMEOUT_MS
+            timeoutMs = LOOKUP_QUERY_TIMEOUT_MS,
+            earlyValueReturn = false
         )
-        val targets = lookup.tokenHolders.take(K)
+        var targets = lookup.tokenHolders.take(K)
+        if (targets.isEmpty()) {
+            // Retry once with fresh tokens (cold table / token rotation).
+            lookup = iterativeLookup(
+                target = infoHash, method = "get_peers", seedNodes = emptyList(),
+                seedRetries = 0, timeoutMs = LOOKUP_QUERY_TIMEOUT_MS,
+                earlyValueReturn = false
+            )
+            targets = lookup.tokenHolders.take(K)
+        }
         if (targets.isEmpty()) return 0
         val acks = coroutineScope {
             targets.map { (node, token) ->
@@ -965,7 +1023,7 @@ class MainlineDhtClient {
                             "token" to BencodeCodec.bytes(token)
                         ),
                         timeoutMs = LOOKUP_QUERY_TIMEOUT_MS,
-                        retries = 0,
+                        retries = 1,
                         allowPortMismatch = false
                     ) != null
                 }
@@ -1055,7 +1113,10 @@ class MainlineDhtClient {
                 "t" to BencodeCodec.bytes(tx),
                 "y" to BencodeCodec.str("q"),
                 "q" to BencodeCodec.str(method),
-                "a" to BencodeValue.BDict(args)
+                "a" to BencodeValue.BDict(args),
+                // BEP-42 read-only: mobile leaf node, do not add us to
+                // routing tables we cannot serve reliably.
+                "ro" to BencodeValue.BInt(1L)
             )
             try {
                 if (!sendRawUdp(ip, port, BencodeCodec.encode(req))) {
@@ -1099,12 +1160,34 @@ class MainlineDhtClient {
      * The table keeps the nodes closest to our own id; when full, a newcomer
      * only displaces the current farthest node if it is closer to us.
      */
+    private fun noteReferral(entry: DhtNodeEntry) {
+        if (entry.port !in 1..65535 || entry.nodeId.size != 20) return
+        if (isPlaceholderId(entry.nodeId) || entry.nodeId.contentEquals(localDhtId)) return
+        if (!isPublicIpv4(entry.ip)) return
+        if (routingTable.containsKey(entry.key)) return
+        if (referralCandidates.size >= ROUTING_TABLE_MAX * 2) referralCandidates.clear()
+        // No lastSeen refresh: referral time is not verification time.
+        referralCandidates.putIfAbsent(entry.key, entry.copy(lastSeenMs = 0L))
+    }
+
+    /** Verified-only admission (direct response/query from the node). */
     private fun addRoutingNode(entry: DhtNodeEntry) {
         if (entry.port !in 1..65535) return
         if (entry.nodeId.size != 20 || isPlaceholderId(entry.nodeId)) return
         if (entry.nodeId.contentEquals(localDhtId)) return
         if (!isPublicIpv4(entry.ip)) return
         val refreshed = entry.copy(lastSeenMs = System.currentTimeMillis())
+        referralCandidates.remove(entry.key)
+        // Diversity cap: at most 16 nodes sharing the first XOR byte
+        // prefix vs our id, so one prefix cluster cannot crowd out the
+        // spread needed for lookups toward arbitrary targets.
+        if (!routingTable.containsKey(entry.key)) {
+            val prefix = (entry.nodeId[0].toInt() xor localDhtId[0].toInt()) and 0xFF
+            val samePrefix = routingTable.values.count {
+                ((it.nodeId[0].toInt() xor localDhtId[0].toInt()) and 0xFF) == prefix
+            }
+            if (samePrefix >= MAX_PER_XOR_PREFIX && routingTable.size >= ROUTING_TABLE_MAX / 2) return
+        }
         if (!routingTable.containsKey(entry.key) && routingTable.size >= ROUTING_TABLE_MAX) {
             val farthest = routingTable.values.maxWithOrNull { a, b ->
                 compareXorDistance(a.nodeId, b.nodeId, localDhtId)
@@ -1136,6 +1219,9 @@ class MainlineDhtClient {
         const val ROUTING_TABLE_MAX: Int = 128
 
         private const val MAX_VALUES_PER_LOOKUP: Int = 32
+        private const val MAX_NODES_PER_RESPONSE: Int = 16
+        private const val MAX_VALUES_PER_RESPONSE: Int = 16
+        private const val MAX_PER_XOR_PREFIX: Int = 16
         private const val MAX_NODE_FAILURES: Int = 3
         private const val STALE_NODE_MS: Long = 15 * 60_000L
         private const val MAX_STALE_PINGS_PER_BOOTSTRAP: Int = 8
@@ -1157,7 +1243,7 @@ class MainlineDhtClient {
         }
 
         fun derivePeerInfoHash(nodeId: String): ByteArray {
-            return sha1("aethermesh-node-v1:${nodeId.trim()}".toByteArray(Charsets.UTF_8))
+            return sha1("aethermesh-node-v1:${nodeId.trim().lowercase()}".toByteArray(Charsets.UTF_8))
         }
 
         fun deriveDhtSelfId(nodeId: String): ByteArray {
@@ -1228,9 +1314,9 @@ class MainlineDhtClient {
         }
 
         fun decodeCompactNodes(raw: ByteArray): List<DhtNodeEntry> {
-            val out = ArrayList<DhtNodeEntry>(raw.size / 26)
+            val out = ArrayList<DhtNodeEntry>(minOf(raw.size / 26, 64))
             var i = 0
-            while (i + 26 <= raw.size) {
+            while (i + 26 <= raw.size && out.size < 64) {
                 val id = raw.copyOfRange(i, i + 20)
                 val ipBytes = raw.copyOfRange(i + 20, i + 24)
                 val port = ((raw[i + 24].toInt() and 0xFF) shl 8) or (raw[i + 25].toInt() and 0xFF)
@@ -1278,7 +1364,7 @@ class MainlineDhtClient {
 
         fun extractCompactValues(rDict: BencodeValue.BDict): List<InetSocketAddress> {
             val list = (rDict.entries["values"] as? BencodeValue.BList)?.items ?: return emptyList()
-            return list.mapNotNull { item ->
+            return list.take(64).mapNotNull { item ->
                 (item as? BencodeValue.BBytes)?.bytes?.let { decodeCompactPeer(it) }
             }
         }
