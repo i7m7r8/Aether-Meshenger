@@ -2630,7 +2630,7 @@ class AetherRepository(
         // loop re-encrypted per attempt, burning 3 ratchet counters per
         // call signal; offline-call retries could burn >256 counters and
         // permanently brick the session (MAX_SKIP on the receiver).
-        val envelope = runCatching { encryptSecureEnvelope(peer, payload, forceAdopt) }.getOrNull()
+        val envelope = runCatching { encryptSecureEnvelope(peer, payload) }.getOrNull()
         if (envelope == null) {
             _callSignalingWarning.value =
                 "Signaling not ACKed: session/encrypt error"
