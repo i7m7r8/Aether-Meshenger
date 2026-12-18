@@ -16,8 +16,11 @@ android {
     versionName = "1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-    // Only the locales the app ships; strips library translations.
-    resourceConfigurations += listOf("en", "bn")
+  }
+
+  // Only the locales the app ships; strips library translations.
+  androidResources {
+    localeFilters += listOf("en", "bn")
   }
 
   // Per-ABI APKs: a phone downloads/installs one ABI instead of all of
@@ -92,15 +95,6 @@ android {
       // stored uncompressed for direct mmap: large size win.
       useLegacyPackaging = false
       pickFirsts += listOf("lib/**/libc++_shared.so")
-    }
-    resources {
-      excludes += listOf(
-        "/META-INF/{AL2.0,LGPL2.1}",
-        "/META-INF/*.version",
-        "/META-INF/*.kotlin_module",
-        "kotlin/**",
-        "/*.properties"
-      )
     }
   }
   dependenciesInfo {
@@ -210,9 +204,10 @@ tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
 // CI uploads app/build/outputs/apk/debug/app-debug.apk; with ABI splits the
 // arm64 APK is named app-arm64-v8a-debug.apk. Copy it to the expected name
 // and print every APK size as a CI annotation for before/after tracking.
+val apkOutputDir = layout.buildDirectory.dir("outputs/apk")
 val copyArm64DebugApk by tasks.registering {
   doLast {
-    val dir = layout.buildDirectory.dir("outputs/apk/debug").get().asFile
+    val dir = apkOutputDir.get().dir("debug").asFile
     val arm64 = java.io.File(dir, "app-arm64-v8a-debug.apk")
     if (arm64.exists()) {
       arm64.copyTo(java.io.File(dir, "app-debug.apk"), overwrite = true)
@@ -222,7 +217,7 @@ val copyArm64DebugApk by tasks.registering {
 val printApkSizes by tasks.registering {
   doLast {
     listOf("debug", "release").forEach { type ->
-      val dir = layout.buildDirectory.dir("outputs/apk/$type").get().asFile
+      val dir = apkOutputDir.get().dir(type).asFile
       dir.listFiles { f -> f.extension == "apk" }?.sortedBy { it.name }?.forEach { apk ->
         println("::notice::AETHER_APK_SIZE " + type + "/" + apk.name + " = " + apk.length() + " bytes")
       }
