@@ -229,9 +229,11 @@ val printApkSizes by tasks.registering {
     }
   }
 }
-tasks.named("assembleDebug") {
+// matching().configureEach: AGP registers assemble tasks after script
+// evaluation, so tasks.named() here would throw UnknownTaskException.
+tasks.matching { it.name == "assembleDebug" }.configureEach {
   finalizedBy(copyArm64DebugApk, printApkSizes)
 }
-tasks.named("assembleRelease") {
+tasks.matching { it.name == "assembleRelease" }.configureEach {
   finalizedBy(printApkSizes)
 }
