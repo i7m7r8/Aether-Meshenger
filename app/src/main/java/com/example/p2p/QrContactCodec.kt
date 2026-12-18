@@ -72,7 +72,11 @@ object QrContactCodec {
                 "aethermesh" -> {
                     if (uri.authority != "peer") return null
                     val queryParams = parseQuery(uri.rawQuery)
-                    val nodeId = NodeIdPolicy.canonical(queryParams["id"]) ?: return null
+                    // Canonicalize valid ids; legacy/non-40hex ids parse
+                    // through and are rejected visibly at add time.
+                    val nodeId = NodeIdPolicy.canonical(queryParams["id"])
+                        ?: queryParams["id"]?.trim()?.lowercase()?.takeIf { it.isNotBlank() }
+                        ?: return null
                     val name = queryParams["name"]?.takeIf { it.isNotBlank() } ?: "Peer ${nodeId.take(6)}"
                     val mode = queryParams["mode"] ?: "normal"
                     val ip = queryParams["ip"]?.takeIf { it.isNotBlank() }
@@ -100,7 +104,9 @@ object QrContactCodec {
                     )
                 }
                 "aether" -> {
-                    val nodeId = NodeIdPolicy.canonical(uri.userInfo) ?: return null
+                    val nodeId = NodeIdPolicy.canonical(uri.userInfo)
+                        ?: uri.userInfo?.trim()?.lowercase()?.takeIf { it.isNotBlank() }
+                        ?: return null
                     val host = uri.host?.takeIf { it.isNotBlank() } ?: return null
                     val port = if (uri.port > 0) uri.port else 42420
                     val isOnion = host.endsWith(".onion", ignoreCase = true)
