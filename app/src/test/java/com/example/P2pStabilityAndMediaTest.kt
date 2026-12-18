@@ -7,9 +7,11 @@ import com.example.data.local.MessageType
 import com.example.p2p.GlobalP2pTransport
 import com.example.p2p.PeerEndpointCandidate
 import com.example.p2p.TorrentStreamServer
+import com.example.p2p.parseTorrentStreamTarget
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -66,6 +68,18 @@ class P2pStabilityAndMediaTest {
         assertTrue(magnet.contains("custom.tracker.org"))
         assertTrue(magnet.contains("tracker.opentrackr.org"))
         server.shutdown()
+    }
+
+    @Test
+    fun torrentStreamRouteRequiresAValidHashAndCapabilityToken() {
+        val hash = "0123456789abcdef0123456789abcdef01234567"
+        val token = "a".repeat(64)
+        val parsed = parseTorrentStreamTarget("/stream/$hash/$token?start=0")
+        assertEquals(hash, parsed?.infoHash)
+        assertEquals(token, parsed?.token)
+        assertNull(parseTorrentStreamTarget("/stream/$hash"))
+        assertNull(parseTorrentStreamTarget("/stream/$hash/${"g".repeat(64)}"))
+        assertNull(parseTorrentStreamTarget("/stream/$hash/$token/extra"))
     }
 
     @Test

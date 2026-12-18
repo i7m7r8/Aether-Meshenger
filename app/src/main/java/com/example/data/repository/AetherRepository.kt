@@ -653,7 +653,7 @@ class AetherRepository(
                     )
                 )
                 CallNotificationManager.showContactRequestNotification(
-                    context, event.requestId, event.senderNodeId, event.displayName
+                    context, event.requestId, event.senderNodeId, event.displayName, event.bio
                 )
             }
             is IncomingP2pEvent.ContactRequestAccepted -> {

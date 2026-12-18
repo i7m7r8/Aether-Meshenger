@@ -16,7 +16,7 @@ data class LocalIdentityEntity(
     val listenPort: Int,
     val createdAt: Long,
     /** PeerPublicKeys.encode() bundle: Ed25519 + X25519 + ML-KEM-768 public keys. */
-    val publicBundle: String = "",
+    @ColumnInfo(defaultValue = "''") val publicBundle: String = "",
     /** IdentityKeyMaterial private bundle, wrapped with Android Keystore AES-GCM. */
     val privateKeyBundleWrapped: String = ""
 )
@@ -143,7 +143,7 @@ data class ContactRequestEntity(
     val onionAddress: String = "",
     val publicKeyHex: String = "",
     val direction: ContactRequestDirection,
-    val publicBundle: String = "",
+    @ColumnInfo(defaultValue = "''") val publicBundle: String = "",
     val status: ContactRequestStatus = ContactRequestStatus.PENDING,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis()

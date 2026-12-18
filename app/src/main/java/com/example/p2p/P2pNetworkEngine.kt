@@ -847,31 +847,7 @@ class P2pNetworkEngine(private val context: Context) {
 
     private fun ackKeyFor(frame: String): String? {
         val parts = frame.split("|")
-        if (parts.firstOrNull() == "DHT_SYNC" && clearnetEnabled) {
-            // Unverified endpoint hints only (nodeId + public endpoint).
-            parts.getOrNull(2)?.split(";")?.forEach { row ->
-                val cols = row.split(",")
-                if (cols.size >= 4 && cols[0].isNotBlank() &&
-                    cols[0] != currentIdentity?.nodeId && cols[2].isNotBlank()
-                ) {
-                    val existing = globalTransport.dhtPeers[cols[0]]
-                    globalTransport.registerPeerCandidate(
-                        PeerEndpointCandidate(
-                            nodeId = cols[0],
-                            displayName = existing?.displayName ?: "Peer ${cols[0].take(6)}",
-                            lanIp = existing?.lanIp,
-                            lanPort = existing?.lanPort ?: (cols[3].toIntOrNull() ?: 42420),
-                            publicIp = cols[2],
-                            publicPort = cols[3].toIntOrNull() ?: 42420,
-                            onionAddress = existing?.onionAddress,
-                            publicKeyHex = existing?.publicKeyHex ?: ""
-                        )
-                    )
-                }
-            }
-            return
-        }
-        if (parts.firstOrNull() != "A2") return null
+                if (parts.firstOrNull() != "A2") return null
         return when (parts.getOrNull(1)) {
             "SECURE" -> {
                 val payload = runCatching {
