@@ -152,3 +152,21 @@ dependencies {
   "ksp"(libs.androidx.room.compiler)
   // "ksp"(libs.moshi.kotlin.codegen)
 }
+
+// Surface exact build/test failures as GitHub Actions annotations.
+gradle.buildFinished {
+  failure?.let { f ->
+    val chain = generateSequence(f) { it.cause }.take(6)
+      .joinToString(" <- ") { it.toString() }
+    println("::error::AETHER_CI_ERROR " + chain.replace("\n", " | ").take(1500))
+  }
+}
+tasks.withType<Test>().configureEach {
+  afterSuite { desc, result ->
+    if (desc.parent == null && result.failedTestCount > 0) {
+      println("::error::AETHER_CI_TESTS failed=" + result.failedTestCount +
+        " total=" + result.testCount)
+    }
+  }
+  testLogging { events("failed"); exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL }
+}
