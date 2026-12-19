@@ -59,9 +59,9 @@ caller cancels every other ringing device with a Hangup.
   device they are holding, or lets the ring expire.
 - Own-device outgoing-call sync (tablet shows "calling
   from phone") is not part of this slice.
-- The cancelled device records the ring as missed;
-  "answered on another device" history sync is owed
-  with own-device call-history sync.
+- The cancelled device records answered-elsewhere via
+  own-device sync — see `answered-elsewhere-sync.md`
+  (this limit is superseded).
 
 ## Verification
 

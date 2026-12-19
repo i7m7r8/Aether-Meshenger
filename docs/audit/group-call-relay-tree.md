@@ -84,3 +84,110 @@ audio because full mesh costs every phone n-1 uploads.
 - Depth adds latency per hop; active-speaker tiles should be
   subscribed preferentially (existing video_subscriptions).
 - Multi-phone large-call device proof is owed.
+
+## Repair churn audit (2026-12-19, later)
+
+The BFS-fill tree above was deterministic but not
+*stable*: placement order was a global sort, so one
+early relay leaving (or one early-sorting peer joining)
+shifted every later placement — measured 665 of 998
+participants reparented in a 1,000-person call, i.e.
+hundreds of live legs torn down and renegotiated at
+once, exactly when the call was already disturbed.
+
+Fix: `RelayTree::build` is now a consistent-hash slot
+claim, still computed identically from the roster alone
+on every phone (a late joiner needs no history):
+
+- Each willing node publishes `fanout` child slots on a
+  hash ring; claiming a slot is the only way to gain a
+  child, so the degree bound is unchanged.
+- Claims run in hash-rank order (root first, unwilling
+  last as leaves) and may only take a lower-ranked
+  owner's slot, so parent chains descend in rank and
+  cannot cycle.
+- A claim probes from its own hash and takes the
+  lowest-ranked owner among the first 3 free slots,
+  keeping depth logarithmic (max 12, mean ~6.7 at
+  1,000) without a global order to shift.
+
+Measured churn after the fix: one leave/join at 1,000
+participants reparents <=21 edges (typically <10),
+versus ~665 before; at 100 participants <=9. Guarded
+by `join_leave_churn_is_fanout_sized_not_roster_sized`.
+
+App-side repair bugs found in the same audit:
+
+- `sync_legs_to_tree` removed a reparented leg's slot
+  (dropping its `Arc<dyn PeerConnection>` without
+  closing) inside `apply_signal`; `reconcile_legs` then
+  looked the peer up in the already-synced slot map,
+  found nothing, and leaked the connection — it kept
+  forwarding on an edge the tree no longer had.
+  Retired connections now queue in the manager
+  (`take_retired_leg_pcs`).
+- Reconcile closed removed legs *before* creating
+  replacements, leaving the subtree behind a
+  reparented leg pathless for the whole ICE
+  negotiation. It is now make-before-break: create /
+  re-offer neighbour legs first, then close retired
+  ones (primary pipeline leg still never closed; its
+  slot is restored if repair moved it away, and a peer
+  that moved away and back keeps its live connection).
+
+Honest limits: depth is slightly worse than BFS fill
+(mean ~6.7 vs ~5.7 hops at 1,000, fan-out 3) — the
+price of stability. Multi-phone churn proof (relay
+leaves mid-call, subtree keeps media) is still owed.
+
+## Hash-grind audit (2026-12-19, later still)
+
+Rank, slot positions and claim probes were pure
+functions of the peer id, and peer ids (endpoint /
+identity keys) are cheap to generate offline. Measured
+against a 1,000-person roster: ~221 expected key
+generations to land a top-3 rank, ~408 for top-1 —
+seconds of work, once, for a shallow relay seat (and a
+large subtree behind it: drop/delay/reorder and traffic
+metadata for that subtree, though SFrame still blocks
+plaintext and forgery) in *every* call that identity
+ever joins. Slot/pick positions were equally grindable
+(target a specific victim's parent slot), and the
+advantage was persistent and predictable in advance.
+
+Fix: the tree is seeded per call. `hash64` now mixes a
+seed into rank/slot/pick, `RelayTree::build_seeded`
+takes it, and `GroupCallSession::relay_tree` passes the
+call id (host-chosen UUIDv7, ~74 random bits, shared by
+every participant via the signed invite, unknown before
+it). All phones still compute the identical tree, churn
+stability is unchanged, but a ground identity's rank is
+re-rolled every call — grinding must be redone per call
+against a seed the attacker only learns from the
+invite. Capability `relay_tree_seeded` advertised.
+Guarded by
+`ground_identity_advantage_does_not_survive_seeding`
+(200k-candidate grind finds a top-0.1% unseeded rank;
+across 64 seeds the same id is top-decile only at the
+chance rate; seeded determinism/degree/depth/churn;
+parentage re-rolls between calls). Standalone
+`rustc --test relay_tree.rs`: 10/10 pass.
+
+That remaining hole is now closed by joining-device
+pinning (see `group-call-invite-forking.md`): the host
+pins the rung device set at call creation, before the
+seed is disclosed, and each participant pins the
+snapshot its signed lists named at invite receipt,
+never widened on refresh. A device linked after the
+invite — the endpoint that could have been ground
+against the disclosed seed — is refused the slot for
+this call. Remaining honest limits: Sybil
+identities each get fan-out slots (roster admission is
+the bound, as before), a willing relay can always drop
+its own subtree's traffic (leg-health repair is the
+mitigation), and self-reported uplink fan-out is not
+yet gossiped/verified (capacities are defaults on every
+phone today, so there is nothing to lie about yet).
+Mixed-version calls: pre-seeding builds compute a
+different neighbour set, as they already did across the
+BFS-to-slot-claim change.

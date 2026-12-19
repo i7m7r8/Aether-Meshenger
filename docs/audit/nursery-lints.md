@@ -119,3 +119,51 @@ Push include: `Cargo.toml`,
 `crates/aether-app/src/location_trail_app.rs`,
 `docs/audit/nursery-lints.md`, and the gap-4 note in
 `docs/audit/ci-zero-warnings.md`.
+
+## Next tier (2026-12-19, later slice)
+
+Few-site fixes applied, promotion only where grep-provable
+workspace-wide (integrated clippy still lock-blocked:
+`cargo clippy -p aether-p2p` sat 230s on package-cache /
+build-directory locks under parallel agents, no compiler
+output — promoting an uncounted lint workspace-wide would
+risk turning CI red, the opposite of zero warnings):
+
+- `future_not_send` (2 sites, `aether-p2p/src/search.rs`):
+  `search_with_resolver` / `search_by_endpoint_id_text` now
+  take `&(impl EndpointIdResolver + Sync)`, so the returned
+  future is `Send`. Standalone clippy-driver check of the
+  pattern: no `future_not_send` warning with the bound.
+  Not promoted yet: app/media/messaging async fns uncounted
+  (Slint-side futures are legitimately non-Send).
+- `collection_is_never_read` (2 test sites,
+  `aether-p2p/src/protocol.rs`): permit vecs now assert
+  their length at the cap, so the collection is read, not
+  only held for its drop effect. Not promoted yet:
+  uncounted in app tests.
+- `suspicious_operation_groupings` (1 site seen,
+  `aether-media/src/auth_signaling.rs`): replay-window bit
+  tests parenthesised `(window[word] & bit) != 0`. Not
+  promoted yet: similar idioms exist tree-wide and the
+  exact trigger set needs a real clippy count.
+- `unnecessary_self_imports`: **promoted to `warn`** —
+  grep-verified no `use …::{self};` alone anywhere in the
+  tree (the one `use std::io::{self, …}` carries sibling
+  imports and does not trigger it). Now 22 promoted.
+
+Still next tier, unchanged: `redundant_pub_crate`,
+`option_if_let_else`, `or_fun_call`, `redundant_clone`,
+`use_self`, `tuple_array_conversions`,
+`branches_sharing_code`, `significant_drop_tightening` —
+fix + promote once a full-workspace clippy count exists
+(CI or a lock-free local run).
+
+Push include (this slice): `Cargo.toml`,
+`crates/aether-p2p/src/search.rs`,
+`crates/aether-p2p/src/protocol.rs`,
+`crates/aether-media/src/auth_signaling.rs`,
+`docs/audit/nursery-lints.md`. Touched Rust files
+rustfmt edition-2024 clean; integrated compile/test not
+locally proven (lock contention above), CI is the verdict.
+Device proof: none needed (lint-only + test asserts +
+a `Sync` bound on an internal resolver parameter).

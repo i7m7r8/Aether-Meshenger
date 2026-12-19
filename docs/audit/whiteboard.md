@@ -265,3 +265,68 @@ no shared canvas; Jami has no group whiteboard.
   snapshot, EXIF/GPS photo arriving stripped, rotated
   phone photo upright, GIF/WebP first frame, PNG/SVG
   export with the photo under the drawing, BN+EN 360px.
+- Z-order layers: paint order is now one unified list
+  (`CanvasBoard::ordered_items`, back to front) across
+  images, strokes, shapes and texts — screen, PNG and SVG
+  all render that order. Items never re-layered keep the
+  legacy order (images behind strokes/shapes interleaved
+  by placed time behind texts), so old boards render
+  unchanged. The Move tool's Bring to front / Forward /
+  Backward / Send to back buttons (EN+BN) re-layer the
+  selected own label/shape/image with one `ZOrder` op
+  carrying a fractional key chosen between the new
+  neighbours; per-item last-writer-wins by `z_millis`
+  (key tie-break), so concurrent moves of different
+  items both apply and every member sorts identically
+  (key, placed time, id). Author-only like erase/move;
+  a layer arriving before its item is held and applies
+  on landing only from the item's author (a planted
+  foreign layer is inert); snapshot chunks carry layers
+  (256/chunk) after the items; erase/clear drop them.
+  Key length is frame-bounded (128 elements, anti-DoS);
+  front/back renormalise to a short key, so the bound
+  never blocks re-layering. Capability
+  `whiteboard_z_order` advertised; old boards/snapshots
+  without `z_orders` still load/merge
+  (`#[serde(default)]`), older builds drop the unknown
+  op and keep legacy order until they update. Hit-testing grabs the nearest
+  item, ties to the topmost layer. Device proof owed:
+  two-phone bring-image-to-front over drawing, text to
+  back under a filled shape, forward/backward steps,
+  offline member converging via snapshot, PNG/SVG
+  export matching screen order, BN 360px layer row.
+
+## Stroke selection for layer buttons (2026-12-19)
+
+- Gap closed: core z-order already covered strokes, but
+  the Move tool could not select one, so the layer
+  buttons only ever acted on labels/shapes/images.
+- Core `stroke_hit_distance_sq`: distance to the painted
+  edge (0 anywhere on the ink, half-width subtracted),
+  segment joins crossed in draw order, single-point dot
+  and empty stroke handled. No wire change.
+- App: `SELECTED_STROKE` mutually exclusive with
+  label/shape/image via one `select_only` helper (every
+  select/clear site goes through it, so a stale pick
+  cannot survive open/close/place/undo/clear). Move-tool
+  tap competes across all four kinds on the same rule —
+  nearest, ties to the topmost layer — own items only.
+  Selected stroke paints the same halo as a shape;
+  status EN+BN says the layer buttons now act on it.
+- Honest limits: a stroke has no transform/resize op
+  (its points are the drawing), so dragging a selected
+  stroke moves nothing and the resize buttons say so
+  EN+BN instead of silently resizing a label underneath.
+  A selection whose item was erased/cleared remotely is
+  dropped on the next layer tap with a select-first
+  status. Capability `whiteboard_stroke_selection`
+  advertised (baseline updated); older builds already
+  converge stroke layers via `whiteboard_z_order`, they
+  just cannot pick a stroke themselves.
+- Tests: core ink/edge/dot/empty hit distances and
+  stroke front-over-text / back-under-image re-layer.
+  Device proof owed: draw under a filled shape + label,
+  Move-tap the stroke where it peeks out, bring to
+  front over both, send to back under the image, tap a
+  peer's stroke (never selected), resize buttons on a
+  selected stroke, BN 360px move hint.

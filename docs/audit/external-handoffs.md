@@ -150,8 +150,10 @@ rename, sensitive clipboard marking, QR screenshot warnings
 - **Update check has no opt-out** and its 6h throttle is
   in-memory (resets every launch). Persist throttle + toggle
   owed; disclosure fixed here.
-- **Clipboard auto-clear** absent; desktop has no sensitive
-  marking. Timed clear-if-unchanged for secret copies owed.
+- ~~**Clipboard auto-clear** absent~~ — fixed: every copy
+  clears-if-unchanged after 60 s, see
+  `clipboard-auto-clear.md`. Desktop still has no
+  sensitive marking (no platform equivalent).
 - **Whiteboard Share/Save and equivocation Share bypass the
   external-handoff consent sheet** (direct tap). Route
   through the same BottomSheet staging.

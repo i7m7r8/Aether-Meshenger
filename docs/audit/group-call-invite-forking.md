@@ -42,9 +42,19 @@ of their devices ring or try to join.
   exactly like a host cancel). A second Join from another
   device of the same identity is a duplicate: told to
   leave, never applied to the session, no second tile,
-  leg or tree node. A device linked after the invite may
-  still win its identity's slot — dedupe is per identity,
-  not per rung device.
+  leg or tree node. Joining-device pinning: only a device
+  in the set pinned at invite time may win the slot (host:
+  the devices rung at call creation, before any invitee
+  learns the call id / relay-tree seed; participant: the
+  snapshot its signed lists named when the invite first
+  arrived, never widened by a re-invite refresh). A device
+  linked after that — the endpoint an invitee could grind
+  against the disclosed seed — is refused with a Leave,
+  never applied, no media-key epoch rotation, and the
+  identity keeps ringing on its pinned devices; the new
+  device joins the next call like any linked device. The
+  device that joined and left may re-join on a host
+  re-invite; declined/cancelled siblings stay settled.
 - One device declining retires only that device; the
   identity declines only when every rung device declined.
   Signals (decline / leave / screen-share) and leg frames
@@ -65,7 +75,8 @@ of their devices ring or try to join.
   tablet keeps ringing after hangup. Decline/expire from a
   ringing device is fanned out to every host device, so a
   host who rang from their tablet hears it.
-- Capability `group_call_forking` advertised.
+- Capabilities `group_call_forking` and
+  `group_call_device_pinning` advertised.
 
 ## Honest limits
 
@@ -89,9 +100,20 @@ of their devices ring or try to join.
   their primary endpoint; an identity reachable only on a
   tablet can read as unreachable in the readiness pill
   even though its tablet would ring.
-- The cancelled sibling records the ring as missed;
-  "answered on another device" history sync is still owed
-  with own-device call-history sync (same as 1:1).
+- The cancelled sibling records answered-elsewhere via
+  own-device sync — see `answered-elsewhere-sync.md`
+  (this limit is superseded).
+- Pinning is only as complete as the signed device lists
+  held at pin time: a legitimately linked device the host
+  had not yet learned of is unpinned for this call (it
+  was never rung either) and must use a pinned device or
+  the next call. Participants pin from their own lists at
+  invite receipt, which can lag the host's set — the host
+  refusal is authoritative for the media-key epoch, and a
+  participant whose snapshot is narrower may refuse a
+  binding the host accepted until the next call. No wire
+  change: an old build joining from a late-linked device
+  is refused by a new host exactly like a new build.
 - No multi-phone group call has run on hardware yet; this
   slice is not device-proven.
 
@@ -99,9 +121,13 @@ of their devices ring or try to join.
 
 Pure state machine tests in `group_fork_app` (first-join
 cancel set, duplicate join, winner re-join, per-device
-decline, unknown-device win, participant binding +
-re-join after leave, cancel targets, roster dedupe,
-duplicate collapse) and a forked-copy signature test in
+decline, unpinned late-linked device refused before and
+after winner leave, identity missing from snapshot
+refused, unpinned fallback binding + re-join after leave,
+cancel targets, roster dedupe, duplicate collapse), a
+manager test that the pin snapshot survives re-invite
+refresh and accept (`joining_device_pinning_survives_
+refresh_and_accept`) and a forked-copy signature test in
 `group_roster_signature_app` (device+identity binding,
 forwarding refusals, evidence verify, off-roster refusal).
 Touched files rustfmt edition-2024 clean. Integrated
@@ -116,7 +142,10 @@ phone stops, one alice tile, media on tablet; decline on
 tablet → phone keeps ringing, answer there; both answer
 near-simultaneously → one join, other device leaves
 cleanly; host hangs up while ringing → all devices stop;
-alice leaves and re-joins from phone; BN/EN unchanged.
+alice leaves and re-joins from phone; a device linked
+mid-ring cannot join this call from it (Leave, identity
+still ringing on pinned devices) but rings on the next
+call; BN/EN unchanged.
 
 Push include: `crates/aether-app/src/group_fork_app.rs`,
 `crates/aether-app/src/group_call_app.rs`,

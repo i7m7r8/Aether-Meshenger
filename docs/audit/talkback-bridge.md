@@ -156,8 +156,37 @@ push.
   granularity speaks Bengali + emoji correctly, extend
   selection, hint announcement, password field focus without
   echo.
-- **Long-press actions** (message options, chat-row menu) have
-  no TalkBack custom-action mapping yet.
+- **Long-press custom actions** (long-press slice,
+  2026-12-19): Slint has no accessible long-press or
+  custom-action callback, so the two `GestureArea` surfaces
+  whose 450 ms long-press opens a sheet — chat row and
+  message bubble — mark themselves
+  `accessible-id: "aether-long-press:<localised label>"`
+  ("Chat options" / "চ্যাটের অপশন", "Message options" /
+  "বার্তার অপশন", from the strings table; the label rides in
+  the id because the bridge does not know the UI language)
+  and wire `accessible-action-expand` to their
+  `long-pressed` handler. The snapshot turns the marker into
+  `ACTION_LONG_PRESS` + `longPressLabel`; Java sets
+  `setLongClickable`, adds `ACTION_LONG_CLICK`
+  (double-tap-and-hold) and a labelled custom
+  `AccessibilityAction` for TalkBack's local context menu,
+  and both spellings dispatch to the same Rust action, which
+  invokes the element's expand callback — the exact handler
+  a touch long-press fires, haptic included. The expand bit
+  is suppressed on marked nodes so the menu shows no
+  duplicate unlabelled "Expand", and Rust refuses the action
+  on any node the snapshot did not mark. In message
+  multi-select mode the bubble marker is withdrawn (long-press
+  toggles there; the shield's default action is the toggle,
+  so a "Message options" entry would lie). Swipe-only
+  gestures (chat archive, message reply) get no custom
+  action: both also live in the sheet the long-press opens.
+  Device proof owed: chat row local context menu shows
+  "Chat options" (EN+BN) and opens the sheet
+  (archive/mute/folder reachable), double-tap-and-hold on a
+  chat row and on a message opens the same sheets, message
+  menu entry absent in select mode.
 - **Focus survival**: virtual focus is by snapshot id; a
   reordered tree can move focus. Stable ids need an identity
   the accessible tree does not currently expose.

@@ -64,6 +64,38 @@ is `media_quality_app::plan_video_transcode`:
   file. Group/channel sends share the path; stories and
   forwards do not re-apply quality (below).
 
+## Progress + cancel
+
+While a video transcode runs it is registered in
+`transcode_progress_app` under a process-unique job id
+that also keys the Java helper's per-job state
+(`ConcurrentHashMap` in `VideoTranscoder`). The send
+worker polls the helper's measured permille every
+200 ms (presentation time over stated duration, monotonic,
+clamped; unknown duration stays indeterminate, never a
+fake percent) and the UI shows a bottom banner: slowest
+job's percent + bar, job count when several transcode at
+once (concurrency is not capped), EN+BN strings, reduced
+motion stills the indeterminate segment, and the
+app-lock/verify overlays cover it.
+
+Cancel semantics are deliberate: the banner's Cancel
+button signals every running job, the poller forwards it
+to Java (`requestCancel`), the codec loop stops between
+buffer operations, deletes its partial output, and the
+send aborts with "video send cancelled" (BN localised)
+before any message record exists. It does **not** fall
+back to sending the original at full size — that would
+spend exactly the data the user declined; the banner
+note says so. A codec *failure* still sends the
+original, as before. For a scheduled video the cancel
+fails that row with the reason, retryable like any other
+scheduled failure. The button flips to "Cancelling…"
+until the jobs actually end (cooperative stop: prompt,
+not instantaneous; a wedged frame wait can add up to
+~1 s). A cancel landing after the transcode finished —
+banner already gone — does not recall the send.
+
 ## Honest limits
 
 - **Desktop video is not transcoded** — no file
@@ -73,9 +105,12 @@ is `media_quality_app::plan_video_transcode`:
   re-encode would wash it out. So does video whose
   audio the AAC stage cannot carry faithfully (over
   2 channels or 48 kHz — no downmix/resample stage).
-- No transcode progress UI: the send runs on the
-  existing worker thread under the busy state, like the
-  image re-encode; a long 4K video takes a while.
+- Progress is presentation-time over the container's
+  stated duration, so a container that lies about
+  duration makes the percent lie the same way (clamped,
+  monotonic). No stated duration = indeterminate bar.
+- Stories/forwards have no transcode, so no banner
+  there either (they do not re-apply quality, below).
 - Animated GIF/WebP are never touched (a still re-encode
   would kill the animation).
 - Standard/High re-encode drops EXIF even when metadata
@@ -87,7 +122,10 @@ is `media_quality_app::plan_video_transcode`:
 
 ## Verification
 
-Unit tests in `media_quality_app`: settings round-trip +
+Unit tests in `transcode_progress_app`: aggregate
+slowest-determinate/count/cancelling, registry
+begin/report-monotonic-clamped/cancel/finish. Unit tests
+in `media_quality_app`: settings round-trip +
 fallback, Standard downscale/shrink to 2048, High keeps
 3000 px, Original/animated/garbage pass through, alpha
 stays PNG, EXIF orientation parse + apply; video plan:
@@ -110,3 +148,11 @@ arrives 720p30 MP4 much smaller and upright (portrait
 rotation baked), High arrives 1080p, already-720p video
 byte-identical, WebM/HEVC input arrives playable MP4,
 HDR video byte-identical, audio in sync, BN note 360 px.
+Progress/cancel proof owed on top: long 4K video shows
+the banner with a rising measured percent, Cancel stops
+it promptly with "video send cancelled" and no message
+row on either phone, a second video sent during the
+first shows count 2 and cancel stops both, a
+duration-less container shows the indeterminate bar,
+BN banner at 360 px, TalkBack reads the banner and the
+Cancel button.

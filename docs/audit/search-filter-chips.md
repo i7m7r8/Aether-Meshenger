@@ -85,3 +85,23 @@ proof (each chip, combined, BN 360px) owed at integration.
 - Honest limits: snippet highlights the first/longest term
   hit only; typo matches show an unhighlighted snippet;
   jumping to a very old message decrypts the grown window.
+
+## Sender contact picker (follow-up, done)
+
+- "Contact…" chip beside All/Me/Others opens a picker
+  panel under the chip row: search contacts by name (or
+  peer id), virtualized list, tap sets the sender filter
+  to exactly that peer id and the chip shows their name
+  with selected state; the picked row carries a check.
+- Picking All/Me/Others or Clear filters resets the
+  contact selection; empty picker shows "No contacts
+  match" EN+BN. No cap on contacts listed.
+- Resolver pushdown: a picked peer id now goes into
+  `SmartSearchOptions.sender_id` like `me` (only `others`
+  still post-filters), exactness unchanged.
+- Honest limits: picker lists saved contacts only (a
+  group member who is not a contact cannot be picked,
+  though their messages still match Others); blocked
+  contacts remain pickable (their old messages are still
+  searchable). Device proof owed: pick contact, combined
+  with query/date/kind, BN 360px panel.

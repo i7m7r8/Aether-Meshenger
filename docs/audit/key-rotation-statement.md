@@ -112,13 +112,74 @@ Honest limits: this device rewrites its own records and
 redistributes the rotated key, but a rotation issued by a
 non-admin may be refused by peers (higher-epoch key frames
 require owner/admin authority) until an admin rotates or
-each member applies the statement themselves — the
-successor's identity exchange carries the statement to
-contacts who handshake with it, but group members who
-never accepted the predecessor as a contact cannot anchor
-it yet. Group history before the rotation stays
-unreadable to the successor under the old epoch, by
-design.
+each member applies the statement themselves. Group
+history before the rotation stays unreadable to the
+successor under the old epoch, by design.
+
+## Group-member gossip
+
+The statement now also gossips to fellow group/channel
+members, so seats rewrite even for members who never
+handshake with the successor directly:
+
+- Core (`key_rotation.rs`): `KeyRotationGossipFrame`
+  (ratchet custom kind `key_rotation_gossip`, group-scoped,
+  hop bound 16 anti-DoS) + `KeyRotationGossipBook` dedupe
+  (per statement+group+recipient sent, per
+  statement+group forwarded, expiring with the statement).
+  Capability `key_rotation_gossip` advertised; peers known
+  to lack it are skipped, unknown peers get a copy (old
+  builds ignore unknown custom kinds).
+- Senders: the old device on issuing, the successor on
+  importing, and any member on applying (replay included —
+  dedupe makes it a no-op, unreachable members retry).
+  Copies are ratchet-sealed per recipient device (linked
+  devices included), never plaintext: the old↔new link is
+  exactly what a passive observer must not learn. Only
+  groups this device holds naming either endpoint are
+  gossiped into; blocked recipients are skipped; a copy is
+  marked sent only when queued live or durably queued for
+  DHT deposit (DHT on + session to seal under).
+- DHT mailbox deposit (offline members): each copy is
+  also deposited on the recipient's pairwise public-DHT
+  mailbox (`MailboxPayloadKind::KeyRotationGossipFrame`,
+  byte 6; capability `key_rotation_gossip_dht_mailbox`,
+  known-unsupported peers get live only). The gossip
+  sender durably queues a pending deposit in the
+  encrypted store (deterministic id per frame+recipient,
+  survives restart, anti-DoS bound 4096); the mailbox
+  poll publishes it within one interval and the storage
+  keeper re-seeds it until the tombstone ack or statement
+  expiry (deposit TTL = statement's remaining life,
+  mailbox-max bounded). So a member offline now receives
+  it on their next online even if every live gossiper
+  went offline. Fetch requires the depositor to pass the
+  mailbox gate (accepted / own device / fellow member)
+  and then the exact live gossip gates below; only an
+  applied statement earns the ack — an unanchored or
+  refused copy stays unacked and retries on later polls
+  until expiry, so accepting the predecessor or joining
+  the group in the meantime still links. SOS and
+  rotation deposits share one publish+register path.
+- Receivers: statement signatures verify, the named group
+  must be held locally naming the old/new endpoint, the
+  sender must be a member (or a rotation endpoint), and
+  linking still anchors to an accepted/blocked contact —
+  gossip changes transport, not trust. An unanchored copy
+  links nothing locally but forwards once, because another
+  member may anchor it.
+- Honest limits: a deposit needs an established session
+  with the recipient (pairwise mailbox secret) and DHT
+  discovery on, and occupies one of the pair's manifest
+  slots until ack/expiry (pending queue retries while
+  slots are full); DHT retention is best-effort and the
+  keeper only re-seeds while a depositing app is online
+  periodically, so a statement deposited then abandoned
+  for many hours can lose copies before the recipient
+  returns. Members who never accepted the predecessor
+  still cannot anchor it, and every recipient learns the
+  old↔new link — inherent to rewriting their seat, and
+  scoped to groups the predecessor sat in.
 - The statement carries no direct addresses or push
   endpoint for the successor (they go stale); dialling
   relies on DHT/LAN lookup and the identity exchange.

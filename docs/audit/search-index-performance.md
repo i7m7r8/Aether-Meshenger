@@ -251,3 +251,12 @@ closed for the common case:
   history (Bengali and English), confirm matching chats
   appear with no per-keystroke stall, and first-open-after-
   upgrade rebuild time on a real history.
+
+## Update 2026-12-19 — word index v3 (keyed)
+
+The v2 word index above used plain `blake3(word)` keys,
+dictionary-reversible from the database file alone. v3
+keys word hashes (and typo-index word identifiers) with a
+store-key subkey; `migrate_word_index_v3` rebuilds both
+indexes on open for pre-v3 stores and rekey rebuilds them
+under the new subkeys. See `store-crate-audit.md`.

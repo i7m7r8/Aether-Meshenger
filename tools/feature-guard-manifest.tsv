@@ -4,10 +4,29 @@
 # while normal edits and growth pass. A legitimate split/refactor
 # that drops a file below its floor must update this manifest in
 # the same commit and say why in the commit message — that review
-# point is the purpose. New feature files: add a row when created
-# (the guard also flags any new <20-line src file not allowlisted).
+# point is the purpose. New feature files: run
+# tools/update_feature_guard_manifest.py --write (adds rows and
+# ratchets grown floors up; never lowers/removes without an
+# explicit --allow-lower/--allow-remove + --reason, recorded
+# below). The guard fails on any unmanifested in-scope file.
 # Intentional tombstones (peer custody removed, renamed modules)
 # are NOT listed here; they are allowlisted in the guard script.
+crates/aether-app/android/java/org/aether/AetherFileProvider.java	76
+crates/aether-app/android/java/org/aether/BiometricUnlockActivity.java	70
+crates/aether-app/android/java/org/aether/CallService.java	129
+crates/aether-app/android/java/org/aether/GpsFixHelper.java	146
+crates/aether-app/android/java/org/aether/IncognitoInputView.java	65
+crates/aether-app/android/java/org/aether/IncomingCallActivity.java	137
+crates/aether-app/android/java/org/aether/MeshVpnService.java	57
+crates/aether-app/android/java/org/aether/NotificationActionReceiver.java	101
+crates/aether-app/android/java/org/aether/NotificationOpenActivity.java	49
+crates/aether-app/android/java/org/aether/PushConnector.java	108
+crates/aether-app/android/java/org/aether/PushNotifications.java	630
+crates/aether-app/android/java/org/aether/PushReceiver.java	60
+crates/aether-app/android/java/org/aether/RaiseToForegroundService.java	14
+crates/aether-app/android/java/org/aether/ScreenCaptureActivity.java	137
+crates/aether-app/android/java/org/aether/TalkBackBridgeView.java	392
+crates/aether-app/android/java/org/aether/VideoTranscoder.java	447
 crates/aether-app/src/android.rs	1850
 crates/aether-app/src/app_lock.rs	275
 crates/aether-app/src/app_lock_app.rs	335
@@ -27,6 +46,8 @@ crates/aether-app/src/calls_app.rs	531
 crates/aether-app/src/capabilities_app.rs	69
 crates/aether-app/src/channel_app.rs	143
 crates/aether-app/src/channel_history_app.rs	211
+crates/aether-app/src/channel_views_app.rs	286
+crates/aether-app/src/clipboard_app.rs	233
 crates/aether-app/src/constellation_app.rs	49
 crates/aether-app/src/contact_presence.rs	306
 crates/aether-app/src/cover_traffic_app.rs	63
@@ -49,7 +70,7 @@ crates/aether-app/src/invite_qr.rs	53
 crates/aether-app/src/key_rotation_app.rs	540
 crates/aether-app/src/lib.rs	17130
 crates/aether-app/src/libcxx_hash_memory.rs	209
-crates/aether-app/src/linked_devices_app.rs	563
+crates/aether-app/src/linked_devices_app.rs	781
 crates/aether-app/src/location_trail_app.rs	1264
 crates/aether-app/src/media_gallery_app.rs	360
 crates/aether-app/src/media_quality_app.rs	317
@@ -60,6 +81,7 @@ crates/aether-app/src/message_journey_app.rs	470
 crates/aether-app/src/message_select_app.rs	202
 crates/aether-app/src/messaging_security_app.rs	211
 crates/aether-app/src/notification_profiles_app.rs	278
+crates/aether-app/src/privacy_settings_app.rs	154
 crates/aether-app/src/push.rs	1283
 crates/aether-app/src/qr_scan.rs	183
 crates/aether-app/src/queued_media_app.rs	97
@@ -77,11 +99,13 @@ crates/aether-app/src/route_explain_app.rs	177
 crates/aether-app/src/route_hops_app.rs	57
 crates/aether-app/src/safety_change_app.rs	181
 crates/aether-app/src/search_filters_app.rs	182
+crates/aether-app/src/search_history_app.rs	350
 crates/aether-app/src/sos_app.rs	564
 crates/aether-app/src/storage_usage_app.rs	551
 crates/aether-app/src/stories_app.rs	872
 crates/aether-app/src/story_dht_app.rs	364
-crates/aether-app/src/talkback_bridge_app.rs	884
+crates/aether-app/src/talkback_bridge_app.rs	1159
+crates/aether-app/src/transcode_progress_app.rs	123
 crates/aether-app/src/translate_app.rs	1150
 crates/aether-app/src/translate_dict_bn.rs	1261
 crates/aether-app/src/typing_indicators_app.rs	50
@@ -91,6 +115,11 @@ crates/aether-app/src/voice_chapters_app.rs	199
 crates/aether-app/src/whiteboard_app.rs	960
 crates/aether-app/src/whiteboard_export_app.rs	344
 crates/aether-app/src/whiteboard_import_app.rs	852
+crates/aether-app/ui/app.slint	5671
+crates/aether-app/ui/components.slint	245
+crates/aether-app/ui/icons.slint	37
+crates/aether-app/ui/strings.slint	419
+crates/aether-app/ui/theme.slint	42
 crates/aether-crypto/src/aead.rs	54
 crates/aether-crypto/src/hash.rs	85
 crates/aether-crypto/src/identity.rs	177
@@ -123,7 +152,7 @@ crates/aether-media/src/metadata_strip.rs	667
 crates/aether-media/src/metadata_strip_stream.rs	769
 crates/aether-media/src/pipeline.rs	2094
 crates/aether-media/src/player.rs	171
-crates/aether-media/src/relay_tree.rs	269
+crates/aether-media/src/relay_tree.rs	345
 crates/aether-media/src/rotation.rs	181
 crates/aether-media/src/sframe.rs	427
 crates/aether-media/src/spatial.rs	116
@@ -136,7 +165,7 @@ crates/aether-media/src/voice_note.rs	446
 crates/aether-media/src/vp8.rs	391
 crates/aether-media/src/vpn.rs	543
 crates/aether-media/src/webrtc.rs	1341
-crates/aether-messaging/src/call_history.rs	209
+crates/aether-messaging/src/call_history.rs	321
 crates/aether-messaging/src/capabilities.rs	197
 crates/aether-messaging/src/channel_history.rs	441
 crates/aether-messaging/src/channels.rs	171
@@ -149,7 +178,7 @@ crates/aether-messaging/src/dht_mailbox.rs	1235
 crates/aether-messaging/src/dht_seed_keeper.rs	72
 crates/aether-messaging/src/dht_storage_check.rs	359
 crates/aether-messaging/src/disappearing.rs	189
-crates/aether-messaging/src/drafts.rs	87
+crates/aether-messaging/src/drafts.rs	150
 crates/aether-messaging/src/edit.rs	258
 crates/aether-messaging/src/envelope.rs	468
 crates/aether-messaging/src/ephemeral_room.rs	365
@@ -159,7 +188,7 @@ crates/aether-messaging/src/group.rs	368
 crates/aether-messaging/src/group_media_mailbox.rs	223
 crates/aether-messaging/src/key_rotation.rs	526
 crates/aether-messaging/src/lib.rs	139
-crates/aether-messaging/src/linked_devices.rs	327
+crates/aether-messaging/src/linked_devices.rs	428
 crates/aether-messaging/src/location.rs	754
 crates/aether-messaging/src/location_trail.rs	1254
 crates/aether-messaging/src/media.rs	218
@@ -218,24 +247,3 @@ crates/aether-store/src/lib.rs	42
 crates/aether-store/src/records.rs	285
 crates/aether-store/src/smart_search.rs	823
 crates/aether-store/src/store.rs	2271
-crates/aether-app/ui/app.slint	5671
-crates/aether-app/ui/components.slint	245
-crates/aether-app/ui/icons.slint	37
-crates/aether-app/ui/strings.slint	419
-crates/aether-app/ui/theme.slint	42
-crates/aether-app/android/java/org/aether/AetherFileProvider.java	76
-crates/aether-app/android/java/org/aether/BiometricUnlockActivity.java	70
-crates/aether-app/android/java/org/aether/CallService.java	129
-crates/aether-app/android/java/org/aether/GpsFixHelper.java	146
-crates/aether-app/android/java/org/aether/IncognitoInputView.java	65
-crates/aether-app/android/java/org/aether/IncomingCallActivity.java	137
-crates/aether-app/android/java/org/aether/MeshVpnService.java	57
-crates/aether-app/android/java/org/aether/NotificationActionReceiver.java	101
-crates/aether-app/android/java/org/aether/NotificationOpenActivity.java	49
-crates/aether-app/android/java/org/aether/PushConnector.java	108
-crates/aether-app/android/java/org/aether/PushNotifications.java	630
-crates/aether-app/android/java/org/aether/PushReceiver.java	60
-crates/aether-app/android/java/org/aether/RaiseToForegroundService.java	14
-crates/aether-app/android/java/org/aether/ScreenCaptureActivity.java	137
-crates/aether-app/android/java/org/aether/TalkBackBridgeView.java	392
-crates/aether-app/android/java/org/aether/VideoTranscoder.java	447

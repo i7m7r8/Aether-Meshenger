@@ -14,7 +14,9 @@
 # This guard fails CI before any compile job if:
 #   1. the DHT mailbox guard fails;
 #   2. any file in tools/feature-guard-manifest.tsv is missing
-#      or below its line floor (stubbed or >50% gutted);
+#      or below its line floor (stubbed or >50% gutted), or an
+#      in-scope feature file has no manifest row at all (run
+#      tools/update_feature_guard_manifest.py --write);
 #   3. a tombstone/stub marker appears in any Rust/Java/Slint
 #      source outside the intentional-tombstone allowlist;
 #   4. a new crates/*/src/*.rs file under 20 lines appears
@@ -22,9 +24,18 @@
 #   5. a src/*.rs module is never declared (`mod name;` or
 #      `include!("name.rs")`) anywhere in its crate — the
 #      orphan/unwiring form of tombstoning;
-#   6. a baseline capability id vanishes from
-#      LOCAL_CAPABILITIES in capabilities.rs;
-#   7. the workflow mirror docs/rust-ci-workflow.yml drifts
+#   6. a baseline capability id (tools/capability-
+#      baseline.txt) vanishes from LOCAL_CAPABILITIES in
+#      capabilities.rs, or a new id is advertised with no
+#      baseline row (run
+#      tools/update_capability_baseline.py --write);
+#   7. an EN/BN string key (tools/string-baseline.txt)
+#      vanishes from strings.slint, a new key has no
+#      baseline row, or a value is empty/untranslated/
+#      script-swapped/placeholder-mismatched, or an
+#      S.<key> is used but undefined (run
+#      tools/update_string_baseline.py --write);
+#   8. the workflow mirror docs/rust-ci-workflow.yml drifts
 #      from .github/workflows/rust-ci.yml, or the guard job /
 #      its `needs` wiring vanishes from the workflow.
 #
@@ -74,6 +85,21 @@ allowlisted() {
     esac
 }
 
+# 2b. Every in-scope feature file is manifested. A new file
+# without a row is unprotected against later stubbing, so
+# this fails until the auto-update tool adds it (safe:
+# add/raise only, never lower/remove — see its docstring).
+for file in $(find crates \( -path '*/src/*.rs' \
+        -o -path '*/ui/*.slint' \
+        -o -path '*/android/java/*.java' \) | sort); do
+    allowlisted "$file" && continue
+    if ! awk -F '\t' -v f="$file" \
+            '$1 == f { found = 1 } END { exit !found }' \
+            tools/feature-guard-manifest.tsv; then
+        note_fail "UNMANIFESTED feature file: $file (run: python3 tools/update_feature_guard_manifest.py --write)"
+    fi
+done
+
 # 3. Tombstone markers anywhere in source.
 markers='tombstone overwrites legacy|tombstone stub|intentionally removed|online-only stub|feature removed|not implemented yet|TODO: implement|unimplemented!()|todo!()'
 for file in $(grep -rliE "$markers" crates --include='*.rs' \
@@ -107,29 +133,71 @@ for file in $(find crates -path '*/src/*.rs' | sort); do
     fi
 done
 
-# 6. Baseline capability ids (LOCAL_CAPABILITIES, 2026-12-19).
-# Adding ids is fine; removing one is a feature removal.
-for cap in view_once disappearing_timer_sync message_edit_delete \
-    reactions polls stories channels channel_history_sync \
-    channel_poll_reaction_pin_history group_typing group_media \
-    channel_media_dht_mailbox dht_mailbox media_dht_mailbox \
-    story_dht_mailbox sos_dht_mailbox group_media_dht_mailbox \
-    rich_typing seen_events live_location linked_devices \
-    call_forking group_call_forking reaction_device_copy \
-    username frame_padding sealed_sender relay_forward \
-    group_call screen_share mesh_vpn contact_requests presence \
-    cover_traffic whiteboard whiteboard_text \
-    whiteboard_text_transform whiteboard_shapes \
-    whiteboard_shape_transform whiteboard_image \
-    signed_key_rotation key_rotation_gossip sos_mesh \
-    sos_location_update sos_location_update_dht_mailbox \
-    sframe_media sframe_authorship; do
-    if ! grep -q "\"$cap\"" crates/aether-messaging/src/capabilities.rs; then
-        note_fail "CAPABILITY REMOVED: $cap"
-    fi
+# 6. Capability baseline (tools/capability-baseline.txt)
+# vs LOCAL_CAPABILITIES, both directions. Ids are read
+# from the array itself, not grepped anywhere in the file:
+# a mention in a comment/test must not mask a removal.
+# A baseline id missing from the array is a de-advertised
+# feature; an advertised id with no baseline row is
+# unprotected against later removal. The update tool adds
+# rows and never removes without --allow-remove + --reason.
+cap_source=crates/aether-messaging/src/capabilities.rs
+cap_baseline=tools/capability-baseline.txt
+local_caps=$(awk '/pub const LOCAL_CAPABILITIES/{flag=1} \
+        flag{print} flag && /\];/{exit}' "$cap_source" \
+    | sed 's|//.*||' \
+    | grep -o '"[^"]*"' | tr -d '"' | sort || true)
+if [ -z "$local_caps" ]; then
+    note_fail "LOCAL_CAPABILITIES array empty or not found in $cap_source"
+fi
+for cap in $(printf '%s\n' "$local_caps" | uniq -d); do
+    note_fail "DUPLICATE CAPABILITY ID: $cap"
 done
+if [ ! -f "$cap_baseline" ]; then
+    note_fail "MISSING capability baseline: $cap_baseline"
+else
+    for line in $(grep -vE '^(#.*)?$' "$cap_baseline" \
+            | grep -vE '^[a-z0-9_]+$' || true); do
+        note_fail "MALFORMED BASELINE LINE: $line"
+    done
+    baseline_caps=$(grep -v '^#' "$cap_baseline" \
+        | grep -v '^$' | sort || true)
+    if [ -z "$baseline_caps" ]; then
+        note_fail "capability baseline empty: $cap_baseline"
+    fi
+    for cap in $(printf '%s\n' "$baseline_caps" | uniq -d); do
+        note_fail "DUPLICATE BASELINE CAPABILITY ID: $cap"
+    done
+    local_flat=" $(printf '%s' "$local_caps" | tr '\n' ' ') "
+    baseline_flat=" $(printf '%s' "$baseline_caps" | tr '\n' ' ') "
+    for cap in $baseline_caps; do
+        case "$local_flat" in
+            *" $cap "*) ;;
+            *) note_fail "CAPABILITY REMOVED: $cap" ;;
+        esac
+    done
+    for cap in $local_caps; do
+        case "$baseline_flat" in
+            *" $cap "*) ;;
+            *) note_fail "UNBASELINED CAPABILITY: $cap (run: python3 tools/update_capability_baseline.py --write)" ;;
+        esac
+    done
+fi
 
-# 7. Workflow self-wiring + mirror sync. (If the job itself is
+# 7. EN/BN string baseline + translation completeness.
+# The strict parser in the update tool is the single
+# source of truth (key set both directions, empty/
+# untranslated/script-swapped/placeholder values,
+# used-but-undefined S.<key>, unescaped quotes). It is
+# read-only under --check. Fail closed if python3 is
+# unavailable rather than silently skipping the check.
+if ! command -v python3 >/dev/null 2>&1; then
+    note_fail "python3 unavailable; EN/BN string baseline unchecked"
+elif ! python3 tools/update_string_baseline.py --check; then
+    note_fail "EN/BN string baseline failed (see above; run: python3 tools/update_string_baseline.py --write)"
+fi
+
+# 8. Workflow self-wiring + mirror sync. (If the job itself is
 # deleted from the workflow this script cannot run in CI at
 # all — run it locally before every push; see audit doc.)
 if ! cmp -s .github/workflows/rust-ci.yml docs/rust-ci-workflow.yml; then

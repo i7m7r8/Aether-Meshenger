@@ -72,8 +72,9 @@ acceptance test for the bridge when it exists.
   passwords" off (default); explore-by-touch on. Know the
   gestures: swipe right/left = next/previous item, double-tap =
   activate, two-finger swipe = scroll, swipe down-then-right =
-  local context menu (long-press actions live there if the
-  bridge maps them), back gesture = leave screen/sheet.
+  local context menu (long-press actions live there: "Chat
+  options" / "Message options", EN+BN), back gesture = leave
+  screen/sheet.
 
 ## Global checks (every screen)
 
@@ -134,7 +135,8 @@ acceptance test for the bridge when it exists.
   selected state + unread in label; story rings announce author
   + unseen state; chat row announces name, unread count,
   preview, time, muted/pinned/archived state; long-press menu
-  (archive/mute/pin/folder) reachable via TalkBack actions;
+  (archive/mute/folder) reachable via the "Chat options"
+  local-context-menu action and double-tap-and-hold;
   search field labelled, clear-search announced, results update
   without focus loss.
 
@@ -242,8 +244,8 @@ Still open (documented, not claimed):
 - **Android TalkBack bridge implemented, unproven on device**
   (Gate 0 above, `talkback-bridge.md`) — flat hierarchy,
   300 ms polling; scroll-container actions and text-field
-  focus/cursor implemented, long-press custom actions still
-  missing.
+  focus/cursor and long-press custom actions implemented,
+  all device-unproven.
 - No heading/dialog/list-item roles used: Slint 1.19.1
   `AccessibleRole` has no heading/dialog variant (landmarks
   exist: banner/main/navigation/search/region — worth adding

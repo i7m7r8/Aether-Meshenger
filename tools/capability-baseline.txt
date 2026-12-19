@@ -1,0 +1,68 @@
+# Capability baseline — every id LOCAL_CAPABILITIES
+# (crates/aether-messaging/src/capabilities.rs) has
+# advertised, one per line, sorted. The feature guard
+# fails if a baseline id leaves the array (feature
+# de-advertised) or a new id has no row here (unprotected
+# against later removal). New feature: run
+# tools/update_capability_baseline.py --write (adds rows;
+# never removes without an explicit --allow-remove +
+# --reason, recorded below).
+answered_elsewhere_sync
+call_forking
+channel_history_sync
+channel_media_dht_mailbox
+channel_poll_reaction_pin_history
+channel_view_counts
+channel_viewport_views
+channels
+contact_requests
+cover_traffic
+dht_mailbox
+disappearing_timer_sync
+draft_sync
+frame_padding
+group_call
+group_call_device_pinning
+group_call_forking
+group_media
+group_media_dht_mailbox
+group_typing
+key_rotation_gossip
+key_rotation_gossip_dht_mailbox
+linked_devices
+live_location
+media_dht_mailbox
+mesh_vpn
+message_edit_delete
+outgoing_call_history_sync
+polls
+presence
+privacy_settings_sync
+reaction_device_copy
+reactions
+relay_forward
+relay_tree_seeded
+rich_typing
+saved_search_sync
+screen_share
+sealed_sender
+seen_events
+sframe_authorship
+sframe_media
+signed_key_rotation
+sos_dht_mailbox
+sos_location_update
+sos_location_update_dht_mailbox
+sos_mesh
+stories
+story_dht_mailbox
+username
+view_once
+whiteboard
+whiteboard_image
+whiteboard_shape_transform
+whiteboard_shapes
+whiteboard_stroke_selection
+whiteboard_text
+whiteboard_text_transform
+whiteboard_z_order
