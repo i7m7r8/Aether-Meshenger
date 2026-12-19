@@ -182,24 +182,10 @@ mod contact_presence;
 /// Cover-traffic wiring (`src/cover_traffic_app.rs`): opt-in
 /// decoy frames fill silence gaps (metadata timing privacy).
 mod cover_traffic_app;
+mod delivery_planner_app;
 /// Adaptive Delivery Planner wiring (`src/delivery_planner_app.rs`):
 /// learned per-peer route health + adaptive retry gate for
 /// queued flushes, persisted in the encrypted store.
-mod delivery_planner_app;
-/// DHT mailbox wiring (`src/dht_mailbox_app.rs`): instant
-/// send via public-DHT BEP 44 deposits, fetched when the
-/// recipient next comes online; storage keeper tick keeps
-/// copies seeded until ack/expiry. No server, no custody.
-/// Fetch is accepted-contact gated (see
-/// `peer_may_use_mailbox` + `inbound_envelope_allowed`).
-mod dht_mailbox_app;
-/// DHT storage health surface (`src/dht_storage_health_app.rs`):
-/// constellation replication line + keeper due-action ranking.
-mod dht_storage_health_app;
-/// Early ICE buffering (`src/early_ice_app.rs`): candidates
-/// trickled while the callee still rings (or overtaking the
-/// answer / restart offer) are held and flushed once the
-/// peer connection has a remote description.
 mod early_ice_app;
 mod emoji_catalog;
 /// Full emoji sheet (`src/emoji_sheet_app.rs`): Signal-style
@@ -324,15 +310,15 @@ mod route_hops_app;
 /// persisted warning when an accepted contact's identity key
 /// changes (reinstall / impersonation), until re-verified.
 mod safety_change_app;
+mod sos_app;
+/// Storage usage manager (`src/storage_usage_app.rs`):
+/// measured data-dir breakdown, largest chats, and safe
+/// two-tap cleanup (cache / exports / orphans / chat media).
+mod storage_usage_app;
+mod stories_app;
 /// Emergency SOS mesh broadcast + trusted circle
 /// (`src/sos_app.rs`): signed alerts to the trusted circle,
 /// hop-by-hop relay through overlapping circles, ack/cancel.
-mod sos_app;
-mod stories_app;
-/// Story DHT mailbox wiring (`src/story_dht_app.rs`):
-/// story deposits for offline audience members, fetched
-/// only from accepted contacts.
-mod story_dht_app;
 /// Android TalkBack bridge (`src/talkback_bridge_app.rs`):
 /// Slint's Android backend ships no accessibility, so the
 /// accessible tree is snapshotted through `ElementHandle` and
@@ -979,7 +965,7 @@ fn keychain_store(key: &[u8; 32]) -> bool {
 
 /// Obtain the 32-byte store key.
 ///
-/// Order: a passphrase-wrapped key (see [`wrap_store_key`]), the
+/// Order: a passphrase-wrapped key (see `wrap_store_key`), the
 /// OS keychain — the Android Keystore on Android, the platform
 /// keychain on desktop — then a local 0600 key file (kept as the
 /// guaranteed fallback when the keychain is absent, and migrated
@@ -1228,7 +1214,7 @@ fn delete_keychain_store_key() -> bool {
 /// settings UI.
 ///
 /// The store key itself never changes: the passphrase wraps it (see
-/// [`wrap_store_key`]), so no message, identity or node key is
+/// `wrap_store_key`), so no message, identity or node key is
 /// re-encrypted and the endpoint id — and the invite — stay the
 /// same. When the store is already passphrase-protected, `current`
 /// must be the existing passphrase; a wrong one returns an error
@@ -1858,6 +1844,18 @@ fn localise_ui_text(message: &str) -> String {
         "Restore cancelled." => Some("ফিরিয়ে আনা বাতিল হয়েছে।"),
         "Backup verified." => Some("ব্যাকআপ যাচাই হয়েছে।"),
         "Invite copied to clipboard." => Some("Invite ক্লিপবোর্ডে কপি হয়েছে।"),
+        "Rotation request copied. Give it to your old phone to sign." => {
+            Some("Rotation request কপি হয়েছে। সই করতে পুরনো ফোনে দিন।")
+        }
+        "Rotation statement signed and copied. Paste it on the new phone and import it." => {
+            Some("Rotation statement সই করে কপি হয়েছে। নতুন ফোনে পেস্ট করে import করুন।")
+        }
+        "Rotation statement imported. Contacts will recognise this phone as your old contact." => {
+            Some("Rotation statement import হয়েছে। যোগাযোগরা এই ফোনকে পুরনো যোগাযোগ হিসেবে চিনবেন।")
+        }
+        "Copy didn't work — the rotation text could not be copied." => {
+            Some("কপি হয়নি — rotation text কপি করা যায়নি।")
+        }
         "Message copied to clipboard." => Some("বার্তা ক্লিপবোর্ডে কপি হয়েছে।"),
         "This one-time room invite has expired. Ask for a fresh QR code." => {
             Some("এই একবারের রুম invite-এর মেয়াদ শেষ। নতুন QR কোড চান।")
@@ -3140,7 +3138,7 @@ fn decrypt_backup_payload(data: &[u8], passphrase: &str) -> anyhow::Result<Backu
 ///
 /// # Errors
 ///
-/// As [`decrypt_backup_payload`].
+/// As `decrypt_backup_payload`.
 pub fn inspect_backup_bytes(data: &[u8], passphrase: &str) -> anyhow::Result<BackupSummary> {
     if data.starts_with(backup_stream_app::MAGIC) {
         let (summary, _) =
@@ -6833,6 +6831,12 @@ fn approve_channel_join(state: &AppState, channel_id: Uuid, peer: &str) -> anyho
         distribute_group_key_best_effort(state, channel_id, peer);
     }
     send_channel_decision(state, channel_id, peer, true);
+    // Late joiner: channel media posted before they subscribed
+    // was never fanned out to them. Queue DHT-mailbox deposits
+    // of our own channel media for their devices; the keeper
+    // live-retries first and re-seeds until ack/expiry, so a
+    // subscriber who is offline now sees it on coming online.
+    group_media_app::backfill_channel_media_for_subscriber(state, channel_id, peer);
     Ok(())
 }
 
@@ -7156,18 +7160,28 @@ fn strip_chunk_suffix(body: &str) -> &str {
     body
 }
 
-/// Human-readable file size: "512 B", "12 KiB", "3.4 MiB".
+/// Human-readable file size: "512 B", "12 KiB", "3.4 MiB",
+/// "1.2 GiB" (storage totals routinely pass a gigabyte once
+/// media accumulates, so MiB alone would read as noise).
 #[must_use]
 #[expect(clippy::cast_precision_loss)]
 // File sizes are displayed with one decimal; precision loss above
 // 2^52 bytes is irrelevant to the display.
 pub fn format_file_size(bytes: u64) -> String {
-    if bytes < 1024 {
+    const KIB: u64 = 1024;
+    const MIB: u64 = KIB * 1024;
+    const GIB: u64 = MIB * 1024;
+    const TIB: u64 = GIB * 1024;
+    if bytes < KIB {
         format!("{bytes} B")
-    } else if bytes < 1024 * 1024 {
-        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else if bytes < MIB {
+        format!("{:.1} KiB", bytes as f64 / KIB as f64)
+    } else if bytes < GIB {
+        format!("{:.1} MiB", bytes as f64 / MIB as f64)
+    } else if bytes < TIB {
+        format!("{:.1} GiB", bytes as f64 / GIB as f64)
     } else {
-        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+        format!("{:.1} TiB", bytes as f64 / TIB as f64)
     }
 }
 
@@ -7376,6 +7390,35 @@ fn peer_is_group_member(state: &AppState, conversation_id: Uuid, peer_id: &str) 
             .any(|member| member == peer_id || member == &canonical)
 }
 
+/// Whether `peer_id` may post media into `conversation_id`:
+/// plain groups and direct chats are open to their members,
+/// but a channel is admin-only — a plain subscriber's media
+/// (live header or DHT-mailbox deposit) is refused on receipt
+/// exactly like their text, even from a modified/older build.
+/// An admin's linked device posts as that admin; our own
+/// devices always may (self-sync copy).
+pub(crate) fn channel_media_poster_allowed(
+    state: &AppState,
+    conversation_id: Uuid,
+    peer_id: &str,
+) -> bool {
+    if peer_id == state.local_peer_id
+        || linked_devices_app::own_other_device_ids(state)
+            .iter()
+            .any(|id| id == peer_id)
+    {
+        return true;
+    }
+    match state.store.get_group_record(&conversation_id.to_string()) {
+        Ok(Some(record)) if record.is_channel => {
+            let canonical = state.session.canonical_identity(peer_id);
+            aether_messaging::channels::channel_can_post(&record, peer_id)
+                || aether_messaging::channels::channel_can_post(&record, &canonical)
+        }
+        _ => true,
+    }
+}
+
 /// Whether an inbound frame from `peer_id` may act in
 /// `conversation_id`: an own linked device always may; a
 /// group/channel member may (fellow members need not be
@@ -7562,7 +7605,7 @@ pub fn delete_contact_and_chat(state: &AppState, peer_id: &str) -> anyhow::Resul
 }
 
 /// Block or unblock a contact. Blocked peers' incoming frames are
-/// dropped in [`handle_incoming_frame`]; the contact row stays
+/// dropped in `handle_incoming_frame`; the contact row stays
 /// visible, marked blocked, with an Unblock action.
 ///
 /// # Errors
@@ -7574,6 +7617,24 @@ pub fn set_contact_blocked(state: &AppState, peer_id: &str, blocked: bool) -> an
     };
     contact.blocked = blocked;
     state.store.put_contact(&contact)?;
+    // Block/unblock is per identity: mirror it into the
+    // contact book and sync to own linked devices, so the
+    // tablet does not keep accepting a blocked peer.
+    if let Ok(mut book) = state.contact_book.lock() {
+        if blocked {
+            let _ = book.block(&state.local_peer_id, peer_id);
+        } else if let Some(mut entry) = book.get(peer_id).cloned() {
+            // Unblock forgets locally; the synced form is a
+            // declined entry (fresh request allowed, row
+            // unblocked everywhere) because a deletion
+            // cannot travel as an entry.
+            entry.state = aether_messaging::contact::ContactState::Declined;
+            entry.updated_millis = now_millis();
+            book.apply_synced_entry(entry);
+        }
+    }
+    contact_presence::save_contact_book(state);
+    linked_devices_app::sync_contact_to_own_devices(state, peer_id);
     Ok(())
 }
 
@@ -7696,7 +7757,7 @@ pub fn validate_relay_url(url: &str) -> anyhow::Result<()> {
 /// a custom URL that will be silently ignored because the relay is
 /// off, or a URL that failed at startup — in which case the node
 /// runs without a relay (local-only), never silently on another
-/// relay. See [`bind_node`].
+/// relay. See `bind_node`.
 ///
 /// Returns `None` when there is nothing to warn about.
 #[must_use]
@@ -8177,13 +8238,6 @@ fn refresh_node_pill(app: &AppWindow, state: &AppState) {
     )));
     relay_map_app::refresh(app, state);
     quic_diagnostics_app::refresh(app, state);
-    // DHT storage health: real aggregate from the encrypted
-    // seed + health books (measured counts only).
-    dht_storage_health_app::refresh_summary(
-        app,
-        UI_BN.load(Ordering::Relaxed),
-        &dht_mailbox_app::storage_summary(state),
-    );
     app.set_story_dht_health(SharedString::from(story_dht_app::health_summary(
         state,
         UI_BN.load(Ordering::Relaxed),
@@ -10223,6 +10277,12 @@ fn sync_call_diagnostics(app: &AppWindow, state: &AppState) {
         .unwrap_or_default();
     app.set_call_diagnostics_code(SharedString::from(code));
     app.set_call_diagnostics_text(SharedString::from(text));
+    // Group-leg panel: same sync, separate channel — a
+    // leg can fail while the group call stays up, and the
+    // panel must clear when the next call replaces it.
+    let (leg_code, leg_text) = group_call_app::group_leg_diagnostics_text(state);
+    app.set_group_leg_diagnostics_code(SharedString::from(leg_code));
+    app.set_group_leg_diagnostics_text(SharedString::from(leg_text));
 }
 
 fn sync_call_ui(app: &AppWindow, state: &AppState) {
@@ -12166,6 +12226,11 @@ fn send_media_source_to(
         );
         if is_group {
             let members = group_media_app::device_recipients(state, conversation_id, view_once);
+            // Deferred, not dropped: DHT-mailbox deposits for
+            // every device; the keeper live-retries/publishes
+            // once bulk deferral lifts (publish itself also
+            // honours bulk deferral).
+            group_media_app::enqueue_deposits(state, conversation_id, message_id, &members);
             route_hops_app::record_many(
                 state,
                 &record.id,
@@ -12205,8 +12270,8 @@ fn send_media_source_to(
     // reachable device — each member's primary + linked
     // devices, plus our own other devices as the self-sync
     // copy (unlimited fan-out, streamed per device).
-    // Unreachable devices get nothing deposited — online
-    // retry only, then failed. View-once stays primary-only
+    // Unreachable devices get DHT-mailbox deposits (below).
+    // View-once stays primary-only
     // (see `device_recipients`).
     let sent = if is_group {
         let members = group_media_app::device_recipients(state, conversation_id, view_once);
@@ -12277,15 +12342,23 @@ fn send_media_source_to(
             });
         }
         if !unreachable.is_empty() {
+            // Instant send, seen on coming online: unreachable
+            // devices get encrypted DHT-mailbox deposits (no
+            // server, no peer custody); the keeper live-retries
+            // first, re-seeds until ack/expiry, and the row
+            // stays `queued` while group deposits are live.
+            group_media_app::enqueue_deposits(state, conversation_id, message_id, &unreachable);
             info!(
-                "group media {file_name}: {} device(s) unreachable live; online retry only",
+                "group media {file_name}: {} device(s) unreachable live; DHT mailbox deposits queued",
                 unreachable.len()
             );
         }
         route_hops_app::record_many(state, &record.id, member_hops);
-        // `sent` only when every group copy is done; the row
-        // stays queued for the short online retry, then fails.
-        // Own-device sync copies resolve apart.
+        // `sent` only when every group copy is done live; the
+        // row stays queued while deposits are outstanding
+        // (keeper flips it on last ack/live copy, fails it on
+        // expiry). Own-device sync copies resolve apart: an
+        // unreachable own device alone never holds the row.
         sent_any && !unreachable_group_copy
     } else {
         // 1:1 media fans out per device like group media:
@@ -12409,81 +12482,14 @@ pub(crate) fn seal_frame(state: &AppState, peer_id: &str, plain: &[u8]) -> Optio
     Some(out)
 }
 
-/// Send file bytes in 64 KiB chunks over P2P. A sealed header
-/// frame goes first, then one sealed chunk frame per chunk,
-/// produced lazily one at a time — the whole transfer's frames
-/// are never buffered. Returns `true` only when every frame
-/// was accepted. Without a ratchet session nothing is sent
-/// (never plaintext fallback).
-#[expect(clippy::too_many_arguments)]
-fn send_chunks(
-    state: &AppState,
-    conversation_id: Uuid,
-    bytes: &[u8],
-    file_name: &str,
-    kind: &str,
-    hash: &str,
-    transfer_id: Uuid,
-    view_once: bool,
-    expires_at_millis: Option<u64>,
-) -> bool {
-    send_chunks_reader(
-        state,
-        conversation_id,
-        std::io::Cursor::new(bytes),
-        u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-        file_name,
-        kind,
-        hash,
-        transfer_id,
-        view_once,
-        expires_at_millis,
-    )
-}
-
-/// Streaming twin of [`send_chunks`]: chunks are read from
-/// `reader` (a picked file on disk) one 64 KiB piece at a
-/// time, sealed and sent before the next is read, so a
-/// multi-gigabyte file holds one chunk in RAM.
-#[expect(clippy::too_many_arguments)]
-fn send_chunks_reader<R: std::io::Read>(
-    state: &AppState,
-    conversation_id: Uuid,
-    reader: R,
-    size_bytes: u64,
-    file_name: &str,
-    kind: &str,
-    hash: &str,
-    transfer_id: Uuid,
-    view_once: bool,
-    expires_at_millis: Option<u64>,
-) -> bool {
-    let Some(peer) = state
-        .session
-        .peer_of_conversation(conversation_id)
-        .ok()
-        .or_else(|| current_peer_id(state))
-    else {
-        return false;
-    };
-    send_chunks_reader_to(
-        state,
-        &peer,
-        conversation_id,
-        reader,
-        size_bytes,
-        file_name,
-        kind,
-        hash,
-        transfer_id,
-        view_once,
-        expires_at_millis,
-    )
-}
-
-/// [`send_chunks_reader`] to one named peer: the group-media
-/// fan-out seals a copy per member under that member's 1:1
-/// ratchet, with the group conversation id in the header.
+/// Send media in 64 KiB chunks to one named peer/device:
+/// a sealed header frame first, then one sealed chunk frame
+/// per chunk, read lazily from `reader` so a multi-gigabyte
+/// file holds one chunk in RAM. The fan-out seals a copy
+/// per recipient device under that device's 1:1 ratchet,
+/// with the conversation id in the header. Returns `true`
+/// only when every frame was accepted; without a ratchet
+/// session nothing is sent (never plaintext fallback).
 #[expect(clippy::too_many_arguments)]
 fn send_chunks_reader_to<R: std::io::Read>(
     state: &AppState,
@@ -12539,7 +12545,7 @@ fn send_chunks_reader_to<R: std::io::Read>(
     true
 }
 
-/// Async twin of [`send_chunks`] for the node task (the
+/// Async twin of [`send_chunks_reader_to`] for the node task (the
 /// offline-queue flush resending a queued transfer's
 /// chunks): same lazy frames, awaited sends.
 #[expect(clippy::too_many_arguments)]
@@ -13973,6 +13979,73 @@ async fn flush_queued_messages(state: &Arc<AppState>, node: &Node) -> usize {
     flush_queued_messages_forced(state, node, None).await
 }
 
+/// After a queued 1:1 message finally flushes to the
+/// primary (forwarded messages and offline-queued sends
+/// land here), fan the same copy out to the peer's other
+/// devices and sync own devices — the flush alone left
+/// every tablet without it. Runs on a worker thread: the
+/// copies dial synchronously, the caller is the node loop.
+fn flush_device_copies(state: &Arc<AppState>, record: &MessageRecord, peer_id: &str) {
+    let state = state.clone();
+    let record = record.clone();
+    let peer_id = peer_id.to_string();
+    std::thread::spawn(move || {
+        if record.kind == "text" {
+            fan_text_copies_to_peer_devices(&state, &peer_id, &record);
+            linked_devices_app::sync_sent_to_own_devices(&state, &record);
+            return;
+        }
+        // Media: header + chunks per device from the local
+        // file, view-once primary-only as everywhere.
+        let view_once = view_once_app::suppress_thumbnail(&state, &record.id);
+        if view_once {
+            return;
+        }
+        let Some(media) = record
+            .media_id
+            .as_ref()
+            .and_then(|id| state.store.get_media(id).ok().flatten())
+        else {
+            return;
+        };
+        let Some(path) = media.local_path.clone() else {
+            return;
+        };
+        let Ok(conversation_id) = Uuid::parse_str(&record.conversation_id) else {
+            return;
+        };
+        let Ok(transfer_id) = Uuid::parse_str(&record.id) else {
+            return;
+        };
+        let mut recipients: Vec<String> = linked_devices_app::peer_device_ids(&state, &peer_id)
+            .into_iter()
+            .filter(|device| device != &peer_id)
+            .collect();
+        for device in linked_devices_app::own_other_device_ids(&state) {
+            if !recipients.contains(&device) {
+                recipients.push(device);
+            }
+        }
+        for recipient in recipients {
+            if let Ok(file) = std::fs::File::open(&path) {
+                let _ = send_chunks_reader_to(
+                    &state,
+                    &recipient,
+                    conversation_id,
+                    file,
+                    media.size_bytes,
+                    media.file_name.as_deref().unwrap_or("file"),
+                    &record.kind,
+                    &media.blake3_hex,
+                    transfer_id,
+                    false,
+                    record.expires_at_millis,
+                );
+            }
+        }
+    });
+}
+
 /// [`flush_queued_messages`], optionally forcing one
 /// conversation past the planner retry gate and the
 /// battery/network bulk deferral — the user explicitly tapped
@@ -13997,10 +14070,16 @@ async fn flush_queued_messages_forced(
             force_conversation.is_some_and(|id| id.to_string() == record.conversation_id);
         if !forced_early
             && now_millis().saturating_sub(record.sent_millis) > ONLINE_RETRY_WINDOW_MILLIS
-            && !Uuid::parse_str(&record.id).is_ok_and(|id| dht_mailbox_app::is_published(state, id))
+            && !Uuid::parse_str(&record.id).is_ok_and(|id| {
+                group_media_app::has_deposits(state, id) || dht_mailbox_app::is_published(state, id)
+            })
         {
-            // Online retry window spent: fail honestly.
-            // Nothing is deposited anywhere for later.
+            // Online retry window spent and no live DHT-mailbox
+            // deposit holds this row: fail honestly. Rows with
+            // group-media deposits stay queued until the keeper
+            // resolves them (ack/live copy -> sent, expiry ->
+            // failed); the flush itself cannot rebuild a group
+            // fan-out (no single peer), so it leaves them be.
             set_message_status(state, &record, "failed");
             state
                 .session
@@ -14028,7 +14107,7 @@ async fn flush_queued_messages_forced(
             // No live address: publish to the public DHT
             // mailbox (instant send, seen on next online;
             // keeper keeps copies seeded until ack/expiry).
-            dht_mailbox_app::publish_queued(state, &message, &peer_id).await;
+            // Media deposits the actual bytes streamed.
             continue;
         };
         let forced = force_conversation == Some(message.conversation_id);
@@ -14193,10 +14272,10 @@ async fn flush_queued_messages_forced(
             Ok(Ok(())) => {
                 state.session.drop_queued(message.id);
                 sent += 1;
+                flush_device_copies(state, &record, &peer_id);
             }
             Ok(Err(e)) => {
                 warn!("queued message {} could not be flushed: {e}", message.id);
-                dht_mailbox_app::publish_queued(state, &message, &peer_id).await;
                 // Direct path failed: try the live peer-relay
                 // fallback only. No DHT mailbox publish, no
                 // peer custody deposit.
@@ -14211,7 +14290,6 @@ async fn flush_queued_messages_forced(
             }
             Err(_) => {
                 warn!("queued message {} flush timed out", message.id);
-                dht_mailbox_app::publish_queued(state, &message, &peer_id).await;
                 for route in delivery_planner_app::planned_fallback_routes(state, &peer_id) {
                     match route {
                         aether_messaging::delivery_planner::RouteKind::Relay => {
@@ -14592,14 +14670,14 @@ pub(crate) async fn flush_early_ice_to(
     state: &AppState,
     peer_id: &str,
     pc: &std::sync::Arc<dyn PeerConnection>,
-) {
+) -> (usize, usize) {
     let candidates = state
         .early_ice
         .lock()
         .map(|mut buffer| buffer.take(peer_id, now_millis()))
         .unwrap_or_default();
     if candidates.is_empty() {
-        return;
+        return (0, 0);
     }
     let total = candidates.len();
     let mut applied = 0usize;
@@ -14610,6 +14688,7 @@ pub(crate) async fn flush_early_ice_to(
         }
     }
     info!("applied {applied}/{total} held ICE candidate(s) for {peer_id}");
+    (applied, total)
 }
 
 /// Apply one incoming ICE candidate to the stored peer
@@ -15142,7 +15221,7 @@ async fn handle_call_signaling(
 
 /// Accept the pending incoming call: answer the stored offer for
 /// real (peer connection + SDP answer + ICE forwarding, via
-/// [`answer_call_offer`]). Returns `Ok(true)` when the call is
+/// `answer_call_offer`). Returns `Ok(true)` when the call is
 /// now Connecting, `Ok(false)` when there was no offer to
 /// accept.
 ///
@@ -15622,6 +15701,10 @@ async fn handle_incoming_frame(
                             state,
                             &frame.peer.to_string(),
                             conversation_id,
+                        ) && channel_media_poster_allowed(
+                            state,
+                            conversation_id,
+                            &frame.peer.to_string(),
                         )
                     });
                 if !header_allowed {
@@ -16205,6 +16288,11 @@ fn handle_custom_frame(
                                 );
                             }
                             send_channel_decision(&state_for_work, channel_id, &peer_owned, true);
+                            group_media_app::backfill_channel_media_for_subscriber(
+                                &state_for_work,
+                                channel_id,
+                                &peer_owned,
+                            );
                         } else {
                             let _ = remove_group_member(&state_for_work, channel_id, &peer_owned);
                         }
@@ -17636,8 +17724,9 @@ fn refresh_battery_node_schedule(state: &Arc<AppState>, node: &Node) -> battery_
 /// Poll call and queue state from the node task. Returns
 /// `(call UI changed, messages changed)`.
 async fn poll_call_and_mdns(state: &Arc<AppState>, node: &Node) -> (bool, bool) {
-    group_call_app::poll_group_legs(state);
-    let mut call_changed = false;
+    // Group leg connected / newly failed transitions
+    // refresh the call screen (roster + leg panel).
+    let mut call_changed = group_call_app::poll_group_legs(state);
     let mut messages_changed = false;
     // ICE reached Connected: mark the call connected (once).
     if state.call_connected.load(Ordering::SeqCst) {
@@ -17769,12 +17858,13 @@ async fn poll_call_and_mdns(state: &Arc<AppState>, node: &Node) -> (bool, bool) 
     // signed fix about once a minute (throttled inside; the
     // GPS wait runs on a worker, never here).
     sos_app::tick(state);
-    // DHT mailbox + story mailbox: retire acked/expired,
-    // storage keeper tick (verify + instant re-seed,
-    // encrypted persist), fetch incoming deposits from
-    // accepted contacts (throttled inside each poll).
-    dht_mailbox_app::poll(state).await;
-    story_dht_app::poll(state).await;
+    // Group-media DHT mailbox: keeper live-retry/publish/
+    // re-seed/ack for our deposits, fetch deposits addressed
+    // to us from accepted contacts / fellow group members
+    // (throttled inside; no server, no peer custody).
+    if group_media_app::tick(state).await {
+        messages_changed = true;
+    }
     // Offline-queue flush, at most once every 15 s.
     if flush_if_due(state, node, 15_000).await {
         messages_changed = true;
@@ -23924,7 +24014,7 @@ pub fn share_message_file(state: &AppState, message_id: &str) -> anyhow::Result<
 }
 
 /// Export (save) the file attached to a message to shared storage
-/// (Android only; see [`android::export_received_file`]).
+/// (Android only; see `android::export_received_file`).
 /// Returns the location the user can find the file at, as shown
 /// in the status line.
 ///
@@ -24346,6 +24436,27 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
     let state_clone = state.clone();
     let weak = app.as_weak();
     let state_clone = state.clone();
+    let weak_group_leg = app.as_weak();
+    let state_group_leg = state_clone.clone();
+    app.on_copy_group_leg_diagnostics(move || {
+        let report = group_call_app::group_leg_diagnostics_report(&state_group_leg);
+        if let Some(app) = weak_group_leg.upgrade() {
+            match report {
+                Some(report) if copy_text_to_clipboard(&report) => {
+                    app.set_toast_text(SharedString::from(tr(
+                        &state_group_leg,
+                        "Diagnostics copied — no peer id or IP included",
+                        "ডায়াগনস্টিকস কপি হয়েছে — পিয়ার আইডি বা IP নেই",
+                    )));
+                }
+                _ => show_error(
+                    &weak_group_leg,
+                    "Copy didn't work — the diagnostics are shown on the call screen.",
+                ),
+            }
+        }
+    });
+
     app.on_copy_call_diagnostics(move || {
         let report = state_clone.call_diagnostics.lock().ok().and_then(|guard| {
             guard
@@ -24656,7 +24767,7 @@ fn start_call(state: &Arc<AppState>, peer_name: &str) -> Result<(), String> {
 }
 
 /// Start an audio-only call with a peer. The "Call" button uses
-/// this; the "Video" button uses [`start_call`] (video: VP8 over
+/// this; the "Video" button uses `start_call` (video: VP8 over
 /// the video track; a video call is audio-only with a local
 /// preview when this device has no VP8 encoder).
 ///
@@ -25554,6 +25665,14 @@ fn wire_push(app: &AppWindow, state: &Arc<AppState>) {
             warn!("could not open full-screen intent settings");
         }
     });
+    // Permanently denied camera/mic/location/local-network
+    // permissions can only be repaired on the app's system
+    // Settings page: re-requesting shows no dialog at all.
+    app.on_open_app_permissions(move || {
+        if !crate::android::open_app_permission_settings() {
+            warn!("could not open app permission settings");
+        }
+    });
 
     let weak = app.as_weak();
     let state_clone = state.clone();
@@ -26053,6 +26172,7 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
     app.set_store_passphrase_protected(store_is_passphrase_protected(&state.data_dir));
     wire_theme_settings(app, state);
     wire_emoji_sets(app, state);
+    storage_usage_app::wire(app, state);
     emoji_sheet_app::wire(app, state);
 
     let weak = app.as_weak();
@@ -26460,6 +26580,7 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
         info!("settings opened");
         if let Some(app) = weak.upgrade() {
             refresh_push_ui(&app, &state_clone);
+            storage_usage_app::refresh(&app, &state_clone);
             let (en, bn) = relay_forward_app::status_text(&state_clone);
             app.set_relay_forward_status(SharedString::from(
                 tr(&state_clone, &en, &bn).to_string(),
@@ -27500,6 +27621,70 @@ fn wire_identity_actions(app: &AppWindow, state: &Arc<AppState>) {
             )));
         }
         let _ = &state_clone;
+    });
+
+    // Signed key-rotation handover (Settings → Profile &
+    // identity): new phone copies a request, old phone signs
+    // a statement, new phone imports it. The statement then
+    // rides identity exchanges so contacts link the successor.
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_copy_rotation_request(move || {
+        let Some(app) = weak.upgrade() else {
+            return;
+        };
+        match key_rotation_app::create_request_text(&state_clone) {
+            Ok(text) if copy_text_to_clipboard(&text) => {
+                app.set_settings_status(SharedString::from(localise_ui(
+                    "Rotation request copied. Give it to your old phone to sign.",
+                )));
+            }
+            Ok(_) => {
+                app.set_settings_status(SharedString::from(localise_ui(
+                    "Copy didn't work — the rotation text could not be copied.",
+                )));
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_sign_rotation_statement(move |request| {
+        let Some(app) = weak.upgrade() else {
+            return;
+        };
+        match key_rotation_app::create_statement_text(&state_clone, request.as_str()) {
+            Ok(text) if copy_text_to_clipboard(&text) => {
+                app.set_key_rotation_input(SharedString::from(""));
+                app.set_settings_status(SharedString::from(localise_ui(
+                    "Rotation statement signed and copied. Paste it on the new phone and import it.",
+                )));
+            }
+            Ok(_) => {
+                app.set_settings_status(SharedString::from(localise_ui(
+                    "Copy didn't work — the rotation text could not be copied.",
+                )));
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_import_rotation_statement(move |statement| {
+        let Some(app) = weak.upgrade() else {
+            return;
+        };
+        match key_rotation_app::import_own_statement(&state_clone, statement.as_str()) {
+            Ok(()) => {
+                app.set_key_rotation_input(SharedString::from(""));
+                app.set_settings_status(SharedString::from(localise_ui(
+                    "Rotation statement imported. Contacts will recognise this phone as your old contact.",
+                )));
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
     });
 
     // "Show safety number" only shows the number. It never marks
@@ -30657,6 +30842,149 @@ mod tests {
     }
 
     #[test]
+    fn rotation_statement_links_successor_to_accepted_contact() {
+        let dir = temp_dir();
+        let local_id = "cc".repeat(32);
+        let state = test_state_with_id(dir.path(), &local_id);
+        let old = Identity::generate();
+        let new = Identity::generate();
+        let old_peer = "aa".repeat(32);
+        let new_peer = "bb".repeat(32);
+        state
+            .store
+            .put_contact(&ContactRecord {
+                peer_id: old_peer.clone(),
+                display_name: "Rahim".to_string(),
+                safety_number: Some(safety_number(&state.fingerprint, &old.fingerprint())),
+                verified: true,
+                blocked: false,
+                push_endpoint: None,
+                created_millis: 42,
+            })
+            .unwrap();
+        record_expected_fingerprint(&state, &old_peer, &old.fingerprint());
+        state
+            .peer_identities
+            .lock()
+            .unwrap()
+            .insert(old_peer.clone(), old.to_public_identity());
+
+        let request = aether_messaging::key_rotation::KeyRotationRequest::create(
+            &new,
+            &new_peer,
+            now_millis(),
+        )
+        .unwrap();
+        let statement = aether_messaging::key_rotation::KeyRotationStatement::issue(
+            &old,
+            &old_peer,
+            &request,
+            1,
+            now_millis(),
+            aether_messaging::key_rotation::DEFAULT_ROTATION_TTL_MILLIS,
+        )
+        .unwrap()
+        .encode_text()
+        .unwrap();
+
+        let linked = key_rotation_app::apply_statement_text(&state, &statement, Some(&new_peer))
+            .unwrap()
+            .unwrap();
+        assert_eq!(linked.old_peer_id, old_peer);
+        assert_eq!(linked.new_peer_id, new_peer);
+        assert!(!linked.same_identity);
+        let contact = state.store.get_contact(&new_peer).unwrap().unwrap();
+        assert_eq!(contact.display_name, "Rahim");
+        assert_eq!(contact.created_millis, 42);
+        // Fingerprint changed: verified never carries over,
+        // even signed; the alert says it was signed.
+        assert!(!contact.verified);
+        assert!(peer_is_accepted_contact(&state, &new_peer));
+        assert_eq!(
+            state.expected_fingerprint(&new_peer).as_deref(),
+            Some(new.fingerprint().as_str())
+        );
+        let alert = safety_change_app::alert_for(&state.store, &new_peer).unwrap();
+        assert!(alert.signed_rotation);
+        assert!(alert.was_verified);
+
+        // Idempotent replay, then a same-sequence fork refused.
+        let again = key_rotation_app::apply_statement_text(&state, &statement, Some(&new_peer))
+            .unwrap()
+            .unwrap();
+        assert!(again.already_applied);
+        let other = Identity::generate();
+        let fork_request = aether_messaging::key_rotation::KeyRotationRequest::create(
+            &other,
+            &"dd".repeat(32),
+            now_millis(),
+        )
+        .unwrap();
+        let fork = aether_messaging::key_rotation::KeyRotationStatement::issue(
+            &old,
+            &old_peer,
+            &fork_request,
+            1,
+            now_millis(),
+            aether_messaging::key_rotation::DEFAULT_ROTATION_TTL_MILLIS,
+        )
+        .unwrap()
+        .encode_text()
+        .unwrap();
+        assert!(key_rotation_app::apply_statement_text(&state, &fork, None).is_err());
+
+        // Unanchored statement (old identity never accepted
+        // here) links nothing.
+        let stranger_old = Identity::generate();
+        let unanchored_request = aether_messaging::key_rotation::KeyRotationRequest::create(
+            &other,
+            &"dd".repeat(32),
+            now_millis(),
+        )
+        .unwrap();
+        let unanchored = aether_messaging::key_rotation::KeyRotationStatement::issue(
+            &stranger_old,
+            &"ee".repeat(32),
+            &unanchored_request,
+            1,
+            now_millis(),
+            aether_messaging::key_rotation::DEFAULT_ROTATION_TTL_MILLIS,
+        )
+        .unwrap()
+        .encode_text()
+        .unwrap();
+        assert!(
+            key_rotation_app::apply_statement_text(&state, &unanchored, None)
+                .unwrap()
+                .is_none()
+        );
+
+        // Own-device handover: request from this device, old
+        // key signs, import stores it for identity exchanges.
+        let own_request = key_rotation_app::create_request_text(&state).unwrap();
+        let parsed_request =
+            aether_messaging::key_rotation::KeyRotationRequest::decode_text(&own_request).unwrap();
+        let own_statement = aether_messaging::key_rotation::KeyRotationStatement::issue(
+            &old,
+            &old_peer,
+            &parsed_request,
+            2,
+            now_millis(),
+            aether_messaging::key_rotation::DEFAULT_ROTATION_TTL_MILLIS,
+        )
+        .unwrap()
+        .encode_text()
+        .unwrap();
+        key_rotation_app::import_own_statement(&state, &own_statement).unwrap();
+        assert_eq!(
+            key_rotation_app::own_statement_text(&state).as_deref(),
+            Some(own_statement.as_str())
+        );
+        // A statement naming someone else cannot be imported.
+        assert!(key_rotation_app::import_own_statement(&state, &statement).is_err());
+    }
+
+    #[test]
     fn group_header_facts_cache_invalidates_on_verified_flip() {
         let dir = temp_dir();
         let state = test_state(dir.path());
@@ -31170,6 +31498,107 @@ mod tests {
             group_media_app::device_recipients(&state, conversation.id, true),
             vec![peer_id]
         );
+    }
+
+    #[test]
+    fn channel_media_admin_gate_and_late_joiner_backfill() {
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        let conversation = state
+            .session
+            .create_group(
+                "News",
+                vec![
+                    "admin-peer".to_string(),
+                    "subscriber-peer".to_string(),
+                    "local-peer".to_string(),
+                ],
+            )
+            .unwrap();
+        state
+            .store
+            .put_group_record(&GroupRecord {
+                id: conversation.id.to_string(),
+                name: "News".to_string(),
+                members: vec![
+                    "admin-peer".to_string(),
+                    "subscriber-peer".to_string(),
+                    "local-peer".to_string(),
+                ],
+                admins: vec!["admin-peer".to_string()],
+                owner_id: Some("local-peer".to_string()),
+                is_channel: true,
+                created_millis: 0,
+            })
+            .unwrap();
+        // Owner and admin may post media; a plain subscriber
+        // may not (live header and DHT deposit share this gate).
+        assert!(channel_media_poster_allowed(
+            &state,
+            conversation.id,
+            "local-peer"
+        ));
+        assert!(channel_media_poster_allowed(
+            &state,
+            conversation.id,
+            "admin-peer"
+        ));
+        assert!(!channel_media_poster_allowed(
+            &state,
+            conversation.id,
+            "subscriber-peer"
+        ));
+        // Our earlier channel media post backfills to a late
+        // subscriber as a DHT deposit; another admin's post
+        // and a text row do not.
+        let ours = Uuid::now_v7();
+        for (id, sender, media) in [
+            (ours, "local-peer", Some("media-1".to_string())),
+            (Uuid::now_v7(), "admin-peer", Some("media-2".to_string())),
+            (Uuid::now_v7(), "local-peer", None),
+        ] {
+            state
+                .store
+                .put_message(&MessageRecord {
+                    id: id.to_string(),
+                    conversation_id: conversation.id.to_string(),
+                    sender_id: sender.to_string(),
+                    kind: "image".to_string(),
+                    body: "photo.jpg".to_string(),
+                    reply_to: None,
+                    media_id: media,
+                    sent_millis: 1,
+                    status: "sent".to_string(),
+                    edited_millis: None,
+                    forwarded_from: None,
+                    expires_at_millis: None,
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            group_media_app::backfill_channel_media_for_subscriber(
+                &state,
+                conversation.id,
+                "subscriber-peer"
+            ),
+            1
+        );
+        assert!(group_media_app::has_deposits(&state, ours));
+        // Idempotent: a second backfill queues no duplicate.
+        group_media_app::backfill_channel_media_for_subscriber(
+            &state,
+            conversation.id,
+            "subscriber-peer",
+        );
+        let deposits = state
+            .store
+            .get_app_state::<Vec<aether_messaging::group_media_mailbox::GroupMediaDeposit>>(
+                "group_media_deposits",
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(deposits.len(), 1);
+        assert_eq!(deposits[0].member_id, "subscriber-peer");
     }
 
     #[test]

@@ -10,7 +10,7 @@
 //!
 //! Frame dispatch (`LinkRequest` / `DeviceList` / `SyncSent`
 //! / `SyncEdit` / `SyncDelete` / `SyncDeleteForMe` /
-//! `SyncRead`), per-device
+//! `SyncRead` / `SyncContact`), per-device
 //! fan-out to a peer's known
 //! devices and to own devices, and the secondary-side code
 //! entry (`join_as_secondary`) live here too. Reactions ride
@@ -433,6 +433,20 @@ pub fn sync_read_to_own_devices(state: &AppState, conversation_id: Uuid) {
             read_up_to_millis: now_millis(),
         },
     );
+}
+
+/// Self-sync one contact-book entry to own linked
+/// devices, so accept/decline/block/request state is per
+/// identity, not per device. No entry, no frame.
+pub fn sync_contact_to_own_devices(state: &AppState, peer_id: &str) {
+    let entry = state
+        .contact_book
+        .lock()
+        .ok()
+        .and_then(|book| book.get(peer_id).cloned());
+    if let Some(entry) = entry {
+        sync_frame_to_own_devices(state, &LinkedDeviceFrame::SyncContact { entry });
+    }
 }
 
 /// Send one self-sync frame to every own other device.
@@ -999,6 +1013,53 @@ pub fn handle_frame(
                 // No-echo path: applying a SyncRead must not
                 // send another SyncRead back.
                 crate::mark_conversation_read_from_sync(state, id);
+                refresh_ui(state, weak);
+            }
+        }
+        LinkedDeviceFrame::SyncContact { entry } => {
+            // Own devices only: a peer syncing a contact
+            // entry could otherwise accept/block itself on
+            // our devices.
+            if !own_other_devices(state).iter().any(|id| id == peer) {
+                warn!("sync-contact from non-own device {peer}; dropped");
+                return true;
+            }
+            let applied = state
+                .contact_book
+                .lock()
+                .is_ok_and(|mut book| book.apply_synced_entry(entry.clone()));
+            if applied {
+                crate::contact_presence::save_contact_book(state);
+                // Mirror the block flag onto the contact row
+                // the inbound gates read, and make sure an
+                // accepted peer has a row + conversation here.
+                if let Ok(Some(mut contact)) = state.store.get_contact(&entry.peer_id) {
+                    contact.blocked =
+                        entry.state == aether_messaging::contact::ContactState::Blocked;
+                    let _ = state.store.put_contact(&contact);
+                } else if entry.state == aether_messaging::contact::ContactState::Accepted {
+                    let _ = state
+                        .store
+                        .put_contact(&aether_store::records::ContactRecord {
+                            peer_id: entry.peer_id.clone(),
+                            display_name: entry
+                                .display_name
+                                .clone()
+                                .unwrap_or_else(|| entry.peer_id.chars().take(12).collect()),
+                            safety_number: None,
+                            verified: false,
+                            blocked: false,
+                            push_endpoint: None,
+                            created_millis: now_millis(),
+                        });
+                }
+                if entry.state == aether_messaging::contact::ContactState::Accepted {
+                    crate::ensure_conversation(
+                        state,
+                        &entry.conversation_id.to_string(),
+                        &entry.peer_id,
+                    );
+                }
                 refresh_ui(state, weak);
             }
         }
