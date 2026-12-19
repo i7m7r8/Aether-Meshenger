@@ -191,6 +191,7 @@ fn fan_out(state: &AppState, frame: &StoryFrame) -> usize {
     // mailbox, so an audience member who is offline now sees
     // the story when they next come online (within DHT
     // retention; the recipient dedupes against live delivery).
+    crate::story_dht_app::queue_story(state, frame, &peers, None);
     peers.len()
 }
 
@@ -420,6 +421,7 @@ pub fn post_media_story(state: &AppState, path: &Path, caption: &str) -> anyhow:
             }
         }
     }
+    crate::story_dht_app::queue_story(state, &frame, &peers, Some(&spool));
     Ok(peers.len())
 }
 
@@ -1050,6 +1052,107 @@ pub fn handle_frame(
         });
     }
     true
+}
+
+/// Ingest a story fetched from the public DHT mailbox
+/// (`story_dht_app`): AEAD-sealed under the pairwise session
+/// secret, so `peer` is authenticated like a ratchet sender.
+/// `media_path` is the reassembled medium for a chunked
+/// descriptor; size/hash-verified here and deleted unless
+/// the story enters the book. Blocked/non-contact/hidden
+/// drop exactly like the live path. `Some(changed)` =
+/// authentic and acceptable (duplicate/tombstoned counts,
+/// author may stop republishing); `None` = rejected, never
+/// acked.
+pub(crate) fn ingest_dht_frame(
+    state: &Arc<AppState>,
+    peer: &str,
+    frame: &StoryFrame,
+    media_path: Option<std::path::PathBuf>,
+) -> Option<bool> {
+    if frame.peer_id != peer
+        || peer_is_blocked(state, peer)
+        || !story_privacy(state).may_see(peer_is_accepted_contact(state, peer))
+    {
+        if let Some(path) = media_path {
+            let _ = std::fs::remove_file(path);
+        }
+        return None;
+    }
+    let mut frame = frame.clone();
+    if let Some(path) = media_path {
+        let verified = match &mut frame.action {
+            StoryAction::Post {
+                media: Some(media), ..
+            } if media.chunked && chunked_descriptor_ok(peer, &frame, media, now_millis()) => {
+                let size_ok =
+                    std::fs::metadata(&path).is_ok_and(|meta| meta.len() == media.size_bytes);
+                let hash_ok = std::fs::File::open(&path)
+                    .ok()
+                    .and_then(|file| aether_crypto::hash::blake3_hex_reader(file).ok())
+                    .is_some_and(|hash| hash == media.blake3_hex);
+                if size_ok && hash_ok {
+                    media.local_path = Some(path.to_string_lossy().into_owned());
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        if !verified {
+            warn!("dht story media from {peer} failed verification; dropped");
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
+    }
+    // Whole medium arrived: apply directly, never through
+    // the live chunked-download pending map.
+    let whole_media = matches!(
+        &frame.action,
+        StoryAction::Post { media: Some(media), .. } if media.local_path.is_some()
+    );
+    let outcome = if whole_media {
+        state
+            .story_book
+            .lock()
+            .map_or(StoryOutcome::Ignored, |mut book| {
+                book.apply_remote(peer, &state.local_peer_id, &frame, now_millis())
+            })
+    } else {
+        match handle_chunked(state, peer, &frame) {
+            Some(outcome) => outcome,
+            None => state
+                .story_book
+                .lock()
+                .map_or(StoryOutcome::Ignored, |mut book| {
+                    book.apply_remote(peer, &state.local_peer_id, &frame, now_millis())
+                }),
+        }
+    };
+    if outcome == StoryOutcome::Ignored {
+        if let StoryAction::Post {
+            media: Some(media), ..
+        } = &frame.action
+            && let Some(path) = &media.local_path
+        {
+            let _ = std::fs::remove_file(path);
+        }
+        return Some(false);
+    }
+    save_book(state);
+    if let Some(weak) = app_weak() {
+        let state = state.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(app) = weak.upgrade() {
+                refresh_stories_row(&app, &state);
+                if app.get_story_viewer_visible() {
+                    show_current(&app, &state);
+                }
+            }
+        });
+    }
+    Some(true)
 }
 
 pub fn refresh_stories_row(app: &AppWindow, state: &AppState) {

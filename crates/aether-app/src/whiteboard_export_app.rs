@@ -17,6 +17,8 @@
 //! overlay); strokes themselves never leave the encrypted
 //! ratchet path on their own.
 
+use std::fmt::Write as _;
+
 use aether_messaging::whiteboard::{CANVAS_COORD_MAX, CanvasBoard};
 
 /// Side of the exported PNG, pixels. The board is square in
@@ -29,8 +31,6 @@ pub const EXPORT_PNG_SIZE: u32 = 2048;
 /// for [`EXPORT_PNG_SIZE`].
 const PNG_SIZE_MIN: u32 = 64;
 const PNG_SIZE_MAX: u32 = 8192;
-/// Paper background (white), RGB.
-const PAPER: [u8; 3] = [255, 255, 255];
 
 /// File name for one export. Timestamp only — deliberately
 /// no conversation/member identifier in a file that may be
@@ -46,33 +46,35 @@ pub fn export_file_name(now_millis: u64, extension: &str) -> String {
 #[must_use]
 pub fn render_svg(board: &CanvasBoard) -> String {
     let mut out = String::with_capacity(1024);
-    out.push_str(&format!(
+    let max = CANVAS_COORD_MAX;
+    let _ = writeln!(
+        out,
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {max} {max}\" \
-         width=\"{max}\" height=\"{max}\">\n",
-        max = CANVAS_COORD_MAX
-    ));
-    out.push_str(&format!(
-        "<rect width=\"{max}\" height=\"{max}\" fill=\"#ffffff\"/>\n",
-        max = CANVAS_COORD_MAX
-    ));
+         width=\"{max}\" height=\"{max}\">"
+    );
+    let _ = writeln!(
+        out,
+        "<rect width=\"{max}\" height=\"{max}\" fill=\"#ffffff\"/>"
+    );
     for stroke in board.ordered_strokes() {
         let commands = stroke.path_commands();
         if commands.is_empty() {
             continue;
         }
-        out.push_str(&format!(
+        let _ = writeln!(
+            out,
             "<path d=\"{commands}\" fill=\"none\" stroke=\"#{:06x}\" \
              stroke-width=\"{}\" stroke-linecap=\"round\" \
-             stroke-linejoin=\"round\"/>\n",
+             stroke-linejoin=\"round\"/>",
             stroke.color & 0xFF_FFFF,
             stroke.width
-        ));
+        );
     }
     out.push_str("</svg>\n");
     out
 }
 
-/// Render the board as PNG bytes (`size`×`size`, RGB).
+/// Render the board as PNG bytes (`dimension`², RGB).
 /// Returns `None` for an out-of-range size or an encoder
 /// failure — never a partial/corrupt image.
 ///
@@ -82,16 +84,14 @@ pub fn render_svg(board: &CanvasBoard) -> String {
 /// caps/joins of the on-screen `Path`. Work is proportional
 /// to ink area, not board area × strokes.
 #[must_use]
-pub fn render_png(board: &CanvasBoard, size: u32) -> Option<Vec<u8>> {
-    if !(PNG_SIZE_MIN..=PNG_SIZE_MAX).contains(&size) {
+pub fn render_png(board: &CanvasBoard, dimension: u32) -> Option<Vec<u8>> {
+    if !(PNG_SIZE_MIN..=PNG_SIZE_MAX).contains(&dimension) {
         return None;
     }
-    let side = usize::try_from(size).ok()?;
-    let mut rgb = vec![0u8; side.checked_mul(side)?.checked_mul(3)?];
-    for pixel in rgb.chunks_exact_mut(3) {
-        pixel.copy_from_slice(&PAPER);
-    }
-    let scale = f64::from(size) / f64::from(CANVAS_COORD_MAX);
+    let side = usize::try_from(dimension).ok()?;
+    // Paper background is white in every channel.
+    let mut rgb = vec![255u8; side.checked_mul(side)?.checked_mul(3)?];
+    let scale = f64::from(dimension) / f64::from(CANVAS_COORD_MAX);
     for stroke in board.ordered_strokes() {
         let color = [
             u8::try_from((stroke.color >> 16) & 0xFF).unwrap_or(0),
@@ -120,7 +120,7 @@ pub fn render_png(board: &CanvasBoard, size: u32) -> Option<Vec<u8>> {
         }
     }
     let mut out = Vec::new();
-    let mut encoder = png::Encoder::new(&mut out, size, size);
+    let mut encoder = png::Encoder::new(&mut out, dimension, dimension);
     encoder.set_color(png::ColorType::Rgb);
     encoder.set_depth(png::BitDepth::Eight);
     let mut writer = encoder.write_header().ok()?;

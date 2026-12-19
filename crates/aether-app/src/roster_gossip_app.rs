@@ -50,24 +50,114 @@ use uuid::Uuid;
 use crate::app_lock::{from_hex, to_hex};
 use crate::group_roster_signature_app::SignedGroupInvite;
 
-/// Copies kept per `(call, host)` scale with the roster (one
-/// per member, no fixed participant limit); the dynamic bound
-/// stops a spammer filling memory with validly-signed junk
-/// for calls that never ring.
-fn max_copies_for(roster_len: usize) -> usize {
-    roster_len.max(16)
+/// Representative copies kept per `(call, host)`. One copy
+/// per recipient is *not* needed as evidence: copies with
+/// the same commitment whose window is already covered by a
+/// retained copy add nothing to a future comparison, so
+/// only window-covering representatives are stored (see
+/// `store_representative`). This bound only stops disjoint
+/// re-invite cohorts for one call accumulating without
+/// limit; comparison happens before it, so copy flooding
+/// within one call cannot hide equivocation.
+const MAX_REPRESENTATIVES_PER_CALL: usize = 64;
+
+/// How much a tracked call matters to *this* device. The
+/// old book had one flat pool of 32 calls evicted by
+/// soonest expiry: a colluding host + member could sign 32
+/// junk calls after the target invite and push the target's
+/// copies out before the conflicting copy arrived (the
+/// target, issued first, expired soonest and went first).
+/// Tiers with separate quotas fix that structurally:
+/// foreign gossip can never consume the pinned reserve,
+/// and no live-window entry is ever evicted to admit a new
+/// call — admission refuses the newcomer instead.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum TrackTier {
+    /// Local peer is not on the roster at all: gossip about
+    /// somebody else's call. Still compared (a split roster
+    /// that hides us arrives exactly like this, before our
+    /// own invite), but first to be refused under flood.
+    #[default]
+    Foreign,
+    /// Local peer is on the roster, copy signed for another
+    /// member.
+    Relevant,
+    /// Copy signed for the local peer (our own invite), or
+    /// a call the manager pinned because it is ringing /
+    /// waiting / live here.
+    Pinned,
 }
-/// Calls tracked at once; oldest observations are pruned by
-/// expiry first, then this bound drops whole calls.
-const MAX_TRACKED_CALLS: usize = 32;
-/// Proofs retained for the warning / audit trail.
+
+impl TrackTier {
+    /// Calls of this tier tracked at once.
+    const fn max_calls(self) -> usize {
+        match self {
+            Self::Foreign | Self::Relevant => 256,
+            Self::Pinned => 64,
+        }
+    }
+
+    /// Calls of this tier tracked per host at once, so one
+    /// colluding host cannot fill a whole tier (and identity
+    /// rotation still meets the tier total above).
+    const fn max_calls_per_host(self) -> usize {
+        match self {
+            Self::Foreign | Self::Relevant => 32,
+            Self::Pinned => 8,
+        }
+    }
+
+    /// Estimated retained bytes for this tier. A copy
+    /// carries a ~6.7 KiB hex hybrid signature plus the
+    /// roster, so a count bound alone is not a memory
+    /// bound when rosters are unlimited.
+    const fn max_bytes(self) -> usize {
+        match self {
+            Self::Foreign => 4 * 1024 * 1024,
+            Self::Relevant | Self::Pinned => 8 * 1024 * 1024,
+        }
+    }
+}
+
+/// Full proofs retained for the warning / export. Proof
+/// eviction no longer re-admits a call: the compact
+/// equivocation tombstone (below) is what `is_equivocated`
+/// checks, so flooding proofs only loses old export
+/// bundles, never the refusal.
 const MAX_PROOFS: usize = 16;
+/// Estimated retained proof bytes (two copies each).
+const MAX_PROOF_BYTES: usize = 8 * 1024 * 1024;
+/// Equivocation tombstones retained: `(call, host)` plus a
+/// retain horizon, ~100 bytes each. Each one costs an
+/// attacker two validly signed conflicting copies, and
+/// they expire with the evidence horizon.
+const MAX_EQUIVOCATION_TOMBSTONES: usize = 8192;
+/// Tombstones retained per host, so one host flooding its
+/// own equivocations cannot push out another host's.
+const MAX_TOMBSTONES_PER_HOST: usize = 256;
 /// Replay fingerprints retained at once (anti-DoS memory
 /// bound, not a participant limit: entries expire an hour
 /// past their copy's window, and eviction only means a
 /// replay is re-verified and re-compared, never that a
-/// legitimate copy is refused).
-const MAX_SEEN_COPIES: usize = 8192;
+/// legitimate copy is refused). Eviction takes the lowest
+/// tier / soonest horizon first, so foreign replay floods
+/// cannot strip the replay cache of a pinned call.
+const MAX_SEEN_COPIES: usize = 32768;
+
+/// Estimated retained bytes of one invite copy.
+fn invite_bytes(invite: &SignedGroupInvite) -> usize {
+    256_usize
+        .saturating_add(invite.host_id.len())
+        .saturating_add(invite.recipient_id.len())
+        .saturating_add(invite.signature_hex.len())
+        .saturating_add(
+            invite
+                .members
+                .iter()
+                .map(|member| member.len().saturating_add(32))
+                .sum::<usize>(),
+        )
+}
 
 /// Two host-signed copies of one call's invite carrying
 /// different rosters over overlapping windows: transferable
@@ -349,6 +439,12 @@ pub enum GossipVerdict {
     Consistent,
     /// The host signed a conflicting roster for this call.
     Equivocation(Box<EquivocationProof>),
+    /// This `(call, host)` already equivocated and the
+    /// full proof bundle has since been evicted under
+    /// proof flooding; the tombstone refusal stands, so
+    /// the invite/gossip is still dropped, just without a
+    /// fresh warning latch.
+    AlreadyEquivocated,
     /// Byte-identical replay of a copy already observed:
     /// no new evidence, no repeated action (a replayed
     /// conflicting copy must not re-fire the warning /
@@ -364,17 +460,52 @@ pub enum GossipVerdict {
 /// equivocation proofs found. In-memory only: proofs matter
 /// for the live ring / call, and a fresh process re-gossips
 /// on the next invite.
+/// One tracked call: representative copies plus the tier
+/// that decides its admission reserve.
+#[derive(Default)]
+struct TrackedCall {
+    copies: Vec<SignedGroupInvite>,
+    tier: TrackTier,
+    /// Admission order, for choosing among expired-window
+    /// eviction candidates.
+    seq: u64,
+}
+
+impl TrackedCall {
+    fn bytes(&self) -> usize {
+        self.copies.iter().map(invite_bytes).sum()
+    }
+
+    /// Whether any representative's ring window is still
+    /// open. Live-window entries are never evicted for
+    /// admission; expired-window ones (kept only for the
+    /// slow-relay evidence horizon) may yield to a new
+    /// live call of the same or a higher tier.
+    fn window_live(&self, now_millis: u64) -> bool {
+        self.copies.iter().any(|c| c.expires_millis > now_millis)
+    }
+}
+
 #[derive(Default)]
 pub struct RosterGossipBook {
-    copies: HashMap<(Uuid, String), Vec<SignedGroupInvite>>,
+    copies: HashMap<(Uuid, String), TrackedCall>,
     proofs: Vec<EquivocationProof>,
+    /// `(call, host)` pairs proven to have equivocated,
+    /// with the millis until which the refusal holds
+    /// (evidence expiry + retain horizon). Separate from
+    /// `proofs`: flooding new proofs evicts old export
+    /// bundles, never this refusal.
+    equivocated: HashMap<(Uuid, String), u64>,
     /// Exact-copy fingerprints already observed, with the
     /// millis until which a replay stays a duplicate
-    /// (expiry + retain horizon). Separate from `copies`:
-    /// a conflicting copy is never stored there, and a
-    /// consistent copy may exceed the per-call copy bound —
-    /// both must still dedupe on replay.
-    seen_copies: HashMap<String, u64>,
+    /// (expiry + retain horizon) and the tier the copy
+    /// arrived at. Separate from `copies`: a conflicting
+    /// copy is never stored there, and a consistent copy
+    /// may exceed the per-call representative bound — both
+    /// must still dedupe on replay.
+    seen_copies: HashMap<String, (u64, TrackTier)>,
+    /// Admission sequence counter.
+    next_seq: u64,
 }
 
 impl RosterGossipBook {
@@ -401,7 +532,7 @@ impl RosterGossipBook {
     pub fn is_seen_copy(&self, invite: &SignedGroupInvite, now_millis: u64) -> bool {
         self.seen_copies
             .get(&copy_fingerprint(invite))
-            .is_some_and(|retain_until| *retain_until > now_millis)
+            .is_some_and(|(retain_until, _)| *retain_until > now_millis)
     }
 
     pub fn observe(
@@ -409,6 +540,21 @@ impl RosterGossipBook {
         invite: SignedGroupInvite,
         host_public: &HybridVerifyingKey,
         now_millis: u64,
+    ) -> GossipVerdict {
+        self.observe_for_local(invite, host_public, now_millis, None)
+    }
+
+    /// Observe one copy, knowing the local peer id so the
+    /// call lands in the right admission tier: our own
+    /// invite is pinned, a roster naming us is relevant,
+    /// anything else is foreign gossip that must never be
+    /// able to evict either of the first two.
+    pub fn observe_for_local(
+        &mut self,
+        invite: SignedGroupInvite,
+        host_public: &HybridVerifyingKey,
+        now_millis: u64,
+        local_peer_id: Option<&str>,
     ) -> GossipVerdict {
         if let Err(reason) = invite.verify_evidence(host_public) {
             return GossipVerdict::Rejected(reason);
@@ -435,23 +581,36 @@ impl RosterGossipBook {
         if self.is_seen_copy(&invite, now_millis) {
             return GossipVerdict::Duplicate;
         }
+        let tier = match local_peer_id {
+            Some(local) if invite.recipient_id == local => TrackTier::Pinned,
+            Some(local) if invite.members.iter().any(|m| m == local) => TrackTier::Relevant,
+            Some(_) => TrackTier::Foreign,
+            // No local id known (tests / legacy callers):
+            // treat as relevant rather than foreign.
+            None => TrackTier::Relevant,
+        };
         let fingerprint = copy_fingerprint(&invite);
         self.seen_copies.insert(
             fingerprint.clone(),
-            invite
-                .expires_millis
-                .saturating_add(RETAIN_PAST_EXPIRY_MILLIS),
+            (
+                invite
+                    .expires_millis
+                    .saturating_add(RETAIN_PAST_EXPIRY_MILLIS),
+                tier,
+            ),
         );
         while self.seen_copies.len() > MAX_SEEN_COPIES {
-            // Evict the fingerprint whose replay horizon
-            // closes soonest (never the copy just observed).
-            let oldest = self
+            // Evict the lowest-tier fingerprint whose replay
+            // horizon closes soonest (never the copy just
+            // observed): a foreign replay flood strips its
+            // own cache entries, not a pinned call's.
+            let victim = self
                 .seen_copies
                 .iter()
                 .filter(|(seen, _)| *seen != &fingerprint)
-                .min_by_key(|(_, retain_until)| **retain_until)
+                .min_by_key(|(_, (retain_until, seen_tier))| (*seen_tier, *retain_until))
                 .map(|(seen, _)| seen.clone());
-            match oldest {
+            match victim {
                 Some(seen) => {
                     self.seen_copies.remove(&seen);
                 }
@@ -459,9 +618,15 @@ impl RosterGossipBook {
             }
         }
         let key = (invite.call_id, invite.host_id.clone());
+        if self.equivocated.contains_key(&key) {
+            return match self.proof_for(key.0, &key.1) {
+                Some(proof) => GossipVerdict::Equivocation(Box::new(proof.clone())),
+                None => GossipVerdict::AlreadyEquivocated,
+            };
+        }
         let commitment = invite.roster_commitment();
         if let Some(existing) = self.copies.get(&key) {
-            for prior in existing {
+            for prior in &existing.copies {
                 if prior.roster_commitment() != commitment
                     && prior.group_id == invite.group_id
                     && prior.call_kind == invite.call_kind
@@ -476,33 +641,217 @@ impl RosterGossipBook {
                     // The proof must stand on its own before
                     // we act on it.
                     if proof.verify(host_public) {
-                        if !self.proofs.contains(&proof) {
-                            self.proofs.push(proof.clone());
-                            if self.proofs.len() > MAX_PROOFS {
-                                self.proofs.remove(0);
-                            }
-                        }
+                        self.record_proof(proof.clone());
                         return GossipVerdict::Equivocation(Box::new(proof));
                     }
                 }
             }
         }
-        let copy_bound = max_copies_for(invite.members.len());
-        let entry = self.copies.entry(key).or_default();
-        // One copy per recipient is enough evidence; a
-        // re-gossip of the same copy adds nothing.
-        if !entry.iter().any(|c| c.nonce == invite.nonce) && entry.len() < copy_bound {
-            entry.push(invite);
+        // Comparison above is unconditional; only *storage*
+        // is admission-controlled. A newcomer that does not
+        // fit its tier quota is simply not tracked — it
+        // never evicts a live-window call, so flooding
+        // signed junk calls after the target cannot push
+        // the target out before the conflicting copy lands.
+        let existing = self.copies.contains_key(&key);
+        if existing || self.admit(&key, tier, invite_bytes(&invite), now_millis) {
+            // An existing call adding representatives must
+            // also respect its tier byte budget (disjoint
+            // re-invite cohorts of a huge roster are the
+            // memory-flood shape here): expired-window
+            // entries of the same/lower tier yield first,
+            // and if it still does not fit the copy is
+            // compared-but-not-stored, never an eviction of
+            // a live call.
+            let entry_tier = self.copies.get(&key).map_or(tier, |e| e.tier.max(tier));
+            if !existing
+                || self.make_room_bytes(&key, entry_tier, invite_bytes(&invite), now_millis)
+            {
+                self.next_seq = self.next_seq.saturating_add(1);
+                let seq = self.next_seq;
+                let entry = self.copies.entry(key).or_insert_with(|| TrackedCall {
+                    copies: Vec::new(),
+                    tier,
+                    seq,
+                });
+                if tier > entry.tier {
+                    entry.tier = tier;
+                }
+                store_representative(&mut entry.copies, invite);
+            }
         }
         GossipVerdict::Consistent
+    }
+
+    /// Pin a tracked call (ringing / waiting / live here)
+    /// so later admission pressure treats it as ours. No-op
+    /// when the call is not tracked.
+    pub fn pin_call(&mut self, call_id: Uuid, host_id: &str) {
+        if let Some(entry) = self.copies.get_mut(&(call_id, host_id.to_string())) {
+            entry.tier = TrackTier::Pinned;
+        }
+    }
+
+    /// Record a verified proof: tombstone first (the
+    /// refusal that must survive flooding), then the full
+    /// proof under its own count/byte bounds.
+    fn record_proof(&mut self, proof: EquivocationProof) {
+        let retain_until = proof
+            .first
+            .expires_millis
+            .max(proof.second.expires_millis)
+            .saturating_add(RETAIN_PAST_EXPIRY_MILLIS);
+        let key = (proof.call_id, proof.host_id.clone());
+        let host_tombstones = self
+            .equivocated
+            .keys()
+            .filter(|(_, host)| host == &proof.host_id)
+            .count();
+        if self.equivocated.contains_key(&key)
+            || (self.equivocated.len() < MAX_EQUIVOCATION_TOMBSTONES
+                && host_tombstones < MAX_TOMBSTONES_PER_HOST)
+        {
+            let slot = self.equivocated.entry(key.clone()).or_insert(retain_until);
+            *slot = (*slot).max(retain_until);
+            // Tombstone carries the refusal now; freeing the
+            // tracked copies returns their tier quota, so a
+            // host equivocating repeatedly cannot squat the
+            // pinned reserve with dead calls. (When the
+            // tombstone itself is refused under flood, the
+            // copies stay and re-detection carries it.)
+            self.copies.remove(&key);
+        }
+        if !self.proofs.contains(&proof) {
+            self.proofs.push(proof);
+            while self.proofs.len() > MAX_PROOFS
+                || self
+                    .proofs
+                    .iter()
+                    .map(|p| invite_bytes(&p.first).saturating_add(invite_bytes(&p.second)))
+                    .sum::<usize>()
+                    > MAX_PROOF_BYTES
+            {
+                if self.proofs.len() <= 1 {
+                    break;
+                }
+                self.proofs.remove(0);
+            }
+        }
+    }
+
+    /// Make room for `new_bytes` more in `tier` by evicting
+    /// expired-window entries of the same or a lower tier
+    /// (never `exclude`, never a live window). `true` when
+    /// the tier byte budget now fits the addition — or when
+    /// the addition is a covered representative that will
+    /// not actually be stored, which the caller cannot know
+    /// cheaply, so a covered copy may be skipped under
+    /// pressure it would not have added to; comparison
+    /// already happened either way.
+    fn make_room_bytes(
+        &mut self,
+        exclude: &(Uuid, String),
+        tier: TrackTier,
+        new_bytes: usize,
+        now_millis: u64,
+    ) -> bool {
+        loop {
+            let tier_bytes: usize = self
+                .copies
+                .values()
+                .filter(|e| e.tier == tier)
+                .map(TrackedCall::bytes)
+                .sum();
+            if tier_bytes.saturating_add(new_bytes) <= tier.max_bytes() {
+                return true;
+            }
+            let victim = self
+                .copies
+                .iter()
+                .filter(|(victim_key, entry)| {
+                    *victim_key != exclude && entry.tier <= tier && !entry.window_live(now_millis)
+                })
+                .min_by_key(|(_, entry)| (entry.tier, entry.seq))
+                .map(|(victim_key, _)| victim_key.clone());
+            match victim {
+                Some(victim_key) => {
+                    self.copies.remove(&victim_key);
+                }
+                None => return false,
+            }
+        }
+    }
+
+    /// Whether a *new* call may be tracked at `tier`.
+    /// Fits outright, or fits after evicting expired-window
+    /// entries of the same or a lower tier (their ring is
+    /// over; they were kept only for slow-relay evidence).
+    /// A live-window entry is never evicted here — that is
+    /// the flood fix.
+    fn admit(
+        &mut self,
+        key: &(Uuid, String),
+        tier: TrackTier,
+        new_bytes: usize,
+        now_millis: u64,
+    ) -> bool {
+        loop {
+            let tier_calls = self.copies.values().filter(|e| e.tier == tier).count();
+            let host_calls = self
+                .copies
+                .iter()
+                .filter(|((_, host), e)| host == &key.1 && e.tier == tier)
+                .count();
+            let tier_bytes: usize = self
+                .copies
+                .values()
+                .filter(|e| e.tier == tier)
+                .map(TrackedCall::bytes)
+                .sum();
+            let fits = tier_calls < tier.max_calls()
+                && host_calls < tier.max_calls_per_host()
+                && tier_bytes.saturating_add(new_bytes) <= tier.max_bytes();
+            if fits {
+                return true;
+            }
+            // A single copy larger than the whole tier byte
+            // budget can never fit; do not evict for it.
+            if new_bytes > tier.max_bytes() {
+                return false;
+            }
+            // Choose an expired-window victim: lowest tier
+            // first; when the per-host quota is the blocker,
+            // only a same-host victim relieves it.
+            let host_blocked = host_calls >= tier.max_calls_per_host();
+            let victim = self
+                .copies
+                .iter()
+                .filter(|(victim_key, entry)| {
+                    *victim_key != key
+                        && entry.tier <= tier
+                        && !entry.window_live(now_millis)
+                        && (!host_blocked || victim_key.1 == key.1)
+                })
+                .min_by_key(|(_, entry)| (entry.tier, entry.seq))
+                .map(|(victim_key, _)| victim_key.clone());
+            match victim {
+                Some(victim_key) => {
+                    self.copies.remove(&victim_key);
+                }
+                None => return false,
+            }
+        }
     }
 
     /// Whether this `(call, host)` already equivocated.
     #[must_use]
     pub fn is_equivocated(&self, call_id: Uuid, host_id: &str) -> bool {
-        self.proofs
-            .iter()
-            .any(|p| p.call_id == call_id && p.host_id == host_id)
+        self.equivocated
+            .contains_key(&(call_id, host_id.to_string()))
+            || self
+                .proofs
+                .iter()
+                .any(|p| p.call_id == call_id && p.host_id == host_id)
     }
 
     /// Latest proof for this `(call, host)`, if any.
@@ -514,38 +863,55 @@ impl RosterGossipBook {
             .find(|p| p.call_id == call_id && p.host_id == host_id)
     }
 
-    /// Drop copies whose window closed long enough ago that
-    /// no overlapping copy can still arrive, and bound the
-    /// number of tracked calls. Proofs are kept (bounded by
-    /// [`MAX_PROOFS`]) so a late invite for an equivocated
-    /// call is still refused.
+    /// Drop copies past the evidence horizon. There is no
+    /// count-based eviction here any more: admission quotas
+    /// (per tier / per host / bytes) bound the book, and a
+    /// live call is never dropped to make room for a
+    /// newcomer. Tombstones and replay fingerprints expire
+    /// on the same horizon.
     fn prune(&mut self, now_millis: u64) {
-        // Keep an hour past expiry: gossip can arrive over a
-        // slow relay, and the proof value outlives the ring.
         self.seen_copies
+            .retain(|_, (retain_until, _)| *retain_until > now_millis);
+        self.equivocated
             .retain(|_, retain_until| *retain_until > now_millis);
-        self.copies.retain(|_, copies| {
-            copies.retain(|c| {
+        self.copies.retain(|_, entry| {
+            entry.copies.retain(|c| {
                 c.expires_millis.saturating_add(RETAIN_PAST_EXPIRY_MILLIS) > now_millis
             });
-            !copies.is_empty()
+            !entry.copies.is_empty()
         });
-        while self.copies.len() > MAX_TRACKED_CALLS {
-            // Drop the call whose copies expire soonest.
-            let oldest = self
-                .copies
-                .iter()
-                .min_by_key(|(_, copies)| {
-                    copies.iter().map(|c| c.expires_millis).min().unwrap_or(0)
-                })
-                .map(|(key, _)| key.clone());
-            match oldest {
-                Some(key) => {
-                    self.copies.remove(&key);
-                }
-                None => break,
-            }
-        }
+    }
+}
+
+/// Store `invite` as a representative of its call unless a
+/// retained copy with the same commitment/group/kind
+/// already covers its whole window (that copy overlaps
+/// exactly the future windows this one would, for proof
+/// purposes). Retained copies the new one covers are
+/// dropped. This keeps a 1,000-member fan-out at a handful
+/// of representatives instead of one 6.7 KiB signature per
+/// member, without losing any detectable conflict.
+fn store_representative(copies: &mut Vec<SignedGroupInvite>, invite: SignedGroupInvite) {
+    let commitment = invite.roster_commitment();
+    let same_claim = |c: &SignedGroupInvite| {
+        c.roster_commitment() == commitment
+            && c.group_id == invite.group_id
+            && c.call_kind == invite.call_kind
+    };
+    if copies.iter().any(|c| {
+        same_claim(c)
+            && c.issued_millis <= invite.issued_millis
+            && c.expires_millis >= invite.expires_millis
+    }) {
+        return;
+    }
+    copies.retain(|c| {
+        !(same_claim(c)
+            && invite.issued_millis <= c.issued_millis
+            && invite.expires_millis >= c.expires_millis)
+    });
+    if copies.len() < MAX_REPRESENTATIVES_PER_CALL {
+        copies.push(invite);
     }
 }
 
@@ -789,5 +1155,177 @@ mod tests {
             GossipVerdict::Rejected(_)
         ));
         assert!(!book.is_equivocated(call, "host"));
+    }
+    #[test]
+    fn foreign_flood_cannot_evict_pinned_target() {
+        // The old flat 32-call soonest-expiry pool: 32 junk
+        // calls signed after the target pushed it out.
+        let host = Identity::generate();
+        let public = host.signing_public();
+        let target = Uuid::now_v7();
+        let mut book = RosterGossipBook::new();
+        let ours = copy(&host, target, &["host", "alice", "bob"], "alice", NOW);
+        assert_eq!(
+            book.observe_for_local(ours, &public, NOW, Some("alice")),
+            GossipVerdict::Consistent
+        );
+        // Colluding member floods foreign gossip (alice not
+        // on those rosters) well past the old bound.
+        for _ in 0..64 {
+            let junk = copy(
+                &host,
+                Uuid::now_v7(),
+                &["host", "bob", "mallory"],
+                "bob",
+                NOW + 1_000,
+            );
+            assert_eq!(
+                book.observe_for_local(junk, &public, NOW + 1_000, Some("alice")),
+                GossipVerdict::Consistent
+            );
+        }
+        // The conflicting copy for the target still lands.
+        let split = copy(
+            &host,
+            target,
+            &["host", "bob", "mallory"],
+            "bob",
+            NOW + 2_000,
+        );
+        assert!(matches!(
+            book.observe_for_local(split, &public, NOW + 2_000, Some("alice")),
+            GossipVerdict::Equivocation(_)
+        ));
+        assert!(book.is_equivocated(target, "host"));
+    }
+
+    #[test]
+    fn foreign_pre_flood_does_not_block_pinned_target() {
+        let host = Identity::generate();
+        let public = host.signing_public();
+        let mut book = RosterGossipBook::new();
+        for _ in 0..64 {
+            let junk = copy(
+                &host,
+                Uuid::now_v7(),
+                &["host", "bob", "mallory"],
+                "bob",
+                NOW,
+            );
+            assert_eq!(
+                book.observe_for_local(junk, &public, NOW, Some("alice")),
+                GossipVerdict::Consistent
+            );
+        }
+        // Pinned reserve is separate: our invite is tracked
+        // even with the foreign tier full of this host.
+        let target = Uuid::now_v7();
+        let ours = copy(&host, target, &["host", "alice", "bob"], "alice", NOW);
+        assert_eq!(
+            book.observe_for_local(ours, &public, NOW, Some("alice")),
+            GossipVerdict::Consistent
+        );
+        let split = copy(
+            &host,
+            target,
+            &["host", "bob", "mallory"],
+            "bob",
+            NOW + 1_000,
+        );
+        assert!(matches!(
+            book.observe_for_local(split, &public, NOW + 1_000, Some("alice")),
+            GossipVerdict::Equivocation(_)
+        ));
+    }
+
+    #[test]
+    fn same_host_pinned_flood_cannot_evict_live_target() {
+        // Even invites signed for us: admission refuses the
+        // newcomers past the per-host pinned quota instead
+        // of evicting the live target.
+        let host = Identity::generate();
+        let public = host.signing_public();
+        let target = Uuid::now_v7();
+        let mut book = RosterGossipBook::new();
+        let ours = copy(&host, target, &["host", "alice", "bob"], "alice", NOW);
+        assert_eq!(
+            book.observe_for_local(ours, &public, NOW, Some("alice")),
+            GossipVerdict::Consistent
+        );
+        for _ in 0..24 {
+            let junk = copy(
+                &host,
+                Uuid::now_v7(),
+                &["host", "alice", "bob"],
+                "alice",
+                NOW + 1_000,
+            );
+            assert_eq!(
+                book.observe_for_local(junk, &public, NOW + 1_000, Some("alice")),
+                GossipVerdict::Consistent
+            );
+        }
+        let split = copy(
+            &host,
+            target,
+            &["host", "bob", "mallory"],
+            "bob",
+            NOW + 2_000,
+        );
+        assert!(matches!(
+            book.observe_for_local(split, &public, NOW + 2_000, Some("alice")),
+            GossipVerdict::Equivocation(_)
+        ));
+    }
+
+    #[test]
+    fn proof_flood_evicts_bundles_not_the_refusal() {
+        let host = Identity::generate();
+        let public = host.signing_public();
+        let mut book = RosterGossipBook::new();
+        let mut first_call = Uuid::nil();
+        for i in 0..(MAX_PROOFS + 2) {
+            let call = Uuid::now_v7();
+            if i == 0 {
+                first_call = call;
+            }
+            let alice = copy(&host, call, &["host", "alice", "bob"], "alice", NOW);
+            assert_eq!(
+                book.observe_for_local(alice, &public, NOW, Some("alice")),
+                GossipVerdict::Consistent
+            );
+            let bob = copy(&host, call, &["host", "bob", "mallory"], "bob", NOW + 1_000);
+            assert!(matches!(
+                book.observe_for_local(bob, &public, NOW + 1_000, Some("alice")),
+                GossipVerdict::Equivocation(_)
+            ));
+        }
+        // Oldest proof bundle is gone, refusal is not.
+        assert!(book.proof_for(first_call, "host").is_none());
+        assert!(book.is_equivocated(first_call, "host"));
+    }
+
+    #[test]
+    fn fanout_copies_compact_to_representatives() {
+        let host = Identity::generate();
+        let public = host.signing_public();
+        let call = Uuid::now_v7();
+        let mut book = RosterGossipBook::new();
+        // Same roster/window, many recipients: one
+        // representative is enough evidence.
+        for recipient in ["alice", "bob", "carol", "dave"] {
+            let invite = copy(
+                &host,
+                call,
+                &["host", "alice", "bob", "carol", "dave"],
+                recipient,
+                NOW,
+            );
+            assert_eq!(
+                book.observe_for_local(invite, &public, NOW, Some("alice")),
+                GossipVerdict::Consistent
+            );
+        }
+        assert_eq!(book.copies[&(call, "host".to_string())].copies.len(), 1);
     }
 }

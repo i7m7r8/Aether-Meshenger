@@ -1404,11 +1404,13 @@ pub(crate) fn copy_text(original: &str, result: &Gloss, bn: bool) -> String {
     out.trim_end().to_string()
 }
 
-/// One compose suggestion chip. Tapping it replaces
-/// `draft[replace_start..]` (which must still equal
-/// `expected`, so a stale chip can never eat newer typing)
-/// with `insert` plus a space. `kind` is `"phrase"`,
-/// `"translate"` or `"complete"` for styling only.
+/// One compose suggestion chip. Tapping it replaces the
+/// span `draft[replace_start..replace_end]` (which must
+/// still equal `expected`, so a stale chip can never eat
+/// newer typing) with `insert`; text after the span — the
+/// rest of a mid-text edit — is preserved untouched.
+/// `kind` is `"phrase"`, `"translate"` or `"complete"` for
+/// styling only.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ComposeSuggestion {
     pub insert: String,
@@ -1417,6 +1419,7 @@ pub(crate) struct ComposeSuggestion {
     pub kind: &'static str,
     pub expected: String,
     pub replace_start: usize,
+    pub replace_end: usize,
 }
 
 /// Display window for the chip row. This bounds one
@@ -1480,18 +1483,47 @@ fn capitalised(text: &str, capitalise: bool) -> String {
     }
 }
 
-/// Ranked compose suggestions for the current draft: phrase
-/// completions, exact-word translation, and dictionary
-/// prefix completions, in English, Bengali and Banglish.
-/// Pure and on-device, like the gloss; unknown text simply
-/// yields no chips, never a guessed word.
+/// Ranked compose suggestions for a draft whose cursor is
+/// at the end (the common typing case).
 pub(crate) fn compose_suggestions(draft: &str) -> Vec<ComposeSuggestion> {
-    let spans = token_spans(draft);
+    compose_suggestions_at(draft, draft.len())
+}
+
+/// Ranked compose suggestions for the word at `cursor`
+/// (a byte offset into `draft`, snapped down to a char
+/// boundary and clamped to the draft): phrase completions,
+/// exact-word translation, and dictionary prefix
+/// completions, in English, Bengali and Banglish. Pure and
+/// on-device, like the gloss; unknown text simply yields
+/// no chips, never a guessed word.
+///
+/// Mid-text cursor: suggestions key off the text up to the
+/// cursor, and every chip's replace span ends at or before
+/// the cursor, so applying one never touches the text
+/// after it. A cursor strictly inside a word expands to
+/// that whole word — tapping a chip fixes the word the
+/// cursor is in, not just the typed prefix of it. A cursor
+/// at a word boundary (just after a space, before the next
+/// word) keys off the preceding text instead, so phrase
+/// continuation still works mid-text.
+pub(crate) fn compose_suggestions_at(draft: &str, cursor: usize) -> Vec<ComposeSuggestion> {
+    let mut cursor = cursor.min(draft.len());
+    while !draft.is_char_boundary(cursor) {
+        cursor -= 1;
+    }
+    // Cursor strictly inside a token: suggest for the
+    // whole token and replace all of it.
+    let effective_end = token_spans(draft)
+        .into_iter()
+        .find(|(begin, end, _)| *begin < cursor && cursor < *end)
+        .map_or(cursor, |(_, end, _)| end);
+    let prefix = &draft[..effective_end];
+    let spans = token_spans(prefix);
     let Some((_, last_end, last)) = spans.last() else {
         return Vec::new();
     };
-    let after_space = draft.ends_with(char::is_whitespace);
-    if !after_space && *last_end != draft.len() {
+    let after_space = prefix.ends_with(char::is_whitespace);
+    if !after_space && *last_end != prefix.len() {
         // Draft ends in punctuation/emoji: sentence is done.
         return Vec::new();
     }
@@ -1578,7 +1610,7 @@ pub(crate) fn compose_suggestions(draft: &str) -> Vec<ComposeSuggestion> {
                 continue;
             }
             let replace_start = spans[offset].0;
-            let expected = draft[replace_start..].to_string();
+            let expected = draft[replace_start..effective_end].to_string();
             if matched == seq.len() && (after_space || partial == tail_lower) {
                 // Whole phrase typed: offer its translation.
                 for variant in meaning.split('/') {
@@ -1592,6 +1624,7 @@ pub(crate) fn compose_suggestions(draft: &str) -> Vec<ComposeSuggestion> {
                             kind: "translate",
                             expected: expected.clone(),
                             replace_start,
+                            replace_end: effective_end,
                         },
                     );
                 }
@@ -1609,6 +1642,7 @@ pub(crate) fn compose_suggestions(draft: &str) -> Vec<ComposeSuggestion> {
                         kind: "phrase",
                         expected,
                         replace_start,
+                        replace_end: effective_end,
                     },
                 );
             }
@@ -1617,7 +1651,7 @@ pub(crate) fn compose_suggestions(draft: &str) -> Vec<ComposeSuggestion> {
 
     if !after_space {
         let replace_start = spans.last().map_or(0, |(begin, _, _)| *begin);
-        let expected = draft[replace_start..].to_string();
+        let expected = draft[replace_start..effective_end].to_string();
         let mut word = |rank: i32, insert: String, meaning: String, kind: &'static str| {
             push(
                 rank,
@@ -1628,6 +1662,7 @@ pub(crate) fn compose_suggestions(draft: &str) -> Vec<ComposeSuggestion> {
                     kind,
                     expected: expected.clone(),
                     replace_start,
+                    replace_end: effective_end,
                 },
             );
         };
@@ -1712,27 +1747,64 @@ pub(crate) fn compose_suggestions(draft: &str) -> Vec<ComposeSuggestion> {
         .collect()
 }
 
-/// Apply one chip to the draft. Returns `None` when the
-/// chip is stale (the draft changed since it was rendered),
-/// so newer typing is never overwritten.
+/// Apply one chip to the draft, returning the new draft
+/// and the cursor byte offset to place after the inserted
+/// text. Returns `None` when the chip is stale (the span
+/// it was rendered for no longer holds `expected`), so
+/// newer typing is never overwritten. Text after the span
+/// is preserved exactly; a separator space is added only
+/// when the following text does not already start with
+/// whitespace or closing punctuation, and the cursor lands
+/// after that separator (or after one existing whitespace
+/// character) so typing continues where the chip left off.
 pub(crate) fn apply_compose_suggestion(
     draft: &str,
     insert: &str,
     replace_start: usize,
+    replace_end: usize,
     expected: &str,
-) -> Option<String> {
-    if replace_start > draft.len()
+) -> Option<(String, usize)> {
+    if replace_start > replace_end
+        || replace_end > draft.len()
         || !draft.is_char_boundary(replace_start)
-        || &draft[replace_start..] != expected
+        || !draft.is_char_boundary(replace_end)
+        || &draft[replace_start..replace_end] != expected
         || insert.is_empty()
     {
         return None;
     }
-    Some(format!("{}{insert} ", &draft[..replace_start]))
+    let suffix = &draft[replace_end..];
+    let (separator, cursor) = match suffix.chars().next() {
+        None => (" ", replace_start + insert.len() + 1),
+        Some(first) if first.is_whitespace() => {
+            ("", replace_start + insert.len() + first.len_utf8())
+        }
+        Some(first) if ".,!?;:%)]}।…\"\u{2019}".contains(first) => {
+            ("", replace_start + insert.len())
+        }
+        Some(_) => (" ", replace_start + insert.len() + 1),
+    };
+    Some((
+        format!("{}{insert}{separator}{suffix}", &draft[..replace_start]),
+        cursor,
+    ))
 }
 
-fn refresh_compose_chips(app: &AppWindow, draft: &str) {
-    let items: Vec<TranslateChipItem> = compose_suggestions(draft)
+/// Re-rank chips for `draft` at the composer's cursor.
+/// `cursor`/`anchor` are the TextInput byte offsets; a
+/// negative cursor means "end of draft" (programmatic
+/// edits such as emoji insertion), and a non-empty
+/// selection (cursor != anchor) shows no chips, so a chip
+/// tap can never replace a selection by surprise.
+fn refresh_compose_chips(app: &AppWindow, draft: &str, cursor: i32, anchor: i32) {
+    let selecting = cursor >= 0 && anchor >= 0 && cursor != anchor;
+    let cursor = usize::try_from(cursor).unwrap_or(draft.len());
+    let suggestions = if selecting {
+        Vec::new()
+    } else {
+        compose_suggestions_at(draft, cursor)
+    };
+    let items: Vec<TranslateChipItem> = suggestions
         .into_iter()
         .map(|chip| TranslateChipItem {
             insert: SharedString::from(chip.insert),
@@ -1741,6 +1813,7 @@ fn refresh_compose_chips(app: &AppWindow, draft: &str) {
             kind: SharedString::from(chip.kind),
             expected: SharedString::from(chip.expected),
             replace_start: i32::try_from(chip.replace_start).unwrap_or(i32::MAX),
+            replace_end: i32::try_from(chip.replace_end).unwrap_or(i32::MAX),
         })
         .collect();
     app.set_translate_chips(ModelRc::new(VecModel::from(items)));
@@ -1809,29 +1882,41 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
         };
         app.set_status_text(SharedString::from(message));
     });
-    // Compose suggestion chips: re-ranked on every edit,
-    // applied only while the draft still matches the chip.
+    // Compose suggestion chips: re-ranked on every edit and
+    // every cursor move (mid-text edits included), applied
+    // only while the draft still matches the chip. The
+    // apply callback returns the new cursor byte offset
+    // (or -1 when the chip was stale) so the Slint side can
+    // place the cursor after the inserted text.
     let weak: Weak<AppWindow> = app.as_weak();
-    app.on_compose_draft_changed(move |draft| {
+    app.on_compose_draft_changed(move |draft, cursor, anchor| {
         if let Some(app) = weak.upgrade() {
-            refresh_compose_chips(&app, draft.as_str());
+            refresh_compose_chips(&app, draft.as_str(), cursor, anchor);
         }
     });
     let weak: Weak<AppWindow> = app.as_weak();
-    app.on_apply_translate_chip(move |insert, replace_start, expected| {
-        let Some(app) = weak.upgrade() else {
-            return;
-        };
-        let draft = app.get_message_input().to_string();
-        let start = usize::try_from(replace_start).unwrap_or(usize::MAX);
-        match apply_compose_suggestion(&draft, insert.as_str(), start, expected.as_str()) {
-            Some(next) => {
-                app.set_message_input(SharedString::from(next.clone()));
-                refresh_compose_chips(&app, &next);
+    app.on_apply_translate_chip(
+        move |insert, replace_start, replace_end, expected, cursor, anchor| {
+            let Some(app) = weak.upgrade() else {
+                return -1;
+            };
+            let draft = app.get_message_input().to_string();
+            let start = usize::try_from(replace_start).unwrap_or(usize::MAX);
+            let end = usize::try_from(replace_end).unwrap_or(usize::MAX);
+            match apply_compose_suggestion(&draft, insert.as_str(), start, end, expected.as_str()) {
+                Some((next, new_cursor)) => {
+                    app.set_message_input(SharedString::from(next.clone()));
+                    let new_cursor_i32 = i32::try_from(new_cursor).unwrap_or(i32::MAX);
+                    refresh_compose_chips(&app, &next, new_cursor_i32, new_cursor_i32);
+                    new_cursor_i32
+                }
+                None => {
+                    refresh_compose_chips(&app, &draft, cursor, anchor);
+                    -1
+                }
             }
-            None => refresh_compose_chips(&app, &draft),
-        }
-    });
+        },
+    );
 }
 
 #[cfg(test)]
@@ -2067,20 +2152,144 @@ mod tests {
             .find(|chip| chip.insert == "thank you")
             .expect("phrase chip");
         assert_eq!(
-            apply_compose_suggestion("hi, tha", &chip.insert, chip.replace_start, &chip.expected)
-                .as_deref(),
-            Some("hi, thank you ")
-        );
-        // Stale chip (draft moved on) refuses to overwrite.
-        assert_eq!(
             apply_compose_suggestion(
-                "hi, thanks a lot",
+                "hi, tha",
                 &chip.insert,
                 chip.replace_start,
+                chip.replace_end,
+                &chip.expected
+            ),
+            Some(("hi, thank you ".to_string(), "hi, thank you ".len()))
+        );
+        // Stale chip (the span's text changed) refuses to
+        // overwrite newer typing.
+        assert_eq!(
+            apply_compose_suggestion(
+                "hi, xyz",
+                &chip.insert,
+                chip.replace_start,
+                chip.replace_end,
                 &chip.expected
             ),
             None
         );
-        assert_eq!(apply_compose_suggestion("hi", "x", 99, "hi"), None);
+        assert_eq!(apply_compose_suggestion("hi", "x", 99, 99, "hi"), None);
+        assert_eq!(apply_compose_suggestion("hi", "x", 2, 1, ""), None);
+    }
+
+    #[test]
+    fn compose_chips_follow_a_mid_text_cursor() {
+        // Cursor after a partial word, more text after it:
+        // chips key off the partial, apply preserves the
+        // following text and lands the cursor after the
+        // inserted phrase plus the existing space.
+        let draft = "hi tha friend";
+        let chips = compose_suggestions_at(draft, 6);
+        let chip = chips
+            .iter()
+            .find(|chip| chip.insert == "thank you")
+            .expect("phrase chip mid-text");
+        assert_eq!(chip.expected, "tha");
+        assert_eq!((chip.replace_start, chip.replace_end), (3, 6));
+        assert_eq!(
+            apply_compose_suggestion(
+                draft,
+                &chip.insert,
+                chip.replace_start,
+                chip.replace_end,
+                &chip.expected
+            ),
+            Some(("hi thank you friend".to_string(), "hi thank you ".len()))
+        );
+        // Cursor inside a word expands to the whole word:
+        // the chip translates "thanks", not the "tha" prefix,
+        // and the tail of the word is not left behind.
+        let draft = "hi thanks friend";
+        let chips = compose_suggestions_at(draft, 6);
+        let chip = chips.first().expect("translate chip inside word");
+        assert_eq!(chip.insert, "ধন্যবাদ");
+        assert_eq!(chip.expected, "thanks");
+        assert_eq!(
+            apply_compose_suggestion(
+                draft,
+                &chip.insert,
+                chip.replace_start,
+                chip.replace_end,
+                &chip.expected
+            )
+            .map(|(next, _)| next),
+            Some("hi ধন্যবাদ friend".to_string())
+        );
+        // Cursor at a word boundary keys off the preceding
+        // text: no chip for the following word yet.
+        assert!(compose_suggestions_at("hi thanks", 3).is_empty());
+        // Phrase completion mid-text, cursor before and
+        // after the space following the matched head.
+        for cursor in [7, 8] {
+            let draft = "how are friend";
+            let chips = compose_suggestions_at(draft, cursor);
+            let chip = chips
+                .iter()
+                .find(|chip| chip.insert == "how are you")
+                .expect("phrase completion mid-text");
+            assert_eq!(
+                apply_compose_suggestion(
+                    draft,
+                    &chip.insert,
+                    chip.replace_start,
+                    chip.replace_end,
+                    &chip.expected
+                )
+                .map(|(next, _)| next),
+                Some("how are you friend".to_string()),
+                "cursor {cursor}"
+            );
+        }
+        // Bengali partial mid-text keeps the following word.
+        let draft = "আমি ভাল বন্ধু";
+        let cursor = "আমি ভাল".len();
+        let chips = compose_suggestions_at(draft, cursor);
+        let chip = chips
+            .iter()
+            .find(|chip| chip.insert == "ভালো")
+            .expect("Bengali completion mid-text");
+        assert_eq!(
+            apply_compose_suggestion(
+                draft,
+                &chip.insert,
+                chip.replace_start,
+                chip.replace_end,
+                &chip.expected
+            )
+            .map(|(next, _)| next),
+            Some("আমি ভালো বন্ধু".to_string())
+        );
+        // Closing punctuation right after the span gets no
+        // separator space, and the cursor stays before it.
+        let draft = "tha, friend";
+        let chips = compose_suggestions_at(draft, 3);
+        let chip = chips
+            .iter()
+            .find(|chip| chip.insert == "thank you")
+            .expect("phrase chip before punctuation");
+        assert_eq!(
+            apply_compose_suggestion(
+                draft,
+                &chip.insert,
+                chip.replace_start,
+                chip.replace_end,
+                &chip.expected
+            ),
+            Some(("thank you, friend".to_string(), "thank you".len()))
+        );
+        // Cursor at the very start, or after finished
+        // punctuation, suggests nothing; an out-of-range
+        // cursor clamps to the draft end.
+        assert!(compose_suggestions_at("thanks friend", 0).is_empty());
+        assert!(compose_suggestions_at("thanks! friend", 7).is_empty());
+        assert_eq!(
+            compose_suggestions_at("tha", 999),
+            compose_suggestions("tha")
+        );
     }
 }

@@ -147,20 +147,22 @@ fn send_frame_to(state: &Arc<AppState>, peer: &str, frame: CustomFrame) -> bool 
         .is_ok()
 }
 
-/// Fan a frame out to my trusted circle (minus `except`).
-/// Returns the members it was actually queued to live.
+/// Fan a frame out live to my trusted circle (minus
+/// `except` / `also_except`). Returns members queued live.
 fn fan_out_reached(
     state: &Arc<AppState>,
     frame: &CustomFrame,
     except: Option<&str>,
+    also_except: Option<&str>,
 ) -> Vec<String> {
     let members = with_circle(state, |circle| circle.members.clone());
     let mut reached = Vec::new();
     for member in members {
-        if Some(member.as_str()) == except || member == state.local_peer_id {
-            continue;
-        }
-        if is_blocked(state, &member) {
+        if Some(member.as_str()) == except
+            || Some(member.as_str()) == also_except
+            || member == state.local_peer_id
+            || is_blocked(state, &member)
+        {
             continue;
         }
         if send_frame_to(state, &member, frame.clone()) {
@@ -171,11 +173,10 @@ fn fan_out_reached(
 }
 
 /// Live fan-out plus DHT mailbox deposit for every circle
-/// member not reached live (minus `except` / `also_except`,
-/// e.g. the alert origin on a relay). Returns
-/// `(reached_live, deposits_queued)`. The deposit is kept
+/// member not reached live. Returns
+/// `(reached_live, deposits_queued)`; the deposit is kept
 /// seeded by the storage-check helper until fetched or the
-/// SOS expires; the count is eligibility, not stored proof.
+/// SOS expires. Count is eligibility, not stored proof.
 fn fan_out_and_deposit(
     state: &Arc<AppState>,
     frame: &CustomFrame,
@@ -183,7 +184,7 @@ fn fan_out_and_deposit(
     also_except: Option<&str>,
     expires_millis: u64,
 ) -> (usize, usize) {
-    let reached = fan_out_reached(state, frame, except);
+    let reached = fan_out_reached(state, frame, except, also_except);
     let members = with_circle(state, |circle| circle.members.clone());
     let unreached: Vec<String> = members
         .into_iter()
@@ -417,8 +418,17 @@ pub(crate) fn handle_frame(
 /// origin forward it along the reverse mesh route (parent
 /// link the alert arrived on). No live route = deposit the
 /// ack on the origin's DHT mailbox, kept seeded until they
-/// come online. Only a *new* ack is forwarded, so mesh
-/// duplicates cannot loop it.
+/// come online. Only a *new*
+/// ack is forwarded, so mesh duplicates cannot loop it.
+/// Deposit expiry for an ack: the alert's own expiry when
+/// known, else the default SOS lifetime from now.
+fn ack_expiry(state: &Arc<AppState>, alert_id: Uuid) -> u64 {
+    with_book(state, |book| {
+        book.get(alert_id).map(|r| r.alert.expires_millis)
+    })
+    .unwrap_or_else(|| now_millis().saturating_add(SOS_DEFAULT_TTL_MILLIS))
+}
+
 fn handle_ack(state: &Arc<AppState>, weak: &Weak<AppWindow>, peer: &str, ack: SosAck) {
     if is_blocked(state, peer) || is_blocked(state, &ack.from_peer_id) {
         return;
@@ -446,19 +456,14 @@ fn handle_ack(state: &Arc<AppState>, weak: &Weak<AppWindow>, peer: &str, ack: So
                 .and_then(|copy| copy.to_custom_frame().ok())
                 .is_some_and(|frame| send_frame_to(state, &next, frame));
             if !forwarded {
-                // Live return route broken: seed the ack on
-                // the origin's DHT mailbox instead.
-                let expires = with_book(state, |book| {
-                    book.get(ack.alert_id).map(|r| r.alert.expires_millis)
-                })
-                .unwrap_or_else(|| now_millis().saturating_add(SOS_DEFAULT_TTL_MILLIS));
+                let expires = ack_expiry(state, ack.alert_id);
                 let deposited =
                     copy.and_then(|copy| copy.to_custom_frame().ok())
                         .map_or(0, |frame| {
                             dht_mailbox_app::deposit_sos(
                                 state,
                                 &frame,
-                                std::slice::from_ref(&ack.to_origin_peer_id),
+                                std::slice::from_ref(&ack.target_peer_id),
                                 expires,
                             )
                         });
@@ -466,16 +471,12 @@ fn handle_ack(state: &Arc<AppState>, weak: &Weak<AppWindow>, peer: &str, ack: So
             }
         }
         SosAckRoute::NoRoute => {
-            let expires = with_book(state, |book| {
-                book.get(ack.alert_id).map(|r| r.alert.expires_millis)
-            })
-            .unwrap_or_else(|| now_millis().saturating_add(SOS_DEFAULT_TTL_MILLIS));
             let deposited = ack.to_custom_frame().map_or(0, |frame| {
                 dht_mailbox_app::deposit_sos(
                     state,
                     &frame,
-                    std::slice::from_ref(&ack.to_origin_peer_id),
-                    expires,
+                    std::slice::from_ref(&ack.target_peer_id),
+                    ack_expiry(state, ack.alert_id),
                 )
             });
             info!("sos ack has no live route to origin; DHT deposit queued: {deposited}");
@@ -526,10 +527,10 @@ fn handle_alert(state: &Arc<AppState>, weak: &Weak<AppWindow>, peer: &str, alert
             &body,
             &conversation_id,
         ));
-    // Mesh relay: forward to my circle with one hop spent,
-    // and seed a DHT mailbox copy for members not reached
-    // live so the alert keeps travelling while they are
-    // offline.
+    // Mesh relay: forward live to my circle with one hop
+    // spent, and seed a DHT mailbox copy for members not
+    // reached live so the alert keeps travelling while
+    // they are offline.
     let relay = with_circle(state, |c| c.relay_enabled);
     if relay && let Some(copy) = alert.relay_copy() {
         if let Ok(frame) = copy.to_custom_frame() {

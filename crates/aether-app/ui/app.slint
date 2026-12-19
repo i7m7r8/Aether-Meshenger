@@ -336,8 +336,10 @@ struct TranslateRowItem {
 }
 
 // One compose suggestion chip (Rust fills from the same
-// on-device tables): tap replaces the matched draft suffix
-// (`expected` at byte offset `replace-start`) with `insert`.
+// on-device tables): tap replaces the matched draft span
+// (`expected` at byte offsets `replace-start`..
+// `replace-end`, at the composer's cursor — mid-text
+// included) with `insert`; text after the span is kept.
 // `kind`: phrase | translate | complete.
 struct TranslateChipItem {
     insert: string,
@@ -346,6 +348,7 @@ struct TranslateChipItem {
     kind: string,
     expected: string,
     replace-start: int,
+    replace-end: int,
 }
 
 // One delivery-route explanation row (Rust fills from the
@@ -493,6 +496,18 @@ struct GeofenceItem {
     id: string,
     label: string,
     detail: string,
+}
+
+// One opt-in saved location trail in the location panel.
+// Exists only when the user turned trail saving on; stored
+// encrypted on this device, never sent to the sharer.
+struct SavedTrailItem {
+    id: string,
+    label: string,
+    detail: string,
+    map: image,
+    has-map: bool,
+    map-note: string,
 }
 
 struct AssetItem {
@@ -773,6 +788,10 @@ export component AppWindow inherits Window {
     // Armed fences for the open chat's incoming shares,
     // one row each; Rust refreshes with live locations.
     in-out property <[GeofenceItem]> geofence-items: [];
+    // Opt-in encrypted trail persistence (default off;
+    // turning off deletes every saved trail). Rust owns it.
+    in-out property <bool> trail-persistence-enabled: false;
+    in-out property <[SavedTrailItem]> saved-trail-items: [];
     // Poll creation panel: question + up to four options
     // (options 3 and 4 optional; polls are single-choice).
     in-out property <bool> show-poll-panel: false;
@@ -1018,8 +1037,13 @@ export component AppWindow inherits Window {
     in-out property <string> translate-summary: "";
     in-out property <string> translate-for: "";
     // Compose suggestion chips above the composer, re-ranked
-    // by Rust on every draft edit (same on-device tables).
+    // by Rust on every draft edit and cursor move, mid-text
+    // included (same on-device tables).
     in-out property <[TranslateChipItem]> translate-chips: [];
+    // Cursor byte offset returned by the last chip apply
+    // (-1 = stale chip, cursor untouched); the chip row
+    // places the composer cursor there after applying.
+    property <int> compose-cursor-target: -1;
     // Delivery-route explanation sheet (chat long-press ->
     // Delivery route): learned planner order, filled by Rust.
     in-out property <bool> route-visible: false;
@@ -1492,8 +1516,13 @@ export component AppWindow inherits Window {
     callback open-message-journey(string);
     callback open-translate-helper(string);
     callback copy-translation(string);
-    callback compose-draft-changed(string);
-    callback apply-translate-chip(string, int, string);
+    // Draft text plus cursor/anchor byte offsets (-1
+    // cursor = end of draft, for programmatic edits).
+    callback compose-draft-changed(string, int, int);
+    // Insert, replace span, expected span text, current
+    // cursor/anchor; returns the new cursor byte offset,
+    // or -1 when the chip was stale.
+    callback apply-translate-chip(string, int, int, string, int, int) -> int;
     callback open-route-explain(string);
     callback refresh-retry-countdown();
     // Force-retry one own queued message now, bypassing the
@@ -1548,6 +1577,9 @@ export component AppWindow inherits Window {
     callback set-arrival-alert();
     callback remove-arrival-alert(string);
     callback clear-arrival-alerts();
+    callback set-trail-persistence(bool);
+    callback remove-saved-trail(string);
+    callback clear-saved-trails();
     callback pick-video-note();
     callback play-video-note(string);
     callback import-sticker-pack();
@@ -3020,7 +3052,7 @@ export component AppWindow inherits Window {
                                             Text { text: S.open; font-size: 12px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; }
                                             TouchArea {
                                                 accessible-role: button;
-                                                accessible-label: S.open;
+                                                accessible-label: S.open-system-viewer;
                                                 accessible-action-default => { external-handoff-kind = "open"; external-handoff-message-id = msg.id; } clicked => { external-handoff-kind = "open"; external-handoff-message-id = msg.id; } }
                                         }
                                         // Android: files live in app-private storage, so they
@@ -3035,7 +3067,7 @@ export component AppWindow inherits Window {
                                                 Text { text: S.open; font-size: 11px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; }
                                                 TouchArea {
                                                     accessible-role: button;
-                                                    accessible-label: S.open;
+                                                    accessible-label: S.open-system-viewer;
                                                     accessible-action-default => { external-handoff-kind = "open"; external-handoff-message-id = msg.id; } clicked => { external-handoff-kind = "open"; external-handoff-message-id = msg.id; } }
                                             }
                                             Rectangle {
@@ -3691,6 +3723,53 @@ export component AppWindow inherits Window {
                                     accessible-action-default => { root.remove-arrival-alert(fence.id); } clicked => { root.remove-arrival-alert(fence.id); } }
                             }
                         }
+                        Rectangle { height: 1px; background: col-hairline; }
+                        Text { text: S.trail-saving-title; font-size: 12px * Theme.font-scale; color: col-text; wrap: word-wrap; }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            for chip in [{on: false, label: S.trail-saving-off}, {on: true, label: S.trail-saving-on}]: Rectangle {
+                                horizontal-stretch: 1; height: 44px; min-width: 0px;
+                                background: trail-persistence-enabled == chip.on ? col-accent : col-btn;
+                                border-radius: 22px;
+                                Text { text: chip.label; font-size: 12px * Theme.font-scale; color: trail-persistence-enabled == chip.on ? col-on-accent : col-on-chip; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+                                TouchArea {
+                                    accessible-role: button;
+                                    accessible-label: S.trail-saving-title + " " + chip.label;
+                                    accessible-checked: trail-persistence-enabled == chip.on;
+                                    accessible-action-default => { root.set-trail-persistence(chip.on); } clicked => { root.set-trail-persistence(chip.on); } }
+                            }
+                        }
+                        Text { text: S.trail-saving-note; font-size: 11px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        if saved-trail-items.length > 0: Text { text: S.saved-trails-title; font-size: 11px * Theme.font-scale; color: col-text2; }
+                        for trail in saved-trail-items: VerticalLayout {
+                            spacing: 2px;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1; min-width: 0px; alignment: center;
+                                    Text { text: trail.label; font-size: 12px * Theme.font-scale; color: col-text; overflow: elide; }
+                                    Text { text: trail.detail; font-size: 11px * Theme.font-scale; color: col-text2; overflow: elide; }
+                                }
+                                Rectangle {
+                                    width: 72px; height: 44px; background: col-btn; border-radius: 22px;
+                                    Text { text: S.geofence-remove; font-size: 11px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+                                    TouchArea {
+                                        accessible-role: button;
+                                        accessible-label: S.geofence-remove + " " + trail.label;
+                                        accessible-action-default => { root.remove-saved-trail(trail.id); } clicked => { root.remove-saved-trail(trail.id); } }
+                                }
+                            }
+                            if trail.has-map: Image { source: trail.map; width: parent.width; height: parent.width / 2; image-fit: contain; accessible-label: trail.map-note; }
+                            if trail.has-map: Text { text: trail.map-note; font-size: 10px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        }
+                        if saved-trail-items.length > 0: Rectangle {
+                            height: 44px; background: col-btn; border-radius: 22px;
+                            Text { text: S.saved-trails-clear; font-size: 12px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+                            TouchArea {
+                                accessible-role: button;
+                                accessible-label: S.saved-trails-clear;
+                                accessible-action-default => { root.clear-saved-trails(); } clicked => { root.clear-saved-trails(); } }
+                        }
                     }
                     if show-poll-panel: VerticalLayout {
                         spacing: 4px;
@@ -3770,7 +3849,7 @@ export component AppWindow inherits Window {
                             TouchArea {
                                 accessible-role: button;
                                 accessible-label: emoji;
-                                accessible-action-default => { message-input = message-input + emoji; root.compose-draft-changed(message-input); } clicked => { message-input = message-input + emoji; root.compose-draft-changed(message-input); } }
+                                accessible-action-default => { message-input = message-input + emoji; root.compose-draft-changed(message-input, -1, -1); } clicked => { message-input = message-input + emoji; root.compose-draft-changed(message-input, -1, -1); } }
                         }
                     }
                     if attach-open: VerticalLayout {
@@ -3859,7 +3938,10 @@ export component AppWindow inherits Window {
                     // Dictionary compose chips: phrase
                     // completions, exact-word translation and
                     // prefix completions from the on-device
-                    // tables. Tap replaces the matched suffix.
+                    // tables, for the word at the cursor
+                    // (mid-text included). Tap replaces the
+                    // matched span and re-places the cursor
+                    // after the inserted text.
                     if translate-chips.length > 0: Flickable {
                         height: 44px;
                         HorizontalLayout {
@@ -3886,8 +3968,8 @@ export component AppWindow inherits Window {
                                 TouchArea {
                                     accessible-role: button;
                                     accessible-label: S.translate-chip-insert + " " + chip.label + " — " + chip.meaning;
-                                    accessible-action-default => { root.apply-translate-chip(chip.insert, chip.replace-start, chip.expected); root.notify-typing(true); }
-                                    clicked => { root.apply-translate-chip(chip.insert, chip.replace-start, chip.expected); root.notify-typing(true); } }
+                                    accessible-action-default => { compose-cursor-target = root.apply-translate-chip(chip.insert, chip.replace-start, chip.replace-end, chip.expected, message-field.cursor-position-byte-offset, message-field.anchor-position-byte-offset); if compose-cursor-target >= 0 { message-field.set-selection-offsets(compose-cursor-target, compose-cursor-target); message-field.focus(); } root.notify-typing(true); }
+                                    clicked => { compose-cursor-target = root.apply-translate-chip(chip.insert, chip.replace-start, chip.replace-end, chip.expected, message-field.cursor-position-byte-offset, message-field.anchor-position-byte-offset); if compose-cursor-target >= 0 { message-field.set-selection-offsets(compose-cursor-target, compose-cursor-target); message-field.focus(); } root.notify-typing(true); } }
                             }
                         }
                     }
@@ -3921,7 +4003,15 @@ export component AppWindow inherits Window {
                                 vertical-alignment: center;
                                 selection-background-color: col-accent;
                                 selection-foreground-color: col-on-accent;
-                                edited => { root.notify-typing(message-input != ""); root.compose-draft-changed(message-input); }
+                                edited => { root.notify-typing(message-input != ""); root.compose-draft-changed(message-input, self.cursor-position-byte-offset, self.anchor-position-byte-offset); }
+                                // Cursor moved without an edit
+                                // (tap mid-text, arrow keys,
+                                // selection change): re-rank
+                                // chips for the new position.
+                                // The Point argument is the
+                                // visual position; the byte
+                                // offsets are what Rust needs.
+                                cursor-position-changed(cursor-pos) => { root.compose-draft-changed(message-input, self.cursor-position-byte-offset, self.anchor-position-byte-offset); }
                                 accepted => { if current-chat != "" && message-input != "" { root.haptic-feedback("confirm"); root.send-message(message-input); message-input = ""; translate-chips = []; } }
                             }
                         }
@@ -7082,7 +7172,7 @@ export component AppWindow inherits Window {
                         }
                         // Strip media metadata (privacy): EXIF
                         // GPS/time/device and video tags removed
-                        // on send/story/share/export. Default on,
+                        // on send/story/system-viewer open/share/export.
                         // persists immediately.
                         Rectangle {
                             height: 56px; background: col-raised; border-radius: 12px;
@@ -7103,8 +7193,8 @@ export component AppWindow inherits Window {
                         }
                         Text { text: S.strip-media-metadata-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         // Rename attachments (privacy): generic
-                        // file name on send/forward/story/share/
-                        // export. Default on, persists immediately.
+                        // file name on send/forward/story/system-viewer
+                        // open/share/export. Default on, persists immediately.
                         Rectangle {
                             height: 56px; background: col-raised; border-radius: 12px;
                             HorizontalLayout {
@@ -8251,7 +8341,7 @@ export component AppWindow inherits Window {
                                 }
                                 if file.downloaded: TouchArea {
         accessible-role: button;
-        accessible-label: file.name;
+        accessible-label: file.name + ". " + S.open-system-viewer;
         accessible-action-default => { external-handoff-kind = "open"; external-handoff-message-id = file.message-id; } clicked => { external-handoff-kind = "open"; external-handoff-message-id = file.message-id; } }
                             }
                             Rectangle { height: 1px; background: col-hairline; }
@@ -8765,11 +8855,11 @@ export component AppWindow inherits Window {
     // the sheet (scrim, drag, Cancel) discards it.
     if external-handoff-kind != "": BottomSheet {
         width: root.width; height: root.height;
-        sheet-height: 340px;
+        sheet-height: Math.min(root.height * 0.88, (external-handoff-kind == "open" ? 470px : 340px) * Theme.font-scale);
         closed => { external-handoff-kind = ""; external-handoff-message-id = ""; }
         VerticalLayout {
             padding-left: 20px; padding-right: 20px; spacing: 14px;
-            Text { text: S.external-handoff-title; font-size: 18px * Theme.font-scale; font-weight: 700; color: col-text; wrap: word-wrap; }
+            Text { text: external-handoff-kind == "open" ? S.external-handoff-open-title : S.external-handoff-title; font-size: 18px * Theme.font-scale; font-weight: 700; color: col-text; wrap: word-wrap; }
             Text {
                 text: external-handoff-kind == "share" ? S.external-handoff-share : external-handoff-kind == "save" ? S.external-handoff-save : S.external-handoff-open;
                 font-size: 14px * Theme.font-scale; color: col-text2; wrap: word-wrap;
