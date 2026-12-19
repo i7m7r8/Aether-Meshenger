@@ -267,12 +267,12 @@ export component AppWindow inherits Window {
     // the light button fill.
     in-out property <bool> theme-dark: false;
     in-out property <color> accent-color: #2C6BED;
-    property <color> col-window: theme-dark ? #1B1C1E : #FFFFFF;
-    property <color> col-bg: theme-dark ? #1B1C1E : #FFFFFF;
-    property <color> col-surface: theme-dark ? #262729 : #F6F6F6;
-    property <color> col-raised: theme-dark ? #2E2F31 : #EFEFEF;
-    property <color> col-btn: theme-dark ? #333537 : #E9E9E9;
-    property <color> col-border: theme-dark ? #3A3B3D : #E3E3E3;
+    property <color> col-window: theme-dark ? #0B1220 : #FFFFFF;
+    property <color> col-bg: theme-dark ? #0B1220 : #FFFFFF;
+    property <color> col-surface: theme-dark ? #121C2E : #FFFFFF;
+    property <color> col-raised: theme-dark ? #1A2740 : #EDF2F9;
+    property <color> col-btn: theme-dark ? #223350 : #E3EBF6;
+    property <color> col-border: theme-dark ? #26385A : #D8E2F0;
     property <color> col-hairline: theme-dark ? #2A2B2D : #EDEDED;
     property <color> col-video: #000000;
     property <color> col-text: theme-dark ? #EDEDED : #1B1B1B;
@@ -290,7 +290,7 @@ export component AppWindow inherits Window {
     property <color> col-accent-on-deep: theme-dark ? accent-color : accent-color.brighter(0.4);
     property <color> col-success: theme-dark ? #00D09C : #00A87E; // Jami teal
     property <color> col-teal: #00D09C; // Jami teal secondary accent (presence/call)
-    property <color> col-amber: #2C6BED;
+    property <color> col-amber: theme-dark ? #FFB224 : #B54708;
     property <color> col-amber-soft: theme-dark ? #5B8DEF : #7AA7F0;
     property <color> col-amber-bg: theme-dark ? #1E2A44 : #E8F0FE;
     property <color> col-danger: theme-dark ? #F87171 : #D92D20;

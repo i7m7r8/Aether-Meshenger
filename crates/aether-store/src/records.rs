@@ -404,7 +404,7 @@ pub struct SettingsRecord {
     /// UI theme: "dark" (default, relay identity) or "light".
     #[serde(default = "default_theme")]
     pub theme: String,
-    /// UI accent colour, hex ("#2DD4A7" relay-teal default).
+    /// UI accent colour, hex ("#2C6BED" Signal cobalt default).
     #[serde(default = "default_accent")]
     pub accent: String,
     /// Id of the reaction emoji set the picker shows
@@ -422,7 +422,7 @@ fn default_theme() -> String {
 
 /// Default accent (relay-teal).
 fn default_accent() -> String {
-    "#2DD4A7".to_string()
+    "#2C6BED".to_string()
 }
 
 /// Default active emoji set (the built-in six).

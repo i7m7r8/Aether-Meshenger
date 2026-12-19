@@ -1,0 +1,70 @@
+// theme.slint — Aether/yzchat design tokens (Signal + Jami redesign).
+//
+// Drop-in: copy to crates/aether-app/ui/theme.slint and
+//   import { Theme } from "theme.slint";
+// Rust drives it through the existing properties: set
+// Theme.dark from SettingsRecord.theme, Theme.accent is FIXED
+// brand cobalt (accent picker removed — see REPORT.md §2).
+//
+// Brand: cobalt #2C6BED = primary/action/own-bubble/active.
+//        teal   #00D09C = live/presence/verified/seen/healthy.
+// Teal is never a button fill with white text (contrast 1.9:1);
+// on teal use ink #04241B. Cobalt + white = 4.6:1 (AA normal).
+
+export global Theme {
+    in-out property <bool> dark: false;
+    // Fixed brand pair — do not wire to the old accent picker.
+    out property <color> cobalt: #2C6BED;
+    out property <color> cobalt-deep: #1D4FB8;
+    out property <color> cobalt-soft: dark ? #16294D : #E3EDFD;
+    out property <color> teal: #00D09C;
+    out property <color> teal-deep: #008A68;
+    out property <color> teal-soft: dark ? #06382B : #D9F7EC;
+    out property <color> on-teal: #04241B;
+    out property <color> on-cobalt: #FFFFFF;
+    out property <brush> brand-gradient:
+        @linear-gradient(135deg, #2C6BED 0%, #00D09C 100%);
+    out property <brush> own-bubble:
+        @linear-gradient(160deg, #3574F2 0%, #2C6BED 55%, #2563D8 100%);
+
+    // Surfaces — light: Signal white/blue-grey. Dark: deep navy
+    // (visible change from the old neutral #1B1C1E grey).
+    out property <color> window:  dark ? #0B1220 : #FFFFFF;
+    out property <color> bg:      dark ? #0B1220 : #F7F9FC;
+    out property <color> surface: dark ? #121C2E : #FFFFFF;
+    out property <color> raised:  dark ? #1A2740 : #EDF2F9;
+    out property <color> btn:     dark ? #223350 : #E3EBF6;
+    out property <color> border:  dark ? #26385A : #D8E2F0;
+    out property <color> hairline: dark ? #1B2A45 : #E7EDF6;
+    out property <color> text:    dark ? #EDF3FF : #0F1B2D;
+    out property <color> text2:   dark ? #A9BCD6 : #52657F;
+    out property <color> muted:   dark ? #7186A6 : #8496B0;
+    out property <color> danger:  dark ? #FF7A72 : #D92D20;
+    out property <color> danger-bg: #E5484D;
+    out property <color> amber:   dark ? #FFB224 : #B54708;
+    out property <color> amber-bg: dark ? #3A2A08 : #FFFAEB;
+    out property <color> scrim: #060D1AB8;
+    out property <color> call-bg: #071021;
+    out property <color> qr: #FFFFFF;
+
+    // Shape / spacing / type scale (4pt grid).
+    out property <length> r-bubble: 18px;
+    out property <length> r-tail: 6px;
+    out property <length> r-card: 16px;
+    out property <length> r-pill: 999px;
+    out property <length> pad: 16px;
+    out property <length> gap: 8px;
+    out property <length> touch: 48px;
+    out property <length> fs-title: 20px;
+    out property <length> fs-name: 16px;
+    out property <length> fs-body: 15px;
+    out property <length> fs-sub: 13px;
+    out property <length> fs-meta: 11px;
+
+    // Deterministic avatar palette (Rust passes index 0..7 from
+    // peer-id hash; Slint cannot hash strings). Signal-style.
+    out property <[color]> avatar-colors: [
+        #2C6BED, #00A67E, #7C5CFF, #D6336C,
+        #E8590C, #0B7285, #5F3DC4, #A61E4D,
+    ];
+}

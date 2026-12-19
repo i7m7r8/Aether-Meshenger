@@ -1,0 +1,101 @@
+// strings.slint — EN + BN UI strings (Signal + Jami redesign).
+//
+// Drop-in: copy to crates/aether-app/ui/strings.slint and
+//   import { S } from "strings.slint";
+// Rust: S.lang = settings.language ("en" | "bn", default "en";
+// follow system locale on first run). Every literal in
+// app.slint (263 `text: "..."` today, 0 Bengali chars) is
+// replaced by S.<key>. Strings Rust generates (status-text,
+// typing-text, errors, dht/mdns-status) must be localised in
+// Rust with the same keys — list in REPORT.md §5.
+// Bengali needs a Bengali-capable font bundled on desktop;
+// Android system font covers it. Test at 360px: BN labels run
+// ~15% longer — nav/composer use short forms below.
+
+export global S {
+    in-out property <string> lang: "en";
+    property <bool> bn: lang == "bn";
+
+    // Navigation / chrome
+    out property <string> chats: bn ? "চ্যাট" : "Chats";
+    out property <string> contacts: bn ? "যোগাযোগ" : "Contacts";
+    out property <string> groups: bn ? "গ্রুপ" : "Groups";
+    out property <string> settings: bn ? "সেটিংস" : "Settings";
+    out property <string> search-chats: bn ? "চ্যাট খুঁজুন" : "Search chats";
+    out property <string> search-id: bn ? "এন্ডপয়েন্ট আইডি দিয়ে খুঁজুন…" : "Search by endpoint ID…";
+    out property <string> all: bn ? "সব" : "All";
+    out property <string> archived: bn ? "আর্কাইভ" : "Archived";
+    out property <string> my-qr: bn ? "আমার QR" : "My QR";
+    out property <string> new-chat: bn ? "নতুন চ্যাট" : "New chat";
+    out property <string> back: bn ? "ফিরে যান" : "Back";
+
+    // Presence / node status (Jami identity strip)
+    out property <string> online: bn ? "অনলাইন" : "Online";
+    out property <string> offline: bn ? "অফলাইন" : "Offline";
+    out property <string> typing: bn ? "লিখছেন…" : "typing…";
+    out property <string> verified: bn ? "যাচাইকৃত" : "Verified";
+    out property <string> unverified: bn ? "যাচাই হয়নি" : "Unverified";
+    out property <string> e2e: bn ? "এন্ড-টু-এন্ড এনক্রিপ্টেড" : "End-to-end encrypted";
+    out property <string> node-ready: bn ? "নোড প্রস্তুত" : "Node ready";
+    out property <string> node-searching: bn ? "পিয়ার খুঁজছে…" : "Finding peers…";
+    out property <string> nearby-lan: bn ? "কাছের LAN পিয়ার" : "Nearby on LAN";
+    out property <string> no-server: bn ? "কোনো সার্ভার নেই · P2P" : "No server · peer-to-peer";
+
+    // Messages
+    out property <string> message-hint: bn ? "বার্তা লিখুন…" : "Message…";
+    out property <string> send: bn ? "পাঠান" : "Send";
+    out property <string> reply: bn ? "উত্তর" : "Reply";
+    out property <string> react: bn ? "রিঅ্যাকশন" : "React";
+    out property <string> edit: bn ? "সম্পাদনা" : "Edit";
+    out property <string> edited: bn ? "সম্পাদিত" : "edited";
+    out property <string> delete: bn ? "মুছুন" : "Delete";
+    out property <string> delete-for-me: bn ? "শুধু আমার জন্য মুছুন" : "Delete for me";
+    out property <string> delete-for-all: bn ? "সবার জন্য মুছুন" : "Delete for everyone";
+    out property <string> deleted-msg: bn ? "এই বার্তাটি মুছে ফেলা হয়েছে" : "This message was deleted";
+    out property <string> forward: bn ? "ফরোয়ার্ড" : "Forward";
+    out property <string> pin: bn ? "পিন" : "Pin";
+    out property <string> seen: bn ? "দেখা হয়েছে" : "Seen";
+    out property <string> delivered: bn ? "পৌঁছেছে" : "Delivered";
+    out property <string> queued: bn ? "অপেক্ষমাণ" : "Queued";
+    out property <string> editing: bn ? "বার্তা সম্পাদনা — পাঠালে সংরক্ষিত হবে" : "Editing message — tap Send to save";
+    out property <string> cancel: bn ? "বাতিল" : "Cancel";
+    out property <string> no-messages: bn ? "এখনো কোনো বার্তা নেই" : "No messages yet";
+    out property <string> no-chats: bn ? "এখনো কোনো চ্যাট নেই" : "No chats yet";
+    out property <string> add-contact: bn ? "যোগাযোগ যোগ করুন" : "Add Contact";
+
+    // Identity / QR / safety
+    out property <string> profile: bn ? "প্রোফাইল" : "Profile";
+    out property <string> safety-number: bn ? "সেফটি নম্বর" : "Safety number";
+    out property <string> verify-safety: bn ? "সেফটি নম্বর যাচাই করুন" : "Verify safety number";
+    out property <string> mark-verified: bn ? "মিলিয়েছি — যাচাইকৃত করুন" : "I compared — mark verified";
+    out property <string> fingerprint: bn ? "ফিঙ্গারপ্রিন্ট" : "Fingerprint";
+    out property <string> endpoint-id: bn ? "এন্ডপয়েন্ট আইডি" : "Endpoint ID";
+    out property <string> scan-qr: bn ? "QR স্ক্যান করুন" : "Scan QR";
+    out property <string> copy-invite: bn ? "ইনভাইট কপি করুন" : "Copy invite";
+    out property <string> your-profile: bn ? "আপনার প্রোফাইল — এই ডিভাইস" : "Your profile — this device";
+
+    // Calls
+    out property <string> audio-call: bn ? "অডিও কল" : "Audio call";
+    out property <string> video-call: bn ? "ভিডিও কল" : "Video call";
+    out property <string> accept: bn ? "গ্রহণ করুন" : "Accept";
+    out property <string> decline: bn ? "প্রত্যাখ্যান" : "Decline";
+    out property <string> end-call: bn ? "কল শেষ করুন" : "End call";
+    out property <string> mute: bn ? "মিউট" : "Mute";
+    out property <string> unmute: bn ? "আনমিউট" : "Unmute";
+    out property <string> camera-on: bn ? "ক্যামেরা চালু" : "Camera on";
+    out property <string> camera-off: bn ? "ক্যামেরা বন্ধ" : "Camera off";
+    out property <string> share-screen: bn ? "স্ক্রিন শেয়ার" : "Share screen";
+    out property <string> stop-share: bn ? "শেয়ার বন্ধ" : "Stop share";
+    out property <string> speaker: bn ? "স্পিকার" : "Speaker";
+    out property <string> earpiece: bn ? "ইয়ারপিস" : "Earpiece";
+    out property <string> waiting-video: bn ? "পিয়ারের ভিডিওর অপেক্ষায়…" : "Waiting for peer video…";
+    out property <string> incoming-call: bn ? "ইনকামিং কল" : "Incoming call";
+
+    // Appearance / language settings
+    out property <string> appearance: bn ? "চেহারা" : "Appearance";
+    out property <string> light: bn ? "লাইট" : "Light";
+    out property <string> dark: bn ? "ডার্ক" : "Dark";
+    out property <string> language: bn ? "ভাষা" : "Language";
+    out property <string> unlock: bn ? "আনলক করুন" : "Unlock";
+    out property <string> locked: bn ? "yzchat লক করা আছে" : "yzchat is locked";
+}

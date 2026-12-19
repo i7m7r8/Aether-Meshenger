@@ -1,0 +1,221 @@
+// components.slint — shared Signal+Jami building blocks.
+// Drop-in: copy beside theme.slint / strings.slint in
+// crates/aether-app/ui/ and import what app.slint uses:
+//   import { Avatar, SeenTicks, TypingBubble, NodePill,
+//            ReactionChip, CallButton, NavItem } from "components.slint";
+// Replaces ~40 hand-rolled Rectangle+Text+TouchArea copies in
+// the current 4,186-line single file (1 component, 0 imports).
+
+import { Theme } from "theme.slint";
+import { S } from "strings.slint";
+
+// Signal avatar: deterministic colour (Rust: hash(peer-id)%8),
+// Jami presence dot bottom-right (teal = reachable now).
+export component Avatar inherits Rectangle {
+    in property <string> initial;
+    in property <int> color-index: 0;
+    in property <bool> online: false;
+    in property <bool> show-presence: false;
+    in property <length> size: 48px;
+    callback clicked();
+    width: size; height: size;
+    border-radius: size / 2;
+    background: Theme.avatar-colors[Math.mod(color-index, 8)];
+    Text {
+        text: initial; color: white; font-weight: 700;
+        font-size: size * 0.38;
+        horizontal-alignment: center; vertical-alignment: center;
+    }
+    if show-presence: Rectangle {
+        width: size * 0.28; height: size * 0.28;
+        x: parent.width - self.width - 1px;
+        y: parent.height - self.height - 1px;
+        border-radius: self.width / 2;
+        background: online ? Theme.teal : Theme.muted;
+        border-width: 2px; border-color: Theme.window;
+    }
+    TouchArea { clicked => { root.clicked(); } }
+}
+
+export component VerifiedBadge inherits Rectangle {
+    height: 22px; border-radius: 11px;
+    background: Theme.teal-soft;
+    HorizontalLayout {
+        padding-left: 8px; padding-right: 8px; spacing: 4px;
+        Text { text: "✓"; font-size: 11px; font-weight: 700;
+               color: Theme.teal-deep; vertical-alignment: center; }
+        Text { text: S.verified; font-size: 11px; font-weight: 700;
+               color: Theme.teal-deep; vertical-alignment: center; }
+    }
+}
+
+// Jami node strip pill: DHT/LAN health at a glance.
+// state: "ready" (teal) | "searching" (amber) | "off" (grey).
+// Rust feeds counts: e.g. label "Node ready · 61 peers · LAN".
+export component NodePill inherits Rectangle {
+    in property <string> state: "off";
+    in property <string> label;
+    callback clicked();
+    height: 28px; border-radius: 14px;
+    background: state == "ready" ? Theme.teal-soft
+              : state == "searching" ? Theme.amber-bg : Theme.raised;
+    HorizontalLayout {
+        padding-left: 10px; padding-right: 10px; spacing: 6px;
+        Rectangle {
+            width: 8px; height: 8px; border-radius: 4px;
+            y: (parent.height - self.height) / 2;
+            background: state == "ready" ? Theme.teal
+                      : state == "searching" ? Theme.amber : Theme.muted;
+        }
+        Text {
+            text: label; font-size: 12px; font-weight: 600;
+            color: state == "ready" ? Theme.teal-deep : Theme.text2;
+            vertical-alignment: center; overflow: elide;
+        }
+    }
+    TouchArea { clicked => { root.clicked(); } }
+}
+
+// Delivery ticks. FIX vs today: read vs delivered are both
+// white "✓✓" in app.slint:1729 — indistinguishable. Here read
+// is bright teal, delivered white, sent single, queued clock.
+// Pair with S.seen + time under the last read message.
+export component SeenTicks inherits Text {
+    in property <string> status; // queued|sent|delivered|read
+    text: status == "read" || status == "delivered" ? "✓✓"
+        : status == "sent" ? "✓" : "◷";
+    font-size: 11px; font-weight: 700;
+    color: status == "read" ? #5FF0C8 : #FFFFFFB3;
+}
+
+// Animated typing bubble (today: static text pill above list).
+export component TypingBubble inherits Rectangle {
+    property <int> phase: 0;
+    width: 64px; height: 36px;
+    border-radius: Theme.r-bubble;
+    background: Theme.raised;
+    Timer {
+        interval: 380ms; running: true;
+        triggered => { root.phase = Math.mod(root.phase + 1, 3); }
+    }
+    HorizontalLayout {
+        alignment: center; spacing: 5px;
+        for i in [0, 1, 2]: Rectangle {
+            width: 8px; height: 8px; border-radius: 4px;
+            y: (parent.height - self.height) / 2
+               - (phase == i ? 3px : 0px);
+            background: phase == i ? Theme.teal-deep : Theme.muted;
+            animate y { duration: 180ms; }
+        }
+    }
+}
+
+// Reaction chip overlapping the bubble's bottom corner
+// (today: plain inline text inside the bubble, app.slint:1621).
+export component ReactionChip inherits Rectangle {
+    in property <string> label; // e.g. "❤ 2  👍 1"
+    height: 24px; border-radius: 12px;
+    background: Theme.surface;
+    border-width: 1px; border-color: Theme.border;
+    HorizontalLayout {
+        padding-left: 8px; padding-right: 8px;
+        Text { text: label; font-size: 12px; color: Theme.text;
+               vertical-alignment: center; }
+    }
+}
+
+// Message action sheet row (long-press / ⋯). Full-width 52px
+// rows in a bottom sheet — replaces the 6-pill row that
+// overflows 360px (app.slint:1750, no wrap).
+export component ActionRow inherits Rectangle {
+    in property <string> label;
+    in property <bool> danger: false;
+    callback clicked();
+    height: 52px; background: Theme.surface;
+    HorizontalLayout {
+        padding-left: 20px;
+        Text {
+            text: label; font-size: 15px;
+            color: danger ? Theme.danger : Theme.text;
+            vertical-alignment: center;
+        }
+    }
+    TouchArea { clicked => { root.clicked(); } }
+}
+
+// Call control: 64px circle + label under (Signal call grid).
+// kind: "normal" | "active" (teal) | "end" (red) | "accept" (teal).
+export component CallButton inherits VerticalLayout {
+    in property <string> glyph;
+    in property <string> label;
+    in property <string> kind: "normal";
+    callback clicked();
+    spacing: 6px;
+    HorizontalLayout {
+        alignment: center;
+        Rectangle {
+            width: 64px; height: 64px; border-radius: 32px;
+            background: kind == "end" ? Theme.danger-bg
+                      : kind == "accept" || kind == "active"
+                        ? Theme.teal : #FFFFFF26;
+            Text {
+                text: glyph; font-size: 22px;
+                color: kind == "accept" || kind == "active"
+                       ? Theme.on-teal : white;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            TouchArea { clicked => { root.clicked(); } }
+        }
+    }
+    Text {
+        text: label; font-size: 12px; color: #D7E3F5;
+        horizontal-alignment: center;
+    }
+}
+
+// Bottom-nav item with cobalt pill indicator (narrow screens).
+export component NavItem inherits Rectangle {
+    in property <string> glyph;
+    in property <string> label;
+    in property <bool> active: false;
+    in property <int> badge: 0;
+    callback clicked();
+    height: 60px;
+    VerticalLayout {
+        alignment: center; spacing: 2px;
+        HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                width: 52px; height: 28px; border-radius: 14px;
+                background: active ? Theme.cobalt-soft : transparent;
+                Text {
+                    text: glyph; font-size: 17px;
+                    color: active ? Theme.cobalt : Theme.text2;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                if badge > 0: Rectangle {
+                    width: 18px; height: 18px; border-radius: 9px;
+                    x: parent.width - 14px; y: -4px;
+                    background: Theme.teal;
+                    Text { text: badge; font-size: 10px;
+                           font-weight: 700; color: Theme.on-teal;
+                           horizontal-alignment: center;
+                           vertical-alignment: center; }
+                }
+            }
+        }
+        Text {
+            text: label; font-size: 11px;
+            font-weight: active ? 700 : 400;
+            color: active ? Theme.cobalt : Theme.text2;
+            horizontal-alignment: center;
+        }
+    }
+    TouchArea { clicked => { root.clicked(); } }
+}
+
+export component SectionHeader inherits Text {
+    font-size: 11px; font-weight: 700; color: Theme.muted;
+}
