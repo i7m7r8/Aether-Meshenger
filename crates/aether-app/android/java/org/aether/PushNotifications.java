@@ -8,6 +8,7 @@ import android.app.Person;
 import android.app.RemoteInput;
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.drawable.Icon;
 import android.media.AudioAttributes;
 import android.media.AudioManager;
 import android.media.MediaPlayer;
@@ -391,10 +392,11 @@ public class PushNotifications {
     }
 
     private static Notification.Builder newBuilder(Context context, String channelId) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            return new Notification.Builder(context, channelId);
-        }
-        return new Notification.Builder(context);
+        // minSdk 26 is Android O: the channel constructor is
+        // always available, and channel importance (set at
+        // channel creation) governs alerting — the deprecated
+        // pre-O builder and setPriority are gone.
+        return new Notification.Builder(context, channelId);
     }
 
     /** Redacted lock-screen form: no sender name, ever. */
@@ -507,9 +509,6 @@ public class PushNotifications {
                 .setPublicVersion(publicVersion(context, channelId, body))
                 .setWhen(System.currentTimeMillis())
                 .setShowWhen(true)
-                .setPriority(kind == KIND_SOS || kind == KIND_REMINDER || isMessage
-                        ? Notification.PRIORITY_HIGH
-                        : Notification.PRIORITY_DEFAULT)
                 .setNumber(Math.max(1, unreadCount))
                 // Not auto-cancel for a real conversation:
                 // while the PIN lock is on, Rust refuses the
@@ -556,7 +555,8 @@ public class PushNotifications {
                     context, notificationId * 2, replyIntent,
                     PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
             builder.addAction(authenticated(new Notification.Action.Builder(
-                    android.R.drawable.ic_menu_send, replyLabel, replyPending)
+                    Icon.createWithResource(context, android.R.drawable.ic_menu_send),
+                    replyLabel, replyPending)
                     .addRemoteInput(remoteInput)
                     .setAllowGeneratedReplies(false))
                     .build());
@@ -569,7 +569,8 @@ public class PushNotifications {
                     context, notificationId * 2 + 1, markReadIntent,
                     PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
             builder.addAction(authenticated(new Notification.Action.Builder(
-                    android.R.drawable.ic_menu_view, markReadLabel, markReadPending))
+                    Icon.createWithResource(context, android.R.drawable.ic_menu_view),
+                    markReadLabel, markReadPending))
                     .build());
         }
 
@@ -693,7 +694,6 @@ public class PushNotifications {
                 .setCategory(Notification.CATEGORY_CALL)
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
                 .setPublicVersion(publicVersion(context, channelId, body))
-                .setPriority(Notification.PRIORITY_HIGH)
                 .setNumber(Math.max(1, count))
                 .setWhen(System.currentTimeMillis())
                 .setShowWhen(true)
@@ -726,8 +726,9 @@ public class PushNotifications {
                     context, notificationId * 2, callBack,
                     PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
             builder.addAction(authenticated(new Notification.Action.Builder(
-                    video ? android.R.drawable.presence_video_online
-                            : android.R.drawable.sym_call_outgoing,
+                    Icon.createWithResource(context, video
+                            ? android.R.drawable.presence_video_online
+                            : android.R.drawable.sym_call_outgoing),
                     callBackLabel, callBackPending)).build());
 
             Intent message = new Intent(context, NotificationActionReceiver.class)
@@ -739,7 +740,7 @@ public class PushNotifications {
                     context, notificationId * 2 + 1, message,
                     PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
             builder.addAction(authenticated(new Notification.Action.Builder(
-                    android.R.drawable.sym_action_chat,
+                    Icon.createWithResource(context, android.R.drawable.sym_action_chat),
                     messageLabel, messagePending)).build());
         }
 
@@ -861,7 +862,6 @@ public class PushNotifications {
                 .setCategory(Notification.CATEGORY_CALL)
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
                 .setPublicVersion(publicVersion(context, channelId, body))
-                .setPriority(Notification.PRIORITY_HIGH)
                 .setOngoing(true)
                 .setAutoCancel(false)
                 // Alert once: reposts (lock state flipped,
@@ -910,11 +910,12 @@ public class PushNotifications {
                 // Pre-CallStyle Android: the same two actions
                 // as plain notification buttons.
                 builder.addAction(new Notification.Action.Builder(
-                        video ? android.R.drawable.presence_video_online
-                                : android.R.drawable.sym_call_incoming,
+                        Icon.createWithResource(context, video
+                                ? android.R.drawable.presence_video_online
+                                : android.R.drawable.sym_call_incoming),
                         answerLabel, answerPending).build());
                 builder.addAction(new Notification.Action.Builder(
-                        android.R.drawable.sym_call_missed,
+                        Icon.createWithResource(context, android.R.drawable.sym_call_missed),
                         declineLabel, declinePending).build());
             }
         }
@@ -1173,6 +1174,9 @@ public class PushNotifications {
      * incoming-call screen still shows, so the call is not missed
      * silently by the app, only unheard.
      */
+    // VIBRATOR_SERVICE is deprecated but is the only way to
+    // reach the vibrator below API 31 (VibratorManager).
+    @SuppressWarnings("deprecation")
     public static boolean playRingtone(Context context) {
         if (context == null) {
             return false;
@@ -1202,11 +1206,8 @@ public class PushNotifications {
                         return false;
                     }
                     long[] pattern = {0, 700, 500, 700, 1000};
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        vibrator.vibrate(VibrationEffect.createWaveform(pattern, 0));
-                    } else {
-                        vibrator.vibrate(pattern, 0);
-                    }
+                    // minSdk 26: VibrationEffect always exists.
+                    vibrator.vibrate(VibrationEffect.createWaveform(pattern, 0));
                     ringtoneVibrator = vibrator;
                     return true;
                 } catch (Exception e) {

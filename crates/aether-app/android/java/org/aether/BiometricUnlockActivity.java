@@ -43,6 +43,10 @@ public class BiometricUnlockActivity extends Activity {
      * (biometric or device credential). Honest false otherwise
      * — the UI then offers the app PIN only.
      */
+    // canAuthenticate() (no-arg) is deprecated but is the
+    // only spelling on API 28-29; API 30+ uses the
+    // authenticators form above it.
+    @SuppressWarnings("deprecation")
     public static boolean canAuthenticate(Context context) {
         if (Build.VERSION.SDK_INT < 28) {
             return false;
@@ -83,6 +87,10 @@ public class BiometricUnlockActivity extends Activity {
         return value;
     }
 
+    // setDeviceCredentialAllowed is deprecated but is the
+    // only spelling on API 28-29; API 30+ uses
+    // setAllowedAuthenticators.
+    @SuppressWarnings("deprecation")
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);

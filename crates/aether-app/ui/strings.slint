@@ -351,6 +351,7 @@ export global S {
     out property <string> remind-cancel: bn ? "মনে করানো বাতিল করুন" : "Cancel reminder";
     out property <string> a11y-avatar: bn ? "অবতার" : "Avatar";
     out property <string> a11y-open-media: bn ? "মিডিয়া খুলুন" : "Open media";
+    out property <string> album-photos: bn ? "অ্যালবামের ছবি" : "Album photos";
     out property <string> a11y-play-voice: bn ? "ভয়েস বার্তা চালান" : "Play voice message";
     out property <string> voice-chapter: bn ? "ভয়েস অধ্যায়" : "Voice chapter";
     out property <string> a11y-attach: bn ? "সংযুক্ত করুন" : "Attach";
@@ -848,6 +849,14 @@ export global S {
     out property <string> backup-reminder-quarterly: bn ? "৩ মাস" : "3 months";
     out property <string> backup-reminder-note: bn ? "শেষ ব্যাকআপ রপ্তানির পর এই সময় পেরোলেই Aether মনে করিয়ে দেবে। কোনো ব্যাকআপ না থাকলে অনুস্মারক এখনই প্রাপ্য। অ্যাপ বন্ধ থাকলে পরের বার খোলার সময় মনে করিয়ে দেওয়া হবে — কোনো সার্ভার বা OS অ্যালার্ম নেই।" : "Aether reminds you this long after your last backup export. With no backup yet, the reminder is due now. If the app is closed, it catches up on next launch — no server and no OS alarm.";
     out property <string> backup-reminder-snooze: bn ? "আগামীকাল মনে করিয়ে দিন" : "Remind me tomorrow";
+    out property <string> auto-backup: bn ? "স্বয়ংক্রিয় লোকাল ব্যাকআপ" : "Automatic local backup";
+    out property <string> auto-backup-daily: bn ? "প্রতিদিন" : "Daily";
+    out property <string> auto-backup-note: bn ? "চালু থাকলে Aether নিজে থেকেই এই ডিভাইসে এনক্রিপ্ট করা ব্যাকআপ লিখে রাখে এবং পুরনো কপি মুছে দেয়। পাসফ্রেজটি এই ডিভাইসেই সিল করে রাখা হয় — ব্যাকআপের ভেতরে কখনো যায় না। সৎ সীমা: ডিভাইস আনলক করতে পারলে পাসফ্রেজও পাওয়া যাবে, তাই এটি ডেটা হারানো থেকে বাঁচায়, চুরি যাওয়া ফোন থেকে নয়। ফোন হারালে বাঁচতে ব্যাকআপ অন্য জায়গায় রপ্তানি করুন — স্বয়ংক্রিয় ব্যাকআপ অনুস্মারক বন্ধ করে না।" : "When on, Aether writes an encrypted backup on this device by itself and deletes older copies. The passphrase is sealed on this device only — it never travels inside a backup. Honest limit: anyone who can unlock this device can recover the passphrase, so this protects against data loss, not a stolen phone. Export a backup elsewhere to survive losing the phone — automatic backup does not silence the reminder.";
+    out property <string> auto-backup-passphrase-label: bn ? "স্বয়ংক্রিয় ব্যাকআপের পাসফ্রেজ (কমপক্ষে ১২ অক্ষর):" : "Automatic backup passphrase (at least 12 characters):";
+    out property <string> auto-backup-set-passphrase: bn ? "পাসফ্রেজ রাখুন" : "Set passphrase";
+    out property <string> auto-backup-clear-passphrase: bn ? "পাসফ্রেজ মুছুন ও বন্ধ করুন" : "Clear passphrase and turn off";
+    out property <string> auto-backup-now: bn ? "এখনই ব্যাকআপ নিন" : "Back up now";
+    out property <string> auto-backup-keep: bn ? "কয়টি কপি রাখা হবে" : "Copies to keep";
     out property <string> restore-drill: bn ? "রিস্টোর ড্রিল চালান" : "Run restore drill";
     out property <string> restore-drill-note: bn ? "ড্রিলে ব্যাকআপ ফাইলটি আলাদা অস্থায়ী স্টোরে সত্যিই ফিরিয়ে এনে যাচাই করা হয়, তারপর অস্থায়ী কপি মুছে ফেলা হয়। আপনার আসল ডেটা ছোঁয়া হয় না — নতুন ফোনে যাওয়ার আগে ব্যাকআপ কাজ করে কিনা নিশ্চিত হতে এটি চালান।" : "The drill really restores the backup file into a separate scratch store, checks it, then deletes the scratch copy. Your real data is not touched — run it before moving to a new phone to prove the backup works.";
     out property <string> confirm-restore: bn ? "ফিরিয়ে আনুন — বর্তমান ডেটা বদলে যাবে" : "Restore — replaces current data";

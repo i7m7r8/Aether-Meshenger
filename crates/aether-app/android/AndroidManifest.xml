@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  aether Android manifest (package org.aether, version 0.1.0).
+  aether Android manifest (package com.aethermesh.p2p.qzkxvm,
+  versionName 2.0.0 / versionCode 100 — keep in sync with
+  tools/version-baseline.txt via tools/bump_version.py).
 
   This file is the authoritative manifest for the APK. cargo-apk2 copies
   it verbatim via `manifest_override` in crates/aether-app/Cargo.toml
@@ -138,6 +140,7 @@
         android:icon="@mipmap/ic_launcher"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
         android:debuggable="false"
+        android:extractNativeLibs="true"
         android:allowBackup="false"
         android:usesCleartextTraffic="false">
 

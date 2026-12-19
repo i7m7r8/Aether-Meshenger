@@ -16,7 +16,9 @@
 //! bubbles, verified pill, Add Contact, toggles, section
 //! accents); teal #00D09C (presence / verified / seen). "Content" is anything not near-white.
 
-use aether::{AppWindow, ChatItem, MessageItem, PollOptionItem, VoiceChapterItem};
+use aether::{
+    AlbumCellItem, AlbumRowItem, AppWindow, ChatItem, MessageItem, PollOptionItem, VoiceChapterItem,
+};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 #[derive(Default, Debug)]
@@ -155,9 +157,45 @@ fn message(id: &str, sender: &str, text: &str, is_mine: bool, status: &str) -> M
         video_note_has_image: false,
         video_note_progress: -1.0,
         seen_label: SharedString::from(""),
+        views_label: SharedString::from(""),
         pinned: false,
+        selected: false,
         retry_label: SharedString::from(""),
+        album_rows: ModelRc::new(VecModel::from(Vec::<AlbumRowItem>::new())),
+        album_label: SharedString::from(""),
+        album_columns: 0,
     }
+}
+
+/// One grouped album bubble: five cells in three columns
+/// (rows 3 + 2), captions on cells 1 and 3.
+fn album_message() -> MessageItem {
+    let cell = |index: i32, caption: &str| AlbumCellItem {
+        id: SharedString::from(format!("album-{index}")),
+        label: SharedString::from(format!("{}/5", index + 1)),
+        caption: SharedString::from(caption),
+        image: slint::Image::default(),
+        has_image: false,
+        index,
+        count: 5,
+    };
+    let mut item = message("album-0", "Alice", "", false, "delivered");
+    item.kind = SharedString::from("album");
+    item.album_label = SharedString::from("Album 5/5");
+    item.album_columns = 3;
+    item.album_rows = ModelRc::new(VecModel::from(vec![
+        AlbumRowItem {
+            cells: ModelRc::new(VecModel::from(vec![
+                cell(0, "first"),
+                cell(1, ""),
+                cell(2, "third"),
+            ])),
+        },
+        AlbumRowItem {
+            cells: ModelRc::new(VecModel::from(vec![cell(3, ""), cell(4, "")])),
+        },
+    ]));
+    item
 }
 
 #[test]
@@ -290,6 +328,16 @@ fn modern_ui_renders_chat_list_bubbles_profiles_settings_and_empty_states() {
         counts.blue > 5_000,
         "own messages should paint blue sender bubbles, got {} blue pixels",
         counts.blue
+    );
+
+    // --- Album photo grid: one bubble, five cells. ---
+    app.set_messages(ModelRc::new(VecModel::from(vec![album_message()])));
+    tick(200);
+    let counts = snapshot_counts(&app);
+    assert!(
+        counts.non_bg > 20_000,
+        "album grid cells should paint at 360px, got {} content pixels",
+        counts.non_bg
     );
 
     // --- Empty conversation: "No messages yet" + E2E pill. ---

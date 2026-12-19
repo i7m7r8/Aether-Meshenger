@@ -270,6 +270,25 @@ struct VoiceChapterItem {
     start-seconds: int,
 }
 
+// One cell of a received/sent album photo grid (Rust
+// groups consecutive album items into the lead row).
+struct AlbumCellItem {
+    id: string,
+    // Position label ("2/5"), caption (empty when none).
+    label: string,
+    caption: string,
+    image: image,
+    has-image: bool,
+    // Flat position among the cells present + their count,
+    // for TalkBack collection info.
+    index: int,
+    count: int,
+}
+
+struct AlbumRowItem {
+    cells: [AlbumCellItem],
+}
+
 struct MessageItem {
     id: string,
     sender: string,
@@ -343,6 +362,13 @@ struct MessageItem {
     // delivery planner's retry gate; empty unless this is an
     // own queued message). Ticks down once a second in place.
     retry-label: string,
+    // Album photo grid: non-empty only on the lead row of
+    // a grouped album (kind "album"); other items of the
+    // album have no row of their own. `album-label` is
+    // "Album 3/5" (+" arrived" while items are missing).
+    album-rows: [AlbumRowItem],
+    album-label: string,
+    album-columns: int,
 }
 
 // One staged album item in the media caption sheet strip
@@ -1205,8 +1231,10 @@ export component AppWindow inherits Window {
     // Story DHT health line (queued/published/retry/re-seed
     // state of story deposits) from Rust's encrypted outbox;
     // measured counts only, never invented replication.
+    in-out property <string> story-dht-health: "";
     // DHT storage health line (replication / re-seed state)
     // from Rust's seed keeper; never invented counts.
+    in-out property <string> dht-storage-health: "";
     in-out property <[RelayHelperItem]> relay-helpers: [];
     // QUIC BBR3 diagnostics section inside the constellation
     // overlay: live selected-path figures from Rust.
@@ -1551,6 +1579,13 @@ export component AppWindow inherits Window {
     // Backup reminder interval days: 0=off | 7 | 14 | 30 | 90.
     in-out property <int> backup-reminder-days: 30;
     in-out property <bool> backup-reminder-due: false;
+    // Automatic local backup: 0=off | 1 | 7 | 30 days,
+    // retention copies, status line set from Rust.
+    in-out property <int> auto-backup-days: 0;
+    in-out property <int> auto-backup-keep: 3;
+    in-out property <string> auto-backup-passphrase: "";
+    in-out property <bool> auto-backup-has-passphrase: false;
+    in-out property <string> auto-backup-status: "";
     in-out property <string> backup-preview: "";
     in-out property <bool> backup-restore-pending: false;
     // Registration lock on the pending backup's identity:
@@ -1797,6 +1832,11 @@ export component AppWindow inherits Window {
     callback restore-drill-backup();
     callback backup-reminder-days-changed(int);
     callback backup-reminder-snooze();
+    callback auto-backup-days-changed(int);
+    callback auto-backup-keep-changed(int);
+    callback auto-backup-set-passphrase();
+    callback auto-backup-clear-passphrase();
+    callback auto-backup-now();
     callback confirm-restore-backup();
     callback cancel-restore-backup();
     callback restart-app();
@@ -3743,7 +3783,7 @@ export component AppWindow inherits Window {
                                 spacing: 6px;
                                 height: parent.height;
                                 padding-left: 8px;
-                                Rectangle { width: 3px; background: col-accent; border-radius: 2px; }
+                                Rectangle { width: 3px; background: col-accent-text; border-radius: 2px; }
                                 Icon { name: "pin"; size: 16px; tint: col-accent-text; }
                                 Text { text: item.text; font-size: 12px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; overflow: elide; }
                                 Rectangle {
@@ -4055,7 +4095,7 @@ export component AppWindow inherits Window {
                                     }
                                     if msg.reply-quote != "": HorizontalLayout {
                                         spacing: 6px;
-                                        Rectangle { width: 3px; background: msg.is-mine ? col-on-accent : col-accent; border-radius: 2px; }
+                                        Rectangle { width: 3px; background: msg.is-mine ? col-on-accent : col-accent-text; border-radius: 2px; }
                                         Text {
                                             text: msg.reply-quote;
                                             font-size: 12px * Theme.font-scale;
@@ -4063,6 +4103,62 @@ export component AppWindow inherits Window {
                                             wrap: word-wrap;
                                             horizontal-stretch: 1;
                                             min-width: 0px;
+                                        }
+                                    }
+                                    if msg.album-rows.length > 0: VerticalLayout {
+                                        spacing: 4px;
+                                        Text {
+                                            text: msg.album-label;
+                                            font-size: 12px * Theme.font-scale;
+                                            font-weight: 600;
+                                            color: msg.is-mine ? col-on-accent : col-text2;
+                                        }
+                                        for row in msg.album-rows: HorizontalLayout {
+                                            spacing: 4px;
+                                            for cell in row.cells: Rectangle {
+                                                width: msg.album-columns == 2 ? 132px : 86px;
+                                                height: self.width;
+                                                background: col-video;
+                                                border-radius: 8px;
+                                                clip: true;
+                                                if cell.has-image: Image {
+                                                    accessible-role: none;
+                                                    source: cell.image;
+                                                    width: parent.width;
+                                                    height: parent.height;
+                                                    image-fit: cover;
+                                                }
+                                                if !cell.has-image: Icon { name: "camera"; size: 28px; tint: col-on-dark-2; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2 - 8px; }
+                                                Rectangle {
+                                                    x: 4px; y: parent.height - 22px;
+                                                    width: 44px; height: 18px;
+                                                    background: col-scrim;
+                                                    border-radius: 9px;
+                                                    Text { text: cell.label; font-size: 11px * Theme.font-scale; color: col-on-dark-strong; horizontal-alignment: center; vertical-alignment: center; }
+                                                }
+                                                TouchArea {
+                                                    accessible-role: button;
+                                                    accessible-label: S.album-photos + " " + cell.label + ", " + S.a11y-open-media;
+                                                    accessible-id: "aether-grid:" + msg.album-columns;
+                                                    accessible-item-index: cell.index;
+                                                    accessible-item-count: cell.count;
+                                                    enabled: !selection-active;
+                                                    accessible-enabled: !selection-active;
+                                                    accessible-action-default => { root.open-media-viewer(cell.id); } clicked => { root.open-media-viewer(cell.id); } }
+                                            }
+                                        }
+                                        // Per-item captions under the
+                                        // grid, numbered by position.
+                                        for row in msg.album-rows: VerticalLayout {
+                                            spacing: 2px;
+                                            for cell in row.cells: VerticalLayout {
+                                                if cell.caption != "": Text {
+                                                    text: cell.label + "  " + cell.caption;
+                                                    font-size: 14px * Theme.font-scale;
+                                                    color: msg.is-mine ? col-on-accent : col-text;
+                                                    wrap: word-wrap;
+                                                }
+                                            }
                                         }
                                     }
                                     if msg.has-image: Rectangle {
@@ -4138,7 +4234,7 @@ export component AppWindow inherits Window {
                                             accessible-value-maximum: 100;
                                             width: 160px; height: 4px;
                                             background: msg.is-mine ? col-on-dark-2 : col-raised; border-radius: 2px;
-                                            Rectangle { width: parent.width * msg.video-note-progress; height: 4px; background: msg.is-mine ? col-on-accent : col-accent; border-radius: 2px; }
+                                            Rectangle { width: parent.width * msg.video-note-progress; height: 4px; background: msg.is-mine ? col-on-accent : col-accent-text; border-radius: 2px; }
                                         }
                                     }
                                     if msg.kind == "video": Rectangle {
@@ -4208,7 +4304,7 @@ export component AppWindow inherits Window {
                                             }
                                         }
                                     }
-                                    if msg.kind != "voice" && msg.kind != "video" && msg.kind != "file": Text {
+                                    if msg.kind != "voice" && msg.kind != "video" && msg.kind != "file" && msg.kind != "album": Text {
                                         text: msg.deleted ? S.deleted-msg : msg.text;
                                         font-size: 16px * Theme.font-scale;
                                         // A deleted message shows
@@ -4485,7 +4581,7 @@ export component AppWindow inherits Window {
                         height: 44px; background: col-surface; border-width: 1px; border-color: col-hairline; border-radius: 8px;
                         HorizontalLayout {
                             spacing: 6px; height: parent.height; padding-left: 8px; padding-right: 4px;
-                            Rectangle { width: 3px; background: col-accent; border-radius: 2px; }
+                            Rectangle { width: 3px; background: col-accent-text; border-radius: 2px; }
                             Text {
                                 text: S.editing;
                                 font-size: 12px * Theme.font-scale;
@@ -4512,7 +4608,7 @@ export component AppWindow inherits Window {
                         height: 44px; background: col-surface; border-width: 1px; border-color: col-hairline; border-radius: 8px;
                         HorizontalLayout {
                             spacing: 6px; height: parent.height; padding-left: 8px; padding-right: 4px;
-                            Rectangle { width: 3px; background: col-accent; border-radius: 2px; }
+                            Rectangle { width: 3px; background: col-accent-text; border-radius: 2px; }
                             Text {
                                 text: forward-pick-count > 1 ? forward-pick-count + " " + S.forwarding-count-hint : S.forwarding-hint;
                                 font-size: 12px * Theme.font-scale;
@@ -4540,7 +4636,7 @@ export component AppWindow inherits Window {
                         height: 44px; background: col-surface; border-width: 1px; border-color: col-hairline; border-radius: 8px;
                         HorizontalLayout {
                             spacing: 6px; height: parent.height; padding-left: 8px; padding-right: 4px;
-                            Rectangle { width: 3px; background: col-accent; border-radius: 2px; }
+                            Rectangle { width: 3px; background: col-accent-text; border-radius: 2px; }
                             Text {
                                 text: reply-context;
                                 font-size: 12px * Theme.font-scale;
@@ -9673,6 +9769,84 @@ export component AppWindow inherits Window {
                                 accessible-label: S.backup-reminder-snooze;
                                 accessible-action-default => { root.backup-reminder-snooze(); } clicked => { root.backup-reminder-snooze(); } }
                         }
+                        Text { text: S.auto-backup; font-size: 15px * Theme.font-scale; color: col-text; wrap: word-wrap; }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            for opt in [{v: 0, label: S.backup-reminder-off}, {v: 1, label: S.auto-backup-daily}, {v: 7, label: S.backup-reminder-weekly}, {v: 30, label: S.backup-reminder-monthly}]: Rectangle {
+                                horizontal-stretch: 1; min-width: 0px; height: 36px; border-radius: 18px;
+                                background: auto-backup-days == opt.v ? col-accent : col-bg;
+                                accessible-role: button;
+                                accessible-label: S.auto-backup + " — " + opt.label;
+                                accessible-item-selected: auto-backup-days == opt.v;
+                                accessible-action-default => { auto-backup-days = opt.v; root.auto-backup-days-changed(opt.v); }
+                                Text { text: opt.label; font-size: 12px * Theme.font-scale; color: auto-backup-days == opt.v ? white : col-text2; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+                                TouchArea { y: -6px; height: 48px; clicked => { auto-backup-days = opt.v; root.auto-backup-days-changed(opt.v); } }
+                            }
+                        }
+                        Text { text: S.auto-backup-keep; font-size: 13px * Theme.font-scale; color: col-text; wrap: word-wrap; }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            for opt in [{v: 1, label: "1"}, {v: 3, label: "3"}, {v: 5, label: "5"}, {v: 10, label: "10"}]: Rectangle {
+                                horizontal-stretch: 1; min-width: 0px; height: 36px; border-radius: 18px;
+                                background: auto-backup-keep == opt.v ? col-accent : col-bg;
+                                accessible-role: button;
+                                accessible-label: S.auto-backup-keep + " — " + opt.label;
+                                accessible-item-selected: auto-backup-keep == opt.v;
+                                accessible-action-default => { auto-backup-keep = opt.v; root.auto-backup-keep-changed(opt.v); }
+                                Text { text: opt.label; font-size: 12px * Theme.font-scale; color: auto-backup-keep == opt.v ? white : col-text2; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+                                TouchArea { y: -6px; height: 48px; clicked => { auto-backup-keep = opt.v; root.auto-backup-keep-changed(opt.v); } }
+                            }
+                        }
+                        Text { text: S.auto-backup-passphrase-label; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; wrap: word-wrap; }
+                        Rectangle {
+                            height: 48px;
+                            background: col-raised;
+                            border-radius: 12px;
+                            TextInput {
+                                x: 12px;
+                                width: parent.width - 24px;
+                                height: parent.height;
+                                min-width: 0px;
+                                text <=> auto-backup-passphrase;
+                                accessible-label: S.auto-backup-passphrase-label;
+                                font-size: 13px * Theme.font-scale;
+                                color: col-text;
+                                vertical-alignment: center;
+                                selection-background-color: col-accent;
+                                selection-foreground-color: col-on-accent;
+                                input-type: password;
+                                accessible-id: "aether-password";
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Rectangle {
+                                horizontal-stretch: 1; min-width: 0px; height: 48px; background: col-btn; border-radius: 8px;
+                                Text { text: S.auto-backup-set-passphrase; font-size: 13px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+                                TouchArea {
+                                    accessible-role: button;
+                                    accessible-label: S.auto-backup-set-passphrase;
+                                    accessible-action-default => { root.auto-backup-set-passphrase(); } clicked => { root.auto-backup-set-passphrase(); } }
+                            }
+                            Rectangle {
+                                horizontal-stretch: 1; min-width: 0px; height: 48px; background: col-btn; border-radius: 8px;
+                                Text { text: S.auto-backup-now; font-size: 13px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+                                TouchArea {
+                                    accessible-role: button;
+                                    accessible-label: S.auto-backup-now;
+                                    accessible-action-default => { root.auto-backup-now(); } clicked => { root.auto-backup-now(); } }
+                            }
+                        }
+                        if auto-backup-has-passphrase: Rectangle {
+                            height: 48px; background: col-btn; border-radius: 8px;
+                            Text { text: S.auto-backup-clear-passphrase; font-size: 13px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+                            TouchArea {
+                                accessible-role: button;
+                                accessible-label: S.auto-backup-clear-passphrase;
+                                accessible-action-default => { root.auto-backup-clear-passphrase(); } clicked => { root.auto-backup-clear-passphrase(); } }
+                        }
+                        if auto-backup-status != "": Text { text: auto-backup-status; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        Text { text: S.auto-backup-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         HorizontalLayout {
                             spacing: 8px;
                             Rectangle {
@@ -10455,7 +10629,7 @@ export component AppWindow inherits Window {
                         }
                         if player-has-audio: Rectangle {
                             width: 40px; height: 40px; border-radius: 20px; background: #ffffff26;
-                            Icon { name: "speaker"; size: 20px; tint: player-muted ? #BDBDBD : white; // 4.50 on worst-case bar (was 2.38) x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+                            Icon { name: "speaker"; size: 20px; tint: player-muted ? #BDBDBD : white; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; } // tint 4.50 on worst-case bar (was 2.38)
                             TouchArea {
                                 accessible-role: button;
                                 accessible-label: S.a11y-mute;
@@ -10581,7 +10755,7 @@ export component AppWindow inherits Window {
                         }
                         if player-has-audio: Rectangle {
                             width: 40px; height: 40px; border-radius: 20px; background: #ffffff26;
-                            Icon { name: "speaker"; size: 20px; tint: player-muted ? #BDBDBD : white; // 4.50 on worst-case bar (was 2.38) x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+                            Icon { name: "speaker"; size: 20px; tint: player-muted ? #BDBDBD : white; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; } // tint 4.50 on worst-case bar (was 2.38)
                             TouchArea {
                                 accessible-role: button;
                                 accessible-label: S.a11y-mute;
@@ -11399,6 +11573,15 @@ export component AppWindow inherits Window {
                     }
                 }
                 Text { text: S.relay-map-note; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                // ---- DHT mailbox health (measured, from Rust) ----
+                Text {
+                    text: dht-storage-health; font-size: 14px * Theme.font-scale; color: col-text; wrap: word-wrap;
+                    accessible-role: text; accessible-label: dht-storage-health;
+                }
+                Text {
+                    text: story-dht-health; font-size: 14px * Theme.font-scale; color: col-text; wrap: word-wrap;
+                    accessible-role: text; accessible-label: story-dht-health;
+                }
                 // ---- QUIC BBR3 diagnostics (live figures) ----
                 Text { text: S.quic-diagnostics; font-size: 17px * Theme.font-scale; font-weight: 700; color: col-text; wrap: word-wrap; }
                 Text {

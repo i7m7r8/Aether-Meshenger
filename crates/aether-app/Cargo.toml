@@ -161,7 +161,9 @@ rfd = "0.18"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# cargo-apk2 packaging configuration (no Gradle, no Kotlin, no Java).
+# cargo-apk2 packaging configuration (no Gradle, no Kotlin; the
+# small Java glue under android/java is compiled to DEX by
+# cargo-apk2 itself).
 # The APK is built from the cdylib library target (see android/README.md
 # for the wiring) with the hand-written manifest copied verbatim via
 # `manifest_override`; the values below mirror that manifest because
@@ -272,6 +274,11 @@ label = "AetherMesh"
 icon = "@mipmap/ic_launcher"
 theme = "@android:style/Theme.DeviceDefault.NoActionBar"
 debuggable = false
+# Mirror of android:extractNativeLibs="true" in the manifest:
+# libaether.so + libc++_shared.so are extracted at install, so
+# NativeActivity/dlopen never depends on APK zip-entry page
+# alignment (incl. 16 KB-page devices) or in-APK sibling lookup.
+extract_native_libs = true
 uses_cleartext_traffic = false
 
 [[package.metadata.android.application.activity]]

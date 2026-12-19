@@ -61,6 +61,10 @@ public class IncomingCallActivity extends Activity {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable finishRunnable = this::finish;
 
+    // FLAG_SHOW_WHEN_LOCKED / FLAG_TURN_SCREEN_ON are
+    // deprecated but are the only spelling on API 26;
+    // API 27+ uses setShowWhenLocked/setTurnScreenOn.
+    @SuppressWarnings("deprecation")
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
