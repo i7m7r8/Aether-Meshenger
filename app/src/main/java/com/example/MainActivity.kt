@@ -547,7 +547,7 @@ private fun AetherMeshRoot(
                 typingNames = typingByChat[chat.chatId]?.values?.map { t ->
                     peers.firstOrNull { it.nodeId == t.peerNodeId }?.displayName
                         ?: t.peerNodeId.take(8)
-                } ?: emptyList(),
+                } ?: emptyList<String>(),
                 allChats = allChats,
                 wallpaper = settings.chatWallpaper,
                 fontScalePercent = settings.fontScalePercent,
@@ -766,7 +766,7 @@ private fun AetherMeshRoot(
                                                     typingNames = typingByChat[chat.chatId]?.values?.map { t ->
                                                         peers.firstOrNull { it.nodeId == t.peerNodeId }?.displayName
                                                             ?: t.peerNodeId.take(8)
-                                                    } ?: emptyList(),
+                                                    } ?: emptyList<String>(),
                                                     allChats = allChats,
                                                     wallpaper = settings.chatWallpaper,
                                                     fontScalePercent = settings.fontScalePercent,

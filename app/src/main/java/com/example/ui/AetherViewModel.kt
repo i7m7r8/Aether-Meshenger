@@ -253,24 +253,24 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
     val peers: StateFlow<List<PeerEntity>> = repo.peersFlow
-        .catch { emit(emptyList()) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .catch { emit(emptyList<PeerEntity>()) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList<PeerEntity>())
 
     val allChats: StateFlow<List<ChatEntity>> = repo.chatsFlow
-        .catch { emit(emptyList()) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .catch { emit(emptyList<ChatEntity>()) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList<ChatEntity>())
 
     val swarmFiles: StateFlow<List<SwarmFileEntity>> = repo.swarmFilesFlow
-        .catch { emit(emptyList()) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .catch { emit(emptyList<SwarmFileEntity>()) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList<SwarmFileEntity>())
 
     val contactRequests: StateFlow<List<ContactRequestEntity>> = repo.contactRequestsFlow
-        .catch { emit(emptyList()) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .catch { emit(emptyList<ContactRequestEntity>()) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList<ContactRequestEntity>())
 
     val pendingIncomingRequests: StateFlow<List<ContactRequestEntity>> = repo.pendingIncomingRequestsFlow
-        .catch { emit(emptyList()) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .catch { emit(emptyList<ContactRequestEntity>()) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList<ContactRequestEntity>())
 
     val settings: StateFlow<SecurityAndNetworkSettings> = settingsRepo.settingsFlow
         .catch { emit(SecurityAndNetworkSettings()) }
@@ -290,8 +290,8 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     val ledgerWarning: StateFlow<String?> = repo.ledgerWarning
     /** Persisted outbox (DB-derived banner/diagnostics). */
     val outboxEntries: StateFlow<List<OutboxEntity>> = repo.outboxFlow
-        .catch { emit(emptyList()) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        .catch { emit(emptyList<OutboxEntity>()) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList<OutboxEntity>())
     val keyChangeWarning: StateFlow<String?> = repo.keyChangeWarning
     val notificationWarning: StateFlow<String?> = repo.notificationWarning
     val identityChangedWarning: StateFlow<String?> = repo.identityChangedWarning
@@ -350,8 +350,8 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
             compareByDescending<ChatEntity> { it.isPinned }
                 .thenByDescending { it.lastMessageTime }
         )
-    }.catch { emit(emptyList()) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    }.catch { emit(emptyList<ChatEntity>()) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList<ChatEntity>())
 
     private val _messageSearchResults =
         MutableStateFlow<List<MessageEntity>>(emptyList())
@@ -377,8 +377,8 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
 
     @OptIn(ExperimentalCoroutinesApi::class)
     val activeMessages: StateFlow<List<MessageEntity>> = _activeChatId.flatMapLatest { id ->
-        if (id == null) flowOf(emptyList()) else repo.observeMessages(id)
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        if (id == null) flowOf(emptyList<MessageEntity>()) else repo.observeMessages(id)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList<MessageEntity>())
 
     private val _chainVerification = MutableStateFlow<QuantumCryptoEngine.ChainVerificationResult?>(null)
     val chainVerification: StateFlow<QuantumCryptoEngine.ChainVerificationResult?> = _chainVerification.asStateFlow()

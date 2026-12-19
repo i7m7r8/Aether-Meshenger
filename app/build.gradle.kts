@@ -198,3 +198,20 @@ tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
 
 
 
+
+// Surface Kotlin compiler diagnostics as annotations (CI log download is
+// admin-only; annotations are readable unauthenticated).
+tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
+  logging.addStandardErrorListener { msg ->
+    val text = msg.toString().trim()
+    if (text.contains("error:") || text.contains("warning:")) {
+      println("::error::KOTLIN_DIAG " + text.replace("\n", " | ").replace("%", "%%").take(900))
+    }
+  }
+  logging.addStandardOutputListener { msg ->
+    val text = msg.toString().trim()
+    if (text.contains("error:")) {
+      println("::error::KOTLIN_DIAG " + text.replace("\n", " | ").replace("%", "%%").take(900))
+    }
+  }
+}
