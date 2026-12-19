@@ -755,9 +755,10 @@ impl MessagingSession {
                 "no ratchet session established for peer {member_id}; establish one before sending"
             )));
         };
-        let mut aad = b"aether group-key v1".to_vec();
-        aad.extend_from_slice(group_id.as_bytes());
-        let message = group.distribute_key_for(ratchet, &aad)?;
+        // Sealed sender: AAD carries no group id. The receiver
+        // learns which group this is only from the group-key-sealed
+        // metadata, never from a plaintext frame field.
+        let message = group.distribute_key_for(ratchet, b"aether group-key v2")?;
         Ok((epoch, message.to_bytes()))
     }
 
@@ -779,15 +780,13 @@ impl MessagingSession {
     ) -> Result<()> {
         let message =
             RatchetMessage::from_bytes(ratchet_bytes).map_err(crate::MessagingError::Crypto)?;
-        let mut aad = b"aether group-key v1".to_vec();
-        aad.extend_from_slice(group_id.as_bytes());
         let mut ratchets = self.ratchets.lock().map_err(|e| lock_error(&e))?;
         let Some(ratchet) = ratchets.get_mut(sender_id) else {
             return Err(crate::MessagingError::Invalid(format!(
                 "no ratchet session established for peer {sender_id}; cannot receive their group key"
             )));
         };
-        let key = GroupSession::receive_distributed_key(&message, ratchet, &aad)?;
+        let key = GroupSession::receive_distributed_key(&message, ratchet, b"aether group-key v2")?;
         drop(ratchets);
         let mut group = GroupSession::new(
             group_id,
@@ -800,6 +799,134 @@ impl MessagingSession {
             .map_err(|e| lock_error(&e))?
             .insert(group_id, group);
         Ok(())
+    }
+
+    /// Ratchet-encrypt arbitrary bytes for a peer (sealed-sender
+    /// frame wrapping: media headers/chunks, so file name,
+    /// conversation id, hash and content never travel in
+    /// plaintext JSON).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no session exists for the peer.
+    pub fn encrypt_bytes_for_peer(&self, peer_id: &str, plaintext: &[u8]) -> Result<Vec<u8>> {
+        self.encrypt_for_peer(peer_id, plaintext)
+    }
+
+    /// Decrypt bytes from [`Self::encrypt_bytes_for_peer`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no session exists or decryption fails.
+    pub fn decrypt_bytes_for_peer(&self, peer_id: &str, bytes: &[u8]) -> Result<Vec<u8>> {
+        self.decrypt_for_peer(peer_id, bytes)
+    }
+
+    /// Seal group metadata (group id, title, members, roles,
+    /// sender) under the current group key. The wire frame then
+    /// carries no plaintext group/sender/member metadata at all.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the group is unknown.
+    pub fn seal_group_metadata(&self, group_id: Uuid, plaintext: &[u8]) -> Result<(u32, Vec<u8>)> {
+        let groups = self.groups.lock().map_err(|e| lock_error(&e))?;
+        let Some(group) = groups.get(&group_id) else {
+            return Err(crate::MessagingError::Invalid(format!(
+                "unknown group {group_id}"
+            )));
+        };
+        let ciphertext = group.encrypt_message(plaintext, b"aether group metadata v2")?;
+        Ok((group.epoch, ciphertext))
+    }
+
+    /// Open a sealed group-key frame: ratchet-decrypt the group
+    /// key, then decrypt the metadata under it. Nothing is
+    /// installed yet — the caller validates the metadata (sender
+    /// must match the transport peer) and then calls
+    /// [`Self::install_group_key`]. Returns `(group_key,
+    /// metadata_plaintext)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the sender has no session or either
+    /// decryption fails.
+    pub fn open_group_key_frame(
+        &self,
+        sender_id: &str,
+        ratchet_bytes: &[u8],
+        metadata_ciphertext: &[u8],
+    ) -> Result<([u8; 32], Vec<u8>)> {
+        let message =
+            RatchetMessage::from_bytes(ratchet_bytes).map_err(crate::MessagingError::Crypto)?;
+        let key = {
+            let mut ratchets = self.ratchets.lock().map_err(|e| lock_error(&e))?;
+            let Some(ratchet) = ratchets.get_mut(sender_id) else {
+                return Err(crate::MessagingError::Invalid(format!(
+                    "no ratchet session established for peer {sender_id}; cannot receive their group key"
+                )));
+            };
+            GroupSession::receive_distributed_key(&message, ratchet, b"aether group-key v2")?
+        };
+        let metadata =
+            aether_crypto::aead::decrypt(&key, metadata_ciphertext, b"aether group metadata v2")
+                .map_err(crate::MessagingError::Crypto)?;
+        Ok((key, metadata))
+    }
+
+    /// Install a group key opened by [`Self::open_group_key_frame`]
+    /// after the caller validated its sealed metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the group table lock is poisoned.
+    pub fn install_group_key(
+        &self,
+        group_id: Uuid,
+        epoch: u32,
+        sender_id: &str,
+        key: [u8; 32],
+    ) -> Result<()> {
+        let mut group = GroupSession::new(
+            group_id,
+            vec![self.local_peer_id.clone(), sender_id.to_string()],
+        );
+        group.epoch = epoch;
+        group.group_key = key;
+        self.groups
+            .lock()
+            .map_err(|e| lock_error(&e))?
+            .insert(group_id, group);
+        Ok(())
+    }
+
+    /// Decrypt a group message without knowing its group in
+    /// advance (sealed sender: the wire frame carries no group
+    /// id or sender). Tries every known group at `epoch`; the
+    /// AEAD tag identifies the right one. Returns `(group_id,
+    /// plaintext)`; the plaintext itself names the sender, which
+    /// the caller must check against the transport peer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no known group decrypts it.
+    pub fn decrypt_group_message_any(
+        &self,
+        epoch: u32,
+        ciphertext: &[u8],
+    ) -> Result<(Uuid, Vec<u8>)> {
+        let groups = self.groups.lock().map_err(|e| lock_error(&e))?;
+        for group in groups.values() {
+            if group.epoch != epoch {
+                continue;
+            }
+            if let Ok(plaintext) = group.decrypt_message(ciphertext, group.group_id.as_bytes()) {
+                return Ok((group.group_id, plaintext));
+            }
+        }
+        Err(crate::MessagingError::Invalid(
+            "group message does not decrypt under any known group at this epoch".into(),
+        ))
     }
 
     /// Add a member to a group and rotate the key, so the new

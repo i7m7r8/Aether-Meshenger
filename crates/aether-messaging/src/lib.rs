@@ -62,6 +62,7 @@ pub mod transfer;
 pub mod types;
 pub mod typing;
 pub mod username;
+pub mod username_dht;
 
 pub use aether_crypto::noise::{
     EstablishedSession, InitiatorSessionHandshake, SESSION_PROLOGUE, SessionHandshakeMessage1,
@@ -156,6 +157,11 @@ pub use typing::{
 pub use username::{
     USERNAME_LINK_PREFIX, USERNAME_MAX_LEN, USERNAME_MIN_LEN, Username, UsernameError,
     UsernameLink, UsernamePrivacy, is_username_link, parse_username_link, username_link,
+};
+pub use username_dht::{
+    USERNAME_CLAIM_TTL_MILLIS, USERNAME_CLAIM_VERSION, UsernameClaim, UsernameDhtError,
+    UsernameLookup, lookup_username, lookup_username_candidates, publish_username_claim,
+    username_infohash,
 };
 
 /// Errors returned by this crate.

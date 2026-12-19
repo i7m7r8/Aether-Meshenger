@@ -19,6 +19,8 @@ rand = { workspace = true }
 # Concurrent per-epoch DHT lookups in `prekey_dht`.
 futures = "0.3"
 x25519-dalek = { workspace = true }
+blake3 = { workspace = true }
+ed25519-dalek = { workspace = true }
 
 [lints]
 workspace = true

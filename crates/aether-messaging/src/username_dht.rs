@@ -1,0 +1,424 @@
+//! Everyone-mode username DHT publish/lookup lifecycle.
+//!
+//! A bare username (`imran.42`) can only resolve serverlessly if
+//! something discoverable *from the username alone* points at the
+//! owner. That is a BEP 44 mutable record in a slot whose signing
+//! key is derived deterministically from the username, plus a
+//! BEP 5 `announce_peer` under a username infohash so the owner
+//! is dialable while online.
+//!
+//! Honest limits, stated plainly:
+//! - The slot key is public knowledge (derived from the name), so
+//!   **anyone can overwrite the slot** — there is no server to
+//!   enforce uniqueness, and squatting/overwrite races are
+//!   inherent. The claim inside is signed by the owner's endpoint
+//!   Ed25519 key and carries the identity fingerprint, so a
+//!   resolved claim is self-consistent, but it is *not* proof the
+//!   claimer is who you meant. Callers must keep the contact
+//!   unverified and surface the safety number for checking,
+//!   exactly as with a first invite.
+//! - Publishing reveals the endpoint id, fingerprint and
+//!   announcing IP:port to anyone who knows (or guesses) the
+//!   exact username. That is what `Everyone` means; the other
+//!   privacy modes never publish (see [`crate::username`]).
+//! - Records expire: claims carry an expiry, the lifecycle
+//!   republishes on the announce cadence, and leaving `Everyone`
+//!   (or deleting/changing the username) publishes an expired
+//!   tombstone so the slot stops resolving to us. DHT nodes may
+//!   still serve a stale copy until it churns out.
+
+use std::time::Duration;
+
+use aether_p2p::{RecordLookup, RecordReceipt, RendezvousDht, RendezvousLookup};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+
+use crate::username::Username;
+
+/// Claim wire version.
+pub const USERNAME_CLAIM_VERSION: u8 = 1;
+/// How long a published claim stays valid without republication.
+pub const USERNAME_CLAIM_TTL_MILLIS: u64 = 24 * 60 * 60 * 1000;
+/// Future-issued claims beyond this skew are rejected.
+pub const USERNAME_CLAIM_MAX_SKEW_MILLIS: u64 = 5 * 60 * 1000;
+
+const CLAIM_MAGIC: &[u8; 6] = b"AEUN01";
+const SLOT_CONTEXT: &str = "aether username slot v1";
+const INFOHASH_CONTEXT: &str = "aether username announce v1";
+
+/// Errors from username DHT operations.
+#[derive(Debug, thiserror::Error)]
+pub enum UsernameDhtError {
+    /// Claim bytes/fields failed validation.
+    #[error("invalid username claim: {0}")]
+    Invalid(String),
+    /// The DHT operation itself failed.
+    #[error("username DHT failed: {0}")]
+    Transport(String),
+}
+
+/// Result type for this module.
+pub type Result<T> = std::result::Result<T, UsernameDhtError>;
+
+fn invalid(message: impl Into<String>) -> UsernameDhtError {
+    UsernameDhtError::Invalid(message.into())
+}
+
+impl From<aether_p2p::P2pError> for UsernameDhtError {
+    fn from(error: aether_p2p::P2pError) -> Self {
+        Self::Transport(error.to_string())
+    }
+}
+
+/// BEP 5 infohash the owner announces under in `Everyone` mode;
+/// anyone who knows the exact username derives the same value.
+#[must_use]
+pub fn username_infohash(username: &Username) -> [u8; 20] {
+    let hash = blake3::derive_key(INFOHASH_CONTEXT, username.to_string().as_bytes());
+    let mut infohash = [0u8; 20];
+    infohash.copy_from_slice(&hash[..20]);
+    infohash
+}
+
+/// Deterministic BEP 44 slot key for a username. Public by
+/// construction — see the module docs on squatting.
+fn slot_signing_key(username: &Username) -> SigningKey {
+    let seed = blake3::derive_key(SLOT_CONTEXT, username.to_string().as_bytes());
+    SigningKey::from_bytes(&seed)
+}
+
+/// A signed Everyone-mode username claim: who the username
+/// currently points at. Self-consistent (endpoint-signed), never
+/// proof of intended identity — safety-number check still owed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsernameClaim {
+    /// The claimed username.
+    pub username: Username,
+    /// Identity fingerprint (64 hex chars) of the claimer.
+    pub fingerprint: String,
+    /// Endpoint id (Ed25519 public key) that signed the claim
+    /// and that contacts dial.
+    pub endpoint_id: [u8; 32],
+    /// When the claim was issued (Unix millis).
+    pub issued_at_millis: u64,
+    /// When the claim stops being valid (Unix millis). A
+    /// tombstone sets this at/before issuance.
+    pub expires_at_millis: u64,
+}
+
+impl UsernameClaim {
+    /// Build and sign a claim with the endpoint secret seed.
+    /// `endpoint_id` is derived from the seed, so a claim can
+    /// never name an endpoint it was not signed by.
+    #[must_use]
+    pub fn new(
+        username: Username,
+        fingerprint: String,
+        endpoint_secret: &[u8; 32],
+        now_millis: u64,
+    ) -> Self {
+        Self {
+            username,
+            fingerprint,
+            endpoint_id: SigningKey::from_bytes(endpoint_secret)
+                .verifying_key()
+                .to_bytes(),
+            issued_at_millis: now_millis,
+            expires_at_millis: now_millis.saturating_add(USERNAME_CLAIM_TTL_MILLIS),
+        }
+    }
+
+    /// An already-expired claim: publishing this withdraws the
+    /// username (privacy change, rename, delete).
+    #[must_use]
+    pub fn tombstone(
+        username: Username,
+        fingerprint: String,
+        endpoint_secret: &[u8; 32],
+        now_millis: u64,
+    ) -> Self {
+        let mut claim = Self::new(username, fingerprint, endpoint_secret, now_millis);
+        claim.expires_at_millis = now_millis;
+        claim
+    }
+
+    /// Whether the claim is live at `now_millis`.
+    #[must_use]
+    pub fn is_live(&self, now_millis: u64) -> bool {
+        self.expires_at_millis > now_millis
+            && self.issued_at_millis <= now_millis.saturating_add(USERNAME_CLAIM_MAX_SKEW_MILLIS)
+    }
+
+    fn signing_bytes(&self) -> Vec<u8> {
+        let name = self.username.to_string();
+        let mut out = Vec::with_capacity(6 + 1 + 1 + name.len() + 32 + 32 + 16);
+        out.extend_from_slice(CLAIM_MAGIC);
+        out.push(USERNAME_CLAIM_VERSION);
+        #[allow(clippy::cast_possible_truncation)]
+        out.push(name.len() as u8);
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&decode_fingerprint(&self.fingerprint).unwrap_or([0u8; 32]));
+        out.extend_from_slice(&self.endpoint_id);
+        out.extend_from_slice(&self.issued_at_millis.to_be_bytes());
+        out.extend_from_slice(&self.expires_at_millis.to_be_bytes());
+        out
+    }
+
+    /// Encode + endpoint-sign for the BEP 44 slot value
+    /// (well under the 1000-byte cap).
+    ///
+    /// # Errors
+    /// When the fingerprint is not 64 hex chars, or the secret
+    /// does not match `endpoint_id`.
+    pub fn encode_signed(&self, endpoint_secret: &[u8; 32]) -> Result<Vec<u8>> {
+        decode_fingerprint(&self.fingerprint)?;
+        let signing = SigningKey::from_bytes(endpoint_secret);
+        if signing.verifying_key().to_bytes() != self.endpoint_id {
+            return Err(invalid("endpoint secret does not match claim endpoint"));
+        }
+        let mut out = self.signing_bytes();
+        let signature = signing.sign(&out).to_bytes();
+        out.extend_from_slice(&signature);
+        Ok(out)
+    }
+
+    /// Decode and verify a slot value for `expected` username:
+    /// magic/version, username match, fingerprint shape, and the
+    /// endpoint signature over the claim. Expiry is *not*
+    /// rejected here — a tombstone is a valid decode; callers
+    /// check [`Self::is_live`].
+    ///
+    /// # Errors
+    /// On any malformed, mismatched or forged claim.
+    pub fn decode_verified(bytes: &[u8], expected: &Username) -> Result<Self> {
+        let fixed_tail = 32 + 32 + 8 + 8 + 64;
+        if bytes.len() < 8 + fixed_tail || &bytes[..6] != CLAIM_MAGIC {
+            return Err(invalid("bad magic or truncated claim"));
+        }
+        if bytes[6] != USERNAME_CLAIM_VERSION {
+            return Err(invalid("unsupported claim version"));
+        }
+        let name_len = usize::from(bytes[7]);
+        if bytes.len() != 8 + name_len + fixed_tail {
+            return Err(invalid("claim length mismatch"));
+        }
+        let name = std::str::from_utf8(&bytes[8..8 + name_len])
+            .map_err(|_| invalid("username is not UTF-8"))?;
+        let username = Username::parse(name).map_err(|e| invalid(e.message()))?;
+        if &username != expected {
+            return Err(invalid("claim is for a different username"));
+        }
+        let mut offset = 8 + name_len;
+        let fingerprint = hex_encode(&bytes[offset..offset + 32]);
+        offset += 32;
+        let mut endpoint_id = [0u8; 32];
+        endpoint_id.copy_from_slice(&bytes[offset..offset + 32]);
+        offset += 32;
+        let issued_at_millis = u64::from_be_bytes(
+            bytes[offset..offset + 8]
+                .try_into()
+                .map_err(|_| invalid("issued timestamp truncated"))?,
+        );
+        offset += 8;
+        let expires_at_millis = u64::from_be_bytes(
+            bytes[offset..offset + 8]
+                .try_into()
+                .map_err(|_| invalid("expiry timestamp truncated"))?,
+        );
+        offset += 8;
+        let signature = Signature::from_slice(&bytes[offset..offset + 64])
+            .map_err(|_| invalid("bad signature encoding"))?;
+        let verifying =
+            VerifyingKey::from_bytes(&endpoint_id).map_err(|_| invalid("bad endpoint key"))?;
+        verifying
+            .verify(&bytes[..offset], &signature)
+            .map_err(|_| invalid("claim signature does not verify"))?;
+        Ok(Self {
+            username,
+            fingerprint,
+            endpoint_id,
+            issued_at_millis,
+            expires_at_millis,
+        })
+    }
+}
+
+fn decode_fingerprint(fingerprint_hex: &str) -> Result<[u8; 32]> {
+    if fingerprint_hex.len() != 64 {
+        return Err(invalid("fingerprint must be 64 hex characters"));
+    }
+    let mut out = [0u8; 32];
+    for (i, pair) in fingerprint_hex.as_bytes().chunks(2).enumerate() {
+        let text = std::str::from_utf8(pair).map_err(|_| invalid("fingerprint is not hex"))?;
+        out[i] = u8::from_str_radix(text, 16).map_err(|_| invalid("fingerprint is not hex"))?;
+    }
+    Ok(out)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Publish (or refresh) the Everyone-mode claim: BEP 44 slot
+/// record (seq = issue millis, so a newer claim/tombstone wins)
+/// plus a BEP 5 announce of the dialable endpoint port.
+/// `stored_at == 0` on the receipt means it reached nobody and
+/// must be retried, not reported as published.
+///
+/// # Errors
+/// On claim encoding or DHT transport failure. The announce is
+/// best-effort after a stored record: its failure is reported
+/// only when the record also stored nowhere.
+pub async fn publish_username_claim(
+    dht: &RendezvousDht,
+    claim: &UsernameClaim,
+    endpoint_secret: &[u8; 32],
+    port: u16,
+) -> Result<RecordReceipt> {
+    let value = claim.encode_signed(endpoint_secret)?;
+    let slot = slot_signing_key(&claim.username);
+    let seq = i64::try_from(claim.issued_at_millis).unwrap_or(i64::MAX);
+    let receipt = dht
+        .publish_record(&slot.to_bytes(), None, &value, seq)
+        .await?;
+    if claim.is_live(claim.issued_at_millis) {
+        // Announce only for live claims; a tombstone must not
+        // keep advertising a dialable endpoint for the name.
+        match dht
+            .announce(username_infohash(&claim.username), Some(port))
+            .await
+        {
+            Ok(()) => {}
+            Err(e) if receipt.stored_at == 0 => return Err(e.into()),
+            Err(_) => {}
+        }
+    }
+    Ok(receipt)
+}
+
+/// Outcome of resolving a bare username.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UsernameLookup {
+    /// A live, verified claim. Still unverified as to *intent*:
+    /// keep the contact unverified, safety-number check owed.
+    Found(Box<UsernameClaim>),
+    /// The slot answered with a tombstone/expired claim, or no
+    /// record: the username does not currently resolve.
+    NotFound,
+    /// The slot answered with bytes that fail verification
+    /// (forged/corrupt/squatter garbage) — distinct from absent.
+    Invalid,
+    /// No answer in time; says nothing about existence.
+    TimedOut,
+}
+
+/// Resolve a bare username through its DHT slot.
+pub async fn lookup_username(
+    dht: &RendezvousDht,
+    username: &Username,
+    now_millis: u64,
+    timeout: Duration,
+) -> UsernameLookup {
+    let slot_public = slot_signing_key(username).verifying_key().to_bytes();
+    match dht.lookup_record(&slot_public, None, timeout).await {
+        RecordLookup::Found(record) => {
+            match UsernameClaim::decode_verified(&record.value, username) {
+                Ok(claim) if claim.is_live(now_millis) => UsernameLookup::Found(Box::new(claim)),
+                Ok(_) => UsernameLookup::NotFound,
+                Err(_) => UsernameLookup::Invalid,
+            }
+        }
+        RecordLookup::NotFound => UsernameLookup::NotFound,
+        RecordLookup::TimedOut => UsernameLookup::TimedOut,
+    }
+}
+
+/// Dialable candidates announcing under the username (owner
+/// online now). Unauthenticated; the claim + handshake decide.
+pub async fn lookup_username_candidates(
+    dht: &RendezvousDht,
+    username: &Username,
+    timeout: Duration,
+) -> RendezvousLookup {
+    dht.lookup_peers(username_infohash(username), timeout).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn claim(now: u64) -> (UsernameClaim, [u8; 32]) {
+        let secret = [7u8; 32];
+        (
+            UsernameClaim::new(
+                Username::parse("imran.42").unwrap(),
+                "ab".repeat(32),
+                &secret,
+                now,
+            ),
+            secret,
+        )
+    }
+
+    #[test]
+    fn claim_round_trips_and_verifies() {
+        let (claim, secret) = claim(1_800_000_000_000);
+        let bytes = claim.encode_signed(&secret).unwrap();
+        assert!(bytes.len() <= 1000, "BEP44 value cap");
+        let decoded =
+            UsernameClaim::decode_verified(&bytes, &Username::parse("imran.42").unwrap()).unwrap();
+        assert_eq!(decoded, claim);
+        assert!(decoded.is_live(1_800_000_000_000));
+    }
+
+    #[test]
+    fn forged_or_mismatched_claim_rejected() {
+        let (claim, secret) = claim(1_800_000_000_000);
+        let bytes = claim.encode_signed(&secret).unwrap();
+        // Different username slot.
+        assert!(
+            UsernameClaim::decode_verified(&bytes, &Username::parse("imran.43").unwrap()).is_err()
+        );
+        // Tampered fingerprint byte breaks the signature.
+        let mut tampered = bytes.clone();
+        tampered[20] ^= 1;
+        assert!(
+            UsernameClaim::decode_verified(&tampered, &Username::parse("imran.42").unwrap())
+                .is_err()
+        );
+        // Wrong secret cannot sign for this endpoint.
+        assert!(claim.encode_signed(&[9u8; 32]).is_err());
+        // Bad fingerprint shape refused at encode.
+        let mut bad = claim.clone();
+        bad.fingerprint = "xyz".to_string();
+        assert!(bad.encode_signed(&secret).is_err());
+    }
+
+    #[test]
+    fn tombstone_decodes_but_is_not_live() {
+        let secret = [7u8; 32];
+        let now = 1_800_000_000_000;
+        let tombstone = UsernameClaim::tombstone(
+            Username::parse("imran.42").unwrap(),
+            "ab".repeat(32),
+            &secret,
+            now,
+        );
+        let bytes = tombstone.encode_signed(&secret).unwrap();
+        let decoded =
+            UsernameClaim::decode_verified(&bytes, &Username::parse("imran.42").unwrap()).unwrap();
+        assert!(!decoded.is_live(now));
+        assert!(!decoded.is_live(now + 60_000));
+    }
+
+    #[test]
+    fn slot_and_infohash_are_username_bound() {
+        let a = Username::parse("imran.42").unwrap();
+        let b = Username::parse("imran.43").unwrap();
+        assert_eq!(username_infohash(&a), username_infohash(&a));
+        assert_ne!(username_infohash(&a), username_infohash(&b));
+        assert_ne!(
+            slot_signing_key(&a).verifying_key(),
+            slot_signing_key(&b).verifying_key()
+        );
+    }
+}

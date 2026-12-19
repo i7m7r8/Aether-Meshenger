@@ -16,17 +16,17 @@
 //! `encrypt_envelope` / `decrypt_envelope` take the key explicitly so
 //! the ratchet session management in `session.rs` stays testable.
 //!
-//! Wire format of `encrypt_envelope` output:
+//! Wire format of `encrypt_envelope` output (sealed sender, v2):
 //! ```text
-//! conversation_id (16 bytes) || sender_len u32 BE || sender bytes
-//!     || AEAD ciphertext (nonce || ciphertext || tag)
+//! "AESE02" (6 bytes) || AEAD ciphertext (nonce || ciphertext || tag)
 //! ```
-//! The conversation id and sender travel as a plaintext header so a
-//! relay (or a receiver that has not decrypted yet) can route and
-//! demultiplex without the key. The same header is bound into the
-//! AEAD as associated data, so a header that does not match the
-//! encrypted body fails authentication:
-//! `AAD = b"aether envelope v1" || conversation_id || sender`.
+//! Neither the sender nor the conversation id travels in
+//! plaintext: both live only inside the encrypted body, so a
+//! relay, a store-and-forward carrier, or a network observer
+//! learns nothing about who sent the envelope or which
+//! conversation it belongs to. Routing uses the transport peer
+//! (direct) or the sealed custody tag (offline), never a
+//! plaintext header. `AAD = b"aether envelope v2"`.
 
 use aether_crypto::aead::{decrypt, encrypt};
 use serde::{Deserialize, Serialize};
@@ -36,7 +36,9 @@ use crate::types::{Message, Receipt, TypingIndicator};
 use crate::{MessagingError, Result};
 
 /// Fixed AAD prefix for envelopes.
-const ENVELOPE_AAD_PREFIX: &[u8] = b"aether envelope v1";
+const ENVELOPE_AAD_PREFIX: &[u8] = b"aether envelope v2";
+/// Magic prefix of a sealed-sender (v2) envelope.
+pub const SEALED_ENVELOPE_MAGIC: &[u8; 6] = b"AESE02";
 
 /// Build the AAD for an envelope: the fixed prefix, then the
 /// conversation id bytes, then the sender bytes.
@@ -479,68 +481,38 @@ impl Envelope {
 
 /// Encrypt an envelope with a 32-byte session key.
 ///
-/// The output starts with the plaintext conversation header
-/// (conversation id + sender), followed by the AEAD ciphertext.
-/// The AAD is `b"aether envelope v1" || conversation_id || sender`,
-/// so the header is authenticated: changing it breaks decryption.
+/// Sealed sender: the output is only the v2 magic plus AEAD
+/// ciphertext. Sender and conversation id are inside the
+/// encrypted body, never in a plaintext header.
 ///
 /// # Errors
 ///
 /// Returns an error if the operation fails.
 pub fn encrypt_envelope(session_key: &[u8; 32], envelope: &Envelope) -> Result<Vec<u8>> {
     let json = serde_json::to_vec(envelope)?;
-    let aad = envelope_aad(envelope.conversation_id, &envelope.sender);
-    let ciphertext = encrypt(session_key, &json, &aad).map_err(MessagingError::Crypto)?;
-    let sender_bytes = envelope.sender.as_bytes();
-    let mut out = Vec::with_capacity(20 + sender_bytes.len() + ciphertext.len());
-    out.extend_from_slice(envelope.conversation_id.as_bytes());
-    out.extend_from_slice(
-        &u32::try_from(sender_bytes.len())
-            .map_err(|_| MessagingError::Invalid("sender id too long".into()))?
-            .to_be_bytes(),
-    );
-    out.extend_from_slice(sender_bytes);
+    let ciphertext =
+        encrypt(session_key, &json, ENVELOPE_AAD_PREFIX).map_err(MessagingError::Crypto)?;
+    let mut out = Vec::with_capacity(SEALED_ENVELOPE_MAGIC.len() + ciphertext.len());
+    out.extend_from_slice(SEALED_ENVELOPE_MAGIC);
     out.extend_from_slice(&ciphertext);
     Ok(out)
 }
 
-/// Decrypt an envelope with a 32-byte session key.
-///
-/// The plaintext header is read first and used as AAD; the decrypted
-/// body must agree with the header, or decryption fails.
+/// Decrypt a sealed-sender (v2) envelope with a 32-byte session
+/// key. Legacy v1 plaintext-header envelopes are rejected: the
+/// header leaked sender + conversation to every relay/carrier.
 ///
 /// # Errors
 ///
 /// Returns an error if the operation fails.
 pub fn decrypt_envelope(session_key: &[u8; 32], ciphertext: &[u8]) -> Result<Envelope> {
-    if ciphertext.len() < 20 {
+    let Some(body) = ciphertext.strip_prefix(SEALED_ENVELOPE_MAGIC.as_slice()) else {
         return Err(MessagingError::Invalid(
-            "envelope too short for conversation header".into(),
+            "envelope is not sealed-sender v2 (plaintext header rejected)".into(),
         ));
-    }
-    let conversation_id = Uuid::from_slice(&ciphertext[..16])
-        .map_err(|e| MessagingError::Invalid(format!("bad conversation id in header: {e}")))?;
-    let sender_len = u32::from_be_bytes(
-        ciphertext[16..20]
-            .try_into()
-            .map_err(|_| MessagingError::Invalid("bad sender length in header".into()))?,
-    ) as usize;
-    if ciphertext.len() < 20 + sender_len {
-        return Err(MessagingError::Invalid(
-            "envelope too short for sender in header".into(),
-        ));
-    }
-    let sender = std::str::from_utf8(&ciphertext[20..20 + sender_len])
-        .map_err(|e| MessagingError::Invalid(format!("bad sender in header: {e}")))?;
-    let aad = envelope_aad(conversation_id, sender);
-    let json = decrypt(session_key, &ciphertext[20 + sender_len..], &aad)
-        .map_err(MessagingError::Crypto)?;
+    };
+    let json = decrypt(session_key, body, ENVELOPE_AAD_PREFIX).map_err(MessagingError::Crypto)?;
     let envelope: Envelope = serde_json::from_slice(&json)?;
-    if envelope.conversation_id != conversation_id || envelope.sender != sender {
-        return Err(MessagingError::Invalid(
-            "envelope body does not match its plaintext header".into(),
-        ));
-    }
     Ok(envelope)
 }
 
@@ -575,8 +547,13 @@ mod tests {
         let ct = encrypt_envelope(&key, &envelope).unwrap();
         let back = decrypt_envelope(&key, &ct).unwrap();
         assert_eq!(back.message.unwrap(), envelope.message.unwrap());
-        // The plaintext header carries the conversation id and sender.
-        assert_eq!(&ct[..16], envelope.conversation_id.as_bytes());
+        // Sealed sender: no sender / conversation id in plaintext.
+        assert!(ct.starts_with(SEALED_ENVELOPE_MAGIC));
+        assert!(!ct.windows(6).any(|w| w == b"peer-a"));
+        assert!(
+            !ct.windows(16)
+                .any(|w| w == envelope.conversation_id.as_bytes())
+        );
         assert_eq!(
             envelope_aad(envelope.conversation_id, &envelope.sender).len(),
             18 + 16 + 6
@@ -587,13 +564,16 @@ mod tests {
     fn envelope_header_tamper_fails() {
         let key = [9u8; 32];
         let envelope = test_envelope();
+        // Legacy v1 plaintext-header form is rejected outright.
+        let mut legacy = envelope.conversation_id.as_bytes().to_vec();
+        legacy.extend_from_slice(&6u32.to_be_bytes());
+        legacy.extend_from_slice(b"peer-a");
+        legacy.extend_from_slice(&encrypt_envelope(&key, &envelope).unwrap());
+        assert!(decrypt_envelope(&key, &legacy).is_err());
+        // Flip a ciphertext byte: AEAD fails.
         let mut ct = encrypt_envelope(&key, &envelope).unwrap();
-        // Flip a byte in the conversation id header: AAD no longer matches.
-        ct[0] ^= 1;
-        assert!(decrypt_envelope(&key, &ct).is_err());
-        // Flip a byte in the sender header: same result.
-        let mut ct = encrypt_envelope(&key, &envelope).unwrap();
-        ct[20] ^= 1;
+        let last = ct.len() - 1;
+        ct[last] ^= 1;
         assert!(decrypt_envelope(&key, &ct).is_err());
         // A wrong key fails as well.
         assert!(decrypt_envelope(&[8u8; 32], &encrypt_envelope(&key, &envelope).unwrap()).is_err());
