@@ -103,12 +103,12 @@ pub const DISAPPEARING_TIMER_PRESETS_SECS: &[u64] = &[5, 60, 3_600, 86_400, 604_
 /// Returns an error for an unknown conversation id or a timer
 /// of 0 (use `None` to disable).
 pub fn set_timer(store: &Store, conversation_id: &str, timer_secs: Option<u64>) -> Result<()> {
-    if let Some(secs) = timer_secs {
-        if secs == 0 {
-            return Err(MessagingError::Invalid(
-                "disappearing timer must be positive (use None to disable)".to_string(),
-            ));
-        }
+    if let Some(secs) = timer_secs
+        && secs == 0
+    {
+        return Err(MessagingError::Invalid(
+            "disappearing timer must be positive (use None to disable)".to_string(),
+        ));
     }
     let Some(mut conversation) = store.get_conversation(conversation_id)? else {
         return Err(MessagingError::Invalid(format!(

@@ -217,53 +217,44 @@ impl ChatOrganizationBook {
     pub fn merge(&mut self, remote: &Self) -> bool {
         let mut changed = false;
         for folder in &remote.folders {
-            match self
+            if let Some(local) = self
                 .folders
                 .iter_mut()
                 .find(|local| local.name.eq_ignore_ascii_case(&folder.name))
             {
-                Some(local) => {
-                    if wins(folder.updated_millis, folder, local.updated_millis, local) {
-                        *local = folder.clone();
-                        changed = true;
-                    }
-                }
-                None => {
-                    self.folders.push(folder.clone());
+                if wins(folder.updated_millis, folder, local.updated_millis, local) {
+                    *local = folder.clone();
                     changed = true;
                 }
+            } else {
+                self.folders.push(folder.clone());
+                changed = true;
             }
         }
         for mute in &remote.mutes {
-            match self.mutes.iter_mut().find(|local| local.key == mute.key) {
-                Some(local) => {
-                    if wins(mute.updated_millis, mute, local.updated_millis, local) {
-                        *local = mute.clone();
-                        changed = true;
-                    }
-                }
-                None => {
-                    self.mutes.push(mute.clone());
+            if let Some(local) = self.mutes.iter_mut().find(|local| local.key == mute.key) {
+                if wins(mute.updated_millis, mute, local.updated_millis, local) {
+                    *local = mute.clone();
                     changed = true;
                 }
+            } else {
+                self.mutes.push(mute.clone());
+                changed = true;
             }
         }
         for archive in &remote.archives {
-            match self
+            if let Some(local) = self
                 .archives
                 .iter_mut()
                 .find(|local| local.key == archive.key)
             {
-                Some(local) => {
-                    if wins(archive.updated_millis, archive, local.updated_millis, local) {
-                        *local = archive.clone();
-                        changed = true;
-                    }
-                }
-                None => {
-                    self.archives.push(archive.clone());
+                if wins(archive.updated_millis, archive, local.updated_millis, local) {
+                    *local = archive.clone();
                     changed = true;
                 }
+            } else {
+                self.archives.push(archive.clone());
+                changed = true;
             }
         }
         changed

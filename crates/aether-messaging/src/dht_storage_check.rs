@@ -497,18 +497,17 @@ pub async fn ensure_seeded(
             // or replacement that landed since the caller's
             // own guard must not be seeded over. Only the
             // manifest slot is read, never the payload.
-            match slot_outcome(dht, secret, sender, outbox, now_millis).await {
-                VerifyOutcome::Blocked => {
-                    health.missing_chunks = 0;
-                    health.last_checked_millis = Some(now_millis);
-                    Ok(StorageAction::Wait {
-                        until_millis: outbox.expires_millis,
-                    })
-                }
-                _ => {
-                    reseed(dht, secret, sender, outbox, seed, health, now_millis).await?;
-                    Ok(StorageAction::ReseedNow)
-                }
+            if let VerifyOutcome::Blocked =
+                slot_outcome(dht, secret, sender, outbox, now_millis).await
+            {
+                health.missing_chunks = 0;
+                health.last_checked_millis = Some(now_millis);
+                Ok(StorageAction::Wait {
+                    until_millis: outbox.expires_millis,
+                })
+            } else {
+                reseed(dht, secret, sender, outbox, seed, health, now_millis).await?;
+                Ok(StorageAction::ReseedNow)
             }
         }
     }

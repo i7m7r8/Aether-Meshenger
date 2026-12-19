@@ -168,7 +168,7 @@ impl CapabilityFrame {
         capabilities.dedup();
         Self {
             protocol: CAPABILITY_PROTOCOL,
-            app_version: app_version.to_string(),
+            app_version: app_version.clone(),
             capabilities,
             sent_at_millis,
         }

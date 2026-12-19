@@ -233,9 +233,9 @@ impl SosKind {
 /// position (no fix = no location).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SosLocation {
-    /// Latitude × 10^7, -900_000_000..=900_000_000.
+    /// Latitude × 10^7, -`900_000_000..=900_000_000`.
     pub lat_e7: i32,
-    /// Longitude × 10^7, -1_800_000_000..=1_800_000_000.
+    /// Longitude × 10^7, -`1_800_000_000..=1_800_000_000`.
     pub lon_e7: i32,
     /// Measured horizontal accuracy, metres.
     pub accuracy_meters: u32,
@@ -248,6 +248,7 @@ impl SosLocation {
     /// # Errors
     ///
     /// Returns an error for out-of-range / non-finite input.
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn from_fix(lat: f64, lon: f64, accuracy_meters: f64) -> Result<Self> {
         if !lat.is_finite() || !lon.is_finite() || !accuracy_meters.is_finite() {
             return Err(MessagingError::Invalid("sos location not finite".into()));
@@ -262,7 +263,7 @@ impl SosLocation {
                 "sos accuracy must be positive".into(),
             ));
         }
-        if accuracy_meters > SOS_MAX_ACCURACY_METERS as f64 {
+        if accuracy_meters > f64::from(SOS_MAX_ACCURACY_METERS) {
             // Same ceiling as live-location shares: beyond
             // this the reading is useless (and likely a bad
             // fix), so it is refused instead of broadcast as
@@ -1217,10 +1218,10 @@ pub enum SosAckRoute {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SosBook {
     records: BTreeMap<Uuid, SosRecord>,
-    /// alert_id → (origin key hex, cancel expiry millis):
+    /// `alert_id` → (origin key hex, cancel expiry millis):
     /// cancels that arrived before their alert.
     cancel_tombstones: BTreeMap<Uuid, (String, u64)>,
-    /// alert_id → newest location update that outran its
+    /// `alert_id` → newest location update that outran its
     /// alert over the mesh. Applied on the alert's arrival
     /// only when the signing key is the alert's origin key;
     /// a mismatched entry is discarded then, never shown.
@@ -1246,10 +1247,10 @@ impl SosBook {
         received_from: Option<&str>,
     ) -> SosDecision {
         self.prune(now_millis);
-        if let Some((key_hex, _)) = self.cancel_tombstones.get(&alert.alert_id) {
-            if *key_hex == alert.origin_signing_public_hex {
-                return SosDecision::AlreadyCancelled;
-            }
+        if let Some((key_hex, _)) = self.cancel_tombstones.get(&alert.alert_id)
+            && *key_hex == alert.origin_signing_public_hex
+        {
+            return SosDecision::AlreadyCancelled;
         }
         if self.records.contains_key(&alert.alert_id) {
             return SosDecision::Duplicate;

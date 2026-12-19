@@ -115,9 +115,8 @@ impl HistoryPost {
         (self.kind == "text" || self.kind == "reply" || self.kind == "poll")
             && !self.id.is_empty()
             && state.can_post(&self.sender_id)
-            && !self
-                .expires_at_millis
-                .is_some_and(|expiry| expiry <= now_millis)
+            && self
+                .expires_at_millis.is_none_or(|expiry| expiry > now_millis)
             // An edit dated before the post, or far in the
             // future, would poison merge order forever (every
             // later legitimate edit would compare older).
@@ -496,7 +495,7 @@ pub fn validate_batch(
         .filter(|post| post.sent_millis <= now_millis.saturating_add(HISTORY_CLOCK_SKEW_MILLIS))
         .cloned()
         .collect();
-    posts.sort_by(|a, b| a.cursor().cmp(&b.cursor()));
+    posts.sort_by_key(|a| a.cursor());
     let mut seen_ids = std::collections::BTreeSet::new();
     posts.retain(|post| seen_ids.insert(post.id.clone()));
     posts

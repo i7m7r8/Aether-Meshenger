@@ -656,10 +656,10 @@ impl Envelope {
             Some(poll_create.conversation_id)
         } else if let Some(poll_vote) = &self.poll_vote {
             Some(poll_vote.conversation_id)
-        } else if let Some(poll_close) = &self.poll_close {
-            Some(poll_close.conversation_id)
         } else {
-            None
+            self.poll_close
+                .as_ref()
+                .map(|poll_close| poll_close.conversation_id)
         };
         if let Some(inner) = inner
             && inner != self.conversation_id

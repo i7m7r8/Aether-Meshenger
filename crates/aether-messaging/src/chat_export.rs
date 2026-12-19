@@ -314,18 +314,18 @@ pub fn write_chat_export<W: Write>(
         if message.pinned {
             stats.bytes += write_line(writer, "    Pinned")?;
         }
-        if let Some(forwarded_from) = message.forwarded_from.as_deref().map(one_line) {
-            if !forwarded_from.is_empty() {
-                let original = message
-                    .forwarded_sent_millis
-                    .map_or_else(String::new, |millis| {
-                        format!(" at {}", utc_iso_millis(millis))
-                    });
-                stats.bytes += write_line(
-                    writer,
-                    &format!("    Forwarded from {forwarded_from}{original}"),
-                )?;
-            }
+        if let Some(forwarded_from) = message.forwarded_from.as_deref().map(one_line)
+            && !forwarded_from.is_empty()
+        {
+            let original = message
+                .forwarded_sent_millis
+                .map_or_else(String::new, |millis| {
+                    format!(" at {}", utc_iso_millis(millis))
+                });
+            stats.bytes += write_line(
+                writer,
+                &format!("    Forwarded from {forwarded_from}{original}"),
+            )?;
         }
         if let Some(edited) = message.edited_millis {
             stats.bytes += write_line(writer, &format!("    Edited: {}", utc_iso_millis(edited)))?;
@@ -479,7 +479,7 @@ const CRC32_TABLE: [u32; 256] = {
     let mut table = [0_u32; 256];
     let mut index = 0;
     while index < 256 {
-        let mut crc = index as u32;
+        let mut crc = u32::try_from(index).unwrap_or(u32::MAX);
         let mut bit = 0;
         while bit < 8 {
             crc = if crc & 1 != 0 {
@@ -569,7 +569,7 @@ impl<W: Write> ChatExportZipWriter<W> {
         header.extend_from_slice(&0_u32.to_le_bytes());
         header.extend_from_slice(&0xFFFF_FFFF_u32.to_le_bytes());
         header.extend_from_slice(&0xFFFF_FFFF_u32.to_le_bytes());
-        header.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        header.extend_from_slice(&u16::try_from(name.len()).unwrap_or(u16::MAX).to_le_bytes());
         header.extend_from_slice(&20_u16.to_le_bytes());
         header.extend_from_slice(name.as_bytes());
         header.extend_from_slice(&0x0001_u16.to_le_bytes());
@@ -640,12 +640,16 @@ impl<W: Write> ChatExportZipWriter<W> {
             let size_field = if zip64_size {
                 0xFFFF_FFFF
             } else {
-                entry.size as u32
+                u32::try_from(entry.size).unwrap_or(u32::MAX)
             };
             record.extend_from_slice(&size_field.to_le_bytes());
             record.extend_from_slice(&size_field.to_le_bytes());
-            record.extend_from_slice(&(entry.name.len() as u16).to_le_bytes());
-            record.extend_from_slice(&(extra_len as u16).to_le_bytes());
+            record.extend_from_slice(
+                &u16::try_from(entry.name.len())
+                    .unwrap_or(u16::MAX)
+                    .to_le_bytes(),
+            );
+            record.extend_from_slice(&u16::try_from(extra_len).unwrap_or(u16::MAX).to_le_bytes());
             record.extend_from_slice(&0_u16.to_le_bytes());
             record.extend_from_slice(&0_u16.to_le_bytes());
             record.extend_from_slice(&0_u16.to_le_bytes());
@@ -653,13 +657,17 @@ impl<W: Write> ChatExportZipWriter<W> {
             let offset_field = if zip64_offset {
                 0xFFFF_FFFF
             } else {
-                entry.offset as u32
+                u32::try_from(entry.offset).unwrap_or(u32::MAX)
             };
             record.extend_from_slice(&offset_field.to_le_bytes());
             record.extend_from_slice(entry.name.as_bytes());
             if extra_len > 0 {
                 record.extend_from_slice(&0x0001_u16.to_le_bytes());
-                record.extend_from_slice(&((extra_len - 4) as u16).to_le_bytes());
+                record.extend_from_slice(
+                    &u16::try_from(extra_len - 4)
+                        .unwrap_or(u16::MAX)
+                        .to_le_bytes(),
+                );
                 if zip64_size {
                     record.extend_from_slice(&entry.size.to_le_bytes());
                     record.extend_from_slice(&entry.size.to_le_bytes());
@@ -699,19 +707,23 @@ impl<W: Write> ChatExportZipWriter<W> {
         end.extend_from_slice(&0x0605_4B50_u32.to_le_bytes());
         end.extend_from_slice(&0_u16.to_le_bytes());
         end.extend_from_slice(&0_u16.to_le_bytes());
-        let count_field = if needs_zip64 { 0xFFFF } else { count as u16 };
+        let count_field = if needs_zip64 {
+            0xFFFF
+        } else {
+            u16::try_from(count).unwrap_or(u16::MAX)
+        };
         end.extend_from_slice(&count_field.to_le_bytes());
         end.extend_from_slice(&count_field.to_le_bytes());
         let size_field = if needs_zip64 {
             0xFFFF_FFFF
         } else {
-            central_size as u32
+            u32::try_from(central_size).unwrap_or(u32::MAX)
         };
         end.extend_from_slice(&size_field.to_le_bytes());
         let offset_field = if needs_zip64 {
             0xFFFF_FFFF
         } else {
-            central_offset as u32
+            u32::try_from(central_offset).unwrap_or(u32::MAX)
         };
         end.extend_from_slice(&offset_field.to_le_bytes());
         end.extend_from_slice(&0_u16.to_le_bytes());
@@ -769,7 +781,10 @@ mod tests {
         let text = String::from_utf8(bytes).unwrap();
         assert_eq!(stats.messages, 2);
         assert_eq!(stats.omitted, 1);
-        assert_eq!(stats.bytes as usize, text.len());
+        assert_eq!(
+            usize::try_from(stats.bytes).unwrap_or(usize::MAX),
+            text.len()
+        );
         assert!(text.starts_with("\u{feff}aether-chat-export v1\n"));
         assert!(text.contains("Chat: আলাপ [#999] forged"));
         assert!(text.contains("[#1]"));
@@ -887,7 +902,7 @@ mod tests {
         assert!(zip.add_bytes("/abs", b"x").is_err());
         assert!(zip.add_bytes("media\\evil", b"x").is_err());
         let (archive, total) = zip.finish().unwrap();
-        assert_eq!(total as usize, archive.len());
+        assert_eq!(usize::try_from(total).unwrap_or(usize::MAX), archive.len());
         // Local header, stored entry, data descriptor.
         assert_eq!(&archive[0..4], &0x0403_4B50_u32.to_le_bytes());
         assert!(archive.windows(9).any(|w| w == b"123456789"));

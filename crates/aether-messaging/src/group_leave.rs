@@ -139,7 +139,7 @@ pub fn is_leave_frame(frame: &CustomFrame) -> bool {
             && parsed
                 .join_secret
                 .as_ref()
-                .is_none_or(|secret| secret.is_empty())
+                .is_none_or(aether_crypto::SecretString::is_empty)
             && parsed.post_id.is_none()
             && parsed.view_count.is_none()
             && parsed.approved.is_none();

@@ -106,6 +106,7 @@ pub fn compass_label(bearing: f64, bn: bool) -> &'static str {
         "পশ্চিম",
         "উত্তর-পশ্চিম",
     ];
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let idx = (((bearing % 360.0) + 360.0) % 360.0 / 45.0).round() as usize % 8;
     if bn { BN[idx] } else { EN[idx] }
 }
@@ -362,6 +363,7 @@ impl LocationTrail {
             return None;
         }
         let prev = self.points.iter().rev().nth(1)?;
+        #[expect(clippy::cast_precision_loss)]
         let secs = last.at_millis.saturating_sub(prev.at_millis) as f64 / 1000.0;
         if secs < 1.0 {
             return None;
@@ -940,7 +942,7 @@ fn parse_rfc3339_millis(text: &str) -> Option<u64> {
             return None;
         }
         let frac = &text[start..idx.min(start + 3)];
-        millis = frac.parse::<i64>().ok()? * 10_i64.pow((3 - frac.len()) as u32);
+        millis = frac.parse::<i64>().ok()? * 10_i64.pow(u32::try_from(3 - frac.len()).unwrap_or(0));
     }
     let offset_secs: i64 = match bytes.get(idx) {
         Some(b'Z' | b'z') if idx + 1 == bytes.len() => 0,
@@ -1500,8 +1502,8 @@ pub fn trail_map_projection(
         min_lon = min_lon.min(lon - lon_step);
         max_lon = max_lon.max(lon + lon_step);
     }
-    let centre_lat = ((min_lat + max_lat) / 2.0).clamp(-90.0, 90.0);
-    let centre_lon_unwrapped = (min_lon + max_lon) / 2.0;
+    let centre_lat = f64::midpoint(min_lat, max_lat).clamp(-90.0, 90.0);
+    let centre_lon_unwrapped = f64::midpoint(min_lon, max_lon);
     let probe = TrailMapProjection {
         centre_lat,
         centre_lon: wrap_degrees(centre_lon_unwrapped),
@@ -1960,10 +1962,15 @@ mod tests {
     #[test]
     fn trail_decimates_instead_of_capping_the_share() {
         let mut trail = LocationTrail::new();
-        for i in 0..5_000u64 {
+        for i in 0..5_000u32 {
             // ~22 m steps, 10 s apart: every point is kept
             // until decimation thins the history.
-            trail.record(point(23.0 + i as f64 * 0.0002, 90.0, 5.0, i * 10_000));
+            trail.record(point(
+                23.0 + f64::from(i) * 0.0002,
+                90.0,
+                5.0,
+                u64::from(i) * 10_000,
+            ));
         }
         assert!(trail.points().len() <= MAX_TRAIL_POINTS);
         assert_eq!(trail.received(), 5_000);
@@ -2187,8 +2194,13 @@ mod tests {
         // ~1.1 km north walk; defaults snap to the area
         // grid, drop times, and trim 250 m from both ends.
         let mut trail = LocationTrail::new();
-        for i in 0..12u64 {
-            trail.record(point(23.8103 + i as f64 * 0.001, 90.4125, 8.0, i * 30_000));
+        for i in 0..12u32 {
+            trail.record(point(
+                23.8103 + f64::from(i) * 0.001,
+                90.4125,
+                8.0,
+                u64::from(i) * 30_000,
+            ));
         }
         let mut bytes = Vec::new();
         let stats = write_gpx(&trail, GpxExportOptions::default(), &mut bytes).unwrap();
@@ -2425,7 +2437,12 @@ mod tests {
             Some(120.0),
         ];
         for (i, elevation_m) in heights.into_iter().enumerate() {
-            let mut p = point(23.8103 + i as f64 * 0.001, 90.4125, 8.0, i as u64 * 30_000);
+            let mut p = point(
+                23.8103 + f64::from(u32::try_from(i).unwrap_or(u32::MAX)) * 0.001,
+                90.4125,
+                8.0,
+                u64::try_from(i).unwrap_or(u64::MAX) * 30_000,
+            );
             p.elevation_m = elevation_m;
             trail.record(p);
         }

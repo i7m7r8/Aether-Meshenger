@@ -199,7 +199,10 @@ impl GroupMediaManifest {
             && self.reply_to.as_deref().is_none_or(valid_uuid_id)
             && self.expires_at_millis.is_none_or(|expiry| expiry > 0)
             && self.deposit_expires_millis > self.sent_millis
-            && self.album.as_ref().is_none_or(|album| album.is_valid())
+            && self
+                .album
+                .as_ref()
+                .is_none_or(super::media_album::AlbumRef::is_valid)
     }
 
     /// Validate before fetching anything: structural shape

@@ -472,8 +472,8 @@ impl MessagingSession {
     /// (per the signed-list alias map), the frame is the
     /// author's, whichever of their devices sent the original
     /// and whichever sent this frame. Otherwise the raw peer
-    /// id, so the apply functions reject it as NotSender (or
-    /// UnknownMessage). The alias map only ever comes from
+    /// id, so the apply functions reject it as `NotSender` (or
+    /// `UnknownMessage`). The alias map only ever comes from
     /// verified signed device lists, and a revoked device
     /// drops out of it, so this grants nothing to strangers
     /// or revoked devices.

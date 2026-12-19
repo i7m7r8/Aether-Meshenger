@@ -201,7 +201,7 @@ impl GroupSession {
     ///
     /// Returns an error if encryption fails.
     pub fn encrypt_message(&self, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
-        encrypt(&*self.group_key, plaintext, aad).map_err(MessagingError::Crypto)
+        encrypt(&self.group_key, plaintext, aad).map_err(MessagingError::Crypto)
     }
 
     /// Decrypt a group message under the current group key.

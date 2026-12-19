@@ -499,7 +499,10 @@ mod tests {
         bad_header.media_kind = "executable".into();
         assert!(bad_header.validate().is_err());
         let json = serde_json::to_vec(&bad_header).unwrap();
-        let mut prefix = (json.len() as u32).to_be_bytes().to_vec();
+        let mut prefix = u32::try_from(json.len())
+            .unwrap_or(u32::MAX)
+            .to_be_bytes()
+            .to_vec();
         prefix.extend_from_slice(&json);
         let bad2 = TempFile::new(&prefix);
         let mut bad2_file = std::fs::File::open(&bad2.0).unwrap();

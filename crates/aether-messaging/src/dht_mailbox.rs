@@ -483,14 +483,13 @@ impl ReceiptBuilder {
         }
     }
     fn finish(mut self) -> MailboxPublishReceipt {
-        if let Some(weakest) = self.weakest.take() {
-            if !self
+        if let Some(weakest) = self.weakest.take()
+            && !self
                 .records
                 .iter()
                 .any(|r| r.role == weakest.role && r.target == weakest.target)
-            {
-                self.records.push(weakest);
-            }
+        {
+            self.records.push(weakest);
         }
         MailboxPublishReceipt {
             items: self.items,
@@ -1490,9 +1489,7 @@ async fn publish_chunks(
         // wire bound; saturate rather than wrap/panic if a
         // future caller forgets.
         let publishes = (offset..batch_end).map(|i| {
-            let chunk_index = start_index
-                .checked_add(u32::try_from(i).unwrap_or(u32::MAX))
-                .unwrap_or(u32::MAX);
+            let chunk_index = start_index.saturating_add(u32::try_from(i).unwrap_or(u32::MAX));
             let chunk_seed = chunk_signing_seed(secret, sender, recipient, message_id, chunk_index);
             let chunk = &chunks[i];
             async move {
@@ -1810,10 +1807,10 @@ pub async fn publish_payload_streaming(
     // Chained path: `first` holds legacy-bound+1 bytes;
     // top it up to a full segment, then lookahead segments.
     let mut current = first;
-    if current.len() < SEGMENT_PLAINTEXT_BYTES {
-        if let Some(rest) = read_up_to(reader, SEGMENT_PLAINTEXT_BYTES - current.len())? {
-            current.extend_from_slice(&rest);
-        }
+    if current.len() < SEGMENT_PLAINTEXT_BYTES
+        && let Some(rest) = read_up_to(reader, SEGMENT_PLAINTEXT_BYTES - current.len())?
+    {
+        current.extend_from_slice(&rest);
     }
     let mut payload_len: u64 = 0;
     let mut chunk_count: u32 = 0;
@@ -2021,7 +2018,7 @@ pub(crate) async fn deposit_links_present(
     let mut offset = 0u32;
     while offset < segment_total {
         let batch_end = offset
-            .saturating_add(PUBLISH_BATCH as u32)
+            .saturating_add(u32::try_from(PUBLISH_BATCH).unwrap_or(u32::MAX))
             .min(segment_total);
         if root.is_chained() {
             let lookups = futures::future::join_all((offset..batch_end).map(|index| {
@@ -2177,7 +2174,7 @@ pub async fn fetch_payload_to_writer(
         let mut offset = 0u32;
         while offset < segment.chunk_count {
             let batch_end = offset
-                .saturating_add(PUBLISH_BATCH as u32)
+                .saturating_add(u32::try_from(PUBLISH_BATCH).unwrap_or(u32::MAX))
                 .min(segment.chunk_count);
             let lookups = futures::future::join_all((offset..batch_end).map(|within| {
                 let index = segment.start_chunk.saturating_add(within);
@@ -2193,7 +2190,8 @@ pub async fn fetch_payload_to_writer(
             let mut batch: Vec<Option<Vec<u8>>> = (0..batch_end - offset).map(|_| None).collect();
             for (within, found) in lookups {
                 if let RecordLookup::Found(record) = found {
-                    batch[(within - offset) as usize] = Some(record.value);
+                    batch[usize::try_from(within - offset).unwrap_or(usize::MAX)] =
+                        Some(record.value);
                 }
             }
             for (position, value) in batch.into_iter().enumerate() {
@@ -2334,10 +2332,11 @@ pub async fn ack_manifest_slot(
         ACK_PROBE_TIMEOUT,
     )
     .await;
-    if let Some(ManifestSlotState::Manifest(manifest)) = &occupant {
-        if manifest.message_id != message_id && manifest.is_live(now_millis) {
-            return Ok(ReceiptBuilder::new().finish());
-        }
+    if let Some(ManifestSlotState::Manifest(manifest)) = &occupant
+        && manifest.message_id != message_id
+        && manifest.is_live(now_millis)
+    {
+        return Ok(ReceiptBuilder::new().finish());
     }
     let value = tombstone_slot_value(secret, sender, recipient, epoch, slot, message_id)?;
     let receipt = dht.publish_record(&seed, None, &value, seq).await?;
@@ -2389,7 +2388,7 @@ mod tests {
         );
         assert_eq!(
             sealed.chunks.iter().map(Vec::len).sum::<usize>(),
-            sealed.manifest.sealed_len as usize
+            usize::try_from(sealed.manifest.sealed_len).unwrap_or(usize::MAX)
         );
         assert_ne!(sealed.chunks.concat()[12..76], payload[..64]);
         assert!(sealed.manifest.is_live(NOW));

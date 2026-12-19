@@ -649,25 +649,22 @@ impl NotificationProfileSyncBook {
     pub fn merge(&mut self, other: &Self) -> bool {
         let mut changed = false;
         for incoming in &other.profiles {
-            match self
+            if let Some(entry) = self
                 .profiles
                 .iter_mut()
                 .find(|entry| entry.profile.id == incoming.profile.id)
             {
-                Some(entry) => {
-                    let wins = incoming.updated_millis > entry.updated_millis
-                        || (incoming.updated_millis == entry.updated_millis
-                            && !entry.same_content(incoming)
-                            && incoming.tie_wins_over(entry));
-                    if wins {
-                        *entry = incoming.clone();
-                        changed = true;
-                    }
-                }
-                None => {
-                    self.profiles.push(incoming.clone());
+                let wins = incoming.updated_millis > entry.updated_millis
+                    || (incoming.updated_millis == entry.updated_millis
+                        && !entry.same_content(incoming)
+                        && incoming.tie_wins_over(entry));
+                if wins {
+                    *entry = incoming.clone();
                     changed = true;
                 }
+            } else {
+                self.profiles.push(incoming.clone());
+                changed = true;
             }
         }
         let manual_wins = other.manual.updated_millis > self.manual.updated_millis

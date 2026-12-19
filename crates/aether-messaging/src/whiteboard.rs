@@ -706,13 +706,13 @@ pub fn dragged_image_crop(
     if matches!(handle, 0 | 6 | 7) {
         next.left = shift(crop.left, dx_permille).min(crop.right - min);
     }
-    if matches!(handle, 2 | 3 | 4) {
+    if matches!(handle, 2..=4) {
         next.right = shift(crop.right, dx_permille).max(crop.left + min);
     }
-    if matches!(handle, 0 | 1 | 2) {
+    if matches!(handle, 0..=2) {
         next.top = shift(crop.top, dy_permille).min(crop.bottom - min);
     }
-    if matches!(handle, 4 | 5 | 6) {
+    if matches!(handle, 4..=6) {
         next.bottom = shift(crop.bottom, dy_permille).max(crop.top + min);
     }
     (next != crop && canvas_image_crop_ok(next)).then_some(next)
@@ -774,8 +774,8 @@ pub fn aspect_image_crop(
         return None;
     }
     // Centre on the current centre, clamped on-source.
-    let centre_x = (crop.left + crop.right) / 2;
-    let centre_y = (crop.top + crop.bottom) / 2;
+    let centre_x = u32::midpoint(crop.left, crop.right);
+    let centre_y = u32::midpoint(crop.top, crop.bottom);
     let left = centre_x.saturating_sub(next_w / 2).min(1000 - next_w);
     let top = centre_y.saturating_sub(next_h / 2).min(1000 - next_h);
     let next = CanvasImageCrop {
@@ -915,7 +915,10 @@ pub fn moved_stroke_transform(stroke: &CanvasStroke, dx: i32, dy: i32) -> Canvas
         // later resize grows about the stroke's middle,
         // wherever it has been moved to.
         if let Some((raw_min, raw_max)) = stroke.raw_bounds() {
-            transform.anchor = [(raw_min[0] + raw_max[0]) / 2, (raw_min[1] + raw_max[1]) / 2];
+            transform.anchor = [
+                i32::midpoint(raw_min[0], raw_max[0]),
+                i32::midpoint(raw_min[1], raw_max[1]),
+            ];
         }
     }
     let dx = dx.clamp(-min[0], CANVAS_COORD_MAX - max[0]);
@@ -955,7 +958,10 @@ pub fn resized_stroke_transform(
     };
     let mut transform = current.clone();
     if transform.transform_millis == 0 {
-        transform.anchor = [(raw_min[0] + raw_max[0]) / 2, (raw_min[1] + raw_max[1]) / 2];
+        transform.anchor = [
+            i32::midpoint(raw_min[0], raw_max[0]),
+            i32::midpoint(raw_min[1], raw_max[1]),
+        ];
     }
     let old_scale = i64::from(current.scale_permille);
     let mut new_scale = div_round(old_scale * i64::from(numerator), i64::from(denominator));
@@ -1343,7 +1349,7 @@ pub fn shape_outline_polylines(
             vec![vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]]
         }
         CanvasShapeKind::Triangle => {
-            let apex_x = (x0 + x1) / 2;
+            let apex_x = i32::midpoint(x0, x1);
             vec![vec![[apex_x, y0], [x1, y1], [x0, y1], [apex_x, y0]]]
         }
         CanvasShapeKind::Ellipse => {
@@ -1521,13 +1527,12 @@ pub fn stroke_hit_distance_sq(stroke: &CanvasStroke, point: CanvasPoint) -> i64 
     let mut centreline_sq = i64::MAX;
     let mut previous: Option<CanvasPoint> = None;
     for current in stroke.points() {
-        centreline_sq = match previous {
-            Some(prev) => centreline_sq.min(segment_distance_sq(prev, current, point)),
-            None => {
-                let dx = i64::from(current[0] - point[0]);
-                let dy = i64::from(current[1] - point[1]);
-                dx * dx + dy * dy
-            }
+        centreline_sq = if let Some(prev) = previous {
+            centreline_sq.min(segment_distance_sq(prev, current, point))
+        } else {
+            let dx = i64::from(current[0] - point[0]);
+            let dy = i64::from(current[1] - point[1]);
+            dx * dx + dy * dy
         };
         previous = Some(current);
     }
@@ -2004,7 +2009,7 @@ pub fn canvas_base64_encode(bytes: &[u8]) -> String {
 #[must_use]
 pub fn canvas_base64_decode(data: &str) -> Option<Vec<u8>> {
     let bytes = data.as_bytes();
-    if bytes.is_empty() || bytes.len() % 4 != 0 {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
         return None;
     }
     let value = |byte: u8| -> Option<u32> {
@@ -2022,7 +2027,7 @@ pub fn canvas_base64_decode(data: &str) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    for (index, quad) in bytes.chunks_exact(4).enumerate() {
+    for (index, quad) in bytes.as_chunks::<4>().0.iter().enumerate() {
         let last = (index + 1) * 4 == bytes.len();
         let pad = if last { padding } else { 0 };
         let mut n: u32 = 0;
@@ -2056,7 +2061,7 @@ pub fn canvas_base64_decode(data: &str) -> Option<Vec<u8>> {
 /// (0 when the shape is not canonical length/padding).
 fn base64_decoded_len(data: &str) -> usize {
     let bytes = data.as_bytes();
-    if bytes.is_empty() || bytes.len() % 4 != 0 {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
         return 0;
     }
     let padding = bytes.iter().rev().take_while(|b| **b == b'=').count();
@@ -4334,64 +4339,61 @@ impl CanvasBoard {
             {
                 continue;
             }
-            match self.strokes.get_mut(&incoming.id) {
-                Some(existing) => {
-                    if existing.author == incoming.author {
-                        for (index, points) in &incoming.segments {
-                            existing
-                                .segments
-                                .entry(*index)
-                                .or_insert_with(|| points.clone());
-                        }
-                        // Transform is last-writer-wins: a
-                        // snapshot must not rewind a newer
-                        // move/resize, and must carry one the
-                        // requester missed.
-                        if incoming.transform().key() > existing.transform().key() {
-                            existing.transform_anchor = incoming.transform_anchor;
-                            existing.transform_offset = incoming.transform_offset;
-                            existing.transform_scale_permille = incoming.effective_scale_permille();
-                            existing.transform_millis = incoming.transform_millis;
-                        }
-                        merge_rotation(
-                            &mut existing.rotation_millidegrees,
-                            &mut existing.rotation_millis,
-                            incoming.rotation_millidegrees,
-                            incoming.rotation_millis,
-                        );
+            if let Some(existing) = self.strokes.get_mut(&incoming.id) {
+                if existing.author == incoming.author {
+                    for (index, points) in &incoming.segments {
+                        existing
+                            .segments
+                            .entry(*index)
+                            .or_insert_with(|| points.clone());
                     }
-                }
-                None => {
-                    let mut stroke = incoming.clone();
-                    stroke.transform_scale_permille = stroke.effective_scale_permille();
-                    if let Some(pending) = self.pending_stroke_transforms.remove(&incoming.id)
-                        && pending.author == stroke.author
-                        && pending.key() > stroke.transform().key()
-                        && canvas_stroke_transform_ok(
-                            pending.anchor,
-                            pending.offset,
-                            pending.scale_permille,
-                        )
-                    {
-                        stroke.transform_anchor = pending.anchor;
-                        stroke.transform_offset = pending.offset;
-                        stroke.transform_scale_permille = pending.scale_permille;
-                        stroke.transform_millis = pending.transform_millis;
+                    // Transform is last-writer-wins: a
+                    // snapshot must not rewind a newer
+                    // move/resize, and must carry one the
+                    // requester missed.
+                    if incoming.transform().key() > existing.transform().key() {
+                        existing.transform_anchor = incoming.transform_anchor;
+                        existing.transform_offset = incoming.transform_offset;
+                        existing.transform_scale_permille = incoming.effective_scale_permille();
+                        existing.transform_millis = incoming.transform_millis;
                     }
-                    sanitize_rotation(
-                        &mut stroke.rotation_millidegrees,
-                        &mut stroke.rotation_millis,
+                    merge_rotation(
+                        &mut existing.rotation_millidegrees,
+                        &mut existing.rotation_millis,
+                        incoming.rotation_millidegrees,
+                        incoming.rotation_millis,
                     );
-                    if let Some(pending) = self.take_pending_rotation(
-                        incoming.id,
-                        &stroke.author.clone(),
-                        (stroke.rotation_millis, stroke.rotation_millidegrees),
-                    ) {
-                        stroke.rotation_millidegrees = pending.millidegrees;
-                        stroke.rotation_millis = pending.rotation_millis;
-                    }
-                    self.strokes.insert(incoming.id, stroke);
                 }
+            } else {
+                let mut stroke = incoming.clone();
+                stroke.transform_scale_permille = stroke.effective_scale_permille();
+                if let Some(pending) = self.pending_stroke_transforms.remove(&incoming.id)
+                    && pending.author == stroke.author
+                    && pending.key() > stroke.transform().key()
+                    && canvas_stroke_transform_ok(
+                        pending.anchor,
+                        pending.offset,
+                        pending.scale_permille,
+                    )
+                {
+                    stroke.transform_anchor = pending.anchor;
+                    stroke.transform_offset = pending.offset;
+                    stroke.transform_scale_permille = pending.scale_permille;
+                    stroke.transform_millis = pending.transform_millis;
+                }
+                sanitize_rotation(
+                    &mut stroke.rotation_millidegrees,
+                    &mut stroke.rotation_millis,
+                );
+                if let Some(pending) = self.take_pending_rotation(
+                    incoming.id,
+                    &stroke.author.clone(),
+                    (stroke.rotation_millis, stroke.rotation_millidegrees),
+                ) {
+                    stroke.rotation_millidegrees = pending.millidegrees;
+                    stroke.rotation_millis = pending.rotation_millis;
+                }
+                self.strokes.insert(incoming.id, stroke);
             }
         }
         for incoming in texts {
@@ -4408,57 +4410,54 @@ impl CanvasBoard {
             {
                 continue;
             }
-            match self.texts.get_mut(&incoming.id) {
-                Some(existing) => {
-                    if existing.author == incoming.author {
-                        for (index, piece) in &incoming.pieces {
-                            existing
-                                .pieces
-                                .entry(*index)
-                                .or_insert_with(|| piece.clone());
-                        }
-                        // Geometry is last-writer-wins: a
-                        // snapshot must not rewind a newer
-                        // move/resize, and must carry one
-                        // the requester missed.
-                        let incoming_key =
-                            (incoming.transform_millis, incoming.position, incoming.size);
-                        let existing_key =
-                            (existing.transform_millis, existing.position, existing.size);
-                        if incoming_key > existing_key {
-                            existing.position = incoming.position;
-                            existing.size = incoming.size;
-                            existing.transform_millis = incoming.transform_millis;
-                        }
-                        merge_rotation(
-                            &mut existing.rotation_millidegrees,
-                            &mut existing.rotation_millis,
-                            incoming.rotation_millidegrees,
-                            incoming.rotation_millis,
-                        );
+            if let Some(existing) = self.texts.get_mut(&incoming.id) {
+                if existing.author == incoming.author {
+                    for (index, piece) in &incoming.pieces {
+                        existing
+                            .pieces
+                            .entry(*index)
+                            .or_insert_with(|| piece.clone());
                     }
+                    // Geometry is last-writer-wins: a
+                    // snapshot must not rewind a newer
+                    // move/resize, and must carry one
+                    // the requester missed.
+                    let incoming_key =
+                        (incoming.transform_millis, incoming.position, incoming.size);
+                    let existing_key =
+                        (existing.transform_millis, existing.position, existing.size);
+                    if incoming_key > existing_key {
+                        existing.position = incoming.position;
+                        existing.size = incoming.size;
+                        existing.transform_millis = incoming.transform_millis;
+                    }
+                    merge_rotation(
+                        &mut existing.rotation_millidegrees,
+                        &mut existing.rotation_millis,
+                        incoming.rotation_millidegrees,
+                        incoming.rotation_millis,
+                    );
                 }
-                None => {
-                    let mut label = incoming.clone();
-                    if let Some(pending) = self.pending_transforms.remove(&incoming.id)
-                        && pending.author == label.author
-                        && pending.key() > (label.transform_millis, label.position, label.size)
-                    {
-                        label.position = pending.position;
-                        label.size = pending.size;
-                        label.transform_millis = pending.transform_millis;
-                    }
-                    sanitize_rotation(&mut label.rotation_millidegrees, &mut label.rotation_millis);
-                    if let Some(pending) = self.take_pending_rotation(
-                        incoming.id,
-                        &label.author.clone(),
-                        (label.rotation_millis, label.rotation_millidegrees),
-                    ) {
-                        label.rotation_millidegrees = pending.millidegrees;
-                        label.rotation_millis = pending.rotation_millis;
-                    }
-                    self.texts.insert(incoming.id, label);
+            } else {
+                let mut label = incoming.clone();
+                if let Some(pending) = self.pending_transforms.remove(&incoming.id)
+                    && pending.author == label.author
+                    && pending.key() > (label.transform_millis, label.position, label.size)
+                {
+                    label.position = pending.position;
+                    label.size = pending.size;
+                    label.transform_millis = pending.transform_millis;
                 }
+                sanitize_rotation(&mut label.rotation_millidegrees, &mut label.rotation_millis);
+                if let Some(pending) = self.take_pending_rotation(
+                    incoming.id,
+                    &label.author.clone(),
+                    (label.rotation_millis, label.rotation_millidegrees),
+                ) {
+                    label.rotation_millidegrees = pending.millidegrees;
+                    label.rotation_millis = pending.rotation_millis;
+                }
+                self.texts.insert(incoming.id, label);
             }
         }
         for incoming in shapes {
@@ -4471,66 +4470,56 @@ impl CanvasBoard {
             {
                 continue;
             }
-            match self.shapes.get_mut(&incoming.id) {
-                Some(existing) => {
-                    // Identity (kind/colour/width/filled)
-                    // first-copy-wins; geometry is
-                    // last-writer-wins so a snapshot carries
-                    // a move the requester missed and never
-                    // rewinds a newer one. A same-id shape
-                    // by someone else changes nothing.
-                    if existing.author == incoming.author {
-                        let incoming_key =
-                            (incoming.transform_millis, incoming.start, incoming.end);
-                        let existing_key =
-                            (existing.transform_millis, existing.start, existing.end);
-                        if incoming_key > existing_key
-                            && canvas_shape_geometry_ok(
-                                existing.kind,
-                                existing.width,
-                                incoming.start,
-                                incoming.end,
-                            )
-                        {
-                            existing.start = incoming.start;
-                            existing.end = incoming.end;
-                            existing.transform_millis = incoming.transform_millis;
-                        }
-                        merge_rotation(
-                            &mut existing.rotation_millidegrees,
-                            &mut existing.rotation_millis,
-                            incoming.rotation_millidegrees,
-                            incoming.rotation_millis,
-                        );
-                    }
-                }
-                None => {
-                    let mut shape = incoming.clone();
-                    if let Some(pending) = self.pending_shape_transforms.remove(&incoming.id)
-                        && pending.author == shape.author
-                        && pending.key() > (shape.transform_millis, shape.start, shape.end)
+            if let Some(existing) = self.shapes.get_mut(&incoming.id) {
+                // Identity (kind/colour/width/filled)
+                // first-copy-wins; geometry is
+                // last-writer-wins so a snapshot carries
+                // a move the requester missed and never
+                // rewinds a newer one. A same-id shape
+                // by someone else changes nothing.
+                if existing.author == incoming.author {
+                    let incoming_key = (incoming.transform_millis, incoming.start, incoming.end);
+                    let existing_key = (existing.transform_millis, existing.start, existing.end);
+                    if incoming_key > existing_key
                         && canvas_shape_geometry_ok(
-                            shape.kind,
-                            shape.width,
-                            pending.start,
-                            pending.end,
+                            existing.kind,
+                            existing.width,
+                            incoming.start,
+                            incoming.end,
                         )
                     {
-                        shape.start = pending.start;
-                        shape.end = pending.end;
-                        shape.transform_millis = pending.transform_millis;
+                        existing.start = incoming.start;
+                        existing.end = incoming.end;
+                        existing.transform_millis = incoming.transform_millis;
                     }
-                    sanitize_rotation(&mut shape.rotation_millidegrees, &mut shape.rotation_millis);
-                    if let Some(pending) = self.take_pending_rotation(
-                        incoming.id,
-                        &shape.author.clone(),
-                        (shape.rotation_millis, shape.rotation_millidegrees),
-                    ) {
-                        shape.rotation_millidegrees = pending.millidegrees;
-                        shape.rotation_millis = pending.rotation_millis;
-                    }
-                    self.shapes.insert(incoming.id, shape);
+                    merge_rotation(
+                        &mut existing.rotation_millidegrees,
+                        &mut existing.rotation_millis,
+                        incoming.rotation_millidegrees,
+                        incoming.rotation_millis,
+                    );
                 }
+            } else {
+                let mut shape = incoming.clone();
+                if let Some(pending) = self.pending_shape_transforms.remove(&incoming.id)
+                    && pending.author == shape.author
+                    && pending.key() > (shape.transform_millis, shape.start, shape.end)
+                    && canvas_shape_geometry_ok(shape.kind, shape.width, pending.start, pending.end)
+                {
+                    shape.start = pending.start;
+                    shape.end = pending.end;
+                    shape.transform_millis = pending.transform_millis;
+                }
+                sanitize_rotation(&mut shape.rotation_millidegrees, &mut shape.rotation_millis);
+                if let Some(pending) = self.take_pending_rotation(
+                    incoming.id,
+                    &shape.author.clone(),
+                    (shape.rotation_millis, shape.rotation_millidegrees),
+                ) {
+                    shape.rotation_millidegrees = pending.millidegrees;
+                    shape.rotation_millis = pending.rotation_millis;
+                }
+                self.shapes.insert(incoming.id, shape);
             }
         }
         for incoming in images {
@@ -4558,86 +4547,81 @@ impl CanvasBoard {
             {
                 continue;
             }
-            match self.images.get_mut(&incoming.id) {
-                Some(existing) => {
-                    // Identity (author/format/totals/digest)
-                    // first-copy-wins; pieces union, geometry
-                    // last-writer-wins. A same-id image by
-                    // someone else, or with different bytes
-                    // declared, changes nothing.
-                    if existing.author == incoming.author
-                        && existing.format == incoming.format
-                        && existing.total_pieces == incoming.total_pieces
-                        && existing.total_len == incoming.total_len
-                        && existing.blake3 == incoming.blake3
-                    {
-                        for (index, data) in &incoming.pieces {
-                            existing
-                                .pieces
-                                .entry(*index)
-                                .or_insert_with(|| data.clone());
-                        }
-                        let incoming_key =
-                            (incoming.transform_millis, incoming.start, incoming.end);
-                        let existing_key =
-                            (existing.transform_millis, existing.start, existing.end);
-                        if incoming_key > existing_key
-                            && canvas_image_geometry_ok(incoming.start, incoming.end)
-                        {
-                            existing.start = incoming.start;
-                            existing.end = incoming.end;
-                            existing.transform_millis = incoming.transform_millis;
-                        }
-                        merge_rotation(
-                            &mut existing.rotation_millidegrees,
-                            &mut existing.rotation_millis,
-                            incoming.rotation_millidegrees,
-                            incoming.rotation_millis,
-                        );
-                        merge_image_crop(
-                            &mut existing.crop,
-                            &mut existing.crop_millis,
-                            incoming.crop,
-                            incoming.crop_millis,
-                        );
-                        existing.refresh_verified();
+            if let Some(existing) = self.images.get_mut(&incoming.id) {
+                // Identity (author/format/totals/digest)
+                // first-copy-wins; pieces union, geometry
+                // last-writer-wins. A same-id image by
+                // someone else, or with different bytes
+                // declared, changes nothing.
+                if existing.author == incoming.author
+                    && existing.format == incoming.format
+                    && existing.total_pieces == incoming.total_pieces
+                    && existing.total_len == incoming.total_len
+                    && existing.blake3 == incoming.blake3
+                {
+                    for (index, data) in &incoming.pieces {
+                        existing
+                            .pieces
+                            .entry(*index)
+                            .or_insert_with(|| data.clone());
                     }
+                    let incoming_key = (incoming.transform_millis, incoming.start, incoming.end);
+                    let existing_key = (existing.transform_millis, existing.start, existing.end);
+                    if incoming_key > existing_key
+                        && canvas_image_geometry_ok(incoming.start, incoming.end)
+                    {
+                        existing.start = incoming.start;
+                        existing.end = incoming.end;
+                        existing.transform_millis = incoming.transform_millis;
+                    }
+                    merge_rotation(
+                        &mut existing.rotation_millidegrees,
+                        &mut existing.rotation_millis,
+                        incoming.rotation_millidegrees,
+                        incoming.rotation_millis,
+                    );
+                    merge_image_crop(
+                        &mut existing.crop,
+                        &mut existing.crop_millis,
+                        incoming.crop,
+                        incoming.crop_millis,
+                    );
+                    existing.refresh_verified();
                 }
-                None => {
-                    let mut image = incoming.clone();
-                    // Never trust the sender's verified flag.
-                    image.refresh_verified();
-                    if let Some(pending) = self.pending_image_transforms.remove(&incoming.id)
-                        && pending.author == image.author
-                        && pending.key() > (image.transform_millis, image.start, image.end)
-                        && canvas_image_geometry_ok(pending.start, pending.end)
-                    {
-                        image.start = pending.start;
-                        image.end = pending.end;
-                        image.transform_millis = pending.transform_millis;
-                    }
-                    sanitize_rotation(&mut image.rotation_millidegrees, &mut image.rotation_millis);
-                    if let Some(pending) = self.take_pending_rotation(
-                        incoming.id,
-                        &image.author.clone(),
-                        (image.rotation_millis, image.rotation_millidegrees),
-                    ) {
-                        image.rotation_millidegrees = pending.millidegrees;
-                        image.rotation_millis = pending.rotation_millis;
-                    }
-                    sanitize_image_crop(&mut image.crop, &mut image.crop_millis);
-                    let crop_key = {
-                        let (left, top, right, bottom) = image.crop.key();
-                        (image.crop_millis, left, top, right, bottom)
-                    };
-                    if let Some(pending) =
-                        self.take_pending_image_crop(incoming.id, &image.author.clone(), crop_key)
-                    {
-                        image.crop = pending.crop;
-                        image.crop_millis = pending.crop_millis;
-                    }
-                    self.images.insert(incoming.id, image);
+            } else {
+                let mut image = incoming.clone();
+                // Never trust the sender's verified flag.
+                image.refresh_verified();
+                if let Some(pending) = self.pending_image_transforms.remove(&incoming.id)
+                    && pending.author == image.author
+                    && pending.key() > (image.transform_millis, image.start, image.end)
+                    && canvas_image_geometry_ok(pending.start, pending.end)
+                {
+                    image.start = pending.start;
+                    image.end = pending.end;
+                    image.transform_millis = pending.transform_millis;
                 }
+                sanitize_rotation(&mut image.rotation_millidegrees, &mut image.rotation_millis);
+                if let Some(pending) = self.take_pending_rotation(
+                    incoming.id,
+                    &image.author.clone(),
+                    (image.rotation_millis, image.rotation_millidegrees),
+                ) {
+                    image.rotation_millidegrees = pending.millidegrees;
+                    image.rotation_millis = pending.rotation_millis;
+                }
+                sanitize_image_crop(&mut image.crop, &mut image.crop_millis);
+                let crop_key = {
+                    let (left, top, right, bottom) = image.crop.key();
+                    (image.crop_millis, left, top, right, bottom)
+                };
+                if let Some(pending) =
+                    self.take_pending_image_crop(incoming.id, &image.author.clone(), crop_key)
+                {
+                    image.crop = pending.crop;
+                    image.crop_millis = pending.crop_millis;
+                }
+                self.images.insert(incoming.id, image);
             }
         }
         for entry in z_orders {
@@ -5816,7 +5800,7 @@ mod tests {
                 panic!("sync answer must be chunks, not one frame");
             };
             assert!(index < total);
-            assert_eq!(*total as usize, ops.len());
+            assert_eq!(usize::try_from(*total).unwrap_or(usize::MAX), ops.len());
             let points: usize = strokes
                 .iter()
                 .flat_map(|s| s.segments.values())
@@ -6555,7 +6539,9 @@ mod tests {
             assert!(canvas_base64_decode(bad).is_none(), "{bad}");
         }
         assert!(canvas_base64_decode("").is_none());
-        let big: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        let big: Vec<u8> = (0..100_000u32)
+            .map(|i| u8::try_from(i % 251).unwrap_or(u8::MAX))
+            .collect();
         assert_eq!(
             canvas_base64_decode(&canvas_base64_encode(&big)).unwrap(),
             big
