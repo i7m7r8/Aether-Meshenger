@@ -115,6 +115,7 @@ pub const LOCAL_CAPABILITIES: &[&str] = &[
     "whiteboard_rotation",
     "whiteboard_image_crop",
     "whiteboard_freeform_crop",
+    "whiteboard_crop_aspect",
     "signed_key_rotation",
     "key_rotation_gossip",
     "key_rotation_gossip_dht_mailbox",

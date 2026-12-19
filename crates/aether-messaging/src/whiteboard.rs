@@ -718,6 +718,75 @@ pub fn dragged_image_crop(
     (next != crop && canvas_image_crop_ok(next)).then_some(next)
 }
 
+/// Aspect-ratio presets offered for image crop, as
+/// `(ratio_width, ratio_height)` pixel ratios.
+pub const CANVAS_IMAGE_CROP_ASPECT_PRESETS: [(u32, u32); 5] =
+    [(1, 1), (4, 3), (3, 4), (16, 9), (9, 16)];
+
+/// Fit a crop window to a pixel aspect ratio
+/// (`ratio_width:ratio_height`), shrinking only: the
+/// result is the largest window of that ratio inside
+/// the current window, centred on the current centre,
+/// so a preset never re-includes content the user
+/// already cropped away (crop-out expands afterwards).
+/// `source_width_px` / `source_height_px` are the
+/// decoded source pixels — permille edges are relative
+/// to each axis, so the true pixel ratio needs them.
+/// `None` for an invalid window, zero source/ratio, a
+/// result under the minimum window, or a window
+/// already at that ratio (within permille rounding),
+/// so the app sends no no-op frame.
+#[must_use]
+pub fn aspect_image_crop(
+    crop: CanvasImageCrop,
+    source_width_px: u32,
+    source_height_px: u32,
+    ratio_width: u32,
+    ratio_height: u32,
+) -> Option<CanvasImageCrop> {
+    if !canvas_image_crop_ok(crop)
+        || source_width_px == 0
+        || source_height_px == 0
+        || ratio_width == 0
+        || ratio_height == 0
+    {
+        return None;
+    }
+    // Pixel size of the current window, scaled by 1000:
+    // width_px = width_permille * source_width / 1000.
+    // Wider than the ratio (w_px * rh > h_px * rw)
+    // shrinks the width, taller shrinks the height.
+    let w = u64::from(crop.width_permille());
+    let h = u64::from(crop.height_permille());
+    let sw = u64::from(source_width_px);
+    let sh = u64::from(source_height_px);
+    let rw = u64::from(ratio_width);
+    let rh = u64::from(ratio_height);
+    let (next_w, next_h) = if w * sw * rh > h * sh * rw {
+        // width_permille = h * sh * rw / (sw * rh)
+        (h * sh * rw / (sw * rh), h)
+    } else {
+        (w, w * sw * rh / (sh * rw))
+    };
+    let next_w = u32::try_from(next_w).ok()?;
+    let next_h = u32::try_from(next_h).ok()?;
+    if next_w < CANVAS_IMAGE_CROP_MIN_PERMILLE || next_h < CANVAS_IMAGE_CROP_MIN_PERMILLE {
+        return None;
+    }
+    // Centre on the current centre, clamped on-source.
+    let centre_x = (crop.left + crop.right) / 2;
+    let centre_y = (crop.top + crop.bottom) / 2;
+    let left = centre_x.saturating_sub(next_w / 2).min(1000 - next_w);
+    let top = centre_y.saturating_sub(next_h / 2).min(1000 - next_h);
+    let next = CanvasImageCrop {
+        left,
+        top,
+        right: left + next_w,
+        bottom: top + next_h,
+    };
+    (next != crop && canvas_image_crop_ok(next)).then_some(next)
+}
+
 /// One image's crop register: the window plus its
 /// last-writer-wins stamp. Held on the board when it
 /// arrives before its image's pieces (author must match
@@ -2950,6 +3019,45 @@ impl CanvasBoard {
         if image.author != author || !canvas_image_crop_ok(crop) || crop == image.crop {
             return None;
         }
+        Some(image_crop_op(
+            conversation_id,
+            image_id,
+            author,
+            self.epoch,
+            crop,
+            crop_millis.max(image.crop_millis + 1),
+        ))
+    }
+
+    /// Build the op that fits our own image's crop to a
+    /// pixel aspect ratio preset (see
+    /// [`aspect_image_crop`]), or `None` when the image
+    /// is not ours / already at that ratio / the source
+    /// size is unknown. Same stamp rule as the buttons.
+    #[must_use]
+    #[expect(clippy::too_many_arguments)]
+    pub fn crop_aspect_op_for(
+        &self,
+        conversation_id: Uuid,
+        image_id: Uuid,
+        author: &str,
+        source_width_px: u32,
+        source_height_px: u32,
+        ratio_width: u32,
+        ratio_height: u32,
+        crop_millis: u64,
+    ) -> Option<CanvasOp> {
+        let image = self.images.get(&image_id)?;
+        if image.author != author {
+            return None;
+        }
+        let crop = aspect_image_crop(
+            image.crop,
+            source_width_px,
+            source_height_px,
+            ratio_width,
+            ratio_height,
+        )?;
         Some(image_crop_op(
             conversation_id,
             image_id,
@@ -7544,5 +7652,62 @@ mod tests {
         );
         // Zero movement is a no-op.
         assert_eq!(dragged_image_crop(crop, 4, 0, 0), None);
+    }
+    #[test]
+    fn aspect_crop_presets_shrink_centred_inside_window() {
+        // 4000x3000 source, full window: 1:1 keeps the
+        // full height, width permille = 3000/4000 = 750.
+        assert_eq!(
+            aspect_image_crop(CanvasImageCrop::FULL, 4000, 3000, 1, 1),
+            Some(CanvasImageCrop {
+                left: 125,
+                top: 0,
+                right: 875,
+                bottom: 1000
+            })
+        );
+        // Already 4:3 on a 4:3 source: no-op.
+        assert_eq!(
+            aspect_image_crop(CanvasImageCrop::FULL, 4000, 3000, 4, 3),
+            None
+        );
+        // 16:9 on the same source shrinks height:
+        // h = 1000*4000*9/(3000*16) = 750, centred.
+        assert_eq!(
+            aspect_image_crop(CanvasImageCrop::FULL, 4000, 3000, 16, 9),
+            Some(CanvasImageCrop {
+                left: 0,
+                top: 125,
+                right: 1000,
+                bottom: 875
+            })
+        );
+        // Inside an existing tight window, never expands
+        // past it and stays centred on its centre.
+        let tight = CanvasImageCrop {
+            left: 400,
+            top: 400,
+            right: 600,
+            bottom: 600,
+        };
+        let square = aspect_image_crop(tight, 4000, 3000, 1, 1).expect("square");
+        assert!(square.left >= tight.left && square.right <= tight.right);
+        assert!(square.top >= tight.top && square.bottom <= tight.bottom);
+        assert_eq!((square.left + square.right) / 2, 500);
+        // Every preset yields a valid window on a
+        // portrait source; zero inputs refuse.
+        for (rw, rh) in CANVAS_IMAGE_CROP_ASPECT_PRESETS {
+            let next =
+                aspect_image_crop(CanvasImageCrop::FULL, 1080, 2400, rw, rh).expect("preset fits");
+            assert!(canvas_image_crop_ok(next));
+        }
+        assert_eq!(
+            aspect_image_crop(CanvasImageCrop::FULL, 0, 3000, 1, 1),
+            None
+        );
+        assert_eq!(
+            aspect_image_crop(CanvasImageCrop::FULL, 4000, 3000, 0, 1),
+            None
+        );
     }
 }
