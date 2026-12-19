@@ -831,6 +831,7 @@ pub fn list_screens() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(target_os = "android"))]
     use nokhwa::utils::{FrameFormat, Resolution};
 
     #[test]
@@ -845,6 +846,7 @@ mod tests {
         assert!(screens.iter().all(|name| !name.is_empty()));
     }
 
+    #[cfg(not(target_os = "android"))]
     #[test]
     fn missing_camera_reports_unavailable() {
         let result = NokhwaCamera::new(u32::MAX);
@@ -864,6 +866,7 @@ mod tests {
         ));
     }
 
+    #[cfg(not(target_os = "android"))]
     #[test]
     fn screen_capture_reports_state_honestly() {
         // Headless machines have no monitor; desktops do. Either
@@ -891,6 +894,7 @@ mod tests {
         // `ScreenCapture` trait requires `Send`. Storing only the
         // monitor id keeps the struct `Send` on every platform.
         fn assert_send<T: Send>() {}
+        #[cfg(not(target_os = "android"))]
         assert_send::<XcapScreen>();
         assert_send::<Box<dyn ScreenCapture>>();
     }
@@ -987,6 +991,7 @@ mod tests {
         assert!(validate_capture_request(u32::MAX, u32::MAX, 30).is_err());
     }
 
+    #[cfg(not(target_os = "android"))]
     #[test]
     fn closest_format_prefers_nearest_resolution() {
         let formats = vec![
