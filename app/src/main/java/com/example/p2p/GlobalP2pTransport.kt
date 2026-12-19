@@ -42,8 +42,18 @@ data class GlobalEndpointInfo(
     val publicDhtNodesCount: Int = 0,
     val publicDhtBootstrapped: Boolean = false,
     val publicDhtStatus: String = "Public BitTorrent DHT standby",
-    val routeStatus: String = "Probing serverless STUN, UPnP & BitTorrent DHT..."
-)
+    val routeStatus: String = "Probing serverless STUN, UPnP & BitTorrent DHT...",
+    /** v1.1.9 diagnostics: reflexive endpoint = publicIp:publicPort;
+     *  symmetricNat null until two STUN servers have answered. */
+    val symmetricNat: Boolean? = null,
+    val lastStunAtMs: Long = 0L,
+    val reflexiveChangeCount: Int = 0
+) {
+    fun diagnosticsLine(): String =
+        "reflexive=${publicIp ?: "-"}:$publicPort symmetricNat=${symmetricNat ?: "unknown"} " +
+            "udpListenPort=$udpListenPort udpBindFallback=$udpBindFallback " +
+            "reflexiveChanges=$reflexiveChangeCount lastStunAt=$lastStunAtMs"
+}
 
 data class PeerEndpointCandidate(
     val nodeId: String,
@@ -152,6 +162,15 @@ class GlobalP2pTransport {
 
     private val pendingStunTx = ConcurrentHashMap<String, PendingStun>()
     private val stunProbeInFlight = AtomicBoolean(false)
+    private val stunKeepaliveInFlight = AtomicBoolean(false)
+    /** Last STUN server that answered: keepalive reuses it (one server,
+     *  one datagram per tick) instead of walking the whole list. */
+    @Volatile private var lastStunServer: Pair<String, Int>? = null
+    /** Engine diagnostic hook (reflexive change / symmetric NAT). */
+    @Volatile var onNatDiagnostic: ((String) -> Unit)? = null
+
+    /** DHT announce port field: reflexive when known, else bound. */
+    fun announcePort(): Int = NatPolicy.announcePort(_info.value.publicPort, listenPort)
     @Volatile private var stunProbeGeneration: Long = 0L
 
     /** Cancel any in-flight STUN probe and allow a fresh one immediately;
@@ -263,7 +282,7 @@ class GlobalP2pTransport {
 
         if (clearnetAllowed) {
             scope.launch { refreshNatDiscovery(boundPort) }
-            scope.launch { mainlineDht.bootstrapAndAnnounceSelf(localNodeId, boundPort) }
+            scope.launch { mainlineDht.bootstrapAndAnnounceSelf(localNodeId, announcePort()) }
         }
 
         return boundPort
@@ -280,11 +299,24 @@ class GlobalP2pTransport {
             sendBufferSize = 524_288
             bind(InetSocketAddress(port))
         }
-        return runCatching { bind(preferredPort) }.getOrElse { e ->
-            Log.w(TAG, "UDP bind $preferredPort failed (${e.message}); ephemeral fallback")
-            _info.update { it.copy(udpBindFallback = true) }
-            bind(0)
+        // v1.1.9: retry the preferred port before falling back — a
+        // transient holder (previous process/socket teardown) must not
+        // strand us on an ephemeral port peers never dial.
+        var lastError: Exception? = null
+        repeat(3) { attempt ->
+            try {
+                return bind(preferredPort)
+            } catch (e: Exception) {
+                lastError = e
+                if (attempt < 2) runCatching { Thread.sleep(200L * (attempt + 1)) }
+            }
         }
+        Log.w(TAG, "UDP bind $preferredPort failed (${lastError?.message}); ephemeral fallback")
+        _info.update { it.copy(udpBindFallback = true) }
+        onNatDiagnostic?.invoke(
+            "UDP bind fallback after retries: preferred=$preferredPort (${lastError?.message})"
+        )
+        return bind(0)
     }
 
     /**
@@ -423,16 +455,117 @@ class GlobalP2pTransport {
             if (nodeId.isBlank() || port <= 0) return
             punchKnownPeers(nodeId, port)
             if (ticks % 4 == 0) gossipDhtToPeers(nodeId)
-            if (_info.value.publicIp == null || ticks % 8 == 0) {
+            // v1.1.9: STUN keepalive EVERY tick (15s) on the shared UDP
+            // socket, single server. Carrier NAT mappings die in
+            // 30-60s; the old every-8-ticks (120s) probe let the
+            // reflexive port churn between announces (owner: 7 DHT
+            // ephemeral ports on one IP). A reflexive change found by
+            // the keepalive re-announces immediately.
+            scope.launch { stunKeepalive() }
+            if (_info.value.publicIp == null) {
                 scope.launch { probePublicStun() }
             }
-            // Re-announce every 2 minutes (was 5): mobile-data NAT mappings
-            // and DHT peer-store entries churn faster than WiFi, and a fresh
-            // announce is what lets a peer's lookup find our current endpoint
-            // without anyone pressing "refresh network".
+            // Re-announce every 2 minutes; reflexive changes re-announce
+            // immediately from the STUN path, this is the backstop.
             if (!mainlineDht.status.value.isBootstrapped || ticks % 8 == 0) {
-                scope.launch { mainlineDht.bootstrapAndAnnounceSelf(nodeId, port) }
+                scope.launch { mainlineDht.bootstrapAndAnnounceSelf(nodeId, announcePort()) }
             }
+    }
+
+    /**
+     * One binding request to the last STUN server that answered (first
+     * server until one does), on the shared [udpSocket] so the NAT
+     * mapping refreshed is the one peers dial. Updates the reflexive
+     * endpoint; on change, re-announces to the DHT at once.
+     */
+    private suspend fun stunKeepalive() {
+        if (!clearnetAllowed) return
+        val sock = udpSocket ?: return
+        if (sock.isClosed) return
+        if (!stunKeepaliveInFlight.compareAndSet(false, true)) return
+        try {
+            val server = lastStunServer ?: PUBLIC_STUN_SERVERS.first()
+            val mapped = stunQuery(sock, server) ?: run {
+                // Server stopped answering: forget it so the next tick
+                // (and the full probe) can pick another.
+                if (lastStunServer == server) lastStunServer = null
+                return
+            }
+            lastStunServer = server
+            onReflexiveEndpoint(mapped, source = "stun-keepalive")
+        } finally {
+            stunKeepaliveInFlight.set(false)
+        }
+    }
+
+    /** Single STUN binding query; null on timeout/failure. */
+    private suspend fun stunQuery(
+        sock: DatagramSocket,
+        server: Pair<String, Int>,
+        attempts: Int = 2
+    ): Pair<String, Int>? {
+        val serverAddr = runCatching { InetAddress.getByName(server.first) }.getOrNull()
+            ?: return null
+        val serverIp = serverAddr.hostAddress ?: return null
+        val txId = ByteArray(12).also { random.nextBytes(it) }
+        val txHex = txId.joinToString("") { "%02x".format(it) }
+        val mapped = AtomicReference<Pair<String, Int>?>(null)
+        pendingStunTx[txHex] = PendingStun(serverIp) { ip, p -> mapped.set(ip to p) }
+        try {
+            val req = buildStunBindingRequest(txId)
+            var waitMs = STUN_FIRST_WAIT_MS
+            var attempt = 0
+            while (attempt < attempts && mapped.get() == null) {
+                attempt++
+                if (!clearnetAllowed || sock.isClosed) return null
+                runCatching {
+                    sock.send(DatagramPacket(req, req.size, serverAddr, server.second))
+                }
+                val deadline = System.currentTimeMillis() + waitMs
+                while (mapped.get() == null && System.currentTimeMillis() < deadline) {
+                    delay(25)
+                }
+                waitMs *= 2
+            }
+            return mapped.get()
+        } finally {
+            pendingStunTx.remove(txHex)
+        }
+    }
+
+    /**
+     * Record a reflexive endpoint sighting. On change: diagnostics +
+     * immediate DHT re-announce (the old announced port is dead).
+     */
+    private fun onReflexiveEndpoint(mapped: Pair<String, Int>, source: String) {
+        val old = _info.value
+        val changed = NatPolicy.reflexiveChanged(
+            old.publicIp, old.publicPort, mapped.first, mapped.second
+        )
+        _info.update {
+            it.copy(
+                publicIp = mapped.first,
+                publicPort = mapped.second,
+                natTraversalReady = true,
+                lastStunAtMs = System.currentTimeMillis(),
+                reflexiveChangeCount = if (changed && old.publicIp != null) {
+                    it.reflexiveChangeCount + 1
+                } else {
+                    it.reflexiveChangeCount
+                }
+            )
+        }
+        if (changed && old.publicIp != null) {
+            onNatDiagnostic?.invoke(
+                "reflexive endpoint changed ${old.publicIp}:${old.publicPort} -> " +
+                    "${mapped.first}:${mapped.second} ($source); re-announcing DHT " +
+                    "symmetricNat=${_info.value.symmetricNat}"
+            )
+            val nodeId = localNodeId
+            if (clearnetAllowed && nodeId.isNotBlank() && listenPort > 0) {
+                scope.launch { mainlineDht.bootstrapAndAnnounceSelf(nodeId, announcePort()) }
+            }
+        }
     }
 
     fun setClearnetEnabled(enabled: Boolean, localNodeId: String?, listenPort: Int) {
@@ -463,7 +596,7 @@ class GlobalP2pTransport {
             val port = this.listenPort
             if (nodeId.isNotBlank() && port > 0) {
                 scope.launch { refreshNatDiscovery(port) }
-                scope.launch { mainlineDht.bootstrapAndAnnounceSelf(nodeId, port) }
+                scope.launch { mainlineDht.bootstrapAndAnnounceSelf(nodeId, announcePort()) }
             }
         }
     }
@@ -483,6 +616,7 @@ class GlobalP2pTransport {
             it.copy(
                 publicIp = null,
                 publicPort = 0,
+                symmetricNat = null,
                 upnpMappedPort = 0,
                 natTraversalReady = false,
                 routeStatus = "Network changed — rediscovering route..."
@@ -495,7 +629,7 @@ class GlobalP2pTransport {
         ensureScope()
         scope.launch { refreshNatDiscovery(port, nodeId.takeIf { it.isNotBlank() }) }
         if (nodeId.isNotBlank()) {
-            scope.launch { mainlineDht.bootstrapAndAnnounceSelf(nodeId, port) }
+            scope.launch { mainlineDht.bootstrapAndAnnounceSelf(nodeId, announcePort()) }
             punchKnownPeers(nodeId, port)
         }
     }
@@ -508,7 +642,7 @@ class GlobalP2pTransport {
             runCatching { tryUpnpPortMapping(boundPort) }.getOrNull()
         }
         if (!localNodeId.isNullOrBlank()) {
-            scope.launch { mainlineDht.bootstrapAndAnnounceSelf(localNodeId, boundPort) }
+            scope.launch { mainlineDht.bootstrapAndAnnounceSelf(localNodeId, announcePort()) }
         }
         _info.update { cur ->
             val pubIp = stunMapped?.first ?: cur.publicIp
@@ -536,6 +670,14 @@ class GlobalP2pTransport {
         return mainlineDht.lookupPeerEndpoints(targetNodeId)
     }
 
+    /** DHT lookup with per-endpoint vote counts (v1.1.9 ranking). */
+    suspend fun resolvePeerViaPublicDhtWithVotes(
+        targetNodeId: String
+    ): List<Pair<InetSocketAddress, Int>> {
+        if (!clearnetAllowed) return emptyList()
+        return mainlineDht.lookupPeerEndpointsWithVotes(targetNodeId)
+    }
+
     fun isUdpAlive(): Boolean = udpSocket?.isClosed == false
 
     /** Identity propagation (v1.1.8): canonical id to DHT + immediate
@@ -548,7 +690,7 @@ class GlobalP2pTransport {
         val port = udpSocket?.localPort?.takeIf { it in 1..65535 } ?: listenPort
         if (changed && clearnet && port > 0) {
             mainlineDht.configure(canon, { udpSocket }, true)
-            ensureScope().launch { mainlineDht.bootstrapAndAnnounceSelf(canon, port) }
+            ensureScope().launch { mainlineDht.bootstrapAndAnnounceSelf(canon, announcePort()) }
         }
     }
 
@@ -666,7 +808,7 @@ class GlobalP2pTransport {
                 displayName = "Mesh Node ${frame.nodeId.take(6)}",
                 lanIp = if (senderIsLan) senderIp else null,
                 lanPort = if (senderIsLan) {
-                    frame.listenPort.takeIf { it in 1..65535 } ?: senderPort
+                    EndpointPolicy.LISTEN_PORT
                 } else {
                     0
                 },
@@ -723,7 +865,7 @@ class GlobalP2pTransport {
                 displayName = "Mesh Node ${frame.nodeId.take(6)}",
                 lanIp = if (senderIsLan) senderIp else null,
                 lanPort = if (senderIsLan) {
-                    frame.listenPort.takeIf { it in 1..65535 } ?: senderPort
+                    EndpointPolicy.LISTEN_PORT
                 } else {
                     0
                 },
@@ -851,45 +993,32 @@ class GlobalP2pTransport {
         if (!stunProbeInFlight.compareAndSet(false, true)) return null
         val generation = stunProbeGeneration
         try {
-            for ((host, port) in PUBLIC_STUN_SERVERS) {
-                if (!clearnetAllowed || sock.isClosed || generation != stunProbeGeneration) return null
-                val serverAddr = runCatching { InetAddress.getByName(host) }.getOrNull() ?: continue
-                val serverIp = serverAddr.hostAddress ?: continue
-                val txId = ByteArray(12).also { random.nextBytes(it) }
-                val txHex = txId.joinToString("") { "%02x".format(it) }
-                val mapped = AtomicReference<Pair<String, Int>?>(null)
-                pendingStunTx[txHex] = PendingStun(serverIp) { ip, p -> mapped.set(ip to p) }
-                try {
-                    val req = buildStunBindingRequest(txId)
-                    var waitMs = STUN_FIRST_WAIT_MS
-                    var attempt = 0
-                    while (attempt < STUN_ATTEMPTS_PER_SERVER && mapped.get() == null) {
-                        attempt++
-                        runCatching {
-                            sock.send(DatagramPacket(req, req.size, serverAddr, port))
-                        }
-                        val deadline = System.currentTimeMillis() + waitMs
-                        while (mapped.get() == null && System.currentTimeMillis() < deadline) {
-                            delay(25)
-                        }
-                        waitMs *= 2
-                    }
-                } finally {
-                    pendingStunTx.remove(txHex)
+            // v1.1.9: query until TWO distinct servers have answered
+            // (or the list runs out) so symmetric NAT is detectable:
+            // same socket, different mapped endpoint per destination.
+            val answers = mutableListOf<Pair<Pair<String, Int>, Pair<String, Int>>>()
+            for (server in PUBLIC_STUN_SERVERS) {
+                if (!clearnetAllowed || sock.isClosed || generation != stunProbeGeneration) {
+                    return answers.firstOrNull()?.second
                 }
-                val result = mapped.get()
-                if (result != null) {
-                    _info.update {
-                        it.copy(
-                            publicIp = result.first,
-                            publicPort = result.second,
-                            natTraversalReady = true
-                        )
-                    }
-                    return result
-                }
+                val mapped = stunQuery(sock, server, attempts = STUN_ATTEMPTS_PER_SERVER)
+                    ?: continue
+                lastStunServer = server
+                answers.add(server to mapped)
+                if (answers.size >= 2) break
             }
-            return null
+            val first = answers.firstOrNull()?.second ?: return null
+            val second = answers.getOrNull(1)?.second
+            val symmetric = NatPolicy.symmetricNat(first, second)
+            if (symmetric != null && symmetric != _info.value.symmetricNat) {
+                _info.update { it.copy(symmetricNat = symmetric) }
+                onNatDiagnostic?.invoke(
+                    "NAT type: symmetric=$symmetric reflexive=${first.first}:${first.second}" +
+                        (second?.let { " second=${it.first}:${it.second}" } ?: "")
+                )
+            }
+            onReflexiveEndpoint(first, source = "stun-probe")
+            return first
         } finally {
             if (generation == stunProbeGeneration) stunProbeInFlight.set(false)
         }
@@ -1020,7 +1149,7 @@ class GlobalP2pTransport {
 
         private const val PUNCH_ACK_MIN_INTERVAL_MS: Long = 100L
         private const val MAX_PUNCH_PEERS_PER_ROUND: Int = 24
-        private const val KEEPALIVE_TICK_MS: Long = 15_000L
+        private const val KEEPALIVE_TICK_MS: Long = NatPolicy.STUN_KEEPALIVE_INTERVAL_MS
         private const val STUN_ATTEMPTS_PER_SERVER: Int = 3
         private const val STUN_FIRST_WAIT_MS: Long = 500L
         private const val MAX_GOSSIP_ENTRIES: Int = 12

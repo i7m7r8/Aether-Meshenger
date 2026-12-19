@@ -258,7 +258,8 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     /** DHT diagnostics line for Copy diagnostics. */
     fun bundleSignature(): String = repo.bundleSignature()
     fun dhtDiagnosticsLine(): String =
-        repo.p2pEngine.globalTransport.mainlineDht.status.value.diagnosticsLine()
+        repo.p2pEngine.globalTransport.mainlineDht.status.value.diagnosticsLine() +
+            "\n" + repo.p2pEngine.telemetry.value.natDiagnosticsLine()
 
     /** Shared diagnostics builder (same as repository). */
     fun diagnosticsFor(peerNodeId: String?): OutboxDiagnostics? {

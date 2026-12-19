@@ -76,7 +76,7 @@ class QrContactCodecTest {
         assertNotNull(lan)
         assertFalse(lan!!.isParanoidQr)
         assertEquals("10.0.0.5", lan.ipAddress)
-        assertEquals(43000, lan.port)
+        assertEquals(42420, lan.port) // v1.1.9 LAN canonical
 
         val onion = QrContactCodec.parseContactUri("aether://node12345@abc123def456.onion:42420")
         assertNotNull(onion)

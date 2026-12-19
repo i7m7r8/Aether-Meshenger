@@ -763,7 +763,17 @@ class MainlineDhtClient {
     }
 
     /** Iterative `get_peers` for one peer's infohash; returns every endpoint learned. */
-    suspend fun lookupPeerEndpoints(targetNodeId: String): List<InetSocketAddress> {
+    suspend fun lookupPeerEndpoints(targetNodeId: String): List<InetSocketAddress> =
+        lookupPeerEndpointsWithVotes(targetNodeId).map { it.first }
+
+    /**
+     * Same lookup with per-endpoint vote counts, votes descending
+     * (v1.1.9): ranking must see that 5 nodes vouch for the current
+     * reflexive port while 1 stale node still holds an old ephemeral.
+     */
+    suspend fun lookupPeerEndpointsWithVotes(
+        targetNodeId: String
+    ): List<Pair<InetSocketAddress, Int>> {
         if (!enabled || targetNodeId.isBlank()) return emptyList()
         val infoHash = derivePeerInfoHash(targetNodeId.trim())
         val result = iterativeLookup(
@@ -773,24 +783,26 @@ class MainlineDhtClient {
             seedRetries = 0,
             timeoutMs = LOOKUP_QUERY_TIMEOUT_MS
         )
-        val found = result.values
+        val found = result.values.entries
+            .sortedByDescending { it.value }
+            .map { it.key to it.value }
         if (found.isNotEmpty()) {
             if (discoveredEndpointsByInfoHash.size > 128) discoveredEndpointsByInfoHash.clear()
             discoveredEndpointsByInfoHash
                 .getOrPut(infoHash.toHexString()) { ConcurrentHashMap.newKeySet() }
-                .addAll(found)
+                .addAll(found.map { it.first })
         }
         _status.update {
             it.copy(
                 resolvedPeersCount = found.size,
                 lastLookupCount = found.size,
-                lastLookupEndpoints = found.take(8).joinToString(",") { a ->
-                    "${a.address?.hostAddress}:${a.port}"
+                lastLookupEndpoints = found.take(8).joinToString(",") { (a, votes) ->
+                    "${a.address?.hostAddress}:${a.port}x$votes"
                 },
                 lastLookupAtMs = System.currentTimeMillis()
             )
         }
-        return found.toList()
+        return found
     }
 
     /** Iterative `get_peers` for the shared global-mesh infohash. */
@@ -803,7 +815,7 @@ class MainlineDhtClient {
             seedRetries = 0,
             timeoutMs = LOOKUP_QUERY_TIMEOUT_MS
         )
-        return result.values.toList()
+        return result.values.keys.toList()
     }
 
     /** Sends one KRPC `ping`; true only if that exact node answers in time. */
@@ -821,7 +833,8 @@ class MainlineDhtClient {
     }
 
     private class LookupResult(
-        val values: Set<InetSocketAddress>,
+        /** Endpoint -> vote count (how many responders returned it). */
+        val values: Map<InetSocketAddress, Int>,
         /** Responders that issued a write token, closest first. */
         val tokenHolders: List<Pair<DhtNodeEntry, ByteArray>>,
         /** Every node that answered, closest first. */
@@ -856,13 +869,13 @@ class MainlineDhtClient {
             // Cold start with an empty routing table: fall back to the public
             // bootstrap routers so a lookup can still join the DHT on demand.
             resolveBootstrapRouters().forEach { known[it.key] = it }
-            if (known.isEmpty()) return LookupResult(emptySet(), emptyList(), emptyList())
+            if (known.isEmpty()) return LookupResult(emptyMap(), emptyList(), emptyList())
         }
 
         val queried = HashSet<String>()
         val responders = LinkedHashMap<String, DhtNodeEntry>()
         val tokensByNode = HashMap<String, ByteArray>()
-        val values = LinkedHashSet<InetSocketAddress>()
+        val values = LinkedHashMap<InetSocketAddress, Int>()
         val seedKeys = seedNodes.map { it.key }.toSet()
         var previousClosestKeys: List<String>? = null
 
@@ -936,10 +949,15 @@ class MainlineDhtClient {
                 }
                 // Values: public-IP only (private/CGNAT values are
                 // unreachable poison), capped per response.
-                values.addAll(
-                    extractCompactValues(r).take(MAX_VALUES_PER_RESPONSE)
-                        .filter { isPublicIpv4(it.address?.hostAddress ?: "") }
-                )
+                // Vote counting (v1.1.9): one vote per responder per
+                // endpoint; the freshest announce is returned by the
+                // most nodes, stale ephemeral ports by few.
+                extractCompactValues(r).take(MAX_VALUES_PER_RESPONSE)
+                    .filter { isPublicIpv4(it.address?.hostAddress ?: "") }
+                    .distinct()
+                    .forEach { endpoint ->
+                        values[endpoint] = (values[endpoint] ?: 0) + 1
+                    }
                 val nodesBytes = (r.entries["nodes"] as? BencodeValue.BBytes)?.bytes
                 if (nodesBytes != null) {
                     for (candidate in decodeCompactNodes(nodesBytes).take(MAX_NODES_PER_RESPONSE)) {
@@ -1014,9 +1032,12 @@ class MainlineDhtClient {
                         method = "announce_peer",
                         args = mapOf(
                             "id" to BencodeCodec.bytes(localDhtId),
-                            // implied_port: peers must use our NAT-mapped source
-                            // port, which is the only reachable one. The port
-                            // field carries the local listen port per BEP-5.
+                            // implied_port=1 (correct, keep): peers use our
+                            // NAT-mapped source port. The port field carries
+                            // the REFLEXIVE port (v1.1.9, passed in as
+                            // listenPort by the transport) so nodes that
+                            // ignore implied_port still store a reachable
+                            // endpoint instead of the LAN listen port.
                             "implied_port" to BencodeValue.BInt(1L),
                             "info_hash" to BencodeCodec.bytes(infoHash),
                             "port" to BencodeValue.BInt(listenPort.toLong()),

@@ -69,17 +69,34 @@ object EndpointPolicy {
     fun isLoopbackIp(ip: String?): Boolean =
         ip.isNullOrBlank() || ip.startsWith("127.") || ip == "::1"
 
+    /** Same /24 (the home-WiFi shape): 192.168.0.111 and 192.168.0.5 are
+     *  same-subnet; a 192.168.1.x peer is not assumed reachable by LAN. */
+    fun sameSubnet(a: String?, b: String?): Boolean {
+        if (!isUsableLanIp(a) || !isUsableLanIp(b)) return false
+        val pa = a!!.trim().split(".")
+        val pb = b!!.trim().split(".")
+        if (pa.size != 4 || pb.size != 4) return false
+        return pa[0] == pb[0] && pa[1] == pb[1] && pa[2] == pb[2]
+    }
+
+    /** Normalize any LAN pair to the canonical listen port. */
+    fun normalizeLanPair(ip: String, port: Int): Pair<String, Int> =
+        if (isUsableLanIp(ip)) ip to LISTEN_PORT else ip to port
+
     /** Reclassify a freshly reported candidate so IP/port pairs are sane. */
     fun sanitize(candidate: PeerEndpointCandidate): PeerEndpointCandidate {
         var lanIp = candidate.lanIp?.takeIf { isUsableLanIp(it) }
-        var lanPort = if (lanIp != null) candidate.lanPort else 0
+        // v1.1.9: LAN port is canonical LISTEN_PORT on every write. An
+        // ephemeral LAN source port (owner: 192.168.0.111:36423) is not
+        // a listen endpoint; the peer's TCP+UDP listen socket is 42420.
+        var lanPort = if (lanIp != null) LISTEN_PORT else 0
         var publicIp = candidate.publicIp?.takeIf { isUsablePublicIp(it) }
         var publicPort = if (publicIp != null) candidate.publicPort else 0
         // A private IP reported in the public slot is a LAN endpoint; its
         // port belongs with it as the LAN port, never as a public port.
         if (lanIp == null && isUsableLanIp(candidate.publicIp)) {
             lanIp = candidate.publicIp
-            lanPort = candidate.publicPort
+            lanPort = LISTEN_PORT
         }
         // A public IP reported in the LAN slot is a public endpoint.
         if (publicIp == null && isUsablePublicIp(candidate.lanIp)) {
@@ -95,10 +112,12 @@ object EndpointPolicy {
             publicIp = publicIp,
             publicPort = publicPort.coerceIn(0, 65535),
             lastAuthenticatedIp = authIp,
-            lastAuthenticatedPort = if (authIp != null) {
-                candidate.lastAuthenticatedPort.coerceIn(0, 65535)
-            } else {
-                0
+            lastAuthenticatedPort = when {
+                authIp == null -> 0
+                // Authenticated LAN source: canonical listen port, never
+                // the ephemeral source port it happened to arrive from.
+                isUsableLanIp(authIp) -> LISTEN_PORT
+                else -> candidate.lastAuthenticatedPort.coerceIn(0, 65535)
             }
         )
     }
@@ -150,12 +169,10 @@ object EndpointPolicy {
         val lanIp = if (lanHintBlocked && incoming.lanIp != null) existing.lanIp
             else incoming.lanIp ?: existing.lanIp
         val lanPort = when {
-            lanHintBlocked && incoming.lanIp != null -> existing.lanPort
-            incoming.lanIp != null && incoming.lanPort > 0 -> incoming.lanPort
-            incoming.lanIp != null && incoming.lanIp == existing.lanIp ->
-                existing.lanPort
+            lanHintBlocked && incoming.lanIp != null -> LISTEN_PORT
             incoming.lanIp != null -> LISTEN_PORT
-            else -> existing.lanPort
+            existing.lanIp != null -> LISTEN_PORT
+            else -> 0
         }
 
         // Public: only moves when the report carries a public IP, and a
@@ -268,89 +285,135 @@ object EndpointPolicy {
     }
 
     /**
-     * Ordered send targets for a peer: last authenticated source first
-     * (proven to reach the peer's live socket), then LAN, then public,
-     * then the caller-supplied primary — unless the primary is the
-     * poisoned publicIp:listenPort shape and a better endpoint exists,
-     * in which case it goes last.
+     * Ordered send targets for a peer (v1.1.9): a synthesized same-subnet
+     * LAN endpoint (lanIp:42420) FIRST — the owner case had the peer on
+     * the same WiFi while sends chased ephemeral/DHT ports — then the
+     * fresh authenticated source, LAN, public, primary. LAN pairs are
+     * normalized to [LISTEN_PORT] and deduplicated by IP (one LAN try
+     * per address, never :36423 then :38513 then :36655 for one peer).
+     * A poisoned publicIp:listenPort goes last when alternatives exist.
      */
     fun orderedEndpoints(
         candidate: PeerEndpointCandidate?,
         primaryHost: String?,
         primaryPort: Int,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        localLanIp: String? = null
     ): List<Pair<String, Int>> {
-        val alternatives = linkedSetOf<Pair<String, Int>>()
-        candidate?.lanIp?.takeIf { isUsableLanIp(it) && candidate.lanPort > 0 }
-            ?.let { alternatives.add(it to candidate.lanPort) }
-        candidate?.publicIp?.takeIf { isUsablePublicIp(it) && candidate.publicPort > 0 }
-            ?.let { alternatives.add(it to candidate.publicPort) }
-        if (!primaryHost.isNullOrBlank() && primaryPort in 1..65535 &&
-            !isLoopbackIp(primaryHost) && !primaryHost.endsWith(".onion", true)
-        ) {
-            alternatives.add(primaryHost to primaryPort)
-        }
+        fun norm(pair: Pair<String, Int>): Pair<String, Int> =
+            normalizeLanPair(pair.first, pair.second)
         val auth = candidate?.lastAuthenticatedIp?.takeIf { it.isNotBlank() }
             ?.takeIf { candidate.lastAuthenticatedPort > 0 }
-            ?.let { it to candidate.lastAuthenticatedPort }
-        // v1.1.7: a stale authenticated pair (>300s, or no timestamp)
-        // must not shadow fresher LAN/public routes forever; it goes
-        // last (never dropped) when any alternative exists.
+            ?.let { norm(it to candidate.lastAuthenticatedPort) }
+        val lan = candidate?.lanIp?.takeIf { isUsableLanIp(it) }
+            ?.let { it to LISTEN_PORT }
+        val public = candidate?.publicIp
+            ?.takeIf { isUsablePublicIp(it) && candidate.publicPort > 0 }
+            ?.let { it to candidate.publicPort }
+        val primary = if (!primaryHost.isNullOrBlank() && primaryPort in 1..65535 &&
+            !isLoopbackIp(primaryHost) && !primaryHost.endsWith(".onion", true)
+        ) {
+            norm(primaryHost to primaryPort)
+        } else {
+            null
+        }
+        // Synthesized LAN: any known LAN IP for this peer (candidate,
+        // primary, or authenticated source) on our own subnet, at the
+        // canonical listen port, tried before everything else.
+        val synthesizedLan = listOfNotNull(lan?.first, primary?.first, auth?.first)
+            .firstOrNull { isUsableLanIp(it) && sameSubnet(it, localLanIp) }
+            ?.let { it to LISTEN_PORT }
         val authStale = candidate == null ||
             candidate.lastAuthenticatedMs <= 0L ||
             nowMs - candidate.lastAuthenticatedMs > AUTH_ENDPOINT_TTL_MS
-        val out = linkedSetOf<Pair<String, Int>>()
-        if (auth != null && !(authStale && alternatives.any { it != auth })) {
-            out.add(auth)
+        val ordered = linkedSetOf<Pair<String, Int>>()
+        synthesizedLan?.let { ordered.add(it) }
+        if (auth != null && !authStale) ordered.add(auth)
+        lan?.let { ordered.add(it) }
+        public?.let { ordered.add(it) }
+        primary?.let { ordered.add(it) }
+        if (auth != null && authStale) ordered.add(auth)
+        // Dedupe LAN by IP: first (best) pair per LAN address wins.
+        val seenLanIps = mutableSetOf<String>()
+        val deduped = ordered.filter { (host, _) ->
+            if (isUsableLanIp(host)) seenLanIps.add(host) else true
         }
-        out.addAll(alternatives)
-        // Deprioritize (never drop) a public listen-port endpoint when a
-        // non-listen-port alternative exists: it is almost always the
-        // poisoned shape, but on a LAN/port-forwarded peer it can work.
-        val hasBetter = out.any { (h, p) -> p != LISTEN_PORT && isUsablePublicIp(h) } ||
-            out.any { (h, _) -> isUsableLanIp(h) }
-        val ordered = if (!hasBetter) {
-            out.toList()
-        } else {
-            val (poisoned, rest) = out.partition { (h, p) ->
-                p == LISTEN_PORT && isUsablePublicIp(h)
-            }
-            rest + poisoned
+        val hasBetter = deduped.any { (h, p) -> p != LISTEN_PORT && isUsablePublicIp(h) } ||
+            deduped.any { (h, _) -> isUsableLanIp(h) }
+        if (!hasBetter) return deduped
+        val (poisoned, rest) = deduped.partition { (h, p) ->
+            p == LISTEN_PORT && isUsablePublicIp(h)
         }
-        return if (auth != null && authStale && alternatives.any { it != auth }) {
-            ordered.filter { it != auth } + auth
-        } else {
-            ordered
-        }
+        // Synthesized LAN stays first even after poison demotion (it is
+        // in `rest` at index 0 by construction).
+        return rest + poisoned
     }
 
     /**
-     * Rank DHT-resolved endpoints: known/reachable/authenticated first,
-     * publicIp:listenPort last, duplicates removed.
+     * Rank DHT-resolved endpoints (v1.1.9): vote count desc (how many
+     * DHT nodes returned this exact endpoint — the freshest announce
+     * wins over 7 stale ephemeral ports on one IP), freshness-gated
+     * known bonus, poison last, recently-failed endpoints demoted, and
+     * a per-IP wave cap: at most [WAVE_PER_IP_CAP] endpoints per IP in
+     * the first wave, the rest after other IPs have had their turn.
      */
     fun rankResolvedEndpoints(
         resolved: List<Pair<String, Int>>,
-        candidate: PeerEndpointCandidate?
+        candidate: PeerEndpointCandidate?,
+        votes: Map<Pair<String, Int>, Int> = emptyMap(),
+        demoted: Set<Pair<String, Int>> = emptySet(),
+        nowMs: Long = System.currentTimeMillis()
     ): List<Pair<String, Int>> {
+        val candidateFresh = candidate != null &&
+            maxOf(candidate.lastAuthenticatedMs, candidate.lastHeardMs) > 0L &&
+            nowMs - maxOf(candidate.lastAuthenticatedMs, candidate.lastHeardMs) <=
+            AUTH_ENDPOINT_TTL_MS
         val known = mutableSetOf<Pair<String, Int>>()
-        candidate?.let {
-            it.lastAuthenticatedIp?.let { ip ->
-                if (it.lastAuthenticatedPort > 0) known.add(ip to it.lastAuthenticatedPort)
+        if (candidateFresh) {
+            candidate?.let {
+                it.lastAuthenticatedIp?.let { ip ->
+                    if (it.lastAuthenticatedPort > 0) {
+                        known.add(normalizeLanPair(ip, it.lastAuthenticatedPort))
+                    }
+                }
+                it.publicIp?.let { ip -> if (it.publicPort > 0) known.add(ip to it.publicPort) }
+                it.lanIp?.let { ip -> known.add(ip to LISTEN_PORT) }
             }
-            it.publicIp?.let { ip -> if (it.publicPort > 0) known.add(ip to it.publicPort) }
-            it.lanIp?.let { ip -> if (it.lanPort > 0) known.add(ip to it.lanPort) }
         }
-        return resolved
+        val ranked = resolved
             .filter { (ip, port) -> ip.isNotBlank() && port in 1..65535 }
+            .map { normalizeLanPair(it.first, it.second) }
             .distinct()
             .sortedWith(
-                // v1.1.7: poison penalty BEFORE the known bonus — a
-                // known poisoned pair must not outrank a fresh
-                // non-poison DHT endpoint.
-                compareBy<Pair<String, Int>> { (ip, port) ->
-                    if (isPoisonPublicPair(ip, port)) 1 else 0
-                }.thenByDescending { it in known }
+                compareBy<Pair<String, Int>> { if (it in demoted) 1 else 0 }
+                    .thenBy { (ip, port) -> if (isPoisonPublicPair(ip, port)) 1 else 0 }
+                    .thenByDescending { votes[it] ?: 0 }
+                    .thenByDescending { it in known }
             )
+        return waveCapPerIp(ranked, WAVE_PER_IP_CAP)
+    }
+
+    const val WAVE_PER_IP_CAP = 2
+
+    /** First wave holds at most [cap] endpoints per IP (rank order
+     *  preserved); overflow follows after every IP's first wave. */
+    fun waveCapPerIp(
+        ranked: List<Pair<String, Int>>,
+        cap: Int = WAVE_PER_IP_CAP
+    ): List<Pair<String, Int>> {
+        val counts = mutableMapOf<String, Int>()
+        val firstWave = mutableListOf<Pair<String, Int>>()
+        val overflow = mutableListOf<Pair<String, Int>>()
+        for (endpoint in ranked) {
+            val seen = counts[endpoint.first] ?: 0
+            if (seen < cap) {
+                firstWave.add(endpoint)
+                counts[endpoint.first] = seen + 1
+            } else {
+                overflow.add(endpoint)
+            }
+        }
+        return firstWave + overflow
     }
 
     /** Punch targets for a candidate: authenticated first, then LAN,
@@ -360,9 +423,10 @@ object EndpointPolicy {
         candidate: PeerEndpointCandidate?,
         primaryHost: String? = null,
         primaryPort: Int = 0,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        localLanIp: String? = null
     ): List<Pair<String, Int>> {
-        val ordered = orderedEndpoints(candidate, primaryHost, primaryPort, nowMs)
+        val ordered = orderedEndpoints(candidate, primaryHost, primaryPort, nowMs, localLanIp)
         val hasAlternative = ordered.any { (h, p) -> !isPoisonPublicPair(h, p) }
         return if (hasAlternative) {
             ordered.filter { (h, p) -> !isPoisonPublicPair(h, p) }
@@ -383,6 +447,10 @@ class PendingAckRegistry {
     private val pending = ConcurrentHashMap<String, CompletableDeferred<Long>>()
     private val refCounts = ConcurrentHashMap<String, Int>()
     private val nackReasons = ConcurrentHashMap<String, String>()
+    /** v1.1.9: NACKs are per-endpoint, never global. A NACK from the
+     *  public route must not kill a parallel LAN attempt (and vice
+     *  versa); only the attempt to that endpoint/IP aborts early. */
+    private val nackEndpoints = ConcurrentHashMap<String, MutableSet<String>>()
 
     /** Refcounted lease: releasing one waiter never strands another. */
     inner class Lease internal constructor(
@@ -412,7 +480,10 @@ class PendingAckRegistry {
     fun complete(key: String, value: Long = System.currentTimeMillis()): Boolean {
         val deferred = pending.remove(key) ?: return false
         refCounts.remove(key)
-        if (value > 0) nackReasons.remove(key)
+        if (value > 0) {
+            nackReasons.remove(key)
+            nackEndpoints.remove(key)
+        }
         deferred.complete(value)
         return true
     }
@@ -425,10 +496,27 @@ class PendingAckRegistry {
 
     fun nackReason(key: String): String? = nackReasons[key]
 
-    /** Record a NACK reason without completing (grace window: a parallel
-     *  LAN copy may still ACK; only fail after the grace expires). */
+    /** Record a NACK reason without completing. */
     fun noteNack(key: String, reason: String?) {
         if (reason != null) nackReasons[key] = reason
+    }
+
+    /** Record a NACK from one specific endpoint ("ip:port"). Never
+     *  completes the shared deferred: other endpoints may still ACK. */
+    fun noteNackFromEndpoint(key: String, endpoint: String, reason: String?) {
+        noteNack(key, reason)
+        nackEndpoints.computeIfAbsent(key) {
+            ConcurrentHashMap.newKeySet<String>()
+        }.add(endpoint)
+    }
+
+    fun nackEndpointsFor(key: String): Set<String> =
+        nackEndpoints[key]?.toSet() ?: emptySet()
+
+    /** True when a NACK arrived from this attempt's endpoint or IP. */
+    fun nackedFrom(key: String, host: String, port: Int): Boolean {
+        val endpoints = nackEndpoints[key] ?: return false
+        return endpoints.any { it == "$host:$port" || it.substringBeforeLast(":") == host }
     }
 
     /** Remove only if [own] is still registered AND this was the last ref. */
@@ -442,6 +530,7 @@ class PendingAckRegistry {
         if (remaining <= 0) {
             refCounts.remove(key)
             pending.remove(key, own)
+            nackEndpoints.remove(key)
         } else {
             refCounts[key] = remaining
         }
@@ -487,14 +576,38 @@ object OutboxPolicy {
     fun isDueParkedTimer(attempts: Int, nextRetryAt: Long, nowMs: Long): Boolean =
         isParked(attempts) && nextRetryAt <= nowMs
 
-    /** Frame-type priority partition: CONTACT first, then SECURE/media,
-     *  then receipts/call. Lower = earlier. */
-    fun framePriority(frameType: String): Int = when {
-        frameType.startsWith("CONTACT") -> 0
-        frameType == "SECURE" || frameType == "SECURE_PENDING" -> 1
-        frameType == "CALL_SIGNAL" -> 2
-        else -> 3
+    /** Frame-type priority (v1.1.9): ACCEPT/DECLINE first (they unblock
+     *  the peer), then CONTACT_REQ, then SECURE, then call/receipts.
+     *  Lower = earlier. */
+    fun framePriority(frameType: String): Int = when (frameType) {
+        "CONTACT_ACCEPT", "CONTACT_DECLINE" -> 0
+        "CONTACT_REQ" -> 1
+        "SECURE", "SECURE_PENDING" -> 2
+        "CALL_SIGNAL" -> 3
+        else -> 4
     }
+
+    /** Circuit-breaker lane (v1.1.9): a CONTACT failure must not skip
+     *  the SECURE probe and vice versa. */
+    fun lane(frameType: String): String = when {
+        frameType.startsWith("CONTACT") -> "CONTACT"
+        frameType == "SECURE" || frameType == "SECURE_PENDING" ||
+            frameType == "CALL_SIGNAL" -> "SECURE"
+        else -> "OTHER"
+    }
+
+    fun isContactFrame(frameType: String): Boolean =
+        frameType.startsWith("CONTACT")
+
+    /** CONTACT frames are NEVER breaker-skipped (owner: CONTACT_ACCEPT
+     *  SKIPPED_PEER_UNREACHABLE); other lanes skip only within lane. */
+    fun breakerSkips(failedLane: String?, frameType: String): Boolean =
+        failedLane != null && !isContactFrame(frameType) &&
+            lane(frameType) == failedLane
+
+    /** A skipped row's nextRetryAt may only move earlier, never later. */
+    fun skippedNextRetryAt(currentNextRetryAt: Long, breakerAt: Long): Long =
+        minOf(currentNextRetryAt, breakerAt)
 
     /** A forced retry inside the backoff window must not burn an attempt
      *  (sightings fire often; burning attempts parked live entries). */
@@ -591,23 +704,23 @@ object TcpEndpointPolicy {
         return if (viaTcp) {
             Registration(
                 lanIp = if (isLan) remoteIp else null,
-                lanPort = if (isLan) {
-                    advertisedListenPort.takeIf { it in 1..65535 }
-                        ?: knownLanPort.takeIf { it in 1..65535 } ?: 0
-                } else 0,
+                // v1.1.9: LAN port is always the canonical listen port.
+                lanPort = if (isLan) EndpointPolicy.LISTEN_PORT else 0,
                 publicIp = null, publicPort = 0,
                 lastAuthenticatedIp = null, lastAuthenticatedPort = 0
             )
         } else {
             Registration(
                 lanIp = if (isLan) remoteIp else null,
-                lanPort = if (isLan) {
-                    advertisedListenPort.takeIf { it in 1..65535 } ?: remotePort
-                } else 0,
+                lanPort = if (isLan) EndpointPolicy.LISTEN_PORT else 0,
                 publicIp = if (isLan) null else remoteIp,
                 publicPort = if (isLan) 0 else remotePort,
                 lastAuthenticatedIp = remoteIp,
-                lastAuthenticatedPort = remotePort
+                lastAuthenticatedPort = if (isLan) {
+                    EndpointPolicy.LISTEN_PORT
+                } else {
+                    remotePort
+                }
             )
         }
     }
@@ -619,7 +732,8 @@ object TcpEndpointPolicy {
     ): Int {
         val isLan = EndpointPolicy.isUsableLanIp(remoteIp)
         return when {
-            isLan && advertisedListenPort in 1..65535 -> advertisedListenPort
+            // v1.1.9: a LAN row always stores the canonical listen port.
+            isLan -> EndpointPolicy.LISTEN_PORT
             viaTcp && knownPort in 1..65535 -> knownPort
             // v1.1.7: TCP from a non-LAN source with no known port has
             // NO usable row port (0) — inventing the listen port here
@@ -692,24 +806,57 @@ object NodeIdPolicy {
         raw?.trim()?.lowercase()?.takeIf { isValidNodeId(it) }
 }
 
-/** Pure contact-frame acceptance policy (v1.1.8). */
+/** Pure contact-frame acceptance policy (v1.1.9 one-sided accept). */
 object ContactPolicy {
     /**
-     * CONTACT_ACCEPT/DECLINE only apply to an outgoing PENDING request
-     * with the matching requestId. A stray/forged ACCEPT for a peer we
-     * never asked (or an old requestId) must not create trust.
-     * Already-ACCEPTED with same requestId is idempotent-true.
+     * CONTACT_ACCEPT applies with ANY requestId when we have an
+     * outgoing PENDING/ACCEPTED request, or a peer row with no request
+     * row (QR/direct add). Owner UX: one-sided request -> accept is
+     * enough; requestId rotation/mismatch must not strand the accept.
+     * Refused: INCOMING PENDING (they asked us; an ACCEPT from them is
+     * not our acceptance) and DECLINED either direction. Already
+     * ACCEPTED is idempotent-true.
      */
-    fun acceptDeclineApplies(
+    fun acceptApplies(
+        direction: String?, status: String?, hasPeerRow: Boolean
+    ): Boolean = when {
+        status == "ACCEPTED" -> true
+        direction == "OUTGOING" && status == "PENDING" -> true
+        direction == null && status == null && hasPeerRow -> true
+        else -> false
+    }
+
+    /**
+     * CONTACT_DECLINE stays strict: only an outgoing PENDING request
+     * with the matching requestId (a stray DECLINE must not kill a
+     * live/accepted contact).
+     */
+    fun declineApplies(
         direction: String?, status: String?, storedRequestId: String?, frameRequestId: String
     ): Boolean {
         if (storedRequestId.isNullOrBlank() || storedRequestId != frameRequestId) return false
-        return (direction == "OUTGOING" && status == "PENDING") || status == "ACCEPTED"
+        return direction == "OUTGOING" && status == "PENDING"
     }
-    /** SECURE known gate: known peer, or outgoing pending/accepted we
-     *  initiated. An incoming-only/declined row is NOT trust. */
+
+    /** Back-compat name; now decline-strict semantics. */
+    fun acceptDeclineApplies(
+        direction: String?, status: String?, storedRequestId: String?, frameRequestId: String
+    ): Boolean = declineApplies(direction, status, storedRequestId, frameRequestId)
+
+    /**
+     * SECURE known gate, status-based (v1.1.9): ACCEPTED (either
+     * direction) or our outgoing PENDING. Legacy grandfather: a peer
+     * row with NO request row (pre-contact-flow contacts) stays known.
+     * A peer row beside an INCOMING PENDING/DECLINED row is NOT trust.
+     */
     fun secureSenderKnown(hasPeer: Boolean, direction: String?, status: String?): Boolean =
-        hasPeer || (direction == "OUTGOING" && (status == "PENDING" || status == "ACCEPTED"))
+        when {
+            status == "ACCEPTED" -> true
+            direction == "OUTGOING" && status == "PENDING" -> true
+            status == null && direction == null -> hasPeer
+            else -> false
+        }
+
     /** Broadcast CONTACT frames carry a recipient binding; receivers
      *  ignore frames addressed to someone else (LAN broadcast fallback). */
     fun addressedToMe(toField: String?, myNodeId: String?): Boolean {
@@ -802,4 +949,115 @@ object DiagnosticsPolicy {
     /** Breadcrumb lines mentioning this peer (full id or 8-char prefix). */
     fun breadcrumbsForPeer(peerNodeId: String, lines: List<String>): List<String> =
         lines.filter { it.contains(peerNodeId) || it.contains(peerNodeId.take(8)) }
+}
+
+/**
+ * Pure NAT/STUN policy (v1.1.9 port churn): carrier NAT mappings die in
+ * 30-60s, so the STUN keepalive runs every tick (<=20s) on the shared
+ * UDP socket; a reflexive change re-announces immediately; two STUN
+ * servers disagreeing on the mapped port = symmetric NAT (flagged in
+ * diagnostics, hole punching to a guessed port cannot work there).
+ */
+object NatPolicy {
+    const val STUN_KEEPALIVE_INTERVAL_MS: Long = 15_000L
+
+    fun reflexiveChanged(
+        oldIp: String?, oldPort: Int, newIp: String?, newPort: Int
+    ): Boolean =
+        newIp != null && newPort in 1..65535 &&
+            (oldIp != newIp || oldPort != newPort)
+
+    /** Symmetric when two servers see different mapped endpoints for
+     *  the same socket. Null (unknown) unless both answered. */
+    fun symmetricNat(
+        first: Pair<String, Int>?, second: Pair<String, Int>?
+    ): Boolean? {
+        if (first == null || second == null) return null
+        return first != second
+    }
+
+    /** DHT announce `port` field: the reflexive port when known (nodes
+     *  ignoring implied_port must still store a reachable port), else
+     *  the bound listen port. implied_port stays 1. */
+    fun announcePort(reflexivePort: Int, boundPort: Int): Int =
+        reflexivePort.takeIf { it in 1..65535 } ?: boundPort
+
+    /** Watchdog rebind guard: a UDP/listen port mismatch alone never
+     *  rebinds (fallback bind is stable); only a dead socket does, and
+     *  rebinds back off exponentially. */
+    fun watchdogShouldRebind(
+        udpAlive: Boolean, nowMs: Long, lastRebindMs: Long, backoffMs: Long
+    ): Boolean = !udpAlive && nowMs - lastRebindMs >= backoffMs
+
+    fun nextRebindBackoffMs(currentMs: Long): Long =
+        minOf(300_000L, maxOf(45_000L, currentMs * 2))
+}
+
+/** Pure send-race policy (v1.1.9 single race, no serial gauntlet). */
+object RacePolicy {
+    const val CONTACT_DEADLINE_MS: Long = 10_000L
+    const val SECURE_DEADLINE_MS: Long = 12_000L
+    const val PER_ATTEMPT_TIMEOUT_MS: Long = 4_000L
+    const val STAGGER_MS: Long = 250L
+    const val SECURE_BROADCAST_DELAY_MS: Long = 400L
+    const val DHT_RACE_CAP: Int = 4
+
+    fun deadlineMs(frameType: String): Long = when {
+        frameType.startsWith("CONTACT") -> CONTACT_DEADLINE_MS
+        else -> SECURE_DEADLINE_MS
+    }
+
+    /** CONTACT broadcasts on LAN at t=0; SECURE waits briefly so a
+     *  directed route can win without spraying the envelope. */
+    fun broadcastDelayMs(frameType: String): Long =
+        if (frameType.startsWith("CONTACT")) 0L else SECURE_BROADCAST_DELAY_MS
+}
+
+/**
+ * Negative endpoint cache (v1.1.9): endpoints that just failed a whole
+ * race are demoted for 5 minutes so the next send tries fresh routes
+ * first instead of re-chasing the same dead ephemeral ports.
+ */
+class NegativeEndpointCache(
+    private val ttlMs: Long = 300_000L
+) {
+    private val failedAtMs = ConcurrentHashMap<Pair<String, Int>, Long>()
+
+    fun markFailed(
+        endpoints: Collection<Pair<String, Int>>,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        endpoints.forEach { failedAtMs[it] = nowMs }
+        prune(nowMs)
+    }
+
+    fun markSucceeded(endpoint: Pair<String, Int>) {
+        failedAtMs.remove(endpoint)
+    }
+
+    fun isDemoted(
+        endpoint: Pair<String, Int>,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val at = failedAtMs[endpoint] ?: return false
+        if (nowMs - at >= ttlMs) {
+            failedAtMs.remove(endpoint, at)
+            return false
+        }
+        return true
+    }
+
+    fun demotedSet(nowMs: Long = System.currentTimeMillis()): Set<Pair<String, Int>> {
+        prune(nowMs)
+        return failedAtMs.keys.toSet()
+    }
+
+    private fun prune(nowMs: Long) {
+        failedAtMs.entries.removeIf { nowMs - it.value >= ttlMs }
+        if (failedAtMs.size > 512) {
+            failedAtMs.entries.sortedBy { it.value }
+                .take(failedAtMs.size - 512)
+                .forEach { failedAtMs.remove(it.key) }
+        }
+    }
 }

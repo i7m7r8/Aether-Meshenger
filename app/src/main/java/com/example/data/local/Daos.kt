@@ -231,6 +231,9 @@ interface OutboxDao {
     @Query("DELETE FROM outbox WHERE messageId = :messageId")
     suspend fun deleteForMessage(messageId: String)
 
+    @Query("DELETE FROM outbox WHERE peerNodeId = :peerNodeId AND frameType = :frameType")
+    suspend fun deleteForPeerType(peerNodeId: String, frameType: String)
+
     @Query("SELECT * FROM outbox WHERE peerNodeId = :peerNodeId ORDER BY createdAt ASC")
     suspend fun getForPeer(peerNodeId: String): List<OutboxEntity>
 

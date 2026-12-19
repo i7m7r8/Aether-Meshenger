@@ -46,7 +46,7 @@ object QrContactCodec {
             "id" to identity.nodeId,
             "name" to identity.displayName,
             "onion" to onion,
-            "port" to if (paranoidQr) "42420" else listenPort.toString(),
+            "port" to EndpointPolicy.LISTEN_PORT.toString(), // v1.1.9: QR LAN port canonical
             "pk" to identity.publicBundle,
             "fp" to identity.fingerprint
         )
@@ -80,7 +80,13 @@ object QrContactCodec {
                     val name = queryParams["name"]?.takeIf { it.isNotBlank() } ?: "Peer ${nodeId.take(6)}"
                     val mode = queryParams["mode"] ?: "normal"
                     val ip = queryParams["ip"]?.takeIf { it.isNotBlank() }
-                    val port = queryParams["port"]?.toIntOrNull() ?: 42420
+                    // v1.1.9: a LAN QR port is always canonical 42420,
+                    // whatever ephemeral port an older build emitted.
+                    val port = if (EndpointPolicy.isUsableLanIp(ip)) {
+                        EndpointPolicy.LISTEN_PORT
+                    } else {
+                        queryParams["port"]?.toIntOrNull() ?: EndpointPolicy.LISTEN_PORT
+                    }
                     val pubParts = queryParams["pub"]?.split(":")
                     val pubIp = pubParts?.getOrNull(0)?.takeIf { it.isNotBlank() }
                     val pubPort = pubParts?.getOrNull(1)?.toIntOrNull() ?: 0
@@ -108,8 +114,12 @@ object QrContactCodec {
                         ?: uri.userInfo?.trim()?.lowercase()?.takeIf { it.isNotBlank() }
                         ?: return null
                     val host = uri.host?.takeIf { it.isNotBlank() } ?: return null
-                    val port = if (uri.port > 0) uri.port else 42420
                     val isOnion = host.endsWith(".onion", ignoreCase = true)
+                    val port = when {
+                        EndpointPolicy.isUsableLanIp(host) -> EndpointPolicy.LISTEN_PORT
+                        uri.port > 0 -> uri.port
+                        else -> EndpointPolicy.LISTEN_PORT
+                    }
                     ParsedPeerQr(
                         nodeId = nodeId,
                         displayName = "Peer ${nodeId.take(6)}",
