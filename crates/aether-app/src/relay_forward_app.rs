@@ -649,6 +649,9 @@ async fn deliver_opened(
     let Ok(frame_bytes) = hex_decode(&payload.frame_hex) else {
         return false;
     };
+    // Custody delivery is rare (offline mail arriving), so
+    // it keeps the legacy full-refresh outcome at this
+    // boundary instead of the targeted row patch.
     crate::handle_ratchet_frame(
         state,
         node,
@@ -659,6 +662,7 @@ async fn deliver_opened(
         },
     )
     .await
+    .is_handled()
 }
 
 /// Deposit on outbox failure: seal a queued 1:1 message to its
@@ -920,7 +924,8 @@ pub async fn handle_relay_frame(
                             payload: datagram.ciphertext,
                         },
                     )
-                    .await,
+                    .await
+                    .is_handled(),
                 ),
                 None => Some(dispatch_volunteer(state, node, frame).await),
             }

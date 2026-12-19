@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 
 use aether_crypto::Identity;
 use aether_crypto::hash::blake3_hex;
-use aether_crypto::sig::{HybridSignature, HybridVerifyingKey};
+use aether_crypto::sig::{HybridSignature, HybridSigningKeypair, HybridVerifyingKey};
 
 use crate::envelope::CustomFrame;
 use crate::{MessagingError, Result};
@@ -118,7 +118,7 @@ impl SignedDeviceList {
             .ok_or_else(|| MessagingError::Invalid("bad device-list signature".into()))?;
         let signature = HybridSignature::from_bytes(&bytes)
             .map_err(|e| MessagingError::Invalid(format!("bad device-list signature: {e}")))?;
-        HybridSignature::verify(
+        HybridSigningKeypair::verify(
             public,
             &Self::signing_bytes(self.seq, &self.devices),
             &signature,

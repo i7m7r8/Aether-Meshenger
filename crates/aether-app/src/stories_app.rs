@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 use crate::{
     AppState, AppWindow, NodeRequest, StoryItem, avatar_index, display_name_for, format_time,
-    load_image_bytes, local_file_from_picked, localise_ui, now_millis, presence_for, refresh_chats,
+    load_image_bytes, local_file_from_picked, localise_ui, now_millis, presence_for,
     run_in_background, run_picker_blocking, save_extra_settings, tr,
 };
 
@@ -677,7 +677,10 @@ pub fn handle_frame(
         let state = state.clone();
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(app) = weak.upgrade() {
-                refresh_chats(&app, &state);
+                // A story frame changes only the stories row
+                // (and the open viewer below) — not the whole
+                // chat list and its cascade.
+                refresh_stories_row(&app, &state);
                 // A view receipt / delete for the story on
                 // screen updates the viewer in place.
                 if app.get_story_viewer_visible() {

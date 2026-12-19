@@ -90,9 +90,10 @@ pub struct IceConfig {
     pub stun_urls: Vec<String>,
     /// Optional user-configured TURN relay.
     pub turn: TurnConfig,
-    /// When `true` (and a TURN server is configured), only relay
-    /// candidates are used: the peers' local addresses never
-    /// appear in candidates. Ignored without a TURN server.
+    /// Signal's "Always relay calls": when `true`, only relay
+    /// candidates are used so the contact never learns our IP.
+    /// Fail-closed: without a TURN server the call cannot
+    /// connect — it never silently falls back to direct.
     pub relay_only: bool,
 }
 
@@ -123,8 +124,15 @@ impl IceConfig {
     /// servers first, then the TURN server when configured.
     #[must_use]
     pub fn ice_servers(&self) -> Vec<RTCIceServer> {
-        let mut servers: Vec<RTCIceServer> = self
-            .stun_urls
+        // Always-relay: no STUN either — a STUN query would hand
+        // our public address to a third party for candidates we
+        // are about to discard anyway.
+        let stun_urls: &[String] = if self.relay_only {
+            &[]
+        } else {
+            &self.stun_urls
+        };
+        let mut servers: Vec<RTCIceServer> = stun_urls
             .iter()
             .filter(|url| !url.trim().is_empty())
             .map(|url| RTCIceServer {
@@ -142,11 +150,24 @@ impl IceConfig {
         servers
     }
 
-    /// Whether relay-only mode applies: requested and a TURN
-    /// server is configured.
+    /// Whether relay-only mode applies. Deliberately NOT gated
+    /// on a TURN server being configured: "Always relay calls"
+    /// is a privacy promise, so with no relay available ICE
+    /// gets the relay transport policy and no candidates, and
+    /// the call fails — it never leaks our address direct.
     #[must_use]
     pub fn use_relay_only(&self) -> bool {
-        self.relay_only && self.turn.is_configured()
+        self.relay_only
+    }
+
+    /// Whether a gathered candidate may be signalled to the
+    /// peer under this config. In always-relay mode only
+    /// `typ relay` candidates leave the device; host/srflx
+    /// candidates (our LAN/public IP) are dropped here even if
+    /// the ICE agent gathered them despite the relay policy.
+    #[must_use]
+    pub fn candidate_may_be_signalled(&self, candidate: &str) -> bool {
+        !self.relay_only || candidate.contains(" typ relay")
     }
 }
 
@@ -342,6 +363,9 @@ pub struct CallEventHandler {
     /// ambient-spawn behaviour for handlers built outside a
     /// runtime.
     spawn_handle: Option<tokio::runtime::Handle>,
+    /// Always-relay-calls: drop non-relay candidates instead
+    /// of signalling them (see `IceConfig::candidate_may_be_signalled`).
+    relay_only: bool,
 }
 
 impl CallEventHandler {
@@ -354,6 +378,7 @@ impl CallEventHandler {
             track_sink: None,
             connected: None,
             spawn_handle: None,
+            relay_only: false,
         }
     }
 
@@ -369,6 +394,7 @@ impl CallEventHandler {
             track_sink: Some(track_sink),
             connected: None,
             spawn_handle: None,
+            relay_only: false,
         }
     }
 
@@ -385,6 +411,7 @@ impl CallEventHandler {
             track_sink,
             connected: Some(connected),
             spawn_handle: None,
+            relay_only: false,
         }
     }
 
@@ -393,6 +420,14 @@ impl CallEventHandler {
     /// build the handler on a runtime pass its handle here, so
     /// `on_track` never depends on an ambient tokio context.
     #[must_use]
+    /// Always-relay-calls: only `typ relay` candidates are
+    /// signalled; host/srflx candidates never leave the device.
+    #[must_use]
+    pub fn with_relay_only(mut self, relay_only: bool) -> Self {
+        self.relay_only = relay_only;
+        self
+    }
+
     pub fn with_spawn_handle(mut self, handle: tokio::runtime::Handle) -> Self {
         self.spawn_handle = Some(handle);
         self
@@ -415,6 +450,9 @@ impl PeerConnectionEventHandler for CallEventHandler {
         let Ok(init) = event.candidate.to_json() else {
             return;
         };
+        if self.relay_only && !init.candidate.contains(" typ relay") {
+            return;
+        }
         let Ok(json) = serde_json::to_string(&init) else {
             return;
         };
@@ -584,6 +622,7 @@ pub async fn create_peer_connection_configured(
     // handle so `on_track` spawns the remote-track pump there
     // instead of assuming an ambient tokio context on the
     // driver thread (see `CallEventHandler::spawn_handle`).
+    handler = handler.with_relay_only(ice.use_relay_only());
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         handler = handler.with_spawn_handle(handle);
     }
@@ -2325,6 +2364,27 @@ mod tests {
         assert!(!config.use_relay_only());
         config.relay_only = true;
         assert!(config.use_relay_only());
+        // Fail-closed: relay-only with no TURN still applies
+        // (call cannot connect, never falls back to direct),
+        // STUN servers are dropped, and only relay candidates
+        // may be signalled.
+        let mut no_turn = IceConfig::with_opt_in_stun();
+        no_turn.relay_only = true;
+        assert!(no_turn.use_relay_only());
+        assert!(no_turn.ice_servers().is_empty());
+        assert!(
+            !no_turn.candidate_may_be_signalled("candidate:1 1 udp 1 192.168.0.5 5000 typ host")
+        );
+        assert!(!no_turn.candidate_may_be_signalled(
+            "candidate:2 1 udp 1 203.0.113.9 5000 typ srflx raddr 192.168.0.5 rport 5000"
+        ));
+        assert!(no_turn.candidate_may_be_signalled(
+            "candidate:3 1 udp 1 198.51.100.7 6000 typ relay raddr 203.0.113.9 rport 5000"
+        ));
+        assert!(
+            IceConfig::direct_only()
+                .candidate_may_be_signalled("candidate:1 1 udp 1 192.168.0.5 5000 typ host")
+        );
         let servers = config.ice_servers();
         assert_eq!(servers.len(), 1);
         assert_eq!(

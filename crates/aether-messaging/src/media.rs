@@ -187,7 +187,8 @@ pub fn encrypt_media_frame(
     plaintext: &[u8],
 ) -> Result<MediaFrame> {
     let aad = media_frame_aad(conversation_id, kind, seq, timestamp_millis);
-    let payload = encrypt(media_key, plaintext, &aad).map_err(MessagingError::Crypto)?;
+    let payload = encrypt(media_key, &aether_crypto::padding::pad(plaintext), &aad)
+        .map_err(MessagingError::Crypto)?;
     Ok(MediaFrame {
         kind,
         seq,
@@ -288,7 +289,8 @@ pub fn decrypt_media_frame(
         frame.seq,
         frame.timestamp_millis,
     );
-    let plaintext = decrypt(media_key, &frame.payload, &aad).map_err(MessagingError::Crypto)?;
+    let padded = decrypt(media_key, &frame.payload, &aad).map_err(MessagingError::Crypto)?;
+    let plaintext = aether_crypto::padding::unpad(&padded).map_err(MessagingError::Crypto)?;
     receiver.accept_seq(frame.seq)?;
     Ok(plaintext)
 }

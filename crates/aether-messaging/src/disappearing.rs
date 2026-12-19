@@ -10,17 +10,82 @@
 //! inside the ratchet-encrypted envelope, and a peer that tampers
 //! with its own copy only deletes its own history.
 //!
-//! Expiry is enforced by a periodic sweep. [`sweep_expired`] is a
-//! pure function over `&Store`: it selects the expired messages.
-//! Actually deleting them is blocked on a missing store method —
-//! see the note on [`sweep_expired`] — the coordinator wires the
-//! sweep to a timer tick once that method lands.
+//! Expiry is enforced by a periodic sweep: [`sweep_expired`]
+//! deletes the expired messages (row + search/media indexes)
+//! through `Store::delete_message`; the app layer also removes
+//! the media file when it lives under the app data directory
+//! (never the sender's original photo elsewhere on disk).
+//!
+//! Timer changes sync to the peer with
+//! [`DisappearingTimerFrame`] over the ratchet custom-frame
+//! channel, Signal-style: one side changing the timer changes
+//! it for both, so neither side's new messages silently keep
+//! living under the old setting.
 //!
 //! [`MessageRecord::expires_at_millis`]: aether_store::records::MessageRecord::expires_at_millis
 
 use aether_store::{Store, records::MessageRecord};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
-use crate::{MessagingError, Result, types::Message};
+use crate::{MessagingError, Result, envelope::CustomFrame, types::Message};
+
+/// Custom-frame kind for a disappearing-timer change.
+pub const DISAPPEARING_TIMER_FRAME_KIND: &str = "disappearing_timer";
+
+/// One side changed the conversation's disappearing timer.
+/// Carried inside the ratchet-encrypted custom-frame channel,
+/// so the sender is authenticated; the receiver applies the
+/// same value locally (Signal behaviour) after validating it
+/// exactly like a local change.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DisappearingTimerFrame {
+    /// Conversation whose timer changed.
+    pub conversation_id: Uuid,
+    /// New timer in seconds, `None` = off.
+    pub timer_secs: Option<u64>,
+}
+
+impl DisappearingTimerFrame {
+    /// Encode as a ratchet custom frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when serialisation fails.
+    pub fn to_custom_frame(&self) -> Result<CustomFrame> {
+        Ok(CustomFrame {
+            kind: DISAPPEARING_TIMER_FRAME_KIND.to_string(),
+            payload_json: serde_json::to_string(self)
+                .map_err(|e| MessagingError::Invalid(e.to_string()))?,
+        })
+    }
+
+    /// Decode a custom frame; `Ok(None)` for other kinds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a malformed timer payload.
+    pub fn from_custom_frame(frame: &CustomFrame) -> Result<Option<Self>> {
+        if frame.kind != DISAPPEARING_TIMER_FRAME_KIND {
+            return Ok(None);
+        }
+        serde_json::from_str(&frame.payload_json)
+            .map(Some)
+            .map_err(|e| MessagingError::Invalid(e.to_string()))
+    }
+
+    /// Apply the peer's timer change to the local store.
+    /// Validation is identical to a local change: a forged or
+    /// buggy peer cannot set a 0 or over-long timer here.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unknown conversation or an
+    /// invalid timer value.
+    pub fn apply(&self, store: &Store) -> Result<()> {
+        set_timer(store, &self.conversation_id.to_string(), self.timer_secs)
+    }
+}
 
 /// Disappearing-timer presets offered by the timer picker, in
 /// seconds: 5 seconds, 1 minute, 1 hour, 1 day, 1 week.
@@ -135,25 +200,29 @@ pub fn expired_message_ids(store: &Store, now_millis: u64) -> Result<Vec<String>
     Ok(expired.into_iter().map(|record| record.id).collect())
 }
 
-/// Sweep expired messages at `now_millis`, returning the ids that
-/// were due for deletion.
+/// Sweep expired messages at `now_millis`: delete every due
+/// message (row plus its search-word and media index entries,
+/// via `Store::delete_message`) and return the ids that were
+/// deleted, earliest expiry first. Calling it twice is safe:
+/// the second call finds nothing left to delete.
 ///
-/// **Deletion is not yet performed by this function.** The store
-/// has no `delete_message` method (only `delete_conversation`),
-/// and deleting a message must also remove its search-word and
-/// media index entries, which only the store can do — so this
-/// function selects the expired ids and the coordinator deletes
-/// them once `Store::delete_message` lands (see
-/// `.coordinator/INTEGRATION-discovery.md` for the exact method).
-/// Until then, calling this twice returns the same ids: nothing
-/// is silently dropped, and nothing claims to be deleted that was
-/// not.
+/// The media *file* is the app layer's job (it knows the data
+/// directory and must never delete a sender's original photo
+/// outside it); callers that need the file gone read the
+/// record before sweeping.
 ///
 /// # Errors
 ///
-/// Returns an error when the store cannot be read.
+/// Returns an error when the store cannot be read or a delete
+/// fails.
 pub fn sweep_expired(store: &Store, now_millis: u64) -> Result<Vec<String>> {
-    expired_message_ids(store, now_millis)
+    let mut deleted = Vec::new();
+    for id in expired_message_ids(store, now_millis)? {
+        if store.delete_message(&id)? {
+            deleted.push(id);
+        }
+    }
+    Ok(deleted)
 }
 
 #[cfg(test)]
@@ -273,11 +342,55 @@ mod tests {
             sweep_expired(&store, 5_000).unwrap(),
             vec!["m-expired".to_string(), "m-at-edge".to_string()]
         );
+        // The sweep really deleted them: a second sweep is
+        // empty and the live messages are untouched.
+        assert!(sweep_expired(&store, 5_000).unwrap().is_empty());
+        assert!(store.get_message("m-expired").unwrap().is_none());
+        assert!(store.get_message("m-live").unwrap().is_some());
         // Before any expiry, nothing is due.
         assert_eq!(expired_message_ids(&store, 1_999).unwrap().len(), 0);
         assert!(is_expired(&message("x", "c1", 0, Some(10)), 10));
         assert!(!is_expired(&message("x", "c1", 0, Some(10)), 9));
         assert!(!is_expired(&message("x", "c1", 0, None), u64::MAX));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn timer_frame_round_trip_and_apply_validation() {
+        let (store, path) = test_store();
+        let conversation_id = Uuid::now_v7();
+        store
+            .put_conversation(&conversation(&conversation_id.to_string()))
+            .unwrap();
+        let frame = DisappearingTimerFrame {
+            conversation_id,
+            timer_secs: Some(3600),
+        };
+        let custom = frame.to_custom_frame().unwrap();
+        assert_eq!(custom.kind, DISAPPEARING_TIMER_FRAME_KIND);
+        let decoded = DisappearingTimerFrame::from_custom_frame(&custom)
+            .unwrap()
+            .unwrap();
+        decoded.apply(&store).unwrap();
+        assert_eq!(
+            timer_for(&store, &conversation_id.to_string()).unwrap(),
+            Some(3600)
+        );
+        // A peer cannot push an invalid timer past validation.
+        let forged = DisappearingTimerFrame {
+            conversation_id,
+            timer_secs: Some(0),
+        };
+        assert!(forged.apply(&store).is_err());
+        let off = DisappearingTimerFrame {
+            conversation_id,
+            timer_secs: None,
+        };
+        off.apply(&store).unwrap();
+        assert_eq!(
+            timer_for(&store, &conversation_id.to_string()).unwrap(),
+            None
+        );
         let _ = std::fs::remove_file(&path);
     }
 }

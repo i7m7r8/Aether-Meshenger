@@ -377,8 +377,8 @@ mod tests {
     use x25519_dalek::{PublicKey, StaticSecret};
 
     fn ratchet_pair() -> (Ratchet, Ratchet) {
-        let a_secret = StaticSecret::random_from_rng(SysRng);
-        let b_secret = StaticSecret::random_from_rng(SysRng);
+        let a_secret = StaticSecret::random_from_rng(&mut rand::rand_core::UnwrapErr(SysRng));
+        let b_secret = StaticSecret::random_from_rng(&mut rand::rand_core::UnwrapErr(SysRng));
         let a_pub = *PublicKey::from(&a_secret).as_bytes();
         let b_pub = *PublicKey::from(&b_secret).as_bytes();
         let shared = [7u8; 32];

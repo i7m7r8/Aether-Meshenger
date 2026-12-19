@@ -252,8 +252,8 @@ impl<'a> Reader<'a> {
 }
 
 /// Encounter handler: one identity + its custody store.
-/// Transport-agnostic; the caller moves frames.
-#[derive(Debug)]
+/// Transport-agnostic; the caller moves frames. No `Debug` derive:
+/// `Identity` holds secret keys and deliberately is not `Debug`.
 pub struct MeshSync {
     identity: Identity,
     store: CustodyStore,

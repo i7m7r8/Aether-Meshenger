@@ -63,6 +63,7 @@ pub mod types;
 pub mod typing;
 pub mod username;
 pub mod username_dht;
+pub mod view_once;
 
 pub use aether_crypto::noise::{
     EstablishedSession, InitiatorSessionHandshake, SESSION_PROLOGUE, SessionHandshakeMessage1,
@@ -79,8 +80,9 @@ pub use contact::{
 };
 pub use delete::{DeleteScope, delete_for_everyone, delete_for_me};
 pub use disappearing::{
-    DISAPPEARING_TIMER_PRESETS_SECS, MAX_DISAPPEARING_TIMER_SECS, assign_expiry,
-    expired_message_ids, expiry_for, is_expired, set_timer, sweep_expired, timer_for,
+    DISAPPEARING_TIMER_FRAME_KIND, DISAPPEARING_TIMER_PRESETS_SECS, DisappearingTimerFrame,
+    MAX_DISAPPEARING_TIMER_SECS, assign_expiry, expired_message_ids, expiry_for, is_expired,
+    set_timer, sweep_expired, timer_for,
 };
 pub use edit::{EDIT_WINDOW_MILLIS, can_edit, within_edit_window};
 pub use envelope::{Envelope, ReactionFrame, decrypt_envelope, encrypt_envelope, envelope_aad};
@@ -162,6 +164,10 @@ pub use username_dht::{
     USERNAME_CLAIM_TTL_MILLIS, USERNAME_CLAIM_VERSION, UsernameClaim, UsernameDhtError,
     UsernameLookup, lookup_username, lookup_username_candidates, publish_username_claim,
     username_infohash,
+};
+pub use view_once::{
+    MAX_VIEW_ONCE_ENTRIES, VIEW_ONCE_FRAME_KIND, ViewOnceBook, ViewOnceEntry, ViewOnceOpenedFrame,
+    ViewOnceState, view_once_eligible,
 };
 
 /// Errors returned by this crate.
