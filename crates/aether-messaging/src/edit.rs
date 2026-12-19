@@ -17,6 +17,9 @@
 //!   with no editable text (voice, video note, file, GIF,
 //!   sticker) are not: their stored body is empty and editing it
 //!   would be meaningless.
+//! - Edits are only allowed within [`EDIT_WINDOW_MILLIS`]
+//!   (24 hours) of the original send, enforced locally and on
+//!   receipt: a late edit frame is dropped, never applied.
 //! - An edit updates the stored body and `edited_millis` and
 //!   keeps the original `sent_millis`, id, sender and reactions.
 //!   The UI shows "edited" whenever `edited_millis` is set.
@@ -27,6 +30,28 @@ use uuid::Uuid;
 
 use crate::envelope::EditFrame;
 use crate::{now_millis, MessagingError, Result};
+
+/// How long after sending a message may still be edited: 24h.
+pub const EDIT_WINDOW_MILLIS: u64 = 24 * 60 * 60 * 1_000;
+
+/// Whether an edit at `edited_millis` is inside the 24h window
+/// for a message sent at `sent_millis`. The deadline is
+/// inclusive; a sender clock ahead of ours (edited before the
+/// stored send time) is allowed rather than punished.
+#[must_use]
+pub fn within_edit_window(sent_millis: u64, edited_millis: u64) -> bool {
+    edited_millis <= sent_millis.saturating_add(EDIT_WINDOW_MILLIS)
+}
+
+/// Whether `local_peer_id` may edit this record at `now_millis`
+/// (own message, editable kind, inside the 24h window). The UI
+/// uses this to show/hide the Edit action honestly.
+#[must_use]
+pub fn can_edit(record: &MessageRecord, local_peer_id: &str, now_millis: u64) -> bool {
+    record.sender_id == local_peer_id
+        && is_editable_kind(&record.kind)
+        && within_edit_window(record.sent_millis, now_millis)
+}
 
 /// Message kinds whose body (text, or caption) can be edited.
 #[must_use]
@@ -68,6 +93,11 @@ pub enum EditOutcome {
         /// Id from the frame.
         message_id: Uuid,
     },
+    /// The edit arrived after the 24h edit window.
+    WindowExpired {
+        /// Id from the frame.
+        message_id: Uuid,
+    },
 }
 
 /// Edit one of our own messages locally: validate, update the
@@ -86,6 +116,24 @@ pub fn edit_message(
     local_peer_id: &str,
     message_id: Uuid,
     new_body: &str,
+) -> Result<(MessageRecord, EditFrame)> {
+    edit_message_at(store, local_peer_id, message_id, new_body, now_millis())
+}
+
+/// [`edit_message`] with an explicit clock (tests, and callers
+/// that already sampled `now`).
+///
+/// # Errors
+///
+/// Returns an error when the message is unknown, is not ours,
+/// has no editable text, the new body is blank, or the 24h
+/// edit window has passed.
+pub fn edit_message_at(
+    store: &Store,
+    local_peer_id: &str,
+    message_id: Uuid,
+    new_body: &str,
+    now_millis: u64,
 ) -> Result<(MessageRecord, EditFrame)> {
     let Some(mut record) = store.get_message(&message_id.to_string())? else {
         return Err(MessagingError::Invalid(format!(
@@ -108,7 +156,12 @@ pub fn edit_message(
             "edited text must not be empty".to_string(),
         ));
     }
-    let edited_millis = now_millis();
+    if !within_edit_window(record.sent_millis, now_millis) {
+        return Err(MessagingError::Invalid(format!(
+            "message {message_id} can no longer be edited (24 hour edit window passed)"
+        )));
+    }
+    let edited_millis = now_millis;
     record.body = new_body.to_string();
     record.edited_millis = Some(edited_millis);
     store.put_message(&record)?;
@@ -148,6 +201,9 @@ pub fn apply_remote_edit(store: &Store, sender_id: &str, frame: &EditFrame) -> R
     } else {
         frame.edited_millis
     };
+    if !within_edit_window(record.sent_millis, edited_millis) {
+        return Ok(EditOutcome::WindowExpired { message_id });
+    }
     record.body.clone_from(&frame.new_body);
     record.edited_millis = Some(edited_millis);
     store.put_message(&record)?;
@@ -209,11 +265,11 @@ mod tests {
         let (store, path) = temp_store("local");
         let conv = Uuid::now_v7();
         let id = Uuid::now_v7();
-        put_message(&store, id, conv, "alice", "text", "hello", 1000);
+        put_message(&store, id, conv, "alice", "text", "hello", now_millis());
         let (record, frame) = edit_message(&store, "alice", id, "hello, edited").unwrap();
         assert_eq!(record.body, "hello, edited");
         assert!(record.edited_millis.is_some());
-        assert_eq!(record.sent_millis, 1000);
+        assert!(record.sent_millis > 0);
         assert_eq!(frame.message_id, id);
         assert_eq!(frame.new_body, "hello, edited");
         assert_eq!(frame.edited_millis, record.edited_millis.unwrap());
@@ -229,7 +285,7 @@ mod tests {
         let (store, path) = temp_store("reject");
         let conv = Uuid::now_v7();
         let id = Uuid::now_v7();
-        put_message(&store, id, conv, "alice", "text", "hello", 1000);
+        put_message(&store, id, conv, "alice", "text", "hello", now_millis());
         let err = edit_message(&store, "bob", id, "hijack").unwrap_err();
         assert!(err.to_string().contains("only the sender"), "error: {err}");
         let err = edit_message(&store, "alice", Uuid::now_v7(), "ghost").unwrap_err();
@@ -241,7 +297,7 @@ mod tests {
         );
         // A voice note has no editable text.
         let voice = Uuid::now_v7();
-        put_message(&store, voice, conv, "alice", "voice", "", 1001);
+        put_message(&store, voice, conv, "alice", "voice", "", now_millis());
         let err = edit_message(&store, "alice", voice, "caption?").unwrap_err();
         assert!(err.to_string().contains("no editable text"), "error: {err}");
         // The original is untouched by the rejections.
@@ -257,11 +313,19 @@ mod tests {
         let (store, path) = temp_store("caption");
         let conv = Uuid::now_v7();
         let image = Uuid::now_v7();
-        put_message(&store, image, conv, "alice", "image", "old caption", 1000);
+        put_message(
+            &store,
+            image,
+            conv,
+            "alice",
+            "image",
+            "old caption",
+            now_millis(),
+        );
         let (record, _) = edit_message(&store, "alice", image, "new caption").unwrap();
         assert_eq!(record.body, "new caption");
         let video = Uuid::now_v7();
-        put_message(&store, video, conv, "alice", "video", "", 1001);
+        put_message(&store, video, conv, "alice", "video", "", now_millis());
         let (record, _) = edit_message(&store, "alice", video, "added caption").unwrap();
         assert_eq!(record.body, "added caption");
         cleanup(&path);
@@ -381,5 +445,56 @@ mod tests {
         let bytes = encrypt_envelope(&key, &envelope).unwrap();
         let back = decrypt_envelope(&key, &bytes).unwrap();
         assert_eq!(back.edit.unwrap(), frame);
+    }
+
+    #[test]
+    fn edit_window_24h_enforced_locally_and_remotely() {
+        let (store, path) = temp_store("window");
+        let conv = Uuid::now_v7();
+        let sent = 1_700_000_000_000;
+        let id = Uuid::now_v7();
+        put_message(&store, id, conv, "alice", "text", "hello", sent);
+        // At the deadline: allowed. One millis past: refused.
+        assert!(within_edit_window(sent, sent + EDIT_WINDOW_MILLIS));
+        assert!(!within_edit_window(sent, sent + EDIT_WINDOW_MILLIS + 1));
+        let record = store.get_message(&id.to_string()).unwrap().unwrap();
+        assert!(can_edit(&record, "alice", sent + EDIT_WINDOW_MILLIS));
+        assert!(!can_edit(&record, "alice", sent + EDIT_WINDOW_MILLIS + 1));
+        assert!(!can_edit(&record, "bob", sent));
+        let (_, frame) = edit_message_at(
+            &store,
+            "alice",
+            id,
+            "just in time",
+            sent + EDIT_WINDOW_MILLIS,
+        )
+        .unwrap();
+        assert_eq!(frame.edited_millis, sent + EDIT_WINDOW_MILLIS);
+        let err = edit_message_at(
+            &store,
+            "alice",
+            id,
+            "too late",
+            sent + EDIT_WINDOW_MILLIS + 1,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("24 hour"), "error: {err}");
+        // A late remote frame is dropped, body untouched.
+        let outcome = apply_remote_edit(
+            &store,
+            "alice",
+            &EditFrame {
+                message_id: id,
+                new_body: "late rewrite".to_string(),
+                edited_millis: sent + EDIT_WINDOW_MILLIS + 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome, EditOutcome::WindowExpired { message_id: id });
+        assert_eq!(
+            store.get_message(&id.to_string()).unwrap().unwrap().body,
+            "just in time"
+        );
+        cleanup(&path);
     }
 }

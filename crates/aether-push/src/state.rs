@@ -139,15 +139,36 @@ pub fn load_push_state(data_dir: &Path) -> Result<PushState, PushError> {
     Ok(serde_json::from_slice(&json)?)
 }
 
-/// Save the push state to `push-state.json`.
+/// Save the push state to `push-state.json`, atomically
+/// (`.tmp` sibling + rename, so a crash mid-write cannot leave
+/// a truncated state file that fails to parse on next launch)
+/// and, on Unix, owner-only (`0600`): the file holds the
+/// registration token and capability URL.
 ///
 /// # Errors
 ///
 /// Returns an error when the file cannot be written.
 pub fn save_push_state(data_dir: &Path, state: &PushState) -> Result<(), PushError> {
+    use std::io::Write as _;
     let json = serde_json::to_vec_pretty(state)?;
-    std::fs::write(push_state_path(data_dir), json)?;
-    Ok(())
+    let path = push_state_path(data_dir);
+    let tmp = path.with_extension("json.tmp");
+    let write = (|| -> Result<(), PushError> {
+        let mut file = std::fs::File::create(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(&json)?;
+        file.sync_all()?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
+    })();
+    if write.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write
 }
 
 #[cfg(test)]
@@ -179,6 +200,23 @@ mod tests {
         assert_eq!(state.our_endpoint(), None);
         save_push_state(dir.path(), &state).unwrap();
         assert_eq!(load_push_state(dir.path()).unwrap(), state);
+    }
+
+    #[test]
+    fn save_leaves_no_tmp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        save_push_state(dir.path(), &PushState::default()).unwrap();
+        assert!(push_state_path(dir.path()).exists());
+        assert!(!dir.path().join("push-state.json.tmp").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(push_state_path(dir.path()))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
     }
 
     #[test]

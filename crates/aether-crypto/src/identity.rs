@@ -14,10 +14,10 @@ use crate::{CryptoError, Result};
 
 /// Magic bytes at the start of a serialised identity (see
 /// [`Identity::to_bytes`]).
-const IDENTITY_MAGIC: &[u8; 6] = b"YZID01";
+const IDENTITY_MAGIC: &[u8; 6] = b"YZID02";
 /// Magic bytes at the start of serialised public identity bytes (see
 /// [`Identity::public_identity_bytes`]).
-const PUBLIC_IDENTITY_MAGIC: &[u8; 6] = b"YZPB01";
+const PUBLIC_IDENTITY_MAGIC: &[u8; 6] = b"YZPB02";
 
 fn write_field(out: &mut Vec<u8>, field: &[u8]) {
     out.extend_from_slice(&u32::try_from(field.len()).unwrap_or(u32::MAX).to_le_bytes());
@@ -116,19 +116,17 @@ impl Identity {
 
     /// Serialise this identity, including its secret keys, to bytes.
     ///
-    /// Format (v1):
+    /// Format (v2, audit C4 — FIPS ML-KEM/ML-DSA, seed-form secrets):
     /// ```text
-    /// magic "YZID01" (6 bytes)
+    /// magic "YZID02" (6 bytes)
     /// u32 little-endian length || Ed25519 secret key (32 bytes)
-    /// u32 little-endian length || ML-DSA restorable secret: the raw
-    ///   secret key (4032 bytes) followed by the public key (1952 bytes)
-    /// u32 little-endian length || ML-KEM secret key (2400 bytes)
+    /// u32 little-endian length || ML-DSA seed (32 bytes)
+    /// u32 little-endian length || ML-KEM seed (64 bytes)
     /// u32 little-endian length || X25519 secret key (32 bytes)
     /// ```
-    /// The ML-DSA public key is stored alongside its secret key because
-    /// it cannot be derived from the secret key alone (see
-    /// [`HybridSigningKeypair::mldsa_secret_bytes`]). The ML-KEM public
-    /// key is not stored: it is embedded in the ML-KEM secret key.
+    /// Public halves are re-derived from the seeds on restore. v1
+    /// (`YZID01`, pre-standard Kyber/Dilithium expanded secrets) is
+    /// rejected: those identities must regenerate.
     ///
     /// These bytes contain secret key material: store them encrypted
     /// (see [`crate::persist::IdentityStore`]) and never transmit them.
@@ -151,7 +149,7 @@ impl Identity {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < IDENTITY_MAGIC.len() || &bytes[..IDENTITY_MAGIC.len()] != IDENTITY_MAGIC {
             return Err(CryptoError::InvalidInput(
-                "bad identity magic (expected YZID01)".to_string(),
+                "bad identity magic (expected YZID02)".to_string(),
             ));
         }
         let mut offset = IDENTITY_MAGIC.len();
@@ -186,7 +184,7 @@ impl Identity {
 
     /// Serialise the public half of this identity to bytes.
     ///
-    /// Format (v1): magic `"YZPB01"` (6 bytes), then two
+    /// Format (v2): magic `"YZPB02"` (6 bytes), then two
     /// u32 little-endian length-prefixed fields: the serialised hybrid
     /// signing public key, then the serialised hybrid KEM public key.
     /// Parse with [`PublicIdentity::from_bytes`]. These bytes are safe
@@ -231,7 +229,7 @@ impl PublicIdentity {
             || &bytes[..PUBLIC_IDENTITY_MAGIC.len()] != PUBLIC_IDENTITY_MAGIC
         {
             return Err(CryptoError::InvalidInput(
-                "bad public identity magic (expected YZPB01)".to_string(),
+                "bad public identity magic (expected YZPB02)".to_string(),
             ));
         }
         let mut offset = PUBLIC_IDENTITY_MAGIC.len();
@@ -264,6 +262,11 @@ mod tests {
         let other = Identity::generate();
         assert_ne!(id.fingerprint(), other.fingerprint());
         assert_ne!(id.safety_number_against(&other.fingerprint()), "");
+        // Audit C2: both sides compute the same safety number.
+        assert_eq!(
+            id.safety_number_against(&other.fingerprint()),
+            other.safety_number_against(&id.fingerprint())
+        );
     }
 
     #[test]

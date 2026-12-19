@@ -570,7 +570,33 @@ impl Ratchet {
     ///
     /// Returns an error if the operation fails.
     pub fn decrypt(&mut self, message: &RatchetMessage, associated_data: &[u8]) -> Result<Vec<u8>> {
+        // Audit C3: verify before mutating. Run the whole decrypt
+        // (header, chain finalisation, DH step, skipped-key caching)
+        // on a trial copy and commit only on AEAD success, so a
+        // corrupted, tampered or reflected message can never advance
+        // or destroy the live session state.
+        let mut trial = self.clone();
+        let plaintext = trial.decrypt_inner(message, associated_data)?;
+        *self = trial;
+        Ok(plaintext)
+    }
+
+    /// Body of [`Ratchet::decrypt`], run on a trial copy; see there.
+    fn decrypt_inner(
+        &mut self,
+        message: &RatchetMessage,
+        associated_data: &[u8],
+    ) -> Result<Vec<u8>> {
         let header = self.decrypt_header(message, associated_data)?;
+        // Reflection: a header naming our own DH public key is our own
+        // message bounced back at us (header keys are currently shared
+        // between directions, audit H1). An honest peer never sends
+        // our keypair, so reject instead of treating it as a rotation.
+        if header.dh_public == self.dh_public {
+            return Err(CryptoError::VerificationFailed(
+                "ratchet header names our own DH public key (reflected message)".into(),
+            ));
+        }
         let message_key = if Some(header.dh_public) == self.remote_public {
             self.current_chain_message_key(header.message_number)?
         } else if Some(header.dh_public) == self.previous_remote_public {
@@ -854,5 +880,76 @@ mod tests {
         let msg = a.encrypt(b"one hundredth", b"").unwrap();
         assert_eq!(b.decrypt(&msg, b"").unwrap(), b"one hundredth");
         assert!(a.should_rekey());
+    }
+
+    /// Audit C3 regression: a tampered body must not advance the
+    /// receiving chain — the genuine message still decrypts after it.
+    #[test]
+    fn ratchet_tampered_body_does_not_advance_state() {
+        let (mut a, mut b) = pair();
+        let m0 = a.encrypt(b"zero", b"").unwrap();
+        let m1 = a.encrypt(b"one", b"").unwrap();
+        // Tamper m1's body and deliver it first: stepping to message 1
+        // (caching key 0) must be rolled back on AEAD failure.
+        let mut bad = m1.clone();
+        let last = bad.ciphertext.len() - 1;
+        bad.ciphertext[last] ^= 1;
+        assert!(b.decrypt(&bad, b"").is_err());
+        // State untouched: m0 and the genuine m1 both still decrypt.
+        assert_eq!(b.decrypt(&m0, b"").unwrap(), b"zero");
+        assert_eq!(b.decrypt(&m1, b"").unwrap(), b"one");
+    }
+
+    /// Audit C3 regression: a tampered message that would trigger a
+    /// DH rotation must not rotate the receiving chain.
+    #[test]
+    fn ratchet_tampered_rotation_does_not_destroy_session() {
+        let (mut a, mut b) = pair();
+        let m0 = a.encrypt(b"before", b"").unwrap();
+        assert_eq!(b.decrypt(&m0, b"").unwrap(), b"before");
+        a.rotate();
+        let m1 = a.encrypt(b"after rotation", b"").unwrap();
+        let mut bad = m1.clone();
+        let last = bad.ciphertext.len() - 1;
+        bad.ciphertext[last] ^= 1;
+        assert!(b.decrypt(&bad, b"").is_err());
+        // The genuine rotation message still decrypts, and the session
+        // continues in both directions.
+        assert_eq!(b.decrypt(&m1, b"").unwrap(), b"after rotation");
+        let reply = b.encrypt(b"reply", b"").unwrap();
+        assert_eq!(a.decrypt(&reply, b"").unwrap(), b"reply");
+    }
+
+    /// Audit C3 regression: reflecting Alice's own message back to
+    /// Alice is rejected and leaves her session fully usable.
+    #[test]
+    fn ratchet_reflected_message_is_rejected_without_damage() {
+        let (mut a, mut b) = pair();
+        let mine = a.encrypt(b"from alice", b"").unwrap();
+        assert!(a.decrypt(&mine, b"").is_err());
+        // Bob can still receive it, and Alice can still receive Bob's.
+        assert_eq!(b.decrypt(&mine, b"").unwrap(), b"from alice");
+        let reply = b.encrypt(b"from bob", b"").unwrap();
+        assert_eq!(a.decrypt(&reply, b"").unwrap(), b"from bob");
+        // Also after Alice rotates: reflection of a new-chain message.
+        a.rotate();
+        let mine2 = a.encrypt(b"alice rotated", b"").unwrap();
+        assert!(a.decrypt(&mine2, b"").is_err());
+        assert_eq!(b.decrypt(&mine2, b"").unwrap(), b"alice rotated");
+    }
+
+    /// Audit C3 regression: a tampered skipped (late) message must not
+    /// consume its cached key.
+    #[test]
+    fn ratchet_tampered_skipped_message_keeps_cached_key() {
+        let (mut a, mut b) = pair();
+        let m0 = a.encrypt(b"zero", b"").unwrap();
+        let m1 = a.encrypt(b"one", b"").unwrap();
+        assert_eq!(b.decrypt(&m1, b"").unwrap(), b"one");
+        let mut bad = m0.clone();
+        let last = bad.ciphertext.len() - 1;
+        bad.ciphertext[last] ^= 1;
+        assert!(b.decrypt(&bad, b"").is_err());
+        assert_eq!(b.decrypt(&m0, b"").unwrap(), b"zero");
     }
 }

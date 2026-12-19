@@ -17,6 +17,9 @@ export component Avatar inherits Rectangle {
     in property <bool> online: false;
     in property <bool> show-presence: false;
     in property <length> size: 48px;
+    // Off by default so a chat-row avatar does not swallow
+    // the row's own tap; header/story avatars opt in.
+    in property <bool> clickable: false;
     callback clicked();
     width: size; height: size;
     border-radius: size / 2;
@@ -34,7 +37,7 @@ export component Avatar inherits Rectangle {
         background: online ? Theme.teal : Theme.muted;
         border-width: 2px; border-color: Theme.window;
     }
-    TouchArea { clicked => { root.clicked(); } }
+    TouchArea { enabled: clickable; clicked => { root.clicked(); } }
 }
 
 export component VerifiedBadge inherits Rectangle {
@@ -81,11 +84,17 @@ export component NodePill inherits Rectangle {
 // is bright teal, delivered white, sent single, queued clock.
 // Pair with S.seen + time under the last read message.
 export component SeenTicks inherits Text {
-    in property <string> status; // queued|sent|delivered|read
-    text: status == "read" || status == "delivered" ? "✓✓"
-        : status == "sent" ? "✓" : "◷";
+    // queued ◷ · sent ✓ · delivered ✓✓ (white-70) ·
+    // read ✓✓ (bright teal) · viewed 👁 (bright teal, media
+    // actually opened — distinct from read) · failed !
+    in property <string> status;
+    text: status == "viewed" ? "👁"
+        : status == "read" || status == "delivered" ? "✓✓"
+        : status == "sent" ? "✓"
+        : status == "failed" ? "!" : "◷";
     font-size: 11px; font-weight: 700;
-    color: status == "read" ? #5FF0C8 : #FFFFFFB3;
+    color: status == "read" || status == "viewed" ? #5FF0C8
+        : status == "failed" ? #FF8A80 : #FFFFFFB3;
 }
 
 // Animated typing bubble (today: static text pill above list).
@@ -149,12 +158,14 @@ export component CallButton inherits VerticalLayout {
     in property <string> glyph;
     in property <string> label;
     in property <string> kind: "normal";
+    in property <length> size: 64px;
     callback clicked();
+    width: size + 20px;
     spacing: 6px;
     HorizontalLayout {
         alignment: center;
         Rectangle {
-            width: 64px; height: 64px; border-radius: 32px;
+            width: size; height: size; border-radius: size / 2;
             background: kind == "end" ? Theme.danger-bg
                       : kind == "accept" || kind == "active"
                         ? Theme.teal : #FFFFFF26;
@@ -170,7 +181,7 @@ export component CallButton inherits VerticalLayout {
     }
     Text {
         text: label; font-size: 12px; color: #D7E3F5;
-        horizontal-alignment: center;
+        horizontal-alignment: center; overflow: elide;
     }
 }
 

@@ -1,5 +1,9 @@
 //! Push notifications for aether: `UnifiedPush`, FCM (sender-side),
-//! local notifications, and the incoming-call ringtone.
+//! local notifications, and the incoming-call ringtone — plus the
+//! delta update client ([`update`]: GitHub Releases check,
+//! `AEDLT001` patch apply, SHA-256 + signing-certificate
+//! verification, fail-closed), which lives here because this crate
+//! already owns the app's sender-side HTTPS.
 //!
 //! # Why this crate exists
 //!
@@ -55,6 +59,7 @@ mod ringtone;
 mod sender;
 mod state;
 mod unifiedpush;
+pub mod update;
 
 pub use endpoint::{
     PushEndpoint, MAX_PUSH_USER_DATA_BYTES, PUSH_USER_DATA_PREFIX, UP_ENDPOINT_MAX_BYTES,
@@ -67,17 +72,23 @@ pub use notifier::{CommandNotifier, LocalNotifier, NoopNotifier};
 pub use ringtone::{NoopRingtone, RingtoneController, RingtonePlayer};
 pub use sender::{
     decide_notification, should_notify, NotificationContext, NotificationDecision, PushManager,
-    WakeOutcome,
+    WakeOutcome, WAKE_PING_MIN_INTERVAL, WAKE_PING_RETRY_INTERVAL,
 };
 pub use state::{load_push_state, save_push_state, PushState, PUSH_STATE_FILE_NAME};
 pub use unifiedpush::{
     RegistrationFailureReason, UnifiedPushSender, WakePing, PUSH_MESSAGE_MAX_BYTES,
+    WAKE_PING_TTL_SECS, WAKE_PING_URGENCY,
 };
 pub use unifiedpush::{
     UP_ACTION_MESSAGE, UP_ACTION_MESSAGE_ACK, UP_ACTION_NEW_ENDPOINT,
     UP_ACTION_RAISE_TO_FOREGROUND, UP_ACTION_REGISTER, UP_ACTION_REGISTRATION_FAILED,
     UP_ACTION_TEMP_UNAVAILABLE, UP_ACTION_UNREGISTER, UP_ACTION_UNREGISTERED, UP_DUMMY_APP_PACKAGE,
     UP_REGISTRATION_DESCRIPTION,
+};
+pub use update::{
+    apk_cert_sha256_fingerprints, apply_delta, sha256_hex, verify_apk, DeltaAsset, InstalledApp,
+    UpdateAsset, UpdateClient, UpdateError, UpdateManifest, UpdateOffer, DELTA_MAGIC,
+    GITHUB_API_BASE, MAX_APK_BYTES, MAX_MANIFEST_BYTES, UPDATE_MANIFEST_NAME,
 };
 
 /// Errors from the push layer.

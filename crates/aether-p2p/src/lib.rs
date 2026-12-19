@@ -30,17 +30,19 @@
 pub mod dht;
 pub mod discovery;
 pub mod endpoints;
+pub mod fragment;
 pub mod identity;
 pub mod node;
 pub mod protocol;
 pub mod search;
+pub mod stun;
 
 pub use dht::{
     endpoint_data_for, DhtDiagnostics, DhtDiscovery, DhtLookup, DhtStatus,
     DEFAULT_DHT_LOOKUP_TIMEOUT, DHT_BOOTSTRAP_NODES, DHT_RECORD_TTL_SECS,
 };
 pub use discovery::{
-    advertise_port, Discovery, KnownPeerCache, MdnsDiscovery, MdnsStatus, PeerInfo,
+    advertise_port, Discovery, KnownPeerCache, MdnsDiscovery, MdnsEvent, MdnsStatus, PeerInfo,
     MDNS_SERVICE_TYPE,
 };
 pub use identity::{

@@ -3,6 +3,8 @@
 use std::path::{Path, PathBuf};
 
 use aether_crypto::aead::{decrypt, derive_key, encrypt};
+use argon2::{Algorithm, Argon2, Params, Version};
+use rand::RngCore;
 use redb::{Database, ReadableTable, TableDefinition, TableHandle, WriteTransaction};
 use serde::{de::DeserializeOwned, Serialize};
 
@@ -68,6 +70,128 @@ const MSG_BY_CONV: TableDefinition<&str, &[u8]> = TableDefinition::new("msg_by_c
 const WORD_INDEX: TableDefinition<&str, &[u8]> = TableDefinition::new("word_index");
 /// Index: `conversation_id:media_id` -> media id.
 const MEDIA_BY_CONV: TableDefinition<&str, &[u8]> = TableDefinition::new("media_by_conv");
+/// Store header (audit C5/H5): one plaintext record, key
+/// [`HEADER_KEY`], holding the key mode, the per-database Argon2id
+/// salt + parameters (passphrase mode), and an AEAD key-check canary
+/// encrypted under the store key. The canary lets `open` reject a
+/// wrong key/passphrase immediately instead of mixing writes under
+/// two keys; the salt/parameters are bound into the canary AAD so
+/// tampering with them is detected.
+const STORE_HEADER: TableDefinition<&str, &[u8]> = TableDefinition::new("store_header");
+const HEADER_KEY: &str = "header_v2";
+const HEADER_MAGIC: &[u8; 8] = b"AETHDR02";
+const HEADER_MODE_EXPLICIT: u8 = 0;
+const HEADER_MODE_PASSPHRASE: u8 = 1;
+const HEADER_SALT_LEN: usize = 16;
+/// Argon2id parameters for new passphrase stores: 64 MiB, t=3, p=1
+/// (audit C5; above the 19 MiB/t=2 floor).
+const ARGON2_M_KIB: u32 = 65_536;
+const ARGON2_T: u32 = 3;
+const ARGON2_P: u32 = 1;
+const CANARY_PLAINTEXT: &[u8] = b"aether store key check v2";
+
+/// Parsed [`STORE_HEADER`] record.
+struct StoreHeader {
+    mode: u8,
+    salt: [u8; HEADER_SALT_LEN],
+    m_kib: u32,
+    t: u32,
+    p: u32,
+    canary: Vec<u8>,
+}
+
+impl StoreHeader {
+    /// Header prefix (everything except the canary); also the canary
+    /// AAD, so mode/salt/parameter tampering fails verification.
+    fn prefix(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + 1 + HEADER_SALT_LEN + 12);
+        out.extend_from_slice(HEADER_MAGIC);
+        out.push(self.mode);
+        out.extend_from_slice(&self.salt);
+        out.extend_from_slice(&self.m_kib.to_le_bytes());
+        out.extend_from_slice(&self.t.to_le_bytes());
+        out.extend_from_slice(&self.p.to_le_bytes());
+        out
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut out = self.prefix();
+        out.extend_from_slice(&self.canary);
+        out
+    }
+
+    fn decode(bytes: &[u8]) -> crate::Result<Self> {
+        let prefix_len = 8 + 1 + HEADER_SALT_LEN + 12;
+        if bytes.len() <= prefix_len || &bytes[..8] != HEADER_MAGIC {
+            return Err(crate::StoreError::Invalid("corrupt store header".into()));
+        }
+        let read_u32 =
+            |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4-byte field"));
+        Ok(Self {
+            mode: bytes[8],
+            salt: bytes[9..9 + HEADER_SALT_LEN]
+                .try_into()
+                .expect("salt field"),
+            m_kib: read_u32(9 + HEADER_SALT_LEN),
+            t: read_u32(13 + HEADER_SALT_LEN),
+            p: read_u32(17 + HEADER_SALT_LEN),
+            canary: bytes[prefix_len..].to_vec(),
+        })
+    }
+
+    /// Build a header whose canary is encrypted under `key`.
+    fn sealed(
+        mode: u8,
+        salt: [u8; HEADER_SALT_LEN],
+        m_kib: u32,
+        t: u32,
+        p: u32,
+        key: &[u8; 32],
+    ) -> crate::Result<Self> {
+        let mut header = Self {
+            mode,
+            salt,
+            m_kib,
+            t,
+            p,
+            canary: Vec::new(),
+        };
+        header.canary = encrypt(key, CANARY_PLAINTEXT, &header.prefix())?;
+        Ok(header)
+    }
+
+    /// Whether `key` is the key this header was sealed with.
+    fn verify_key(&self, key: &[u8; 32]) -> bool {
+        decrypt(key, &self.canary, &self.prefix()).is_ok_and(|plain| plain == CANARY_PLAINTEXT)
+    }
+}
+
+/// Derive the store key from a passphrase with Argon2id and the
+/// per-database random salt (audit C5: replaces the old fast,
+/// fixed-salt HKDF derivation). Parameters read from a header are
+/// range-checked first, so a tampered header cannot force a huge
+/// allocation before the canary check runs.
+fn derive_passphrase_key(
+    passphrase: &str,
+    salt: &[u8; HEADER_SALT_LEN],
+    m_kib: u32,
+    t: u32,
+    p: u32,
+) -> crate::Result<[u8; 32]> {
+    if !(8..=262_144).contains(&m_kib) || !(1..=10).contains(&t) || !(1..=8).contains(&p) {
+        return Err(crate::StoreError::Invalid(
+            "store header KDF parameters out of range".into(),
+        ));
+    }
+    let params = Params::new(m_kib, t, p, Some(32))
+        .map_err(|e| crate::StoreError::Invalid(format!("argon2 parameters rejected: {e}")))?;
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut key = [0u8; 32];
+    argon2
+        .hash_password_into(passphrase.as_bytes(), salt, &mut key)
+        .map_err(|e| crate::StoreError::Invalid(format!("argon2 derivation failed: {e}")))?;
+    Ok(key)
+}
 
 /// Split text into lowercase search words on whitespace/punctuation.
 fn tokenize(text: &str) -> Vec<String> {
@@ -140,6 +264,15 @@ impl Store {
     ///
     /// Returns an error if the operation fails.
     pub fn open(path: impl AsRef<Path>, key: [u8; 32]) -> Result<Self> {
+        let store = Self::open_unverified(path, key)?;
+        store.verify_or_seal_header(&key)?;
+        Ok(store)
+    }
+
+    /// Open the database file and create tables, without key
+    /// verification. Callers must verify/seal the header before
+    /// returning the store to anyone.
+    fn open_unverified(path: impl AsRef<Path>, key: [u8; 32]) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -156,20 +289,152 @@ impl Store {
         Ok(store)
     }
 
+    /// Audit C5/H5 key check for [`Store::open`]: if a header exists,
+    /// `key` must open its canary; a legacy headerless database with
+    /// records must decrypt one record under `key` (then the header
+    /// is sealed); an empty database gets a fresh explicit-key
+    /// header. A wrong key is an error here, never a store that
+    /// mixes writes under two keys.
+    fn verify_or_seal_header(&self, key: &[u8; 32]) -> Result<()> {
+        if let Some(header) = self.read_header()? {
+            if header.verify_key(key) {
+                return Ok(());
+            }
+            return Err(crate::StoreError::Invalid(
+                "wrong store key (key-check canary failed)".into(),
+            ));
+        }
+        if self.has_any_record()? && !self.key_decrypts_a_record(key)? {
+            return Err(crate::StoreError::Invalid(
+                "wrong store key for existing database".into(),
+            ));
+        }
+        let header =
+            StoreHeader::sealed(HEADER_MODE_EXPLICIT, [0u8; HEADER_SALT_LEN], 0, 0, 0, key)?;
+        self.write_header(&header)
+    }
+
+    fn read_header(&self) -> Result<Option<StoreHeader>> {
+        let txn = self.db.begin_read()?;
+        let raw = {
+            let t = txn.open_table(STORE_HEADER)?;
+            t.get(HEADER_KEY)?.map(|v| v.value().to_vec())
+        };
+        raw.as_deref().map(StoreHeader::decode).transpose()
+    }
+
+    fn write_header(&self, header: &StoreHeader) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        {
+            let mut t = txn.open_table(STORE_HEADER)?;
+            t.insert(HEADER_KEY, header.encode().as_slice())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// Whether any value table holds a record.
+    fn has_any_record(&self) -> Result<bool> {
+        let txn = self.db.begin_read()?;
+        for table in VALUE_TABLES {
+            let t = txn.open_table(table)?;
+            if t.iter()?.next().is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether `key` decrypts at least one existing record (legacy
+    /// headerless-database key check).
+    fn key_decrypts_a_record(&self, key: &[u8; 32]) -> Result<bool> {
+        let txn = self.db.begin_read()?;
+        for table in VALUE_TABLES {
+            let mut first: Option<(String, Vec<u8>)> = None;
+            {
+                let t = txn.open_table(table)?;
+                let mut iter = t.iter()?;
+                let item = iter.next();
+                drop(iter);
+                if let Some(item) = item {
+                    let (k, v) = item?;
+                    first = Some((k.value().to_string(), v.value().to_vec()));
+                }
+            }
+            if let Some((record_key, ciphertext)) = first {
+                let mut aad = table.name().as_bytes().to_vec();
+                aad.push(b':');
+                aad.extend_from_slice(record_key.as_bytes());
+                return Ok(decrypt(key, &ciphertext, &aad).is_ok());
+            }
+        }
+        Ok(false)
+    }
+
     /// Open a store with a key derived from a passphrase.
-    /// The passphrase is *not* stored; losing it loses the database.
-    /// This is a v1 convenience — production should use the OS keychain.
+    ///
+    /// Audit C5: derivation is Argon2id (64 MiB, t=3) with a
+    /// per-database random salt stored in the store header — not the
+    /// old fast HKDF with a fixed salt. The passphrase is *not*
+    /// stored; losing it loses the database. A wrong passphrase is
+    /// rejected by the header canary. A legacy headerless database
+    /// created by the old HKDF derivation is migrated in place
+    /// (records re-encrypted under the Argon2id key in the same
+    /// transaction that seals the new header). A store sealed with
+    /// an explicit key is refused here rather than silently
+    /// re-derived.
     ///
     /// # Errors
     ///
-    /// Returns an error if the operation fails.
+    /// Returns an error on a wrong passphrase, a corrupt header, or
+    /// a store that is not passphrase-protected.
     pub fn open_with_passphrase(path: impl AsRef<Path>, passphrase: &str) -> Result<Self> {
-        let key = derive_key(
+        // Placeholder key; replaced before the store is returned.
+        let store = Self::open_unverified(path, [0u8; 32])?;
+        if let Some(header) = store.read_header()? {
+            if header.mode != HEADER_MODE_PASSPHRASE {
+                return Err(crate::StoreError::Invalid(
+                    "store is sealed with an explicit key, not a passphrase".into(),
+                ));
+            }
+            let key =
+                derive_passphrase_key(passphrase, &header.salt, header.m_kib, header.t, header.p)?;
+            if !header.verify_key(&key) {
+                return Err(crate::StoreError::Invalid("wrong passphrase".into()));
+            }
+            *store.lock_key() = key;
+            return Ok(store);
+        }
+        // No header: fresh database, or a legacy HKDF-passphrase one.
+        let mut salt = [0u8; HEADER_SALT_LEN];
+        rand::rngs::OsRng.fill_bytes(&mut salt);
+        let new_key = derive_passphrase_key(passphrase, &salt, ARGON2_M_KIB, ARGON2_T, ARGON2_P)?;
+        let header = StoreHeader::sealed(
+            HEADER_MODE_PASSPHRASE,
+            salt,
+            ARGON2_M_KIB,
+            ARGON2_T,
+            ARGON2_P,
+            &new_key,
+        )?;
+        if !store.has_any_record()? {
+            store.write_header(&header)?;
+            *store.lock_key() = new_key;
+            return Ok(store);
+        }
+        // Legacy migration: verify the passphrase against the old
+        // fixed-salt HKDF key, then rekey + seal header atomically.
+        let legacy_key = derive_key(
             passphrase.as_bytes(),
             b"aether store",
             b"aether store key v1",
         );
-        Self::open(path, key)
+        if !store.key_decrypts_a_record(&legacy_key)? {
+            return Err(crate::StoreError::Invalid("wrong passphrase".into()));
+        }
+        *store.lock_key() = legacy_key;
+        store.rekey_with_header(new_key, &header)?;
+        Ok(store)
     }
 
     fn init_tables(&self) -> Result<()> {
@@ -192,6 +457,7 @@ impl Store {
             let _ = txn.open_table(MSG_BY_CONV)?;
             let _ = txn.open_table(WORD_INDEX)?;
             let _ = txn.open_table(MEDIA_BY_CONV)?;
+            let _ = txn.open_table(STORE_HEADER)?;
         }
         txn.commit()?;
         Ok(())
@@ -331,6 +597,24 @@ impl Store {
     /// Returns an error if any value cannot be decrypted with the
     /// current key or the rewrite fails.
     pub fn rekey(&self, new_key: [u8; 32]) -> Result<()> {
+        // Rekeying seals an explicit-key header: afterwards the store
+        // opens with `new_key` via `Store::open`, and a previous
+        // passphrase no longer opens it.
+        let header = StoreHeader::sealed(
+            HEADER_MODE_EXPLICIT,
+            [0u8; HEADER_SALT_LEN],
+            0,
+            0,
+            0,
+            &new_key,
+        )?;
+        self.rekey_with_header(new_key, &header)
+    }
+
+    /// [`Store::rekey`] with the header to seal in the same write
+    /// transaction as the record rewrite, so a crash cannot leave
+    /// records and header sealed under different keys.
+    fn rekey_with_header(&self, new_key: [u8; 32], header: &StoreHeader) -> Result<()> {
         let mut guard = self.lock_key();
         let old_key = *guard;
         if old_key == new_key {
@@ -352,6 +636,10 @@ impl Store {
                     let ciphertext = encrypt(&new_key, json, &aad)?;
                     t.insert(key.as_str(), ciphertext.as_slice())?;
                 }
+            }
+            {
+                let mut t = txn.open_table(STORE_HEADER)?;
+                t.insert(HEADER_KEY, header.encode().as_slice())?;
             }
         }
         txn.commit()?;
@@ -1324,8 +1612,9 @@ mod tests {
             "secret body"
         );
         drop(reopened);
-        let wrong_key = Store::open(&path, [11u8; 32]).unwrap();
-        assert!(wrong_key.get_message("m1").is_err());
+        // Audit C5/H5: the old key is rejected at open by the header
+        // canary, not discovered later on read.
+        assert!(Store::open(&path, [11u8; 32]).is_err());
     }
 
     #[test]
@@ -1337,6 +1626,82 @@ mod tests {
             .unwrap();
         store.rekey([11u8; 32]).unwrap();
         assert_eq!(store.get_message("m1").unwrap().unwrap().body, "unchanged");
+    }
+
+    /// Audit C5: passphrase stores use Argon2id with a per-database
+    /// random salt; wrong passphrase is rejected at open.
+    #[test]
+    fn passphrase_store_round_trip_and_wrong_passphrase() {
+        let (_dir, path) = temp_db("passphrase");
+        let store = Store::open_with_passphrase(&path, "correct horse battery").unwrap();
+        store
+            .put_message(&message("m1", "conv-a", "secret body", 100))
+            .unwrap();
+        drop(store);
+        assert!(Store::open_with_passphrase(&path, "wrong passphrase").is_err());
+        let reopened = Store::open_with_passphrase(&path, "correct horse battery").unwrap();
+        assert_eq!(
+            reopened.get_message("m1").unwrap().unwrap().body,
+            "secret body"
+        );
+        drop(reopened);
+        // Same passphrase on a fresh database: different random salt,
+        // so a different derived key and header.
+        let (_dir2, path2) = temp_db("passphrase-2");
+        let store2 = Store::open_with_passphrase(&path2, "correct horse battery").unwrap();
+        let header1 = Store::open_unverified(&path, [0u8; 32])
+            .unwrap()
+            .read_header()
+            .unwrap()
+            .unwrap();
+        let header2 = store2.read_header().unwrap().unwrap();
+        assert_ne!(header1.salt, header2.salt);
+        assert_eq!(header1.mode, HEADER_MODE_PASSPHRASE);
+        assert!(header1.m_kib >= 19_456 && header1.t >= 2);
+    }
+
+    /// Audit C5: a legacy headerless database keyed by the old
+    /// fixed-salt HKDF derivation migrates to Argon2id on first
+    /// passphrase open, keeping its records.
+    #[test]
+    fn legacy_hkdf_passphrase_store_migrates() {
+        let (_dir, path) = temp_db("legacy-passphrase");
+        let legacy_key = derive_key(b"hunter2-hunter2", b"aether store", b"aether store key v1");
+        let legacy = Store::open_unverified(&path, legacy_key).unwrap();
+        legacy
+            .put_message(&message("m1", "conv-a", "old secret", 100))
+            .unwrap();
+        drop(legacy);
+        // Wrong passphrase does not migrate or open it.
+        assert!(Store::open_with_passphrase(&path, "not the passphrase").is_err());
+        let migrated = Store::open_with_passphrase(&path, "hunter2-hunter2").unwrap();
+        assert_eq!(
+            migrated.get_message("m1").unwrap().unwrap().body,
+            "old secret"
+        );
+        // The old HKDF key no longer opens the migrated store.
+        drop(migrated);
+        assert!(Store::open(&path, legacy_key).is_err());
+        let reopened = Store::open_with_passphrase(&path, "hunter2-hunter2").unwrap();
+        assert_eq!(
+            reopened.get_message("m1").unwrap().unwrap().body,
+            "old secret"
+        );
+    }
+
+    /// Audit C5/H5: explicit-key stores reject wrong keys and
+    /// passphrase opens at open time.
+    #[test]
+    fn explicit_store_rejects_wrong_key_and_passphrase_open() {
+        let (_dir, path) = temp_db("explicit");
+        let store = Store::open(&path, [9u8; 32]).unwrap();
+        store
+            .put_message(&message("m1", "conv-a", "body", 100))
+            .unwrap();
+        drop(store);
+        assert!(Store::open(&path, [8u8; 32]).is_err());
+        assert!(Store::open_with_passphrase(&path, "any passphrase").is_err());
+        assert!(Store::open(&path, [9u8; 32]).is_ok());
     }
 
     #[test]

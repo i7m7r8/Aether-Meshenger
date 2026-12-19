@@ -4,25 +4,25 @@
 //! `aether-messaging/src/mesh_vpn.rs` for v1). Std-only core so it
 //! tests standalone; platform glue is separate and unavoidable:
 //!
-//! ANDROID (required, not in tree today — no VpnService, no
-//! BIND_VPN_SERVICE in AndroidManifest.xml):
+//! ANDROID (required, not in tree today — no `VpnService`, no
+//! `BIND_VPN_SERVICE` in AndroidManifest.xml):
 //!   java/org/aether/MeshVpnService.java extends android.net.VpnService
 //!     Builder().setSession("Aether Mesh").setMtu(1280)
-//!       .addAddress(virtual_ip, 32).addRoute("100.64.0.0", 10)
-//!       .addDnsServer(..optional..).establish() -> ParcelFileDescriptor
+//!       .`addAddress(virtual_ip`, 32).addRoute("100.64.0.0", 10)
+//!       .`addDnsServer(..optional..).establish()` -> `ParcelFileDescriptor`
 //!     pass fd to Rust via JNI (android.rs pattern); user consent via
-//!     VpnService.prepare() activity result. Manifest:
+//!     `VpnService.prepare()` activity result. Manifest:
 //!     <service android:name="org.aether.MeshVpnService"
 //!       android:permission="android.permission.BIND_VPN_SERVICE"
 //!       android:exported="true"><intent-filter>
 //!       <action android:name="android.net.VpnService"/></intent-filter>
-//!       </service>  + FOREGROUND_SERVICE permission (already present).
+//!       </service>  + `FOREGROUND_SERVICE` permission (already present).
 //!   Rust loop: read IP packet from TUN fd -> `route_packet()` ->
-//!   `encapsulate()` -> Node::send_to(peer_addr, frame) (aether-p2p);
+//!   `encapsulate()` -> `Node::send_to(peer_addr`, frame) (aether-p2p);
 //!   incoming frame -> `decapsulate()` -> write packet to TUN fd.
 //!   Exclude own app from VPN (addDisallowedApplication) or the P2P
 //!   sockets loop into the TUN. This is the #1 integration bug.
-//! DESKTOP: tun device via `tun` crate / /dev/net/tun (root/CAP_NET_ADMIN).
+//! DESKTOP: tun device via `tun` crate / /dev/net/tun (`root/CAP_NET_ADMIN`).
 //!
 //! Honest limits (UI copy must say these):
 //! - Mesh = reach *peers* by virtual IP (100.64.0.0/10 CGNAT range),
@@ -49,6 +49,7 @@ pub const FLAG_EXIT_NODE: u8 = 0x01;
 /// in the last octet). Collisions: caller checks `RouteTable::insert`
 /// result and, on collision, both sides must use the negotiated
 /// override from the handshake (see `assign_with_collision_check`).
+#[must_use]
 pub fn virtual_ip_for_peer(peer_id: &str) -> Ipv4Addr {
     let mut hash: u32 = 0x811c_9dc5;
     for b in peer_id.bytes() {
@@ -60,8 +61,8 @@ pub fn virtual_ip_for_peer(peer_id: &str) -> Ipv4Addr {
     let mut octets = [
         100u8,
         64 | ((host >> 16) as u8 & 0x3f),
-        (host >> 8) as u8,
-        host as u8,
+        u8::try_from((host >> 8) & 0xff).unwrap_or(0),
+        u8::try_from(host & 0xff).unwrap_or(1),
     ];
     if octets[3] == 0 {
         octets[3] = 1;
@@ -72,6 +73,7 @@ pub fn virtual_ip_for_peer(peer_id: &str) -> Ipv4Addr {
     Ipv4Addr::from(octets)
 }
 
+#[must_use]
 pub fn is_mesh_ip(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
     o[0] == 100 && (64..=127).contains(&o[1])
@@ -104,6 +106,8 @@ pub enum RouteDecision {
 
 impl RouteTable {
     /// Insert; Err(existing peer) on virtual-IP collision.
+    /// # Errors
+    /// Returns an error on virtual-IP collision with another peer.
     pub fn insert(&mut self, route: PeerRoute) -> Result<(), String> {
         if let Some(existing) = self.by_ip.get(&route.virtual_ip) {
             if existing.peer_id != route.peer_id {
@@ -116,6 +120,7 @@ impl RouteTable {
     pub fn remove_peer(&mut self, peer_id: &str) {
         self.by_ip.retain(|_, r| r.peer_id != peer_id);
     }
+    #[must_use]
     pub fn route(&self, dst: Ipv4Addr, own_ip: Ipv4Addr, exit_peer: Option<&str>) -> RouteDecision {
         if dst == own_ip {
             return RouteDecision::Local;
@@ -141,6 +146,7 @@ impl RouteTable {
 }
 
 /// Parse dst IPv4 from a raw TUN packet (None = not IPv4 / truncated).
+#[must_use]
 pub fn packet_dst_ipv4(packet: &[u8]) -> Option<Ipv4Addr> {
     if packet.len() < 20 || packet[0] >> 4 != 4 {
         return None;
@@ -149,6 +155,7 @@ pub fn packet_dst_ipv4(packet: &[u8]) -> Option<Ipv4Addr> {
         packet[16], packet[17], packet[18], packet[19],
     ))
 }
+#[must_use]
 pub fn packet_src_ipv4(packet: &[u8]) -> Option<Ipv4Addr> {
     if packet.len() < 20 || packet[0] >> 4 != 4 {
         return None;
@@ -158,6 +165,7 @@ pub fn packet_src_ipv4(packet: &[u8]) -> Option<Ipv4Addr> {
     ))
 }
 
+#[must_use]
 pub fn encapsulate(src: Ipv4Addr, dst: Ipv4Addr, exit: bool, packet: &[u8]) -> Option<Vec<u8>> {
     if packet.len() > TUN_MTU {
         return None; // caller must rely on TUN MTU; never fragment here
@@ -175,11 +183,12 @@ pub fn encapsulate(src: Ipv4Addr, dst: Ipv4Addr, exit: bool, packet: &[u8]) -> O
 /// Validate + unwrap. `expected_src` is the authenticated P2P sender's
 /// virtual IP: a peer may only send packets *from itself* (anti-spoof),
 /// unless it is our selected exit node returning internet traffic.
-pub fn decapsulate<'a>(
-    frame: &'a [u8],
+#[must_use]
+pub fn decapsulate(
+    frame: &[u8],
     expected_src: Ipv4Addr,
     from_exit_node: bool,
-) -> Option<(Ipv4Addr, Ipv4Addr, bool, &'a [u8])> {
+) -> Option<(Ipv4Addr, Ipv4Addr, bool, &[u8])> {
     if frame.len() < HEADER_LEN + 20 || &frame[0..4] != VPN_MAGIC || frame[4] != VPN_VERSION {
         return None;
     }

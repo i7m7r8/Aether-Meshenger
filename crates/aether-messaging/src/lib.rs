@@ -27,6 +27,7 @@
 
 pub mod channels;
 pub mod channels_v2;
+pub mod contact;
 pub mod delete;
 pub mod disappearing;
 pub mod drafts;
@@ -38,6 +39,7 @@ pub mod group;
 pub mod location;
 pub mod media;
 pub mod mesh_vpn;
+pub mod mute;
 pub mod pins;
 pub mod polls;
 pub mod queue;
@@ -48,16 +50,23 @@ pub mod seen;
 pub mod session;
 pub mod transfer;
 pub mod types;
+pub mod typing;
 
 pub use aether_crypto::noise::{
     EstablishedSession, InitiatorSessionHandshake, SessionHandshakeMessage1,
     SessionHandshakeMessage2, SESSION_PROLOGUE,
 };
 pub use aether_p2p::HandshakeFrame;
+pub use contact::{
+    ContactAction, ContactBook, ContactEntry, ContactFrame, ContactOutcome, ContactState,
+    CONTACT_ACCEPT_KIND, CONTACT_BLOCK_KIND, CONTACT_DECLINE_KIND, CONTACT_REQUEST_KIND,
+};
+pub use delete::{delete_for_everyone, delete_for_me, DeleteScope};
 pub use disappearing::{
     assign_expiry, expired_message_ids, expiry_for, is_expired, set_timer, sweep_expired,
     timer_for, DISAPPEARING_TIMER_PRESETS_SECS, MAX_DISAPPEARING_TIMER_SECS,
 };
+pub use edit::{can_edit, within_edit_window, EDIT_WINDOW_MILLIS};
 pub use envelope::{decrypt_envelope, encrypt_envelope, envelope_aad, Envelope, ReactionFrame};
 pub use folders::{
     archive_conversation, delete_folder, list_archived, list_folders, move_conversation,
@@ -72,6 +81,7 @@ pub use media::{
     decrypt_media_frame, derive_group_media_key, derive_media_key, encrypt_media_frame,
     media_frame_aad, MediaFrame, MediaKind, MediaReceiver, REPLAY_WINDOW,
 };
+pub use mute::{MuteBook, MuteDuration, MuteState};
 pub use polls::{
     apply_remote_close, apply_remote_poll_create, apply_remote_vote, cast_vote, close_poll,
     create_poll, percentages, tally, total_ballots, voter_choices, PollOutcome, MAX_POLL_OPTIONS,
@@ -82,6 +92,10 @@ pub use saved::{
     ensure_saved_conversation, get_saved_conversation, list_saved, send_to_saved,
     SAVED_MESSAGES_TITLE,
 };
+pub use seen::{
+    can_see_read_times, may_send_seen, ReadReceiptPrivacy, SeenBook, SeenEventFrame, SeenState,
+    SeenStatus, SEEN_EVENT_KIND,
+};
 pub use session::{HandledFrame, MessagingSession};
 pub use transfer::{
     chunk_media, reassemble_media, Chunk, DownloadState, FileTransfer, Reassembler, ResumeState,
@@ -90,6 +104,10 @@ pub use transfer::{
 pub use types::{
     Conversation, ConversationKind, DeliveryStatus, Group, Message, MessageKind, Receipt,
     TypingIndicator,
+};
+pub use typing::{
+    ActiveTyping, TypingAction, TypingFrame, TypingThrottle, TypingTracker, TYPING_ACTION_KIND,
+    TYPING_TTL_MILLIS,
 };
 
 /// Errors returned by this crate.

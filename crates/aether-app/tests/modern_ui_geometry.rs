@@ -14,8 +14,7 @@
 //! from the Signal palette, light by default): page background
 //! near-white #FFFFFF; Signal blue #2C6BED (unread badge, sender
 //! bubbles, verified pill, Add Contact, toggles, section
-//! accents); amber #E8A13A (one of the six accent swatches in
-//! Appearance). "Content" is anything not near-white.
+//! accents); teal #00D09C (presence / verified / seen). "Content" is anything not near-white.
 
 use aether::{AppWindow, ChatItem, MessageItem, PollOptionItem};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
@@ -108,6 +107,12 @@ fn chat(name: &str, last: &str, time: &str, unread: i32) -> ChatItem {
                 .next()
                 .map_or("?".to_string(), |c| c.to_uppercase().collect()),
         ),
+        online: true,
+        presence_known: true,
+        presence_label: SharedString::from("Online · LAN"),
+        typing: false,
+        avatar_index: 0,
+        verified: false,
     }
 }
 
@@ -140,6 +145,7 @@ fn message(id: &str, sender: &str, text: &str, is_mine: bool, status: &str) -> M
         video_note_image: slint::Image::default(),
         video_note_has_image: false,
         video_note_progress: -1.0,
+        seen_label: SharedString::from(""),
     }
 }
 
@@ -292,10 +298,8 @@ fn modern_ui_renders_chat_list_bubbles_profiles_settings_and_empty_states() {
     );
 
     // --- Profile overlay: own, then verified peer, then closed. ---
-    // Settings baseline (no overlay): the amber accent swatch in
-    // Appearance paints (~a 40px circle of #E8A13A). Closing the
-    // overlay must return the page to exactly this — the swatch
-    // stays, the overlay's Verified pill goes.
+    // Settings baseline (no overlay). Closing the overlay must
+    // return the page to exactly this.
     show_page(&app, "settings");
     let settings_baseline = snapshot_counts(&app);
     app.set_profile_visible(true);
@@ -321,7 +325,8 @@ fn modern_ui_renders_chat_list_bubbles_profiles_settings_and_empty_states() {
         "own profile should paint the blue avatar ring, got {} blue pixels",
         own.blue
     );
-    // Peer profile, verified: the blue "✓ Verified" pill paints.
+    // Peer profile, verified: the teal "✓ Verified" pill paints
+    // (blue ring/avatar accents still paint around it).
     app.set_profile_kind(SharedString::from("peer"));
     app.set_profile_name(SharedString::from("Alice"));
     app.set_profile_initial(SharedString::from("A"));
@@ -336,14 +341,13 @@ fn modern_ui_renders_chat_list_bubbles_profiles_settings_and_empty_states() {
         peer.blue
     );
     // Closing the overlay removes it: the page returns to the
-    // pre-overlay baseline — the amber accent swatch (#E8A13A)
-    // stays, the overlay's Verified pill is gone.
+    // pre-overlay baseline.
     app.set_profile_visible(false);
     tick(200);
     let closed = snapshot_counts(&app);
     assert!(
         closed.amber.abs_diff(settings_baseline.amber) < 100,
-        "closed profile overlay should restore the Settings page (amber swatch only), got {} amber pixels (baseline: {})",
+        "closed profile overlay should restore the Settings page, got {} amber pixels (baseline: {})",
         closed.amber,
         settings_baseline.amber
     );
@@ -373,11 +377,10 @@ fn modern_ui_renders_chat_list_bubbles_profiles_settings_and_empty_states() {
         counts.non_bg
     );
     // Blue on the full page: the on-state toggles (52x32 blue
-    // pills), the blue Register push button, and the blue
-    // accent swatch.
+    // pills) and the blue Register push button.
     assert!(
         counts.blue > 300,
-        "settings should paint blue toggles / buttons / swatch, got {} blue pixels",
+        "settings should paint blue toggles / buttons, got {} blue pixels",
         counts.blue
     );
     // The push section paints blue controls when notifications

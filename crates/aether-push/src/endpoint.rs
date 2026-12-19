@@ -60,8 +60,8 @@ pub enum PushEndpoint {
     /// authorisation, and the URL only ever triggers a wake, never
     /// a message read.
     UnifiedPush {
-        /// Endpoint URL, `https://…` (or `http://…` for a LAN
-        /// distributor).
+        /// Endpoint URL, `https://…` (plain `http://…` only for a
+        /// loopback distributor).
         url: String,
     },
     /// Firebase Cloud Messaging registration token. The sender
@@ -108,14 +108,21 @@ impl PushEndpoint {
         }
     }
 
-    /// Validate a `UnifiedPush` endpoint URL: http(s), at most
-    /// [`UP_ENDPOINT_MAX_BYTES`] bytes, with a host. Returns the
-    /// URL unchanged when valid.
+    /// Validate a `UnifiedPush` endpoint URL: https (plain http
+    /// only for a loopback distributor, e.g. development), at
+    /// most [`UP_ENDPOINT_MAX_BYTES`] bytes, with a host, and no
+    /// userinfo or fragment. The endpoint is peer-supplied (DHT
+    /// record / invite) and the sender POSTs to it, so cleartext
+    /// non-loopback URLs are refused: they would leak the wake
+    /// ping on the wire and let a hostile endpoint aim the POST
+    /// at a LAN service. A self-hosted distributor must therefore
+    /// be reached over https (or run on the same device).
     ///
     /// # Errors
     ///
     /// Returns [`PushError::InvalidEndpoint`] when the URL is not
-    /// an http(s) URL with a host, or is over the spec limit.
+    /// an https (or loopback http) URL with a host, carries
+    /// userinfo/fragment, or is over the spec limit.
     pub fn validate_unifiedpush_url(url: &str) -> Result<(), PushError> {
         if url.len() > UP_ENDPOINT_MAX_BYTES {
             return Err(PushError::InvalidEndpoint(format!(
@@ -125,11 +132,20 @@ impl PushEndpoint {
         }
         let parsed = url::Url::parse(url)
             .map_err(|e| PushError::InvalidEndpoint(format!("not a URL: {e}")))?;
-        if !matches!(parsed.scheme(), "http" | "https") {
+        let loopback = matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "::1"));
+        if parsed.scheme() != "https" && !(parsed.scheme() == "http" && loopback) {
             return Err(PushError::InvalidEndpoint(format!(
-                "UnifiedPush endpoint must be http(s), got scheme {}",
+                "UnifiedPush endpoint must be https (http only for loopback), got scheme {}",
                 parsed.scheme()
             )));
+        }
+        if !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.fragment().is_some()
+        {
+            return Err(PushError::InvalidEndpoint(
+                "UnifiedPush endpoint must not contain userinfo or a fragment".to_string(),
+            ));
         }
         // `Option::is_none_or` is 1.82; the workspace MSRV is
         // 1.80, so the equivalent `map_or` form is used instead.
@@ -370,6 +386,30 @@ mod tests {
         ] {
             assert_eq!(PushEndpoint::from_user_data_str(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn cleartext_and_credentialed_endpoints_are_rejected() {
+        // Peer-supplied endpoints are POSTed to: cleartext
+        // non-loopback, userinfo, and fragments never validate.
+        for bad in [
+            "http://ntfy.example.com/topic",
+            "http://192.168.1.10:8080/topic",
+            "https://user:pass@ntfy.example.com/topic",
+            "https://ntfy.example.com/topic#frag",
+        ] {
+            assert!(
+                PushEndpoint::validate_unifiedpush_url(bad).is_err(),
+                "{bad}"
+            );
+            let endpoint = PushEndpoint::UnifiedPush {
+                url: bad.to_string(),
+            };
+            assert_eq!(endpoint.to_user_data_string(), None, "{bad}");
+        }
+        // Loopback http stays valid for a same-device distributor.
+        assert!(PushEndpoint::validate_unifiedpush_url("http://127.0.0.1:8080/topic").is_ok());
+        assert!(PushEndpoint::validate_unifiedpush_url(UP_URL).is_ok());
     }
 
     #[test]

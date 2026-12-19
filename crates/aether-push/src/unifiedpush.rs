@@ -82,6 +82,16 @@ pub const UP_DUMMY_APP_PACKAGE: &str = "org.unifiedpush.dummy_app";
 pub const UP_REGISTRATION_DESCRIPTION: &str = "aether";
 /// Maximum push-message size in bytes (spec: 1–4096 inclusive).
 pub const PUSH_MESSAGE_MAX_BYTES: usize = 4096;
+/// RFC 8030 `TTL` sent with every wake ping: how long the push
+/// service may store the ping for an offline device. A wake ping
+/// is only a hint to fetch queued mail, so it stays useful for a
+/// day; without a TTL some services drop it immediately, others
+/// store it indefinitely and wake the device for stale mail.
+pub const WAKE_PING_TTL_SECS: u32 = 24 * 60 * 60;
+/// RFC 8030 `Urgency` sent with every wake ping. A queued
+/// message is waiting, so the distributor should deliver now
+/// rather than batch for battery.
+pub const WAKE_PING_URGENCY: &str = "high";
 
 /// Why a `UnifiedPush` registration failed (`REGISTRATION_FAILED`
 /// `reason` extra).
@@ -105,8 +115,8 @@ pub enum RegistrationFailureReason {
 }
 
 impl RegistrationFailureReason {
-    /// Parse the `reason` extra. `None` (no reason sent) maps to
-    /// [`Self::InternalError`].
+    /// Parse the `reason` extra. `None` (no reason sent) and any
+    /// unrecognised reason map to [`Self::Unknown`].
     #[must_use]
     pub fn from_reason(reason: Option<&str>) -> Self {
         match reason {
@@ -237,6 +247,8 @@ impl UnifiedPushSender {
             .client
             .post(endpoint_url)
             .header("Content-Type", "application/octet-stream")
+            .header("TTL", WAKE_PING_TTL_SECS.to_string())
+            .header("Urgency", WAKE_PING_URGENCY)
             .body(ping.to_vec())
             .send()
             .await?;
@@ -340,6 +352,11 @@ mod tests {
             "{request}"
         );
         assert!(request.contains("aether-wake-v1:"), "{request}");
+        // RFC 8030 delivery headers ride along (header names are
+        // case-insensitive on the wire).
+        let lower = request.to_ascii_lowercase();
+        assert!(lower.contains("ttl: 86400"), "{request}");
+        assert!(lower.contains("urgency: high"), "{request}");
         assert!(!request.contains("hello"), "{request}");
     }
 

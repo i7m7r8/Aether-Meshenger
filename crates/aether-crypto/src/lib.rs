@@ -1,10 +1,13 @@
 //! Quantum-resistant cryptography for aether.
 //!
-//! Design (v1):
-//! - Hybrid KEM: ML-KEM-768 (FIPS 203, via `pqcrypto-kyber` `kyber768`)
-//!   combined with X25519. A shared secret is `BLAKE3(mlkem_ss || x25519_ss)`.
-//! - Hybrid signatures: ML-DSA-65 (FIPS 204, via `pqcrypto-dilithium`
-//!   `dilithium3`) combined with Ed25519. Both signatures must verify.
+//! Design (v2):
+//! - Hybrid KEM: ML-KEM-768 (FIPS 203, `RustCrypto` `ml-kem`) combined
+//!   with X25519; the shared secret is a domain-separated BLAKE3
+//!   derive-key bound to the public key and ciphertext.
+//! - Hybrid signatures: ML-DSA-65 (FIPS 204, `RustCrypto` `ml-dsa`)
+//!   combined with Ed25519, both domain-separated. Both signatures
+//!   must verify. Stored PQ secrets are seed-form (ML-KEM 64 bytes,
+//!   ML-DSA 32 bytes); v1 pre-standard identities must regenerate.
 //! - AEAD: ChaCha20-Poly1305, with keys derived by HKDF-SHA-256.
 //! - Hashing / fingerprints: BLAKE3.
 //! - Identity persistence: an identity serialises to bytes

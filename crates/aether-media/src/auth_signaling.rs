@@ -1,0 +1,1106 @@
+//! Authenticated call signalling (security audit C1: "call
+//! signalling (`7469`, any peer can ring/hangup/inject ICE)").
+//!
+//! The plain [`CallSignaling`] JSON frame is unauthenticated: any
+//! peer that can dial the endpoint can ring, hang up, or inject
+//! ICE candidates into a live call. This module wraps every
+//! offer / answer / ICE / hangup / screen-share message in an
+//! [`AuthenticatedSignaling`] envelope that is:
+//!
+//! - **Ratchet-bound**: authenticated with a BLAKE3 keyed MAC
+//!   under a per-call, per-direction key derived from the
+//!   established session secret (the Double Ratchet / handshake
+//!   secret the app already holds for the contact). The app must
+//!   additionally carry the envelope *inside* the ratchet
+//!   envelope (e.g. a `CustomFrame`), exactly like live-location,
+//!   and must only route it for an accepted contact with an
+//!   established session. This crate cannot enforce that routing
+//!   — it lives in `aether-app` — but it makes the payload
+//!   unforgeable and unusable outside the intended call even if
+//!   a frame leaks onto a plaintext path.
+//! - **Optionally signed**: [`SignalingSender::seal_signed`]
+//!   attaches a detached signature over the same canonical bytes
+//!   via the [`SignalingSigner`] trait, so the app can plug in
+//!   the identity hybrid signature (Ed25519 + ML-DSA) from
+//!   `aether-crypto` without this crate depending on it.
+//!   [`SignalingReceiver::verify_signed`] can *require* it.
+//! - **Replay-rejected**: monotonic per-sender sequence numbers
+//!   with a 256-message sliding window, a short expiry, and
+//!   binding to call id + sender + recipient. A captured offer
+//!   cannot be replayed into another call, reflected back at the
+//!   sender (direction-separated keys + recipient check), or
+//!   re-sent later (expiry + window).
+//! - **Transcript-bound**: the answer and every ICE / hangup /
+//!   screen-share message carry the hash of the offer they
+//!   belong to. The offer SDP contains the DTLS fingerprint, so
+//!   this is what actually authenticates the DTLS session: an
+//!   attacker cannot splice ICE candidates (or a different
+//!   fingerprint) from another call into this one. Offer/answer
+//!   SDP without a DTLS fingerprint is rejected outright.
+//!
+//! Renegotiation is deliberately not supported on one call id:
+//! a second offer (new sequence or not) is rejected. Start a new
+//! call id instead — that also re-derives the signalling key.
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+use zeroize::Zeroize;
+
+use crate::webrtc::{CallSignaling, SdpOffer};
+use crate::{MediaError, Result};
+
+/// Envelope version. Version 1 was the plain unauthenticated
+/// `CallSignaling` JSON; receivers must not accept it any more.
+pub const SIGNALING_VERSION: u8 = 2;
+/// Largest SDP we will seal or accept (real offers are ~2-5 KiB).
+pub const MAX_SDP_BYTES: usize = 64 * 1024;
+/// Largest ICE candidate JSON we will seal or accept.
+pub const MAX_ICE_BYTES: usize = 4 * 1024;
+/// Largest peer id (fingerprint hex is 64 chars).
+pub const MAX_PEER_ID_BYTES: usize = 128;
+/// A signalling message is valid for at most this long. Each
+/// message is issued fresh (trickle ICE included), so two
+/// minutes is generous and bounds replay of a captured frame.
+pub const MAX_SIGNALING_LIFETIME_MILLIS: u64 = 120_000;
+/// How far in the future `issued_millis` may be (clock skew).
+pub const MAX_CLOCK_SKEW_MILLIS: u64 = 30_000;
+/// Replay window width, in sequence numbers.
+const REPLAY_WINDOW: u64 = 256;
+
+const KEY_CONTEXT: &str = "aether call signaling key v2";
+const MAC_CONTEXT: &[u8] = b"aether call signaling mac v2";
+const OFFER_BINDING_CONTEXT: &str = "aether call offer binding v2";
+
+/// Per-call, per-direction signalling key.
+///
+/// Derive it from the established session secret with
+/// [`SignalingKey::derive`]; never use the session secret (or a
+/// message key) directly. Zeroized on drop; `Debug` is redacted.
+pub struct SignalingKey([u8; 32]);
+
+impl SignalingKey {
+    /// Derive the key for messages sent `sender -> recipient`
+    /// in call `call_id` from the session secret shared with
+    /// that contact. The receiver derives the identical key by
+    /// passing the same sender/recipient pair; the reverse
+    /// direction derives a different key, so a reflected frame
+    /// fails authentication even before the recipient check.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `session_secret` is shorter than
+    /// 32 bytes or a peer id is empty / overlong.
+    pub fn derive(
+        session_secret: &[u8],
+        call_id: Uuid,
+        sender: &str,
+        recipient: &str,
+    ) -> Result<Self> {
+        if session_secret.len() < 32 {
+            return Err(MediaError::Invalid(
+                "signalling session secret must be at least 32 bytes".into(),
+            ));
+        }
+        check_peer_id(sender)?;
+        check_peer_id(recipient)?;
+        if sender == recipient {
+            return Err(MediaError::Invalid(
+                "signalling sender and recipient must differ".into(),
+            ));
+        }
+        let mut hasher = blake3::Hasher::new_derive_key(KEY_CONTEXT);
+        push_field(&mut hasher, session_secret);
+        push_field(&mut hasher, call_id.as_bytes());
+        push_field(&mut hasher, sender.as_bytes());
+        push_field(&mut hasher, recipient.as_bytes());
+        Ok(Self(*hasher.finalize().as_bytes()))
+    }
+
+    fn mac(&self, canonical: &[u8]) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new_keyed(&self.0);
+        hasher.update(MAC_CONTEXT);
+        hasher.update(canonical);
+        *hasher.finalize().as_bytes()
+    }
+}
+
+impl std::fmt::Debug for SignalingKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SignalingKey(<redacted>)")
+    }
+}
+
+impl Drop for SignalingKey {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+/// Detached-signature provider (identity hybrid signature in
+/// the app). `message` is the canonical envelope encoding.
+pub trait SignalingSigner {
+    /// Sign `message`, returning the raw signature bytes.
+    fn sign(&self, message: &[u8]) -> Vec<u8>;
+}
+
+/// Detached-signature verifier matching [`SignalingSigner`].
+/// Implementations must verify *both* halves of a hybrid
+/// signature and use strict verification where available.
+pub trait SignalingVerifier {
+    /// Whether `signature` is valid for `message`.
+    fn verify(&self, message: &[u8], signature: &[u8]) -> bool;
+}
+
+/// One authenticated signalling message, as carried (inside the
+/// ratchet envelope) over P2P messaging.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AuthenticatedSignaling {
+    /// Envelope version ([`SIGNALING_VERSION`]).
+    pub version: u8,
+    /// Call this message belongs to.
+    pub call_id: Uuid,
+    /// Sender peer id (fingerprint hex).
+    pub sender: String,
+    /// Recipient peer id (fingerprint hex).
+    pub recipient: String,
+    /// Monotonic per-sender sequence number, starting at 1.
+    pub seq: u64,
+    /// Issue time, Unix millis.
+    pub issued_millis: u64,
+    /// Expiry time, Unix millis (<= issued + 120 s).
+    pub expires_millis: u64,
+    /// Hex hash of the offer this message belongs to. `None`
+    /// only on the offer itself; required on everything else.
+    pub offer_binding: Option<String>,
+    /// The signalling payload.
+    pub payload: CallSignaling,
+    /// Hex BLAKE3 keyed MAC over the canonical encoding.
+    pub tag: String,
+    /// Optional hex detached identity signature over the
+    /// canonical encoding.
+    pub signature: Option<String>,
+}
+
+/// A signalling message that passed authentication, replay and
+/// state checks. The payload is only reachable through this
+/// type, so call sites cannot accidentally act on an
+/// unverified frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedSignaling {
+    payload: CallSignaling,
+    seq: u64,
+    sender: String,
+    offer_binding: Option<[u8; 32]>,
+}
+
+impl VerifiedSignaling {
+    /// The verified payload.
+    #[must_use]
+    pub fn payload(&self) -> &CallSignaling {
+        &self.payload
+    }
+
+    /// Consume and return the verified payload.
+    #[must_use]
+    pub fn into_payload(self) -> CallSignaling {
+        self.payload
+    }
+
+    /// Verified sequence number.
+    #[must_use]
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    /// Verified sender peer id.
+    #[must_use]
+    pub fn sender(&self) -> &str {
+        &self.sender
+    }
+
+    /// Offer hash this message was bound to, if any.
+    #[must_use]
+    pub fn offer_binding(&self) -> Option<[u8; 32]> {
+        self.offer_binding
+    }
+}
+
+/// Sender half for one call direction. Owns the sequence
+/// counter and the offer binding; one instance per call.
+#[derive(Debug)]
+pub struct SignalingSender {
+    key: SignalingKey,
+    call_id: Uuid,
+    sender: String,
+    recipient: String,
+    next_seq: u64,
+    offer_binding: Option<[u8; 32]>,
+    sent_offer: bool,
+    terminated: bool,
+}
+
+impl SignalingSender {
+    /// New sender for `sender -> recipient` in `call_id`, keyed
+    /// from the session secret shared with the recipient.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the session secret is too short or a
+    /// peer id is invalid (see [`SignalingKey::derive`]).
+    pub fn new(
+        session_secret: &[u8],
+        call_id: Uuid,
+        sender: &str,
+        recipient: &str,
+    ) -> Result<Self> {
+        Ok(Self {
+            key: SignalingKey::derive(session_secret, call_id, sender, recipient)?,
+            call_id,
+            sender: sender.to_string(),
+            recipient: recipient.to_string(),
+            next_seq: 1,
+            offer_binding: None,
+            sent_offer: false,
+            terminated: false,
+        })
+    }
+
+    /// Record the peer's verified offer so our answer / ICE /
+    /// hangup bind to it. Call this with the
+    /// [`VerifiedSignaling`] the receiver returned for the
+    /// offer; anything else is rejected.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `verified` is not an offer for this
+    /// call from the expected peer.
+    pub fn note_remote_offer(&mut self, verified: &VerifiedSignaling) -> Result<()> {
+        let CallSignaling::Offer(offer) = verified.payload() else {
+            return Err(MediaError::Invalid(
+                "note_remote_offer requires a verified offer".into(),
+            ));
+        };
+        if verified.sender() != self.recipient {
+            return Err(MediaError::Invalid(
+                "verified offer is from a different peer".into(),
+            ));
+        }
+        self.offer_binding = Some(offer_binding_hash(
+            self.call_id,
+            &self.recipient,
+            &self.sender,
+            offer,
+        ));
+        Ok(())
+    }
+
+    /// Seal one payload into an authenticated envelope issued
+    /// at `now_millis`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on a second offer, on any non-offer
+    /// message before the offer binding is known (send the
+    /// offer first, or call
+    /// [`SignalingSender::note_remote_offer`]), after hangup,
+    /// or on an oversized / fingerprint-less SDP.
+    pub fn seal(
+        &mut self,
+        payload: CallSignaling,
+        now_millis: u64,
+    ) -> Result<AuthenticatedSignaling> {
+        self.seal_inner(payload, now_millis, None)
+    }
+
+    /// Like [`SignalingSender::seal`], plus a detached identity
+    /// signature over the canonical encoding.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`SignalingSender::seal`].
+    pub fn seal_signed(
+        &mut self,
+        payload: CallSignaling,
+        now_millis: u64,
+        signer: &dyn SignalingSigner,
+    ) -> Result<AuthenticatedSignaling> {
+        self.seal_inner(payload, now_millis, Some(signer))
+    }
+
+    fn seal_inner(
+        &mut self,
+        payload: CallSignaling,
+        now_millis: u64,
+        signer: Option<&dyn SignalingSigner>,
+    ) -> Result<AuthenticatedSignaling> {
+        validate_payload(&payload)?;
+        if self.terminated {
+            return Err(MediaError::Invalid(
+                "signalling already terminated by hangup".into(),
+            ));
+        }
+        let binding = match &payload {
+            CallSignaling::Offer(offer) => {
+                if self.sent_offer || self.offer_binding.is_some() {
+                    return Err(MediaError::Invalid(
+                        "second offer on one call id; start a new call".into(),
+                    ));
+                }
+                self.sent_offer = true;
+                self.offer_binding = Some(offer_binding_hash(
+                    self.call_id,
+                    &self.sender,
+                    &self.recipient,
+                    offer,
+                ));
+                None
+            }
+            _ => Some(self.offer_binding.ok_or_else(|| {
+                MediaError::Invalid(
+                    "cannot seal non-offer signalling before the offer is known".into(),
+                )
+            })?),
+        };
+        if matches!(payload, CallSignaling::Hangup) {
+            self.terminated = true;
+        }
+        let seq = self.next_seq;
+        self.next_seq = seq
+            .checked_add(1)
+            .ok_or_else(|| MediaError::Invalid("signalling sequence exhausted".into()))?;
+        let mut envelope = AuthenticatedSignaling {
+            version: SIGNALING_VERSION,
+            call_id: self.call_id,
+            sender: self.sender.clone(),
+            recipient: self.recipient.clone(),
+            seq,
+            issued_millis: now_millis,
+            expires_millis: now_millis.saturating_add(MAX_SIGNALING_LIFETIME_MILLIS),
+            offer_binding: binding.map(|b| hex_encode(&b)),
+            payload,
+            tag: String::new(),
+            signature: None,
+        };
+        let canonical = canonical_bytes(&envelope);
+        envelope.tag = hex_encode(&self.key.mac(&canonical));
+        envelope.signature = signer.map(|s| hex_encode(&s.sign(&canonical)));
+        Ok(envelope)
+    }
+
+    /// Hash of the offer this direction is bound to, once known.
+    #[must_use]
+    pub fn offer_binding(&self) -> Option<[u8; 32]> {
+        self.offer_binding
+    }
+}
+
+/// Receiver half for one call direction. Owns the replay
+/// window and the call state checks; one instance per call.
+/// Dropping it ends the call — a later frame for the same call
+/// id must be rejected by the app as unknown, not re-verified
+/// against a fresh receiver (that would reset replay state).
+#[derive(Debug)]
+pub struct SignalingReceiver {
+    key: SignalingKey,
+    call_id: Uuid,
+    expected_sender: String,
+    local_id: String,
+    highest_seq: u64,
+    window: [u64; 4],
+    remote_offer_binding: Option<[u8; 32]>,
+    local_offer_binding: Option<[u8; 32]>,
+    seen_answer: bool,
+    terminated: bool,
+}
+
+impl SignalingReceiver {
+    /// New receiver expecting messages from `expected_sender`
+    /// to `local_id` in `call_id`, keyed from the session
+    /// secret shared with that peer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the session secret is too short or a
+    /// peer id is invalid (see [`SignalingKey::derive`]).
+    pub fn new(
+        session_secret: &[u8],
+        call_id: Uuid,
+        expected_sender: &str,
+        local_id: &str,
+    ) -> Result<Self> {
+        Ok(Self {
+            key: SignalingKey::derive(session_secret, call_id, expected_sender, local_id)?,
+            call_id,
+            expected_sender: expected_sender.to_string(),
+            local_id: local_id.to_string(),
+            highest_seq: 0,
+            window: [0; 4],
+            remote_offer_binding: None,
+            local_offer_binding: None,
+            seen_answer: false,
+            terminated: false,
+        })
+    }
+
+    /// Record the offer *we* sent, so the peer's answer / ICE
+    /// can be checked against it. Without this, an answer is
+    /// rejected (we never offered) and ICE is only accepted
+    /// bound to the peer's own offer.
+    pub fn note_local_offer(&mut self, offer: &SdpOffer) {
+        self.local_offer_binding = Some(offer_binding_hash(
+            self.call_id,
+            &self.local_id,
+            &self.expected_sender,
+            offer,
+        ));
+    }
+
+    /// Verify one envelope at `now_millis` (MAC only).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error — and records nothing — on any failed
+    /// check: wrong version/call/sender/recipient, expired or
+    /// future-dated, oversized, bad MAC, replayed or
+    /// out-of-window sequence, unbound or mis-bound
+    /// answer/ICE, duplicate offer/answer, or signalling after
+    /// hangup.
+    pub fn verify(
+        &mut self,
+        envelope: &AuthenticatedSignaling,
+        now_millis: u64,
+    ) -> Result<VerifiedSignaling> {
+        self.verify_inner(envelope, now_millis, None, false)
+    }
+
+    /// Verify one envelope, additionally checking the detached
+    /// identity signature. With `require_signature`, an
+    /// unsigned envelope is rejected; a present-but-invalid
+    /// signature is always rejected.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`SignalingReceiver::verify`], plus signature
+    /// failures.
+    pub fn verify_signed(
+        &mut self,
+        envelope: &AuthenticatedSignaling,
+        now_millis: u64,
+        verifier: &dyn SignalingVerifier,
+        require_signature: bool,
+    ) -> Result<VerifiedSignaling> {
+        self.verify_inner(envelope, now_millis, Some(verifier), require_signature)
+    }
+
+    fn verify_inner(
+        &mut self,
+        envelope: &AuthenticatedSignaling,
+        now_millis: u64,
+        verifier: Option<&dyn SignalingVerifier>,
+        require_signature: bool,
+    ) -> Result<VerifiedSignaling> {
+        // Cheap structural checks before any cryptography.
+        if envelope.version != SIGNALING_VERSION {
+            return Err(invalid("unsupported signalling version"));
+        }
+        if envelope.call_id != self.call_id
+            || envelope.sender != self.expected_sender
+            || envelope.recipient != self.local_id
+        {
+            return Err(invalid("signalling not addressed to this call"));
+        }
+        if envelope.seq == 0 {
+            return Err(invalid("signalling sequence must start at 1"));
+        }
+        if envelope.expires_millis < envelope.issued_millis
+            || envelope.expires_millis - envelope.issued_millis > MAX_SIGNALING_LIFETIME_MILLIS
+        {
+            return Err(invalid("signalling lifetime too long"));
+        }
+        if now_millis > envelope.expires_millis {
+            return Err(invalid("signalling expired"));
+        }
+        if envelope.issued_millis > now_millis.saturating_add(MAX_CLOCK_SKEW_MILLIS) {
+            return Err(invalid("signalling issued in the future"));
+        }
+        validate_payload(&envelope.payload)?;
+        let binding = match &envelope.offer_binding {
+            Some(hex) => {
+                Some(hex_decode_32(hex).ok_or_else(|| invalid("malformed offer binding"))?)
+            }
+            None => None,
+        };
+        // Authentication. Tag comparison is constant-time
+        // (blake3::Hash equality).
+        let canonical = canonical_bytes(envelope);
+        let presented =
+            hex_decode_32(&envelope.tag).ok_or_else(|| invalid("malformed signalling tag"))?;
+        if blake3::Hash::from(presented) != blake3::Hash::from(self.key.mac(&canonical)) {
+            return Err(invalid("signalling authentication failed"));
+        }
+        match (&envelope.signature, verifier) {
+            (Some(hex), Some(verifier)) => {
+                let signature =
+                    hex_decode(hex).ok_or_else(|| invalid("malformed signalling signature"))?;
+                if signature.is_empty() || signature.len() > 8192 {
+                    return Err(invalid("signalling signature size out of range"));
+                }
+                if !verifier.verify(&canonical, &signature) {
+                    return Err(invalid("signalling signature verification failed"));
+                }
+            }
+            (None, _) if require_signature => {
+                return Err(invalid("signalling signature required but absent"));
+            }
+            (Some(_), None) if require_signature => {
+                return Err(invalid("no signalling verifier configured"));
+            }
+            _ => {}
+        }
+        self.check_state_and_binding(envelope, binding)?;
+        // Replay window last: only authenticated, in-state
+        // frames consume sequence numbers.
+        self.check_and_mark_seq(envelope.seq)?;
+        // Commit state.
+        match &envelope.payload {
+            CallSignaling::Offer(offer) => {
+                self.remote_offer_binding = Some(offer_binding_hash(
+                    self.call_id,
+                    &self.expected_sender,
+                    &self.local_id,
+                    offer,
+                ));
+            }
+            CallSignaling::Answer(_) => self.seen_answer = true,
+            CallSignaling::Hangup => self.terminated = true,
+            CallSignaling::IceCandidate(_) | CallSignaling::ScreenShare(_) => {}
+        }
+        Ok(VerifiedSignaling {
+            payload: envelope.payload.clone(),
+            seq: envelope.seq,
+            sender: envelope.sender.clone(),
+            offer_binding: binding,
+        })
+    }
+
+    fn check_state_and_binding(
+        &self,
+        envelope: &AuthenticatedSignaling,
+        binding: Option<[u8; 32]>,
+    ) -> Result<()> {
+        // State + binding checks (still before consuming the
+        // sequence number, so a rejected frame cannot burn it).
+        if self.terminated {
+            return Err(invalid("signalling after hangup"));
+        }
+        match &envelope.payload {
+            CallSignaling::Offer(_) => {
+                if binding.is_some() {
+                    return Err(invalid("offer must not carry an offer binding"));
+                }
+                if self.remote_offer_binding.is_some() {
+                    return Err(invalid("duplicate offer on one call id"));
+                }
+            }
+            CallSignaling::Answer(_) => {
+                if self.seen_answer {
+                    return Err(invalid("duplicate answer on one call id"));
+                }
+                match (binding, self.local_offer_binding) {
+                    (Some(b), Some(local)) if b == local => {}
+                    _ => return Err(invalid("answer not bound to our offer")),
+                }
+            }
+            CallSignaling::IceCandidate(_) | CallSignaling::ScreenShare(_) => {
+                let known = self.remote_offer_binding.or(self.local_offer_binding);
+                match (binding, known) {
+                    (Some(b), Some(k)) if b == k => {}
+                    _ => return Err(invalid("signalling not bound to the call offer")),
+                }
+            }
+            CallSignaling::Hangup => {
+                // Hangup may reject a ringing offer (bound to
+                // the remote offer) or end an established call
+                // (bound to either side's offer). It must still
+                // be bound to *some* offer of this call.
+                let known = [self.remote_offer_binding, self.local_offer_binding];
+                match binding {
+                    Some(b) if known.contains(&Some(b)) => {}
+                    _ => return Err(invalid("hangup not bound to the call offer")),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_and_mark_seq(&mut self, seq: u64) -> Result<()> {
+        if seq > self.highest_seq {
+            let shift = seq - self.highest_seq;
+            if shift >= REPLAY_WINDOW {
+                self.window = [0; 4];
+            } else {
+                shift_window(&mut self.window, shift);
+            }
+            self.highest_seq = seq;
+            self.window[0] |= 1;
+            return Ok(());
+        }
+        let behind = self.highest_seq - seq;
+        if behind >= REPLAY_WINDOW {
+            return Err(invalid("signalling sequence too old (replay window)"));
+        }
+        let word = usize::try_from(behind / 64).unwrap_or(usize::MAX);
+        let bit = 1u64 << (behind % 64);
+        if self.window[word] & bit != 0 {
+            return Err(invalid("replayed signalling sequence"));
+        }
+        self.window[word] |= bit;
+        Ok(())
+    }
+}
+
+fn shift_window(window: &mut [u64; 4], shift: u64) {
+    // Bit `behind` lives at window[behind/64] bit behind%64,
+    // so ageing by `shift` moves bit b to b+shift.
+    let mut aged = [0u64; 4];
+    for behind in 0..REPLAY_WINDOW {
+        let word = usize::try_from(behind / 64).unwrap_or(usize::MAX);
+        if window[word] & (1u64 << (behind % 64)) != 0 {
+            let moved = behind + shift;
+            if moved < REPLAY_WINDOW {
+                let mword = usize::try_from(moved / 64).unwrap_or(usize::MAX);
+                aged[mword] |= 1u64 << (moved % 64);
+            }
+        }
+    }
+    *window = aged;
+}
+
+/// Hash binding an answer / ICE / hangup to one specific
+/// offer (and therefore to the DTLS fingerprint inside it).
+#[must_use]
+pub fn offer_binding_hash(
+    call_id: Uuid,
+    offer_sender: &str,
+    offer_recipient: &str,
+    offer: &SdpOffer,
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new_derive_key(OFFER_BINDING_CONTEXT);
+    push_field(&mut hasher, call_id.as_bytes());
+    push_field(&mut hasher, offer_sender.as_bytes());
+    push_field(&mut hasher, offer_recipient.as_bytes());
+    push_field(&mut hasher, offer.sdp_type.as_bytes());
+    push_field(&mut hasher, offer.sdp.as_bytes());
+    *hasher.finalize().as_bytes()
+}
+
+/// Extract and normalise the DTLS fingerprint
+/// (`a=fingerprint:sha-256 AA:BB:...`) from SDP. Returns the
+/// lowercase hex without colons, or `None` if absent/malformed.
+/// The app should compare this against the fingerprint in the
+/// authenticated offer/answer before trusting media — in
+/// practice the offer binding already pins it.
+#[must_use]
+pub fn sdp_dtls_fingerprint(sdp: &str) -> Option<String> {
+    for line in sdp.lines() {
+        let Some(rest) = line.trim().strip_prefix("a=fingerprint:") else {
+            continue;
+        };
+        let (algorithm, value) = rest.split_once(char::is_whitespace)?;
+        if !algorithm.eq_ignore_ascii_case("sha-256") {
+            return None;
+        }
+        let hex: String = value
+            .trim()
+            .chars()
+            .filter(|c| *c != ':')
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(hex);
+        }
+        return None;
+    }
+    None
+}
+
+fn validate_payload(payload: &CallSignaling) -> Result<()> {
+    match payload {
+        CallSignaling::Offer(offer) => validate_sdp(offer, "offer"),
+        CallSignaling::Answer(answer) => validate_sdp(answer, "answer"),
+        CallSignaling::IceCandidate(json) => {
+            if json.is_empty() || json.len() > MAX_ICE_BYTES {
+                return Err(invalid("ICE candidate size out of range"));
+            }
+            Ok(())
+        }
+        CallSignaling::Hangup | CallSignaling::ScreenShare(_) => Ok(()),
+    }
+}
+
+fn validate_sdp(offer: &SdpOffer, expected_type: &str) -> Result<()> {
+    if offer.sdp_type != expected_type {
+        return Err(invalid("SDP type does not match signalling kind"));
+    }
+    if offer.sdp.is_empty() || offer.sdp.len() > MAX_SDP_BYTES {
+        return Err(invalid("SDP size out of range"));
+    }
+    if sdp_dtls_fingerprint(&offer.sdp).is_none() {
+        return Err(invalid("SDP without a valid DTLS fingerprint"));
+    }
+    Ok(())
+}
+
+fn check_peer_id(peer_id: &str) -> Result<()> {
+    if peer_id.is_empty() || peer_id.len() > MAX_PEER_ID_BYTES {
+        return Err(invalid("peer id size out of range"));
+    }
+    Ok(())
+}
+
+fn invalid(message: &str) -> MediaError {
+    MediaError::Invalid(message.into())
+}
+
+/// Length-prefixed field into a hasher (no concatenation
+/// ambiguity between adjacent fields).
+fn push_field(hasher: &mut blake3::Hasher, field: &[u8]) {
+    hasher.update(&u64::try_from(field.len()).unwrap_or(u64::MAX).to_be_bytes());
+    hasher.update(field);
+}
+
+/// Canonical, length-prefixed encoding of everything except
+/// the tag/signature themselves. This exact byte string is
+/// what the MAC and the detached signature cover.
+fn canonical_bytes(envelope: &AuthenticatedSignaling) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut field = |bytes: &[u8]| {
+        out.extend_from_slice(&u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_be_bytes());
+        out.extend_from_slice(bytes);
+    };
+    field(b"aether call signaling v2");
+    field(&[envelope.version]);
+    field(envelope.call_id.as_bytes());
+    field(envelope.sender.as_bytes());
+    field(envelope.recipient.as_bytes());
+    field(&envelope.seq.to_be_bytes());
+    field(&envelope.issued_millis.to_be_bytes());
+    field(&envelope.expires_millis.to_be_bytes());
+    match &envelope.offer_binding {
+        Some(binding) => {
+            field(&[1]);
+            field(binding.as_bytes());
+        }
+        None => field(&[0]),
+    }
+    match &envelope.payload {
+        CallSignaling::Offer(offer) => {
+            field(b"offer");
+            field(offer.sdp_type.as_bytes());
+            field(offer.sdp.as_bytes());
+        }
+        CallSignaling::Answer(answer) => {
+            field(b"answer");
+            field(answer.sdp_type.as_bytes());
+            field(answer.sdp.as_bytes());
+        }
+        CallSignaling::IceCandidate(json) => {
+            field(b"ice");
+            field(json.as_bytes());
+        }
+        CallSignaling::Hangup => field(b"hangup"),
+        CallSignaling::ScreenShare(sharing) => {
+            field(b"screen-share");
+            field(&[u8::from(*sharing)]);
+        }
+    }
+    out
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    out
+}
+
+fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(text.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        out.push((hex_value(pair[0])? << 4) | hex_value(pair[1])?);
+    }
+    Some(out)
+}
+
+fn hex_decode_32(text: &str) -> Option<[u8; 32]> {
+    let decoded = hex_decode(text)?;
+    decoded.try_into().ok()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
+    const NOW: u64 = 1_700_000_000_000;
+
+    fn sdp(kind: &str, fingerprint_byte: &str) -> SdpOffer {
+        let fingerprint = vec![fingerprint_byte; 32].join(":");
+        SdpOffer {
+            sdp_type: kind.into(),
+            sdp: format!(
+                "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=fingerprint:sha-256 {fingerprint}\r\n"
+            ),
+        }
+    }
+
+    fn pair() -> (Uuid, SignalingSender, SignalingReceiver) {
+        let call_id = Uuid::now_v7();
+        let sender = SignalingSender::new(SECRET, call_id, "alice", "bob").unwrap();
+        let receiver = SignalingReceiver::new(SECRET, call_id, "alice", "bob").unwrap();
+        (call_id, sender, receiver)
+    }
+
+    #[test]
+    fn offer_answer_ice_hangup_round_trip() {
+        let (call_id, mut alice_tx, mut bob_rx) = pair();
+        let offer = sdp("offer", "AA");
+        let offer_env = alice_tx
+            .seal(CallSignaling::Offer(offer.clone()), NOW)
+            .unwrap();
+        let verified_offer = bob_rx.verify(&offer_env, NOW).unwrap();
+        assert_eq!(verified_offer.seq(), 1);
+
+        // Bob answers, bound to Alice's offer; Alice verifies
+        // against the offer she sent.
+        let mut bob_tx = SignalingSender::new(SECRET, call_id, "bob", "alice").unwrap();
+        bob_tx.note_remote_offer(&verified_offer).unwrap();
+        let mut alice_rx = SignalingReceiver::new(SECRET, call_id, "bob", "alice").unwrap();
+        alice_rx.note_local_offer(&offer);
+        let answer_env = bob_tx
+            .seal(CallSignaling::Answer(sdp("answer", "BB")), NOW)
+            .unwrap();
+        assert!(matches!(
+            alice_rx.verify(&answer_env, NOW).unwrap().payload(),
+            CallSignaling::Answer(_)
+        ));
+
+        // Trickle ICE both ways, then hangup; nothing after.
+        let ice = alice_tx
+            .seal(
+                CallSignaling::IceCandidate("{\"candidate\":\"x\"}".into()),
+                NOW,
+            )
+            .unwrap();
+        bob_rx.verify(&ice, NOW).unwrap();
+        let hangup = alice_tx.seal(CallSignaling::Hangup, NOW).unwrap();
+        bob_rx.verify(&hangup, NOW).unwrap();
+        assert!(alice_tx.seal(CallSignaling::Hangup, NOW).is_err());
+    }
+
+    #[test]
+    fn tampered_or_wrong_key_or_reflected_frames_rejected() {
+        let (call_id, mut alice_tx, mut bob_rx) = pair();
+        let env = alice_tx
+            .seal(CallSignaling::Offer(sdp("offer", "AA")), NOW)
+            .unwrap();
+
+        // Tampered SDP (fingerprint swap) breaks the MAC.
+        let mut tampered = env.clone();
+        if let CallSignaling::Offer(offer) = &mut tampered.payload {
+            offer.sdp = offer.sdp.replace("AA", "CC");
+        }
+        assert!(bob_rx.verify(&tampered, NOW).is_err());
+
+        // Stranger without the session secret cannot forge.
+        let mut mallory =
+            SignalingSender::new(b"ffffffffffffffffffffffffffffffff", call_id, "alice", "bob")
+                .unwrap();
+        let forged = mallory
+            .seal(CallSignaling::Offer(sdp("offer", "DD")), NOW)
+            .unwrap();
+        assert!(bob_rx.verify(&forged, NOW).is_err());
+
+        // Reflection: Alice's own frame back at Alice.
+        let mut alice_rx = SignalingReceiver::new(SECRET, call_id, "bob", "alice").unwrap();
+        assert!(alice_rx.verify(&env, NOW).is_err());
+
+        // Wrong call id / wrong recipient.
+        let mut other_call =
+            SignalingReceiver::new(SECRET, Uuid::now_v7(), "alice", "bob").unwrap();
+        assert!(other_call.verify(&env, NOW).is_err());
+
+        // The genuine frame still verifies (rejections above
+        // must not have consumed sequence state).
+        bob_rx.verify(&env, NOW).unwrap();
+    }
+
+    #[test]
+    fn replay_expired_and_duplicate_offer_rejected() {
+        let (_call_id, mut alice_tx, mut bob_rx) = pair();
+        let env = alice_tx
+            .seal(CallSignaling::Offer(sdp("offer", "AA")), NOW)
+            .unwrap();
+        bob_rx.verify(&env, NOW).unwrap();
+        // Exact replay.
+        assert!(bob_rx.verify(&env, NOW).is_err());
+        // Second offer with a fresh sequence (renegotiation /
+        // ring-again attack) is rejected by state, and the
+        // sender refuses to even seal one.
+        assert!(alice_tx
+            .seal(CallSignaling::Offer(sdp("offer", "AA")), NOW)
+            .is_err());
+        // Expired frame.
+        let ice = alice_tx
+            .seal(CallSignaling::IceCandidate("{}".into()), NOW)
+            .unwrap();
+        assert!(bob_rx
+            .verify(&ice, NOW + MAX_SIGNALING_LIFETIME_MILLIS + 1)
+            .is_err());
+        // Future-dated beyond skew.
+        assert!(bob_rx
+            .verify(&ice, NOW - MAX_CLOCK_SKEW_MILLIS - 1)
+            .is_err());
+        // Still valid in-window (failed checks burn nothing).
+        bob_rx.verify(&ice, NOW).unwrap();
+    }
+
+    #[test]
+    fn out_of_order_ice_within_window_accepted_once() {
+        let (_call_id, mut alice_tx, mut bob_rx) = pair();
+        let offer = alice_tx
+            .seal(CallSignaling::Offer(sdp("offer", "AA")), NOW)
+            .unwrap();
+        bob_rx.verify(&offer, NOW).unwrap();
+        let mut ices = Vec::new();
+        for i in 0..10 {
+            ices.push(
+                alice_tx
+                    .seal(CallSignaling::IceCandidate(format!("{{\"i\":{i}}}")), NOW)
+                    .unwrap(),
+            );
+        }
+        // Deliver reversed: all accepted exactly once.
+        for env in ices.iter().rev() {
+            bob_rx.verify(env, NOW).unwrap();
+        }
+        for env in &ices {
+            assert!(bob_rx.verify(env, NOW).is_err());
+        }
+    }
+
+    #[test]
+    fn unbound_or_misbound_answer_and_ice_rejected() {
+        let (call_id, mut alice_tx, mut bob_rx) = pair();
+        let offer = sdp("offer", "AA");
+        let offer_env = alice_tx
+            .seal(CallSignaling::Offer(offer.clone()), NOW)
+            .unwrap();
+        let verified = bob_rx.verify(&offer_env, NOW).unwrap();
+
+        // Bob's sender refuses ICE before he has noted the offer.
+        let mut bob_tx = SignalingSender::new(SECRET, call_id, "bob", "alice").unwrap();
+        assert!(bob_tx
+            .seal(CallSignaling::IceCandidate("{}".into()), NOW)
+            .is_err());
+        bob_tx.note_remote_offer(&verified).unwrap();
+
+        // Alice never noted her local offer -> answer rejected.
+        let answer_env = bob_tx
+            .seal(CallSignaling::Answer(sdp("answer", "BB")), NOW)
+            .unwrap();
+        let mut alice_rx = SignalingReceiver::new(SECRET, call_id, "bob", "alice").unwrap();
+        assert!(alice_rx.verify(&answer_env, NOW).is_err());
+        // Noted a *different* offer -> still rejected.
+        alice_rx.note_local_offer(&sdp("offer", "EE"));
+        assert!(alice_rx.verify(&answer_env, NOW).is_err());
+        // The real offer -> accepted, duplicate rejected.
+        alice_rx.note_local_offer(&offer);
+        alice_rx.verify(&answer_env, NOW).unwrap();
+        assert!(alice_rx.verify(&answer_env, NOW).is_err());
+    }
+
+    struct TestSigner;
+    impl SignalingSigner for TestSigner {
+        fn sign(&self, message: &[u8]) -> Vec<u8> {
+            blake3::keyed_hash(&[7u8; 32], message).as_bytes().to_vec()
+        }
+    }
+    struct TestVerifier;
+    impl SignalingVerifier for TestVerifier {
+        fn verify(&self, message: &[u8], signature: &[u8]) -> bool {
+            signature == blake3::keyed_hash(&[7u8; 32], message).as_bytes()
+        }
+    }
+
+    #[test]
+    fn detached_signature_required_mode() {
+        let (_call_id, mut alice_tx, mut bob_rx) = pair();
+        let unsigned = alice_tx
+            .seal(CallSignaling::Offer(sdp("offer", "AA")), NOW)
+            .unwrap();
+        assert!(bob_rx
+            .verify_signed(&unsigned, NOW, &TestVerifier, true)
+            .is_err());
+
+        let (_call_id2, mut alice_tx2, mut bob_rx2) = pair();
+        let signed = alice_tx2
+            .seal_signed(CallSignaling::Offer(sdp("offer", "AA")), NOW, &TestSigner)
+            .unwrap();
+        bob_rx2
+            .verify_signed(&signed, NOW, &TestVerifier, true)
+            .unwrap();
+
+        // Forged signature bytes rejected even with a valid MAC
+        // path available.
+        let (_c, mut alice_tx3, mut bob_rx3) = pair();
+        let mut forged = alice_tx3
+            .seal_signed(CallSignaling::Offer(sdp("offer", "AA")), NOW, &TestSigner)
+            .unwrap();
+        forged.signature = Some("00".repeat(32));
+        assert!(bob_rx3
+            .verify_signed(&forged, NOW, &TestVerifier, true)
+            .is_err());
+    }
+
+    #[test]
+    fn fingerprint_less_or_mistyped_sdp_rejected() {
+        let (_call_id, mut alice_tx, _bob_rx) = pair();
+        let bare = SdpOffer {
+            sdp_type: "offer".into(),
+            sdp: "v=0\r\nm=audio 9 RTP/AVP 111\r\n".into(),
+        };
+        assert!(alice_tx.seal(CallSignaling::Offer(bare), NOW).is_err());
+        // Answer payload carrying offer-typed SDP.
+        assert!(alice_tx
+            .seal(CallSignaling::Answer(sdp("offer", "AA")), NOW)
+            .is_err());
+        assert_eq!(
+            sdp_dtls_fingerprint(&sdp("offer", "aB").sdp).unwrap(),
+            "ab".repeat(32)
+        );
+        assert!(sdp_dtls_fingerprint("a=fingerprint:sha-1 AA:BB").is_none());
+    }
+
+    #[test]
+    fn short_secret_and_self_call_rejected() {
+        assert!(SignalingSender::new(b"short", Uuid::now_v7(), "alice", "bob").is_err());
+        assert!(SignalingSender::new(SECRET, Uuid::now_v7(), "alice", "alice").is_err());
+    }
+}

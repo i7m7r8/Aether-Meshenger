@@ -119,7 +119,7 @@ mod libcxx_hash_memory;
 /// on host; the JNI bridges are Android-gated inside the module.
 #[allow(dead_code)]
 mod push;
-mod update;
+pub mod update;
 
 slint::include_modules!();
 
@@ -268,17 +268,17 @@ const MONTH_NAMES: [&str; 12] = [
 /// message's UTC day (`None` for the first message). Empty when
 /// the message falls on the same day as the previous one —
 /// Slint shows the pill only for a non-empty label.
-fn date_label_for(sent_millis: u64, prev_day: Option<i64>, now_millis: u64) -> String {
+fn date_label_for(sent_millis: u64, prev_day: Option<i64>, now_millis: u64, bn: bool) -> String {
     let day = day_number(sent_millis);
     if prev_day == Some(day) {
         return String::new();
     }
     let today = day_number(now_millis);
     if day == today {
-        return "Today".to_string();
+        return if bn { "আজ" } else { "Today" }.to_string();
     }
     if day == today - 1 {
-        return "Yesterday".to_string();
+        return if bn { "গতকাল" } else { "Yesterday" }.to_string();
     }
     let (year, month, d) = civil_date(day);
     format!("{} {} {}", d, MONTH_NAMES[(month - 1) as usize], year)
@@ -955,6 +955,50 @@ pub struct ExtraSettings {
     /// older files parse (as no notice pending).
     #[serde(default)]
     pub dht_notice_pending: bool,
+    /// UI language: "en" or "bn" (Settings → Appearance).
+    /// Drives the Slint `S` string global and every
+    /// Rust-generated UI string via [`tr`]. Serde-defaulted
+    /// so older settings files parse as English.
+    #[serde(default = "default_language")]
+    pub language: String,
+}
+
+/// Default UI language (English; Bengali is one tap away in
+/// Settings → Appearance and persists immediately).
+fn default_language() -> String {
+    "en".to_string()
+}
+
+/// True when the UI language is Bengali.
+fn is_bn(state: &AppState) -> bool {
+    state
+        .extra_settings
+        .lock()
+        .is_ok_and(|guard| guard.language == "bn")
+}
+
+/// Pick the UI string for the current language. Every
+/// Rust-generated string that reaches the Slint UI goes
+/// through here (or the `S` global in strings.slint) so BN
+/// mode never leaks English on the main surfaces.
+fn tr<'a>(state: &AppState, en: &'a str, bn: &'a str) -> &'a str {
+    if is_bn(state) {
+        bn
+    } else {
+        en
+    }
+}
+
+/// Deterministic avatar colour index (0..8) from a peer id /
+/// title hash — Slint cannot hash strings, so Rust passes
+/// the index and `Theme.avatar-colors` does the rest.
+fn avatar_index(seed: &str) -> i32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in seed.bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    i32::try_from(hash % 8).unwrap_or(0)
 }
 
 /// The default for [`ExtraSettings::use_dht`]: DHT discovery is
@@ -979,6 +1023,7 @@ impl Default for ExtraSettings {
             use_stun: false,
             use_dht: true,
             dht_notice_pending: false,
+            language: default_language(),
         }
     }
 }
@@ -2011,7 +2056,7 @@ struct IdentityExchangeFrame {
     kind: String,
     /// Sender's endpoint id hex.
     peer_id: String,
-    /// Hex of `PublicIdentity` bytes (`YZPB01` format).
+    /// Hex of `PublicIdentity` bytes (`YZPB02` format).
     identity_hex: String,
 }
 
@@ -2065,11 +2110,11 @@ struct GroupMessageFrame {
 }
 
 /// Serialised bytes of a public identity, in the same format as
-/// `Identity::public_identity_bytes`: magic `"YZPB01"`, then two
+/// `Identity::public_identity_bytes`: magic `"YZPB02"`, then two
 /// u32 little-endian length-prefixed fields (signing public key,
 /// then KEM public key). Parse with `PublicIdentity::from_bytes`.
 fn public_identity_bytes(identity: &PublicIdentity) -> Vec<u8> {
-    let mut out = b"YZPB01".to_vec();
+    let mut out = b"YZPB02".to_vec();
     for field in [&identity.signing_public, &identity.kem_public] {
         out.extend_from_slice(&u32::try_from(field.len()).unwrap_or(u32::MAX).to_le_bytes());
         out.extend_from_slice(field);
@@ -3432,6 +3477,8 @@ fn refresh_lan_peers(app: &AppWindow, state: &AppState) {
                     "No safety number — peer did not share a fingerprint".to_string()
                 });
             LanPeerItem {
+                initial: SharedString::from(peer_initial(&name)),
+                avatar_index: avatar_index(&id),
                 name: SharedString::from(name),
                 peer_id: SharedString::from(id),
                 safety_number: SharedString::from(safety),
@@ -3456,11 +3503,19 @@ fn refresh_lan_peers(app: &AppWindow, state: &AppState) {
     } else if count == 0 && !lock_held {
         "Searching the LAN… the Wi-Fi multicast lock is not held, so nearby peers may not appear — add peers with an invite instead.".to_string()
     } else if count == 0 {
-        "Searching the LAN for nearby aether peers… none found yet.".to_string()
+        tr(
+            state,
+            "Searching the LAN for nearby aether peers… none found yet.",
+            "LAN-এ কাছের aether পিয়ার খুঁজছে… এখনো পাওয়া যায়নি।",
+        )
+        .to_string()
+    } else if is_bn(state) {
+        format!("LAN-এ {count} জন কাছের পিয়ার।")
     } else {
         format!("{count} nearby peer(s) on the LAN.")
     };
     app.set_lan_status(SharedString::from(status));
+    refresh_node_pill(app, state);
 }
 
 /// Refresh the Create Group screen: the member picker (contacts
@@ -4399,11 +4454,87 @@ fn message_image(state: &AppState, record: &MessageRecord) -> Image {
     Image::default()
 }
 
+/// How fresh an mDNS sighting must be to count as "online
+/// now". LAN peers are never pruned from the map, so presence
+/// is gated on `last_seen_millis` — a peer seen an hour ago
+/// shows no dot and no "online" label, never a fake one.
+const PRESENCE_FRESH_MILLIS: u64 = 180_000;
+
+/// Real-source presence for one peer: `(known, online, label)`.
+/// Known only from a fresh LAN sighting (online) or an older
+/// LAN sighting (last-seen label, dot grey). No sighting at
+/// all = unknown: no dot, empty label.
+fn presence_for(state: &AppState, peer_id: &str) -> (bool, bool, String) {
+    let seen = state
+        .lan_peers
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(peer_id).map(|peer| peer.last_seen_millis));
+    match seen {
+        Some(millis)
+            if millis > 0 && now_millis().saturating_sub(millis) <= PRESENCE_FRESH_MILLIS =>
+        {
+            (
+                true,
+                true,
+                tr(state, "Online · LAN", "অনলাইন · LAN").to_string(),
+            )
+        }
+        Some(millis) if millis > 0 => (
+            true,
+            false,
+            format!(
+                "{} {}",
+                tr(state, "Last seen on LAN", "LAN-এ শেষ দেখা"),
+                format_time(millis)
+            ),
+        ),
+        _ => (false, false, String::new()),
+    }
+}
+
+/// Node health pill state + localised label, from the real
+/// DHT status text and LAN peer count. Counts shown are only
+/// ones we actually know (nearby LAN peers).
+fn refresh_node_pill(app: &AppWindow, state: &AppState) {
+    let lan_count = state.lan_peers.lock().map_or(0, |guard| guard.len());
+    let dht = state.dht_status_text();
+    let dht_ready = dht.contains("working") || dht.contains("ready") || dht.contains("Ready");
+    let (node_state, label) = if dht_ready || lan_count > 0 {
+        (
+            "ready",
+            if lan_count > 0 {
+                format!(
+                    "{} · {} {}",
+                    tr(state, "Node ready", "নোড প্রস্তুত"),
+                    lan_count,
+                    tr(state, "nearby", "কাছে")
+                )
+            } else {
+                tr(state, "Node ready · no server", "নোড প্রস্তুত · সার্ভার নেই").to_string()
+            },
+        )
+    } else if dht.is_empty() || dht.contains("starting") {
+        (
+            "searching",
+            tr(state, "Finding peers…", "পিয়ার খুঁজছে…").to_string(),
+        )
+    } else {
+        (
+            "off",
+            tr(state, "Offline — local only", "অফলাইন — শুধু লোকাল").to_string(),
+        )
+    };
+    app.set_node_state(SharedString::from(node_state));
+    app.set_node_label(SharedString::from(label));
+}
+
 /// Refresh the chat list from the store. The folder filter
 /// (`folder-filter`: "" = All chats, a folder name, or
 /// "Archived") hides archived chats from the main list and shows
 /// them only under Archived. Saved Messages is always first,
 /// then most-recently-active first.
+#[allow(clippy::too_many_lines)] // UI refresh/transfer state machine; splitting hurts locality
 fn refresh_chats(app: &AppWindow, state: &AppState) {
     let search = app.get_search_text().to_string();
     let search_lower = search.to_lowercase();
@@ -4451,6 +4582,7 @@ fn refresh_chats(app: &AppWindow, state: &AppState) {
             .then_with(|| a.title.cmp(&b.title))
     });
     let mut items: Vec<ChatItem> = Vec::new();
+    let mut total_unread: i32 = 0;
     let mut chat_id = state
         .chat_id
         .lock()
@@ -4481,6 +4613,35 @@ fn refresh_chats(app: &AppWindow, state: &AppState) {
             chat_peer.insert(conversation.title.clone(), peer.clone());
         }
         let unread = i32::try_from(conversation.unread_count).unwrap_or(0);
+        total_unread += unread;
+        let peer_id = conversation
+            .members
+            .iter()
+            .find(|member| *member != &state.local_peer_id)
+            .cloned()
+            .unwrap_or_default();
+        let (presence_known, online, presence_label) = if peer_id.is_empty() {
+            (false, false, String::new())
+        } else {
+            presence_for(state, &peer_id)
+        };
+        let typing = state.peer_typing.lock().is_ok_and(|guard| {
+            guard
+                .get(&id)
+                .is_some_and(|(_, when)| when.elapsed() <= TYPING_INDICATOR_TTL)
+        });
+        let verified = !peer_id.is_empty()
+            && state
+                .store
+                .get_contact(&peer_id)
+                .ok()
+                .flatten()
+                .is_some_and(|contact| contact.verified);
+        let avatar_seed = if peer_id.is_empty() {
+            conversation.title.clone()
+        } else {
+            peer_id.clone()
+        };
         let initial = conversation
             .title
             .chars()
@@ -4497,11 +4658,22 @@ fn refresh_chats(app: &AppWindow, state: &AppState) {
                 unread.to_string()
             }),
             initial: SharedString::from(initial),
+            online,
+            presence_known,
+            presence_label: SharedString::from(presence_label),
+            typing,
+            avatar_index: avatar_index(&avatar_seed),
+            verified,
         });
     }
     drop(chat_id);
     drop(chat_peer);
     app.set_chats(ModelRc::new(VecModel::from(items)));
+    app.set_total_unread(total_unread);
+    // Stories row model: no story backend yet, so the model
+    // stays honestly empty (only the "My story" tile shows).
+    app.set_stories(ModelRc::new(VecModel::from(Vec::<StoryItem>::new())));
+    refresh_node_pill(app, state);
     refresh_folders(app, state);
     refresh_contacts(app, state);
 }
@@ -4614,6 +4786,7 @@ fn refresh_contacts(app: &AppWindow, state: &AppState) {
 /// for groups, safety / verification for 1:1 chats, and the
 /// connection path (direct vs relay). Called from
 /// [`refresh_messages`] so the header always matches the open chat.
+#[allow(clippy::too_many_lines)] // UI refresh/transfer state machine; splitting hurts locality
 fn refresh_conversation_header(app: &AppWindow, state: &AppState, conversation_id: Uuid) {
     let Some(record) = conversation_record(state, conversation_id) else {
         app.set_current_chat_kind(SharedString::from(""));
@@ -4627,6 +4800,27 @@ fn refresh_conversation_header(app: &AppWindow, state: &AppState, conversation_i
     app.set_current_chat_kind(SharedString::from(record.kind.clone()));
     // Header avatar initial (Modern UI): first letter of the title.
     app.set_current_chat_initial(SharedString::from(peer_initial(&record.title)));
+    {
+        let peer_id = record
+            .members
+            .iter()
+            .find(|member| *member != &state.local_peer_id)
+            .cloned()
+            .unwrap_or_default();
+        let (known, online, label) = if peer_id.is_empty() || record.kind != "direct" {
+            (false, false, String::new())
+        } else {
+            presence_for(state, &peer_id)
+        };
+        app.set_current_chat_presence_known(known);
+        app.set_current_chat_online(online);
+        app.set_current_chat_presence_label(SharedString::from(label));
+        app.set_current_chat_avatar_index(avatar_index(if peer_id.is_empty() {
+            &record.title
+        } else {
+            &peer_id
+        }));
+    }
     if record.kind == "group" {
         let members: Vec<String> = record
             .members
@@ -5058,6 +5252,7 @@ fn message_item_for(
         video_note_image,
         video_note_has_image,
         video_note_progress,
+        seen_label: SharedString::from(""),
     }
 }
 
@@ -5098,10 +5293,10 @@ fn refresh_messages(app: &AppWindow, state: &AppState) {
         .and_then(|guard| guard.as_ref().map(|playing| playing.message_id.clone()));
     let now = now_millis();
     let mut prev_day: Option<i64> = None;
-    let items: Vec<MessageItem> = records
+    let mut items: Vec<MessageItem> = records
         .into_iter()
         .map(|record| {
-            let label = date_label_for(record.sent_millis, prev_day, now);
+            let label = date_label_for(record.sent_millis, prev_day, now, is_bn(state));
             prev_day = Some(day_number(record.sent_millis));
             message_item_for(
                 state,
@@ -5113,6 +5308,20 @@ fn refresh_messages(app: &AppWindow, state: &AppState) {
             )
         })
         .collect();
+    // Seen caption under the last own read/viewed message.
+    // Status is real (receipt-driven); no time is shown until
+    // the store records receipt times — never invent one.
+    if let Some(item) = items
+        .iter_mut()
+        .rev()
+        .find(|item| item.is_mine && (item.status == "read" || item.status == "viewed"))
+    {
+        item.seen_label = SharedString::from(if item.status == "viewed" {
+            tr(state, "Viewed", "দেখা হয়েছে")
+        } else {
+            tr(state, "Seen", "দেখা হয়েছে")
+        });
+    }
     app.set_messages(ModelRc::new(VecModel::from(items)));
     refresh_pinned(app, state);
     refresh_scheduled(app, state);
@@ -7919,7 +8128,11 @@ fn sync_typing_ui(app: &AppWindow, state: &AppState) {
             guard.remove(&conversation_id);
             return None;
         }
-        Some(format!("{name} is typing…"))
+        Some(if is_bn(state) {
+            format!("{name} লিখছেন…")
+        } else {
+            format!("{name} is typing…")
+        })
     })()
     .unwrap_or_default();
     app.set_typing_text(SharedString::from(text));
@@ -8065,6 +8278,7 @@ fn ensure_download_placeholder(state: &AppState, peer: &iroh::EndpointId, header
 /// Finalize an incoming transfer when all chunks and the header
 /// have arrived: verify the hash, save the file, persist the media
 /// and message records. Returns `true` when the UI should refresh.
+#[allow(clippy::too_many_lines)] // UI refresh/transfer state machine; splitting hurts locality
 fn try_finalize_transfer(state: &AppState, peer: &iroh::EndpointId, transfer_id: Uuid) -> bool {
     let (bytes, header) = {
         let Ok(mut guard) = state.reassemblers.lock() else {
@@ -13330,30 +13544,11 @@ fn wire_push(app: &AppWindow, state: &Arc<AppState>) {
     });
 }
 
-/// Parse a stored `#RRGGBB` accent string. Any malformed value
-/// falls back to relay teal — a bad stored string must never break
-/// startup.
-fn parse_accent_color(stored: &str) -> slint::Color {
-    let hex = stored.strip_prefix('#').unwrap_or(stored);
-    if hex.len() == 6 {
-        if let (Ok(r), Ok(g), Ok(b)) = (
-            u8::from_str_radix(&hex[0..2], 16),
-            u8::from_str_radix(&hex[2..4], 16),
-            u8::from_str_radix(&hex[4..6], 16),
-        ) {
-            return slint::Color::from_rgb_u8(r, g, b);
-        }
-    }
-    slint::Color::from_rgb_u8(0x2D, 0xD4, 0xA7)
-}
-
-/// Wire the theme + accent pickers (Appearance, Settings):
+/// Wire the theme + language pickers (Appearance, Settings):
 /// they persist immediately, never as part of `save-settings`.
+/// Brand colours are fixed cobalt #2C6BED + teal #00D09C —
+/// there is no accent picker any more.
 fn wire_theme_settings(app: &AppWindow, state: &Arc<AppState>) {
-    // Theme + accent (Appearance, Settings): the Slint picker
-    // fires these on tap and they persist immediately — never
-    // part of `save-settings`, so a theme change never waits for
-    // Save and never gets lost by a later Save of other settings.
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_theme_changed(move |dark| {
@@ -13375,25 +13570,43 @@ fn wire_theme_settings(app: &AppWindow, state: &Arc<AppState>) {
         }
     });
 
+    // Language (EN/BN): persist in ExtraSettings at once, then
+    // repaint every Rust-generated string in the new language.
     let weak = app.as_weak();
     let state_clone = state.clone();
-    app.on_accent_changed(move |color| {
-        let Ok(mut settings) = state_clone.store.settings() else {
-            return;
-        };
-        settings.accent = format!(
-            "#{:02X}{:02X}{:02X}",
-            color.red(),
-            color.green(),
-            color.blue()
-        );
-        if let Err(e) = state_clone.store.put_settings(&settings) {
-            warn!("failed to save accent: {e}");
-            if let Some(app) = weak.upgrade() {
-                app.set_settings_status(SharedString::from(
-                    "Accent changed, but it could not be saved — it will reset on restart.",
-                ));
-            }
+    app.on_language_changed(move |language| {
+        let language = if language == "bn" { "bn" } else { "en" }.to_string();
+        let mut extra = state_clone
+            .extra_settings
+            .lock()
+            .map_or_else(|_| ExtraSettings::default(), |guard| guard.clone());
+        extra.language.clone_from(&language);
+        if let Err(e) = save_extra_settings(&state_clone.data_dir, &extra) {
+            warn!("failed to save language: {e}");
+        }
+        if let Ok(mut guard) = state_clone.extra_settings.lock() {
+            *guard = extra;
+        }
+        if let Some(app) = weak.upgrade() {
+            app.set_language(SharedString::from(language));
+            refresh_chats(&app, &state_clone);
+            refresh_messages(&app, &state_clone);
+            refresh_lan_peers(&app, &state_clone);
+        }
+    });
+
+    // Stories row: no story backend yet, so a tap can only
+    // ever arrive for a real story item once one exists; say
+    // so honestly instead of opening a fake viewer.
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_open_story(move |_name| {
+        if let Some(app) = weak.upgrade() {
+            app.set_chats_error(SharedString::from(tr(
+                &state_clone,
+                "Stories are not available yet.",
+                "স্টোরি এখনো উপলব্ধ নয়।",
+            )));
         }
     });
 }
@@ -14028,6 +14241,12 @@ fn save_settings(state: &AppState, form: &SettingsForm<'_>) -> anyhow::Result<()
             .extra_settings
             .lock()
             .is_ok_and(|guard| guard.dht_notice_pending),
+        // Language persists immediately on its own callback;
+        // a Settings save must not reset it.
+        language: state
+            .extra_settings
+            .lock()
+            .map_or_else(|_| default_language(), |guard| guard.language.clone()),
     };
     save_extra_settings(&state.data_dir, &extra)?;
     if let Ok(mut guard) = state.extra_settings.lock() {
@@ -14128,12 +14347,18 @@ fn init_app(app: &AppWindow, startup: Startup) {
         );
     }
     app.set_display_name(SharedString::from(startup.settings.display_name.clone()));
-    // Theme + accent restore (Appearance, Settings): dark is the
-    // default; anything other than "light" restores dark, so an
-    // old or corrupt stored value stays dark. A malformed accent
-    // falls back to relay teal inside `parse_accent_color`.
-    app.set_theme_dark(startup.settings.theme != "light");
-    app.set_accent_color(parse_accent_color(&startup.settings.accent));
+    // Theme restore (Appearance, Settings): Signal light is
+    // the default; only an explicit stored "dark" restores
+    // dark. Brand cobalt is fixed — any stored accent from
+    // the old picker is ignored.
+    app.set_theme_dark(startup.settings.theme == "dark");
+    app.set_accent_color(slint::Color::from_rgb_u8(0x2C, 0x6B, 0xED));
+    app.set_language(SharedString::from(
+        state
+            .extra_settings
+            .lock()
+            .map_or_else(|_| default_language(), |guard| guard.language.clone()),
+    ));
     // Saved Messages always exists: the self-chat entry is pinned
     // at the top of the chat list from the first launch.
     if let Err(e) =
@@ -14465,6 +14690,7 @@ mod tests {
             use_stun: true,
             use_dht: true,
             dht_notice_pending: true,
+            language: "bn".to_string(),
         };
         save_extra_settings(dir.path(), &settings).unwrap();
         assert_eq!(load_extra_settings(dir.path()).unwrap(), settings);
@@ -14487,6 +14713,19 @@ mod tests {
         // `extra_settings_migration_turns_dht_on_with_notice`).
         assert!(parsed.use_dht);
         assert!(!parsed.dht_notice_pending);
+        // No `language` key either: English default, BN opt-in.
+        assert_eq!(parsed.language, "en");
+        assert_eq!(settings.language, "bn");
+    }
+
+    #[test]
+    fn avatar_index_is_deterministic_and_in_palette_range() {
+        for seed in ["alice", "bob", "", "0123456789abcdef"] {
+            let index = avatar_index(seed);
+            assert!((0..8).contains(&index));
+            assert_eq!(index, avatar_index(seed));
+        }
+        assert_eq!(date_label_for(0, None, 0, true), "আজ");
     }
 
     /// Migration: a settings file saved before DHT discovery was
@@ -15341,19 +15580,22 @@ mod tests {
         // 1970-01-01 is day 0; with "now" on day 2 it formats
         // as a plain date (neither today nor yesterday).
         assert_eq!(civil_date(0), (1970, 1, 1));
-        assert_eq!(date_label_for(0, None, 2 * 86_400_000), "1 Jan 1970");
+        assert_eq!(date_label_for(0, None, 2 * 86_400_000, false), "1 Jan 1970");
         // A fixed "now" (2026-12-02 12:00 UTC = day 20789:
         // 1796212800 s / 86400 = 20789.5).
         let now = 20_789 * 86_400_000 + 12 * 3_600_000;
-        assert_eq!(date_label_for(now, None, now), "Today");
+        assert_eq!(date_label_for(now, None, now, false), "Today");
         assert_eq!(
-            date_label_for(now, Some(day_number(now)), now),
+            date_label_for(now, Some(day_number(now)), now, false),
             "",
             "same day as the previous message: no separator"
         );
-        assert_eq!(date_label_for(now - 86_400_000, None, now), "Yesterday");
         assert_eq!(
-            date_label_for(now - 2 * 86_400_000, None, now),
+            date_label_for(now - 86_400_000, None, now, false),
+            "Yesterday"
+        );
+        assert_eq!(
+            date_label_for(now - 2 * 86_400_000, None, now, false),
             "30 Nov 2026"
         );
     }

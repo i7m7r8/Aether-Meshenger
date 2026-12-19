@@ -1,0 +1,713 @@
+//! Contact request -> accept flow.
+//!
+//! Rule (Imran, 2026-12-19): a request followed by the other
+//! side's accept is enough. There is NO second verification step
+//! from the requester and safety-number verification stays an
+//! optional, separate flag: once accepted, both sides may message
+//! immediately ([`ContactBook::can_message`]).
+//!
+//! Wire: [`ContactFrame`]s ride the existing ratchet-encrypted
+//! [`CustomFrame`] passthrough with kinds `contact_request`,
+//! `contact_accept`, `contact_decline` and `contact_block`
+//! (send with `MessagingSession::send_custom_frame_via_node`).
+//! The request proposes the 1:1 `conversation_id`; the accept
+//! echoes it, so both devices unlock the *same* conversation.
+//! Frames are only honoured when `frame.peer_id` equals the
+//! authenticated envelope sender (checked in
+//! [`ContactBook::apply_remote_frame`]).
+//!
+//! State is a serialisable [`ContactBook`] the app persists
+//! (side table / JSON); this crate owns the transitions, not a
+//! new store table.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::envelope::CustomFrame;
+use crate::{now_millis, MessagingError, Result};
+
+/// `CustomFrame.kind` for a contact request.
+pub const CONTACT_REQUEST_KIND: &str = "contact_request";
+/// `CustomFrame.kind` for accepting a contact request.
+pub const CONTACT_ACCEPT_KIND: &str = "contact_accept";
+/// `CustomFrame.kind` for declining a contact request.
+pub const CONTACT_DECLINE_KIND: &str = "contact_decline";
+/// `CustomFrame.kind` for blocking (also sent on block-after-accept).
+pub const CONTACT_BLOCK_KIND: &str = "contact_block";
+
+/// Max display-name length carried in a request.
+pub const MAX_CONTACT_NAME_CHARS: usize = 64;
+/// Max greeting length carried in a request.
+pub const MAX_CONTACT_GREETING_CHARS: usize = 280;
+
+/// What a [`ContactFrame`] does.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ContactAction {
+    /// "Please add me."
+    Request,
+    /// Accept is enough: messaging unlocks on both sides.
+    Accept,
+    /// Decline; the requester may ask again later.
+    Decline,
+    /// Block; further requests from this peer are dropped.
+    Block,
+}
+
+impl ContactAction {
+    /// The `CustomFrame.kind` string for this action.
+    #[must_use]
+    pub fn kind(self) -> &'static str {
+        match self {
+            Self::Request => CONTACT_REQUEST_KIND,
+            Self::Accept => CONTACT_ACCEPT_KIND,
+            Self::Decline => CONTACT_DECLINE_KIND,
+            Self::Block => CONTACT_BLOCK_KIND,
+        }
+    }
+}
+
+/// One contact-flow wire frame (JSON payload of a [`CustomFrame`]).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContactFrame {
+    /// Request / accept / decline / block.
+    pub action: ContactAction,
+    /// Id of the request this frame belongs to. Accept/decline
+    /// echo the request's id so stale replies are recognisable.
+    pub request_id: Uuid,
+    /// Sender peer id; must equal the envelope sender.
+    pub peer_id: String,
+    /// Proposed (request) / agreed (accept) 1:1 conversation id.
+    pub conversation_id: Uuid,
+    /// Sender display name (request only, unverified).
+    #[serde(default)]
+    pub display_name: Option<String>,
+    /// Optional greeting (request only).
+    #[serde(default)]
+    pub greeting: Option<String>,
+    /// Unix millis when the frame was created.
+    pub created_millis: u64,
+}
+
+impl ContactFrame {
+    /// Wrap as a [`CustomFrame`] for the session passthrough.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if serialisation fails.
+    pub fn to_custom_frame(&self) -> Result<CustomFrame> {
+        Ok(CustomFrame {
+            kind: self.action.kind().to_string(),
+            payload_json: serde_json::to_string(self)?,
+        })
+    }
+
+    /// Parse a [`CustomFrame`]; `Ok(None)` for non-contact kinds
+    /// (unknown kinds are ignored, never an error).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a contact kind carries bad JSON or
+    /// the payload action disagrees with the kind.
+    pub fn from_custom_frame(frame: &CustomFrame) -> Result<Option<Self>> {
+        let expected = match frame.kind.as_str() {
+            CONTACT_REQUEST_KIND => ContactAction::Request,
+            CONTACT_ACCEPT_KIND => ContactAction::Accept,
+            CONTACT_DECLINE_KIND => ContactAction::Decline,
+            CONTACT_BLOCK_KIND => ContactAction::Block,
+            _ => return Ok(None),
+        };
+        let parsed: Self = serde_json::from_str(&frame.payload_json)?;
+        if parsed.action != expected {
+            return Err(MessagingError::Invalid(
+                "contact frame action does not match its kind".into(),
+            ));
+        }
+        Ok(Some(parsed))
+    }
+}
+
+/// Relationship state with one peer.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ContactState {
+    /// We asked; waiting for their accept/decline.
+    PendingOutgoing,
+    /// They asked; waiting for our accept/decline.
+    PendingIncoming,
+    /// Accepted. Messaging is unlocked; no further verify step.
+    Accepted,
+    /// Declined (either direction). A fresh request is allowed.
+    Declined,
+    /// Blocked by us. Their frames are dropped.
+    Blocked,
+}
+
+/// Per-peer contact record held in a [`ContactBook`].
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContactEntry {
+    /// Peer id.
+    pub peer_id: String,
+    /// Current state.
+    pub state: ContactState,
+    /// Request id of the live/last request.
+    pub request_id: Uuid,
+    /// Agreed (or proposed) 1:1 conversation id.
+    pub conversation_id: Uuid,
+    /// Unverified display name from their request, if any.
+    #[serde(default)]
+    pub display_name: Option<String>,
+    /// Greeting from their request, if any.
+    #[serde(default)]
+    pub greeting: Option<String>,
+    /// Unix millis of the last transition.
+    pub updated_millis: u64,
+}
+
+/// What applying a remote contact frame did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContactOutcome {
+    /// A new incoming request is pending our decision.
+    RequestReceived {
+        /// Requesting peer.
+        peer_id: String,
+    },
+    /// Both sides are now accepted and may message.
+    Accepted {
+        /// Peer.
+        peer_id: String,
+        /// Agreed conversation id.
+        conversation_id: Uuid,
+    },
+    /// The peer declined our request.
+    Declined {
+        /// Peer.
+        peer_id: String,
+    },
+    /// The peer blocked us (or we recorded their block).
+    Blocked {
+        /// Peer.
+        peer_id: String,
+    },
+    /// Duplicate / stale / blocked-peer frame: nothing changed.
+    Ignored {
+        /// Peer.
+        peer_id: String,
+        /// Why, for honest UI/log surfacing.
+        reason: &'static str,
+    },
+}
+
+/// All contact relationships, keyed by peer id. Serialisable so
+/// the app can persist it as one JSON side record.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContactBook {
+    entries: BTreeMap<String, ContactEntry>,
+}
+
+fn clean(value: Option<&str>, max_chars: usize) -> Option<String> {
+    let value = value?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    Some(value.chars().take(max_chars).collect())
+}
+
+impl ContactBook {
+    /// Empty book.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Entry for a peer, if any.
+    #[must_use]
+    pub fn get(&self, peer_id: &str) -> Option<&ContactEntry> {
+        self.entries.get(peer_id)
+    }
+
+    /// State for a peer, if any.
+    #[must_use]
+    pub fn state(&self, peer_id: &str) -> Option<ContactState> {
+        self.entries.get(peer_id).map(|e| e.state)
+    }
+
+    /// Peers waiting for our accept/decline, oldest first.
+    #[must_use]
+    pub fn pending_incoming(&self) -> Vec<&ContactEntry> {
+        let mut pending: Vec<_> = self
+            .entries
+            .values()
+            .filter(|e| e.state == ContactState::PendingIncoming)
+            .collect();
+        pending.sort_by_key(|e| e.updated_millis);
+        pending
+    }
+
+    /// Whether messaging this peer is unlocked. Accept is
+    /// enough: no safety-number verification is required here.
+    #[must_use]
+    pub fn can_message(&self, peer_id: &str) -> bool {
+        self.state(peer_id) == Some(ContactState::Accepted)
+    }
+
+    /// Start (or retry, after a decline) a request to `peer_id`.
+    /// Returns the frame to send. Idempotent while already
+    /// pending or accepted: returns the existing request frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the peer is blocked by us.
+    pub fn request(
+        &mut self,
+        local_peer_id: &str,
+        peer_id: &str,
+        display_name: Option<&str>,
+        greeting: Option<&str>,
+    ) -> Result<ContactFrame> {
+        if let Some(entry) = self.entries.get(peer_id) {
+            match entry.state {
+                ContactState::Blocked => {
+                    return Err(MessagingError::Invalid(format!(
+                        "peer {peer_id} is blocked; unblock before requesting"
+                    )));
+                }
+                ContactState::PendingOutgoing | ContactState::Accepted => {
+                    return Ok(ContactFrame {
+                        action: ContactAction::Request,
+                        request_id: entry.request_id,
+                        peer_id: local_peer_id.to_string(),
+                        conversation_id: entry.conversation_id,
+                        display_name: clean(display_name, MAX_CONTACT_NAME_CHARS),
+                        greeting: clean(greeting, MAX_CONTACT_GREETING_CHARS),
+                        created_millis: now_millis(),
+                    });
+                }
+                // They already asked us: our "request" is an
+                // accept (crossed requests need no extra step).
+                ContactState::PendingIncoming => return self.accept(local_peer_id, peer_id),
+                ContactState::Declined => {}
+            }
+        }
+        let entry = ContactEntry {
+            peer_id: peer_id.to_string(),
+            state: ContactState::PendingOutgoing,
+            request_id: Uuid::now_v7(),
+            conversation_id: Uuid::now_v7(),
+            display_name: None,
+            greeting: None,
+            updated_millis: now_millis(),
+        };
+        let frame = ContactFrame {
+            action: ContactAction::Request,
+            request_id: entry.request_id,
+            peer_id: local_peer_id.to_string(),
+            conversation_id: entry.conversation_id,
+            display_name: clean(display_name, MAX_CONTACT_NAME_CHARS),
+            greeting: clean(greeting, MAX_CONTACT_GREETING_CHARS),
+            created_millis: entry.updated_millis,
+        };
+        self.entries.insert(peer_id.to_string(), entry);
+        Ok(frame)
+    }
+
+    /// Accept a pending incoming request. This single accept
+    /// unlocks messaging on both sides once the returned frame
+    /// reaches the requester; locally it unlocks immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when there is no pending incoming
+    /// request from this peer.
+    pub fn accept(&mut self, local_peer_id: &str, peer_id: &str) -> Result<ContactFrame> {
+        let Some(entry) = self.entries.get_mut(peer_id) else {
+            return Err(MessagingError::Invalid(format!(
+                "no contact request from {peer_id} to accept"
+            )));
+        };
+        if entry.state == ContactState::Accepted {
+            // Idempotent re-accept (frame may have been lost).
+        } else if entry.state != ContactState::PendingIncoming {
+            return Err(MessagingError::Invalid(format!(
+                "no pending contact request from {peer_id} to accept"
+            )));
+        }
+        entry.state = ContactState::Accepted;
+        entry.updated_millis = now_millis();
+        Ok(ContactFrame {
+            action: ContactAction::Accept,
+            request_id: entry.request_id,
+            peer_id: local_peer_id.to_string(),
+            conversation_id: entry.conversation_id,
+            display_name: None,
+            greeting: None,
+            created_millis: entry.updated_millis,
+        })
+    }
+
+    /// Decline a pending incoming request.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when there is no pending incoming
+    /// request from this peer.
+    pub fn decline(&mut self, local_peer_id: &str, peer_id: &str) -> Result<ContactFrame> {
+        let Some(entry) = self.entries.get_mut(peer_id) else {
+            return Err(MessagingError::Invalid(format!(
+                "no contact request from {peer_id} to decline"
+            )));
+        };
+        if entry.state != ContactState::PendingIncoming {
+            return Err(MessagingError::Invalid(format!(
+                "no pending contact request from {peer_id} to decline"
+            )));
+        }
+        entry.state = ContactState::Declined;
+        entry.updated_millis = now_millis();
+        Ok(ContactFrame {
+            action: ContactAction::Decline,
+            request_id: entry.request_id,
+            peer_id: local_peer_id.to_string(),
+            conversation_id: entry.conversation_id,
+            display_name: None,
+            greeting: None,
+            created_millis: entry.updated_millis,
+        })
+    }
+
+    /// Block a peer from any state. Returns the frame to send
+    /// (sending is optional; blocking works locally regardless).
+    pub fn block(&mut self, local_peer_id: &str, peer_id: &str) -> ContactFrame {
+        let entry = self
+            .entries
+            .entry(peer_id.to_string())
+            .or_insert_with(|| ContactEntry {
+                peer_id: peer_id.to_string(),
+                state: ContactState::Blocked,
+                request_id: Uuid::now_v7(),
+                conversation_id: Uuid::now_v7(),
+                display_name: None,
+                greeting: None,
+                updated_millis: now_millis(),
+            });
+        entry.state = ContactState::Blocked;
+        entry.updated_millis = now_millis();
+        ContactFrame {
+            action: ContactAction::Block,
+            request_id: entry.request_id,
+            peer_id: local_peer_id.to_string(),
+            conversation_id: entry.conversation_id,
+            display_name: None,
+            greeting: None,
+            created_millis: entry.updated_millis,
+        }
+    }
+
+    /// Unblock: forget the relationship entirely, so a fresh
+    /// request (either direction) starts clean.
+    pub fn unblock(&mut self, peer_id: &str) -> bool {
+        if self.state(peer_id) == Some(ContactState::Blocked) {
+            self.entries.remove(peer_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Apply a frame received from `envelope_sender` (the
+    /// authenticated ratchet peer). A frame claiming a different
+    /// `peer_id` is ignored, never trusted.
+    pub fn apply_remote_frame(
+        &mut self,
+        envelope_sender: &str,
+        frame: &ContactFrame,
+    ) -> ContactOutcome {
+        let peer_id = envelope_sender.to_string();
+        if frame.peer_id != envelope_sender {
+            return ContactOutcome::Ignored {
+                peer_id,
+                reason: "frame peer does not match authenticated sender",
+            };
+        }
+        if self.state(envelope_sender) == Some(ContactState::Blocked)
+            && frame.action != ContactAction::Block
+        {
+            return ContactOutcome::Ignored {
+                peer_id,
+                reason: "peer is blocked",
+            };
+        }
+        match frame.action {
+            ContactAction::Request => self.apply_remote_request(frame),
+            ContactAction::Accept => {
+                let Some(entry) = self.entries.get_mut(envelope_sender) else {
+                    return ContactOutcome::Ignored {
+                        peer_id,
+                        reason: "accept for unknown peer",
+                    };
+                };
+                match entry.state {
+                    ContactState::PendingOutgoing => {
+                        // Accept is enough: unlock now, adopt the
+                        // agreed conversation id.
+                        entry.state = ContactState::Accepted;
+                        entry.conversation_id = frame.conversation_id;
+                        entry.updated_millis = now_millis();
+                        ContactOutcome::Accepted {
+                            peer_id,
+                            conversation_id: entry.conversation_id,
+                        }
+                    }
+                    ContactState::Accepted => ContactOutcome::Ignored {
+                        peer_id,
+                        reason: "already accepted",
+                    },
+                    _ => ContactOutcome::Ignored {
+                        peer_id,
+                        reason: "accept without a pending outgoing request",
+                    },
+                }
+            }
+            ContactAction::Decline => {
+                let Some(entry) = self.entries.get_mut(envelope_sender) else {
+                    return ContactOutcome::Ignored {
+                        peer_id,
+                        reason: "decline for unknown peer",
+                    };
+                };
+                if entry.state == ContactState::PendingOutgoing {
+                    entry.state = ContactState::Declined;
+                    entry.updated_millis = now_millis();
+                    ContactOutcome::Declined { peer_id }
+                } else {
+                    ContactOutcome::Ignored {
+                        peer_id,
+                        reason: "decline without a pending outgoing request",
+                    }
+                }
+            }
+            ContactAction::Block => {
+                // They blocked us: messaging locks. Keep the
+                // entry so the UI can say so honestly.
+                let entry = self
+                    .entries
+                    .entry(peer_id.clone())
+                    .or_insert_with(|| ContactEntry {
+                        peer_id: peer_id.clone(),
+                        state: ContactState::Declined,
+                        request_id: frame.request_id,
+                        conversation_id: frame.conversation_id,
+                        display_name: None,
+                        greeting: None,
+                        updated_millis: now_millis(),
+                    });
+                if entry.state == ContactState::Blocked {
+                    // Our own block stands.
+                    return ContactOutcome::Ignored {
+                        peer_id,
+                        reason: "peer already blocked by us",
+                    };
+                }
+                entry.state = ContactState::Declined;
+                entry.updated_millis = now_millis();
+                ContactOutcome::Blocked { peer_id }
+            }
+        }
+    }
+
+    fn apply_remote_request(&mut self, frame: &ContactFrame) -> ContactOutcome {
+        let peer_id = frame.peer_id.clone();
+        match self.state(&peer_id) {
+            Some(ContactState::Accepted) => ContactOutcome::Ignored {
+                peer_id,
+                reason: "already accepted",
+            },
+            Some(ContactState::PendingIncoming) => {
+                // Duplicate request: refresh name/greeting only.
+                if let Some(entry) = self.entries.get_mut(&peer_id) {
+                    entry.display_name =
+                        clean(frame.display_name.as_deref(), MAX_CONTACT_NAME_CHARS);
+                    entry.greeting = clean(frame.greeting.as_deref(), MAX_CONTACT_GREETING_CHARS);
+                    entry.updated_millis = now_millis();
+                }
+                ContactOutcome::Ignored {
+                    peer_id,
+                    reason: "request already pending",
+                }
+            }
+            Some(ContactState::PendingOutgoing) => {
+                // Crossed requests: both sides asked, so both
+                // are accepted with no extra verify round. Keep
+                // the conversation id from the lexicographically
+                // smaller request id so both devices converge on
+                // the same conversation deterministically.
+                let entry = self.entries.get_mut(&peer_id).expect("entry exists");
+                if frame.request_id < entry.request_id {
+                    entry.conversation_id = frame.conversation_id;
+                    entry.request_id = frame.request_id;
+                }
+                entry.state = ContactState::Accepted;
+                entry.display_name = clean(frame.display_name.as_deref(), MAX_CONTACT_NAME_CHARS);
+                entry.updated_millis = now_millis();
+                ContactOutcome::Accepted {
+                    peer_id,
+                    conversation_id: entry.conversation_id,
+                }
+            }
+            _ => {
+                self.entries.insert(
+                    peer_id.clone(),
+                    ContactEntry {
+                        peer_id: peer_id.clone(),
+                        state: ContactState::PendingIncoming,
+                        request_id: frame.request_id,
+                        conversation_id: frame.conversation_id,
+                        display_name: clean(frame.display_name.as_deref(), MAX_CONTACT_NAME_CHARS),
+                        greeting: clean(frame.greeting.as_deref(), MAX_CONTACT_GREETING_CHARS),
+                        updated_millis: now_millis(),
+                    },
+                );
+                ContactOutcome::RequestReceived { peer_id }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_accept_unlocks_both_sides_no_second_verify() {
+        let mut alice = ContactBook::new();
+        let mut bob = ContactBook::new();
+        let req = alice
+            .request("alice", "bob", Some("Alice"), Some("hi"))
+            .unwrap();
+        assert!(!alice.can_message("bob"));
+        assert_eq!(
+            bob.apply_remote_frame("alice", &req),
+            ContactOutcome::RequestReceived {
+                peer_id: "alice".into()
+            }
+        );
+        assert!(!bob.can_message("alice"));
+        assert_eq!(bob.pending_incoming().len(), 1);
+        let accept = bob.accept("bob", "alice").unwrap();
+        assert!(bob.can_message("alice"), "accepter unlocks immediately");
+        let outcome = alice.apply_remote_frame("bob", &accept);
+        assert!(alice.can_message("bob"), "accept alone unlocks requester");
+        // Same conversation on both devices.
+        let ContactOutcome::Accepted {
+            conversation_id, ..
+        } = outcome
+        else {
+            panic!("expected Accepted, got {outcome:?}");
+        };
+        assert_eq!(conversation_id, bob.get("alice").unwrap().conversation_id);
+        assert_eq!(conversation_id, req.conversation_id);
+    }
+
+    #[test]
+    fn decline_then_rerequest_and_block_drops_requests() {
+        let mut alice = ContactBook::new();
+        let mut bob = ContactBook::new();
+        let req = alice.request("alice", "bob", None, None).unwrap();
+        bob.apply_remote_frame("alice", &req);
+        let decline = bob.decline("bob", "alice").unwrap();
+        assert_eq!(
+            alice.apply_remote_frame("bob", &decline),
+            ContactOutcome::Declined {
+                peer_id: "bob".into()
+            }
+        );
+        assert!(!alice.can_message("bob"));
+        // Re-request after decline is allowed, fresh request id.
+        let req2 = alice.request("alice", "bob", None, None).unwrap();
+        assert_ne!(req2.request_id, req.request_id);
+        bob.apply_remote_frame("alice", &req2);
+        assert_eq!(bob.state("alice"), Some(ContactState::PendingIncoming));
+        // Block: further requests are dropped.
+        bob.block("bob", "alice");
+        let req3 = alice.request("alice", "bob", None, None).unwrap();
+        assert!(matches!(
+            bob.apply_remote_frame("alice", &req3),
+            ContactOutcome::Ignored { .. }
+        ));
+        assert_eq!(bob.state("alice"), Some(ContactState::Blocked));
+        assert!(bob.unblock("alice"));
+        assert_eq!(bob.state("alice"), None);
+    }
+
+    #[test]
+    fn crossed_requests_accept_and_converge_conversation() {
+        let mut alice = ContactBook::new();
+        let mut bob = ContactBook::new();
+        let req_a = alice.request("alice", "bob", None, None).unwrap();
+        let req_b = bob.request("bob", "alice", None, None).unwrap();
+        assert!(matches!(
+            alice.apply_remote_frame("bob", &req_b),
+            ContactOutcome::Accepted { .. }
+        ));
+        assert!(matches!(
+            bob.apply_remote_frame("alice", &req_a),
+            ContactOutcome::Accepted { .. }
+        ));
+        assert!(alice.can_message("bob") && bob.can_message("alice"));
+        assert_eq!(
+            alice.get("bob").unwrap().conversation_id,
+            bob.get("alice").unwrap().conversation_id,
+            "crossed requests converge on one conversation"
+        );
+    }
+
+    #[test]
+    fn forged_peer_id_and_stale_accept_are_ignored() {
+        let mut bob = ContactBook::new();
+        let mut alice = ContactBook::new();
+        let req = alice.request("alice", "bob", None, None).unwrap();
+        // Mallory replays Alice's frame over her own ratchet.
+        assert!(matches!(
+            bob.apply_remote_frame("mallory", &req),
+            ContactOutcome::Ignored { .. }
+        ));
+        assert_eq!(bob.state("alice"), None);
+        // Accept with no outgoing request does not unlock.
+        let fake_accept = ContactFrame {
+            action: ContactAction::Accept,
+            request_id: Uuid::now_v7(),
+            peer_id: "mallory".into(),
+            conversation_id: Uuid::now_v7(),
+            display_name: None,
+            greeting: None,
+            created_millis: 1,
+        };
+        assert!(matches!(
+            bob.apply_remote_frame("mallory", &fake_accept),
+            ContactOutcome::Ignored { .. }
+        ));
+        assert!(!bob.can_message("mallory"));
+    }
+
+    #[test]
+    fn wire_round_trip_through_custom_frame() {
+        let mut alice = ContactBook::new();
+        let req = alice
+            .request("alice", "bob", Some("Alice"), Some("hello"))
+            .unwrap();
+        let custom = req.to_custom_frame().unwrap();
+        assert_eq!(custom.kind, CONTACT_REQUEST_KIND);
+        assert_eq!(ContactFrame::from_custom_frame(&custom).unwrap(), Some(req));
+        let other = CustomFrame {
+            kind: "live_location".into(),
+            payload_json: "{}".into(),
+        };
+        assert_eq!(ContactFrame::from_custom_frame(&other).unwrap(), None);
+        // Book persists as JSON.
+        let json = serde_json::to_string(&alice).unwrap();
+        let back: ContactBook = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, alice);
+    }
+}

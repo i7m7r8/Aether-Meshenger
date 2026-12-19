@@ -219,26 +219,33 @@ impl KnownPeerCache {
     /// keeps its display name; direct addresses are unioned and the
     /// last-seen time is refreshed.
     pub fn merge_mdns_peer(&mut self, info: PeerInfo) {
-        match self.peers.get_mut(&info.id) {
-            Some(existing) => {
-                for addr in &info.direct_addresses {
-                    if !existing.direct_addresses.contains(addr) {
-                        existing.direct_addresses.push(*addr);
-                    }
-                }
-                if existing.display_name.is_none() {
-                    existing.display_name.clone_from(&info.display_name);
-                }
-                if existing.identity_fingerprint.is_none() {
-                    existing
-                        .identity_fingerprint
-                        .clone_from(&info.identity_fingerprint);
-                }
-                existing.last_seen_millis = existing.last_seen_millis.max(info.last_seen_millis);
+        if let Some(existing) = self.peers.get_mut(&info.id) {
+            // Fresh first, ranked, capped: stale ports fall
+            // off instead of unioning forever.
+            existing.direct_addresses = crate::endpoints::merge_ranked(
+                info.direct_addresses.iter().copied(),
+                existing.direct_addresses.iter().copied(),
+                crate::endpoints::AddrSource::Lan,
+                &local_ipv4_addrs(),
+            );
+            if existing.display_name.is_none() {
+                existing.display_name.clone_from(&info.display_name);
             }
-            None => {
-                self.peers.insert(info.id, info);
+            if existing.identity_fingerprint.is_none() {
+                existing
+                    .identity_fingerprint
+                    .clone_from(&info.identity_fingerprint);
             }
+            existing.last_seen_millis = existing.last_seen_millis.max(info.last_seen_millis);
+        } else {
+            let mut info = info;
+            info.direct_addresses = crate::endpoints::merge_ranked(
+                info.direct_addresses.iter().copied(),
+                [],
+                crate::endpoints::AddrSource::Lan,
+                &local_ipv4_addrs(),
+            );
+            self.peers.insert(info.id, info);
         }
     }
 
@@ -346,7 +353,9 @@ impl KnownPeerCache {
         })?;
         let mut addr = EndpointAddr::new(id);
         if let Some(addrs) = addrs_part {
-            for part in addrs.split(',') {
+            // Cap parsed addresses: an invite is untrusted text,
+            // not an unbounded dial list.
+            for part in addrs.split(',').take(crate::endpoints::MAX_DIAL_ADDRS) {
                 let socket: std::net::SocketAddr = part.parse().map_err(|e| {
                     crate::P2pError::InvalidAddress(format!("invalid invite address: {e}"))
                 })?;
@@ -391,7 +400,15 @@ impl KnownPeerCache {
         push: Option<&PushEndpoint>,
     ) -> String {
         let id = addr.id.to_string();
-        let direct: Vec<String> = addr.ip_addrs().map(ToString::to_string).collect();
+        let direct: Vec<String> = crate::endpoints::rank_addrs(
+            addr.ip_addrs().copied(),
+            crate::endpoints::AddrSource::Lan,
+            &[],
+            crate::endpoints::MAX_PUBLISHED_ADDRS,
+        )
+        .iter()
+        .map(ToString::to_string)
+        .collect();
         let base = if direct.is_empty() {
             id
         } else {
@@ -423,6 +440,13 @@ impl Discovery for KnownPeerCache {
     }
 
     fn note_seen(&mut self, peer: PeerInfo) {
+        let mut peer = peer;
+        peer.direct_addresses = crate::endpoints::merge_ranked(
+            peer.direct_addresses.iter().copied(),
+            [],
+            crate::endpoints::AddrSource::Lan,
+            &local_ipv4_addrs(),
+        );
         self.peers.insert(peer.id, peer);
     }
 }
@@ -484,6 +508,12 @@ impl MdnsDiscovery {
         port: u16,
         identity_fingerprint: Option<&str>,
     ) -> crate::Result<String> {
+        if port == 0 {
+            return Err(crate::P2pError::InvalidAddress(
+                "refusing to advertise mDNS with port 0; retry when the endpoint address is known"
+                    .into(),
+            ));
+        }
         let id_hex = endpoint_id.to_string();
         let instance = format!("aether-{}", &id_hex[..12.min(id_hex.len())]);
         let host = format!("{instance}.local.");
@@ -520,6 +550,26 @@ impl MdnsDiscovery {
     ///
     /// Returns an error if browsing cannot start.
     pub fn browse(&self) -> crate::Result<mpsc::Receiver<PeerInfo>> {
+        let mut events = self.browse_events()?;
+        let (tx, rx) = mpsc::channel(32);
+        std::thread::spawn(move || {
+            while let Some(event) = events.blocking_recv() {
+                if let MdnsEvent::Found(info) = event {
+                    if tx.blocking_send(info).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        Ok(rx)
+    }
+
+    /// Browse with removal events: a departed peer is reported
+    /// (`Removed(fullname)`) instead of staying dialable forever.
+    ///
+    /// # Errors
+    /// Returns an error if browsing cannot start.
+    pub fn browse_events(&self) -> crate::Result<mpsc::Receiver<MdnsEvent>> {
         let events = self
             .daemon
             .browse(MDNS_SERVICE_TYPE)
@@ -527,11 +577,16 @@ impl MdnsDiscovery {
         let (tx, rx) = mpsc::channel(32);
         std::thread::spawn(move || {
             while let Ok(event) = events.recv() {
-                if let ServiceEvent::ServiceResolved(resolved) = event {
-                    if let Some(info) = peer_info_from_resolved(&resolved) {
-                        if tx.blocking_send(info).is_err() {
-                            break;
-                        }
+                let mapped = match event {
+                    ServiceEvent::ServiceResolved(resolved) => {
+                        peer_info_from_resolved(&resolved).map(MdnsEvent::Found)
+                    }
+                    ServiceEvent::ServiceRemoved(_, fullname) => Some(MdnsEvent::Removed(fullname)),
+                    _ => None,
+                };
+                if let Some(mapped) = mapped {
+                    if tx.blocking_send(mapped).is_err() {
+                        break;
                     }
                 }
             }
@@ -607,6 +662,15 @@ impl MdnsDiscovery {
     }
 }
 
+/// One mDNS browse event.
+#[derive(Clone, Debug)]
+pub enum MdnsEvent {
+    /// A peer service resolved on the LAN.
+    Found(PeerInfo),
+    /// A previously advertised service went away (full name).
+    Removed(String),
+}
+
 /// A plain-data snapshot of the mDNS daemon's own setup, from
 /// `ServiceDaemon::status` (see [`MdnsDiscovery::daemon_status`]).
 ///
@@ -669,20 +733,26 @@ fn peer_info_from_resolved(resolved: &mdns_sd::ResolvedService) -> Option<PeerIn
     let id_hex = resolved.get_property_val_str(MDNS_TXT_ENDPOINT_ID)?;
     let id: EndpointId = id_hex.parse().ok()?;
     let port = resolved.get_port();
-    let mut direct_addresses: Vec<SocketAddr> = resolved
-        .get_addresses()
-        .iter()
-        .filter_map(|scoped| {
+    if port == 0 {
+        return None;
+    }
+    let direct_addresses: Vec<SocketAddr> = crate::endpoints::rank_addrs(
+        resolved.get_addresses().iter().filter_map(|scoped| {
             let ip = scoped.to_ip_addr();
-            if ip.is_ipv4() {
-                Some(SocketAddr::new(ip, port))
-            } else {
+            // Link-local v6 needs a scope id we do not carry;
+            // everything else (v4 + global/ULA v6) is dialable.
+            let link_local_v6 = matches!(ip, std::net::IpAddr::V6(v6)
+                if (v6.segments()[0] & 0xffc0) == 0xfe80);
+            if link_local_v6 {
                 None
+            } else {
+                Some(SocketAddr::new(ip, port))
             }
-        })
-        .collect();
-    direct_addresses.sort();
-    direct_addresses.dedup();
+        }),
+        crate::endpoints::AddrSource::Lan,
+        &local_ipv4_addrs(),
+        crate::endpoints::MAX_DIAL_ADDRS,
+    );
     let identity_fingerprint = resolved
         .get_property_val_str(MDNS_TXT_FINGERPRINT)
         .filter(|fingerprint| is_valid_fingerprint(fingerprint))

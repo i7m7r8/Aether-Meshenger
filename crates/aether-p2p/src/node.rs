@@ -2,13 +2,15 @@
 
 use std::time::Duration;
 
+use std::net::SocketAddr;
+
 use iroh::{
-    endpoint::{presets, Connection, Endpoint},
+    endpoint::{presets, BindOpts, Connection, Endpoint},
     protocol::Router,
     EndpointAddr, EndpointId, RelayMap, RelayMode, SecretKey,
 };
 use tokio::sync::mpsc;
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::{
     dht::{endpoint_data_for, DhtDiagnostics, DhtDiscovery, DhtLookup, DhtStatus},
@@ -85,6 +87,13 @@ pub struct Node {
     /// Mainline DHT discovery handle, present only in
     /// `NodeMode::WithDht` when the DHT node started successfully.
     dht: Option<DhtDiscovery>,
+    /// Actual bound UDP port (canonical 42420, or the ephemeral
+    /// fallback when 42420 was taken). Advertised addresses carry
+    /// this port — never an assumed one.
+    bound_port: u16,
+    /// STUN reflexive address for the canonical socket, when
+    /// discovered and published as an external address.
+    reflexive_addr: Option<SocketAddr>,
     /// Why DHT discovery is unavailable in `WithDht` mode when
     /// `dht` is `None`: the DHT node itself failed to start (e.g.
     /// no UDP socket could be bound). `None` in any other mode.
@@ -92,45 +101,101 @@ pub struct Node {
 }
 
 impl Node {
+    #[allow(clippy::too_many_lines)] // one linear bind sequence: STUN, canonical, fallback, DHT attach
     async fn bind(mode: NodeMode, secret: Option<SecretKey>) -> Result<Self> {
         let (handler, receiver) = AetherProtocol::new(128);
-        let endpoint = match &mode {
-            NodeMode::Local | NodeMode::WithDht => {
-                let mut builder = Endpoint::builder(presets::Minimal);
-                builder = builder.alpns(vec![ALPN.to_vec()]);
-                if let Some(key) = secret {
-                    builder = builder.secret_key(key);
+        // STUN before bind (DHT mode only): probe from the
+        // canonical port so the NAT mapping matches the socket
+        // iroh is about to bind. Local mode contacts nobody.
+        let reflexive = if mode == NodeMode::WithDht {
+            crate::stun::discover_reflexive_canonical(Duration::from_millis(1500)).await
+        } else {
+            None
+        };
+        if let Some(addr) = reflexive {
+            info!("STUN reflexive address {addr} (canonical port mapping)");
+        }
+        let relay_url = match &mode {
+            NodeMode::CustomRelay { url } => Some(relay_map_for(url)?),
+            _ => None,
+        };
+        let make_builder = |secret: &Option<SecretKey>| {
+            let mut builder = match &mode {
+                NodeMode::WithN0Relay => Endpoint::builder(presets::N0),
+                _ => Endpoint::builder(presets::Minimal),
+            };
+            builder = builder.alpns(vec![ALPN.to_vec()]);
+            if let Some(key) = secret {
+                builder = builder.secret_key(key.clone());
+            }
+            match &mode {
+                NodeMode::Local | NodeMode::WithDht => builder.relay_mode(RelayMode::Disabled),
+                NodeMode::WithN0Relay => builder,
+                NodeMode::CustomRelay { .. } => builder.relay_mode(RelayMode::Custom(
+                    relay_url.clone().expect("validated above"),
+                )),
+            }
+        };
+        // Canonical bind first: stable port across restarts keeps
+        // DHT records, invites and known-peer entries valid.
+        // IPv6 is optional (not every network has it); IPv4 is
+        // required for the canonical attempt to count.
+        let canonical = make_builder(&secret)
+            .clear_ip_transports()
+            .bind_addr(SocketAddr::from((
+                std::net::Ipv4Addr::UNSPECIFIED,
+                crate::endpoints::CANONICAL_PORT,
+            )))
+            .and_then(|builder| {
+                builder.bind_addr_with_opts(
+                    SocketAddr::from((
+                        std::net::Ipv6Addr::UNSPECIFIED,
+                        crate::endpoints::CANONICAL_PORT,
+                    )),
+                    BindOpts::default().set_is_required(false),
+                )
+            });
+        let (endpoint, bound_port) = match canonical {
+            Ok(builder) => match builder.bind().await {
+                Ok(endpoint) => (endpoint, crate::endpoints::CANONICAL_PORT),
+                Err(e) => {
+                    warn!(
+                        "canonical port {} unavailable ({e}); falling back to ephemeral port — advertised addresses will carry the actual port",
+                        crate::endpoints::CANONICAL_PORT
+                    );
+                    let endpoint = make_builder(&secret)
+                        .bind()
+                        .await
+                        .map_err(|e| P2pError::Transport(e.to_string()))?;
+                    let port = crate::endpoints::canonical_advertise_port(&endpoint.addr());
+                    (endpoint, port)
                 }
-                builder
-                    .relay_mode(RelayMode::Disabled)
+            },
+            Err(e) => {
+                warn!("canonical bind setup failed ({e}); using ephemeral port");
+                let endpoint = make_builder(&secret)
                     .bind()
                     .await
-                    .map_err(|e| P2pError::Transport(e.to_string()))?
+                    .map_err(|e| P2pError::Transport(e.to_string()))?;
+                let port = crate::endpoints::canonical_advertise_port(&endpoint.addr());
+                (endpoint, port)
             }
-            NodeMode::WithN0Relay => {
-                let mut builder = Endpoint::builder(presets::N0);
-                builder = builder.alpns(vec![ALPN.to_vec()]);
-                if let Some(key) = secret {
-                    builder = builder.secret_key(key);
-                }
-                builder
-                    .bind()
-                    .await
-                    .map_err(|e| P2pError::Transport(e.to_string()))?
+        };
+        // Publish the reflexive address only when the endpoint
+        // actually holds the canonical socket the STUN probe
+        // mapped; on ephemeral fallback it would be a wrong guess.
+        let reflexive_addr = if bound_port == crate::endpoints::CANONICAL_PORT {
+            if let Some(addr) = reflexive {
+                endpoint.add_external_addr(addr).await;
             }
-            NodeMode::CustomRelay { url } => {
-                let relay_map = relay_map_for(url)?;
-                let mut builder = Endpoint::builder(presets::Minimal);
-                builder = builder.alpns(vec![ALPN.to_vec()]);
-                if let Some(key) = secret {
-                    builder = builder.secret_key(key);
-                }
-                builder
-                    .relay_mode(RelayMode::Custom(relay_map))
-                    .bind()
-                    .await
-                    .map_err(|e| P2pError::Transport(e.to_string()))?
+            reflexive
+        } else {
+            if reflexive.is_some() {
+                warn!(
+                    "STUN reflexive address not published: endpoint on ephemeral port {bound_port}"
+                );
             }
+            None
         };
         // In DHT mode, attach one shared DHT node to the endpoint.
         // The endpoint's address-lookup services publish our current
@@ -176,6 +241,8 @@ impl Node {
             handler,
             mode,
             dht,
+            bound_port,
+            reflexive_addr,
             dht_error,
         })
     }
@@ -353,7 +420,14 @@ impl Node {
         let push = info.user_data().and_then(|user_data| {
             aether_push::PushEndpoint::from_user_data_str(user_data.as_ref())
         });
-        Some((info.to_endpoint_addr(), push))
+        Some((
+            crate::endpoints::rank_endpoint_addr(
+                &info.to_endpoint_addr(),
+                crate::endpoints::AddrSource::Dht,
+                &crate::discovery::local_ipv4_addrs(),
+            ),
+            push,
+        ))
     }
 
     /// Publish (or clear) our push endpoint in the signed DHT
@@ -418,12 +492,44 @@ impl Node {
     ///
     /// Returns an error if the operation fails.
     pub async fn connect(&self, addr: EndpointAddr) -> Result<Connection> {
-        let addr = crate::endpoints::rank_endpoint_addr(
-            &addr,
-            crate::endpoints::AddrSource::Invite,
+        self.connect_from(addr, crate::endpoints::AddrSource::Invite)
+            .await
+    }
+
+    /// Connect with addresses that came from a DHT record:
+    /// foreign/loopback filtering applies (see `endpoints`).
+    ///
+    /// # Errors
+    /// Returns an error if the connection cannot be established.
+    pub async fn connect_dht(&self, addr: EndpointAddr) -> Result<Connection> {
+        self.connect_from(addr, crate::endpoints::AddrSource::Dht)
+            .await
+    }
+
+    async fn connect_from(
+        &self,
+        addr: EndpointAddr,
+        source: crate::endpoints::AddrSource,
+    ) -> Result<Connection> {
+        // Observed (peer-connected-to-us) addresses are the
+        // freshest route and win; then ranked candidates, then
+        // canonical-port variants of stale ephemeral ports.
+        let observed = self.handler.observed_addrs(&addr.id);
+        let ranked = crate::endpoints::rank_addrs(
+            observed.into_iter().chain(addr.ip_addrs().copied()),
+            source,
             &crate::discovery::local_ipv4_addrs(),
+            crate::endpoints::MAX_DIAL_ADDRS,
         );
-        tokio::time::timeout(CONNECT_TIMEOUT, self.endpoint.connect(addr, ALPN))
+        let candidates = crate::endpoints::with_canonical_variants(&ranked);
+        let mut dial = EndpointAddr::new(addr.id);
+        for relay in addr.relay_urls() {
+            dial = dial.with_relay_url(relay.clone());
+        }
+        for socket in candidates {
+            dial = dial.with_ip_addr(socket);
+        }
+        tokio::time::timeout(CONNECT_TIMEOUT, self.endpoint.connect(dial, ALPN))
             .await
             .map_err(|_| {
                 P2pError::Transport(format!(
@@ -432,6 +538,59 @@ impl Node {
                 ))
             })?
             .map_err(|e| P2pError::Transport(e.to_string()))
+    }
+
+    /// Actual bound UDP port: canonical 42420 normally, the
+    /// ephemeral fallback port when 42420 was taken. Advertise
+    /// this port, never an assumed one.
+    #[must_use]
+    pub fn bound_port(&self) -> u16 {
+        self.bound_port
+    }
+
+    /// STUN reflexive address published for this node, when
+    /// discovered (DHT mode, canonical bind). `None` in Local
+    /// mode, when STUN did not answer, or on ephemeral fallback.
+    #[must_use]
+    pub fn reflexive_addr(&self) -> Option<SocketAddr> {
+        self.reflexive_addr
+    }
+
+    /// Remote addresses observed on incoming connections from
+    /// `peer`, freshest first — the route learned by accepting.
+    #[must_use]
+    pub fn observed_peer_addrs(&self, peer: &EndpointId) -> Vec<SocketAddr> {
+        self.handler.observed_addrs(peer)
+    }
+
+    /// Send a payload, fragmenting only when it exceeds the
+    /// whole-frame fast path (see `crate::fragment`). Small
+    /// envelopes and handshakes travel as one ordinary frame.
+    ///
+    /// # Errors
+    /// Returns an error if the payload is over the fragmented
+    /// message cap or delivery fails.
+    pub async fn send_to_fragmented(&self, addr: EndpointAddr, payload: &[u8]) -> Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed) ^ u64::from(std::process::id()) << 32;
+        match crate::fragment::split(payload, id)? {
+            None => self.send_to(addr, payload).await,
+            Some(fragments) => {
+                let conn = self.connect(addr).await?;
+                let (mut send, mut recv) = conn
+                    .open_bi()
+                    .await
+                    .map_err(|e| P2pError::Transport(e.to_string()))?;
+                for fragment in &fragments {
+                    write_frame(&mut send, &fragment.to_bytes()).await?;
+                }
+                send.finish()
+                    .map_err(|e| P2pError::Transport(e.to_string()))?;
+                let _ = tokio::time::timeout(SEND_DRAIN_TIMEOUT, read_frame(&mut recv)).await;
+                Ok(())
+            }
+        }
     }
 
     /// Send one frame to a peer over a fresh stream.
@@ -632,7 +791,7 @@ mod tests {
         assert!(outcome.into_endpoint_addr().is_none());
         // mDNS discovery is unaffected by DHT being off.
         let mdns = crate::MdnsDiscovery::new().unwrap();
-        let fullname = mdns.register(node.id(), 0).unwrap();
+        let fullname = mdns.register(node.id(), node.bound_port()).unwrap();
         mdns.unregister(&fullname).unwrap();
         node.shutdown().await.unwrap();
     }

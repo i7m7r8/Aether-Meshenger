@@ -1,8 +1,10 @@
 //! Channels v2: all channel types on the existing private broadcast.
 //!
-//! Drop-in target: `crates/aether-messaging/src/channels_v2.rs`
-//! (or extend `channels.rs`). Std-only; add serde derives at
-//! integration. Existing base (already DONE, do not rebuild):
+//! Integrated in `aether-messaging` with serde + wire frames
+//! ([`ChannelFrame`], `CustomFrame` kinds `channel_invite`,
+//! `channel_join_request`, `channel_join_decision`,
+//! `channel_leave`, `channel_view`). Existing base (already
+//! DONE, do not rebuild):
 //! `channels.rs` create/convert + `roles.rs` owner/admin/subscriber +
 //! app `create_channel`, receiver-side `channel_can_post` enforcement,
 //! `GroupKeyFrame.is_channel`. What is MISSING vs "all channel types":
@@ -24,10 +26,31 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const CHANNEL_LINK_PREFIX: &str = "aether://channel/";
-pub const MAX_CHANNEL_SUBSCRIBERS: usize = 200; // = group PRACTICAL_MEMBER_CAP
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+use crate::envelope::CustomFrame;
+use crate::group::PRACTICAL_MEMBER_CAP;
+use crate::{MessagingError, Result};
+
+/// Join-link prefix; the link string is what QR codes encode.
+pub const CHANNEL_LINK_PREFIX: &str = "aether://channel/";
+/// Subscriber cap (= group cap; per-subscriber fan-out).
+pub const MAX_CHANNEL_SUBSCRIBERS: usize = PRACTICAL_MEMBER_CAP;
+/// `CustomFrame.kind`: admin invites a peer to the channel.
+pub const CHANNEL_INVITE_KIND: &str = "channel_invite";
+/// `CustomFrame.kind`: peer asks to join (carries link secret).
+pub const CHANNEL_JOIN_REQUEST_KIND: &str = "channel_join_request";
+/// `CustomFrame.kind`: admin approves/rejects a join request.
+pub const CHANNEL_JOIN_DECISION_KIND: &str = "channel_join_decision";
+/// `CustomFrame.kind`: subscriber leaves.
+pub const CHANNEL_LEAVE_KIND: &str = "channel_leave";
+/// `CustomFrame.kind`: subscriber reports viewing a post.
+pub const CHANNEL_VIEW_KIND: &str = "channel_view";
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+/// Public (link/DHT-discoverable) or private (invite-only).
 pub enum ChannelVisibility {
     /// Invite-only: creator/admin adds subscribers (current behaviour).
     Private,
@@ -35,7 +58,9 @@ pub enum ChannelVisibility {
     Public,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+/// Whether link holders join at once or need approval.
 pub enum JoinPolicy {
     /// Link holder joins immediately (key sent by an online admin).
     Open,
@@ -44,39 +69,62 @@ pub enum JoinPolicy {
     Approval,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+/// Channel metadata (descriptor published for public channels).
 pub struct ChannelMeta {
+    /// Channel id (group/conversation UUID string).
     pub channel_id: String, // group/conversation UUID string
+    /// Display title.
     pub title: String,
+    /// Description.
     pub description: String,
+    /// Owner peer id.
     pub owner_id: String,
+    /// Public or private.
     pub visibility: ChannelVisibility,
+    /// Open or approval join.
     pub join_policy: JoinPolicy,
+    /// Whether subscribers may comment.
     pub comments_enabled: bool,
     /// Rotating join secret in the link; rotate to revoke old links.
     pub join_secret: String,
+    /// Unix millis of creation.
     pub created_millis: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Result of a join request.
 pub enum JoinOutcome {
+    /// Joined immediately.
     Joined,
+    /// Waiting for an admin to approve.
     PendingApproval,
+    /// Refused, with an honest reason for the UI.
     Rejected(&'static str),
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+/// Full channel membership/view state (serialisable).
 pub struct ChannelState {
+    /// Metadata; `None` only for a default/empty state.
     pub meta: Option<ChannelMeta>,
+    /// Admin peer ids (owner included); only admins post.
     pub admins: BTreeSet<String>,
+    /// Subscriber peer ids (admins included).
     pub subscribers: BTreeSet<String>,
+    /// Peers waiting for join approval.
     pub pending_join: BTreeSet<String>,
+    /// Peers an admin invited: their join skips approval.
+    #[serde(default)]
+    pub invited: BTreeSet<String>,
+    /// Banned peer ids.
     pub banned: BTreeSet<String>,
-    /// post_id -> set of viewer peer ids (deduped view count).
+    /// `post_id` -> viewer peer ids (deduped view count).
     pub views: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl ChannelState {
+    #[must_use]
     pub fn new(meta: ChannelMeta) -> Self {
         let mut s = Self {
             meta: Some(meta),
@@ -91,21 +139,25 @@ impl ChannelState {
     fn meta(&self) -> &ChannelMeta {
         self.meta.as_ref().expect("channel meta set")
     }
+    #[must_use]
     pub fn is_admin(&self, peer: &str) -> bool {
         self.admins.contains(peer)
     }
+    #[must_use]
     pub fn can_post(&self, peer: &str) -> bool {
         self.is_admin(peer) && !self.banned.contains(peer)
     }
+    #[must_use]
     pub fn can_comment(&self, peer: &str) -> bool {
         self.meta().comments_enabled
             && self.subscribers.contains(peer)
             && !self.banned.contains(peer)
     }
 
-    /// Shareable link (QR-encode this exact string, reuse invite_qr).
+    /// Shareable link (QR-encode this exact string, reuse `invite_qr`).
     /// Private channels still get a link, but join requires approval
     /// regardless of policy — link alone never grants the group key.
+    #[must_use]
     pub fn join_link(&self) -> String {
         format!(
             "{}{}?s={}",
@@ -116,6 +168,7 @@ impl ChannelState {
     }
 
     /// Parse `aether://channel/<id>?s=<secret>`.
+    #[must_use]
     pub fn parse_join_link(link: &str) -> Option<(String, String)> {
         let rest = link.trim().strip_prefix(CHANNEL_LINK_PREFIX)?;
         let (id, query) = rest.split_once('?')?;
@@ -143,15 +196,139 @@ impl ChannelState {
         if self.subscribers.len() >= MAX_CHANNEL_SUBSCRIBERS {
             return JoinOutcome::Rejected("channel is full (200 subscriber limit)");
         }
-        let needs_approval = self.meta().visibility == ChannelVisibility::Private
-            || self.meta().join_policy == JoinPolicy::Approval;
+        let needs_approval = !self.invited.contains(peer)
+            && (self.meta().visibility == ChannelVisibility::Private
+                || self.meta().join_policy == JoinPolicy::Approval);
         if needs_approval {
             self.pending_join.insert(peer.to_string());
             JoinOutcome::PendingApproval
         } else {
+            self.invited.remove(peer);
             self.subscribers.insert(peer.to_string());
             JoinOutcome::Joined
         }
+    }
+
+    /// Admin invites a peer: the invitee joins immediately on
+    /// presenting the link secret, even in a private/approval
+    /// channel. Returns the frame to send the invitee (it
+    /// carries the join link). Invite alone grants nothing —
+    /// no group key moves until they actually join.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the caller is not an admin, the
+    /// peer is banned, or the channel is full.
+    pub fn invite(&mut self, caller: &str, peer: &str) -> Result<ChannelFrame> {
+        if !self.is_admin(caller) {
+            return Err(MessagingError::Invalid(
+                "only channel admins can invite".into(),
+            ));
+        }
+        if self.banned.contains(peer) {
+            return Err(MessagingError::Invalid(
+                "peer is banned from this channel".into(),
+            ));
+        }
+        if !self.subscribers.contains(peer) && self.subscribers.len() >= MAX_CHANNEL_SUBSCRIBERS {
+            return Err(MessagingError::Invalid(
+                "channel is full (200 subscriber limit)".into(),
+            ));
+        }
+        self.invited.insert(peer.to_string());
+        Ok(ChannelFrame {
+            action: ChannelAction::Invite,
+            channel_id: self.meta().channel_id.clone(),
+            peer_id: caller.to_string(),
+            join_secret: Some(self.meta().join_secret.clone()),
+            post_id: None,
+            approved: None,
+            created_millis: crate::now_millis(),
+        })
+    }
+
+    /// Admin rejects a pending join (accept is enough to join;
+    /// rejection just clears the request, the peer may ask again
+    /// unless banned).
+    pub fn reject_join(&mut self, caller: &str, peer: &str) -> bool {
+        self.is_admin(caller) && self.pending_join.remove(peer)
+    }
+
+    /// Admin bans a peer: removed from subscribers/admins/
+    /// pending/invited, future joins rejected. Caller rotates
+    /// the group key so the banned peer cannot read new posts.
+    pub fn ban(&mut self, caller: &str, peer: &str) -> bool {
+        if !self.is_admin(caller) || peer == self.meta().owner_id {
+            return false;
+        }
+        self.subscribers.remove(peer);
+        self.admins.remove(peer);
+        self.pending_join.remove(peer);
+        self.invited.remove(peer);
+        self.banned.insert(peer.to_string());
+        true
+    }
+
+    /// Admin lifts a ban (peer must still join normally).
+    pub fn unban(&mut self, caller: &str, peer: &str) -> bool {
+        self.is_admin(caller) && self.banned.remove(peer)
+    }
+
+    /// Admin-only posting as a checked decision for senders,
+    /// and the receiver-side rule for incoming channel posts:
+    /// a post from a non-admin subscriber (or outsider/banned
+    /// peer) must be dropped, never displayed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming why `peer` may not post.
+    pub fn check_post(&self, peer: &str) -> Result<()> {
+        if self.banned.contains(peer) {
+            return Err(MessagingError::Invalid(
+                "banned peers cannot post in this channel".into(),
+            ));
+        }
+        if !self.subscribers.contains(peer) {
+            return Err(MessagingError::Invalid(
+                "only subscribers can post in this channel".into(),
+            ));
+        }
+        if !self.is_admin(peer) {
+            return Err(MessagingError::Invalid(
+                "only channel admins can post in this channel".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether an incoming channel post from `peer` is honoured.
+    #[must_use]
+    pub fn accept_remote_post(&self, peer: &str) -> bool {
+        self.check_post(peer).is_ok()
+    }
+
+    /// Owner changes visibility / join policy / comments.
+    /// Going private stops new link joins; existing subscribers
+    /// keep reading until removed/banned.
+    pub fn set_visibility(&mut self, caller: &str, visibility: ChannelVisibility) -> bool {
+        if caller != self.meta().owner_id {
+            return false;
+        }
+        if let Some(m) = &mut self.meta {
+            m.visibility = visibility;
+        }
+        true
+    }
+
+    /// Owner toggles subscriber comments.
+    pub fn set_comments_enabled(&mut self, caller: &str, enabled: bool) -> bool {
+        if caller != self.meta().owner_id {
+            return false;
+        }
+        if let Some(m) = &mut self.meta {
+            m.comments_enabled = enabled;
+        }
+        true
     }
 
     /// Owner/admin approves a pending join (accept is enough).
@@ -162,6 +339,7 @@ impl ChannelState {
         if self.subscribers.len() >= MAX_CHANNEL_SUBSCRIBERS {
             return false;
         }
+        self.invited.remove(peer);
         self.subscribers.insert(peer.to_string());
         true
     }
@@ -198,8 +376,210 @@ impl ChannelState {
         set.insert(viewer.to_string());
         set.len()
     }
+    #[must_use]
     pub fn view_count(&self, post_id: &str) -> usize {
         self.views.get(post_id).map_or(0, BTreeSet::len)
+    }
+
+    /// Honest view summary: the count is deduplicated
+    /// self-reported subscriber views, never server-verified.
+    /// UI must label it as such (see `label`).
+    #[must_use]
+    pub fn view_summary(&self, post_id: &str) -> ViewSummary {
+        ViewSummary {
+            count: self.view_count(post_id),
+            self_reported: true,
+        }
+    }
+}
+
+/// A post's view count with its honesty flag.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ViewSummary {
+    /// Deduplicated number of subscribers who reported viewing.
+    pub count: usize,
+    /// Always true: counts are subscriber self-reports.
+    pub self_reported: bool,
+}
+
+impl ViewSummary {
+    /// Honest UI label, e.g. "3 views (self-reported)".
+    #[must_use]
+    pub fn label(&self) -> String {
+        format!("{} views (self-reported)", self.count)
+    }
+}
+
+/// What a [`ChannelFrame`] does.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelAction {
+    /// Admin -> invitee (carries the join secret/link).
+    Invite,
+    /// Joiner -> admin (carries the presented link secret).
+    JoinRequest,
+    /// Admin -> joiner (approved true/false).
+    JoinDecision,
+    /// Subscriber -> admins: I left.
+    Leave,
+    /// Subscriber -> admins: I viewed this post.
+    View,
+}
+
+impl ChannelAction {
+    /// The `CustomFrame.kind` string for this action.
+    #[must_use]
+    pub fn kind(self) -> &'static str {
+        match self {
+            Self::Invite => CHANNEL_INVITE_KIND,
+            Self::JoinRequest => CHANNEL_JOIN_REQUEST_KIND,
+            Self::JoinDecision => CHANNEL_JOIN_DECISION_KIND,
+            Self::Leave => CHANNEL_LEAVE_KIND,
+            Self::View => CHANNEL_VIEW_KIND,
+        }
+    }
+}
+
+/// One channel wire frame (JSON payload of a [`CustomFrame`],
+/// sent over the peer's 1:1 ratchet; channel posts themselves
+/// keep using the group-key fan-out).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChannelFrame {
+    /// Invite / join request / decision / leave / view.
+    pub action: ChannelAction,
+    /// Channel (group/conversation) id string.
+    pub channel_id: String,
+    /// Sender peer id; must equal the envelope sender.
+    pub peer_id: String,
+    /// Link secret (invite + join request only).
+    #[serde(default)]
+    pub join_secret: Option<String>,
+    /// Post id (view only).
+    #[serde(default)]
+    pub post_id: Option<String>,
+    /// Decision (join decision only).
+    #[serde(default)]
+    pub approved: Option<bool>,
+    /// Unix millis when created.
+    /// Unix millis of creation.
+    pub created_millis: u64,
+}
+
+impl ChannelFrame {
+    /// Build a join-request frame from a parsed join link.
+    #[must_use]
+    pub fn join_request(channel_id: String, peer_id: String, secret: String) -> Self {
+        Self {
+            action: ChannelAction::JoinRequest,
+            channel_id,
+            peer_id,
+            join_secret: Some(secret),
+            post_id: None,
+            approved: None,
+            created_millis: crate::now_millis(),
+        }
+    }
+
+    /// Build a view-report frame for a post.
+    #[must_use]
+    pub fn view(channel_id: String, peer_id: String, post_id: Uuid) -> Self {
+        Self {
+            action: ChannelAction::View,
+            channel_id,
+            peer_id,
+            join_secret: None,
+            post_id: Some(post_id.to_string()),
+            approved: None,
+            created_millis: crate::now_millis(),
+        }
+    }
+
+    /// Wrap as a [`CustomFrame`] for the session passthrough.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if serialisation fails.
+    pub fn to_custom_frame(&self) -> Result<CustomFrame> {
+        Ok(CustomFrame {
+            kind: self.action.kind().to_string(),
+            payload_json: serde_json::to_string(self)?,
+        })
+    }
+
+    /// Parse a [`CustomFrame`]; `Ok(None)` for non-channel kinds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a channel kind carries bad JSON or
+    /// the payload action disagrees with the kind.
+    pub fn from_custom_frame(frame: &CustomFrame) -> Result<Option<Self>> {
+        let expected = match frame.kind.as_str() {
+            CHANNEL_INVITE_KIND => ChannelAction::Invite,
+            CHANNEL_JOIN_REQUEST_KIND => ChannelAction::JoinRequest,
+            CHANNEL_JOIN_DECISION_KIND => ChannelAction::JoinDecision,
+            CHANNEL_LEAVE_KIND => ChannelAction::Leave,
+            CHANNEL_VIEW_KIND => ChannelAction::View,
+            _ => return Ok(None),
+        };
+        let parsed: Self = serde_json::from_str(&frame.payload_json)?;
+        if parsed.action != expected {
+            return Err(MessagingError::Invalid(
+                "channel frame action does not match its kind".into(),
+            ));
+        }
+        Ok(Some(parsed))
+    }
+}
+
+impl ChannelState {
+    /// Apply a channel frame from authenticated
+    /// `envelope_sender`. Returns a short outcome string for
+    /// logging/UI; forged senders and wrong-channel frames
+    /// change nothing. Join approval still needs an admin to
+    /// call [`ChannelState::approve_join`] (or the frame is
+    /// auto-joined for public/open/invited peers).
+    pub fn apply_remote_frame(
+        &mut self,
+        envelope_sender: &str,
+        frame: &ChannelFrame,
+    ) -> &'static str {
+        if frame.peer_id != envelope_sender {
+            return "ignored: frame peer does not match authenticated sender";
+        }
+        if frame.channel_id != self.meta().channel_id {
+            return "ignored: wrong channel";
+        }
+        match frame.action {
+            ChannelAction::JoinRequest => {
+                match self.request_join(
+                    envelope_sender,
+                    frame.join_secret.as_deref().unwrap_or_default(),
+                ) {
+                    JoinOutcome::Joined => "joined",
+                    JoinOutcome::PendingApproval => "pending approval",
+                    JoinOutcome::Rejected(reason) => reason,
+                }
+            }
+            ChannelAction::Leave => {
+                if self.leave(envelope_sender) {
+                    "left"
+                } else {
+                    "ignored: not a subscriber (or owner)"
+                }
+            }
+            ChannelAction::View => match &frame.post_id {
+                Some(post_id) => {
+                    self.record_view(post_id, envelope_sender);
+                    "view recorded"
+                }
+                None => "ignored: view without post id",
+            },
+            // Invite/decision are consumed by the invitee/joiner
+            // side, not applied to the admin's channel state.
+            ChannelAction::Invite | ChannelAction::JoinDecision => {
+                "noted: invite/decision for the receiving peer"
+            }
+        }
     }
 }
 
@@ -207,6 +587,7 @@ impl ChannelState {
 /// Sign `signing_bytes()` with the owner hybrid key (aether-crypto);
 /// joiners verify against `owner_id` before trusting title/policy.
 /// Private channels publish NOTHING.
+#[must_use]
 pub fn signing_bytes(meta: &ChannelMeta) -> Vec<u8> {
     format!(
         "aether-channel-v1|{}|{}|{}|{:?}|{:?}|{}",
@@ -277,5 +658,81 @@ mod tests {
             s.request_join("carol", "s3cret"),
             JoinOutcome::Rejected(_)
         ));
+    }
+
+    #[test]
+    fn invite_skips_approval_and_admin_only_post_enforced() {
+        let mut s = state(ChannelVisibility::Private, JoinPolicy::Approval);
+        // Non-admin cannot invite; admin invite lets bob join a
+        // private approval channel immediately with the secret.
+        assert!(s.invite("mallory", "bob").is_err());
+        let frame = s.invite("owner", "bob").unwrap();
+        assert_eq!(frame.action, ChannelAction::Invite);
+        assert_eq!(
+            s.request_join("bob", frame.join_secret.as_deref().unwrap()),
+            JoinOutcome::Joined
+        );
+        // Admin-only post: subscriber bob cannot, owner can,
+        // outsider cannot; receiver-side check agrees.
+        assert!(s.check_post("owner").is_ok());
+        assert!(s.check_post("bob").is_err());
+        assert!(!s.accept_remote_post("bob"));
+        assert!(s.accept_remote_post("owner"));
+        assert!(!s.accept_remote_post("outsider"));
+        // Ban removes + blocks rejoin and posting.
+        assert!(s.ban("owner", "bob"));
+        assert!(matches!(
+            s.request_join("bob", "s3cret"),
+            JoinOutcome::Rejected(_)
+        ));
+        assert!(s.unban("owner", "bob"));
+        assert_eq!(
+            s.request_join("bob", "s3cret"),
+            JoinOutcome::PendingApproval
+        );
+        assert!(s.reject_join("owner", "bob"));
+        assert!(s.pending_join.is_empty());
+    }
+
+    #[test]
+    fn wire_frames_apply_and_views_are_honest() {
+        let mut s = state(ChannelVisibility::Public, JoinPolicy::Open);
+        let join = ChannelFrame::join_request("chan-1".into(), "alice".into(), "s3cret".into());
+        let custom = join.to_custom_frame().unwrap();
+        assert_eq!(custom.kind, CHANNEL_JOIN_REQUEST_KIND);
+        let parsed = ChannelFrame::from_custom_frame(&custom).unwrap().unwrap();
+        assert_eq!(parsed, join);
+        assert_eq!(s.apply_remote_frame("alice", &parsed), "joined");
+        // Forged sender and wrong channel change nothing.
+        assert!(s
+            .apply_remote_frame("mallory", &parsed)
+            .starts_with("ignored"));
+        let wrong = ChannelFrame {
+            channel_id: "other".into(),
+            ..parsed.clone()
+        };
+        assert!(s.apply_remote_frame("alice", &wrong).starts_with("ignored"));
+        // Views: deduped, subscriber-only, labelled self-reported.
+        let post = Uuid::now_v7();
+        let view = ChannelFrame::view("chan-1".into(), "alice".into(), post);
+        assert_eq!(s.apply_remote_frame("alice", &view), "view recorded");
+        s.apply_remote_frame("alice", &view);
+        let summary = s.view_summary(&post.to_string());
+        assert_eq!(summary.count, 1);
+        assert!(summary.self_reported);
+        assert_eq!(summary.label(), "1 views (self-reported)");
+        // Leave over the wire; state persists as JSON.
+        let leave = ChannelFrame {
+            action: ChannelAction::Leave,
+            channel_id: "chan-1".into(),
+            peer_id: "alice".into(),
+            join_secret: None,
+            post_id: None,
+            approved: None,
+            created_millis: 2,
+        };
+        assert_eq!(s.apply_remote_frame("alice", &leave), "left");
+        let json = serde_json::to_string(&s).unwrap();
+        assert_eq!(serde_json::from_str::<ChannelState>(&json).unwrap(), s);
     }
 }

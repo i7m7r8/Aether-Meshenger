@@ -18,13 +18,29 @@
 //! message frames by a magic prefix, so the messaging layer can route
 //! them to the handshake state machine instead of the ratchet.
 
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
 use iroh::{
     endpoint::Connection,
     protocol::{AcceptError, ProtocolHandler},
+    EndpointId, TransportAddr,
 };
 use tokio::sync::mpsc;
+use tracing::warn;
 
+use crate::fragment::{Fragment, ReassemblyPool};
 use crate::{P2pError, Result, MAX_FRAME_BYTES};
+
+/// Max concurrent bidirectional streams accepted per connection.
+pub const MAX_STREAMS_PER_CONNECTION: usize = 32;
+/// A frame that does not fully arrive within this window is a
+/// slow-loris; the stream is dropped.
+pub const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Observed peer addresses kept per peer (freshest first).
+const MAX_OBSERVED_PER_PEER: usize = 4;
 
 /// ALPN identifying the aether protocol.
 pub const ALPN: &[u8] = b"aether/1";
@@ -130,6 +146,14 @@ pub struct IncomingFrame {
 #[derive(Debug, Clone)]
 pub struct AetherProtocol {
     sender: mpsc::Sender<IncomingFrame>,
+    /// Remote socket addresses observed on live connections,
+    /// freshest first per peer. This is the peer's reflexive
+    /// address as the NAT presented it — dialing it back is the
+    /// serverless hole-punch path, and it updates the route on
+    /// every incoming connection (accept = route learned).
+    observed: Arc<Mutex<HashMap<EndpointId, Vec<SocketAddr>>>>,
+    /// Fragment reassembly state (bounded; see `crate::fragment`).
+    fragments: Arc<Mutex<ReassemblyPool<EndpointId>>>,
 }
 
 impl AetherProtocol {
@@ -137,7 +161,46 @@ impl AetherProtocol {
     #[must_use]
     pub fn new(buffer: usize) -> (Self, mpsc::Receiver<IncomingFrame>) {
         let (sender, receiver) = mpsc::channel(buffer);
-        (Self { sender }, receiver)
+        (
+            Self {
+                sender,
+                observed: Arc::new(Mutex::new(HashMap::new())),
+                fragments: Arc::new(Mutex::new(ReassemblyPool::new())),
+            },
+            receiver,
+        )
+    }
+
+    /// Freshest observed remote addresses for `peer` (empty when
+    /// the peer has never connected to us).
+    #[must_use]
+    pub fn observed_addrs(&self, peer: &EndpointId) -> Vec<SocketAddr> {
+        self.observed.lock().map_or_else(
+            |_| Vec::new(),
+            |map| map.get(peer).cloned().unwrap_or_default(),
+        )
+    }
+
+    fn note_observed(&self, peer: EndpointId, connection: &Connection) {
+        let addrs: Vec<SocketAddr> = connection
+            .paths()
+            .iter()
+            .filter_map(|path| match path.remote_addr() {
+                TransportAddr::Ip(addr) => Some(*addr),
+                _ => None,
+            })
+            .collect();
+        if addrs.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.observed.lock() {
+            let entry = map.entry(peer).or_default();
+            for addr in addrs {
+                entry.retain(|a| *a != addr);
+                entry.insert(0, addr);
+            }
+            entry.truncate(MAX_OBSERVED_PER_PEER);
+        }
     }
 
     /// Deliver a frame into the same channel the transport uses, as
@@ -154,27 +217,68 @@ impl AetherProtocol {
 impl ProtocolHandler for AetherProtocol {
     async fn accept(&self, connection: Connection) -> std::result::Result<(), AcceptError> {
         let peer = connection.remote_id();
-        let (mut send, mut recv) = connection
-            .accept_bi()
-            .await
-            .map_err(|e| AcceptError::from_err(e))?;
+        self.note_observed(peer, &connection);
+        // Multi-stream: one connection, many streams (connection
+        // reuse / simultaneous dial both need this). Bounded so a
+        // peer cannot pin unbounded tasks.
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_STREAMS_PER_CONNECTION));
         loop {
-            let Ok(Some(frame)) = read_frame(&mut recv).await else {
-                break; // peer closed the stream or errored
+            let Ok(permit) = semaphore.clone().try_acquire_owned() else {
+                warn!("peer {peer} exceeded {MAX_STREAMS_PER_CONNECTION} streams; closing");
+                break;
             };
-            if self
-                .sender
-                .send(IncomingFrame {
-                    peer,
-                    payload: frame,
-                })
-                .await
-                .is_err()
-            {
-                break; // application dropped the receiver
-            }
+            let Ok((mut send, mut recv)) = connection.accept_bi().await else {
+                break;
+            };
+            self.note_observed(peer, &connection);
+            let handler = self.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                loop {
+                    let Ok(Some(frame)) = read_frame(&mut recv).await else {
+                        break;
+                    };
+                    if frame.is_empty() {
+                        continue; // empty frames carry nothing; drop
+                    }
+                    // Fragmented payloads are reassembled here;
+                    // whole frames (the fast path) pass through.
+                    let payload = if Fragment::is_fragment(&frame) {
+                        let fragment = match Fragment::from_bytes(&frame) {
+                            Ok(fragment) => fragment,
+                            Err(e) => {
+                                warn!("bad fragment from {peer}: {e}");
+                                continue;
+                            }
+                        };
+                        let complete = handler
+                            .fragments
+                            .lock()
+                            .map_err(|_| P2pError::Frame("reassembly lock poisoned".into()))
+                            .and_then(|mut pool| pool.accept(&peer, fragment));
+                        match complete {
+                            Ok(Some(payload)) => payload,
+                            Ok(None) => continue,
+                            Err(e) => {
+                                warn!("fragment reassembly from {peer}: {e}");
+                                continue;
+                            }
+                        }
+                    } else {
+                        frame
+                    };
+                    if handler
+                        .sender
+                        .send(IncomingFrame { peer, payload })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                let _ = send.finish();
+            });
         }
-        let _ = send.finish();
         let _ = connection.closed().await;
         Ok(())
     }
@@ -187,6 +291,12 @@ impl ProtocolHandler for AetherProtocol {
 ///
 /// Returns an error if the operation fails.
 pub async fn read_frame(recv: &mut iroh::endpoint::RecvStream) -> Result<Option<Vec<u8>>> {
+    tokio::time::timeout(FRAME_READ_TIMEOUT, read_frame_inner(recv))
+        .await
+        .map_err(|_| P2pError::Frame("frame read timed out (slow-loris?)".into()))?
+}
+
+async fn read_frame_inner(recv: &mut iroh::endpoint::RecvStream) -> Result<Option<Vec<u8>>> {
     let mut len_buf = [0u8; 4];
     match tokio::io::AsyncReadExt::read_exact(&mut *recv, &mut len_buf).await {
         Ok(_) => {}
@@ -199,10 +309,22 @@ pub async fn read_frame(recv: &mut iroh::endpoint::RecvStream) -> Result<Option<
             "frame too large: {len} bytes (max {MAX_FRAME_BYTES})"
         )));
     }
-    let mut payload = vec![0u8; len];
-    tokio::io::AsyncReadExt::read_exact(&mut *recv, &mut payload)
-        .await
-        .map_err(|e| P2pError::Frame(e.to_string()))?;
+    // Incremental read: never pre-allocate the claimed length, so
+    // a header claiming 16 MiB costs only what actually arrives.
+    let mut payload = Vec::with_capacity(len.min(64 * 1024));
+    let mut remaining = len;
+    let mut chunk = [0u8; 8192];
+    while remaining > 0 {
+        let want = remaining.min(chunk.len());
+        let n = tokio::io::AsyncReadExt::read(&mut *recv, &mut chunk[..want])
+            .await
+            .map_err(|e| P2pError::Frame(e.to_string()))?;
+        if n == 0 {
+            return Err(P2pError::Frame("frame truncated by peer".into()));
+        }
+        payload.extend_from_slice(&chunk[..n]);
+        remaining -= n;
+    }
     Ok(Some(payload))
 }
 

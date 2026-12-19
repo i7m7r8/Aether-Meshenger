@@ -43,12 +43,28 @@
 //! Ended, with mute / camera / screen-share toggles at any point
 //! after Ringing. A call that stays Ringing or Connecting past
 //! `RING_TIMEOUT_MILLIS` (45 s) must be failed by the app.
+//!
+//! - Authenticated signalling (`auth_signaling.rs`): offer /
+//!   answer / ICE / hangup / screen-share travel only inside
+//!   `AuthenticatedSignaling` envelopes — ratchet-bound MAC,
+//!   optional identity signature, replay window, offer/DTLS
+//!   fingerprint binding. The plain `CallSignaling` JSON frame
+//!   is unauthenticated and must not be routed from the network
+//!   any more (security audit C1).
+//! - Group calls (`group_call.rs`): honest full mesh, capped
+//!   at 4 participants for video / 8 for audio, active-speaker
+//!   tiles. Never "unlimited" — there is no SFU/server.
+//! - Mesh VPN (`vpn.rs`): TUN routing core, per-peer
+//!   AEAD-sealed datagrams, anti-spoof + replay rejection.
+//!   Platform TUN/VpnService glue lives in the app.
 
 pub mod android_vp8;
 pub mod audio;
+pub mod auth_signaling;
 pub mod call;
 pub mod capture;
 pub mod gifs;
+pub mod group_call;
 pub mod pipeline;
 pub mod stickers;
 pub mod video;
@@ -57,6 +73,7 @@ pub mod video_send;
 pub mod voice_note;
 #[cfg(not(target_os = "android"))]
 pub mod vp8;
+pub mod vpn;
 pub mod webrtc;
 
 #[cfg(target_os = "android")]
@@ -78,6 +95,12 @@ pub use audio::{
     create_mic, create_speaker, list_input_devices, list_output_devices, AudioDevice, AudioInput,
     AudioOutput, MicSource, OpusAudio, SpeakerSink, AUDIO_FRAME_MILLIS, OPUS_SAMPLE_RATE,
 };
+pub use auth_signaling::{
+    offer_binding_hash, sdp_dtls_fingerprint, AuthenticatedSignaling, SignalingKey,
+    SignalingReceiver, SignalingSender, SignalingSigner, SignalingVerifier, VerifiedSignaling,
+    MAX_CLOCK_SKEW_MILLIS, MAX_ICE_BYTES, MAX_SDP_BYTES, MAX_SIGNALING_LIFETIME_MILLIS,
+    SIGNALING_VERSION,
+};
 pub use call::{CallDirection, CallId, CallSession, CallState, MediaKind, RING_TIMEOUT_MILLIS};
 pub use capture::{
     create_camera, create_camera_back, create_screen_capture, list_cameras, list_screens,
@@ -88,6 +111,11 @@ pub use capture::{NokhwaCamera, XcapScreen};
 pub use gifs::{
     bouncing_dot_gif, bundled_gifs, encode_gif89a, gif_dimensions, search_gifs, GifAnimation,
     GifCollection, GifEntry, GifFrame, SavedGif, GIF_KIND, SAVED_GIFS_FILE,
+};
+pub use group_call::{
+    GroupCallEvent, GroupCallKind, GroupCallSession, GroupCallSignal, LegState, Participant,
+    AUDIO_STREAM_BITRATE_BPS, MAX_GROUP_AUDIO_PARTICIPANTS, MAX_GROUP_VIDEO_PARTICIPANTS,
+    SPEAKER_HOLD_MILLIS, SPEAKING_LEVEL_THRESHOLD, VIDEO_STREAM_BITRATE_BPS,
 };
 pub use pipeline::{MediaPipeline, PipelineConfig, PipelineStats, ScreenCaptureFactory};
 pub use stickers::{
@@ -117,6 +145,11 @@ pub use voice_note::{
 pub use vp8::{
     rgba_to_i420, EncodedVp8Frame, Vp8DecodeError, Vp8Decoder, Vp8Encoder, Vp8FrameAssembler,
     VP8_CLOCK_RATE, VP8_PAYLOAD_TYPE, VP8_RTP_MTU,
+};
+pub use vpn::{
+    build_ipv4_packet, is_mesh_ip, parse_ipv4, virtual_ip_for_peer, Ipv4Info, MeshVpn, VpnDrop,
+    VpnOutbound, VpnPeerPolicy, VpnStats, FLAG_EXIT, MAX_DATAGRAMS_PER_KEY, VPN_HEADER_LEN,
+    VPN_MAGIC, VPN_MTU, VPN_VERSION,
 };
 pub use webrtc::{
     add_audio_track, add_video_track, create_answer, create_offer, create_peer_connection,

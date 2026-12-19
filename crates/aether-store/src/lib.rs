@@ -10,9 +10,11 @@
 //! they are written to redb, so the file on disk is not plaintext.
 //! Keys (ids) are not secret and are stored in clear.
 //!
-//! The database key itself is the caller's responsibility in v1:
-//! derive it from a passphrase with HKDF (see `open_with_passphrase`)
-//! and, in production, keep it in the OS keychain. Keychain
+//! The database key itself is the caller's responsibility:
+//! `open_with_passphrase` derives it with Argon2id and a per-database
+//! random salt stored in the store header (audit C5), and in
+//! production an explicit key should be kept in the OS keychain.
+//! Keychain
 //! integration (macOS Keychain / Windows DPAPI / Linux Secret Service)
 //! integration (macOS Keychain / Windows DPAPI / Linux Secret Service)
 //! is not wired here — `Store::open` takes the key

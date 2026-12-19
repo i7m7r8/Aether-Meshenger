@@ -1,5 +1,6 @@
-//! Deleting own messages for everyone (Telegram follow-up round,
-//! 2026-12-02).
+//! Deleting messages: delete-for-me (local only, no wire frame,
+//! any sender) and delete-for-everyone (own messages, tombstone
+//! propagated to peers).
 //!
 //! A delete travels as a ratchet-encrypted [`DeleteFrame`] (see
 //! `envelope.rs`), exactly like an edit frame: the sender's
@@ -92,6 +93,8 @@ fn tombstone(store: &Store, record: &mut MessageRecord) -> Result<()> {
     record.body.clear();
     record.media_id = None;
     record.edited_millis = None;
+    record.forwarded_from = None;
+    record.expires_at_millis = None;
     store.put_message(record)?;
     // Reactions would otherwise keep the deleted message
     // visible in the reactions row; remove every one.
@@ -149,6 +152,55 @@ pub fn delete_message(
         deleted_millis,
     };
     Ok((record, frame))
+}
+
+/// Which delete the user picked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeleteScope {
+    /// Remove only my local copy. No frame is sent; the peer
+    /// keeps theirs. Works for anyone's message.
+    ForMe,
+    /// Tombstone on every device. Own messages only.
+    ForEveryone,
+}
+
+/// Delete a message for me only: remove the local row, its
+/// reactions and any pin. Nothing is sent to peers, so the
+/// other side keeps the message exactly as it was. Works for
+/// own and others' messages alike. Returns `false` when the
+/// message was already gone (idempotent).
+///
+/// # Errors
+///
+/// Returns an error only when the store itself fails.
+pub fn delete_for_me(store: &Store, message_id: Uuid) -> Result<bool> {
+    let Some(record) = store.get_message(&message_id.to_string())? else {
+        return Ok(false);
+    };
+    if let Ok(reactions) = store.get_reactions_for(&record.id) {
+        for reaction in reactions {
+            let _ = store.remove_reaction(&record.id, &reaction.peer_id, &reaction.emoji);
+        }
+    }
+    if let Ok(conversation_id) = Uuid::parse_str(&record.conversation_id) {
+        let _ = crate::pins::unpin_message(store, conversation_id, message_id);
+    }
+    Ok(store.delete_message(&record.id)?)
+}
+
+/// Delete one of our own messages for everyone; explicit-name
+/// alias of [`delete_message`].
+///
+/// # Errors
+///
+/// Returns an error when the message is unknown, is not ours,
+/// or was already deleted for everyone.
+pub fn delete_for_everyone(
+    store: &Store,
+    local_peer_id: &str,
+    message_id: Uuid,
+) -> Result<(MessageRecord, DeleteFrame)> {
+    delete_message(store, local_peer_id, message_id)
 }
 
 /// Apply a delete frame received from a peer: tombstone the
@@ -495,5 +547,42 @@ mod tests {
             let other_key = [9u8; 32];
             assert!(decrypt_envelope(&other_key, &bytes).is_err());
         }
+    }
+
+    #[test]
+    fn delete_for_me_is_local_only_and_works_for_others_messages() {
+        let (store, path) = temp_store("for-me");
+        let conv = Uuid::now_v7();
+        put_conversation(&store, conv);
+        let theirs = Uuid::now_v7();
+        put_message(&store, theirs, conv, "bob", "text", "from bob", None, 1000);
+        crate::pins::pin_message(&store, conv, theirs).unwrap();
+        // Anyone's message can be deleted for me; no frame exists
+        // to send, the row is simply gone locally.
+        assert!(delete_for_me(&store, theirs).unwrap());
+        assert!(store.get_message(&theirs.to_string()).unwrap().is_none());
+        let conversation = store
+            .list_conversations()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == conv.to_string())
+            .unwrap();
+        assert_eq!(
+            conversation.pinned_message_ids,
+            [] as [std::string::String; 0]
+        );
+        // Idempotent, and distinct from the tombstone path:
+        // delete-for-everyone still refuses bob's message.
+        assert!(!delete_for_me(&store, theirs).unwrap());
+        let mine = Uuid::now_v7();
+        put_message(&store, mine, conv, "alice", "text", "mine", None, 1001);
+        let (record, _frame) = delete_for_everyone(&store, "alice", mine).unwrap();
+        assert_eq!(record.kind, DELETED_KIND, "tombstone row remains");
+        assert!(
+            delete_for_me(&store, mine).unwrap(),
+            "tombstone can be cleared locally"
+        );
+        assert!(store.get_message(&mine.to_string()).unwrap().is_none());
+        cleanup(&path);
     }
 }

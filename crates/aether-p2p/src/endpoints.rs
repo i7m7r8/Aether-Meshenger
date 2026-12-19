@@ -27,14 +27,14 @@ use iroh::{EndpointAddr, TransportAddr};
 pub const CANONICAL_PORT: u16 = 42420;
 
 /// Max IP addresses published in one pkarr record. BEP44 mutable-item
-/// value cap is 1000 bytes of DNS packet (iroh-dns MAX_DNS_PACKET_SIZE);
+/// value cap is 1000 bytes of DNS packet (iroh-dns `MAX_DNS_PACKET_SIZE`);
 /// with push user-data (<=245 B) + relay URL, ~8 addrs is the safe
 /// ceiling. Publish MUST shrink below this until the packet builds
 /// (see dht.rs patch) instead of failing silently.
 pub const MAX_PUBLISHED_ADDRS: usize = 8;
 
 /// Max IP addresses kept in a dial set / known-peer entry. Union-forever
-/// growth (discovery.rs merge_mdns_peer) is the port-churn amplifier.
+/// growth (discovery.rs `merge_mdns_peer`) is the port-churn amplifier.
 pub const MAX_DIAL_ADDRS: usize = 12;
 
 /// Where an address set came from; decides which scopes are dialable.
@@ -101,7 +101,7 @@ fn scope(addr: &SocketAddr) -> Scope {
 }
 
 /// Rank + filter + dedup + cap a socket list for `source`.
-/// `local_ipv4` = our own interface IPv4s (discovery::local_ipv4_addrs);
+/// `local_ipv4` = our own interface `IPv4s` (`discovery::local_ipv4_addrs`);
 /// a private DHT addr is kept only when it shares a /24 with one of
 /// ours (same-LAN-via-DHT), otherwise it is a foreign-LAN address that
 /// would dial a stranger's device and burn the dial timeout.
@@ -114,25 +114,29 @@ pub fn rank_addrs(
     cap: usize,
 ) -> Vec<SocketAddr> {
     let mut seen = HashSet::new();
-    let mut kept: Vec<SocketAddr> = addrs
+    // Input order is freshness order (callers put freshest first);
+    // it is the final tiebreak so a just-learned address beats a
+    // stale one of the same scope/port instead of address luck.
+    let mut kept: Vec<(usize, SocketAddr)> = addrs
         .into_iter()
-        .filter(|a| seen.insert(*a))
-        .filter(|a| match (source, scope(a)) {
-            (_, Scope::Unusable) => false,
-            (AddrSource::Dht, Scope::Loopback | Scope::LinkLocal) => false,
+        .enumerate()
+        .filter(|(_, a)| seen.insert(*a))
+        .filter(|(_, a)| match (source, scope(a)) {
+            (_, Scope::Unusable)
+            | (AddrSource::Dht, Scope::Loopback | Scope::LinkLocal)
+            | (AddrSource::Invite, Scope::Loopback) => false,
             (AddrSource::Dht, Scope::PrivateV4) => match a.ip() {
                 IpAddr::V4(v4) => local_ipv4
                     .iter()
                     .any(|l| l.octets()[..3] == v4.octets()[..3]),
                 IpAddr::V6(_) => false,
             },
-            (AddrSource::Invite, Scope::Loopback) => false,
             _ => true,
         })
         .collect();
-    kept.sort_by_key(|a| (scope(a), a.port() != CANONICAL_PORT, *a));
+    kept.sort_by_key(|(freshness, a)| (scope(a), a.port() != CANONICAL_PORT, *freshness));
     kept.truncate(cap);
-    kept
+    kept.into_iter().map(|(_, a)| a).collect()
 }
 
 /// Ranked copy of an `EndpointAddr` (relay URLs preserved, first).
@@ -173,7 +177,7 @@ pub fn publishable_addrs(addr: &EndpointAddr) -> Vec<SocketAddr> {
 }
 
 /// Canonical advertised port: the mode (most common) non-zero IPv4 port,
-/// preferring CANONICAL_PORT. Replaces discovery::advertise_port's
+/// preferring `CANONICAL_PORT`. Replaces `discovery::advertise_port`'s
 /// "first IPv4 wins", which picks a VPN/CGNAT interface's port when
 /// address order changes (port-churn class). Returns 0 only when the
 /// endpoint has no IPv4 addr yet — caller must then NOT register mDNS
@@ -193,7 +197,44 @@ pub fn canonical_advertise_port(addr: &EndpointAddr) -> u16 {
         .map_or(0, |(port, _)| port)
 }
 
-/// TransportAddr list for EndpointData, from ranked sockets.
+/// Merge fresh addresses ahead of known ones, ranked + capped.
+/// Replaces union-forever: stale ports fall off the end instead of
+/// accumulating (port-churn amplifier).
+#[must_use]
+pub fn merge_ranked(
+    fresh: impl IntoIterator<Item = SocketAddr>,
+    known: impl IntoIterator<Item = SocketAddr>,
+    source: AddrSource,
+    local_ipv4: &[std::net::Ipv4Addr],
+) -> Vec<SocketAddr> {
+    rank_addrs(
+        fresh.into_iter().chain(known),
+        source,
+        local_ipv4,
+        MAX_DIAL_ADDRS,
+    )
+}
+
+/// Add a canonical-port variant for every non-canonical address,
+/// after the originals. A peer that restarted binds 42420 again,
+/// so `known_ip:42420` is often the live socket even when the
+/// stored ephemeral port is dead. Ranked dial order still prefers
+/// the exact known canonical address; variants are fallbacks.
+#[must_use]
+pub fn with_canonical_variants(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
+    let mut out: Vec<SocketAddr> = addrs.to_vec();
+    for addr in addrs {
+        if addr.port() != CANONICAL_PORT {
+            let variant = SocketAddr::new(addr.ip(), CANONICAL_PORT);
+            if !out.contains(&variant) {
+                out.push(variant);
+            }
+        }
+    }
+    out
+}
+
+/// `TransportAddr` list for `EndpointData`, from ranked sockets.
 #[must_use]
 pub fn transport_addrs(sockets: &[SocketAddr]) -> Vec<TransportAddr> {
     sockets.iter().map(|s| TransportAddr::Ip(*s)).collect()
@@ -252,5 +293,38 @@ mod tests {
             .with_ip_addr(sa("192.168.0.5:42420"))
             .with_ip_addr(sa("203.0.113.7:42420"));
         assert_eq!(canonical_advertise_port(&addr), CANONICAL_PORT);
+    }
+
+    #[test]
+    fn canonical_port_wins_ties_and_freshness_breaks_rest() {
+        let ranked = rank_addrs(
+            [
+                sa("203.0.113.7:55555"),
+                sa("203.0.113.8:42420"),
+                sa("203.0.113.9:55555"),
+            ],
+            AddrSource::Dht,
+            &[],
+            MAX_DIAL_ADDRS,
+        );
+        assert_eq!(ranked[0], sa("203.0.113.8:42420"));
+        // Same scope+port class: fresher (earlier input) first.
+        assert_eq!(ranked[1], sa("203.0.113.7:55555"));
+    }
+
+    #[test]
+    fn merge_caps_and_canonical_variants() {
+        let fresh = [sa("192.168.0.111:42420")];
+        let known: Vec<SocketAddr> = (0..30u8)
+            .map(|i| sa(&format!("192.168.0.{}:55555", 10 + i)))
+            .collect();
+        let merged = merge_ranked(fresh, known, AddrSource::Lan, &[]);
+        assert_eq!(merged.len(), MAX_DIAL_ADDRS);
+        assert_eq!(merged[0], sa("192.168.0.111:42420"));
+        let variants = with_canonical_variants(&[sa("192.168.0.111:55555")]);
+        assert_eq!(
+            variants,
+            vec![sa("192.168.0.111:55555"), sa("192.168.0.111:42420")]
+        );
     }
 }

@@ -10,6 +10,13 @@ description = "Media and calling for aether: WebRTC, Opus audio, video up to 4K,
 thiserror = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# Authenticated call signalling (`auth_signaling.rs`: BLAKE3
+# keyed MAC + key derivation) and mesh VPN sealed datagrams
+# (`vpn.rs`: XChaCha20-Poly1305, BLAKE3 key derivation).
+# Versions are the workspace pins shared with aether-crypto.
+blake3 = { workspace = true }
+chacha20poly1305 = { workspace = true }
+zeroize = { workspace = true }
 # Sticker pack records (`stickers.rs` installs real
 # `StickerPackRecord`s); the messaging crate is deliberately not
 # a dependency — the app already owns the send path and the
@@ -30,10 +37,8 @@ bytes = "1"
 png = "0.18"
 
 [dev-dependencies]
-# BLAKE3 for the bundled-asset tests (`stickers.rs`, `gifs.rs`):
-# the bundled media ids are content hashes, verified against the
-# shipped files.
-blake3 = { workspace = true }
+# (BLAKE3 is a normal dependency now — see above; the
+# bundled-asset tests use it for content-hash ids.)
 # The mock-network WebRTC tests (`runtime-mock` feature): two
 # peer connections on an in-memory UDP network under virtual
 # clocks, so ICE + Opus round-trips are proven without touching

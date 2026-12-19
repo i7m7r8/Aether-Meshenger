@@ -42,18 +42,18 @@ calls it fixed. PARTIAL = real code, named gap. MISSING = no code.
 | 22 | Audio / video / screen-share calls (1:1) | DONE in code, device-unproven | `aether-media` WebRTC (webrtc 0.21), Opus, VP8 (desktop pure-Rust; Android MediaCodec), camera2/AAudio, `capture.rs` xcap desktop + MediaProjection Android (ScreenCaptureActivity.java), call state machine, TURN/STUN opt-in config, foreground CallService. Known honest gap already in UI: some devices audio-only video-send. |
 | 23 | Group call | **MISSING** (honest placeholder) | UI literally says "Group calls are 1:1 for now — calls the first member" (app.slint:1306, lib.rs:12619). No multi-party mesh/SFU. Honest limit to ship: full-mesh WebRTC, tested cap ~4 video / ~8 audio (each peer uploads n−1 streams; phone uplink/CPU bound), **never "unlimited"**. Needs: per-peer PeerConnection map (reuse 1:1 pipeline), group-call signaling frames (invite/join/leave over group fan-out), grid UI. Largest single build item after VPN. |
 | 24 | Mesh VPN | **MISSING** → patch | Zero code: no VpnService, no BIND_VPN_SERVICE, no TUN, no routes. → `patches/mesh_vpn.rs` (virtual-IP 100.64/10 routing, encapsulation, anti-spoof) + Java/manifest glue spec in its header. |
-| 25 | Tor fallback | **MISSING** | No arti/Tor/SOCKS/onion anywhere; transport = iroh QUIC + DHT (pkarr/mainline) + mDNS + opt-in relay. Tor fallback = arti-client embedded (large; messaging-only, calls/VPN excluded) or Orbot SOCKS5 proxy support for the relay/DHT HTTP paths. Decide scope before building; do not claim Tor in UI until then. Note iroh UDP won't run over Tor — fallback means a TCP/SOCKS message relay path, i.e. store-and-forward via onion service, a design item, not a flag. |
-| 26 | QR add | DONE | `invite_qr.rs` generate (qrcode+png), `qr_scan.rs` rqrr decode + camera scan loop, invite v2 with fingerprint + push endpoint. (Channel QR = reuse with channels_v2 link.) |
-| 27 | Delta update | **MISSING** → patch | No update check/install code at all. → `patches/delta_update.rs` (GitHub-release decision core: delta only on exact base-hash match, verify final APK hash, full fallback). Glue: reqwest fetch, signed manifest, REQUEST_INSTALL_PACKAGES + FileProvider install intent. |
-| 28 | EN + BN | **MISSING** (EN only) | No i18n: no locale field in SettingsRecord, all Slint strings hard-coded English, no BN strings anywhere. Needs: `language` setting + string table (Slint properties bound from Rust, or `@tr()` with .po — Slint i18n), BN translation of ~237-string scale (Kotlin app already has EN+BN strings to port from), BN digit/date formatting for seen times. |
-| 29 | Light + dark | DONE | SettingsRecord theme dark(default)/light + accent, `wire_theme_settings` persists immediately, Slint theme properties. |
-| + | Push (supporting) | PARTIAL | UnifiedPush real (registration, wake ping, receiver Java); FCM sender-side only, receiving needs Firebase SDK (`FCM_GAP` documented honestly). No FCM = killed-app wake depends on UnifiedPush distributor/foreground service. |
+| 25 | QR add | DONE | `invite_qr.rs` generate (qrcode+png), `qr_scan.rs` rqrr decode + camera scan loop, invite v2 with fingerprint + push endpoint. (Channel QR = reuse with channels_v2 link.) |
+| 26 | Delta update | PARTIAL | Client implemented in `aether-push/src/update.rs`: GitHub Releases latest check (403/429 = stop), `aether-update.json` validation (app id, monotonic versionCode, tag-pinned https URLs), delta only on exact base SHA-256 + versionCode, `AEDLT001` apply, size + SHA-256 + signing-certificate-set verification fail-closed, full-download fallback, atomic write. Remaining glue (app layer): Settings/UI wiring, installed-APK path + certs from PackageManager, REQUEST_INSTALL_PACKAGES + user-confirmed install intent. Device-unproven. |
+| 27 | EN + BN | **MISSING** (EN only) | No i18n: no locale field in SettingsRecord, all Slint strings hard-coded English, no BN strings anywhere. Needs: `language` setting + string table (Slint properties bound from Rust, or `@tr()` with .po — Slint i18n), BN translation of ~237-string scale (Kotlin app already has EN+BN strings to port from), BN digit/date formatting for seen times. |
+| 28 | Light + dark | DONE | SettingsRecord theme dark(default)/light + accent, `wire_theme_settings` persists immediately, Slint theme properties. |
+| + | Push (supporting) | PARTIAL | UnifiedPush is the supported path and needs no FCM dependency (registration, wake ping with RFC 8030 TTL/Urgency, https-or-loopback endpoint validation, outcome-aware wake throttle, atomic state file, receiver Java). FCM sender-side code remains but receiving needs the Firebase SDK (`FCM_GAP` documented honestly); killed-app wake depends on a UnifiedPush distributor/foreground service. VAPID-requiring distributors still cannot register. |
 
 ## Score
 
-DONE 17 · PARTIAL 6 (edit/delete, mute, channels, seen, presence, push)
-· MISSING 6 (contact-request flow, group call, mesh VPN, Tor, delta
-update, BN). The Telegram-feature core (messaging round of 2026-12-02)
+DONE 17 · PARTIAL 7 (edit/delete, mute, channels, seen, presence, delta
+update, push) · MISSING 4 (contact-request flow, group call, mesh VPN,
+BN). One former row was removed by owner directive and is not a
+feature, toggle, or roadmap item. The Telegram-feature core (messaging round of 2026-12-02)
 is genuinely in code with tests — this is not a prototype shell. The
 missing set is exactly the Aether-Kotlin differentiators + i18n.
 
@@ -64,7 +64,7 @@ missing set is exactly the Aether-Kotlin differentiators + i18n.
 | `mesh_vpn.rs` | 3/3 | new `aether-vpn` crate or messaging module + `MeshVpnService.java` + manifest service + TUN fd JNI + `Node::send_to` loop (spec in file header; exclude own app from VPN or P2P loops into TUN) |
 | `channels_v2.rs` | 3/3 | `aether-messaging/src/channels_v2.rs`: public/private, join link/QR + secret rotation, approval, leave, comments, deduped views, signed DHT descriptor; key distribution reuses existing group path |
 | `seen_times.rs` | 3/3 | `aether-messaging/src/seen.rs`: per-peer delivered/read times for text+media, group seen-by, clock-skew clamp, summary strings; 4 wiring hooks in header |
-| `delta_update.rs` | 2/2 | `aether-app/src/update.rs`: version/delta-vs-full decision, exact-base rule, final-hash gate; glue = GitHub fetch + signed manifest + install intent |
+| `delta_update.rs` | 2/2 | Superseded by the real client in `aether-push/src/update.rs` (see row 26); the app-layer decision core in `aether-app/src/update.rs` should be replaced by calls into it |
 
 All four are decision/state cores with no external crates so they
 compile today; each header lists the exact glue (serde derives,
@@ -78,12 +78,11 @@ tested on two phones.
    existing `CustomFrame`/receipt paths; biggest daily-use parity.
 2. **BN i18n** — port Kotlin EN/BN strings; mechanical, high visibility.
 3. **Channels v2** — patch above + join UI; reuses group key fan-out.
-4. **Delta update** — patch + release-manifest signing in CI.
+4. **Delta update** — client done; app-layer install-intent glue +
+   device test remain.
 5. **Group call (mesh, capped 4 video/8 audio, labelled honestly)** —
    biggest media work; reuse 1:1 pipeline per peer.
 6. **Mesh VPN** — patch + VpnService; test TUN loop exclusion first.
-7. **Tor fallback** — design decision first (arti embedded vs Orbot
-   SOCKS vs onion store-and-forward); messaging-only, state it in UI.
 
 Honest-limit copy that must ship with these: groups/channels ≤200,
 group call capped (not unlimited), public channel = DHT record +

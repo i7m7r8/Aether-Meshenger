@@ -16,25 +16,43 @@ pub fn fingerprint_hex(public_bytes: &[u8]) -> String {
 }
 
 /// Safety number for two fingerprints: 60 decimal digits, grouped in
-/// 5 groups of 12, as in Signal. It is derived deterministically from
-/// `BLAKE3(local_fingerprint || remote_fingerprint)`.
+/// 5 groups of 12, as in Signal.
 ///
-/// This is a display value only; it is not a secret.
+/// Symmetric (audit C2): the two fingerprints are sorted before hashing,
+/// so Alice and Bob compute the *same* number regardless of which side
+/// passes its own fingerprint first — `safety_number(a, b)` always
+/// equals `safety_number(b, a)`. Derivation is domain-separated
+/// (BLAKE3 derive-key mode, context `aether safety number v2`) and each
+/// fingerprint is length-prefixed, so no concatenation ambiguity exists.
+/// Digits come from 40 XOF bytes: five disjoint 8-byte chunks, each
+/// reduced mod 10^12 (bias below 2^-24, negligible).
+///
+/// This is a display value only; it is not a secret. The v2 derivation
+/// changes every displayed number versus the old order-dependent v1;
+/// peers must both be on v2 to compare.
 #[must_use]
-pub fn safety_number(local_fingerprint: &str, remote_fingerprint: &str) -> String {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(local_fingerprint.as_bytes());
-    hasher.update(remote_fingerprint.as_bytes());
-    let digest = hasher.finalize();
-    let bytes = digest.as_bytes();
-    // Turn 32 bytes into 60 decimal digits: take 5 chunks of 6 bytes,
-    // interpret each as a big-endian integer mod 10^12.
+pub fn safety_number(fingerprint_a: &str, fingerprint_b: &str) -> String {
+    let (lo, hi) = if fingerprint_a <= fingerprint_b {
+        (fingerprint_a, fingerprint_b)
+    } else {
+        (fingerprint_b, fingerprint_a)
+    };
+    let mut hasher = blake3::Hasher::new_derive_key("aether safety number v2");
+    for fingerprint in [lo, hi] {
+        hasher.update(
+            &u64::try_from(fingerprint.len())
+                .unwrap_or(u64::MAX)
+                .to_le_bytes(),
+        );
+        hasher.update(fingerprint.as_bytes());
+    }
+    let mut xof = [0u8; 40];
+    hasher.finalize_xof().fill(&mut xof);
     let mut groups = Vec::with_capacity(5);
-    for chunk in bytes.chunks(6).take(5) {
-        let mut value: u64 = 0;
-        for &b in chunk {
-            value = (value << 8) | u64::from(b);
-        }
+    for chunk in xof.chunks_exact(8) {
+        let mut buf = [0u8; 8];
+        buf.copy_from_slice(chunk);
+        let value = u64::from_be_bytes(buf);
         groups.push(format!("{:012}", value % 1_000_000_000_000));
     }
     groups.join(" ")
@@ -57,5 +75,21 @@ mod tests {
         let digits: String = s.chars().filter(char::is_ascii_digit).collect();
         assert_eq!(digits.len(), 60);
         assert_eq!(s.split(' ').count(), 5);
+    }
+
+    /// Audit C2 regression: both peers must see the same number no
+    /// matter who is "local". The old `BLAKE3(local || remote)`
+    /// derivation failed this for every pair.
+    #[test]
+    fn safety_number_is_symmetric() {
+        let a = fingerprint_hex(b"alice identity");
+        let b = fingerprint_hex(b"bob identity");
+        assert_eq!(safety_number(&a, &b), safety_number(&b, &a));
+        assert_eq!(safety_number("aaaa", "bbbb"), safety_number("bbbb", "aaaa"));
+        // Same fingerprint on both sides (self-comparison) is stable.
+        assert_eq!(safety_number(&a, &a), safety_number(&a, &a));
+        // A different peer gives a different number.
+        let c = fingerprint_hex(b"mallory identity");
+        assert_ne!(safety_number(&a, &b), safety_number(&a, &c));
     }
 }

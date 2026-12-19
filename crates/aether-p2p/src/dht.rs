@@ -139,7 +139,7 @@ use iroh::{
         Item as AddressLookupItem,
     },
     endpoint_info::EndpointInfo,
-    EndpointAddr, EndpointId, SecretKey, TransportAddr,
+    EndpointAddr, EndpointId, SecretKey,
 };
 use n0_future::boxed::BoxStream;
 use tracing::{debug, warn};
@@ -438,6 +438,12 @@ struct Inner {
     diagnostics: Mutex<DhtDiagnostics>,
     bootstrap: Vec<String>,
     publish_task: Mutex<Option<tokio::task::AbortHandle>>,
+    /// Latest endpoint data awaiting publish. `publish()` only
+    /// replaces this slot and wakes the single publish task, so an
+    /// address-change burst can never abort a PUT already in
+    /// flight (the old abort/replace starved publishing).
+    pending_publish: Mutex<Option<EndpointData>>,
+    publish_notify: tokio::sync::Notify,
 }
 
 impl Drop for Inner {
@@ -464,6 +470,8 @@ impl DhtDiscovery {
                 diagnostics: Mutex::new(DhtDiagnostics::default()),
                 bootstrap,
                 publish_task: Mutex::new(None),
+                pending_publish: Mutex::new(None),
+                publish_notify: tokio::sync::Notify::new(),
             }),
         }
     }
@@ -650,6 +658,11 @@ impl DhtDiscovery {
     /// `Unreachable`, which both callers map to `Unavailable`.
     async fn resolve_with_timeout(&self, peer: EndpointId, timeout: Duration) -> ResolveOutcome {
         let deadline = tokio::time::Instant::now() + timeout;
+        // One stale/corrupt cached answer must not be terminal:
+        // on Invalid, retry once bypassing the cache
+        // (NetworkOnly) before giving a verdict. Trust is not
+        // relaxed — the fresh record is verified the same way.
+        let mut retried_invalid = false;
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
@@ -658,12 +671,15 @@ impl DhtDiscovery {
                     timeout.as_secs()
                 ));
             }
-            match tokio::time::timeout(remaining, self.resolve_info(peer)).await {
+            match tokio::time::timeout(remaining, self.resolve_info(peer, retried_invalid)).await {
                 // Transient: the DHT has not answered yet (node
                 // still bootstrapping, a query got no responses).
                 // Wait briefly and retry until the deadline.
                 Ok(ResolveOutcome::Unreachable(_)) | Err(_) => {
                     tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                Ok(ResolveOutcome::Invalid(_)) if !retried_invalid => {
+                    retried_invalid = true;
                 }
                 Ok(outcome) => return outcome,
             }
@@ -733,7 +749,7 @@ impl DhtDiscovery {
     }
 
     /// Resolve a peer's endpoint info from the DHT.
-    async fn resolve_info(&self, peer: EndpointId) -> ResolveOutcome {
+    async fn resolve_info(&self, peer: EndpointId, network_only: bool) -> ResolveOutcome {
         let key = match pkarr::PublicKey::try_from(peer.as_bytes()) {
             Ok(key) => key,
             Err(e) => {
@@ -743,7 +759,14 @@ impl DhtDiscovery {
         match self
             .inner
             .client
-            .resolve(&key, pkarr::ResolvePolicy::CacheFirst)
+            .resolve(
+                &key,
+                if network_only {
+                    pkarr::ResolvePolicy::NetworkOnly
+                } else {
+                    pkarr::ResolvePolicy::CacheFirst
+                },
+            )
             .await
         {
             Ok(packet) => {
@@ -797,7 +820,14 @@ enum ResolveOutcome {
 /// free function so the mapping is unit-testable without a network.
 fn outcome_to_lookup(outcome: ResolveOutcome) -> DhtLookup {
     match outcome {
-        ResolveOutcome::Found(info) => DhtLookup::Found(info.to_endpoint_addr()),
+        // Rank/filter for dialing: drop the peer's loopback/
+        // link-local and foreign-LAN private addrs, canonical
+        // port first — never hand the dialer raw record order.
+        ResolveOutcome::Found(info) => DhtLookup::Found(crate::endpoints::rank_endpoint_addr(
+            &info.to_endpoint_addr(),
+            crate::endpoints::AddrSource::Dht,
+            &crate::discovery::local_ipv4_addrs(),
+        )),
         ResolveOutcome::NotFound => DhtLookup::NotFound,
         ResolveOutcome::Invalid(reason) | ResolveOutcome::Unreachable(reason) => {
             DhtLookup::Unavailable(reason)
@@ -807,77 +837,69 @@ fn outcome_to_lookup(outcome: ResolveOutcome) -> DhtLookup {
 
 impl AddressLookup for DhtDiscovery {
     fn publish(&self, data: &EndpointData) {
-        let Some(secret) = self.inner.secret_key.clone() else {
+        if self.inner.secret_key.is_none() {
             debug!("DHT publish skipped: no secret key (resolve-only handle)");
             return;
-        };
-        // The address filter is applied here, not by the pkarr
-        // client: publish direct addresses unfiltered (see the
-        // module docs — with the default relay-only filter a
-        // server-free node would publish an empty record). Relay
-        // URLs in the data are published as-is.
+        }
         let data = data.apply_filter(&AddrFilter::unfiltered()).into_owned();
         if !data.has_addrs() {
             debug!("DHT publish skipped: endpoint has no direct addresses yet");
             return;
         }
-        let info = EndpointInfo::from_parts(secret.public(), data);
-        let iroh_packet = match info.to_pkarr_signed_packet(&secret, DHT_RECORD_TTL_SECS) {
-            Ok(packet) => packet,
-            Err(e) => {
-                warn!("failed to build signed DHT record: {e}");
-                return;
-            }
+        // Coalesce into the pending slot; the single publish task
+        // (spawned once) debounces, builds shrink-to-fit, PUTs,
+        // and republishes every REPUBLISH_DELAY with a fresh
+        // packet timestamp. Bursts never abort an in-flight PUT.
+        if let Ok(mut pending) = self.inner.pending_publish.lock() {
+            *pending = Some(data);
+        }
+        self.inner.publish_notify.notify_one();
+        let Ok(mut task_slot) = self.inner.publish_task.lock() else {
+            return;
         };
-        // `iroh-dns` vendors its own pkarr packet type; the wire
-        // format is identical to the `pkarr` crate's
-        // (`<32 pubkey><64 sig><8 BE timestamp><DNS packet>`), so
-        // the conversion is a byte copy, verified on parse:
-        // `from_relay_payload` takes the key plus the payload
-        // (everything after the key) and verifies the signature.
-        let raw = iroh_packet.as_bytes();
-        let public_key = match pkarr::PublicKey::try_from(&raw[..32]) {
-            Ok(key) => key,
-            Err(e) => {
-                warn!("failed to convert signed DHT record: {e}");
-                return;
-            }
-        };
-        let packet = match pkarr::SignedPacket::from_relay_payload(
-            &public_key,
-            &bytes::Bytes::copy_from_slice(&raw[32..]),
-        ) {
-            Ok(packet) => packet,
-            Err(e) => {
-                warn!("failed to convert signed DHT record: {e}");
-                return;
-            }
-        };
-        let this = self.clone();
-        let task = tokio::spawn(async move {
-            // Coalesce bursts of updates: publish() replaces the
-            // previous task, so a short initial delay lets only the
-            // latest endpoint state proceed.
-            tokio::time::sleep(PUBLISH_DEBOUNCE_DELAY).await;
-            loop {
-                let result = match this.inner.client.publish(&packet).await {
-                    Ok(stored) => {
-                        debug!("published DHT record, stored on {stored:?} DHT nodes");
-                        Ok(stored)
+        if task_slot.is_none() {
+            let this = self.clone();
+            let task = tokio::spawn(async move {
+                loop {
+                    // Wait for first/next data, or republish tick.
+                    tokio::select! {
+                        () = this.inner.publish_notify.notified() => {
+                            tokio::time::sleep(PUBLISH_DEBOUNCE_DELAY).await;
+                        }
+                        () = tokio::time::sleep(REPUBLISH_DELAY) => {}
                     }
-                    Err(e) => {
-                        warn!("DHT publish failed: {e}");
-                        Err(e.to_string())
-                    }
-                };
-                this.record_publish(&result);
-                tokio::time::sleep(REPUBLISH_DELAY).await;
-            }
-        });
-        if let Ok(mut current) = self.inner.publish_task.lock() {
-            if let Some(previous) = current.replace(task.abort_handle()) {
-                previous.abort();
-            }
+                    let Some(data) = this
+                        .inner
+                        .pending_publish
+                        .lock()
+                        .ok()
+                        .and_then(|pending| pending.clone())
+                    else {
+                        continue;
+                    };
+                    let Some(secret) = this.inner.secret_key.clone() else {
+                        return;
+                    };
+                    let result = match build_shrink_to_fit_packet(&secret, &data) {
+                        Ok(packet) => match this.inner.client.publish(&packet).await {
+                            Ok(stored) => {
+                                debug!("published DHT record, stored on {stored:?} DHT nodes");
+                                Ok(stored)
+                            }
+                            Err(e) => {
+                                warn!("DHT publish failed: {e}");
+                                Err(e.to_string())
+                            }
+                        },
+                        Err(reason) => {
+                            warn!("failed to build signed DHT record: {reason}");
+                            Err(reason)
+                        }
+                    };
+                    this.record_publish(&result);
+                }
+            });
+            *task_slot = Some(task.abort_handle());
         }
     }
 
@@ -887,7 +909,7 @@ impl AddressLookup for DhtDiscovery {
     ) -> Option<BoxStream<Result<AddressLookupItem, AddressLookupError>>> {
         let this = self.clone();
         let stream = futures::stream::once(async move {
-            match this.resolve_info(endpoint_id).await {
+            match this.resolve_info(endpoint_id, true).await {
                 ResolveOutcome::Found(info) => {
                     Some(Ok(AddressLookupItem::new(info, "pkarr-dht", None)))
                 }
@@ -912,15 +934,67 @@ impl AddressLookup for DhtDiscovery {
 /// record with no way to reach us.
 #[must_use]
 pub fn endpoint_data_for(addr: &EndpointAddr) -> EndpointData {
-    EndpointData::from_iter(crate::endpoints::transport_addrs(
+    let mut data = EndpointData::from_iter(crate::endpoints::transport_addrs(
         &crate::endpoints::publishable_addrs(addr),
-    ))
+    ));
+    for relay in addr.relay_urls() {
+        data.add_relay_url(relay.clone());
+    }
+    data
+}
+
+/// Build a signed pkarr packet that fits the BEP44 1000-byte DNS
+/// packet cap, shrinking instead of failing silently (the record
+/// version of the frag-cap drop killer): drop lowest-ranked IP
+/// addresses first, then user data, keeping at least one address.
+/// Only a record that cannot fit even with one address errors —
+/// and the caller records that in diagnostics.
+fn build_shrink_to_fit_packet(
+    secret: &SecretKey,
+    data: &EndpointData,
+) -> std::result::Result<pkarr::SignedPacket, String> {
+    // Rank for a remote reader; global/reflexive first.
+    let probe = EndpointAddr::from_parts(secret.public(), data.addrs().cloned());
+    let mut sockets = crate::endpoints::publishable_addrs(&probe);
+    let relays: Vec<_> = data.relay_urls().cloned().collect();
+    let mut user_data = data.user_data().cloned();
+    loop {
+        let mut attempt = EndpointData::from_iter(crate::endpoints::transport_addrs(&sockets));
+        for relay in &relays {
+            attempt.add_relay_url(relay.clone());
+        }
+        attempt.set_user_data(user_data.clone());
+        let info = EndpointInfo::from_parts(secret.public(), attempt);
+        match info.to_pkarr_signed_packet(secret, DHT_RECORD_TTL_SECS) {
+            Ok(packet) => {
+                let raw = packet.as_bytes();
+                let public_key = pkarr::PublicKey::try_from(&raw[..32])
+                    .map_err(|e| format!("record key conversion failed: {e}"))?;
+                return pkarr::SignedPacket::from_relay_payload(
+                    &public_key,
+                    &bytes::Bytes::copy_from_slice(&raw[32..]),
+                )
+                .map_err(|e| format!("record conversion failed: {e}"));
+            }
+            Err(e) => {
+                if sockets.len() > 1 {
+                    sockets.pop(); // lowest-ranked first
+                } else if user_data.take().is_some() {
+                    // Push user-data goes before the last address:
+                    // being dialable beats being wakeable.
+                } else {
+                    return Err(format!("signed DHT record does not fit BEP44 cap: {e}"));
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use iroh::SecretKey;
+    use iroh::TransportAddr;
 
     #[test]
     fn bootstrap_nodes_are_named_explicitly() {
@@ -1318,5 +1392,31 @@ mod tests {
         // The DHT answered, so the path is proven working even
         // though this peer has no record.
         assert_eq!(resolver.status(), DhtStatus::Ready);
+    }
+    #[test]
+    fn shrink_to_fit_never_silently_drops_record() {
+        // Many addrs + max-size user data: packet must still
+        // build (shrunk), with at least one address surviving.
+        use std::str::FromStr as _;
+        let secret = SecretKey::generate();
+        let mut addr = EndpointAddr::new(secret.public());
+        for i in 0..40u8 {
+            addr = addr.with_ip_addr(format!("203.0.113.{}:42420", i % 250).parse().unwrap());
+            addr = addr.with_ip_addr(
+                format!("[2001:db8::{:x}]:42420", u16::from(i) + 1)
+                    .parse()
+                    .unwrap(),
+            );
+        }
+        let mut data = endpoint_data_for(&addr);
+        data.set_user_data(Some(
+            iroh::endpoint_info::UserData::from_str(&"x".repeat(245)).unwrap(),
+        ));
+        let packet =
+            build_shrink_to_fit_packet(&secret, &data).expect("shrink-to-fit must build a packet");
+        let parsed = iroh_dns::pkarr::SignedPacket::from_bytes(packet.as_bytes()).unwrap();
+        let info = EndpointInfo::from_pkarr_signed_packet(&parsed).unwrap();
+        assert!(info.ip_addrs().count() >= 1);
+        assert!(info.ip_addrs().count() <= crate::endpoints::MAX_PUBLISHED_ADDRS);
     }
 }

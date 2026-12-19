@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Push notifications for aether: UnifiedPush, FCM sender-side, local notifications and ringtone"
+description = "Push notifications and delta updates for aether: UnifiedPush, FCM sender-side, local notifications, ringtone, GitHub-Releases delta update client"
 
 [dependencies]
 serde = { workspace = true }
@@ -29,9 +29,18 @@ url = "2"
 # PKCS#1 v1.5 signing/verification API.
 rsa = { version = "0.10", features = ["pkcs1v15"] }
 
+# Delta update client (src/update.rs): SHA-256 verification of the
+# downloaded / reconstructed APK and its signing certificates.
+sha2 = { workspace = true }
+# AEDLT001 delta patches are gzip-compressed (tools/make_delta.py).
+# rust_backend is pure Rust (miniz_oxide, already in the tree);
+# no C zlib is pulled in.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
 [dev-dependencies]
 tokio = { workspace = true }
 tempfile = "3"
 
 [lints]
 workspace = true
+

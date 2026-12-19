@@ -115,7 +115,7 @@ fn read_identity_field(bytes: &[u8], offset: &mut usize) -> Result<Vec<u8>> {
 /// Extract the local KEM and signing keypairs from an [`Identity`].
 ///
 /// This mirrors the documented v1 serialisation of
-/// [`Identity::to_bytes`] (magic `"YZID01"`, then four u32
+/// [`Identity::to_bytes`] (magic `"YZID02"`, then four u32
 /// little-endian length-prefixed fields: Ed25519 secret, ML-DSA
 /// secret + public, ML-KEM secret, X25519 secret) and rebuilds the
 /// keypairs with their own validated constructors, so a corrupt or
@@ -126,9 +126,9 @@ fn local_keys_from_identity(
     identity: &Identity,
 ) -> Result<(HybridKemKeypair, HybridSigningKeypair)> {
     let bytes = identity.to_bytes();
-    if bytes.len() < 6 || &bytes[..6] != b"YZID01" {
+    if bytes.len() < 6 || &bytes[..6] != b"YZID02" {
         return Err(crate::MessagingError::Invalid(
-            "bad identity magic (expected YZID01)".into(),
+            "bad identity magic (expected YZID02)".into(),
         ));
     }
     let mut offset = 6;
@@ -198,6 +198,11 @@ pub struct HandledFrame {
     /// never interprets it: the receiving feature dispatches on
     /// `custom.kind` (see `envelope::CustomFrame`).
     pub custom: Option<CustomFrame>,
+    /// The delivery/read receipt the frame carried, if any,
+    /// with its peer timestamp intact so the app can record
+    /// seen times (`seen::SeenState::apply_legacy_receipt`).
+    /// Only authenticated delivered/read receipts surface here.
+    pub receipt: Option<Receipt>,
 }
 
 impl HandledFrame {
@@ -205,90 +210,63 @@ impl HandledFrame {
     fn with_message(message: Message) -> Self {
         Self {
             message: Some(message),
-            typing: None,
-            edit: None,
-            delete: None,
-            pin_state: None,
-            custom: None,
-            poll: None,
+            ..Self::default()
         }
     }
 
     /// A frame that carried a typing indicator.
     fn with_typing(typing: TypingIndicator) -> Self {
         Self {
-            message: None,
             typing: Some(typing),
-            edit: None,
-            delete: None,
-            pin_state: None,
-            custom: None,
-            poll: None,
+            ..Self::default()
         }
     }
 
     /// A frame that carried a message edit.
     fn with_edit(edit: EditOutcome) -> Self {
         Self {
-            message: None,
-            typing: None,
             edit: Some(edit),
-            delete: None,
-            pin_state: None,
-            custom: None,
-            poll: None,
+            ..Self::default()
         }
     }
 
     /// A frame that carried a message delete-for-everyone.
     fn with_delete(delete: DeleteOutcome) -> Self {
         Self {
-            message: None,
-            typing: None,
-            edit: None,
             delete: Some(delete),
-            pin_state: None,
-            custom: None,
-            poll: None,
+            ..Self::default()
         }
     }
 
     /// A frame that carried a poll create, vote or close.
     fn with_poll(poll: PollOutcome) -> Self {
         Self {
-            message: None,
-            typing: None,
-            edit: None,
-            delete: None,
             poll: Some(poll),
-            pin_state: None,
-            custom: None,
+            ..Self::default()
         }
     }
 
     /// A frame that carried a pin-state broadcast.
     fn with_pin_state(pin_state: PinStateFrame) -> Self {
         Self {
-            message: None,
-            typing: None,
-            edit: None,
-            delete: None,
             pin_state: Some(pin_state),
-            custom: None,
-            poll: None,
+            ..Self::default()
         }
     }
 
     /// A frame that carried a generic typed frame.
     fn with_custom(custom: CustomFrame) -> Self {
         Self {
-            message: None,
-            typing: None,
-            edit: None,
-            delete: None,
-            pin_state: None,
             custom: Some(custom),
-            poll: None,
+            ..Self::default()
+        }
+    }
+
+    /// A frame that carried a delivery/read receipt.
+    fn with_receipt(receipt: Receipt) -> Self {
+        Self {
+            receipt: Some(receipt),
+            ..Self::default()
         }
     }
 }
@@ -1126,8 +1104,19 @@ impl MessagingSession {
             ));
         }
         if let Some(receipt) = envelope.receipt {
+            // Only the authenticated peer may receipt, and only
+            // delivered/read carry a peer seen time; anything
+            // else is dropped, never applied or surfaced.
+            if receipt.peer_id != peer_id
+                || !matches!(
+                    receipt.status,
+                    DeliveryStatus::Delivered | DeliveryStatus::Read
+                )
+            {
+                return Ok(HandledFrame::default());
+            }
             self.mark_status(&receipt.message_id, receipt.status)?;
-            return Ok(HandledFrame::default());
+            return Ok(HandledFrame::with_receipt(receipt));
         }
         if let Some(reaction) = envelope.reaction {
             self.apply_remote_reaction(
@@ -1173,6 +1162,10 @@ impl MessagingSession {
             return Ok(HandledFrame::with_custom(custom));
         }
         if let Some(typing) = envelope.typing {
+            // The claimed typer must be the authenticated peer.
+            if typing.peer_id != peer_id {
+                return Ok(HandledFrame::default());
+            }
             return Ok(HandledFrame::with_typing(typing));
         }
         let Some(message) = envelope.message else {
@@ -1221,11 +1214,28 @@ impl MessagingSession {
     }
 
     /// Update the stored status of a message, if it is known.
+    /// Monotonic: delivered/read never downgrade (a late
+    /// delivered receipt must not erase a read tick), and
+    /// failed never overwrites delivered/read.
     fn mark_status(&self, message_id: &Uuid, status: DeliveryStatus) -> Result<()> {
+        fn rank(status: &str) -> u8 {
+            match status {
+                "sent" => 1,
+                "delivered" => 2,
+                "read" => 3,
+                _ => 0, // queued / failed / unknown
+            }
+        }
         let Some(mut record) = self.store.get_message(&message_id.to_string())? else {
             return Ok(());
         };
-        record.status = status_str(status).to_string();
+        let new = status_str(status);
+        if rank(new) < rank(&record.status)
+            || (status == DeliveryStatus::Failed && rank(&record.status) >= 2)
+        {
+            return Ok(());
+        }
+        record.status = new.to_string();
         self.store.put_message(&record)?;
         Ok(())
     }
@@ -1445,6 +1455,21 @@ impl MessagingSession {
             crate::delete::delete_message(&self.store, &self.local_peer_id, message_id)?;
         self.drop_queued(message_id);
         Ok((record, frame))
+    }
+
+    /// Delete a message for me only: local row removed, no
+    /// frame sent, peer keeps their copy. Also drops it from
+    /// the offline queue so a queued own message never goes
+    /// out after being deleted locally. Returns `false` when
+    /// already gone.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error only when the store itself fails.
+    pub fn delete_for_me(&self, message_id: Uuid) -> Result<bool> {
+        let deleted = crate::delete::delete_for_me(&self.store, message_id)?;
+        self.drop_queued(message_id);
+        Ok(deleted)
     }
 
     /// Send an already-prepared delete frame to a peer over a live

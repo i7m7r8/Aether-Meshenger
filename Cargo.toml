@@ -33,9 +33,8 @@ hkdf = "0.12"
 chacha20poly1305 = "0.10"
 x25519-dalek = { version = "2", features = ["getrandom", "static_secrets", "zeroize"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
-pqcrypto-kyber = "0.8"
-pqcrypto-dilithium = "0.5"
-pqcrypto-traits = "0.3"
+ml-kem = { version = "0.3", features = ["getrandom", "zeroize"] }
+ml-dsa = { version = "0.1", features = ["zeroize"] }
 
 # Per-crate dependencies are pinned in the individual crate manifests so
 # that a bump in one layer (for example iroh or webrtc) does not silently

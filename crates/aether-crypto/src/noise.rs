@@ -54,14 +54,13 @@
 //! `snow` implementation and it has not been audited. Do not present this
 //! as a formally verified Noise implementation.
 
-use pqcrypto_dilithium::dilithium3;
-use pqcrypto_kyber::kyber768;
 use rand::rngs::OsRng;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::aead::{decrypt, derive_key, encrypt};
-use crate::kem::{HybridKemKeypair, HybridKemPublicKey};
+use crate::kem::{HybridKemKeypair, HybridKemPublicKey, MLKEM_CIPHERTEXT_LEN};
 use crate::ratchet::Ratchet;
+use crate::sig::MLDSA_SIGNATURE_LEN;
 use crate::sig::{HybridSignature, HybridSigningKeypair, HybridVerifyingKey};
 use crate::{CryptoError, Result};
 
@@ -114,12 +113,12 @@ fn session_keys(ck: &[u8; 32]) -> SessionKeys {
 /// Length of a hybrid KEM ciphertext (`ML-KEM-768 ciphertext || X25519
 /// ephemeral public`).
 fn kem_ciphertext_len() -> usize {
-    kyber768::ciphertext_bytes() + 32
+    MLKEM_CIPHERTEXT_LEN + 32
 }
 
 /// Length of a serialised hybrid signature (`Ed25519 || ML-DSA-65`).
 fn signature_len() -> usize {
-    64 + dilithium3::signature_bytes()
+    64 + MLDSA_SIGNATURE_LEN
 }
 
 /// Bytes signed by the initiator over handshake message 1: the

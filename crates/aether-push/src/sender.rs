@@ -35,6 +35,13 @@ use crate::{PushEndpoint, PushError};
 /// app wakes and shows the message).
 pub const WAKE_PING_MIN_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
+/// Minimum time before re-trying a wake ping that *failed*
+/// (distributor rejected it or the request errored). Shorter
+/// than [`WAKE_PING_MIN_INTERVAL`]: a failure means the peer was
+/// not woken at all, so the next queued-message flush should
+/// retry soon — but not in a tight loop against a dead endpoint.
+pub const WAKE_PING_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
 /// The four facts a notification decision needs, grouped so the
 /// decision functions take one argument instead of four bools.
 /// The Settings toggle, whether the chat is on screen, whether
@@ -132,7 +139,9 @@ pub struct PushManager {
     data_dir: std::path::PathBuf,
     state: Mutex<PushState>,
     peers: Mutex<HashMap<String, PushEndpoint>>,
-    last_ping: Mutex<HashMap<String, Instant>>,
+    /// Last wake attempt per peer: (when, succeeded). The
+    /// throttle interval depends on the outcome.
+    last_ping: Mutex<HashMap<String, (Instant, bool)>>,
     http: reqwest::Client,
     notifier: Arc<dyn LocalNotifier>,
     ringtone: RingtoneController,
@@ -374,38 +383,53 @@ impl PushManager {
     }
 
     /// Wake a peer whose messages are queued: POST the opaque
-    /// ping to their distributor endpoint. Throttled to one ping
-    /// per peer per [`WAKE_PING_MIN_INTERVAL`]; FCM endpoints are
-    /// never woken automatically (see [`WakeOutcome`]).
+    /// ping to their distributor endpoint. Throttled to one
+    /// successful ping per peer per [`WAKE_PING_MIN_INTERVAL`]
+    /// (a failed ping may retry after
+    /// [`WAKE_PING_RETRY_INTERVAL`]); FCM endpoints are never
+    /// woken automatically (see [`WakeOutcome`]).
     /// `local_endpoint_id_hex` is our own endpoint id, which the
     /// ping carries so the recipient knows who to fetch from.
     pub async fn wake_peer(&self, peer_id: &str, local_endpoint_id_hex: &str) -> WakeOutcome {
         let Some(endpoint) = self.peer_endpoint(peer_id) else {
             return WakeOutcome::NoEndpoint;
         };
-        if let Ok(mut guard) = self.last_ping.lock() {
-            if let Some(last) = guard.get(peer_id) {
-                if last.elapsed() < WAKE_PING_MIN_INTERVAL {
+        let url = match &endpoint {
+            PushEndpoint::UnifiedPush { url } => url.clone(),
+            // Never woken automatically and never throttled: if
+            // the peer later publishes a UnifiedPush endpoint,
+            // the first ping must go out immediately.
+            PushEndpoint::Fcm { .. } => return WakeOutcome::FcmNeedsCredentials,
+        };
+        if let Ok(guard) = self.last_ping.lock() {
+            if let Some((last, succeeded)) = guard.get(peer_id) {
+                let interval = if *succeeded {
+                    WAKE_PING_MIN_INTERVAL
+                } else {
+                    WAKE_PING_RETRY_INTERVAL
+                };
+                if last.elapsed() < interval {
                     return WakeOutcome::Throttled;
                 }
             }
-            guard.insert(peer_id.to_string(), Instant::now());
         }
-        match &endpoint {
-            PushEndpoint::UnifiedPush { url } => {
-                let Some(ping) = WakePing::encode(local_endpoint_id_hex) else {
-                    return WakeOutcome::Failed(
-                        "our endpoint id is not 64 hex characters".to_string(),
-                    );
-                };
+        let outcome = match WakePing::encode(local_endpoint_id_hex) {
+            Some(ping) => {
                 let sender = UnifiedPushSender::new(self.http.clone());
-                match sender.send_wake_ping(url, &ping).await {
+                match sender.send_wake_ping(&url, &ping).await {
                     Ok(()) => WakeOutcome::Pinged,
                     Err(e) => WakeOutcome::Failed(e.to_string()),
                 }
             }
-            PushEndpoint::Fcm { .. } => WakeOutcome::FcmNeedsCredentials,
+            None => WakeOutcome::Failed("our endpoint id is not 64 hex characters".to_string()),
+        };
+        if let Ok(mut guard) = self.last_ping.lock() {
+            guard.insert(
+                peer_id.to_string(),
+                (Instant::now(), outcome == WakeOutcome::Pinged),
+            );
         }
+        outcome
     }
 
     /// Handle a wake ping received from a distributor: validate
@@ -587,6 +611,47 @@ mod tests {
             WakeOutcome::Throttled
         );
         assert_eq!(*hits.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_wake_ping_retries_sooner_than_successful_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager_in(&dir);
+        let local = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        manager.set_peer_endpoint(
+            "peer-up",
+            PushEndpoint::UnifiedPush {
+                url: "https://ntfy.example.com/topic".to_string(),
+            },
+        );
+        // A success 31 s ago still throttles (5 min interval).
+        manager.last_ping.lock().unwrap().insert(
+            "peer-up".to_string(),
+            (
+                Instant::now().checked_sub(Duration::from_secs(31)).unwrap(),
+                true,
+            ),
+        );
+        assert_eq!(
+            manager.wake_peer("peer-up", local).await,
+            WakeOutcome::Throttled
+        );
+        // A failure 31 s ago does not: the retry is attempted
+        // (and fails here only because nothing listens / no
+        // network in the test sandbox — the point is it is not
+        // throttled). A malformed local id proves the attempt
+        // path without depending on the network.
+        manager.last_ping.lock().unwrap().insert(
+            "peer-up".to_string(),
+            (
+                Instant::now().checked_sub(Duration::from_secs(31)).unwrap(),
+                false,
+            ),
+        );
+        assert!(matches!(
+            manager.wake_peer("peer-up", "not-hex").await,
+            WakeOutcome::Failed(_)
+        ));
     }
 
     #[test]

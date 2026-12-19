@@ -4,7 +4,7 @@ Date: 2026-12-19. Base: `~/workspace/aether-rust` (crates were `yzchat-*` at aud
 start, renamed to `aether-*` by a sibling agent mid-audit; paths below use the
 new names, content unchanged). Scope: `aether-crypto`, `aether-store` in depth;
 envelope/session/group/transfer (`aether-messaging`), DHT/discovery/protocol
-(`aether-p2p`), QR/invite, Android secret storage, Tor, update verification
+(`aether-p2p`), QR/invite, Android secret storage, update verification
 (`aether-app`, manifest). No shared-tree files were edited. Patches below are
 ready to apply but **not applied**; several are wire-breaking and must land
 together with a version bump (see §P0 order).
@@ -270,9 +270,8 @@ subkey `HKDF(db_key, table‖key)` or XChaCha; keyed word index
 values; vacuum/compact + overwrite after rekey/delete (document flash
 limits honestly); paginate lists; 0600 DB + 0700 dir.
 
-### H6. DHT/mDNS/Tor: no Tor at all; IP + push endpoint published by default
+### H6. DHT/mDNS: IP + push endpoint published by default
 `aether-p2p/src/dht.rs`, `discovery.rs`, app defaults (`use_dht=true`)
-There is **no Tor/arti/SOCKS code anywhere** — do not claim Tor protection.
 Default-on DHT publishes direct IPs (unfiltered) and the push endpoint in a
 signed pkarr record under a **stable endpoint id** (derived from store key):
 permanent tracking, online-presence oracle for anyone who knows the id,
@@ -286,8 +285,8 @@ posted to without SSRF filtering.
 Patch: default DHT off or explicit first-run consent (notice exists — make
 it blocking); publish relay-only addresses when a relay is configured;
 rotate endpoint id per identity reset; freshness-check record timestamp;
-https-only relay/push; if Tor is a requirement, it is a new transport
-(arti + onion service), not a toggle — scope it honestly.
+https-only relay/push (push endpoints are now https-or-loopback in
+`aether-push`; relay URLs still need the same treatment).
 
 ### H7. Envelope/session: cross-conversation injection, id overwrite, no dedup/monotonicity
 `session.rs:1105-1220`, `envelope.rs`
@@ -375,14 +374,17 @@ per-peer connection/frame rate limits, bounded pending-handshake map.
   security after initial handshake is X25519-only (harvest-now-decrypt-later
   for long sessions; periodic full re-handshake is the mitigation, enforce
   a max session age/message count, not just `should_rekey` at 100).
-- **M7 Update verification: absent.** No updater, no signed release manifest,
-  no in-app version check in the Rust tree (grep: no tor/onion/socks, no
-  self-update). That is safer than the Kotlin GitHub-APK updater signed with
-  a committed debug key, but if/when added: pinned release signing key
-  (hybrid Ed25519+ML-DSA), signed manifest with monotonic versionCode +
-  APK hash, verify before install intent, no downgrade, https-only,
-  fail-closed. Android signing key must be private/rotated before public
-  distribution; `versionCode=1` forever breaks update ordering.
+- **M7 Update verification: client added, app glue pending.** The delta
+  update client in `aether-push/src/update.rs` checks GitHub Releases,
+  validates the manifest (app id, monotonic versionCode, tag-pinned
+  https URLs), applies `AEDLT001` deltas only on an exact base match,
+  and verifies size + SHA-256 + signing-certificate set against the
+  installed app, fail-closed, before any install intent. The manifest
+  itself is unsigned: trust roots are TLS to GitHub plus the
+  certificate pin (a release attacker still needs the signing key).
+  Remaining: app-layer wiring + install intent, and the Android
+  signing key must be private/rotated before public distribution;
+  `versionCode=1` forever breaks update ordering.
 - **M8 Android**: manifest is good (`allowBackup=false`, `debuggable=false`,
   cleartext off, FileProvider not exported). Gaps: exported UnifiedPush
   receiver/service accept broadcasts from any app (wake/endpoint spoofing —
