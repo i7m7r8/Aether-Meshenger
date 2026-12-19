@@ -216,6 +216,12 @@ pub struct ScoredDocument<'a> {
 /// combining marks (including Indic vowel signs), and
 /// zero-width joiner/non-joiner. Everything else separates.
 pub(crate) fn is_token_char(c: char) -> bool {
+    // Danda/double-danda are sentence punctuation, not word
+    // characters, though they sit inside the Devanagari
+    // block below: `যাই।` must tokenise as `যাই`.
+    if matches!(c, '\u{0964}' | '\u{0965}') {
+        return false;
+    }
     if c.is_alphanumeric() {
         return true;
     }
@@ -239,8 +245,38 @@ pub(crate) fn is_token_char(c: char) -> bool {
 pub fn search_tokens(text: &str) -> Vec<String> {
     text.split(|c: char| !is_token_char(c))
         .filter(|token| !token.is_empty())
-        .map(str::to_lowercase)
+        .map(|token| normalize_search_text(&token.to_lowercase()))
         .collect()
+}
+
+/// Fold canonically-equivalent Bengali spellings to one
+/// form so index and query agree however the text was
+/// typed: precomposed য়/ড়/ঢ় decompose to base+nukta,
+/// and ো/ৌ decompose to ে+া / ে+ৗ. Without this, word and
+/// trigram hashes differ between the two spellings of the
+/// same word and search silently misses.
+#[must_use]
+pub fn normalize_search_text(text: &str) -> String {
+    if !text.chars().any(|c| {
+        matches!(
+            c,
+            '\u{09DC}' | '\u{09DD}' | '\u{09DF}' | '\u{09CB}' | '\u{09CC}'
+        )
+    }) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        match c {
+            '\u{09DC}' => out.push_str("\u{09A1}\u{09BC}"),
+            '\u{09DD}' => out.push_str("\u{09A2}\u{09BC}"),
+            '\u{09DF}' => out.push_str("\u{09AF}\u{09BC}"),
+            '\u{09CB}' => out.push_str("\u{09C7}\u{09BE}"),
+            '\u{09CC}' => out.push_str("\u{09C7}\u{09D7}"),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// Parse search-box text into a [`ParsedQuery`].
@@ -637,12 +673,17 @@ fn score_candidate(
         // Normalised fields are only built for phrase queries;
         // the old code joined every message's tokens on every
         // search, phrase or not.
-        let normalized_title = tokenized.title_tokens.join(" ");
-        let normalized_body = tokenized.body_tokens.join(" ");
+        // Token-adjacency, not substring: `ab cdef` must
+        // not phrase-match `"b cde"`, and indexed candidate
+        // nomination (exact longest-token posting) assumes
+        // every phrase token appears whole.
+        let phrase_in = |tokens: &[String], phrase: &[String]| {
+            !phrase.is_empty() && tokens.windows(phrase.len()).any(|window| window == phrase)
+        };
         for (phrase, needle) in parsed.phrases.iter().zip(&scoring.phrase_needles) {
-            let points = if normalized_title.contains(needle.as_str()) {
+            let points = if phrase_in(&tokenized.title_tokens, phrase) {
                 800
-            } else if normalized_body.contains(needle.as_str()) {
+            } else if phrase_in(&tokenized.body_tokens, phrase) {
                 500
             } else {
                 0
@@ -1604,6 +1645,30 @@ mod tests {
                 .map(|r| r.message.id.as_str())
                 .collect::<Vec<_>>(),
             vec!["m5", "m10"]
+        );
+    }
+
+    #[test]
+    fn danda_bengali_normalization_and_phrase_adjacency() {
+        assert_eq!(search_tokens("আমি স্কুলে যাই।"), vec!["আমি", "স্কুলে", "যাই"]);
+        assert_eq!(
+            search_tokens("হয়েছে"),
+            search_tokens("হ\u{09AF}\u{09BC}েছে")
+        );
+        let doc = |body: &'static str| SearchDocument {
+            id: "1",
+            title: "",
+            body,
+            sent_millis: 0,
+            pinned: false,
+        };
+        assert_eq!(
+            rank_documents("\"b cde\"", &[doc("ab cdef")], 10, 0),
+            [] as [ScoredDocument<'_>; 0]
+        );
+        assert_eq!(
+            rank_documents("\"quarterly report\"", &[doc("quarterly, report")], 10, 0).len(),
+            1
         );
     }
 

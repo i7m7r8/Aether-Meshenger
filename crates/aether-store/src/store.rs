@@ -279,7 +279,10 @@ impl StoreHeader {
 
     fn decode(bytes: &[u8]) -> crate::Result<Self> {
         let prefix_len = 8 + 1 + HEADER_SALT_LEN + 12;
-        if bytes.len() <= prefix_len || &bytes[..8] != HEADER_MAGIC {
+        if bytes.len() != prefix_len + 12 + CANARY_PLAINTEXT.len() + 16
+            || &bytes[..8] != HEADER_MAGIC
+            || !matches!(bytes[8], HEADER_MODE_EXPLICIT | HEADER_MODE_PASSPHRASE)
+        {
             return Err(crate::StoreError::Invalid("corrupt store header".into()));
         }
         let read_u32 =
@@ -335,7 +338,11 @@ fn derive_passphrase_key(
     t: u32,
     p: u32,
 ) -> crate::Result<Zeroizing<[u8; 32]>> {
-    if !(8..=262_144).contains(&m_kib) || !(1..=10).contains(&t) || !(1..=8).contains(&p) {
+    // Floor is the OWASP Argon2id minimum (19 MiB, t=2):
+    // a header claiming weaker parameters is a downgrade
+    // attempt or corruption, never a store this build wrote
+    // (new stores use 64 MiB, t=3).
+    if !(19_456..=131_072).contains(&m_kib) || !(2..=6).contains(&t) || !(1..=4).contains(&p) {
         return Err(crate::StoreError::Invalid(
             "store header KDF parameters out of range".into(),
         ));
@@ -357,11 +364,7 @@ fn derive_passphrase_key(
 /// alphanumeric split shredded স্কুলে into fragments no whole-word
 /// query could ever match (and bloated the index with them).
 fn tokenize(text: &str) -> Vec<String> {
-    let mut words: Vec<String> = text
-        .split(|c: char| !crate::smart_search::is_token_char(c))
-        .filter(|w| !w.is_empty())
-        .map(str::to_lowercase)
-        .collect();
+    let mut words: Vec<String> = crate::smart_search::search_tokens(text);
     words.sort();
     words.dedup();
     words
@@ -457,10 +460,13 @@ fn trigram_hashes(lowercased: &str, subkey: &[u8; 32]) -> Vec<String> {
 
 /// Index keys for the trigrams in a message body.
 fn trigram_index_keys(message: &MessageRecord, subkey: &[u8; 32]) -> Vec<String> {
-    trigram_hashes(&message.body.to_lowercase(), subkey)
-        .into_iter()
-        .map(|hash| format!("{hash}:{}", message.id))
-        .collect()
+    trigram_hashes(
+        &crate::smart_search::normalize_search_text(&message.body.to_lowercase()),
+        subkey,
+    )
+    .into_iter()
+    .map(|hash| format!("{hash}:{}", message.id))
+    .collect()
 }
 
 /// Subkey for the typo index hashes, derived from the
@@ -530,7 +536,7 @@ fn body_contains_needle(body: &str, needle: &str) -> bool {
             .windows(needle.len())
             .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
     } else {
-        body.to_lowercase().contains(needle)
+        crate::smart_search::normalize_search_text(&body.to_lowercase()).contains(needle)
     }
 }
 
@@ -657,12 +663,13 @@ impl Store {
         // The values are encrypted, but index keys (ids,
         // timestamps, conversation structure) are not: keep
         // the file owner-only on Unix instead of inheriting a
-        // world-readable umask default. Best-effort — a
-        // filesystem without Unix modes must not block open.
+        // world-readable umask default. Failure is fatal:
+        // silently opening world-readable would expose index
+        // metadata the encryption is meant to protect.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
         }
         let store = Self {
             db,
@@ -682,7 +689,13 @@ impl Store {
     /// mixes writes under two keys.
     fn verify_or_seal_header(&self, key: &[u8; 32]) -> Result<()> {
         if let Some(header) = self.read_header()? {
-            if header.verify_key(key) {
+            // Canary alone is not enough: a rolled-back old
+            // header would pass it while records are sealed
+            // under a newer key, and writes would then mix
+            // keys. Records must decrypt under this key too.
+            if header.verify_key(key)
+                && (!self.has_any_record()? || self.key_decrypts_a_record(key)?)
+            {
                 return Ok(());
             }
             return Err(crate::StoreError::Invalid(
@@ -779,6 +792,11 @@ impl Store {
     /// Panics if the OS random source is unavailable while
     /// generating the salt for a new or migrated store.
     pub fn open_with_passphrase(path: impl AsRef<Path>, passphrase: &str) -> Result<Self> {
+        if passphrase.is_empty() {
+            return Err(crate::StoreError::Invalid(
+                "passphrase must not be empty".into(),
+            ));
+        }
         // Placeholder key; replaced before the store is returned.
         let store = Self::open_unverified(path, &Zeroizing::new([0u8; 32]))?;
         if let Some(header) = store.read_header()? {
@@ -1103,6 +1121,16 @@ impl Store {
         let mut guard = self.lock_key_write();
         let old_key = Zeroizing::new(*guard);
         if *old_key == **new_key {
+            // Still seal the supplied header: rekeying a
+            // passphrase store to its own derived key must
+            // convert it to explicit-key mode, not silently
+            // keep the passphrase header.
+            let txn = self.db.begin_write()?;
+            {
+                let mut t = txn.open_table(STORE_HEADER)?;
+                t.insert(HEADER_KEY, header.encode().as_slice())?;
+            }
+            txn.commit()?;
             return Ok(());
         }
         // The word, trigram and typo indexes are keyed by
@@ -1249,7 +1277,7 @@ impl Store {
             let mut aad = MESSAGES.name().as_bytes().to_vec();
             aad.push(b':');
             aad.extend_from_slice(id.as_bytes());
-            let json = decrypt(&guard, ciphertext.value(), &aad)?;
+            let json = Zeroizing::new(decrypt(&guard, ciphertext.value(), &aad)?);
             messages.push(serde_json::from_slice(&json)?);
         }
         Ok(messages)
@@ -1800,8 +1828,7 @@ impl Store {
         // is written with, so a concurrent `rekey` cannot slip
         // between the two.
         let guard = self.lock_key();
-        let old = self.get_with_key::<MessageRecord>(MESSAGES, &message.id, &guard)?;
-        let json = serde_json::to_vec(message)?;
+        let json = Zeroizing::new(serde_json::to_vec(message)?);
         let mut aad = MESSAGES.name().as_bytes().to_vec();
         aad.push(b':');
         aad.extend_from_slice(message.id.as_bytes());
@@ -1809,6 +1836,12 @@ impl Store {
         let subkeys = IndexSubkeys::derive(&guard);
         let txn = self.db.begin_write()?;
         {
+            // Read the old record inside the write
+            // transaction: reading it beforehand raced a
+            // concurrent put/delete of the same id and
+            // could remove the wrong index entries or
+            // resurrect a deleted message.
+            let old = Self::existing_record::<MessageRecord>(&txn, MESSAGES, &message.id, &guard)?;
             if let Some(old) = &old {
                 Self::remove_message_indexes(&txn, old, &subkeys)?;
             }
@@ -1844,13 +1877,13 @@ impl Store {
     /// Returns an error if the operation fails.
     pub fn delete_message(&self, id: &str) -> Result<bool> {
         let guard = self.lock_key();
-        let old = self.get_with_key::<MessageRecord>(MESSAGES, id, &guard)?;
-        let Some(old) = old else {
-            return Ok(false);
-        };
         let subkeys = IndexSubkeys::derive(&guard);
         let txn = self.db.begin_write()?;
         {
+            let old = Self::existing_record::<MessageRecord>(&txn, MESSAGES, id, &guard)?;
+            let Some(old) = old else {
+                return Ok(false);
+            };
             Self::remove_message_indexes(&txn, &old, &subkeys)?;
             let mut t = txn.open_table(MESSAGES)?;
             t.remove(id)?;
@@ -1900,7 +1933,7 @@ impl Store {
         offset: usize,
         limit: usize,
     ) -> Result<Vec<MessageRecord>> {
-        let needle = query.trim().to_lowercase();
+        let needle = crate::smart_search::normalize_search_text(&query.trim().to_lowercase());
         if needle.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
@@ -1935,7 +1968,7 @@ impl Store {
             let mut aad = MESSAGES.name().as_bytes().to_vec();
             aad.push(b':');
             aad.extend_from_slice(k.value().as_bytes());
-            let json = decrypt(&guard, ciphertext.value(), &aad)?;
+            let json = Zeroizing::new(decrypt(&guard, ciphertext.value(), &aad)?);
             let message: MessageRecord = serde_json::from_slice(&json)?;
             if body_contains_needle(&message.body, &needle) {
                 messages.push(message);
@@ -2099,11 +2132,27 @@ impl Store {
         if !matches!(status, "queued" | "sent" | "delivered" | "read" | "failed") {
             return Ok(false);
         }
-        let Some(mut record) = self.get_message(id)? else {
+        // Read-modify-write inside one write transaction:
+        // get-then-put raced concurrent edits (overwritten)
+        // and deletes (resurrected). Status is not indexed,
+        // so only the value row is rewritten.
+        let guard = self.lock_key();
+        let txn = self.db.begin_write()?;
+        let Some(mut record) = Self::existing_record::<MessageRecord>(&txn, MESSAGES, id, &guard)?
+        else {
             return Ok(false);
         };
         record.status = status.to_string();
-        self.put_message(&record)?;
+        let json = Zeroizing::new(serde_json::to_vec(&record)?);
+        let mut aad = MESSAGES.name().as_bytes().to_vec();
+        aad.push(b':');
+        aad.extend_from_slice(id.as_bytes());
+        let ciphertext = encrypt(&guard, &json, &aad)?;
+        {
+            let mut t = txn.open_table(MESSAGES)?;
+            t.insert(id, ciphertext.as_slice())?;
+        }
+        txn.commit()?;
         Ok(true)
     }
 
@@ -2213,13 +2262,13 @@ impl Store {
         // entry would keep answering hash lookups for bytes
         // this record no longer holds.
         let guard = self.lock_key();
-        let old = self.get_with_key::<MediaRecord>(MEDIA, &media.id, &guard)?;
         let json = Zeroizing::new(serde_json::to_vec(media)?);
         let mut aad = MEDIA.name().as_bytes().to_vec();
         aad.push(b':');
         aad.extend_from_slice(media.id.as_bytes());
         let ciphertext = encrypt(&guard, &json, &aad)?;
         let txn = self.db.begin_write()?;
+        let old = Self::existing_record::<MediaRecord>(&txn, MEDIA, &media.id, &guard)?;
         {
             let mut t = txn.open_table(MEDIA)?;
             t.insert(media.id.as_str(), ciphertext.as_slice())?;
@@ -2879,8 +2928,8 @@ impl Store {
     /// Returns an error if the operation fails.
     pub fn delete_media(&self, id: &str) -> Result<()> {
         let guard = self.lock_key();
-        let old = self.get_with_key::<MediaRecord>(MEDIA, id, &guard)?;
         let txn = self.db.begin_write()?;
+        let old = Self::existing_record::<MediaRecord>(&txn, MEDIA, id, &guard)?;
         {
             let mut t = txn.open_table(MEDIA)?;
             t.remove(id)?;
@@ -3151,6 +3200,23 @@ impl Store {
                 )));
             }
         }
+        // Validate every row (typed parse + key/identity
+        // match) and reject duplicate keys before opening
+        // the transaction: duplicates would leave index
+        // entries for superseded versions, and unvalidated
+        // rows could commit a store no read can open.
+        for (name, rows) in tables {
+            let mut seen = std::collections::HashSet::new();
+            for (key, value) in rows {
+                if !seen.insert(key.as_str()) {
+                    return Err(crate::StoreError::Invalid(format!(
+                        "duplicate backup row {name}:{key}"
+                    )));
+                }
+                let json = Zeroizing::new(serde_json::to_vec(value)?);
+                validate_backup_row(name, key, &json)?;
+            }
+        }
         let guard = self.lock_key();
         let mut written = 0usize;
         let txn = self.db.begin_write()?;
@@ -3321,8 +3387,17 @@ impl Store {
             subkeys: IndexSubkeys::derive(&guard),
             store_key: Zeroizing::new(*guard),
             written: 0,
+            failed: false,
         };
         produce(&mut writer).map_err(BackupStreamError::Callback)?;
+        if writer.failed {
+            // A producer that ignored a write_row error
+            // must not commit a partial (possibly wiped)
+            // store.
+            return Err(BackupStreamError::Store(crate::StoreError::Invalid(
+                "backup producer ignored a row write error; restore rolled back".into(),
+            )));
+        }
         let written = writer.written;
         txn.commit().map_err(crate::StoreError::from)?;
         // Streaming restore, same rule as
@@ -3331,6 +3406,117 @@ impl Store {
         self.bump_contacts_generation();
         Ok(written)
     }
+}
+
+/// Typed-validate one backup row and check its key against
+/// the record's embedded identity. Every table is parsed
+/// into its record type (`app_state` blobs must at least be
+/// valid JSON): a corrupt-but-decryptable backup must fail
+/// the restore transaction, never commit rows that brick
+/// every later read (a malformed pending-reaction row even
+/// bricks `Store::open`, which parses that table). The key
+/// check matters because indexes are built from embedded
+/// ids while values are stored under the supplied key — a
+/// mismatch restores records no lookup can find. Returns
+/// the parsed message/media record for index rebuilding.
+fn validate_backup_row(
+    table: &str,
+    key: &str,
+    json: &[u8],
+) -> Result<(Option<MessageRecord>, Option<MediaRecord>)> {
+    if key.is_empty() || key.contains('\0') {
+        return Err(crate::StoreError::Invalid(format!(
+            "backup row in {table} has an empty or NUL-containing key"
+        )));
+    }
+    let expected: Option<String> = match table {
+        "contacts" => Some(
+            serde_json::from_slice::<ContactRecord>(json)?
+                .peer_id
+                .clone(),
+        ),
+        "conversations" => Some(serde_json::from_slice::<ConversationRecord>(json)?.id),
+        "groups" => Some(serde_json::from_slice::<GroupRecord>(json)?.id),
+        "settings" => {
+            serde_json::from_slice::<SettingsRecord>(json)?;
+            Some("settings".to_string())
+        }
+        "reactions" => {
+            let r: ReactionRecord = serde_json::from_slice(json)?;
+            Some(format!("{}:{}:{}", r.message_id, r.peer_id, r.emoji))
+        }
+        "pending_reactions" => {
+            let r: PendingReactionRecord = serde_json::from_slice(json)?;
+            // Legacy pre-fan-out key is accepted: open-time
+            // migration re-keys it after restore.
+            if key == Store::legacy_pending_reaction_key(&r.message_id, &r.emoji) {
+                return Ok((None, None));
+            }
+            Some(Store::pending_reaction_key(
+                &r.message_id,
+                &r.peer_id,
+                &r.emoji,
+            ))
+        }
+        "pending_group_deliveries" => {
+            let r: PendingGroupDeliveryRecord = serde_json::from_slice(json)?;
+            Some(Store::pending_group_delivery_key(
+                &r.group_id,
+                &r.message_id,
+                &r.member_id,
+            ))
+        }
+        "scheduled_messages" => Some(
+            serde_json::from_slice::<ScheduledMessageRecord>(json)?
+                .id
+                .clone(),
+        ),
+        "drafts" => Some(
+            serde_json::from_slice::<DraftRecord>(json)?
+                .conversation_id
+                .clone(),
+        ),
+        "sticker_packs" => Some(serde_json::from_slice::<StickerPackRecord>(json)?.pack_id),
+        "polls" => Some(serde_json::from_slice::<PollRecord>(json)?.poll_id.clone()),
+        "emoji_sets" => Some(serde_json::from_slice::<EmojiSetRecord>(json)?.set_id),
+        "app_state" => {
+            serde_json::from_slice::<serde_json::Value>(json)?;
+            None
+        }
+        "messages" => {
+            let message: MessageRecord = serde_json::from_slice(json)?;
+            if message.id != key {
+                return Err(crate::StoreError::Invalid(format!(
+                    "backup message key {key} does not match record id {}",
+                    message.id
+                )));
+            }
+            return Ok((Some(message), None));
+        }
+        "media" => {
+            let media: MediaRecord = serde_json::from_slice(json)?;
+            if media.id != key {
+                return Err(crate::StoreError::Invalid(format!(
+                    "backup media key {key} does not match record id {}",
+                    media.id
+                )));
+            }
+            return Ok((None, Some(media)));
+        }
+        other => {
+            return Err(crate::StoreError::Invalid(format!(
+                "unknown backup table {other}"
+            )));
+        }
+    };
+    if let Some(expected) = expected
+        && expected != key
+    {
+        return Err(crate::StoreError::Invalid(format!(
+            "backup row key {key} in {table} does not match record identity {expected}"
+        )));
+    }
+    Ok((None, None))
 }
 
 /// Failure of a streaming backup row transfer
@@ -3370,6 +3556,10 @@ pub struct BackupRowWriter<'a> {
     /// Derived once for the whole restore, not per message row.
     subkeys: IndexSubkeys,
     written: usize,
+    /// Set by any failed `write_row`; checked before
+    /// commit so an ignored error cannot commit a
+    /// partial restore.
+    failed: bool,
 }
 
 impl BackupRowWriter<'_> {
@@ -3381,23 +3571,21 @@ impl BackupRowWriter<'_> {
     /// Returns an error on an unknown table name, malformed
     /// message JSON, or a write failure.
     pub fn write_row(&mut self, table: &str, key: &str, json: &[u8]) -> Result<()> {
+        let result = self.write_row_inner(table, key, json);
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+
+    fn write_row_inner(&mut self, table: &str, key: &str, json: &[u8]) -> Result<()> {
         let definition = VALUE_TABLES
             .iter()
             .find(|t| t.name() == table)
             .ok_or_else(|| crate::StoreError::Invalid(format!("unknown backup table {table}")))?;
-        // Validate message/media rows before writing
-        // anything, so a malformed row cannot leave a value
-        // without indexes.
-        let message = if table == MESSAGES.name() {
-            Some(serde_json::from_slice::<MessageRecord>(json)?)
-        } else {
-            None
-        };
-        let media = if table == MEDIA.name() {
-            Some(serde_json::from_slice::<MediaRecord>(json)?)
-        } else {
-            None
-        };
+        // Typed-validate every row and its key before
+        // writing anything (see `validate_backup_row`).
+        let (message, media) = validate_backup_row(table, key, json)?;
         // An overwritten record loses its old index entries
         // first (see `Store::existing_record`).
         if message.is_some()
@@ -3625,6 +3813,46 @@ mod tests {
                 .as_deref(),
             Some("peer-blob")
         );
+        assert_eq!(store.list_messages().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn backup_import_rejects_poisoned_rows_and_ignored_errors() {
+        let (_dir, path) = temp_db("backup-poison");
+        let store = Store::open(&path, zeroize::Zeroizing::new([7u8; 32])).unwrap();
+        store
+            .put_message(&message("m1", "c1", "keep me", 10))
+            .unwrap();
+        let snapshot = store.export_all_tables().unwrap();
+        // Malformed non-message row: replace must roll back.
+        let mut bad = snapshot.clone();
+        bad.insert(
+            "contacts".into(),
+            vec![("x".into(), serde_json::json!({"x": 42}))],
+        );
+        assert!(store.import_all_tables(&bad, true).is_err());
+        assert_eq!(store.list_messages().unwrap().len(), 1);
+        // Key/identity mismatch.
+        let mut bad = snapshot.clone();
+        bad.insert(
+            "messages".into(),
+            vec![("other".into(), snapshot["messages"][0].1.clone())],
+        );
+        assert!(store.import_all_tables(&bad, true).is_err());
+        assert_eq!(store.list_messages().unwrap().len(), 1);
+        // Duplicate keys.
+        let mut bad = snapshot.clone();
+        let row = snapshot["messages"][0].clone();
+        bad.insert("messages".into(), vec![row.clone(), row]);
+        assert!(store.import_all_tables(&bad, true).is_err());
+        assert_eq!(store.list_messages().unwrap().len(), 1);
+        // Producer ignoring a write_row error cannot commit
+        // a wiped store.
+        let result = store.import_backup_rows(true, |writer| -> std::result::Result<(), String> {
+            let _ = writer.write_row("contacts", "x", b"{\"x\":42}");
+            Ok(())
+        });
+        assert!(result.is_err());
         assert_eq!(store.list_messages().unwrap().len(), 1);
     }
 
