@@ -15,7 +15,10 @@
 //! before encryption. GPX export is the one explicit way a
 //! trail becomes a plaintext file: private defaults (area
 //! snap, no times, trimmed ends), a generic file name, and
-//! no identifiers/geofences/accuracy in the file.
+//! no identifiers/geofences/accuracy in the file. GPX
+//! import is the mirror: a picked file is parsed locally
+//! (bounded, entity-refusing), saved encrypted into the
+//! open chat's saved trails, and never uploaded.
 //!
 //! This module owns the EN/BN text, the arrival-alert panel
 //! wiring, the alert notification, and the periodic GPS update
@@ -29,8 +32,8 @@ use std::time::Duration;
 use aether_messaging::location::{LiveLocationShare, LocationSource};
 use aether_messaging::location_trail::{
     Geofence, GeofenceAlert, GeofenceSide, GeofenceTrigger, GpxExportError, GpxExportOptions,
-    LocationTrail, SharePrecision, TrailMapProjection, TrailPoint, compass_label,
-    trail_map_projection, write_gpx,
+    GpxImport, GpxImportError, LocationTrail, SharePrecision, TrailMapProjection, TrailPoint,
+    compass_label, read_gpx, trail_map_projection, write_gpx,
 };
 use serde::{Deserialize, Serialize};
 use slint::{
@@ -324,6 +327,15 @@ pub(crate) struct SavedTrail {
     pub share_expires_millis: u64,
     /// Last snapshot time, unix millis.
     pub updated_millis: u64,
+    /// Whether this trail came from a GPX file the user
+    /// explicitly imported (not a live share). Defaults
+    /// false for books written before import existed.
+    #[serde(default)]
+    pub imported: bool,
+    /// Sanitised name from the GPX file, local display
+    /// only. Never sent anywhere.
+    #[serde(default)]
+    pub imported_name: Option<String>,
 }
 
 impl SavedTrail {
@@ -373,6 +385,21 @@ impl TrailBook {
             *existing = trail;
             return true;
         }
+        self.trails.push(trail);
+        true
+    }
+
+    /// Save a trail the user explicitly imported from a
+    /// GPX file. Importing is itself the opt-in to keep
+    /// it, so this turns trail saving on (the panel note
+    /// and the import status both say so, and turning
+    /// saving off afterwards deletes it like every saved
+    /// trail). Returns `false` for an invalid/empty trail.
+    pub(crate) fn add_imported(&mut self, trail: SavedTrail) -> bool {
+        if trail.points.is_empty() || trail.to_trail().is_none() {
+            return false;
+        }
+        self.enabled = true;
         self.trails.push(trail);
         true
     }
@@ -475,6 +502,8 @@ pub(crate) fn persist_trail(state: &AppState, share: &LiveLocationShare) {
             received: trail.received(),
             share_expires_millis: share.expires_at_millis,
             updated_millis: now_millis(),
+            imported: false,
+            imported_name: None,
         }
     };
     if book.upsert(snapshot) {
@@ -537,18 +566,37 @@ pub(crate) fn refresh_saved_trail_items(app: &AppWindow, state: &AppState) {
             };
             let detail = if bn {
                 format!(
-                    "{}টি পয়েন্ট · {distance} · এনক্রিপ্ট করে সংরক্ষিত",
-                    trail.points.len()
+                    "{}টি পয়েন্ট · {distance} · {}{}",
+                    trail.points.len(),
+                    if trail.imported {
+                        "GPX থেকে আনা · "
+                    } else {
+                        ""
+                    },
+                    "এনক্রিপ্ট করে সংরক্ষিত"
                 )
             } else {
                 format!(
-                    "{} points · {distance} · saved encrypted",
-                    trail.points.len()
+                    "{} points · {distance} · {}saved encrypted",
+                    trail.points.len(),
+                    if trail.imported {
+                        "imported GPX · "
+                    } else {
+                        ""
+                    }
                 )
             };
             items.push(SavedTrailItem {
                 id: SharedString::from(trail.share_id.to_string()),
-                label: SharedString::from(if trail.is_mine {
+                label: SharedString::from(if trail.imported {
+                    trail.imported_name.clone().unwrap_or_else(|| {
+                        if bn {
+                            "আনা GPX ট্রেইল".to_string()
+                        } else {
+                            "Imported GPX trail".to_string()
+                        }
+                    })
+                } else if trail.is_mine {
                     if bn {
                         "আমার শেয়ার".to_string()
                     } else {
@@ -1080,6 +1128,130 @@ pub(crate) fn refresh_geofence_items(app: &AppWindow, state: &AppState) {
         }
     }
     app.set_geofence_items(ModelRc::new(VecModel::from(items)));
+}
+
+/// Build the saved-trail row for an imported GPX trail in
+/// the open chat. The share id is a fresh local id (the
+/// file's identifiers, if any, are never adopted), the
+/// peer is ourselves, and it never expires or reattaches
+/// to a live share.
+pub(crate) fn saved_imported_trail(
+    conversation_id: Uuid,
+    local_peer_id: &str,
+    import: &GpxImport,
+    now: u64,
+) -> SavedTrail {
+    SavedTrail {
+        share_id: Uuid::now_v7(),
+        conversation_id,
+        peer_id: local_peer_id.to_string(),
+        is_mine: true,
+        points: import
+            .trail
+            .points()
+            .iter()
+            .map(SavedTrailPoint::from_point)
+            .collect(),
+        total_distance_m: import.trail.distance_m(),
+        received: import.trail.received(),
+        share_expires_millis: 0,
+        updated_millis: now,
+        imported: true,
+        imported_name: import.name.clone(),
+    }
+}
+
+/// Honest EN/BN status for a finished GPX import: counts,
+/// distance, segments, skipped points, whether times came
+/// from the file, and that it is saved encrypted with
+/// trail saving now on. Never coordinates.
+pub(crate) fn gpx_import_status(import: &GpxImport, bn: bool) -> String {
+    let stats = &import.stats;
+    let distance = import.trail.distance_m();
+    let distance_text = if distance < 1_000.0 {
+        format!("{distance:.0} m")
+    } else {
+        format!("{:.1} km", distance / 1_000.0)
+    };
+    let name = import.name.as_deref().unwrap_or("");
+    if bn {
+        let mut text = format!(
+            "GPX আনা হয়েছে{}: {}টি পয়েন্ট · {distance_text} · {}টি অংশ",
+            if name.is_empty() {
+                String::new()
+            } else {
+                format!(" “{name}”")
+            },
+            stats.points_read,
+            stats.segments
+        );
+        if stats.points_skipped > 0 {
+            text.push_str(&format!(" · {}টি অবৈধ পয়েন্ট বাদ", stats.points_skipped));
+        }
+        text.push_str(if stats.has_timestamps {
+            " · ফাইলের সময়সহ"
+        } else {
+            " · ফাইলে সময় ছিল না"
+        });
+        text.push_str(
+            "। এই চ্যাটে এনক্রিপ্ট করে সংরক্ষিত; ট্রেইল সংরক্ষণ এখন চালু (বন্ধ করলে সব সংরক্ষিত ট্রেইল মুছে যাবে)। কিছুই আপলোড হয়নি।",
+        );
+        text
+    } else {
+        let mut text = format!(
+            "GPX imported{}: {} points · {distance_text} · {} segment(s)",
+            if name.is_empty() {
+                String::new()
+            } else {
+                format!(" “{name}”")
+            },
+            stats.points_read,
+            stats.segments
+        );
+        if stats.points_skipped > 0 {
+            text.push_str(&format!(
+                " · {} invalid point(s) skipped",
+                stats.points_skipped
+            ));
+        }
+        text.push_str(if stats.has_timestamps {
+            " · with the file's times"
+        } else {
+            " · the file had no times"
+        });
+        text.push_str(
+            ". Saved encrypted in this chat; trail saving is now on (turning it off deletes every saved trail). Nothing was uploaded.",
+        );
+        text
+    }
+}
+
+/// Honest EN/BN status for a refused GPX import.
+pub(crate) fn gpx_import_error_text(error: &GpxImportError, bn: bool) -> String {
+    match (error, bn) {
+        (GpxImportError::NotGpx, false) => {
+            "That file is not a GPX document — nothing was imported.".to_string()
+        }
+        (GpxImportError::NotGpx, true) => "এই ফাইলটি GPX নয় — কিছু আনা হয়নি।".to_string(),
+        (GpxImportError::UnsafeXml, false) => {
+            "That GPX file declares XML entities and was refused for safety — nothing was imported."
+                .to_string()
+        }
+        (GpxImportError::UnsafeXml, true) => {
+            "এই GPX ফাইলে XML entity আছে, নিরাপত্তার জন্য বাতিল — কিছু আনা হয়নি।".to_string()
+        }
+        (GpxImportError::Empty, false) => {
+            "That GPX file has no usable track, route, or waypoint points — nothing was imported."
+                .to_string()
+        }
+        (GpxImportError::Empty, true) => {
+            "এই GPX ফাইলে ব্যবহারযোগ্য ট্র্যাক/রুট/ওয়েপয়েন্ট নেই — কিছু আনা হয়নি।".to_string()
+        }
+        (GpxImportError::Io(_), false) => {
+            "The GPX file could not be read — nothing was imported.".to_string()
+        }
+        (GpxImportError::Io(_), true) => "GPX ফাইলটি পড়া যায়নি — কিছু আনা হয়নি।".to_string(),
+    }
 }
 
 /// Parse the GPX panel choices honestly: unknown precision
@@ -1639,6 +1811,91 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
         crate::refresh_messages(&app, &state_clone);
     });
 
+    // Import a GPX trail from a picked file into this
+    // chat's saved trails. The picker blocks while the
+    // user chooses and parsing streams the file, so both
+    // run on a worker thread; cancelling changes nothing.
+    // The file is only read on this device — never
+    // uploaded, never sent to the chat — and the imported
+    // trail is saved encrypted (importing turns trail
+    // saving on; the panel note and status say so).
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_import_trail_gpx(move || {
+        let Some(app) = weak.upgrade() else {
+            return;
+        };
+        let bn = is_bn(&state_clone);
+        let Some(conversation_id) = open_conversation_id(&state_clone) else {
+            app.set_location_status(SharedString::from(if bn {
+                "আগে একটি চ্যাট খুলুন — আনা GPX ট্রেইল সেই চ্যাটে সংরক্ষিত হবে।"
+            } else {
+                "Open a chat first — the imported GPX trail is saved in that chat."
+            }));
+            return;
+        };
+        let weak_for_done = weak.clone();
+        let state_for_done = state_clone.clone();
+        std::thread::spawn(move || {
+            let result = (|| -> Result<Option<GpxImport>, String> {
+                let local = crate::pick_gpx_file().map_err(|e| {
+                    warn!("GPX picker failed: {e}");
+                    if bn {
+                        "ফাইল বাছাই করা যায়নি — কিছু আনা হয়নি।".to_string()
+                    } else {
+                        "Could not open the file picker — nothing was imported.".to_string()
+                    }
+                })?;
+                let Some(local) = local else {
+                    return Ok(None); // cancelled: silent
+                };
+                // `local` stays alive until the read is
+                // done; on Android that is when the staged
+                // temp copy is deleted. Streaming parse:
+                // the file never becomes one giant string,
+                // however many points it holds.
+                let file = std::fs::File::open(local.path())
+                    .map_err(|e| gpx_import_error_text(&GpxImportError::Io(e), bn))?;
+                let mut reader = std::io::BufReader::new(file);
+                read_gpx(&mut reader, now_millis())
+                    .map(Some)
+                    .map_err(|e| gpx_import_error_text(&e, bn))
+            })();
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(app) = weak_for_done.upgrade() else {
+                    return;
+                };
+                match result {
+                    Ok(None) => {}
+                    Ok(Some(import)) => {
+                        let saved = saved_imported_trail(
+                            conversation_id,
+                            &state_for_done.local_peer_id,
+                            &import,
+                            now_millis(),
+                        );
+                        let mut book = load_trail_book(&state_for_done);
+                        let persisted =
+                            book.add_imported(saved) && save_trail_book(&state_for_done, &book);
+                        app.set_location_status(SharedString::from(if persisted {
+                            gpx_import_status(&import, bn)
+                        } else if bn {
+                            "GPX পড়া হয়েছে কিন্তু এনক্রিপ্ট করে সংরক্ষণ করা যায়নি — আবার চেষ্টা করুন।"
+                                .to_string()
+                        } else {
+                            "The GPX was read but could not be saved encrypted — please try again."
+                                .to_string()
+                        }));
+                        crate::refresh_messages(&app, &state_for_done);
+                    }
+                    Err(message) => {
+                        app.set_location_status(SharedString::from(message));
+                    }
+                }
+            });
+        });
+    });
+
     // Explicit GPX export of a live or saved trail, under
     // the panel's privacy choices. The trail must belong
     // to the open chat; identifiers/geofences never enter
@@ -1985,6 +2242,8 @@ mod tests {
             received: 2,
             share_expires_millis: 999_999,
             updated_millis: 10,
+            imported: false,
+            imported_name: None,
         };
         let point = |lat: f64, at: u64| SavedTrailPoint {
             lat,
@@ -2046,5 +2305,40 @@ mod tests {
         assert!(parse_gpx_options(9, false, 250, false).is_err());
         assert!(parse_gpx_options(1, false, 500, true).is_err());
         assert_eq!(GPX_FILE_NAME, "aether-location-trail.gpx");
+    }
+
+    #[test]
+    fn gpx_import_saves_encrypted_row_and_status_en_bn() {
+        use aether_messaging::location_trail::gpx_to_trail;
+        let gpx = r#"<gpx version="1.1"><trk><name>Walk</name><trkseg>
+            <trkpt lat="23.8103" lon="90.4125"><time>2026-12-19T00:00:00Z</time></trkpt>
+            <trkpt lat="23.8203" lon="90.4125"><time>2026-12-19T00:02:00Z</time></trkpt>
+            </trkseg></trk></gpx>"#;
+        let import = gpx_to_trail(gpx, 999).unwrap();
+        let conv = Uuid::now_v7();
+        let saved = saved_imported_trail(conv, "me", &import, 1_000);
+        assert!(saved.imported);
+        assert_eq!(saved.imported_name.as_deref(), Some("Walk"));
+        assert_eq!(saved.conversation_id, conv);
+        assert!(saved.to_trail().is_some());
+        // Importing is the opt-in: saving turns on, and
+        // turning it off deletes the import like any
+        // saved trail.
+        let mut book = TrailBook::default();
+        assert!(!book.enabled);
+        assert!(book.add_imported(saved));
+        assert!(book.enabled);
+        assert_eq!(book.trails.len(), 1);
+        assert_eq!(book.disable_and_clear(), 1);
+        // Status: counts/distance/name, EN and BN, no coords.
+        let en = gpx_import_status(&import, false);
+        assert!(en.contains("2 points"), "{en}");
+        assert!(en.contains("Walk"), "{en}");
+        assert!(en.contains("Nothing was uploaded"), "{en}");
+        assert!(!en.contains("23.81"), "{en}");
+        let bn = gpx_import_status(&import, true);
+        assert!(bn.contains("GPX আনা হয়েছে"), "{bn}");
+        assert!(gpx_import_error_text(&GpxImportError::UnsafeXml, false).contains("refused"));
+        assert!(gpx_import_error_text(&GpxImportError::NotGpx, true).contains("GPX নয়"));
     }
 }

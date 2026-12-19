@@ -145,6 +145,10 @@ mod call_coach_app;
 /// local-facts pre-flight (route/session/presence/permissions/
 /// relay policy) before capture or WebRTC setup starts.
 mod call_readiness_app;
+/// Honest call security status line (`src/call_security_app.rs`):
+/// pending / verified / unverified / group SFrame claims,
+/// never an unconditional E2E label.
+mod call_security_app;
 /// Hybrid-signed call signalling wiring
 /// (`src/call_signaling_app.rs`): Ed25519 + ML-DSA detached
 /// signature required on every offer / answer / ICE / hangup.
@@ -166,6 +170,21 @@ mod cover_traffic_app;
 /// learned per-peer route health + adaptive retry gate for
 /// queued flushes, persisted in the encrypted store.
 mod delivery_planner_app;
+/// DHT mailbox wiring (`src/dht_mailbox_app.rs`): instant
+/// send via public-DHT BEP 44 deposits, fetched when the
+/// recipient next comes online; storage keeper tick keeps
+/// copies seeded until ack/expiry. No server, no custody.
+mod dht_mailbox_app;
+/// DHT storage health surface (`src/dht_storage_health_app.rs`):
+/// constellation replication line + keeper due-action ranking.
+mod dht_storage_health_app;
+/// Full emoji catalog (`src/emoji_catalog.rs`, generated from
+/// Unicode `emoji-test.txt` by `tools/build_emoji_catalog.py`).
+mod emoji_catalog;
+/// Full emoji sheet (`src/emoji_sheet_app.rs`): Signal-style
+/// categories/search/recents/skin-tone sheet shared by the
+/// composer and reactions.
+mod emoji_sheet_app;
 mod ephemeral_room_app;
 /// Equivocation proof import / verify (`src/equivocation_import_app.rs`):
 /// paste a proof bundle in Settings; three-way trust verdict
@@ -214,6 +233,15 @@ mod message_flood_app;
 /// delivery-path timeline for one message — recorded events
 /// only, no invented times or routes.
 mod message_journey_app;
+/// Message multi-select (`src/message_select_app.rs`):
+/// Signal select mode — copy / forward / delete several
+/// messages together, bound to the open conversation.
+mod message_select_app;
+/// Honest messaging security status line
+/// (`src/messaging_security_app.rs`): verified / unverified /
+/// no-safety-number / group-key member-verification claims,
+/// never an unconditional E2E label.
+mod messaging_security_app;
 /// Notification profiles + mute durations
 /// (`src/notification_profiles_app.rs`): Signal profiles
 /// (manual/scheduled, allowed exceptions) and per-chat mute
@@ -270,6 +298,8 @@ mod route_hops_app;
 /// hop-by-hop relay through overlapping circles, ack/cancel.
 mod sos_app;
 mod stories_app;
+/// Story DHT mailbox wiring (`src/story_dht_app.rs`).
+mod story_dht_app;
 /// Story DHT health UI (`src/story_dht_health_app.rs`):
 /// measured story-deposit state from the encrypted outbox,
 /// shown in the constellation overlay.
@@ -1214,11 +1244,18 @@ pub struct ExtraSettings {
     /// Signal-style incognito keyboard: ask the Android
     /// keyboard not to learn from typed text
     /// (`IME_FLAG_NO_PERSONALIZED_LEARNING`, see
-    /// `org.aether.IncognitoInputView`). Off by default, like
-    /// Signal; Android-only, desktop ignores it. Keyboards
-    /// that ignore the flag keep learning — the Settings
-    /// note says so.
-    #[serde(default)]
+    /// `org.aether.IncognitoInputView`). On by default
+    /// (privacy default, like metadata stripping — Signal
+    /// defaults it off, but a keyboard that has learned the
+    /// user's words, names and passphrase fragments is a
+    /// leak the user cannot undo); Android-only, desktop
+    /// ignores it. Keyboards that ignore the flag keep
+    /// learning — the Settings note says so. The unlock
+    /// passphrase is typed incognito regardless of this
+    /// toggle: the setting lives in the encrypted store,
+    /// so it cannot be read before the passphrase is
+    /// entered (see `wire_unlock_flow`).
+    #[serde(default = "default_incognito_keyboard")]
     pub incognito_keyboard: bool,
     /// Signal-style "Keep chats archived": when on, a new
     /// message does NOT un-archive its conversation — the
@@ -1302,6 +1339,10 @@ fn default_story_privacy() -> String {
 }
 
 fn default_strip_media_metadata() -> bool {
+    true
+}
+
+fn default_incognito_keyboard() -> bool {
     true
 }
 
@@ -1631,6 +1672,7 @@ fn localise_ui_text(message: &str) -> String {
         "Restore cancelled." => Some("ফিরিয়ে আনা বাতিল হয়েছে।"),
         "Backup verified." => Some("ব্যাকআপ যাচাই হয়েছে।"),
         "Invite copied to clipboard." => Some("Invite ক্লিপবোর্ডে কপি হয়েছে।"),
+        "Message copied to clipboard." => Some("বার্তা ক্লিপবোর্ডে কপি হয়েছে।"),
         "This one-time room invite has expired. Ask for a fresh QR code." => {
             Some("এই একবারের রুম invite-এর মেয়াদ শেষ। নতুন QR কোড চান।")
         }
@@ -2471,7 +2513,7 @@ fn default_use_dht() -> bool {
 /// predate DHT-by-default, until they dismiss it. It states the
 /// public-record trade-off in plain language and names the way
 /// out (turn DHT off in Settings).
-pub const DHT_NOTICE_TEXT: &str = "DHT discovery is now on by default: this device publishes its direct IP address in a public signed record on the BitTorrent mainline DHT, so anyone who knows your endpoint ID can find you — and you can find others worldwide with no server. No messages, accounts, or call content are ever stored there; only your address. Turn DHT off below if you would rather stay findable only by invite or on your LAN.";
+pub const DHT_NOTICE_TEXT: &str = "DHT discovery is now on by default: this device publishes its direct IP addresses (including LAN addresses) and its push wake endpoint in a public signed record on the BitTorrent mainline DHT, refreshed about every 15 minutes, so anyone who knows your endpoint ID can find you — and you can find others worldwide with no server. In DHT mode the app also asks public STUN servers (Google and Cloudflare) for this device's public address at launch; they learn that address and nothing else. No message or call content is ever stored on the DHT. Turn DHT off below if you would rather stay findable only by invite or on your LAN.";
 
 impl Default for ExtraSettings {
     fn default() -> Self {
@@ -2497,7 +2539,7 @@ impl Default for ExtraSettings {
             app_lock_timeout_secs: default_app_lock_timeout_secs(),
             app_lock_biometric: default_app_lock_biometric(),
             screenshot_block: false,
-            incognito_keyboard: false,
+            incognito_keyboard: default_incognito_keyboard(),
             keep_chats_archived: false,
             strip_media_metadata: true,
             rename_attachments: true,
@@ -3304,6 +3346,16 @@ struct FileHeader {
     /// conversation timer was on at send time.
     #[serde(default)]
     expires_at_millis: Option<u64>,
+    /// Reply target, when known (DHT mailbox media header
+    /// carries it; live chunk headers leave it unset).
+    #[serde(default)]
+    reply_to: Option<String>,
+    /// Forward source JSON, when forwarded.
+    #[serde(default)]
+    forwarded_from: Option<String>,
+    /// Sender sent time, Unix millis (0 = arrival time).
+    #[serde(default)]
+    sent_millis: u64,
 }
 
 /// Messages loaded per history page. Opening a conversation
@@ -3597,6 +3649,14 @@ pub struct AppState {
     /// Forward and has not chosen a chat yet. Set by the Forward
     /// action, cleared once the forward is sent or cancelled.
     forwarding_message_id: Mutex<Option<String>>,
+    /// Message ids awaiting a forward target when several
+    /// were picked in multi-select; empty for a single
+    /// forward (which uses `forwarding_message_id` alone).
+    /// Cleared once the forward is sent or cancelled.
+    forwarding_message_ids: Mutex<Vec<String>>,
+    /// Live multi-selection (Signal select mode), bound to
+    /// one conversation; see `message_select_app`.
+    message_selection: Mutex<message_select_app::MessageSelection>,
     /// Last time the composer draft was saved (millis), so typing
     /// saves at most once per 500 ms.
     last_draft_save_millis: Mutex<u64>,
@@ -6457,6 +6517,31 @@ fn is_blocked(state: &AppState, peer_id: &str) -> bool {
         .is_some_and(|contact| contact.blocked)
 }
 
+/// Whether a peer may ring this device with a 1:1 call:
+/// accepted in the contact book, or a legacy non-blocked
+/// contact row with no book entry (added before the
+/// request/accept flow) — the same rule presence and
+/// stories already apply. A pending or declined requester
+/// has a session (the request itself needs one) but has
+/// not been accepted, so their offer must not take over
+/// the screen, ring, or learn from a busy-decline that
+/// this device is online. Fails closed on a poisoned lock.
+fn peer_may_call(state: &AppState, peer_id: &str) -> bool {
+    match state.contact_book.lock() {
+        Ok(book) => match book.state(peer_id) {
+            Some(aether_messaging::contact::ContactState::Accepted) => true,
+            Some(_) => false,
+            None => state
+                .store
+                .get_contact(peer_id)
+                .ok()
+                .flatten()
+                .is_some_and(|contact| !contact.blocked),
+        },
+        Err(_) => false,
+    }
+}
+
 /// Rename a contact (display name) and the title of its direct
 /// conversation, so the chat list follows the new name.
 ///
@@ -7104,6 +7189,7 @@ fn refresh_node_pill(app: &AppWindow, state: &AppState) {
             tr(state, "Offline — local only", "অফলাইন — শুধু লোকাল").to_string(),
         )
     };
+    dht_storage_health_app::refresh(app, state);
     app.set_node_state(SharedString::from(node_state));
     app.set_node_label(SharedString::from(localise_ui(label)));
     app.set_constellation_summary(SharedString::from(constellation_app::summary(
@@ -7719,6 +7805,20 @@ fn refresh_contacts(app: &AppWindow, state: &AppState) {
     }
 }
 
+/// Push the honest messaging security line (code + localised
+/// text from `messaging_security_app`) to the chat header.
+/// Every header branch calls this so the claim can never go
+/// stale or survive its conversation.
+fn set_messaging_security(
+    app: &AppWindow,
+    state: &AppState,
+    kind: messaging_security_app::MessagingSecurityKind,
+) {
+    let (code, text) = messaging_security_app::messaging_security_status(is_bn(state), kind);
+    app.set_current_chat_security_code(SharedString::from(code));
+    app.set_current_chat_security_text(SharedString::from(text));
+}
+
 /// Refresh the conversation header strip (the identity / safety
 /// strip that travels with the conversation): kind, member list
 /// for groups, safety / verification for 1:1 chats, and the
@@ -7733,6 +7833,11 @@ fn refresh_conversation_header(app: &AppWindow, state: &AppState, conversation_i
         app.set_current_chat_verified(false);
         app.set_current_chat_path(SharedString::from(localise_ui("")));
         app.set_current_chat_initial(SharedString::from(""));
+        set_messaging_security(
+            app,
+            state,
+            messaging_security_app::MessagingSecurityKind::None,
+        );
         return;
     };
     app.set_current_chat_kind(SharedString::from(record.kind.clone()));
@@ -7759,29 +7864,73 @@ fn refresh_conversation_header(app: &AppWindow, state: &AppState, conversation_i
             &peer_id
         }));
     }
-    if record.kind == "group" {
+    if record.is_saved_messages {
+        app.set_current_chat_members_text(SharedString::from(localise_ui(String::new())));
+        app.set_current_chat_safety(SharedString::from(localise_ui(String::new())));
+        app.set_current_chat_verified(false);
+        set_messaging_security(
+            app,
+            state,
+            messaging_security_app::MessagingSecurityKind::Saved,
+        );
+    } else if record.kind == "group" || record.kind == "channel" {
         let members: Vec<String> = record
             .members
             .iter()
             .map(|member| display_name_for(state, member))
             .collect();
-        app.set_current_chat_members_text(SharedString::from(localise_ui(format!(
-            "{} member{}: {}",
-            members.len(),
-            if members.len() == 1 { "" } else { "s" },
-            members.join(", ")
-        ))));
+        if record.kind == "group" {
+            app.set_current_chat_members_text(SharedString::from(localise_ui(format!(
+                "{} member{}: {}",
+                members.len(),
+                if members.len() == 1 { "" } else { "s" },
+                members.join(", ")
+            ))));
+        } else {
+            app.set_current_chat_members_text(SharedString::from(localise_ui(String::new())));
+        }
         app.set_current_chat_safety(SharedString::from(localise_ui(
             "Group key shared with members — messages are encrypted under the group key.",
         )));
         app.set_current_chat_verified(false);
+        let others: Vec<&String> = record
+            .members
+            .iter()
+            .filter(|member| *member != &state.local_peer_id)
+            .collect();
+        let verified = others
+            .iter()
+            .filter(|member| {
+                state
+                    .store
+                    .get_contact(member)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|contact| contact.verified)
+            })
+            .count();
+        set_messaging_security(
+            app,
+            state,
+            if record.kind == "channel" {
+                messaging_security_app::MessagingSecurityKind::Channel {
+                    other_members: others.len(),
+                    verified,
+                }
+            } else {
+                messaging_security_app::MessagingSecurityKind::Group {
+                    other_members: others.len(),
+                    verified,
+                }
+            },
+        );
     } else {
         let peer = record
             .members
             .iter()
             .find(|member| *member != &state.local_peer_id)
             .cloned();
-        let (safety, verified) = match &peer {
+        let (safety, verified, safety_available) = match &peer {
             Some(peer_id) => match state.store.get_contact(peer_id).ok().flatten() {
                 Some(contact) => (
                     match &contact.safety_number {
@@ -7792,17 +7941,32 @@ fn refresh_conversation_header(app: &AppWindow, state: &AppState, conversation_i
                         None => "No safety number yet — no fingerprint exchanged".to_string(),
                     },
                     contact.verified,
+                    contact.safety_number.is_some()
+                        || state.expected_fingerprint(peer_id).is_some(),
                 ),
                 None => (
                     "No safety number yet — no fingerprint exchanged".to_string(),
                     false,
+                    state.expected_fingerprint(peer_id).is_some(),
                 ),
             },
-            None => (String::new(), false),
+            None => (String::new(), false, false),
         };
         app.set_current_chat_members_text(SharedString::from(localise_ui(String::new())));
         app.set_current_chat_safety(SharedString::from(localise_ui(safety)));
         app.set_current_chat_verified(verified);
+        set_messaging_security(
+            app,
+            state,
+            if peer.is_some() {
+                messaging_security_app::MessagingSecurityKind::Direct {
+                    verified,
+                    safety_available,
+                }
+            } else {
+                messaging_security_app::MessagingSecurityKind::None
+            },
+        );
     }
     let path = match &record
         .members
@@ -8104,6 +8268,8 @@ fn poll_items_for(
 fn message_item_for(
     state: &AppState,
     record: &MessageRecord,
+    pinned_ids: &HashSet<String>,
+    selected_ids: &HashSet<String>,
     undelivered_reactions: &HashSet<String>,
     playing_id: Option<&str>,
     video_note_playing_id: Option<&str>,
@@ -8190,6 +8356,8 @@ fn message_item_for(
         video_note_has_image,
         video_note_progress,
         seen_label: SharedString::from(""),
+        pinned: pinned_ids.contains(&record.id),
+        selected: selected_ids.contains(&record.id),
         retry_label: SharedString::from(""),
     }
 }
@@ -8263,6 +8431,12 @@ fn refresh_messages_inner(app: &AppWindow, state: &AppState, cascade: bool) {
         app.set_current_chat_verified(false);
         app.set_current_chat_path(SharedString::from(localise_ui("")));
         app.set_current_chat_initial(SharedString::from(""));
+        set_messaging_security(
+            app,
+            state,
+            messaging_security_app::MessagingSecurityKind::None,
+        );
+        message_select_app::sync_ui(app, state, None);
         return;
     };
     refresh_conversation_header(app, state, conversation_id);
@@ -8294,6 +8468,17 @@ fn refresh_messages_inner(app: &AppWindow, state: &AppState, cascade: bool) {
     // marked in the list, so the user sees the peer has not got
     // them yet instead of assuming they did.
     let undelivered_reactions = undelivered_reaction_message_ids(state);
+    // Pinned set once per refresh (not per row): the action
+    // sheet's Pin/Unpin label reads it off the item.
+    let pinned_ids: HashSet<String> =
+        aether_messaging::pins::pinned_ids(&state.store, conversation_id)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+    // Multi-select marks + bar state, once per refresh; a
+    // selection bound to another conversation clears here.
+    let selected_ids = message_select_app::selected_set(state, conversation_id);
+    message_select_app::sync_ui(app, state, Some(conversation_id));
     let playing_id = state
         .voice_playing
         .lock()
@@ -8314,6 +8499,8 @@ fn refresh_messages_inner(app: &AppWindow, state: &AppState, cascade: bool) {
             message_item_for(
                 state,
                 &record,
+                &pinned_ids,
+                &selected_ids,
                 &undelivered_reactions,
                 playing_id.as_deref(),
                 video_note_playing_id.as_deref(),
@@ -8811,6 +8998,33 @@ fn call_audio_problem(state: &AppState, call: &CallSession) -> Option<String> {
     }
 }
 
+/// Set the call-screen security line from live facts
+/// (see `call_security_app`): code drives the icon, text
+/// is one-language EN/BN. Called on every `sync_call_ui`
+/// branch so the claim can never go stale or survive the
+/// call it described.
+fn set_call_security(
+    app: &AppWindow,
+    state: &AppState,
+    phase: call_security_app::CallSecurityPhase,
+    kind: call_security_app::CallSecurityKind,
+) {
+    let (code, text) = call_security_app::call_security_status(is_bn(state), phase, kind);
+    app.set_call_security_code(SharedString::from(code));
+    app.set_call_security_text(SharedString::from(text));
+}
+
+/// Stored safety-number comparison flag for a peer.
+fn peer_safety_verified(state: &AppState, peer_id: &str) -> bool {
+    !peer_id.is_empty()
+        && state
+            .store
+            .get_contact(peer_id)
+            .ok()
+            .flatten()
+            .is_some_and(|contact| contact.verified)
+}
+
 fn sync_call_ui(app: &AppWindow, state: &AppState) {
     // A finished call may have landed in history (missed
     // badge / Calls tab list) since the last sync.
@@ -8845,9 +9059,10 @@ fn sync_call_ui(app: &AppWindow, state: &AppState) {
         }
         (None, None) => String::new(),
     }));
-    let (roster, limit, equivocation) = group_call_app::group_call_ui_text(state);
+    let (roster, limit, equivocation, authorship) = group_call_app::group_call_ui_text(state);
     app.set_group_call_roster(SharedString::from(roster));
     app.set_group_call_capacity(SharedString::from(limit));
+    app.set_group_call_authorship(SharedString::from(authorship));
     // Global banner, set on every sync so a latched warning
     // appears the moment the proof lands (CallUpdate) and
     // clears only via the dismiss callback.
@@ -8868,6 +9083,14 @@ fn sync_call_ui(app: &AppWindow, state: &AppState) {
         // No clock before the call is answered: the duration
         // starts at ICE Connected, not at the ring.
         app.set_call_duration(SharedString::from(""));
+        set_call_security(
+            app,
+            state,
+            call_security_app::CallSecurityPhase::Pending,
+            call_security_app::CallSecurityKind::Direct {
+                verified: peer_safety_verified(state, &offer),
+            },
+        );
         if app.get_current_page() != "call" {
             app.set_current_page(SharedString::from("call"));
         }
@@ -8898,6 +9121,14 @@ fn sync_call_ui(app: &AppWindow, state: &AppState) {
             "ইনকামিং গ্রুপ কল",
         )));
         app.set_call_duration(SharedString::from(""));
+        set_call_security(
+            app,
+            state,
+            call_security_app::CallSecurityPhase::Pending,
+            call_security_app::CallSecurityKind::Group {
+                sframe_armed: false,
+            },
+        );
         if app.get_current_page() != "call" {
             app.set_current_page(SharedString::from("call"));
         }
@@ -8919,6 +9150,12 @@ fn sync_call_ui(app: &AppWindow, state: &AppState) {
         app.set_call_peer_initial(SharedString::from(""));
         app.set_call_peer_id(SharedString::from(""));
         app.set_call_peer_volume(1.0);
+        set_call_security(
+            app,
+            state,
+            call_security_app::CallSecurityPhase::None,
+            call_security_app::CallSecurityKind::Direct { verified: false },
+        );
         // Readiness pill is pre-connect only: clear it when
         // nothing is live (a live group call keeps its pill
         // while legs ring/connect; the 1:1 coach clears its
@@ -8947,6 +9184,23 @@ fn sync_call_ui(app: &AppWindow, state: &AppState) {
         CallState::Ended => tr(state, "Ended", "কল শেষ"),
         CallState::Failed => tr(state, "Failed", "কল ব্যর্থ"),
     }));
+    {
+        use call_security_app::{CallSecurityKind, CallSecurityPhase};
+        let phase = match call.state {
+            CallState::Connected => CallSecurityPhase::Connected,
+            CallState::Ringing | CallState::Connecting => CallSecurityPhase::Pending,
+            CallState::Idle | CallState::Ended | CallState::Failed => CallSecurityPhase::None,
+        };
+        let (group_live, sframe_armed) = group_call_app::group_call_security_facts(state);
+        let kind = if group_live {
+            CallSecurityKind::Group { sframe_armed }
+        } else {
+            CallSecurityKind::Direct {
+                verified: peer_safety_verified(state, &call.peer_id),
+            }
+        };
+        set_call_security(app, state, phase, kind);
+    }
     app.set_call_peer_initial(SharedString::from(peer_initial(&display_name_for(
         state,
         &call.peer_id,
@@ -10016,11 +10270,7 @@ pub(crate) fn strip_outgoing_media<'a>(
 /// OOXML/ODF ZIP, legacy OLE) whose metadata rewrite
 /// streams, with a whole-buffer fallback over its caps.
 fn is_document_magic(head: &[u8]) -> bool {
-    head.starts_with(b"%PDF-")
-        || head.starts_with(b"PK\x03\x04")
-        || head.starts_with(b"PK\x05\x06")
-        || head.starts_with(b"PK\x07\x08")
-        || head.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1])
+    aether_media::is_document_magic(head)
 }
 
 fn read_file_head(path: &Path) -> Option<Vec<u8>> {
@@ -10902,6 +11152,9 @@ impl<'a, R: std::io::Read> ChunkFrameStream<'a, R> {
             blake3_hex: hash.to_string(),
             view_once,
             expires_at_millis,
+            reply_to: None,
+            forwarded_from: None,
+            sent_millis: now_millis(),
         };
         Some(Self {
             state,
@@ -11305,6 +11558,15 @@ pub fn network_endpoint_inventory(
                 .chain([
                     "DHT peers discovered through the DHT at runtime".to_string(),
                     "direct addresses published by looked-up peers".to_string(),
+                    // Bind-time STUN reflexive probe in DHT mode
+                    // (external-handoffs audit: this was missing
+                    // from the inventory and denied in UI copy).
+                    "stun.l.google.com:19302 (STUN reflexive probe, DHT mode)".to_string(),
+                    "stun.cloudflare.com:3478 (STUN reflexive probe, DHT mode)".to_string(),
+                    "stun1.l.google.com:19302 (STUN reflexive probe, DHT mode)".to_string(),
+                    "api.github.com (automatic update check at launch)".to_string(),
+                    "LAN mDNS broadcast (endpoint id + identity fingerprint)".to_string(),
+                    "installed UnifiedPush distributor, if any (wake pings)".to_string(),
                 ])
                 .collect(),
         ),
@@ -11493,6 +11755,42 @@ fn startup() -> anyhow::Result<Startup> {
     startup_with_key(data_dir, store_key)
 }
 
+/// Delete plaintext external-handoff copies older than an hour
+/// (external-handoffs audit): stripped share copies, proof and
+/// whiteboard exports, and GPX trail exports used to accumulate
+/// forever, surviving message deletion and disappearing timers.
+/// The receiving app already has its copy; ours is residue.
+fn sweep_external_handoff_residue(data_dir: &Path) {
+    let cutoff = std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(3600));
+    let Some(cutoff) = cutoff else {
+        return;
+    };
+    for dir in [
+        "media-shared",
+        "proof-exports",
+        "whiteboard-exports",
+        "trail-exports",
+    ] {
+        let Ok(entries) = std::fs::read_dir(data_dir.join(dir)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let stale = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .is_ok_and(|modified| modified < cutoff);
+            if stale {
+                let path = entry.path();
+                if path.is_dir() {
+                    let _ = std::fs::remove_dir_all(&path);
+                } else {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+    }
+}
+
 /// [`startup`] with the store key supplied by the caller (the unlock
 /// screen, which obtained it from a passphrase the user typed).
 ///
@@ -11505,6 +11803,7 @@ fn startup() -> anyhow::Result<Startup> {
 // literal, so the count grows with the state. Splitting it
 // would scatter the single construction across helpers.
 fn startup_with_key(data_dir: PathBuf, store_key: [u8; 32]) -> anyhow::Result<Startup> {
+    sweep_external_handoff_residue(&data_dir);
     if let Some(config_dir) = dirs::config_dir() {
         info!("config dir: {}", config_dir.display());
     }
@@ -11669,6 +11968,8 @@ fn startup_with_key(data_dir: PathBuf, store_key: [u8; 32]) -> anyhow::Result<St
         last_disappearing_sweep_millis: Mutex::new(0),
         editing_message_id: Mutex::new(None),
         forwarding_message_id: Mutex::new(None),
+        forwarding_message_ids: Mutex::new(Vec::new()),
+        message_selection: Mutex::new(message_select_app::MessageSelection::default()),
         last_draft_save_millis: Mutex::new(0),
         downloads: Mutex::new(HashMap::new()),
         sticker_packs: Mutex::new(aether_media::StickerPackStore::new()),
@@ -12179,6 +12480,7 @@ async fn flush_queued_messages_forced(
             force_conversation.is_some_and(|id| id.to_string() == record.conversation_id);
         if !forced_early
             && now_millis().saturating_sub(record.sent_millis) > ONLINE_RETRY_WINDOW_MILLIS
+            && !Uuid::parse_str(&record.id).is_ok_and(|id| dht_mailbox_app::is_published(state, id))
         {
             // Online retry window spent and no DHT mailbox
             // deposit is live: fail honestly. A published
@@ -12211,6 +12513,7 @@ async fn flush_queued_messages_forced(
             // No live address: publish to the public DHT
             // mailbox (instant send, seen on next online;
             // keeper keeps copies seeded until ack/expiry).
+            dht_mailbox_app::publish_queued(state, &message, &peer_id).await;
             continue;
         };
         let forced = force_conversation == Some(message.conversation_id);
@@ -12378,6 +12681,7 @@ async fn flush_queued_messages_forced(
             }
             Ok(Err(e)) => {
                 warn!("queued message {} could not be flushed: {e}", message.id);
+                dht_mailbox_app::publish_queued(state, &message, &peer_id).await;
                 // Direct path failed: publish to the public
                 // DHT mailbox (kept seeded by the storage
                 // keeper until ack/expiry) and try the live
@@ -12394,6 +12698,7 @@ async fn flush_queued_messages_forced(
             }
             Err(_) => {
                 warn!("queued message {} flush timed out", message.id);
+                dht_mailbox_app::publish_queued(state, &message, &peer_id).await;
                 for route in delivery_planner_app::planned_fallback_routes(state, &peer_id) {
                     match route {
                         aether_messaging::delivery_planner::RouteKind::Relay => {
@@ -12743,6 +13048,15 @@ fn end_call_from_peer(state: &Arc<AppState>, peer_id: &str) -> bool {
     true
 }
 
+/// Whether `peer_id` is the peer of the live 1:1 call (the
+/// one the stored peer connection belongs to).
+fn is_live_call_peer(state: &AppState, peer_id: &str) -> bool {
+    state
+        .call
+        .lock()
+        .is_ok_and(|guard| guard.as_ref().is_some_and(|call| call.peer_id == peer_id))
+}
+
 /// Handle one incoming call-signalling message (offer / answer /
 /// ICE candidate / hangup). Returns `true` when the UI should
 /// refresh.
@@ -12770,6 +13084,19 @@ async fn handle_call_signaling(
                 .ok()
                 .and_then(|guard| guard.clone())
                 .map(|call| call.peer_id);
+            // Only an accepted contact may ring (see
+            // `peer_may_call`). The one exception is a
+            // renegotiation offer from the peer already in
+            // the live call — that call was accepted, and a
+            // contact-state change mid-call must not strand
+            // its media. A refused offer is dropped silently:
+            // no ring, no history, no busy-decline that would
+            // confirm this device is online.
+            if current_peer.as_deref() != Some(peer_id.as_str()) && !peer_may_call(state, &peer_id)
+            {
+                info!("incoming call offer from {peer_id} refused: not an accepted contact");
+                return false;
+            }
             // A live group call or a group invite already
             // ringing both count as busy: the 1:1 caller
             // waits behind them instead of superseding the
@@ -12974,8 +13301,28 @@ async fn handle_call_signaling(
                 true
             }
         }
-        CallSignaling::Answer(answer) => apply_call_answer(state, &peer_id, &answer).await,
-        CallSignaling::IceCandidate(json) => apply_ice_candidate(state, &json).await,
+        // Answer / ICE / screen-share act on the single
+        // stored peer connection, so they are only honoured
+        // from the peer that connection belongs to. The
+        // envelope check alone is not enough: another
+        // accepted contact with a prior call of their own
+        // could otherwise inject ICE candidates (probes to
+        // addresses of their choosing) or an answer into a
+        // live call with someone else.
+        CallSignaling::Answer(answer) => {
+            if !is_live_call_peer(state, &peer_id) {
+                warn!("call answer from {peer_id} ignored: not the live call peer");
+                return false;
+            }
+            apply_call_answer(state, &peer_id, &answer).await
+        }
+        CallSignaling::IceCandidate(json) => {
+            if !is_live_call_peer(state, &peer_id) {
+                warn!("ICE candidate from {peer_id} ignored: not the live call peer");
+                return false;
+            }
+            apply_ice_candidate(state, &json).await
+        }
         CallSignaling::Hangup => end_call_from_peer(state, &peer_id),
         // The peer started / stopped sharing their screen: the
         // video itself arrives on the VP8 track either way, but
@@ -12983,6 +13330,10 @@ async fn handle_call_signaling(
         // can say "Peer is sharing their screen" instead of
         // showing a screen as if it were a camera.
         CallSignaling::ScreenShare(sharing) => {
+            if !is_live_call_peer(state, &peer_id) {
+                warn!("screen-share signal from {peer_id} ignored: not the live call peer");
+                return false;
+            }
             state.remote_sharing_screen.store(sharing, Ordering::SeqCst);
             info!(
                 "peer {peer_id} {} sharing their screen",
@@ -14683,12 +15034,16 @@ fn ensure_download_placeholder(state: &AppState, peer: &iroh::EndpointId, header
         sender_id: peer.to_string(),
         kind: header.media_kind.clone(),
         body: header.file_name.clone(),
-        reply_to: None,
+        reply_to: header.reply_to.clone(),
         media_id: None,
-        sent_millis: now_millis(),
+        sent_millis: if header.sent_millis > 0 {
+            header.sent_millis
+        } else {
+            now_millis()
+        },
         status: "queued".to_string(),
         edited_millis: None,
-        forwarded_from: None,
+        forwarded_from: header.forwarded_from.clone(),
         expires_at_millis: header.expires_at_millis,
     };
     if state.store.put_message(&record).is_err() {
@@ -14772,9 +15127,53 @@ fn finalize_partial_file(
     header: &FileHeader,
 ) -> bool {
     let header = header.clone();
-    let result = finalize_partial_inner(state, peer, partial_path, received_bytes, &header);
+    let result = finalize_partial_inner(state, peer, partial_path, received_bytes, &header, 0);
     let _ = std::fs::remove_file(partial_path);
     result
+}
+
+/// Ingest media bytes fetched from the DHT mailbox: the
+/// spool holds header prefix + bytes at `offset`; finalize
+/// the byte range through the exact live-transfer path
+/// (hash verify, safe name, create-new download, media +
+/// message records, view-once registration). The spool
+/// itself is the caller's to delete.
+pub(crate) fn ingest_mailbox_media(
+    state: &AppState,
+    peer: &str,
+    header: &aether_messaging::media_mailbox::MediaMailboxHeader,
+    spool_path: &std::path::Path,
+    offset: u64,
+) -> bool {
+    let Ok(peer_id) = peer.parse::<iroh::EndpointId>() else {
+        warn!("dht mailbox media from unparseable peer id; refused");
+        return false;
+    };
+    let file_header = FileHeader {
+        kind: "file-header".to_string(),
+        transfer_id: header.transfer_id,
+        file_name: header.file_name.clone(),
+        media_kind: header.media_kind.clone(),
+        conversation_id: header.conversation_id.clone(),
+        size_bytes: header.size_bytes,
+        total_chunks: u32::try_from(header.size_bytes.div_ceil(FILE_CHUNK_BYTES as u64).max(1))
+            .unwrap_or(u32::MAX),
+        blake3_hex: header.blake3_hex.clone(),
+        view_once: header.view_once,
+        expires_at_millis: header.expires_at_millis,
+        reply_to: header.reply_to.clone(),
+        forwarded_from: header.forwarded_from.clone(),
+        sent_millis: header.sent_millis,
+    };
+    ensure_download_placeholder(state, &peer_id, &file_header);
+    finalize_partial_inner(
+        state,
+        &peer_id,
+        spool_path,
+        header.size_bytes,
+        &file_header,
+        offset,
+    )
 }
 
 #[allow(clippy::too_many_lines)] // see finalize_partial_file
@@ -14784,10 +15183,17 @@ fn finalize_partial_inner(
     partial_path: &std::path::Path,
     received_bytes: u64,
     header: &FileHeader,
+    offset: u64,
 ) -> bool {
     let header = header.clone();
-    let hashed = std::fs::File::open(partial_path)
-        .and_then(|mut f| aether_crypto::blake3_hex_reader(&mut f));
+    // Hash exactly the media byte range (offset is the
+    // DHT mailbox header prefix length; 0 for live
+    // partials), streaming from disk.
+    let hashed = std::fs::File::open(partial_path).and_then(|mut f| {
+        use std::io::{Read, Seek, SeekFrom};
+        f.seek(SeekFrom::Start(offset))?;
+        aether_crypto::blake3_hex_reader(&mut f.take(header.size_bytes))
+    });
     if hashed.as_deref() != Ok(header.blake3_hex.as_str()) {
         warn!("file transfer {} failed hash check", header.transfer_id);
         return false;
@@ -14830,7 +15236,9 @@ fn finalize_partial_inner(
     {
         // Stream-copy partial -> downloads, create-new so an
         // existing file is never truncated.
-        let copied = std::fs::File::open(partial_path).and_then(|src| {
+        let copied = std::fs::File::open(partial_path).and_then(|mut src| {
+            use std::io::{Seek, SeekFrom};
+            src.seek(SeekFrom::Start(offset))?;
             let mut dst = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -14876,12 +15284,16 @@ fn finalize_partial_inner(
             sender_id: peer.to_string(),
             kind: header.media_kind.clone(),
             body: header.file_name.clone(),
-            reply_to: None,
+            reply_to: header.reply_to.clone(),
             media_id: None,
-            sent_millis: now_millis(),
+            sent_millis: if header.sent_millis > 0 {
+                header.sent_millis
+            } else {
+                now_millis()
+            },
             status: "delivered".to_string(),
             edited_millis: None,
-            forwarded_from: None,
+            forwarded_from: header.forwarded_from.clone(),
             expires_at_millis: header.expires_at_millis,
         });
     record.expires_at_millis = header.expires_at_millis;
@@ -15379,22 +15791,16 @@ async fn poll_call_and_mdns(state: &Arc<AppState>, node: &Node) -> (bool, bool) 
     // Battery policy first: it sets this tick's cadences.
     let schedule = refresh_battery_node_schedule(state, node);
     rendezvous_app::tick(state, node, schedule.announce_interval).await;
-    // DHT mailbox: retire acked/expired, storage keeper
-    // tick (verify + instant re-seed, encrypted persist),
-    // fetch incoming (throttled inside).
-    // Story DHT mailbox: publish queued story deposits and
-    // poll contacts' story manifest slots (throttled inside;
-    // no-op with DHT discovery off).
-    // DHT mailbox: retire acked/expired, storage keeper
-    // tick (verify + instant re-seed, encrypted persist),
-    // fetch incoming (throttled inside).
-    // Story DHT mailbox: publish queued story deposits and
-    // poll contacts' story manifest slots (throttled inside;
-    // no-op with DHT discovery off).
-    // DHT mailbox: retire acked/expired deposits, run the
-    // storage keeper tick (verify + instant re-seed of
-    // missing/thin/ageing copies, encrypted persist), and
-    // fetch incoming deposits (throttled inside).
+    // DHT mailbox (generic + SOS deposits): retire acked/expired,
+    // storage keeper tick (verify + instant re-seed, encrypted
+    // persist), fetch incoming (throttled inside).
+    dht_mailbox_app::poll(state).await;
+    story_dht_app::poll(state).await;
+    // DHT mailbox (generic + SOS deposits): retire
+    // acked/expired, storage keeper tick (verify + instant
+    // re-seed, encrypted persist), fetch incoming.
+    // Story DHT mailbox: publish/republish deposits,
+    // fetch incoming story slots (throttled inside).
     // Presence heartbeat at the battery-policy cadence
     // (state changes still send immediately).
     contact_presence::send_presence_heartbeats_with_interval(
@@ -17641,6 +18047,40 @@ fn wire_message_actions(app: &AppWindow, state: &Arc<AppState>) {
 
     let weak = app.as_weak();
     let state_clone = state.clone();
+    // Copy message (Signal long-press action): text/reply
+    // bodies only, never a tombstone or a media file name.
+    // The clipboard is the system one (sensitive-marked on
+    // Android 13+ by `copy_text_to_clipboard`).
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_copy_message(move |id| {
+        let Ok(message_id) = Uuid::parse_str(id.as_str()) else {
+            show_error(&weak, "invalid message id for copy");
+            return;
+        };
+        let Ok(Some(record)) = state_clone.store.get_message(&message_id.to_string()) else {
+            show_error(&weak, "unknown message");
+            return;
+        };
+        if aether_messaging::delete::is_deleted(&record)
+            || !matches!(record.kind.as_str(), "text" | "reply")
+            || record.body.is_empty()
+        {
+            show_error(&weak, "only text messages can be copied");
+            return;
+        }
+        if copy_text_to_clipboard(&record.body) {
+            clear_error(&weak);
+            if let Some(app) = weak.upgrade() {
+                app.set_toast_text(SharedString::from(localise_ui(
+                    "Message copied to clipboard.",
+                )));
+            }
+        } else {
+            show_error(&weak, "copy to clipboard failed");
+        }
+    });
+
     app.on_set_reply(move |id| {
         let Ok(message_id) = Uuid::parse_str(id.as_str()) else {
             show_error(&weak, "invalid message id for reply");
@@ -18286,6 +18726,7 @@ fn wire_telegram_features(app: &AppWindow, state: &Arc<AppState>) {
     wire_telegram_polls(app, state);
     wire_telegram_pins(app, state);
     message_journey_app::wire(app, state);
+    message_select_app::wire(app, state);
     route_explain_app::wire(app, state);
     whiteboard_app::wire(app, state);
     translate_app::wire(app, state);
@@ -18495,8 +18936,12 @@ fn wire_telegram_forward(app: &AppWindow, state: &Arc<AppState>) {
         if let Ok(mut forwarding) = state_clone.forwarding_message_id.lock() {
             *forwarding = Some(id.to_string());
         }
+        if let Ok(mut forwarding) = state_clone.forwarding_message_ids.lock() {
+            forwarding.clear();
+        }
         if let Some(app) = weak.upgrade() {
             app.set_forward_pick_for(SharedString::from(id.as_str()));
+            app.set_forward_pick_count(1);
         }
     });
 
@@ -18506,8 +18951,12 @@ fn wire_telegram_forward(app: &AppWindow, state: &Arc<AppState>) {
         if let Ok(mut forwarding) = state_clone.forwarding_message_id.lock() {
             *forwarding = None;
         }
+        if let Ok(mut forwarding) = state_clone.forwarding_message_ids.lock() {
+            forwarding.clear();
+        }
         if let Some(app) = weak.upgrade() {
             app.set_forward_pick_for(SharedString::from(""));
+            app.set_forward_pick_count(0);
         }
     });
 
@@ -18522,6 +18971,64 @@ fn wire_telegram_forward(app: &AppWindow, state: &Arc<AppState>) {
             show_error(&weak, "unknown chat to forward to");
             return;
         };
+        // Multi-select forward: every picked message goes
+        // through the same stripped path; view-once media is
+        // refused per message and counted, never sent and
+        // never silently dropped.
+        let picked: Vec<String> = state_clone
+            .forwarding_message_ids
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        if picked.len() > 1 {
+            let mut sent = 0_usize;
+            let mut refused = 0_usize;
+            for picked_id in &picked {
+                let Ok(picked_uuid) = Uuid::parse_str(picked_id) else {
+                    refused += 1;
+                    continue;
+                };
+                if view_once_app::suppress_thumbnail(&state_clone, picked_id) {
+                    refused += 1;
+                    continue;
+                }
+                match forward_message_stripped(&state_clone, picked_uuid, target) {
+                    Ok(_) => sent += 1,
+                    Err(_) => refused += 1,
+                }
+            }
+            if let Ok(mut forwarding) = state_clone.forwarding_message_id.lock() {
+                *forwarding = None;
+            }
+            if let Ok(mut forwarding) = state_clone.forwarding_message_ids.lock() {
+                forwarding.clear();
+            }
+            if sent == 0 {
+                show_error(&weak, "view-once media cannot be forwarded");
+            } else {
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    app.set_toast_text(SharedString::from(if is_bn(&state_clone) {
+                        if refused == 0 {
+                            format!("{sent}টি বার্তা ফরোয়ার্ড হয়েছে।")
+                        } else {
+                            format!("{sent}টি ফরোয়ার্ড হয়েছে, {refused}টি হয়নি।")
+                        }
+                    } else if refused == 0 {
+                        format!("{sent} messages forwarded.")
+                    } else {
+                        format!("{sent} forwarded, {refused} could not be.")
+                    }));
+                }
+            }
+            if let Some(app) = weak.upgrade() {
+                app.set_forward_pick_for(SharedString::from(""));
+                app.set_forward_pick_count(0);
+                refresh_chats(&app, &state_clone);
+                refresh_messages(&app, &state_clone);
+            }
+            return;
+        }
         if view_once_app::suppress_thumbnail(&state_clone, message_id.as_str()) {
             show_error(&weak, "view-once media cannot be forwarded");
             return;
@@ -18538,8 +19045,12 @@ fn wire_telegram_forward(app: &AppWindow, state: &Arc<AppState>) {
                 if let Ok(mut forwarding) = state_clone.forwarding_message_id.lock() {
                     *forwarding = None;
                 }
+                if let Ok(mut forwarding) = state_clone.forwarding_message_ids.lock() {
+                    forwarding.clear();
+                }
                 if let Some(app) = weak.upgrade() {
                     app.set_forward_pick_for(SharedString::from(""));
+                    app.set_forward_pick_count(0);
                     refresh_chats(&app, &state_clone);
                     refresh_messages(&app, &state_clone);
                 }
@@ -19972,6 +20483,20 @@ fn pick_backup_file() -> anyhow::Result<Option<robius_file_picker::LocalFile>> {
 /// stay pickable, and the contents are verified strictly
 /// after reading. Returns `Ok(None)` when the user cancels.
 fn pick_equivocation_proof_file() -> anyhow::Result<Option<robius_file_picker::LocalFile>> {
+    run_picker_blocking(|tx| {
+        robius_file_picker::FileDialog::new().pick_file(move |result| {
+            let _ = tx.send(local_file_from_picked(result));
+        })
+    })
+}
+
+/// Open the native file picker to choose a GPX trail file
+/// to import. No extension filter, like the backup/proof
+/// pickers: a trail saved under any name (or with a MIME
+/// type the picker does not know) must stay pickable, and
+/// the contents are validated strictly after reading.
+/// Returns `Ok(None)` when the user cancels.
+pub(crate) fn pick_gpx_file() -> anyhow::Result<Option<robius_file_picker::LocalFile>> {
     run_picker_blocking(|tx| {
         robius_file_picker::FileDialog::new().pick_file(move |result| {
             let _ = tx.send(local_file_from_picked(result));
@@ -22602,6 +23127,21 @@ fn seal_signaling_envelope(
 /// never acted on.
 fn open_signaling_envelope(state: &AppState, peer_id: &str, plain: &[u8]) -> Option<CallSignaling> {
     let envelope: aether_media::AuthenticatedSignaling = serde_json::from_slice(plain).ok()?;
+    // An offer from a peer who may not ring (pending /
+    // declined requester) is dropped before the hybrid
+    // signature verification and before it can create
+    // per-peer signalling state: a stranger with a session
+    // must not be able to burn ML-DSA verifies or grow the
+    // book by re-offering. `handle_call_signaling` repeats
+    // the check as the second layer. Renegotiation from
+    // the live call peer stays allowed.
+    if matches!(envelope.payload, CallSignaling::Offer(_))
+        && !is_live_call_peer(state, peer_id)
+        && !peer_may_call(state, peer_id)
+    {
+        info!("call offer from {peer_id} dropped: not an accepted contact");
+        return None;
+    }
     let secret = state.session.session_handshake_hash(peer_id).ok()?;
     let public = state.session.peer_signing_public(peer_id).ok()?;
     let verifier = call_signaling_app::HybridSignalingVerifier::new(public);
@@ -23305,6 +23845,7 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
     app.set_store_passphrase_protected(store_is_passphrase_protected(&state.data_dir));
     wire_theme_settings(app, state);
     wire_emoji_sets(app, state);
+    emoji_sheet_app::wire(app, state);
 
     let weak = app.as_weak();
     let state_clone = state.clone();
@@ -24192,9 +24733,14 @@ fn wire_backup_import(app: &AppWindow, state: &Arc<AppState>) {
             return;
         };
         set_busy(&weak, "Restoring backup…");
-        let reg_lock_pin = weak
-            .upgrade()
-            .map_or_else(String::new, |app| app.get_backup_reg_lock_pin().to_string());
+        let reg_lock_pin = weak.upgrade().map_or_else(String::new, |app| {
+            let pin = app.get_backup_reg_lock_pin().to_string();
+            // Clear the field at submit, not only on success:
+            // a wrong registration PIN must not stay in the
+            // restore form for the next reader.
+            app.set_backup_reg_lock_pin(SharedString::from(""));
+            pin
+        });
         let store = state_clone.store.clone();
         let data_dir = state_clone.data_dir.clone();
         let store_key = state_clone.store_key;
@@ -24209,14 +24755,17 @@ fn wire_backup_import(app: &AppWindow, state: &Arc<AppState>) {
                 // leaves the pending backup untouched for a
                 // retry (lockout counters live in the record
                 // that will be restored, so they persist).
+                let mut reg_lock_pin = reg_lock_pin;
                 if let Some(mut record) =
                     registration_lock_app::record_from_backup_tables(&payload.tables)
                 {
-                    let outcome = if reg_lock_pin.is_empty() {
+                    let pin_empty = reg_lock_pin.is_empty();
+                    let outcome = if pin_empty {
                         None
                     } else {
                         Some(record.attempt(&reg_lock_pin, now_millis()))
                     };
+                    crate::app_lock::wipe_pin_string(&mut reg_lock_pin);
                     if outcome != Some(crate::app_lock::PinAttempt::Unlocked) {
                         // Persist lockout counters back into
                         // the pending payload so retries in
@@ -24235,13 +24784,14 @@ fn wire_backup_import(app: &AppWindow, state: &Arc<AppState>) {
                         if let Ok(mut slot) = PENDING_BACKUP.lock() {
                             *slot = Some(payload);
                         }
-                        anyhow::bail!(if reg_lock_pin.is_empty() {
+                        anyhow::bail!(if pin_empty {
                             "registration lock is on for this identity — enter the registration PIN to restore"
                         } else {
                             "wrong registration PIN — restore not applied"
                         });
                     }
                 }
+                crate::app_lock::wipe_pin_string(&mut reg_lock_pin);
                 let summary = apply_backup_payload(&store, &payload, Some(&data_dir))?;
                 save_identity(&data_dir, &store_key, &summary.identity)?;
                 Ok(summary)
@@ -25200,6 +25750,16 @@ fn init_app(app: &AppWindow, startup: Startup) {
 /// never freezes. Wired onto the already-running window that
 /// `run_app` painted first; the caller owns the event loop.
 fn wire_unlock_flow(app: &AppWindow, data_dir: PathBuf) {
+    // The passphrase is always typed incognito, whatever the
+    // Settings toggle says: the toggle lives in the encrypted
+    // store and cannot be read until this passphrase unlocks
+    // it, and a keyboard learning the passphrase (or its
+    // fragments, as suggestions) defeats the lock. Install
+    // the anchor before the first keyboard session;
+    // `init_app` re-applies the user's own choice right
+    // after a successful unlock.
+    app.set_incognito_keyboard(true);
+    apply_incognito_keyboard(true);
     app.set_locked(true);
     app.set_status_text(SharedString::from(localise_ui(
         "Locked — enter your passphrase to unlock.",
@@ -25594,8 +26154,11 @@ mod tests {
         assert!(!parsed.use_stun);
         // No `screenshot_block` key either: off, like Signal.
         assert!(!parsed.screenshot_block);
-        // No `incognito_keyboard` key either: off, like Signal.
-        assert!(!parsed.incognito_keyboard);
+        // No `incognito_keyboard` key either: on (privacy
+        // default — old settings must not let the keyboard
+        // learn typed text, above all the passphrase).
+        assert!(parsed.incognito_keyboard);
+        assert!(ExtraSettings::default().incognito_keyboard);
         // No `keep_chats_archived` key either: off, like Signal
         // (a new message un-archives the chat).
         assert!(!parsed.keep_chats_archived);
@@ -25935,14 +26498,20 @@ mod tests {
         );
         assert_eq!(
             default_row.len(),
-            6,
-            "the default inventory is the four bootstrap nodes plus the two runtime entries, got {default_row:?}"
+            12,
+            "the default inventory is the four bootstrap nodes plus the runtime/STUN/update/mDNS/push entries, got {default_row:?}"
+        );
+        assert!(
+            default_row
+                .iter()
+                .any(|endpoint| endpoint.contains("stun.l.google.com")),
+            "the default inventory must disclose the DHT-mode STUN probe, got {default_row:?}"
         );
         assert!(
             !default_row
                 .iter()
-                .any(|endpoint| endpoint.contains("google") || endpoint.contains("n0 relay")),
-            "the default path must contact no relay or STUN server, got {default_row:?}"
+                .any(|endpoint| endpoint.contains("n0 relay")),
+            "the default path must contact no relay, got {default_row:?}"
         );
         assert_eq!(
             inventory_row(&inventory, "opt-in STUN"),
@@ -27266,6 +27835,8 @@ mod tests {
             last_disappearing_sweep_millis: Mutex::new(0),
             editing_message_id: Mutex::new(None),
             forwarding_message_id: Mutex::new(None),
+            forwarding_message_ids: Mutex::new(Vec::new()),
+            message_selection: Mutex::new(message_select_app::MessageSelection::default()),
             last_draft_save_millis: Mutex::new(0),
             downloads: Mutex::new(HashMap::new()),
             sticker_packs: Mutex::new(aether_media::StickerPackStore::new()),
@@ -27820,6 +28391,9 @@ mod tests {
                 blake3_hex: hash.clone(),
                 view_once: false,
                 expires_at_millis: None,
+                reply_to: None,
+                forwarded_from: None,
+                sent_millis: 0,
             });
         }
         assert!(try_finalize_transfer(&state, &peer, transfer_id));
@@ -27839,6 +28413,63 @@ mod tests {
             .unwrap();
         assert_eq!(media.len(), 1);
         assert_eq!(media[0].blake3_hex, hash);
+    }
+
+    #[test]
+    fn mailbox_media_spool_finalizes_from_offset() {
+        // DHT mailbox media: header prefix + bytes in one
+        // spool file; ingest finalizes exactly the byte
+        // range, hash-verified, like a live transfer.
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        let data: Vec<u8> = (0..300_000)
+            .map(|i| u8::try_from(i % 241).unwrap_or(0))
+            .collect();
+        let conversation_id = Uuid::now_v7();
+        let transfer_id = Uuid::now_v7();
+        let header = aether_messaging::media_mailbox::MediaMailboxHeader {
+            transfer_id,
+            file_name: "mailbox-photo.jpg".to_string(),
+            media_kind: "image".to_string(),
+            conversation_id: conversation_id.to_string(),
+            size_bytes: data.len() as u64,
+            blake3_hex: aether_crypto::blake3_hex(&data),
+            view_once: false,
+            expires_at_millis: None,
+            reply_to: None,
+            forwarded_from: None,
+            sent_millis: 1_800_000_000_000,
+        };
+        let mut spool_bytes = header.prefix().unwrap();
+        let offset = spool_bytes.len() as u64;
+        spool_bytes.extend_from_slice(&data);
+        let spool = dir.path().join("mailbox.spool");
+        std::fs::write(&spool, &spool_bytes).unwrap();
+        let peer_secret = iroh::SecretKey::generate();
+        let peer = peer_secret.public().to_string();
+        assert!(ingest_mailbox_media(&state, &peer, &header, &spool, offset));
+        let saved = std::fs::read(dir.path().join("downloads").join("mailbox-photo.jpg")).unwrap();
+        assert_eq!(saved, data);
+        let messages = state
+            .store
+            .list_messages_for(&conversation_id.to_string())
+            .unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].id, transfer_id.to_string());
+        assert_eq!(messages[0].sent_millis, 1_800_000_000_000);
+        assert_eq!(messages[0].status, "delivered");
+        // Hash mismatch refuses and creates no download.
+        let mut bad = header.clone();
+        bad.transfer_id = Uuid::now_v7();
+        bad.file_name = "mailbox-bad.jpg".to_string();
+        bad.blake3_hex = "b".repeat(64);
+        assert!(!ingest_mailbox_media(&state, &peer, &bad, &spool, offset));
+        assert!(
+            !dir.path()
+                .join("downloads")
+                .join("mailbox-bad.jpg")
+                .exists()
+        );
     }
 
     #[test]
@@ -27865,6 +28496,9 @@ mod tests {
             blake3_hex: hash.clone(),
             view_once: false,
             expires_at_millis: None,
+            reply_to: None,
+            forwarded_from: None,
+            sent_millis: 0,
         };
         // Header first: the in-progress row appears immediately.
         ensure_download_placeholder(&state, &peer, &header);
@@ -28149,6 +28783,10 @@ mod tests {
         assert!(validate_relay_url("https://relay.example.com").is_ok());
         assert!(validate_relay_url("https://relay.example.com:3478/path").is_ok());
         assert!(validate_relay_url("http://localhost:3478").is_ok());
+        // Cleartext relay to a public host is refused: it would
+        // expose endpoint id/IP to network observers.
+        assert!(validate_relay_url("http://relay.example.com").is_err());
+        assert!(validate_relay_url("http://127.0.0.1:3478").is_ok());
         assert!(validate_relay_url("relay.example.com").is_err());
         assert!(validate_relay_url("https://").is_err());
         assert!(validate_relay_url("https://relay example.com").is_err());
