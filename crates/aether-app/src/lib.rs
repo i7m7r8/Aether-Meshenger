@@ -186,6 +186,8 @@ mod delivery_planner_app;
 /// Adaptive Delivery Planner wiring (`src/delivery_planner_app.rs`):
 /// learned per-peer route health + adaptive retry gate for
 /// queued flushes, persisted in the encrypted store.
+mod dht_mailbox_app;
+mod dht_storage_health_app;
 mod early_ice_app;
 mod emoji_catalog;
 /// Full emoji sheet (`src/emoji_sheet_app.rs`): Signal-style
@@ -319,6 +321,7 @@ mod stories_app;
 /// Emergency SOS mesh broadcast + trusted circle
 /// (`src/sos_app.rs`): signed alerts to the trusted circle,
 /// hop-by-hop relay through overlapping circles, ack/cancel.
+mod story_dht_app;
 /// Android TalkBack bridge (`src/talkback_bridge_app.rs`):
 /// Slint's Android backend ships no accessibility, so the
 /// accessible tree is snapshotted through `ElementHandle` and
@@ -14108,6 +14111,7 @@ async fn flush_queued_messages_forced(
             // mailbox (instant send, seen on next online;
             // keeper keeps copies seeded until ack/expiry).
             // Media deposits the actual bytes streamed.
+            dht_mailbox_app::publish_queued(state, &message, &peer_id).await;
             continue;
         };
         let forced = force_conversation == Some(message.conversation_id);
@@ -14276,6 +14280,7 @@ async fn flush_queued_messages_forced(
             }
             Ok(Err(e)) => {
                 warn!("queued message {} could not be flushed: {e}", message.id);
+                dht_mailbox_app::publish_queued(state, &message, &peer_id).await;
                 // Direct path failed: try the live peer-relay
                 // fallback only. No DHT mailbox publish, no
                 // peer custody deposit.
@@ -14290,6 +14295,7 @@ async fn flush_queued_messages_forced(
             }
             Err(_) => {
                 warn!("queued message {} flush timed out", message.id);
+                dht_mailbox_app::publish_queued(state, &message, &peer_id).await;
                 for route in delivery_planner_app::planned_fallback_routes(state, &peer_id) {
                     match route {
                         aether_messaging::delivery_planner::RouteKind::Relay => {
@@ -17845,6 +17851,7 @@ async fn poll_call_and_mdns(state: &Arc<AppState>, node: &Node) -> (bool, bool) 
     // Battery policy first: it sets this tick's cadences.
     let schedule = refresh_battery_node_schedule(state, node);
     rendezvous_app::tick(state, node, schedule.announce_interval).await;
+    dht_mailbox_app::poll(state).await;
     contact_presence::send_presence_heartbeats_with_interval(
         state,
         aether_messaging::presence::PresenceState::Online,
