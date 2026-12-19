@@ -1450,6 +1450,9 @@ fn persist_extra(state: &AppState, mutate: impl FnOnce(&mut crate::ExtraSettings
     if let Ok(mut guard) = state.extra_settings.lock() {
         *guard = extra;
     }
+    // Both callers are privacy choices (story privacy,
+    // story view receipts): sync them to own devices.
+    crate::privacy_settings_app::local_change(state);
 }
 
 /// Wire every story callback (row, viewer, composer,

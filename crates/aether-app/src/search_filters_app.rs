@@ -132,7 +132,13 @@ pub fn matching_messages(
             .collect()
     } else {
         let options = SmartSearchOptions {
-            sender_id: (sender == "me").then(|| local_peer_id.to_string()),
+            // `me` and a picked contact both push down;
+            // `others` cannot, so it post-filters below.
+            sender_id: match sender {
+                "me" => Some(local_peer_id.to_string()),
+                "" | "others" => None,
+                peer_id => Some(peer_id.to_string()),
+            },
             kind: (kind == "text").then(|| "text".to_string()),
             since_millis: date_since_millis(date, now_millis),
             ..SmartSearchOptions::default()
@@ -258,7 +264,7 @@ mod tests {
         assert!(!message_matches(&theirs, "me", "", "", ME, NOW));
         assert!(message_matches(&theirs, "others", "", "", ME, NOW));
         assert!(!message_matches(&mine, "others", "", "", ME, NOW));
-        // A specific peer id (future contact picker) works too.
+        // A specific peer id (contact picker) works too.
         assert!(message_matches(&theirs, "peer-a", "", "", ME, NOW));
         assert!(!message_matches(&theirs, "peer-b", "", "", ME, NOW));
         assert!(message_matches(&theirs, "", "", "", ME, NOW));

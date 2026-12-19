@@ -24,7 +24,8 @@
 //!    whose `AccessibilityNodeProvider` serves the snapshot as
 //!    virtual views. TalkBack swipe order is snapshot order,
 //!    which is Slint tree order (visual order in this UI).
-//! 3. **Actions back**: TalkBack click / scroll (slider
+//! 3. **Actions back**: TalkBack click / long-click and its
+//!    labelled custom action / scroll (slider
 //!    increment/decrement) / expand / set-text land in a queue
 //!    through a JNI native method and are drained on the Slint
 //!    event-loop thread by a timer, which invokes the element's
@@ -45,6 +46,22 @@
 //! (see [`TextFieldState`]); typing through the IME is followed
 //! by the append heuristic in [`overlay_text_state`].
 //!
+//! Long-press surfaces: Slint has no accessible long-press or
+//! custom-action callback, so a `GestureArea` whose long-press
+//! opens a sheet (chat row, message bubble) marks itself with
+//! `accessible-id: "aether-long-press:<localised label>"` and
+//! wires `accessible-action-expand` to its `long-pressed`
+//! callback. The bridge turns the marker into Android's
+//! `ACTION_LONG_CLICK` plus a labelled custom action in
+//! TalkBack's local context menu ("Chat options" / "Message
+//! options", EN+BN from the UI strings); performing either
+//! invokes the element's expand callback, which is the same
+//! handler a 450 ms touch long-press fires. The expand bit
+//! itself is not offered on those nodes, so the menu does not
+//! show a duplicate unlabelled "Expand". Swipe-only gestures
+//! (archive, reply) need no custom action of their own: both
+//! actions also live in the sheet the long-press opens.
+//!
 //! Scroll containers: `Flickable` elements (including the one
 //! inside every std-widgets `ListView`/`ScrollView`) are
 //! detected during the walk, and every node whose centre lies
@@ -52,19 +69,42 @@
 //! forward/backward actions routed to the innermost such
 //! container. TalkBack's two-finger scroll and its scroll
 //! menu items act on the focused node, so the action must
-//! live on the row, not only on a container sibling in this
-//! flat hierarchy. A scroll action dispatches a wheel event
-//! of 80% of the container's page size at its centre, which
-//! the `Flickable` itself clamps at its limits.
+//! live on the row, not only on the container. A scroll
+//! action dispatches a wheel event of 80% of the container's
+//! page size at its centre, which the `Flickable` itself
+//! clamps at its limits.
+//!
+//! Hierarchy and collection info: each scroll container with
+//! visible children is also a snapshot node itself —
+//! non-focusable, unlabelled, so it is not a TalkBack stop —
+//! and the nodes inside it are its children (`parent` in the
+//! snapshot), nested under an enclosing container when there
+//! is one. A container whose element declares a list/tree/
+//! table role (std-widgets `ListView` declares
+//! `accessible-role: list`), or whose children declare
+//! `accessible-item-index`, additionally carries Android
+//! collection info, and a child that declares
+//! `accessible-item-index`/`accessible-item-count` carries
+//! collection-item info with that true position. Position is
+//! never invented from visible order: a virtualised list
+//! materialises only visible rows, so the first visible row
+//! is not item 1, and a count the UI did not declare is
+//! reported as unknown (-1), not as the visible row count.
+//! The chat list and search results declare index/count in
+//! the UI; the message list deliberately does not, because
+//! its model is a paged window, not the whole history.
 //!
 //! Honest limits of this slice (see
-//! `docs/audit/talkback-bridge.md`): the hierarchy is flat (no
-//! container nesting), polling is 300 ms while an accessibility
-//! service is enabled (no repaint hook exists in the Android
-//! backend), and scroll actions are always offered in both
-//! directions (`ElementHandle` exposes no content size or
-//! offset, so at a limit the scroll is a no-op rather than the
-//! action disappearing). Password fields are marked
+//! `docs/audit/talkback-bridge.md`): hierarchy nesting is
+//! inferred from container geometry and tree order
+//! (`ElementHandle` exposes no parent), so a sheet over a
+//! page nests under that page; polling is 300 ms while an
+//! accessibility service is enabled (no repaint hook exists
+//! in the Android backend); and scroll actions are always
+//! offered in both directions (`ElementHandle` exposes no
+//! content size or offset, so at a limit the scroll is a
+//! no-op rather than the action disappearing). Password
+//! fields are marked
 //! `accessible-id: "aether-password"` in the UI; their value is
 //! never put in the snapshot, so their cursor/selection cannot
 //! be tracked or moved by granularity — focus and set-text
@@ -73,7 +113,9 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use i_slint_backend_testing::{AccessibleLiveness, AccessibleRole, ElementHandle, ElementRoot};
+use i_slint_backend_testing::{
+    AccessibleLiveness, AccessibleRole, ElementHandle, ElementRoot, Orientation,
+};
 use serde::Serialize;
 use slint::ComponentHandle;
 
@@ -105,6 +147,13 @@ pub const ACTION_SCROLL_FORWARD: u32 = 256;
 /// Action bit: scroll the node's enclosing scroll container
 /// one page backward (up, or left for a horizontal strip).
 pub const ACTION_SCROLL_BACKWARD: u32 = 512;
+/// Action bit: the node's touch long-press, offered as
+/// Android `ACTION_LONG_CLICK` plus a labelled custom action
+/// ([`BridgeNode::long_press_label`]). Dispatched through the
+/// element's `accessible-action-expand` callback, which the UI
+/// wires to its `long-pressed` handler on marked nodes; see
+/// [`LONG_PRESS_ACCESSIBLE_ID_PREFIX`].
+pub const ACTION_LONG_PRESS: u32 = 1024;
 
 /// Android `MOVEMENT_GRANULARITY_CHARACTER`.
 pub const GRANULARITY_CHARACTER: i32 = 1;
@@ -122,6 +171,27 @@ pub const GRANULARITY_PAGE: i32 = 16;
 /// `ElementHandle` exposes no input type, so the marker is the
 /// only reliable signal.
 pub const PASSWORD_ACCESSIBLE_ID: &str = "aether-password";
+
+/// `accessible-id` prefix the UI puts on long-press surfaces,
+/// followed by the localised custom-action label
+/// (`"aether-long-press:" + S.a11y-chat-actions`). The label
+/// rides in the id because the bridge does not know the UI
+/// language; the strings table does. Like the password marker,
+/// this is the reliable signal — `ElementHandle` exposes no
+/// long-press or custom-action concept.
+pub const LONG_PRESS_ACCESSIBLE_ID_PREFIX: &str = "aether-long-press:";
+
+/// Custom-action label from a long-press marker id, or `None`
+/// when the id is not a marker or carries no label (an
+/// unlabelled custom action would announce as nothing, so the
+/// node simply gets no long-press action).
+#[must_use]
+pub fn long_press_action_label(accessible_id: Option<&str>) -> Option<String> {
+    let label = accessible_id?
+        .strip_prefix(LONG_PRESS_ACCESSIBLE_ID_PREFIX)?
+        .trim();
+    (!label.is_empty()).then(|| label.to_string())
+}
 
 /// One accessible element, flattened for the Java virtual
 /// hierarchy. Bounds are physical pixels relative to the window
@@ -186,6 +256,12 @@ pub struct BridgeNode {
     pub sel_end: Option<i32>,
     /// Supported `ACTION_*` bits.
     pub actions: u32,
+    /// Localised label for the long-press custom action
+    /// ("Chat options" / "চ্যাটের অপশন"), empty when the node
+    /// has no long-press. Java shows it in TalkBack's local
+    /// context menu next to the standard long-click action.
+    #[serde(rename = "longPressLabel", skip_serializing_if = "String::is_empty")]
+    pub long_press_label: String,
     /// The node sits inside a scroll container: Java sets
     /// `setScrollable(true)` so TalkBack's two-finger scroll
     /// finds the scroll actions on the focused node.
@@ -205,10 +281,55 @@ pub struct BridgeNode {
     /// Range current value, parsed from the accessible value.
     #[serde(rename = "rangeCurrent", skip_serializing_if = "Option::is_none")]
     pub range_current: Option<f32>,
+    /// Parent container node id, or 0 for a child of the host
+    /// view. Scroll containers are nodes themselves (see
+    /// [`BridgeNode::collection`]); the nodes inside one are
+    /// its children, so TalkBack sees a hierarchy instead of
+    /// one flat list.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub parent: i32,
+    /// Whether the node is a TalkBack stop. Container nodes
+    /// are not: they carry hierarchy/collection info and
+    /// scroll actions, but no label to announce.
+    #[serde(skip_serializing_if = "is_true")]
+    pub focusable: bool,
+    /// The node is a collection (list/grid): Java sets
+    /// Android collection info from the counts below.
+    #[serde(skip_serializing_if = "is_false")]
+    pub collection: bool,
+    /// Collection row count, -1 when the UI did not declare
+    /// one (never the visible row count — a virtualised list
+    /// materialises only visible rows).
+    #[serde(rename = "rowCount", skip_serializing_if = "Option::is_none")]
+    pub row_count: Option<i32>,
+    /// Collection column count, -1 when unknown.
+    #[serde(rename = "columnCount", skip_serializing_if = "Option::is_none")]
+    pub column_count: Option<i32>,
+    /// The collection is nested inside, or contains, another
+    /// collection in the exposed hierarchy.
+    #[serde(skip_serializing_if = "is_false")]
+    pub hierarchical: bool,
+    /// This node's row in its collection, from the UI's
+    /// declared `accessible-item-index`. Absent when the UI
+    /// did not declare a position — visible order is not a
+    /// position in a virtualised list.
+    #[serde(rename = "rowIndex", skip_serializing_if = "Option::is_none")]
+    pub row_index: Option<i32>,
+    /// This node's column in its collection.
+    #[serde(rename = "columnIndex", skip_serializing_if = "Option::is_none")]
+    pub column_index: Option<i32>,
 }
 
 const fn is_false(value: &bool) -> bool {
     !*value
+}
+
+const fn is_true(value: &bool) -> bool {
+    *value
+}
+
+const fn is_zero(value: &i32) -> bool {
+    *value == 0
 }
 
 /// A live-region element seen in a snapshot. The bridge announces
@@ -230,7 +351,9 @@ pub struct LiveRegion {
 /// actions resolve against (same order, `handles[id - 1]`), and
 /// the live regions to diff against the previous snapshot.
 pub struct CollectedSnapshot {
-    /// Flattened accessible elements in tree (swipe) order.
+    /// Accessible elements plus non-focusable container
+    /// nodes, in tree (swipe) order; `parent` links form the
+    /// hierarchy Java serves.
     pub nodes: Vec<BridgeNode>,
     /// Element handles parallel to `nodes`.
     pub handles: Vec<ElementHandle>,
@@ -242,30 +365,100 @@ pub struct CollectedSnapshot {
     pub live: Vec<LiveRegion>,
 }
 
-/// A scroll container seen during the walk: physical-pixel
-/// bounds (clipped to the window) and its element handle.
-/// Containers are not snapshot nodes themselves — an unlabelled
-/// container would be a blank TalkBack stop — their scroll
-/// actions ride on the nodes inside them instead.
+/// A scroll/collection container seen during the walk:
+/// physical-pixel bounds (clipped to the window) and its
+/// element handle. A container with visible children becomes
+/// a non-focusable snapshot node itself — hierarchy and
+/// collection info for TalkBack, never a blank stop — and
+/// the nodes inside it are its children. Scroll actions
+/// still also ride on the child nodes, because TalkBack's
+/// two-finger scroll acts on the focused node.
 struct ScrollContainer {
     l: i32,
     t: i32,
     r: i32,
     b: i32,
     handle: ElementHandle,
+    /// The container can scroll (a `Flickable`, or a
+    /// collection element merged with its inner `Flickable`).
+    scrollable: bool,
+    /// The element declared a list/tree/table/tab-list role,
+    /// so this is a collection even before any child declares
+    /// an item index.
+    collection: bool,
+    /// Declared orientation, when the element has one
+    /// (std-widgets `ListView` declares vertical).
+    horizontal: Option<bool>,
+    /// Declared `accessible-item-count` on the container
+    /// element itself (std-widgets `StandardListView`).
+    declared_count: Option<usize>,
+    /// Declared label, when the collection element has one.
+    label: String,
 }
 
 impl ScrollContainer {
     /// A wide, short strip (folder tabs, stories row, emoji
     /// categories) scrolls horizontally; everything else in
     /// this UI is a vertical page or list. `ElementHandle`
-    /// exposes no content size, so the axis is inferred from
-    /// the container's shape.
+    /// exposes no content size, so without a declared
+    /// orientation the axis is inferred from the shape.
     fn horizontal(&self) -> bool {
-        let width = self.r - self.l;
-        let height = self.b - self.t;
-        width >= height.saturating_mul(2)
+        self.horizontal.unwrap_or_else(|| {
+            let width = self.r - self.l;
+            let height = self.b - self.t;
+            width >= height.saturating_mul(2)
+        })
     }
+
+    fn bounds(&self) -> (i32, i32, i32, i32) {
+        (self.l, self.t, self.r, self.b)
+    }
+}
+
+/// Whether two container bounds are the same container seen
+/// twice: a std-widgets `ListView` element and the
+/// `Flickable` inside it share their left/top edge, with the
+/// `Flickable` inset on the right/bottom by the scrollbar.
+/// Exact duplicates (the same bounds collected twice) also
+/// merge. A sheet over a page does not merge: its left/top
+/// differ from the page's.
+#[must_use]
+pub fn same_container_bounds(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
+    (a.0 - b.0).abs() <= 8
+        && (a.1 - b.1).abs() <= 8
+        && (a.2 - b.2).abs() <= 128
+        && (a.3 - b.3).abs() <= 128
+        && a.2 > a.0
+        && a.3 > a.1
+        && b.2 > b.0
+        && b.3 > b.1
+}
+
+/// Android collection dimensions for a one-dimensional
+/// collection: `(row_count, column_count)`. The declared
+/// count is used only when it is consistent with every
+/// declared item index; otherwise the count along the axis
+/// is -1 (unknown), never the visible row count.
+#[must_use]
+pub fn collection_dimensions(
+    horizontal: bool,
+    declared_count: Option<usize>,
+    max_declared_index: Option<usize>,
+) -> (i32, i32) {
+    let count = declared_count
+        .filter(|count| *count > 0 && max_declared_index.is_none_or(|index| index < *count))
+        .and_then(|count| i32::try_from(count).ok())
+        .unwrap_or(-1);
+    if horizontal { (1, count) } else { (count, 1) }
+}
+
+/// Android collection-item position for a declared
+/// `accessible-item-index` in a one-dimensional collection:
+/// `(row_index, column_index)`.
+#[must_use]
+pub fn collection_item_position(horizontal: bool, index: usize) -> (i32, i32) {
+    let index = i32::try_from(index).unwrap_or(i32::MAX);
+    if horizontal { (0, index) } else { (index, 0) }
 }
 
 /// Index of the scroll container a node centre belongs to:
@@ -381,14 +574,16 @@ pub fn physical_bounds(
     (bounds.2 > bounds.0 && bounds.3 > bounds.1).then_some(bounds)
 }
 
-/// Walk the component's accessible tree and flatten it.
+/// Walk the component's accessible tree and snapshot it.
 ///
 /// Elements are kept when they have a role other than `none`, a
 /// non-empty label or value, and visible bounds. Decorative
 /// duplicates the UI already marked `accessible-role: none` never
 /// appear. Duplicate stops (same label, same bounds — a labelled
 /// parent and its labelled child painting the same rect) are
-/// collapsed to the first, so swipe does not stutter.
+/// collapsed to the first, so swipe does not stutter. Scroll
+/// and collection containers with visible children become
+/// non-focusable parent nodes; see the module docs.
 pub fn collect_snapshot(component: &impl ComponentHandle) -> CollectedSnapshot {
     let window = component.window();
     let scale_factor = window.scale_factor();
@@ -401,22 +596,37 @@ pub fn collect_snapshot(component: &impl ComponentHandle) -> CollectedSnapshot {
 
     let mut nodes: Vec<BridgeNode> = Vec::new();
     let mut handles: Vec<ElementHandle> = Vec::new();
+    // Declared `accessible-item-index`/`-count` per node,
+    // parallel to `nodes`; resolved into collection-item
+    // info once the parent container is known.
+    let mut item_meta: Vec<(Option<usize>, Option<usize>)> = Vec::new();
     let mut live: Vec<LiveRegion> = Vec::new();
     let mut containers: Vec<ScrollContainer> = Vec::new();
 
     component.root_element().visit_descendants(|element| {
-        // Scroll containers are collected whether or not they
-        // are accessible stops: a bare `Flickable`, and the
-        // `Flickable` inside every std-widgets
-        // `ListView`/`ScrollView`, carry no role or label.
+        // Scroll and collection containers are collected
+        // whether or not they are accessible stops: a bare
+        // `Flickable`, and the `Flickable` inside every
+        // std-widgets `ListView`/`ScrollView`, carry no role
+        // or label, while the `ListView` element itself
+        // declares `accessible-role: list` with no label.
         let is_flickable = element.type_name().as_deref() == Some("Flickable")
             || element
                 .bases()
                 .is_some_and(|mut bases| bases.any(|base| base == "Flickable"));
-        if is_flickable {
+        let is_collection = matches!(
+            element.accessible_role(),
+            Some(
+                AccessibleRole::List
+                    | AccessibleRole::Tree
+                    | AccessibleRole::Table
+                    | AccessibleRole::TabList
+            )
+        );
+        if is_flickable || is_collection {
             let position = element.absolute_position();
             let element_size = element.size();
-            if let Some((l, t, r, b)) = physical_bounds(
+            if let Some(bounds) = physical_bounds(
                 position.x,
                 position.y,
                 element_size.width,
@@ -424,16 +634,56 @@ pub fn collect_snapshot(component: &impl ComponentHandle) -> CollectedSnapshot {
                 scale_factor,
                 window_width,
                 window_height,
-            ) && !containers.iter().any(|container| {
-                (container.l, container.t, container.r, container.b) == (l, t, r, b)
-            }) {
-                containers.push(ScrollContainer {
-                    l,
-                    t,
-                    r,
-                    b,
-                    handle: element.clone(),
-                });
+            ) {
+                // A `ListView` and its inner `Flickable` are
+                // one container: merge, keeping the first
+                // handle (a wheel event at the centre reaches
+                // the `Flickable` by position either way).
+                if let Some(existing) = containers
+                    .iter_mut()
+                    .find(|container| same_container_bounds(container.bounds(), bounds))
+                {
+                    existing.scrollable |= is_flickable;
+                    existing.collection |= is_collection;
+                    if is_collection {
+                        existing.horizontal = element
+                            .accessible_orientation()
+                            .map(|orientation| orientation == Orientation::Horizontal)
+                            .or(existing.horizontal);
+                        existing.declared_count =
+                            element.accessible_item_count().or(existing.declared_count);
+                        if existing.label.is_empty() {
+                            existing.label = element
+                                .accessible_label()
+                                .map(|label| label.trim().to_string())
+                                .unwrap_or_default();
+                        }
+                    }
+                } else {
+                    containers.push(ScrollContainer {
+                        l: bounds.0,
+                        t: bounds.1,
+                        r: bounds.2,
+                        b: bounds.3,
+                        handle: element.clone(),
+                        scrollable: is_flickable,
+                        collection: is_collection,
+                        horizontal: element
+                            .accessible_orientation()
+                            .map(|orientation| orientation == Orientation::Horizontal),
+                        declared_count: element.accessible_item_count(),
+                        label: element
+                            .accessible_label()
+                            .map(|label| label.trim().to_string())
+                            .unwrap_or_default(),
+                    });
+                }
+            }
+            if is_collection {
+                // The container node is built after the walk
+                // (only when it has visible children); it is
+                // not itself a TalkBack stop.
+                return std::ops::ControlFlow::Continue(());
             }
         }
         let Some(role) = element.accessible_role() else {
@@ -446,7 +696,10 @@ pub fn collect_snapshot(component: &impl ComponentHandle) -> CollectedSnapshot {
             .accessible_label()
             .map(|label| label.trim().to_string())
             .unwrap_or_default();
-        let is_password = element.accessible_id().as_deref() == Some(PASSWORD_ACCESSIBLE_ID);
+        let accessible_id = element.accessible_id();
+        let is_password = accessible_id.as_deref() == Some(PASSWORD_ACCESSIBLE_ID);
+        let long_press_label =
+            long_press_action_label(accessible_id.as_deref()).unwrap_or_default();
         // Password values never enter the snapshot, whatever the
         // element reports.
         let value = if is_password {
@@ -488,7 +741,13 @@ pub fn collect_snapshot(component: &impl ComponentHandle) -> CollectedSnapshot {
         if matches!(role, AccessibleRole::Slider | AccessibleRole::Spinbox) {
             actions |= ACTION_INCREMENT | ACTION_DECREMENT;
         }
-        if element.accessible_expandable() == Some(true) {
+        if !long_press_label.is_empty() {
+            // Long-press surface: the expand callback is wired
+            // to `long-pressed`, so offer the labelled
+            // long-press action instead of a duplicate
+            // unlabelled Expand.
+            actions |= ACTION_LONG_PRESS;
+        } else if element.accessible_expandable() == Some(true) {
             actions |= ACTION_EXPAND;
         }
         let editable =
@@ -563,6 +822,7 @@ pub fn collect_snapshot(component: &impl ComponentHandle) -> CollectedSnapshot {
             sel_start: None,
             sel_end: None,
             actions,
+            long_press_label,
             scrollable: false,
             scroll_horizontal: false,
             range_min,
@@ -572,46 +832,288 @@ pub fn collect_snapshot(component: &impl ComponentHandle) -> CollectedSnapshot {
             } else {
                 None
             },
+            // Hierarchy/collection fields are resolved after
+            // the walk, once every container is known.
+            parent: 0,
+            focusable: true,
+            collection: false,
+            row_count: None,
+            column_count: None,
+            hierarchical: false,
+            row_index: None,
+            column_index: None,
         });
-        handles.push(element);
+        handles.push(element.clone());
+        item_meta.push((
+            element.accessible_item_index(),
+            element.accessible_item_count(),
+        ));
         std::ops::ControlFlow::Continue(())
     });
 
-    // Route scroll actions: every node inside a container is
-    // scrollable and scrolls that container. Sliders/spinboxes
-    // keep their increment/decrement scroll actions, and
-    // editable fields keep theirs for cursor movement, so
-    // neither also scrolls the page.
-    let container_bounds: Vec<(i32, i32, i32, i32)> = containers
+    // Hierarchy: every node's parent is the innermost
+    // container containing its centre (editable fields and
+    // sliders included — they are children of the page even
+    // though their scroll action is their own). Scroll
+    // actions route to the innermost *scrollable* container;
+    // sliders/spinboxes keep increment/decrement as their
+    // scroll action and editable fields keep theirs for
+    // cursor movement, so neither also scrolls the page.
+    let container_bounds: Vec<(i32, i32, i32, i32)> =
+        containers.iter().map(ScrollContainer::bounds).collect();
+    let scrollable_bounds: Vec<Option<(i32, i32, i32, i32)>> = containers
         .iter()
-        .map(|container| (container.l, container.t, container.r, container.b))
+        .map(|container| container.scrollable.then(|| container.bounds()))
         .collect();
-    let mut scroll_handles: Vec<Option<ElementHandle>> = Vec::with_capacity(nodes.len());
-    for node in &mut nodes {
-        let target = if node.editable || node.actions & ACTION_INCREMENT != 0 {
+    let mut parent_container: Vec<Option<usize>> = Vec::with_capacity(nodes.len());
+    let mut scroll_container: Vec<Option<usize>> = Vec::with_capacity(nodes.len());
+    for node in &nodes {
+        let centre = ((node.l + node.r) / 2, (node.t + node.b) / 2);
+        parent_container.push(scroll_target_for(centre.0, centre.1, &container_bounds));
+        scroll_container.push(if node.editable || node.actions & ACTION_INCREMENT != 0 {
             None
         } else {
-            scroll_target_for(
-                (node.l + node.r) / 2,
-                (node.t + node.b) / 2,
-                &container_bounds,
-            )
-        };
-        match target {
-            Some(index) => {
-                node.scrollable = true;
-                node.scroll_horizontal = containers[index].horizontal();
-                node.actions |= ACTION_SCROLL_FORWARD | ACTION_SCROLL_BACKWARD;
-                scroll_handles.push(Some(containers[index].handle.clone()));
+            // Innermost scrollable container: last in tree
+            // order containing the centre.
+            scrollable_bounds.iter().rposition(|bounds| {
+                bounds.is_some_and(|(l, t, r, b)| {
+                    centre.0 >= l && centre.0 < r && centre.1 >= t && centre.1 < b
+                })
+            })
+        });
+    }
+
+    // A container becomes a node only when something visible
+    // hangs under it: a direct child node, or a kept child
+    // container. Its parent is the last earlier container
+    // containing its centre (a strip inside a page, a sheet
+    // over a page); earlier-only keeps the graph acyclic.
+    let container_parent: Vec<Option<usize>> = containers
+        .iter()
+        .enumerate()
+        .map(|(index, container)| {
+            let centre = (
+                (container.l + container.r) / 2,
+                (container.t + container.b) / 2,
+            );
+            scroll_target_for(centre.0, centre.1, &container_bounds[..index])
+        })
+        .collect();
+    let mut kept = vec![false; containers.len()];
+    for parent in parent_container.iter().flatten() {
+        kept[*parent] = true;
+    }
+    // Propagate kept-ness up to enclosing containers.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for index in 0..containers.len() {
+            if kept[index]
+                && let Some(parent) = container_parent[index]
+                && !kept[parent]
+            {
+                kept[parent] = true;
+                changed = true;
             }
-            None => scroll_handles.push(None),
+        }
+    }
+
+    // Collection facts per container: declared role, or a
+    // child declaring an item index (the UI opting a plain
+    // `Flickable` list into collection semantics). The count
+    // comes only from declarations, never from how many rows
+    // happen to be materialised.
+    let mut is_collection: Vec<bool> = containers
+        .iter()
+        .map(|container| container.collection)
+        .collect();
+    let mut declared_count: Vec<Option<usize>> = containers
+        .iter()
+        .map(|container| container.declared_count)
+        .collect();
+    let mut max_declared_index: Vec<Option<usize>> = vec![None; containers.len()];
+    for (node_index, parent) in parent_container.iter().enumerate() {
+        let Some(parent) = *parent else { continue };
+        let (index, count) = item_meta[node_index];
+        if index.is_some() {
+            is_collection[parent] = true;
+        }
+        if let Some(index) = index {
+            max_declared_index[parent] =
+                Some(max_declared_index[parent].map_or(index, |max| max.max(index)));
+        }
+        if let Some(count) = count {
+            declared_count[parent] =
+                Some(declared_count[parent].map_or(count, |max| max.max(count)));
+        }
+    }
+    // Hierarchical: a collection nested in, or containing,
+    // another collection in the exposed hierarchy.
+    let hierarchical: Vec<bool> = (0..containers.len())
+        .map(|index| {
+            is_collection[index]
+                && (container_parent[index].is_some_and(|parent| is_collection[parent])
+                    || (0..containers.len()).any(|other| {
+                        is_collection[other] && container_parent[other] == Some(index)
+                    }))
+        })
+        .collect();
+
+    // Final order: original tree order, with each kept
+    // container inserted just before its first visible
+    // descendant node, so depth-first swipe order matches
+    // the visual order as closely as the tree allows.
+    let mut insert_at: Vec<usize> = vec![nodes.len(); containers.len()];
+    for (node_index, parent) in parent_container.iter().enumerate() {
+        if let Some(parent) = *parent {
+            insert_at[parent] = insert_at[parent].min(node_index);
+        }
+    }
+    // A kept container with no direct children inserts where
+    // its earliest kept descendant container does.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for index in 0..containers.len() {
+            if kept[index]
+                && let Some(parent) = container_parent[index]
+                && insert_at[index] < insert_at[parent]
+            {
+                insert_at[parent] = insert_at[index];
+                changed = true;
+            }
+        }
+    }
+    enum Entry {
+        Node(usize),
+        Container(usize),
+    }
+    let mut entries: Vec<Entry> = Vec::with_capacity(nodes.len() + containers.len());
+    for node_index in 0..=nodes.len() {
+        for container_index in 0..containers.len() {
+            if kept[container_index] && insert_at[container_index] == node_index {
+                entries.push(Entry::Container(container_index));
+            }
+        }
+        if node_index < nodes.len() {
+            entries.push(Entry::Node(node_index));
+        }
+    }
+    // New ids in final order; parent links resolve through
+    // these maps (a container's id can exceed a child's).
+    let mut container_id: Vec<i32> = vec![0; containers.len()];
+    for (position, entry) in entries.iter().enumerate() {
+        if let Entry::Container(container_index) = entry {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            {
+                container_id[*container_index] = (position + 1) as i32;
+            }
+        }
+    }
+
+    let mut final_nodes: Vec<BridgeNode> = Vec::with_capacity(entries.len());
+    let mut final_handles: Vec<ElementHandle> = Vec::with_capacity(entries.len());
+    let mut final_scroll_handles: Vec<Option<ElementHandle>> = Vec::with_capacity(entries.len());
+    for (position, entry) in entries.iter().enumerate() {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let id = (position + 1) as i32;
+        match *entry {
+            Entry::Container(container_index) => {
+                let container = &containers[container_index];
+                let horizontal = container.horizontal();
+                let (row_count, column_count) = if is_collection[container_index] {
+                    let (rows, columns) = collection_dimensions(
+                        horizontal,
+                        declared_count[container_index],
+                        max_declared_index[container_index],
+                    );
+                    (Some(rows), Some(columns))
+                } else {
+                    (None, None)
+                };
+                final_nodes.push(BridgeNode {
+                    id,
+                    l: container.l,
+                    t: container.t,
+                    r: container.r,
+                    b: container.b,
+                    cls: if is_collection[container_index] {
+                        "android.widget.ListView"
+                    } else if horizontal {
+                        "android.widget.HorizontalScrollView"
+                    } else {
+                        "android.widget.ScrollView"
+                    },
+                    label: container.label.clone(),
+                    value: String::new(),
+                    click: false,
+                    checkable: false,
+                    checked: false,
+                    selected: false,
+                    enabled: true,
+                    password: false,
+                    editable: false,
+                    hint: String::new(),
+                    focused: false,
+                    sel_start: None,
+                    sel_end: None,
+                    actions: if container.scrollable {
+                        ACTION_SCROLL_FORWARD | ACTION_SCROLL_BACKWARD
+                    } else {
+                        0
+                    },
+                    long_press_label: String::new(),
+                    scrollable: container.scrollable,
+                    scroll_horizontal: horizontal,
+                    range_min: None,
+                    range_max: None,
+                    range_current: None,
+                    parent: container_parent[container_index]
+                        .map_or(0, |parent| container_id[parent]),
+                    focusable: false,
+                    collection: is_collection[container_index],
+                    row_count,
+                    column_count,
+                    hierarchical: hierarchical[container_index],
+                    row_index: None,
+                    column_index: None,
+                });
+                final_handles.push(container.handle.clone());
+                final_scroll_handles.push(container.scrollable.then(|| container.handle.clone()));
+            }
+            Entry::Node(node_index) => {
+                let mut node = nodes[node_index].clone();
+                node.id = id;
+                node.parent = parent_container[node_index].map_or(0, |parent| container_id[parent]);
+                // Collection-item position only from a declared
+                // index, and only inside a collection.
+                if let (Some(parent), Some(index)) =
+                    (parent_container[node_index], item_meta[node_index].0)
+                    && is_collection[parent]
+                {
+                    let (row, column) =
+                        collection_item_position(containers[parent].horizontal(), index);
+                    node.row_index = Some(row);
+                    node.column_index = Some(column);
+                }
+                if let Some(scroll) = scroll_container[node_index] {
+                    node.scrollable = true;
+                    node.scroll_horizontal = containers[scroll].horizontal();
+                    node.actions |= ACTION_SCROLL_FORWARD | ACTION_SCROLL_BACKWARD;
+                    final_scroll_handles.push(Some(containers[scroll].handle.clone()));
+                } else {
+                    final_scroll_handles.push(None);
+                }
+                final_nodes.push(node);
+                final_handles.push(handles[node_index].clone());
+            }
         }
     }
 
     CollectedSnapshot {
-        nodes,
-        handles,
-        scroll_handles,
+        nodes: final_nodes,
+        handles: final_handles,
+        scroll_handles: final_scroll_handles,
         live,
     }
 }
@@ -1012,6 +1514,16 @@ pub fn apply_action(
         ACTION_INCREMENT => element.invoke_accessible_increment_action(),
         ACTION_DECREMENT => element.invoke_accessible_decrement_action(),
         ACTION_EXPAND => element.invoke_accessible_expand_action(),
+        ACTION_LONG_PRESS => {
+            // Only nodes the snapshot marked as long-press
+            // surfaces: their expand callback is the
+            // `long-pressed` handler. A stale or forged action
+            // against any other node must not fire its expand.
+            if node.actions & ACTION_LONG_PRESS == 0 {
+                return false;
+            }
+            element.invoke_accessible_expand_action();
+        }
         ACTION_SET_VALUE => {
             let text = queued.argument.clone().unwrap_or_default();
             element.set_accessible_value(text.clone());
@@ -1494,11 +2006,20 @@ mod tests {
             sel_start: None,
             sel_end: None,
             actions: ACTION_DEFAULT,
+            long_press_label: String::new(),
             scrollable: false,
             scroll_horizontal: false,
             range_min: None,
             range_max: None,
             range_current: None,
+            parent: 0,
+            focusable: true,
+            collection: false,
+            row_count: None,
+            column_count: None,
+            hierarchical: false,
+            row_index: None,
+            column_index: None,
         }
     }
 
@@ -1576,6 +2097,69 @@ mod tests {
     }
 
     #[test]
+    fn listview_and_inner_flickable_merge_but_sheet_does_not() {
+        // ListView bounds and its Flickable inset by the
+        // scrollbar on the right/bottom: one container.
+        assert!(same_container_bounds(
+            (0, 200, 720, 1600),
+            (0, 200, 684, 1564)
+        ));
+        assert!(same_container_bounds(
+            (0, 200, 720, 1600),
+            (0, 200, 720, 1600)
+        ));
+        // A sheet over the page: different left/top, no merge.
+        assert!(!same_container_bounds(
+            (0, 0, 720, 1600),
+            (0, 800, 720, 1600)
+        ));
+        assert!(!same_container_bounds(
+            (0, 0, 720, 1600),
+            (36, 400, 684, 1600)
+        ));
+        // A strip inside a page: different top, no merge.
+        assert!(!same_container_bounds(
+            (0, 0, 720, 1600),
+            (0, 200, 720, 280)
+        ));
+    }
+
+    #[test]
+    fn collection_counts_come_only_from_declarations() {
+        // Declared, consistent count: used along the axis.
+        assert_eq!(collection_dimensions(false, Some(42), Some(41)), (42, 1));
+        assert_eq!(collection_dimensions(true, Some(7), Some(3)), (1, 7));
+        // No declaration: unknown (-1), never a visible count.
+        assert_eq!(collection_dimensions(false, None, Some(5)), (-1, 1));
+        assert_eq!(collection_dimensions(true, None, None), (1, -1));
+        // Inconsistent declaration (index past the count, or a
+        // zero count with items): unknown, not a lie.
+        assert_eq!(collection_dimensions(false, Some(3), Some(5)), (-1, 1));
+        assert_eq!(collection_dimensions(false, Some(0), None), (-1, 1));
+        // Item position follows the axis.
+        assert_eq!(collection_item_position(false, 9), (9, 0));
+        assert_eq!(collection_item_position(true, 9), (0, 9));
+    }
+
+    #[test]
+    fn long_press_marker_carries_localised_label() {
+        assert_eq!(
+            long_press_action_label(Some("aether-long-press:Chat options")),
+            Some("Chat options".to_string())
+        );
+        assert_eq!(
+            long_press_action_label(Some("aether-long-press:চ্যাটের অপশন")),
+            Some("চ্যাটের অপশন".to_string())
+        );
+        // No marker, empty label and the password marker are
+        // not long-press surfaces.
+        assert_eq!(long_press_action_label(None), None);
+        assert_eq!(long_press_action_label(Some("aether-long-press:")), None);
+        assert_eq!(long_press_action_label(Some("aether-long-press:  ")), None);
+        assert_eq!(long_press_action_label(Some(PASSWORD_ACCESSIBLE_ID)), None);
+    }
+
+    #[test]
     fn live_regions_announce_on_change_not_on_appear() {
         let previous: HashMap<String, String> =
             [("typing".to_string(), "typing…".to_string())].into();
@@ -1641,6 +2225,53 @@ mod tests {
             ACTION_DEFAULT | ACTION_SCROLL_FORWARD | ACTION_SCROLL_BACKWARD
         );
         assert!(parsed[0].get("scrollHorizontal").is_none());
+        // Long-press nodes carry the custom-action label and
+        // the long-press bit (never the expand bit); plain
+        // nodes omit the label entirely.
+        assert!(entries[0].get("longPressLabel").is_none());
+        let mut chat_row = node("Rahim");
+        chat_row.long_press_label = "চ্যাটের অপশন".to_string();
+        chat_row.actions |= ACTION_LONG_PRESS;
+        let json = snapshot_json(&[chat_row], &[]);
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+        assert_eq!(parsed[0]["longPressLabel"], "চ্যাটের অপশন");
+        assert_eq!(parsed[0]["actions"], ACTION_DEFAULT | ACTION_LONG_PRESS);
+        assert_eq!(
+            parsed[0]["actions"].as_u64().unwrap() & u64::from(ACTION_EXPAND),
+            0
+        );
+        // Hierarchy/collection wire format: a non-focusable
+        // collection container and its child with a declared
+        // position; plain nodes omit every hierarchy field.
+        assert!(entries[0].get("parent").is_none());
+        assert!(entries[0].get("focusable").is_none());
+        assert!(entries[0].get("collection").is_none());
+        let mut container = node("");
+        container.id = 1;
+        container.cls = "android.widget.ListView";
+        container.click = false;
+        container.actions = ACTION_SCROLL_FORWARD | ACTION_SCROLL_BACKWARD;
+        container.scrollable = true;
+        container.focusable = false;
+        container.collection = true;
+        container.row_count = Some(42);
+        container.column_count = Some(1);
+        let mut child = node("Rahim");
+        child.id = 2;
+        child.parent = 1;
+        child.row_index = Some(9);
+        child.column_index = Some(0);
+        let json = snapshot_json(&[container, child], &[]);
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+        assert_eq!(parsed[0]["collection"], true);
+        assert_eq!(parsed[0]["rowCount"], 42);
+        assert_eq!(parsed[0]["columnCount"], 1);
+        assert_eq!(parsed[0]["focusable"], false);
+        assert!(parsed[0].get("parent").is_none());
+        assert_eq!(parsed[1]["parent"], 1);
+        assert_eq!(parsed[1]["rowIndex"], 9);
+        assert_eq!(parsed[1]["columnIndex"], 0);
+        assert!(parsed[1].get("collection").is_none());
     }
 
     #[test]
