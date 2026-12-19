@@ -2,7 +2,10 @@
 //!
 //! Privacy shape (see `aether_messaging::location_trail`): the
 //! trail is built on this device from received updates only,
-//! in memory, and dies with the share; the geofence exists
+//! in memory, and dies with the share — unless the user
+//! explicitly opts in to encrypted on-device trail
+//! persistence (default off; turning it off deletes every
+//! saved trail; the sharer is never told). The geofence exists
 //! only on this device — persisted receiver-only in the
 //! encrypted store so it survives restart and reattaches to
 //! the peer's next share — and is never sent to the sharer,
@@ -20,10 +23,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use aether_messaging::location::LiveLocationShare;
+use aether_messaging::location::{LiveLocationShare, LocationSource};
 use aether_messaging::location_trail::{
     Geofence, GeofenceAlert, GeofenceSide, GeofenceTrigger, LocationTrail, TrailMapProjection,
-    compass_label, trail_map_projection,
+    TrailPoint, compass_label, trail_map_projection,
 };
 use serde::{Deserialize, Serialize};
 use slint::{
@@ -33,8 +36,8 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::{
-    AppState, AppWindow, GeofenceItem, conversation_members, display_name_for, fan_out_envelope,
-    is_bn, now_millis, open_conversation_id,
+    AppState, AppWindow, GeofenceItem, SavedTrailItem, conversation_members, display_name_for,
+    fan_out_envelope, is_bn, now_millis, open_conversation_id,
 };
 
 /// How often our own GPS share re-fixes and sends an update.
@@ -234,6 +237,341 @@ pub(crate) fn attach_saved_geofences(
         }
     }
     attached
+}
+
+/// Encrypted-store key for the opt-in saved-trail book.
+/// Same `app_state` AEAD encryption as every other book —
+/// never a plaintext side file, never on the wire. The
+/// sender is not told their trail was saved.
+const APP_STATE_TRAIL_BOOK: &str = "location_trail_book";
+
+/// One saved trail point. App-local DTO on purpose: core
+/// `TrailPoint` has no `Serialize` impl, so a trail can
+/// only be persisted through this module, only to the
+/// encrypted store, only after explicit opt-in.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SavedTrailPoint {
+    /// Latitude in degrees.
+    pub lat: f64,
+    /// Longitude in degrees.
+    pub lon: f64,
+    /// Accuracy in metres as reported by the sharer.
+    pub accuracy_meters: f64,
+    /// Source code: 0 GPS, 1 network, 2 manual.
+    pub source_code: u8,
+    /// When this device received the point, unix millis.
+    pub at_millis: u64,
+}
+
+impl SavedTrailPoint {
+    fn from_point(point: &TrailPoint) -> Self {
+        Self {
+            lat: point.lat,
+            lon: point.lon,
+            accuracy_meters: point.accuracy_meters,
+            source_code: match point.source {
+                LocationSource::Gps => 0,
+                LocationSource::Network => 1,
+                LocationSource::Manual => 2,
+            },
+            at_millis: point.at_millis,
+        }
+    }
+
+    fn to_point(&self) -> Option<TrailPoint> {
+        let source = match self.source_code {
+            0 => LocationSource::Gps,
+            1 => LocationSource::Network,
+            2 => LocationSource::Manual,
+            _ => return None,
+        };
+        Some(TrailPoint {
+            lat: self.lat,
+            lon: self.lon,
+            accuracy_meters: self.accuracy_meters,
+            source,
+            at_millis: self.at_millis,
+        })
+    }
+}
+
+/// One saved trail: the kept points of one share, keyed by
+/// share id so a still-live share reattaches after restart.
+/// Unlimited trails and points (thinning already bounded
+/// what was kept); kept until the user deletes it or turns
+/// persistence off, which deletes every saved trail.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SavedTrail {
+    /// Share the trail belongs to.
+    pub share_id: Uuid,
+    /// Conversation the share was in.
+    pub conversation_id: Uuid,
+    /// Sharer (the local peer for our own share).
+    pub peer_id: String,
+    /// Whether this was our own share's trail.
+    pub is_mine: bool,
+    /// Kept points, oldest first.
+    pub points: Vec<SavedTrailPoint>,
+    /// Jitter-filtered travelled distance, metres.
+    pub total_distance_m: f64,
+    /// Points received, kept + thinned.
+    pub received: u64,
+    /// When the share expires/expired, unix millis.
+    pub share_expires_millis: u64,
+    /// Last snapshot time, unix millis.
+    pub updated_millis: u64,
+}
+
+impl SavedTrail {
+    /// Rebuild the core trail, re-validating every point —
+    /// a corrupted or hand-edited entry is dropped whole,
+    /// never drawn.
+    fn to_trail(&self) -> Option<LocationTrail> {
+        let points = self
+            .points
+            .iter()
+            .map(SavedTrailPoint::to_point)
+            .collect::<Option<Vec<_>>>()?;
+        LocationTrail::restore(points, self.total_distance_m, self.received)
+    }
+}
+
+/// The opt-in saved-trail book. `enabled` defaults to
+/// `false`: with no book stored, nothing is ever written.
+/// Turning it off deletes every saved trail in the same
+/// write, so "off" never leaves history behind.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct TrailBook {
+    /// Explicit user opt-in. Default off.
+    pub enabled: bool,
+    /// Saved trails, oldest snapshot first.
+    pub trails: Vec<SavedTrail>,
+}
+
+impl TrailBook {
+    /// Insert or replace the snapshot for a share. Returns
+    /// `false` (no write needed) when persistence is off or
+    /// the kept points are unchanged since the last
+    /// snapshot — thinned-only updates wait for the next
+    /// kept point instead of rewriting the book every 30 s.
+    pub(crate) fn upsert(&mut self, trail: SavedTrail) -> bool {
+        if !self.enabled || trail.points.is_empty() || trail.to_trail().is_none() {
+            return false;
+        }
+        if let Some(existing) = self
+            .trails
+            .iter_mut()
+            .find(|saved| saved.share_id == trail.share_id)
+        {
+            if existing.points == trail.points {
+                return false;
+            }
+            *existing = trail;
+            return true;
+        }
+        self.trails.push(trail);
+        true
+    }
+
+    /// Remove one saved trail by share id.
+    pub(crate) fn remove(&mut self, share_id: Uuid) -> bool {
+        let before = self.trails.len();
+        self.trails.retain(|saved| saved.share_id != share_id);
+        self.trails.len() != before
+    }
+
+    /// Turn persistence off and delete every saved trail.
+    /// Returns how many trails were deleted.
+    pub(crate) fn disable_and_clear(&mut self) -> usize {
+        self.enabled = false;
+        let count = self.trails.len();
+        self.trails.clear();
+        count
+    }
+
+    /// Drop entries that no longer validate, and duplicate
+    /// share ids beyond the newest snapshot (corrupted or
+    /// hand-edited book hygiene). A disabled book holds no
+    /// trails at all — any found are purged on load.
+    fn sanitised(mut self) -> Self {
+        if !self.enabled {
+            self.trails.clear();
+            return self;
+        }
+        let mut kept: Vec<SavedTrail> = Vec::new();
+        for trail in self.trails.drain(..) {
+            if trail.points.is_empty() || trail.to_trail().is_none() {
+                continue;
+            }
+            if let Some(existing) = kept
+                .iter_mut()
+                .find(|saved| saved.share_id == trail.share_id)
+            {
+                if trail.updated_millis >= existing.updated_millis {
+                    *existing = trail;
+                }
+            } else {
+                kept.push(trail);
+            }
+        }
+        self.trails = kept;
+        self
+    }
+}
+
+fn load_trail_book(state: &AppState) -> TrailBook {
+    match state.store.get_app_state::<TrailBook>(APP_STATE_TRAIL_BOOK) {
+        Ok(Some(book)) => book.sanitised(),
+        Ok(None) => TrailBook::default(),
+        Err(e) => {
+            // Never log trail contents (coordinates).
+            warn!("could not load saved location trails: {e}");
+            TrailBook::default()
+        }
+    }
+}
+
+fn save_trail_book(state: &AppState, book: &TrailBook) -> bool {
+    match state.store.put_app_state(APP_STATE_TRAIL_BOOK, book) {
+        Ok(()) => true,
+        Err(e) => {
+            warn!("could not persist saved location trails: {e}");
+            false
+        }
+    }
+}
+
+/// Whether the user opted in to encrypted trail
+/// persistence. Default off; read fresh so a toggle takes
+/// effect on the very next point.
+pub(crate) fn trail_persistence_enabled(state: &AppState) -> bool {
+    load_trail_book(state).enabled
+}
+
+/// Snapshot a share's current trail into the encrypted
+/// book — only when the user opted in. Called after each
+/// observed point (incoming and our own); unchanged kept
+/// points skip the write. The sharer is never told.
+pub(crate) fn persist_trail(state: &AppState, share: &LiveLocationShare) {
+    let mut book = load_trail_book(state);
+    if !book.enabled {
+        return;
+    }
+    let snapshot = {
+        let Ok(tracker) = state.location_tracker.lock() else {
+            return;
+        };
+        let Some(trail) = tracker.trail(share.share_id) else {
+            return;
+        };
+        SavedTrail {
+            share_id: share.share_id,
+            conversation_id: share.conversation_id,
+            peer_id: share.peer_id.clone(),
+            is_mine: share.peer_id == state.local_peer_id,
+            points: trail
+                .points()
+                .iter()
+                .map(SavedTrailPoint::from_point)
+                .collect(),
+            total_distance_m: trail.distance_m(),
+            received: trail.received(),
+            share_expires_millis: share.expires_at_millis,
+            updated_millis: now_millis(),
+        }
+    };
+    if book.upsert(snapshot) {
+        save_trail_book(state, &book);
+    }
+}
+
+/// Reattach a saved trail to a still-live share that just
+/// reappeared (first point after an app restart), before
+/// that point is observed, so the trail continues instead
+/// of restarting. Only when opted in, only for the same
+/// share + conversation + peer, and never over a live
+/// trail. Returns whether it seeded.
+pub(crate) fn restore_saved_trail(state: &AppState, share: &LiveLocationShare) -> bool {
+    let book = load_trail_book(state);
+    if !book.enabled || share.is_expired(now_millis()) {
+        return false;
+    }
+    let Some(saved) = book.trails.iter().find(|saved| {
+        saved.share_id == share.share_id
+            && saved.conversation_id == share.conversation_id
+            && saved.peer_id == share.peer_id
+    }) else {
+        return false;
+    };
+    let Some(trail) = saved.to_trail() else {
+        return false;
+    };
+    state
+        .location_tracker
+        .lock()
+        .is_ok_and(|mut tracker| tracker.seed_trail(share.share_id, trail))
+}
+
+/// Refresh the panel's saved-trail section: the opt-in
+/// toggle state plus one row per saved trail in the open
+/// chat (newest first), each with its schematic map and
+/// its own Remove. Receiver-local only; nothing is sent.
+pub(crate) fn refresh_saved_trail_items(app: &AppWindow, state: &AppState) {
+    let bn = is_bn(state);
+    let book = load_trail_book(state);
+    app.set_trail_persistence_enabled(book.enabled);
+    let mut items = Vec::new();
+    if let Some(conversation_id) = open_conversation_id(state) {
+        let mut saved: Vec<&SavedTrail> = book
+            .trails
+            .iter()
+            .filter(|trail| trail.conversation_id == conversation_id)
+            .collect();
+        saved.sort_by_key(|trail| std::cmp::Reverse(trail.updated_millis));
+        for trail in saved {
+            let Some(core) = trail.to_trail() else {
+                continue;
+            };
+            let map = trail_map_render(Some(&core), &[], bn);
+            let distance = if trail.total_distance_m < 1_000.0 {
+                format!("{:.0} m", trail.total_distance_m)
+            } else {
+                format!("{:.1} km", trail.total_distance_m / 1_000.0)
+            };
+            let detail = if bn {
+                format!(
+                    "{}টি পয়েন্ট · {distance} · এনক্রিপ্ট করে সংরক্ষিত",
+                    trail.points.len()
+                )
+            } else {
+                format!(
+                    "{} points · {distance} · saved encrypted",
+                    trail.points.len()
+                )
+            };
+            items.push(SavedTrailItem {
+                id: SharedString::from(trail.share_id.to_string()),
+                label: SharedString::from(if trail.is_mine {
+                    if bn {
+                        "আমার শেয়ার".to_string()
+                    } else {
+                        "My share".to_string()
+                    }
+                } else {
+                    display_name_for(state, &trail.peer_id)
+                }),
+                detail: SharedString::from(detail),
+                has_map: map.is_some(),
+                map_note: SharedString::from(
+                    map.as_ref()
+                        .map(|render| render.note.clone())
+                        .unwrap_or_default(),
+                ),
+                map: map.map(|render| render.image).unwrap_or_default(),
+            });
+        }
+    }
+    app.set_saved_trail_items(ModelRc::new(VecModel::from(items)));
 }
 
 /// Parsed geofence-editor values from the panel.
@@ -682,6 +1020,8 @@ pub(crate) fn notify_geofence_alert(
 /// carry any number — Home, Office, …), each removable on
 /// its own. Receiver-local only; nothing here is sent.
 pub(crate) fn refresh_geofence_items(app: &AppWindow, state: &AppState) {
+    // Saved-trail section follows the same cadence.
+    refresh_saved_trail_items(app, state);
     let bn = is_bn(state);
     let mut items = Vec::new();
     if let Some(conversation_id) = open_conversation_id(state) {
@@ -964,6 +1304,77 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
         }
         crate::refresh_messages(&app, &state_clone);
     });
+
+    // Opt-in encrypted trail persistence toggle. Default
+    // off: nothing is written until the user turns this on.
+    // Turning it off deletes every saved trail in the same
+    // write. The sharer is never told either way.
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_set_trail_persistence(move |enabled| {
+        let Some(app) = weak.upgrade() else {
+            return;
+        };
+        let bn = is_bn(&state_clone);
+        let mut book = load_trail_book(&state_clone);
+        let deleted = if enabled {
+            book.enabled = true;
+            0
+        } else {
+            book.disable_and_clear()
+        };
+        let persisted = save_trail_book(&state_clone, &book);
+        app.set_location_status(SharedString::from(if !persisted {
+            if bn {
+                "ট্রেইল সেটিং সংরক্ষণ করা যায়নি — আবার চেষ্টা করুন।".to_string()
+            } else {
+                "Could not save the trail setting — please try again.".to_string()
+            }
+        } else if enabled {
+            if bn {
+                "ট্রেইল সংরক্ষণ চালু: এই ডিভাইসে এনক্রিপ্ট করে রাখা হবে, শেয়ারকারী জানবেন না। বন্ধ করলেই সব সংরক্ষিত ট্রেইল মুছে যাবে।".to_string()
+            } else {
+                "Trail saving on: trails are kept encrypted on this device only, the sharer is not told. Turning it off deletes every saved trail.".to_string()
+            }
+        } else if bn {
+            format!("ট্রেইল সংরক্ষণ বন্ধ — {deleted}টি সংরক্ষিত ট্রেইল মুছে গেছে।")
+        } else {
+            format!("Trail saving off — {deleted} saved trail(s) deleted.")
+        }));
+        crate::refresh_messages(&app, &state_clone);
+    });
+
+    // Remove one saved trail; the rest keep theirs.
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_remove_saved_trail(move |share_id| {
+        let Some(app) = weak.upgrade() else {
+            return;
+        };
+        let Ok(share_id) = share_id.trim().parse::<Uuid>() else {
+            return;
+        };
+        let mut book = load_trail_book(&state_clone);
+        if book.remove(share_id) {
+            save_trail_book(&state_clone, &book);
+        }
+        crate::refresh_messages(&app, &state_clone);
+    });
+
+    // Delete every saved trail, keeping the opt-in state.
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_clear_saved_trails(move || {
+        let Some(app) = weak.upgrade() else {
+            return;
+        };
+        let mut book = load_trail_book(&state_clone);
+        if !book.trails.is_empty() {
+            book.trails.clear();
+            save_trail_book(&state_clone, &book);
+        }
+        crate::refresh_messages(&app, &state_clone);
+    });
 }
 
 /// Periodic update loop for one of our own GPS shares: re-fix
@@ -1023,8 +1434,11 @@ pub(crate) fn spawn_share_updates(
             );
             fan_out_envelope(&state, conversation_id, &envelope);
             if let Ok(mut tracker) = state.location_tracker.lock() {
-                tracker.observe(updated, now_millis());
+                tracker.observe(updated.clone(), now_millis());
             }
+            // Opt-in encrypted snapshot of our own trail too
+            // (no-op unless the user turned saving on).
+            persist_trail(&state, &updated);
             let state_clone = state.clone();
             let _ = slint::invoke_from_event_loop({
                 let weak = weak.clone();
@@ -1227,5 +1641,63 @@ mod tests {
         assert!(!book.remove(home_id));
         assert_eq!(book.clear_conversation(conv), 2);
         assert!(book.fences.is_empty());
+    }
+    #[test]
+    fn saved_trail_book_is_opt_in_and_off_deletes_all() {
+        let conv = Uuid::now_v7();
+        let share = Uuid::now_v7();
+        let saved = |points: Vec<SavedTrailPoint>| SavedTrail {
+            share_id: share,
+            conversation_id: conv,
+            peer_id: "peer-a".to_string(),
+            is_mine: false,
+            points,
+            total_distance_m: 1_100.0,
+            received: 2,
+            share_expires_millis: 999_999,
+            updated_millis: 10,
+        };
+        let point = |lat: f64, at: u64| SavedTrailPoint {
+            lat,
+            lon: 90.4125,
+            accuracy_meters: 10.0,
+            source_code: 0,
+            at_millis: at,
+        };
+        // Default off: upsert writes nothing.
+        let mut book = TrailBook::default();
+        assert!(!book.enabled);
+        assert!(!book.upsert(saved(vec![point(23.8103, 0)])));
+        assert!(book.trails.is_empty());
+        // Opt in: snapshot saves, unchanged points skip,
+        // a new kept point replaces the same share's row.
+        book.enabled = true;
+        assert!(book.upsert(saved(vec![point(23.8103, 0)])));
+        assert!(!book.upsert(saved(vec![point(23.8103, 0)])));
+        assert!(book.upsert(saved(vec![point(23.8103, 0), point(23.8203, 120_000)])));
+        assert_eq!(book.trails.len(), 1);
+        assert_eq!(book.trails[0].points.len(), 2);
+        // DTO round-trips through JSON (the encrypted-store
+        // payload shape) and rebuilds a core trail.
+        let json = serde_json::to_string(&book).unwrap();
+        let back: TrailBook = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, book);
+        assert_eq!(back.trails[0].to_trail().unwrap().points().len(), 2);
+        // Corrupted entries are sanitised out; a disabled
+        // book purges any trails it somehow holds.
+        let mut dirty = back.clone();
+        let mut corrupt = saved(vec![point(91.0, 0)]);
+        corrupt.share_id = Uuid::now_v7();
+        dirty.trails.push(corrupt);
+        assert_eq!(dirty.sanitised().trails.len(), 1);
+        let mut off = back.clone();
+        off.enabled = false;
+        assert!(off.sanitised().trails.is_empty());
+        // Remove one, then off deletes everything.
+        assert!(book.remove(share));
+        assert!(!book.remove(share));
+        assert!(book.upsert(saved(vec![point(23.8103, 0)])));
+        assert_eq!(book.disable_and_clear(), 1);
+        assert!(!book.enabled && book.trails.is_empty());
     }
 }

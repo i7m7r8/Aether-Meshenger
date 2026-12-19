@@ -9,7 +9,8 @@
 //! (shows a 5-minute code), unlink a secondary.
 //!
 //! Frame dispatch (`LinkRequest` / `DeviceList` / `SyncSent`
-//! / `SyncEdit` / `SyncDelete` / `SyncRead`), per-device
+//! / `SyncEdit` / `SyncDelete` / `SyncDeleteForMe` /
+//! `SyncRead`), per-device
 //! fan-out to a peer's known
 //! devices and to own devices, and the secondary-side code
 //! entry (`join_as_secondary`) live here too. Reactions ride
@@ -44,7 +45,10 @@ use slint::{ModelRc, SharedString, VecModel, Weak};
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::{AppState, AppWindow, LinkedDeviceItem, NodeRequest, now_millis, tr};
+use crate::{
+    AppState, AppWindow, LinkedDeviceItem, NodeRequest, now_millis, route_hops_app, tr,
+    view_once_app,
+};
 
 const APP_STATE_LINKED_DEVICES: &str = "linked_devices";
 const APP_STATE_PEER_DEVICE_LISTS: &str = "peer_device_lists";
@@ -63,6 +67,12 @@ enum PendingSync {
         edited_millis: u64,
     },
     Delete {
+        deleted_millis: u64,
+    },
+    /// Delete-for-me beat the message here (own sent copy or
+    /// the peer's delivery): remove the row the moment it
+    /// lands, with no unread bump or notification.
+    DeleteForMe {
         deleted_millis: u64,
     },
 }
@@ -474,6 +484,74 @@ pub fn sync_delete_to_own_devices(
     );
 }
 
+/// Self-sync a delete-for-me to own linked devices, so the
+/// local copy disappears everywhere we own — the peer is
+/// never told and keeps their copy exactly as it was.
+pub fn sync_delete_for_me_to_own_devices(
+    state: &AppState,
+    conversation_id: Uuid,
+    message_id: &str,
+    deleted_millis: u64,
+) {
+    sync_frame_to_own_devices(
+        state,
+        &LinkedDeviceFrame::SyncDeleteForMe {
+            conversation_id: conversation_id.to_string(),
+            message_id: message_id.to_string(),
+            deleted_millis,
+        },
+    );
+}
+
+/// Delete one message for me on this device: row, reactions
+/// and pin (core), online-retry queue entry, route-hop and
+/// seen records, and the media file under our data directory
+/// when no remaining message references it (a sender's
+/// original elsewhere is never touched). Works for anyone's
+/// message and for tombstones. Returns `false` when the row
+/// was already gone (idempotent). Nothing is sent anywhere;
+/// callers sync own devices separately.
+pub(crate) fn delete_message_for_me_local(state: &AppState, message_id: Uuid) -> bool {
+    let record = state
+        .store
+        .get_message(&message_id.to_string())
+        .ok()
+        .flatten();
+    let media_id = record.and_then(|record| record.media_id);
+    match state.session.delete_for_me(message_id) {
+        Ok(true) => {}
+        Ok(false) => return false,
+        Err(e) => {
+            warn!("could not delete message for me: {e}");
+            return false;
+        }
+    }
+    route_hops_app::forget(state, &message_id.to_string());
+    if let Ok(mut book) = state.seen_book.lock()
+        && book.forget(&message_id.to_string())
+    {
+        drop(book);
+        crate::save_seen_book(state);
+    }
+    if let Some(media_id) = media_id {
+        let still_referenced = state
+            .store
+            .list_messages()
+            .is_ok_and(|messages| {
+                messages
+                    .iter()
+                    .any(|message| message.media_id.as_deref() == Some(media_id.as_str()))
+            });
+        if !still_referenced
+            && let Ok(Some(media)) = state.store.get_media(&media_id)
+            && let Some(path) = media.local_path
+        {
+            view_once_app::remove_under_data_dir(state, &path);
+        }
+    }
+    true
+}
+
 /// Secondary side: enter the code shown on the primary.
 /// Sends a `LinkRequest` carrying only the code's hash; the
 /// device is linked only after the primary approves and
@@ -526,11 +604,14 @@ fn refresh_ui(state: &Arc<AppState>, weak: &Weak<AppWindow>) {
 }
 
 /// Park an edit/delete whose message has not landed yet.
-/// A held delete always wins over a held edit; between
-/// edits the newest wins.
+/// Delete-for-me (row gone) beats delete-for-everyone
+/// (tombstone), which beats an edit; between edits the
+/// newest wins.
 fn park_pending_sync(state: &AppState, message_id: &str, held: PendingSync) {
     let mut pending = load_pending_sync(state);
     let keep = match (pending.get(message_id), &held) {
+        (Some(PendingSync::DeleteForMe { .. }), _) => false,
+        (Some(PendingSync::Delete { .. }), PendingSync::DeleteForMe { .. }) => true,
         (Some(PendingSync::Delete { .. }), _) => false,
         (
             Some(PendingSync::Edit {
@@ -577,7 +658,33 @@ fn apply_pending_sync(state: &AppState, message_id: &str, held: PendingSync) {
                 },
             );
         }
+        PendingSync::DeleteForMe { .. } => {
+            delete_message_for_me_local(state, id);
+        }
     }
+}
+
+/// A peer message just landed: if a delete-for-me from an
+/// own device beat it here, remove the row now and report
+/// `true` so the caller skips the unread bump and
+/// notification (the delivered receipt still goes out —
+/// the frame did arrive). Only a parked delete-for-me is
+/// consumed; a parked edit/delete-for-everyone belongs to
+/// an own message and stays parked for its `SyncSent` copy.
+pub(crate) fn apply_parked_delete_for_me(state: &AppState, message_id: &str) -> bool {
+    let mut pending = load_pending_sync(state);
+    if !matches!(
+        pending.get(message_id),
+        Some(PendingSync::DeleteForMe { .. })
+    ) {
+        return false;
+    }
+    pending.remove(message_id);
+    save_pending_sync(state, &pending);
+    if let Ok(id) = Uuid::parse_str(message_id) {
+        delete_message_for_me_local(state, id);
+    }
+    true
 }
 
 /// Apply a `SyncEdit` from an own device. Authorised as
@@ -649,6 +756,43 @@ fn apply_sync_delete(
         }
         Ok(_) => {}
         Err(e) => warn!("could not apply synced delete: {e}"),
+    }
+}
+
+/// Apply a `SyncDeleteForMe` from an own device: remove our
+/// local copy outright, whoever sent the message. The peer
+/// is never told. A conversation mismatch is dropped (the
+/// frame does not describe the row we hold); an unknown
+/// message is parked until it lands, so arrival order
+/// cannot resurrect it.
+fn apply_sync_delete_for_me(
+    state: &Arc<AppState>,
+    weak: &Weak<AppWindow>,
+    conversation_id: &str,
+    message_id: &str,
+    deleted_millis: u64,
+) {
+    let Ok(id) = Uuid::parse_str(message_id) else {
+        return;
+    };
+    match state.store.get_message(message_id) {
+        Ok(Some(record)) => {
+            if !conversation_id.is_empty() && record.conversation_id != conversation_id {
+                warn!("sync delete-for-me conversation mismatch; dropped");
+                return;
+            }
+            if delete_message_for_me_local(state, id) {
+                refresh_ui(state, weak);
+            }
+        }
+        Ok(None) => {
+            park_pending_sync(
+                state,
+                message_id,
+                PendingSync::DeleteForMe { deleted_millis },
+            );
+        }
+        Err(e) => warn!("could not apply synced delete-for-me: {e}"),
     }
 }
 
@@ -810,6 +954,25 @@ pub fn handle_frame(
                 return true;
             }
             apply_sync_delete(state, weak, &message_id, deleted_millis);
+        }
+        LinkedDeviceFrame::SyncDeleteForMe {
+            conversation_id,
+            message_id,
+            deleted_millis,
+        } => {
+            // Own devices only: a peer sending this could
+            // otherwise delete messages from our devices.
+            if !own_other_devices(state).iter().any(|id| id == peer) {
+                warn!("sync delete-for-me from non-own device {peer}; dropped");
+                return true;
+            }
+            apply_sync_delete_for_me(
+                state,
+                weak,
+                &conversation_id,
+                &message_id,
+                deleted_millis,
+            );
         }
         LinkedDeviceFrame::SyncRead {
             conversation_id,
