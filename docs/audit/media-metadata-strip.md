@@ -92,12 +92,11 @@ payloads several times the buffer); malformed containers
 fail closed and the partial copy is deleted by the caller.
 
 Wired paths: picked-file chat send, forward of a received
-file, and share/export all stream-strip media containers
-copy-to-copy (`strip_media_file_streaming` in the app);
-unknown files share/send without being read at all. Only
-documents (PDF/OOXML/OLE) still take the whole-buffer
-document path — their rewrites (ZIP rebuild, in-place PDF
-blanking, OLE sector chains) are not streamable the same
-way — and bytes already in RAM (story/camera capture) keep
-the in-memory stripper. The streaming entry point itself
-errors on document magic rather than copying it unstripped.
+file, and share/export all stream-strip copy-to-copy
+(`strip_media_file_streaming` in the app), documents
+included via `document_strip_stream` (patch-plan PDF/OLE,
+entry-wise ZIP; see document-metadata-strip.md); unknown
+files share/send without being read at all, and bytes
+already in RAM (story/camera capture) keep the in-memory
+stripper. The media streaming entry point itself errors on
+document magic rather than copying it unstripped.

@@ -23,11 +23,24 @@ carrier who must be trusted to keep and forward it.
   keypairs. Targets are unlinkable to identities without the
   pairwise secret; the recipient can sign the tombstone ack
   because it derives the same slot key.
-- Payload: envelope JSON (or a media pointer) AEAD-sealed under
-  a pairwise-derived key, split into ≤1000-byte BEP 44 values
-  (payload capped at 64 KiB — envelopes/media pointers fit,
-  media bytes do not; oversized seals are refused honestly).
-  Chunks publish first, manifest last (commit point).
+- Payload: **no size cap** (chained-manifest slice,
+  2026-12-19). Chunk/segment indexes are `u32` (wire bound
+  `u32::MAX` chunks). Payloads ≤64 KiB keep the legacy
+  single-seal shape older builds fetch; larger payloads
+  chain segment manifests — each segment (128 chunk
+  records, ~125 KiB plaintext) is AEAD-sealed under a
+  segment-bound key, split into ≤1000-byte BEP 44 values,
+  and described by a segment manifest record (chunk range,
+  lengths, BLAKE3, next-segment link) in its own derived
+  slot. Publish order: chunks, segment manifests, root
+  manifest last (commit point, same padded slot size as
+  the ack tombstone). `publish_payload_streaming` deposits
+  from any reader with ≤2 segments resident;
+  `fetch_payload_to_writer` fetches segment-by-segment
+  into a spool writer verifying each segment first. App
+  envelope/SOS deposits and keeper re-seed/verify use the
+  streaming paths; receipt aggregation covers every record
+  while retaining a bounded subset (weakest always kept).
 - Replication: BEP 44 storage at the closest nodes; publish
   receipt `stored_at` is checked (0 = failure, never "sent").
   The DHT storage keeper (`dht_storage_check`) verifies
@@ -51,8 +64,8 @@ carrier who must be trusted to keep and forward it.
   retention. Instant-send/seen-on-next-online holds within
   DHT retention, typically minutes-to-hours, longer while the
   sender periodically republishes.
-- Cost scales linearly: ~880 payload bytes per BEP 44 record,
-  so a 10 MiB payload is ~12,000 records to publish, keep
+- Cost scales linearly: ~1000 sealed bytes per BEP 44 record,
+  so a 10 MiB payload is ~10,500 records to publish, keep
   seeded and fetch; one missing chunk retries next poll,
   never a partial payload. Unlimited = no artificial
   refusal, not instant/free at any size. Media bytes still
@@ -82,15 +95,15 @@ carrier who must be trusted to keep and forward it.
 
 ## Verification
 
-Core unit tests: chunking round-trip + BEP 44 value cap,
-missing/tampered chunk, >112 KiB chained segment manifests
-(chain links, replay-at-wrong-position refusal, root fits
-one record), `u32::MAX`-chunk manifest structural validity,
-legacy manifest JSON decode, streaming reader segment
-bounds, receipt aggregation over 10k records, manifest
-decode + tombstone + wrong secret/direction/epoch/expiry,
-slot separation, media pointer fits one chunk, outbox slot
-window / republish / expiry, inbox dedupe/prune. Integrated
+Core unit tests: seal geometry, bad-input refusal with
+>64 KiB accepted, ~300 KiB chained segment manifests
+(chain links, replay-at-wrong-position refusal, segment
+unseal reassembly, root/tombstone same padded size),
+`u32`-index structural validity at the wire bound,
+streaming reader segment bounds, receipt aggregation over
+10k records, slot round-trip/state hiding, directional
+targets, session-only unseal, seq advance, outbox
+slots/republish/expiry, inbox dedupe/cap/prune, epoch. Integrated
 fmt/clippy/workspace test + two-phone proof (sender sends,
 goes offline, recipient comes online and sees it; ack returns)
 owed in CI/device test.

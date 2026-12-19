@@ -1,14 +1,5 @@
 # Online-only P2P (offline features removed)
 
-> SUPERSEDED IN PART (2026-12-19, latest directive): the
-> public DHT mailbox + DHT storage check/auto-seed helper
-> (and story DHT mailbox) are PRESERVED and wired — see
-> `dht-mailbox.md` and `dht-storage-check.md`. What stays
-> removed is peer-custody store-and-forward (deposits
-> carried by other peers), SOS DHT mailbox, and the other
-> offline paths below. The DHT-mailbox tombstone bullet
-> below is history, not current state.
-
 Date: 2026-12-19. Owner directive: "offline ফিচার বাদ দাও।
 এটা online p2p meshenger".
 
@@ -18,7 +9,10 @@ Removed/disabled:
 - DHT offline mailbox + storage keeper/health
   (`dht_mailbox.rs`, `dht_storage_check.rs`,
   `dht_seed_keeper.rs`, app `dht_mailbox_app.rs`,
-  `dht_storage_health_app.rs` tombstoned, out of build) — no
+  `dht_storage_health_app.rs` tombstoned, out of build) and
+  story DHT mailbox (`story_dht_mailbox.rs`, app
+  `story_dht_app.rs`, `ingest_dht_frame` deleted; stories
+  fan out live to online audience only) — no
   publish-now/fetch-when-online, no re-seeding records for
   later fetch, no storage-health surface.
 - SOS DHT mailbox (`sos_mailbox.rs` tombstoned, out of
@@ -40,6 +34,9 @@ Removed/disabled:
   as `Unknown`, are priced out, and are never planned or
   recorded again. The relay map is `relay_map_app`
   (renamed from `mailbox_map_app`).
+- Pending group-key queue (`pending_group_keys`) deleted:
+  group keys are (re)distributed live when a handshake with
+  the member completes; no key is queued for an absent member.
 - `OfflineQueue` -> `OnlineRetryQueue`: in-memory, 120 s
   expiry; queued records older than the window are marked
   failed on flush (including leftovers from a previous run).

@@ -99,12 +99,35 @@ legitimate copy). Freshness at observe: issued beyond 30 s clock skew or
 expired over 1 h ago is rejected as gossip input (proof import of old
 bundles is unaffected). 3 new unit tests: replayed consistent/conflicting
 copy is Duplicate with proof retained, reused-nonce split roster still
-equivocates, stale/future copies rejected. Remaining known bounds:
-`MAX_TRACKED_CALLS` (32) / `MAX_PROOFS` (16) eviction could in theory be
-flooded by a colluding host + member signing many calls to push a target
-call's copies out before the conflicting copy arrives; comparison happens
-before the per-call copy bound, so copy flooding within one call cannot
-hide equivocation.
+equivocates, stale/future copies rejected. Tracked-call eviction flood fix (2026-12-19): the flat
+`MAX_TRACKED_CALLS` (32) soonest-expiry pool was floodable — a colluding
+host + member signing 32 junk calls after the target invite pushed the
+target's copies out (issued first, it expired soonest) before the
+conflicting copy arrived, and `MAX_PROOFS` (16) eviction re-admitted an
+equivocated call. Now admission is tiered by local relevance (pinned =
+copy signed for us / ringing / waiting / live, relevant = roster names
+us, foreign = gossip about somebody else's call) with separate per-tier
+call quotas (64/256/256), per-host quotas (8/32/32) and estimated byte
+budgets (8/8/4 MiB; a copy carries a ~6.7 KiB hex signature plus an
+unlimited roster). No live-window entry is ever evicted to admit a
+newcomer — admission refuses the newcomer (compared, not tracked), and
+only expired-window same-tier entries yield. Foreign pre-flood cannot
+consume the pinned reserve; same-host pinned flood hits the per-host
+quota and is refused, preserving the live target. Copies compact to
+window-covering representatives per commitment (a 1,000-member fan-out
+is a handful of copies, not one signature per member), comparison still
+happens before any storage bound. Equivocation refusal moved to compact
+tombstones (8192, 256/host, evidence-horizon expiry) separate from the
+16 retained proof bundles: proof flooding evicts old export bundles,
+never the refusal, and a later invite for a tombstoned call returns
+`AlreadyEquivocated` and is dropped. Tracked copies of a tombstoned
+call are freed, returning tier quota. Replay fingerprints raised to
+32768 with lowest-tier-first eviction. Honest remaining bound: a
+pre-flood that fills the pinned tier with live-window invites signed
+for us (64 calls / 8 per host inside the 60 s ring window) can leave a
+later target untracked until those windows expire; the invite itself
+still rings/declines through the normal flood guard, only gossip
+cross-check storage is refused.
 
 Limits: detection needs one honest member holding the other roster who can
 reach us before joining; a fully isolated victim cannot be caught by gossip.

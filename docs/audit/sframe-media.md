@@ -48,9 +48,12 @@ participant downstream.
   relays/recorded legs see only ciphertext, and no relay
   can make honest receivers accept altered or
   re-attributed media. Per-frame Ed25519 authorship
-  signatures are now implemented in core/pipeline
-  (`sframe-authorship.md`); app key distribution wiring
-  is the remaining step before this limit lifts.
+  signatures are implemented in core/pipeline and the app
+  key distribution is wired (`sframe-authorship.md`):
+  pinned authors must sign, and once the whole roster is
+  pinned unpinned authors are refused — the forge-another-
+  member gap closes for pinned authors, with the honest
+  pre-pin / mixed-version windows documented there.
 - A relay participant can decrypt what it forwards, as it
   could decode its own copy; it just cannot alter it
   undetectably.

@@ -44,10 +44,11 @@ bandwidth/storage/memory-adaptive limits remain.
 
 ## Honest remaining bounds
 
-- **Metadata stripping** (default on) is a whole-buffer container
-  rewrite: with it on, a sent file/story is read once, stripped,
-  and the stripped copy streamed. With it off, send/story paths
-  stream end-to-end. A streaming stripper is future work.
+- **Metadata stripping** (default on) streams for both media
+  containers (`metadata_strip_stream`) and documents
+  PDF/OOXML/OLE (`document_strip_stream`, patch-plan/entry-wise;
+  whole-buffer only over its structural caps or for bytes
+  already in RAM).
 - **Photo decode** still materialises the decoded RGBA image
   (viewer/thumbnail); the encoded bytes stream, pixels don't.
 - **Backup v3** embeds media base64 in one payload (in-memory).

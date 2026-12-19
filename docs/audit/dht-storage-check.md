@@ -71,9 +71,10 @@ superseded — do not re-delete them.
   returns. Mailbox expiry (7 d default) is a
   recipient-enforced upper bound, never extended by
   re-seeding.
-- Payloads over the core mailbox cap (64 KiB sealed
-  envelope) are refused at seal time and stay on the
-  live/queued path; media bytes never go on the DHT.
+- Superseded: payloads are uncapped (chained segment
+  manifests, streaming deposit/fetch) and media bytes
+  ride the DHT sealed, keeper re-seeding from the local
+  file — see `media-dht-mailbox.md`.
 - Two-phone proof owed: publish, sender offline,
   recipient online fetches + ack returns; keeper
   re-seed after record churn; health line counts match.

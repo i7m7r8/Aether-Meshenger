@@ -60,7 +60,20 @@ is serverless, so nothing leaves the device.
   newer typing. Unknown text and finished sentences
   (trailing punctuation) show no chips — nothing is
   guessed. Chips clear on send; the row is 44px targets
-  with EN/BN accessible labels. Display shows the
+  with EN/BN accessible labels. Chips follow the cursor,
+  not just the draft end (2026-12-19, same day): the
+  composer reports cursor/anchor byte offsets on every
+  edit and cursor move, suggestions key off the word at
+  the cursor, and a chip replaces only its matched span,
+  preserving text after it and re-placing the cursor
+  after the inserted text (separator space added only
+  when the following text does not already start with
+  whitespace or closing punctuation). A cursor strictly
+  inside a word expands to the whole word; a cursor at a
+  word boundary keys off the preceding text so phrase
+  continuation works before the next word; a non-empty
+  selection shows no chips, so a tap can never replace a
+  selection by surprise. Display shows the
   best-ranked 18 matches per keystroke (rendering bound,
   not a dictionary cap: all tables are searched and one
   more letter re-ranks the full set).
@@ -181,12 +194,35 @@ is serverless, so nothing leaves the device.
   Integrator: Slint generation (`TranslateChipItem`,
   `set_translate_chips`, `on_compose_draft_changed`,
   `on_apply_translate_chip`, `get/set_message_input`)
-  in integrated fmt/clippy/test. Honest limit: chips
-  key off the draft end, so mid-text cursor edits do
-  not get suggestions; programmatic draft loads (edit
-  message, scheduled edit) refresh on the next keystroke.
+  in integrated fmt/clippy/test. Mid-text cursor slice
+  (same day): standalone rustc harness over the real
+  tables passes all 13 tests including the new
+  `compose_chips_follow_a_mid_text_cursor` (partial word
+  mid-text, cursor inside a word expanding to the whole
+  word, phrase completion before/after the space,
+  Bengali partial mid-text, closing-punctuation
+  separator, start-of-draft and finished-punctuation
+  honesty, out-of-range cursor clamp); `rustfmt
+  --edition 2024` clean; Slint brace/paren balance 0.
+  Integrated compile/test still NOT locally proven
+  (`cargo check -p aether-app --lib` sat 200s on
+  package-cache/build-directory locks, parallel agents).
+  Integrator: Slint generation for the new callback
+  signatures (`compose-draft-changed(string, int, int)`,
+  `apply-translate-chip(...) -> int`), `TranslateChipItem
+  .replace-end`, and the TextInput cursor API used
+  (`cursor-position-byte-offset` /
+  `anchor-position-byte-offset` out properties,
+  `set-selection-offsets`, `focus()`, verified against
+  the vendored i-slint-compiler 1.19.1 builtin element
+  definitions) in integrated fmt/clippy/test.
 - Device proof owed: long-press an English, a Bengali and
   a Banglish message; check gloss rows, coverage line,
   copy, and the sheet at 360px in EN and BN. Type `tha`,
   `kemon ac`, `আমি ভাল` in the composer; check chip row,
-  tap-to-replace, send clears chips, 360px EN/BN.
+  tap-to-replace, send clears chips, 360px EN/BN. Move
+  the cursor into the middle of a typed sentence (inside
+  a word, after a partial word, after a space before the
+  next word), check chips follow, tap one and check the
+  following text is untouched and the cursor lands after
+  the inserted text; select text and check chips hide.

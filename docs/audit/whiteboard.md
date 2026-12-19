@@ -29,6 +29,13 @@ no shared canvas; Jami has no group whiteboard.
   frame) and an offline member converges on next open. The
   legacy whole-board `Snapshot` op still merges for older
   builds.
+- Snapshot wire bug fixed with the text tool: `CanvasOp` is
+  an internally-tagged enum, so serde buffers its content
+  and the integer keys of stroke segment maps arrived as
+  strings and failed to parse — snapshot answers were
+  dropped as bad frames on receipt. Segment/text-piece
+  maps now deserialise string keys explicitly
+  (`de_u32_map`); the wire format is unchanged.
 - Wire: ratchet-encrypted custom frames (kind `whiteboard`)
   fanned out over each member's 1:1 ratchet, same path as poll
   votes. Claimed author must equal the authenticated sender and
@@ -39,6 +46,25 @@ no shared canvas; Jami has no group whiteboard.
   6 colours, 3 pen widths, undo, clear-for-everyone, EN+BN,
   accessible labels, normalised 0..10000 coordinates so the
   board renders identically on phone and desktop.
+- Text tool: Pen/Text toggle in the overlay. Type a label,
+  tap the board to place it (colour chips + 3 text sizes
+  shared with the pen row). A label is a first-class CRDT
+  item (`CanvasText` + `TextPiece` ops): author-bound,
+  epoch-tagged, content in numbered 1024-char pieces
+  (transport chunk, not a limit — any length, Bengali/emoji
+  split on character boundaries), erased by the same
+  tombstone op (undo covers strokes and texts as one stack,
+  author-only), dropped by clear/epoch, and carried in
+  snapshot chunks (4096 chars per chunk, split at piece
+  boundaries) so offline members converge with text too.
+  Control/bidi-override characters are refused (ZWJ/ZWNJ
+  kept for Bengali); empty labels never send. Capability
+  `whiteboard_text` advertised. Old saved boards and old
+  snapshot frames without a `texts` field still load/merge
+  (`#[serde(default)]`). SVG export carries labels as
+  escaped `<text>`/`<tspan>`; PNG export has no font engine
+  (no bundled font), so labels are absent from PNG — stated
+  here, not faked.
 - Image export (`crates/aether-app/src/whiteboard_export_app.rs`):
   explicit Save PNG / Share image / Save SVG row in the
   overlay. PNG is a 2048×2048 anti-aliased render on white
@@ -52,7 +78,34 @@ no shared canvas; Jami has no group whiteboard.
   conversation/member identifiers leave with the image.
   An empty board exports nothing and says so (EN+BN).
 
+- SVG import (`crates/aether-app/src/whiteboard_import_app.rs`):
+  Import SVG button in the overlay opens the native picker
+  (`.svg` filter); the picked drawing's strokes join the board
+  as the importer's own strokes and fan out like hand-drawn
+  ones (undo/clear apply). Hand-rolled safe-subset parser, no
+  XML/SVG engine in the APK: `path` (all commands, curves/arcs
+  flattened adaptively), line/polyline/polygon/rect (rounded
+  corners)/circle/ellipse, nested `g`/`svg`, transforms,
+  inherited stroke/fill/width/opacity from attributes and
+  `style`, hex/`rgb()`/named colours, `viewBox`
+  aspect-preserving fit. Filled shapes import as outlines in
+  their fill colour; our own export's white paper rect is
+  recognised, so export → import round-trips. `script`,
+  `image`, `use`, `text`, CSS blocks and unknown elements are
+  never executed/fetched/rendered — skipped and counted in the
+  status line (EN+BN). `DOCTYPE`/`ENTITY` refused outright;
+  only predefined/numeric entities decode. Read bounded while
+  reading (64 MiB anti-DoS bound, refused whole, never
+  half-imported); flattened points safety-bounded likewise.
+
 ## Honest limits
+
+- SVG import subset: no text rendering, no gradients/patterns
+  (`url(...)` paint falls back to inherited/default), no CSS
+  class selectors or `style` blocks, no `<use>` resolution, no
+  raster images. Unsupported content is counted in the status
+  line, never silently dropped; a file with nothing drawable
+  is refused with a localised reason.
 
 - No server queue for canvas ops: a stroke drawn while a member
   is offline reaches them via snapshot merge when either side
@@ -64,13 +117,18 @@ no shared canvas; Jami has no group whiteboard.
   set, and index/total are progress diagnostics only.
 - Erase tombstones are kept until the next clear; a board that
   is never cleared keeps one UUID per erased stroke.
-- Drawing is pointer-only; there is no text/shape tool and no
-  per-stroke colour change after the fact.
+- No shape tool and no per-item colour/size change or move
+  after placement (erase + re-place instead). Text labels
+  render with the device font, so exact glyph shapes vary
+  by phone; position/size/colour/content converge exactly.
+  PNG export omits text labels (no font rasteriser); SVG
+  export includes them.
 - Export is a snapshot of this device's current board: a
   stroke still in flight from another member is not in the
   image until it arrives (same convergence rule as the
   overlay itself).
 - Device proof owed: two/three-phone live drawing, offline
   member catch-up on open, clear while a stroke is in flight,
-  undo, 360px layout, PNG save to Downloads + share sheet +
-  SVG open in another app.
+  undo (stroke and text), text placement in BN + EN, 360px layout, PNG save to Downloads + share sheet +
+  SVG open in another app, SVG import (own export round-trip
+  and a foreign editor's file) reaching the other phone.

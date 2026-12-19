@@ -60,19 +60,46 @@ Membership authentication is not authorship.
 
 ## Honest limits / remaining wiring
 
-- **App distribution not yet wired.** The core/pipeline
-  option is implemented and tested, but no app code arms
-  it yet, and the `sframe_authorship` capability is
-  deliberately not advertised until it does. The intended
-  wiring: each participant generates a per-call ephemeral
-  Ed25519 authorship keypair (compromise ≠ identity
-  compromise), distributes the public half in a new
-  group-call frame signed by their hybrid identity over
-  call id ‖ peer id ‖ authorship key, receivers pin it;
-  signing starts only after distribution, `require` turns
-  on once the whole roster is pinned (or by host flag in
-  the media-key frame). Until then group media keeps
-  membership-only authorship — do not claim otherwise in UI.
+- **App distribution wired.** Each participant generates a
+  per-call ephemeral Ed25519 authorship keypair at hosting /
+  accept (compromise ≠ identity compromise, secret wiped on
+  call end, never persisted) and distributes the public
+  half in a `GroupCallFrame::AuthorshipKey` announcement:
+  hybrid-signed per recipient over domain ‖ call id ‖
+  sender ‖ recipient ‖ key ‖ window ‖ nonce (120 s TTL,
+  nonce replay cache shared with invite/signal frames),
+  verified against the sender's session identity key, never
+  a frame-carried key. Host sends it with invite + media
+  key, joiners with the Join fan-out to the whole roster
+  (members still ringing pin it against the invite), and it
+  is re-announced with every media-key rotation so a missed
+  or expired copy recovers. Pins are first-key-wins per
+  (call, peer) and roster-only; a conflicting re-pin is
+  refused. `arm_relay_tree` arms signer + pinned verifiers
+  on the pipeline (distribution precedes leg creation, so
+  signing starts after distribution); `require` turns on
+  once every non-left roster participant is pinned. Before
+  that, pinned authors are signature-checked and unpinned
+  ones keep membership authentication. Capability
+  `sframe_authorship` advertised. Remaining honest windows:
+  a signed packet arriving before its author's announcement
+  is dropped (transient, media recovers); a pre-authorship
+  peer never announces, so `require` stays off and that
+  peer cannot open signed media — same mixed-version class
+  as `sframe_media` itself. Multi-phone device proof owed.
+- **Status UI wired.** The group-call header carries an
+  authorship line (`group-call-authorship`, Rust
+  `authorship_status_text` EN+BN, accessible label):
+  signing armed, pinned-of-joined count (joined =
+  connecting/connected only, mirroring
+  `authorship_config` accounting so the UI never claims
+  more than the pipeline enforces), the pipeline's
+  signature-verified packet counter once non-zero, and —
+  while any joined participant is unpinned — an explicit
+  "partial … the rest membership-checked only" window
+  instead of a verified claim. Unsigned / not-armed is
+  named as such; outside a live session (ringing invite
+  included) the line is empty.
 - Classical strength only: a quantum attacker who is a
   roster member could forge Ed25519 authorship. The
   hybrid-signed hash-chain checkpoint above is the

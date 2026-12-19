@@ -108,6 +108,13 @@ stream with `/Info` straddling the scan chunk):
   string), and the app then runs the authoritative
   whole-buffer stripper for that one file. Behaviour is
   identical either way; only memory differs.
+- Equivalence testing exposed a whole-buffer privacy bug,
+  fixed in the same slice: `blank_pdf_strings` treated the
+  second `<` of a `<<` dictionary open as a hex-string
+  start running to the next `>`, so Info values were only
+  hex-digit-blanked (`Secret` → `S00r0t`, non-hex letters
+  readable). It now skips `<<`; Info strings blank fully
+  on both paths.
 - Known informational divergence: `removed_blocks` can
   differ by a count in pathological overlaps (an orphan-XMP
   packet inside an already-replaced metadata stream, an

@@ -193,6 +193,10 @@ impl PushManager {
         // surfaces as `WakeOutcome::Failed` and the message stays
         // queued for the next flush.
         let http = reqwest::Client::builder()
+            // Peer-supplied endpoint: never follow redirects
+            // (a hostile contact could bounce the wake POST
+            // onto a LAN service; external-handoffs audit).
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());

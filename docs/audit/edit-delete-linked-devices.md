@@ -72,9 +72,51 @@ across linked devices (own devices and a peer's devices).
   device offline at edit/delete time converges only if a
   later copy reaches it (no server, no queue). The parked
   pending-edit store covers reordering, not absence.
-- Delete-for-me has no app UI caller yet and is not synced;
-  when it ships it needs the same treatment.
+- Delete-for-me now ships with the same treatment (below).
 - Compile/test not locally proven (parallel-agent build
   lock contention); integrated fmt/clippy/test + manual CI
   is the verdict. Two/three-device proof owed: edit/delete
   on phone A visible on own tablet B and peer phone+tablet.
+
+## Delete-for-me UI + linked sync (2026-12-19, later round)
+
+- UI: message sheet now offers **Delete for me** for any
+  message (peer, own, tombstone placeholder — the sheet
+  opens on tombstones too, with only that row) and
+  **Delete for everyone** for own not-yet-deleted messages.
+  Both are two-tap confirm (first tap arms, label gains
+  "Tap again to confirm" EN+BN); an honest note says
+  delete-for-me removes it from all your linked devices
+  while the other side keeps their copy. New callback
+  `delete-message-for-me(string)`.
+- Local delete (`delete_message_for_me_local`): row,
+  reactions, pin, online-retry queue, route-hop and seen
+  records, and the media file under the data directory
+  when no remaining message references it.
+- Sync: new `LinkedDeviceFrame::SyncDeleteForMe`, sent to
+  own devices after the local delete (even if the row was
+  already gone here). Receiver trusts it only from an own
+  signed-list device — a peer forging it is dropped, or
+  anyone could delete messages from our devices — checks
+  the conversation matches the held row, and parks it when
+  the message has not landed yet (delete-for-me beats
+  delete-for-everyone beats edit). A parked delete-for-me
+  applies on `SyncSent` arrival and on peer delivery,
+  where it also suppresses the unread bump and
+  notification (delivered receipt still sent).
+- Also restored: `sync_edit_to_own_devices` /
+  `sync_delete_to_own_devices` existed but had no callers;
+  `send_message_edit` / `send_message_delete` call them
+  again after the peer fan-out.
+- Tests: `SyncDeleteForMe` frame round-trip;
+  `delete_for_me_local_sync_and_parked_arrival` (any-sender
+  + tombstone + idempotent, peer forgery dropped, own
+  device applies, park-then-arrival removes).
+- Honest limits: sync copies are best-effort like the
+  others (own device offline at delete time converges only
+  if a later copy reaches it; parked entries have no
+  expiry, same as parked edits). Old builds do not know
+  the new frame variant and ignore it, so a mixed-version
+  own device keeps its copy until updated. The media
+  record (hash metadata) stays; only the file goes, same
+  as the disappearing sweep. Two/three-device proof owed.

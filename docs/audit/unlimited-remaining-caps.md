@@ -95,7 +95,7 @@ instead of edited underneath them:
   are transport segmentation; counts are unlimited).
 - **Eviction caches, not feature caps**: pooled connections
   512 (evicted peer redials), group-leg replay cache 4096,
-  roster-gossip tracked calls 32 / proofs 16, retired call
+  roster-gossip tiered tracked calls 64 pinned/256 relevant/256 foreign (per-host + byte quotas, live entries never evicted for admission) / proofs 16 + 8192 equivocation tombstones, retired call
   ids 8, thumbnail caches 48/240, capability/prekey tables
   1,000,000, location-trail 1,000,000 points with decimation
   (share itself never stops), endpoint address sets 64/128

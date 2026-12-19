@@ -24,6 +24,9 @@ except the brand-note string, updated in both languages.
 - Composer: Signal row — plain +, borderless grey pill field
   (16px), plain emoji, blue mic/send circle in both states
   (was grey mic / gradient send), 150ms background animation.
+  Deepened in composer-signal-fidelity.md: multiline growing
+  pill, emoji/camera inside the pill, whitespace-only keeps
+  mic, + rotates to x, "Aether message" hint.
 - Ticks: read/viewed no longer bright teal — Signal white checks;
   Seen time carries the read state.
 - Call: accept green / end red / active white-on-dark controls,

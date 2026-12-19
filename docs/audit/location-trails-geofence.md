@@ -279,3 +279,109 @@ Follow-up slice, 2026-12-19. No solo push.
   two-phone proof owed: enable, receive trail, kill app,
   reopen while share live (trail continues), disable
   (rows gone), saved map renders EN/BN at 360 px.
+
+## GPX export (privacy-first)
+
+Follow-up slice, 2026-12-19. No solo push.
+
+- Gap: a trail could be viewed (schematic map) or saved
+  encrypted, but never taken to another mapping app; a
+  naive GPX dump would have exported exact coordinates,
+  times, and identifiers in plaintext.
+- Core (`location_trail.rs`): `write_gpx` streams GPX 1.1
+  (one point at a time, unlimited trail) under
+  `GpxExportOptions`. **Defaults are the private ones**:
+  area ~500 m grid snap (same grid as sender-side share
+  precision), no timestamps, both ends trimmed 250 m so
+  home/work endpoints are cut. Exact coordinates, times
+  (UTC, second precision), city snap, keep-ends, and 1 km
+  trim are explicit choices. Segments split on >5 minute
+  gaps; snapped duplicates without times are dropped (they
+  would reveal how long the sharer stayed). Validation and
+  trimming happen before the first byte — empty,
+  trimmed-away, and invalid exports write nothing and are
+  honest errors, never an empty "success" file.
+- The file carries **no** peer/conversation/share id, no
+  name, no geofence (fences never export), no accuracy or
+  source, no bounds, and no export-time metadata; the
+  generic file name is `aether-location-trail.gpx`.
+- App (`location_trail_app.rs` + panel UI EN/BN): GPX
+  section with precision / times / trim chips (private
+  defaults preselected) and an honesty note (GPX is not
+  encrypted; exact/times reveal route and routine; export
+  someone else's trail only with their consent). Save /
+  Share per live share and per saved trail, verified to
+  belong to the open chat; status reports points written /
+  omitted plus the privacy summary. Plaintext scratch in
+  app-private `trail-exports/` is deleted after a
+  shared-storage save or any failure, and pruned at the
+  next export after a share (the receiving app must read
+  it first).
+- Tests written: core private defaults (trim/snap/no
+  times/no metadata, counts add up), exact+times opt-in
+  with segment split and RFC 3339 conversion, refusals
+  write nothing; app option parsing/summary EN/BN.
+- Honest limits: once saved/shared, the GPX is plaintext
+  outside Aether's control — that is what export means,
+  and the note says so. A trail whose share ended and was
+  never saved cannot be exported (it no longer exists).
+  Integrated compile/test verdict is the integrator's
+  fmt/clippy/test + manual CI (parallel build contention);
+  two-phone proof owed: default GPX opens in a mapping
+  app with trimmed area points and no times, exact+times
+  matches the route, BN panel at 360 px.
+
+## GPX import
+
+Follow-up slice, 2026-12-19. No solo push.
+
+- Gap: GPX export existed, but a trail from another
+  mapping app (or our own export) could not come back in.
+- Core (`location_trail.rs`): `read_gpx` streams a GPX
+  1.0/1.1 document through a bounded tokenizer — no
+  DOCTYPE/ENTITY (refused outright, so no XXE or
+  entity-expansion surface), no external fetches, tag/text
+  buffers capped, namespace prefixes tolerated by local
+  name, CDATA/comments handled. Track points win, then
+  route points, then waypoints. Points are unlimited;
+  the kept trail thins like a live one (10 m / 60 s)
+  while distance accumulates from every point **within**
+  its segment, so a segment jump never invents travel
+  and a waypoint-only file imports with zero distance.
+  Invalid-coordinate points are skipped and counted.
+  RFC 3339 times (offsets, fractional seconds, calendar
+  validation) are honoured; missing times are filled
+  with the import time for ordering only and reported
+  honestly (`has_timestamps`). Imported points carry
+  manual/unknown accuracy, so they can never fire a
+  geofence. The track/metadata name is sanitised for
+  local display only.
+- App (`location_trail_app.rs` + panel UI EN/BN): "Import
+  GPX trail" in the location panel opens the native file
+  picker (no extension filter; contents validated
+  strictly), streams the parse on a worker thread, and
+  saves the trail encrypted into the open chat's saved
+  trails with its schematic map, Remove, and GPX
+  re-export. Importing is the opt-in: it turns trail
+  saving on (panel note + status say so; turning saving
+  off deletes it like every saved trail). The file is
+  only read on-device — never uploaded, never sent to
+  the chat; cancelling changes nothing. Status reports
+  name, points, distance, segments, skipped points, and
+  whether times came from the file — never coordinates.
+- Tests: core export→import round-trip, foreign file
+  (namespaces/entities/offset times/elevation/two
+  segments/invalid point/stray waypoint), route and
+  waypoint fallbacks, XXE/non-GPX/empty refusals,
+  calendar validation — standalone harness 16/16 for the
+  whole `location_trail` suite (parallel cargo lock
+  contention). App test: imported row saves, opt-in
+  semantics, EN/BN status/error text.
+- Honest limits: elevation is reported in stats but not
+  drawn (no elevation profile yet); segment endpoints
+  mid-file may thin out of the drawn line (distance
+  still counts every point); integrated compile/test is
+  the integrator's fmt/clippy/test + manual CI. Device
+  proof owed: pick a real GPX from a mapping app, map
+  renders in the saved list EN/BN at 360 px, re-export
+  round-trips, cancel is silent.
