@@ -1,0 +1,529 @@
+//! Linked devices, Signal-style, with no server.
+//!
+//! Model: one identity (hybrid signing key) owns up to
+//! [`MAX_LINKED_DEVICES`] devices. The primary device holds the
+//! identity secret and signs the device list
+//! ([`SignedDeviceList`]); every other device is a separate
+//! endpoint with its own ratchet sessions
+//! (`aether_crypto::MultiDeviceRatchet`, one session per peer
+//! device — a sender encrypts a copy per recipient device).
+//!
+//! Linking: the primary shows a short-lived link code
+//! ([`LinkedDeviceBook::begin_link`]); the new device proves it
+//! saw the code by sending a [`LinkedDeviceFrame::LinkRequest`]
+//! carrying only the code's hash. The primary approves
+//! explicitly ([`LinkedDeviceBook::approve_link`]) — a correct
+//! code alone never links anything — then broadcasts the new
+//! signed list. Revocation is a new signed list with a higher
+//! sequence; receivers accept a list only when the signature
+//! verifies against the identity key AND the sequence is newer
+//! than the one they hold, so a revoked device cannot replay
+//! an old list to resurrect itself.
+//!
+//! Self-sync: sent messages, read marks and settings changes
+//! fan out to own devices as [`LinkedDeviceFrame::SyncSent`]
+//! etc. over the per-device ratchet; [`SyncDedupe`] makes
+//! re-delivery harmless.
+//!
+//! Honest limits: there is no server directory, so a peer only
+//! learns our device list from us (signed, over an existing
+//! session or the invite). A device linked while a peer is
+//! offline receives nothing until the peer next sees the new
+//! list — the UI must not claim otherwise.
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+
+use aether_crypto::Identity;
+use aether_crypto::hash::blake3_hex;
+use aether_crypto::sig::{HybridSignature, HybridVerifyingKey};
+
+use crate::envelope::CustomFrame;
+use crate::{MessagingError, Result};
+
+/// `CustomFrame.kind` for linked-device frames.
+pub const LINKED_DEVICE_KIND: &str = "linked_device";
+/// Signal caps linked devices at five; so do we.
+pub const MAX_LINKED_DEVICES: usize = 5;
+/// A link code stays valid this long.
+pub const LINK_CODE_TTL_MILLIS: u64 = 5 * 60 * 1_000;
+/// Wrong-code attempts before the pending link is burned.
+pub const LINK_CODE_MAX_ATTEMPTS: u32 = 5;
+const DEVICE_LIST_DOMAIN: &[u8] = b"aether linked-device list v1";
+
+/// One device belonging to an identity.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeviceRecord {
+    /// Endpoint id (hex) of this device.
+    pub device_id: String,
+    /// User-visible name, e.g. "Redmi 14C".
+    pub name: String,
+    /// "android" / "desktop" / free-form platform tag.
+    pub platform: String,
+    /// When the primary approved this device (Unix millis).
+    pub linked_at_millis: u64,
+    /// Last authenticated activity seen from it (Unix millis).
+    pub last_active_millis: u64,
+    /// The primary holds the identity secret; exactly one.
+    pub primary: bool,
+}
+
+/// The identity-signed device list. `seq` only ever grows.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SignedDeviceList {
+    /// Monotonic list version.
+    pub seq: u64,
+    /// Devices, primary first.
+    pub devices: Vec<DeviceRecord>,
+    /// Hybrid signature (hex) over [`Self::signing_bytes`].
+    pub signature_hex: String,
+}
+
+impl SignedDeviceList {
+    /// Canonical bytes the signature covers.
+    #[must_use]
+    pub fn signing_bytes(seq: u64, devices: &[DeviceRecord]) -> Vec<u8> {
+        let mut out = DEVICE_LIST_DOMAIN.to_vec();
+        out.extend_from_slice(&seq.to_be_bytes());
+        for d in devices {
+            for field in [&d.device_id, &d.name, &d.platform] {
+                out.extend_from_slice(&(field.len() as u32).to_be_bytes());
+                out.extend_from_slice(field.as_bytes());
+            }
+            out.extend_from_slice(&d.linked_at_millis.to_be_bytes());
+            out.extend_from_slice(&d.last_active_millis.to_be_bytes());
+            out.push(u8::from(d.primary));
+        }
+        out
+    }
+
+    /// Sign a list with the primary identity.
+    #[must_use]
+    pub fn sign(identity: &Identity, seq: u64, devices: Vec<DeviceRecord>) -> Self {
+        let signature = identity.sign(&Self::signing_bytes(seq, &devices));
+        Self {
+            seq,
+            devices,
+            signature_hex: hex_encode(&signature.to_bytes()),
+        }
+    }
+
+    /// Verify against the identity's public signing key.
+    ///
+    /// # Errors
+    /// Malformed signature hex/bytes or signature mismatch.
+    pub fn verify(&self, public: &HybridVerifyingKey) -> Result<()> {
+        let bytes = hex_decode(&self.signature_hex)
+            .ok_or_else(|| MessagingError::Invalid("bad device-list signature".into()))?;
+        let signature = HybridSignature::from_bytes(&bytes)
+            .map_err(|e| MessagingError::Invalid(format!("bad device-list signature: {e}")))?;
+        HybridSignature::verify(
+            public,
+            &Self::signing_bytes(self.seq, &self.devices),
+            &signature,
+        )
+        .map_err(|e| MessagingError::Invalid(format!("device list verification failed: {e}")))
+    }
+
+    /// Structural sanity: 1..=cap devices, exactly one primary,
+    /// no duplicate ids. Checked before any list is applied.
+    #[must_use]
+    pub fn is_sane(&self) -> bool {
+        !self.devices.is_empty()
+            && self.devices.len() <= MAX_LINKED_DEVICES
+            && self.devices.iter().filter(|d| d.primary).count() == 1
+            && {
+                let mut seen = BTreeSet::new();
+                self.devices.iter().all(|d| seen.insert(&d.device_id))
+            }
+    }
+}
+
+/// Wire frames, ratchet-encrypted via [`CustomFrame`].
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum LinkedDeviceFrame {
+    /// New device → primary: "I saw the code, link me."
+    LinkRequest {
+        /// The requesting device.
+        device: DeviceRecord,
+        /// BLAKE3 hex of the link code (never the code itself).
+        code_hash: String,
+    },
+    /// Primary → everyone: the new signed list (approve/revoke).
+    DeviceList {
+        /// Signed list, higher `seq` wins.
+        list: SignedDeviceList,
+    },
+    /// Own device → own devices: a message we sent, for sync.
+    SyncSent {
+        /// Conversation the message went to.
+        conversation_id: String,
+        /// Message id (dedupe key).
+        message_id: String,
+        /// Message body.
+        body: String,
+        /// Send time (Unix millis).
+        sent_at_millis: u64,
+    },
+    /// Own device → own devices: conversation read up to here.
+    SyncRead {
+        /// Conversation read.
+        conversation_id: String,
+        /// Read-up-to time (Unix millis).
+        read_up_to_millis: u64,
+    },
+}
+
+impl LinkedDeviceFrame {
+    /// Wrap for the ratchet custom-frame passthrough.
+    ///
+    /// # Errors
+    /// Serialisation failure (should not happen).
+    pub fn to_custom_frame(&self) -> Result<CustomFrame> {
+        Ok(CustomFrame {
+            kind: LINKED_DEVICE_KIND.to_string(),
+            payload_json: serde_json::to_string(self)?,
+        })
+    }
+
+    /// Parse a custom frame; `None` for other kinds/malformed.
+    #[must_use]
+    pub fn from_custom_frame(frame: &CustomFrame) -> Option<Self> {
+        if frame.kind != LINKED_DEVICE_KIND {
+            return None;
+        }
+        serde_json::from_str(&frame.payload_json).ok()
+    }
+}
+
+/// A pending link awaiting primary approval.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingLink {
+    /// Hash of the code the primary displayed.
+    pub code_hash: String,
+    /// When the code expires (Unix millis).
+    pub expires_at_millis: u64,
+    /// Wrong-code attempts so far.
+    pub attempts: u32,
+    /// Device that presented the correct code, awaiting approval.
+    pub requesting: Option<DeviceRecord>,
+}
+
+/// Why a link step was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkRefusal {
+    /// No link in progress, or it expired/was burned.
+    NoPendingLink,
+    /// Code hash did not match.
+    WrongCode,
+    /// Already at [`MAX_LINKED_DEVICES`].
+    DeviceCapReached,
+    /// Device id already linked.
+    AlreadyLinked,
+    /// Nobody is waiting for approval.
+    NothingToApprove,
+    /// The primary cannot unlink itself.
+    CannotUnlinkPrimary,
+    /// No such device.
+    UnknownDevice,
+}
+
+/// Our own device book: current signed list + pending link.
+/// Persisted by the app in the encrypted store.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LinkedDeviceBook {
+    /// Current list (signed by the primary; on a secondary this
+    /// is the newest verified list received).
+    pub list: SignedDeviceList,
+    /// In-progress link, primary side only.
+    pub pending: Option<PendingLink>,
+}
+
+impl LinkedDeviceBook {
+    /// Fresh book for a brand-new primary device.
+    #[must_use]
+    pub fn new_primary(identity: &Identity, own: DeviceRecord) -> Self {
+        let mut own = own;
+        own.primary = true;
+        Self {
+            list: SignedDeviceList::sign(identity, 1, vec![own]),
+            pending: None,
+        }
+    }
+
+    /// Start linking: returns the code to display (the book
+    /// keeps only its hash). Caller supplies fresh randomness
+    /// as 8 decimal digits worth of entropy via `code`.
+    ///
+    /// # Errors
+    /// [`LinkRefusal::DeviceCapReached`] at the cap.
+    pub fn begin_link(
+        &mut self,
+        code: &str,
+        now_millis: u64,
+    ) -> std::result::Result<(), LinkRefusal> {
+        if self.list.devices.len() >= MAX_LINKED_DEVICES {
+            return Err(LinkRefusal::DeviceCapReached);
+        }
+        self.pending = Some(PendingLink {
+            code_hash: blake3_hex(code.as_bytes()),
+            expires_at_millis: now_millis + LINK_CODE_TTL_MILLIS,
+            attempts: 0,
+            requesting: None,
+        });
+        Ok(())
+    }
+
+    /// A device presented a code hash. Correct code parks the
+    /// device for explicit approval; it does NOT link yet.
+    ///
+    /// # Errors
+    /// See [`LinkRefusal`]; wrong codes burn the pending link
+    /// after [`LINK_CODE_MAX_ATTEMPTS`].
+    pub fn present_code(
+        &mut self,
+        device: DeviceRecord,
+        code_hash: &str,
+        now_millis: u64,
+    ) -> std::result::Result<(), LinkRefusal> {
+        let Some(pending) = &mut self.pending else {
+            return Err(LinkRefusal::NoPendingLink);
+        };
+        if now_millis > pending.expires_at_millis {
+            self.pending = None;
+            return Err(LinkRefusal::NoPendingLink);
+        }
+        if code_hash != pending.code_hash {
+            pending.attempts += 1;
+            if pending.attempts >= LINK_CODE_MAX_ATTEMPTS {
+                self.pending = None;
+            }
+            return Err(LinkRefusal::WrongCode);
+        }
+        if self
+            .list
+            .devices
+            .iter()
+            .any(|d| d.device_id == device.device_id)
+        {
+            return Err(LinkRefusal::AlreadyLinked);
+        }
+        pending.requesting = Some(device);
+        Ok(())
+    }
+
+    /// Primary approves the parked device: new signed list.
+    ///
+    /// # Errors
+    /// [`LinkRefusal::NothingToApprove`] / cap.
+    pub fn approve_link(
+        &mut self,
+        identity: &Identity,
+        now_millis: u64,
+    ) -> std::result::Result<SignedDeviceList, LinkRefusal> {
+        let Some(pending) = self.pending.take() else {
+            return Err(LinkRefusal::NothingToApprove);
+        };
+        let Some(mut device) = pending.requesting else {
+            return Err(LinkRefusal::NothingToApprove);
+        };
+        if now_millis > pending.expires_at_millis {
+            return Err(LinkRefusal::NoPendingLink);
+        }
+        if self.list.devices.len() >= MAX_LINKED_DEVICES {
+            return Err(LinkRefusal::DeviceCapReached);
+        }
+        device.primary = false;
+        device.linked_at_millis = now_millis;
+        device.last_active_millis = now_millis;
+        let mut devices = self.list.devices.clone();
+        devices.push(device);
+        self.list = SignedDeviceList::sign(identity, self.list.seq + 1, devices);
+        Ok(self.list.clone())
+    }
+
+    /// Primary revokes a device: new signed list without it.
+    /// Its ratchet sessions must be dropped by the caller.
+    ///
+    /// # Errors
+    /// Primary/unknown device.
+    pub fn unlink(
+        &mut self,
+        identity: &Identity,
+        device_id: &str,
+    ) -> std::result::Result<SignedDeviceList, LinkRefusal> {
+        let Some(record) = self.list.devices.iter().find(|d| d.device_id == device_id) else {
+            return Err(LinkRefusal::UnknownDevice);
+        };
+        if record.primary {
+            return Err(LinkRefusal::CannotUnlinkPrimary);
+        }
+        let devices: Vec<_> = self
+            .list
+            .devices
+            .iter()
+            .filter(|d| d.device_id != device_id)
+            .cloned()
+            .collect();
+        self.list = SignedDeviceList::sign(identity, self.list.seq + 1, devices);
+        Ok(self.list.clone())
+    }
+
+    /// Apply a received list (peer telling us their devices, or
+    /// primary telling us ours): signature + sanity + newer seq
+    /// or it is ignored. Returns true when applied.
+    pub fn apply_remote_list(
+        &mut self,
+        list: SignedDeviceList,
+        public: &HybridVerifyingKey,
+    ) -> bool {
+        if list.seq <= self.list.seq || !list.is_sane() || list.verify(public).is_err() {
+            return false;
+        }
+        self.list = list;
+        true
+    }
+
+    /// Note authenticated activity from a linked device.
+    pub fn note_active(&mut self, device_id: &str, now_millis: u64) {
+        if let Some(d) = self
+            .list
+            .devices
+            .iter_mut()
+            .find(|d| d.device_id == device_id)
+        {
+            d.last_active_millis = d.last_active_millis.max(now_millis);
+        }
+    }
+}
+
+/// Dedupe for self-sync frames (bounded).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncDedupe {
+    seen: BTreeSet<String>,
+}
+
+impl SyncDedupe {
+    /// True the first time a message id is seen.
+    pub fn first_time(&mut self, message_id: &str) -> bool {
+        if self.seen.len() >= 2_000 {
+            self.seen.clear();
+        }
+        self.seen.insert(message_id.to_string())
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(id: &str) -> DeviceRecord {
+        DeviceRecord {
+            device_id: id.into(),
+            name: format!("dev-{id}"),
+            platform: "android".into(),
+            linked_at_millis: 0,
+            last_active_millis: 0,
+            primary: false,
+        }
+    }
+
+    #[test]
+    fn link_approve_unlink_signed_and_seq_grows() {
+        let identity = Identity::generate();
+        let mut book = LinkedDeviceBook::new_primary(&identity, device("aa"));
+        book.begin_link("12345678", 1_000).unwrap();
+        // Wrong code never parks a device.
+        assert_eq!(
+            book.present_code(device("bb"), &blake3_hex(b"00000000"), 1_100),
+            Err(LinkRefusal::WrongCode)
+        );
+        book.present_code(device("bb"), &blake3_hex(b"12345678"), 1_200)
+            .unwrap();
+        // Correct code alone did not link: still one device.
+        assert_eq!(book.list.devices.len(), 1);
+        let list = book.approve_link(&identity, 1_300).unwrap();
+        assert_eq!(list.devices.len(), 2);
+        list.verify(&identity.signing_public()).unwrap();
+        // Primary cannot unlink itself; secondary can be revoked.
+        assert_eq!(
+            book.unlink(&identity, "aa"),
+            Err(LinkRefusal::CannotUnlinkPrimary)
+        );
+        let list = book.unlink(&identity, "bb").unwrap();
+        assert_eq!(list.devices.len(), 1);
+        assert!(list.seq > 2);
+    }
+
+    #[test]
+    fn replayed_or_forged_list_rejected() {
+        let identity = Identity::generate();
+        let other = Identity::generate();
+        let mut book = LinkedDeviceBook::new_primary(&identity, device("aa"));
+        let old = book.list.clone();
+        book.begin_link("12345678", 0).unwrap();
+        book.present_code(device("bb"), &blake3_hex(b"12345678"), 1)
+            .unwrap();
+        book.approve_link(&identity, 2).unwrap();
+        // Replay of the pre-link list: older seq, ignored.
+        assert!(!book.apply_remote_list(old, &identity.signing_public()));
+        // Forged list signed by another identity, higher seq.
+        let forged = SignedDeviceList::sign(&other, 99, vec![device("aa"), device("evil")]);
+        assert!(!book.apply_remote_list(forged, &identity.signing_public()));
+        assert_eq!(book.list.devices.len(), 2);
+    }
+
+    #[test]
+    fn code_burns_after_attempts_and_expires() {
+        let identity = Identity::generate();
+        let mut book = LinkedDeviceBook::new_primary(&identity, device("aa"));
+        book.begin_link("12345678", 0).unwrap();
+        for _ in 0..LINK_CODE_MAX_ATTEMPTS {
+            let _ = book.present_code(device("bb"), &blake3_hex(b"nope"), 1);
+        }
+        assert_eq!(
+            book.present_code(device("bb"), &blake3_hex(b"12345678"), 2),
+            Err(LinkRefusal::NoPendingLink)
+        );
+        book.begin_link("12345678", 0).unwrap();
+        assert_eq!(
+            book.present_code(
+                device("bb"),
+                &blake3_hex(b"12345678"),
+                LINK_CODE_TTL_MILLIS + 1
+            ),
+            Err(LinkRefusal::NoPendingLink)
+        );
+    }
+
+    #[test]
+    fn frame_round_trip_and_sync_dedupe() {
+        let frame = LinkedDeviceFrame::SyncSent {
+            conversation_id: "c1".into(),
+            message_id: "m1".into(),
+            body: "hi".into(),
+            sent_at_millis: 5,
+        };
+        let custom = frame.to_custom_frame().unwrap();
+        assert_eq!(LinkedDeviceFrame::from_custom_frame(&custom), Some(frame));
+        let mut dedupe = SyncDedupe::default();
+        assert!(dedupe.first_time("m1"));
+        assert!(!dedupe.first_time("m1"));
+    }
+}

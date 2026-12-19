@@ -37,6 +37,7 @@ pub mod envelope;
 pub mod folders;
 pub mod forward;
 pub mod group;
+pub mod linked_devices;
 pub mod location;
 pub mod media;
 pub mod mesh_sync;
@@ -60,6 +61,7 @@ pub mod stories;
 pub mod transfer;
 pub mod types;
 pub mod typing;
+pub mod username;
 
 pub use aether_crypto::noise::{
     EstablishedSession, InitiatorSessionHandshake, SESSION_PROLOGUE, SessionHandshakeMessage1,
@@ -150,6 +152,10 @@ pub use types::{
 pub use typing::{
     ActiveTyping, TYPING_ACTION_KIND, TYPING_TTL_MILLIS, TypingAction, TypingFrame, TypingThrottle,
     TypingTracker,
+};
+pub use username::{
+    USERNAME_LINK_PREFIX, USERNAME_MAX_LEN, USERNAME_MIN_LEN, Username, UsernameError,
+    UsernameLink, UsernamePrivacy, is_username_link, parse_username_link, username_link,
 };
 
 /// Errors returned by this crate.
