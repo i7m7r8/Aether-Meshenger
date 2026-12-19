@@ -7,6 +7,7 @@ license.workspace = true
 description = "Peer-to-peer transport for aether: iroh QUIC, direct connections, local discovery, optional user-run relay"
 
 [dependencies]
+zeroize = { workspace = true }
 aether-crypto = { path = "../aether-crypto" }
 aether-push = { path = "../aether-push" }
 thiserror = { workspace = true }

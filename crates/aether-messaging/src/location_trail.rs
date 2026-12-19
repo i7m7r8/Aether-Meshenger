@@ -148,10 +148,15 @@ impl SharePrecision {
     }
 
     /// Apply this precision to a fix: coordinates snapped to
-    /// the grid centre, accuracy raised to at least half the
-    /// grid diagonal so the stated accuracy honestly covers
-    /// the snap. Manual fixes stay manual (unknown accuracy);
-    /// only their coordinates snap.
+    /// the grid centre, accuracy raised by half the grid
+    /// diagonal so the stated accuracy honestly covers the
+    /// snap. The snap offset and the fix's own error add
+    /// (triangle inequality: the true position can be a full
+    /// accuracy radius beyond the measured point, away from
+    /// the grid centre), so this is a sum, not a max — a max
+    /// understated the radius by up to the fix accuracy.
+    /// Manual fixes stay manual (unknown accuracy); only
+    /// their coordinates snap.
     #[must_use]
     pub fn apply(self, fix: LocationFix) -> LocationFix {
         let grid = self.grid_m();
@@ -167,8 +172,7 @@ impl SharePrecision {
         let accuracy = if fix.source == LocationSource::Manual {
             MAX_LOCATION_ACCURACY_METERS
         } else {
-            fix.accuracy_meters
-                .max(grid * std::f64::consts::FRAC_1_SQRT_2)
+            (fix.accuracy_meters + grid * std::f64::consts::FRAC_1_SQRT_2)
                 .min(MAX_LOCATION_ACCURACY_METERS - 1.0)
         };
         LocationFix {
@@ -358,7 +362,14 @@ impl LocationTrail {
         if secs < 1.0 {
             return None;
         }
-        Some(haversine_m(prev.lat, prev.lon, last.lat, last.lon) / secs)
+        let moved = haversine_m(prev.lat, prev.lon, last.lat, last.lon);
+        // A segment inside the two fixes' combined accuracy
+        // is jitter, not speed: reporting it invents motion
+        // for a stationary phone.
+        if moved <= prev.accuracy_meters + last.accuracy_meters {
+            return None;
+        }
+        Some(moved / secs)
     }
 
     /// Heading of the last kept segment, degrees, when it
@@ -367,7 +378,11 @@ impl LocationTrail {
     pub fn heading_deg(&self) -> Option<f64> {
         let last = self.points.last()?;
         let prev = self.points.iter().rev().nth(1)?;
-        if haversine_m(prev.lat, prev.lon, last.lat, last.lon) < MIN_POINT_SPACING_M {
+        // Heading needs movement beyond the fixes' combined
+        // accuracy, not just the thinning spacing: two
+        // ±50 m fixes 15 m apart point anywhere.
+        let moved = haversine_m(prev.lat, prev.lon, last.lat, last.lon);
+        if moved < MIN_POINT_SPACING_M || moved <= prev.accuracy_meters + last.accuracy_meters {
             return None;
         }
         Some(bearing_deg(prev.lat, prev.lon, last.lat, last.lon))
@@ -1810,10 +1825,16 @@ impl GeofenceWatch {
         // Confident inside: whole accuracy circle within the
         // fence. Confident outside: whole circle beyond the
         // (hysteresis) exit radius. Anything between is
-        // honestly uncertain and changes nothing.
-        let proven = if distance + point.accuracy_meters <= self.fence.radius_m {
+        // honestly uncertain and changes nothing. The proof
+        // radius is twice the stated accuracy: Android's
+        // accuracy is a 68%-confidence radius, so treating it
+        // as a hard bound would "prove" arrival roughly one
+        // time in three while the sharer is still outside;
+        // 2x is ~99% confidence for a 2-D Gaussian fix.
+        let proof_radius = point.accuracy_meters * 2.0;
+        let proven = if distance + proof_radius <= self.fence.radius_m {
             GeofenceSide::Inside
-        } else if distance - point.accuracy_meters > self.fence.exit_radius_m() {
+        } else if distance - proof_radius > self.fence.exit_radius_m() {
             GeofenceSide::Outside
         } else {
             self.pending = 0;
@@ -1916,6 +1937,23 @@ mod tests {
     }
 
     #[test]
+    fn speed_and_heading_need_movement_beyond_accuracy() {
+        let mut trail = LocationTrail::new();
+        // Two kept points ~111 m apart but each ±80 m: the
+        // segment is inside the combined accuracy, so no
+        // speed or heading is invented from jitter.
+        trail.record(point(23.8103, 90.4125, 80.0, 0));
+        trail.record(point(23.8113, 90.4125, 80.0, 30_000));
+        assert_eq!(trail.points().len(), 2);
+        assert!(trail.current_speed_mps(30_000).is_none());
+        assert!(trail.heading_deg().is_none());
+        // A further ~1.1 km with tight fixes: real motion.
+        trail.record(point(23.8213, 90.4125, 10.0, 60_000));
+        assert!(trail.current_speed_mps(60_000).is_some());
+        assert!(trail.heading_deg().is_some());
+    }
+
+    #[test]
     fn trail_decimates_instead_of_capping_the_share() {
         let mut trail = LocationTrail::new();
         for i in 0..5_000u64 {
@@ -1962,6 +2000,17 @@ mod tests {
         for i in 0..5 {
             assert_eq!(
                 w.evaluate(&point(23.8125, 90.4125, 200.0, 60_000 + i * 30_000)),
+                None
+            );
+        }
+        assert_eq!(w.side(), GeofenceSide::Outside);
+        // A centre point whose stated accuracy fits the fence
+        // once but not at the 2x proof radius (68% radius
+        // treated as a bound would false-alert) proves
+        // nothing either: 0 + 2*200 > 250.
+        for i in 0..3 {
+            assert_eq!(
+                w.evaluate(&point(23.8103, 90.4125, 200.0, 150_000 + i * 30_000)),
                 None
             );
         }
@@ -2014,13 +2063,16 @@ mod tests {
         // Snapped: the precise coordinate is gone, and the
         // stated accuracy covers the 500 m grid.
         assert_ne!(hood.lat, 23.8103);
-        assert!(hood.accuracy_meters >= 353.0);
+        // Snap offset plus the fix's own 8 m error: a max()
+        // here would understate the radius.
+        assert!(hood.accuracy_meters >= 353.0 + 8.0);
         assert!(
-            haversine_m(fix.lat, fix.lon, hood.lat, hood.lon) <= hood.accuracy_meters,
-            "snap must stay inside the stated accuracy"
+            haversine_m(fix.lat, fix.lon, hood.lat, hood.lon) + fix.accuracy_meters
+                <= hood.accuracy_meters,
+            "snap plus fix error must stay inside the stated accuracy"
         );
         let city = SharePrecision::City.apply(fix);
-        assert!(city.accuracy_meters >= 3_535.0);
+        assert!(city.accuracy_meters >= 3_535.0 + 8.0);
         assert!(haversine_m(fix.lat, fix.lon, city.lat, city.lon) <= city.accuracy_meters);
         // Manual stays manual with unknown accuracy.
         let manual = SharePrecision::City.apply(LocationFix::manual(23.8103, 90.4125).unwrap());
@@ -2351,5 +2403,102 @@ mod tests {
         assert!(parse_rfc3339_millis("2026-02-29T00:00:00Z").is_none());
         assert!(parse_rfc3339_millis("2024-02-29T00:00:00Z").is_some());
         assert!(parse_rfc3339_millis("2026-13-01T00:00:00Z").is_none());
+    }
+
+    #[test]
+    fn elevation_profile_gain_loss_hysteresis_and_coverage() {
+        // Flat jitter first (must not accumulate), then a
+        // real climb, a point with no height, then descent.
+        let mut trail = LocationTrail::new();
+        let heights = [
+            Some(100.0),
+            Some(101.0),
+            Some(99.5),
+            Some(100.5),
+            Some(130.0),
+            None,
+            Some(160.0),
+            Some(120.0),
+        ];
+        for (i, elevation_m) in heights.into_iter().enumerate() {
+            let mut p = point(23.8103 + i as f64 * 0.001, 90.4125, 8.0, i as u64 * 30_000);
+            p.elevation_m = elevation_m;
+            trail.record(p);
+        }
+        let profile = elevation_profile(&trail).unwrap();
+        assert_eq!(profile.points_with_elevation, 7);
+        assert_eq!(profile.points_total, 8);
+        assert_eq!(profile.min_m, 99.5);
+        assert_eq!(profile.max_m, 160.0);
+        assert_eq!(profile.current_m, 120.0);
+        // Jitter under the 3 m hysteresis counts nothing;
+        // the climb counts from the anchor, descent in full.
+        assert!((profile.gain_m - 60.0).abs() < 0.6, "{}", profile.gain_m);
+        assert!((profile.loss_m - 40.0).abs() < 0.01, "{}", profile.loss_m);
+        assert!(profile.steepest_ascent_percent.is_some_and(|g| g > 20.0));
+        assert!(profile.steepest_descent_percent.is_some_and(|g| g < -20.0));
+        // Distances ascend along the trail.
+        assert!(
+            profile
+                .samples
+                .windows(2)
+                .all(|w| w[1].distance_m > w[0].distance_m)
+        );
+        // No heights / one height: no invented flat profile.
+        let mut bare = LocationTrail::new();
+        bare.record(point(23.8103, 90.4125, 8.0, 0));
+        bare.record(point(23.8203, 90.4125, 8.0, 60_000));
+        assert!(elevation_profile(&bare).is_none());
+        let mut one = LocationTrail::new();
+        let mut p = point(23.8103, 90.4125, 8.0, 0);
+        p.elevation_m = Some(50.0);
+        one.record(p);
+        one.record(point(23.8203, 90.4125, 8.0, 60_000));
+        assert!(elevation_profile(&one).is_none());
+    }
+
+    #[test]
+    fn gpx_elevation_round_trips_only_at_exact_precision() {
+        let gpx = r#"<gpx version="1.1"><trk><trkseg>
+          <trkpt lat="23.8103" lon="90.4125"><ele>12.5</ele></trkpt>
+          <trkpt lat="23.8203" lon="90.4125"><ele>99.9</ele></trkpt>
+          <trkpt lat="23.8303" lon="90.4125"><ele>99999</ele></trkpt>
+        </trkseg></trk></gpx>"#;
+        let imported = gpx_to_trail(gpx, 1_000).unwrap();
+        let elevations: Vec<Option<f64>> = imported
+            .trail
+            .points()
+            .iter()
+            .map(|p| p.elevation_m)
+            .collect();
+        // Implausible height dropped, real ones kept.
+        assert_eq!(elevations, vec![Some(12.5), Some(99.9), None]);
+        assert!(elevation_profile(&imported.trail).is_some());
+        let exact = GpxExportOptions {
+            precision: SharePrecision::Exact,
+            include_timestamps: false,
+            trim_ends_m: 0.0,
+        };
+        let out = trail_to_gpx(&imported.trail, exact).unwrap();
+        assert!(out.contains("<ele>12.5</ele>"), "{out}");
+        assert!(out.contains("<ele>99.9</ele>"), "{out}");
+        // Snapped export keeps no height.
+        let snapped = GpxExportOptions {
+            precision: SharePrecision::Neighbourhood,
+            include_timestamps: false,
+            trim_ends_m: 0.0,
+        };
+        let out = trail_to_gpx(&imported.trail, snapped).unwrap();
+        assert!(!out.contains("<ele>"), "{out}");
+    }
+
+    #[test]
+    fn snapped_precision_drops_elevation_sender_side() {
+        let fix = LocationFix::gps(23.8103, 90.4125, 8.0)
+            .unwrap()
+            .with_elevation(Some(42.0));
+        assert_eq!(SharePrecision::Exact.apply(fix).elevation_m, Some(42.0));
+        assert_eq!(SharePrecision::Neighbourhood.apply(fix).elevation_m, None);
+        assert_eq!(SharePrecision::City.apply(fix).elevation_m, None);
     }
 }

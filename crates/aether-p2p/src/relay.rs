@@ -116,6 +116,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use iroh::{EndpointAddr, EndpointId};
+use zeroize::{Zeroize, Zeroizing};
 
 /// Relay protocol version carried in every frame and capability.
 pub const RELAY_PROTOCOL_VERSION: u8 = 1;
@@ -1089,7 +1090,11 @@ impl RelaySessionKeys {
         let mut salt = Vec::with_capacity(64);
         salt.extend_from_slice(initiator.as_bytes());
         salt.extend_from_slice(responder.as_bytes());
-        let id_key = aether_crypto::derive_key(shared_secret, &salt, b"aether relay session id v1");
+        let id_key = Zeroizing::new(aether_crypto::derive_key(
+            shared_secret,
+            &salt,
+            b"aether relay session id v1",
+        ));
         let mut session_id = [0u8; 16];
         session_id.copy_from_slice(&id_key[..16]);
         Self {
@@ -1122,6 +1127,13 @@ impl RelaySessionKeys {
 
     fn recv_key(&self, role: RelayRole) -> &[u8; 32] {
         self.send_key(role.other())
+    }
+}
+
+impl Drop for RelaySessionKeys {
+    fn drop(&mut self) {
+        self.initiator_to_responder.zeroize();
+        self.responder_to_initiator.zeroize();
     }
 }
 

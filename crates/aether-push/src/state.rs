@@ -25,7 +25,8 @@ pub const PUSH_STATE_FILE_NAME: &str = "push-state.json";
 /// all cleared on unregister. The FCM fields stay empty until
 /// the Firebase SDK gap is closed (see `fcm::FCM_GAP`); they are
 /// kept here so token storage does not need a second file later.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+/// `Debug` is redacted: push tokens never print.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PushState {
     /// `UnifiedPush` connection token (`UUIDv4`), if registered.
     #[serde(default)]
@@ -43,6 +44,15 @@ pub struct PushState {
     /// Firebase project id for `fcm_token`, if any.
     #[serde(default)]
     pub fcm_project_id: Option<String>,
+}
+
+impl std::fmt::Debug for PushState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PushState")
+            .field("unifiedpush_token", &"[redacted]")
+            .field("fcm_token", &"[redacted]")
+            .finish_non_exhaustive()
+    }
 }
 
 impl PushState {

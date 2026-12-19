@@ -69,6 +69,10 @@ pub const CANVAS_WIDTH_MAX: u32 = 500;
 pub const SNAPSHOT_POINTS_PER_CHUNK: usize = 2048;
 /// Tombstone ids carried by one snapshot chunk frame.
 pub const SNAPSHOT_TOMBSTONES_PER_CHUNK: usize = 512;
+/// Shapes carried by one snapshot chunk frame. A shape is
+/// one small geometry record, so this keeps frames bounded
+/// while board shape count stays unlimited (more chunks).
+pub const SNAPSHOT_SHAPES_PER_CHUNK: usize = 256;
 /// Characters carried by one text piece frame. A transport
 /// chunk size, not a feature limit: a text label of any
 /// length is simply more pieces (like stroke segments).
@@ -257,6 +261,223 @@ impl CanvasTextTransform {
     }
 }
 
+/// Geometric shape kinds the shapes tool can place. The
+/// drag's start/end corners define the geometry: line and
+/// arrow keep direction, rectangle/ellipse/triangle use
+/// the bounding box (triangle apex centred on the top
+/// edge, base on the bottom edge, whichever way the user
+/// dragged).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CanvasShapeKind {
+    /// Straight segment start -> end.
+    #[default]
+    Line,
+    /// Axis-aligned rectangle over the drag box.
+    Rectangle,
+    /// Ellipse inscribed in the drag box.
+    Ellipse,
+    /// Segment with a filled-style arrow head at `end`.
+    Arrow,
+    /// Triangle over the drag box.
+    Triangle,
+}
+
+impl CanvasShapeKind {
+    /// Kind by UI chip index (0 line .. 4 triangle);
+    /// unknown indices fall back to line, never panic.
+    #[must_use]
+    pub fn from_index(index: i32) -> Self {
+        match index {
+            1 => Self::Rectangle,
+            2 => Self::Ellipse,
+            3 => Self::Arrow,
+            4 => Self::Triangle,
+            _ => Self::Line,
+        }
+    }
+
+    /// Whether the kind encloses an area `filled` can paint.
+    #[must_use]
+    pub fn is_closed(self) -> bool {
+        matches!(self, Self::Rectangle | Self::Ellipse | Self::Triangle)
+    }
+}
+
+/// One geometric shape on a board: a first-class item
+/// beside strokes and text labels (same author / epoch /
+/// tombstone / clear / snapshot rules). Geometry is two
+/// normalised corners, so one frame carries the whole
+/// shape and any number of shapes is simply more frames —
+/// never count-capped.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanvasShape {
+    /// Shape id (random, chosen by the author).
+    pub id: Uuid,
+    /// Author peer id. Only the author may erase it.
+    pub author: String,
+    /// Epoch the shape was placed in.
+    pub epoch: u64,
+    /// Which shape.
+    pub kind: CanvasShapeKind,
+    /// Stroke (and fill, when `filled`) colour, `0xRRGGBB`.
+    pub color: u32,
+    /// Outline width, normalised units.
+    pub width: u32,
+    /// Paint the enclosed area (closed kinds only; ignored
+    /// for line/arrow, whose head/segment is the outline).
+    pub filled: bool,
+    /// Drag start corner, normalised coordinates.
+    pub start: CanvasPoint,
+    /// Drag end corner, normalised coordinates.
+    pub end: CanvasPoint,
+    /// Unix millis the shape was placed (render order).
+    pub started_millis: u64,
+}
+
+impl CanvasShape {
+    /// Whether this geometry is well-formed: width in
+    /// range, corners on the board, and non-degenerate
+    /// (a tap with no drag places nothing invisible).
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        canvas_shape_geometry_ok(self.kind, self.width, self.start, self.end)
+    }
+
+    /// Outline as polylines in normalised coordinates:
+    /// one closed polyline (first point repeated) for
+    /// rectangle/ellipse/triangle, the shaft plus two head
+    /// barbs for arrow, one segment for line. Ellipse is a
+    /// 48-gon — indistinguishable at board sizes and the
+    /// same points drive screen, PNG and SVG, so every
+    /// member renders the identical shape.
+    #[must_use]
+    pub fn outline_polylines(&self) -> Vec<Vec<CanvasPoint>> {
+        shape_outline_polylines(self.kind, self.start, self.end)
+    }
+
+    /// SVG-style path commands in normalised coordinates,
+    /// for the UI `Path` element (viewbox 0 0 10000 10000).
+    /// Closed kinds end with `Z` so `fill` paints the area.
+    #[must_use]
+    pub fn path_commands(&self) -> String {
+        shape_path_commands(self.kind, self.start, self.end)
+    }
+}
+
+/// Whether shape geometry is well-formed (see
+/// [`CanvasShape::is_valid`]).
+#[must_use]
+pub fn canvas_shape_geometry_ok(
+    kind: CanvasShapeKind,
+    width: u32,
+    start: CanvasPoint,
+    end: CanvasPoint,
+) -> bool {
+    if width == 0 || width > CANVAS_WIDTH_MAX {
+        return false;
+    }
+    if [start, end]
+        .iter()
+        .any(|[x, y]| !(0..=CANVAS_COORD_MAX).contains(x) || !(0..=CANVAS_COORD_MAX).contains(y))
+    {
+        return false;
+    }
+    if kind.is_closed() {
+        start[0] != end[0] && start[1] != end[1]
+    } else {
+        start != end
+    }
+}
+
+/// Outline polylines for one shape geometry (see
+/// [`CanvasShape::outline_polylines`]).
+#[must_use]
+pub fn shape_outline_polylines(
+    kind: CanvasShapeKind,
+    start: CanvasPoint,
+    end: CanvasPoint,
+) -> Vec<Vec<CanvasPoint>> {
+    let (x0, x1) = (start[0].min(end[0]), start[0].max(end[0]));
+    let (y0, y1) = (start[1].min(end[1]), start[1].max(end[1]));
+    match kind {
+        CanvasShapeKind::Line => vec![vec![start, end]],
+        CanvasShapeKind::Rectangle => {
+            vec![vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]]
+        }
+        CanvasShapeKind::Triangle => {
+            let apex_x = (x0 + x1) / 2;
+            vec![vec![[apex_x, y0], [x1, y1], [x0, y1], [apex_x, y0]]]
+        }
+        CanvasShapeKind::Ellipse => {
+            #[allow(clippy::cast_precision_loss)]
+            let (cx, cy) = (f64::from(x0 + x1) / 2.0, f64::from(y0 + y1) / 2.0);
+            #[allow(clippy::cast_precision_loss)]
+            let (rx, ry) = (f64::from(x1 - x0) / 2.0, f64::from(y1 - y0) / 2.0);
+            let mut points: Vec<CanvasPoint> = (0..48)
+                .map(|step| {
+                    let angle = f64::from(step) * std::f64::consts::TAU / 48.0;
+                    #[allow(clippy::cast_possible_truncation)]
+                    [
+                        (cx + rx * angle.cos()).round() as i32,
+                        (cy + ry * angle.sin()).round() as i32,
+                    ]
+                })
+                .collect();
+            if let Some(first) = points.first().copied() {
+                points.push(first);
+            }
+            vec![points]
+        }
+        CanvasShapeKind::Arrow => {
+            let dx = f64::from(end[0] - start[0]);
+            let dy = f64::from(end[1] - start[1]);
+            let length = dx.hypot(dy);
+            if length <= 0.0 {
+                return vec![vec![start, end]];
+            }
+            // Head barbs: a quarter of the shaft, capped so
+            // a board-wide arrow keeps a readable head.
+            let head = (length / 4.0).min(700.0).max(80.0);
+            let angle = dy.atan2(dx);
+            let barb = |offset: f64| {
+                #[allow(clippy::cast_possible_truncation)]
+                [
+                    (f64::from(end[0]) + head * (angle + offset).cos()).round() as i32,
+                    (f64::from(end[1]) + head * (angle + offset).sin()).round() as i32,
+                ]
+            };
+            let spread = std::f64::consts::PI * 5.0 / 6.0;
+            vec![vec![start, end], vec![barb(spread), end, barb(-spread)]]
+        }
+    }
+}
+
+/// SVG-style path commands for one shape geometry (see
+/// [`CanvasShape::path_commands`]). The app preview uses
+/// this directly while the drag is still in flight.
+#[must_use]
+pub fn shape_path_commands(kind: CanvasShapeKind, start: CanvasPoint, end: CanvasPoint) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for line in shape_outline_polylines(kind, start, end) {
+        for (index, [x, y]) in line.iter().enumerate() {
+            if index == 0 {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                let _ = write!(out, "M {x} {y}");
+            } else {
+                let _ = write!(out, " L {x} {y}");
+            }
+        }
+    }
+    if kind.is_closed() {
+        out.push_str(" Z");
+    }
+    out
+}
+
 /// One whiteboard operation on the wire.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -325,7 +546,32 @@ pub enum CanvasOp {
         /// Unix millis the transform was made.
         transform_millis: u64,
     },
-    /// Erase one stroke or text label (author only).
+    /// Place one geometric shape (one frame, whole shape).
+    Shape {
+        /// Conversation the board belongs to.
+        conversation_id: Uuid,
+        /// Shape id.
+        shape_id: Uuid,
+        /// Author peer id (must equal the frame sender).
+        author: String,
+        /// Epoch the shape was placed in.
+        epoch: u64,
+        /// Which shape.
+        kind: CanvasShapeKind,
+        /// Outline/fill colour, `0xRRGGBB`.
+        color: u32,
+        /// Outline width, normalised units.
+        width: u32,
+        /// Paint the enclosed area (closed kinds).
+        filled: bool,
+        /// Drag start corner, normalised coordinates.
+        start: CanvasPoint,
+        /// Drag end corner, normalised coordinates.
+        end: CanvasPoint,
+        /// Unix millis the shape was placed.
+        started_millis: u64,
+    },
+    /// Erase one stroke, text label or shape (author only).
     Erase {
         /// Conversation the board belongs to.
         conversation_id: Uuid,
@@ -377,6 +623,10 @@ pub enum CanvasOp {
         /// Defaulted so older builds' chunks still parse.
         #[serde(default)]
         texts: Vec<CanvasText>,
+        /// Shapes in this chunk. Defaulted so older builds'
+        /// chunks still parse.
+        #[serde(default)]
+        shapes: Vec<CanvasShape>,
         /// Erased item ids in this chunk (tombstones).
         tombstones: Vec<Uuid>,
     },
@@ -397,6 +647,9 @@ pub enum CanvasOp {
         /// Live text labels at that epoch.
         #[serde(default)]
         texts: Vec<CanvasText>,
+        /// Live shapes at that epoch.
+        #[serde(default)]
+        shapes: Vec<CanvasShape>,
         /// Erased item ids (tombstones).
         tombstones: Vec<Uuid>,
     },
@@ -414,6 +667,9 @@ impl CanvasOp {
                 conversation_id, ..
             }
             | Self::TextTransform {
+                conversation_id, ..
+            }
+            | Self::Shape {
                 conversation_id, ..
             }
             | Self::Erase {
@@ -442,6 +698,7 @@ impl CanvasOp {
             Self::Segment { author, .. }
             | Self::TextPiece { author, .. }
             | Self::TextTransform { author, .. }
+            | Self::Shape { author, .. }
             | Self::Erase { author, .. }
             | Self::Clear { author, .. }
             | Self::SyncRequest { author, .. }
@@ -491,6 +748,8 @@ pub enum CanvasOutcome {
     /// A label move/resize was applied (or held pending
     /// its label's pieces).
     TextTransformed,
+    /// A shape was placed.
+    ShapeApplied,
     /// The stroke was erased (tombstone recorded).
     Erased,
     /// The board cleared to a newer epoch.
@@ -524,6 +783,10 @@ pub struct CanvasBoard {
     /// before the text tool still load.
     #[serde(default)]
     pub texts: HashMap<Uuid, CanvasText>,
+    /// Live shapes by id. Defaulted so boards saved
+    /// before the shapes tool still load.
+    #[serde(default)]
+    pub shapes: HashMap<Uuid, CanvasShape>,
     /// Erased stroke ids. Kept so late segments of an
     /// erased stroke cannot resurrect it. Cleared with
     /// the epoch (old-epoch strokes drop by epoch anyway).
@@ -562,6 +825,19 @@ impl CanvasBoard {
         texts
     }
 
+    /// Live shapes in render order (placed time, then id
+    /// tie-break, same rule as strokes and texts).
+    #[must_use]
+    pub fn ordered_shapes(&self) -> Vec<&CanvasShape> {
+        let mut shapes: Vec<&CanvasShape> = self.shapes.values().collect();
+        shapes.sort_by(|a, b| {
+            a.started_millis
+                .cmp(&b.started_millis)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        shapes
+    }
+
     /// The author's most recent live stroke, for undo.
     #[must_use]
     pub fn last_stroke_by(&self, author: &str) -> Option<Uuid> {
@@ -572,8 +848,9 @@ impl CanvasBoard {
             .map(|stroke| stroke.id)
     }
 
-    /// The author's most recent live item (stroke or text
-    /// label), for undo — one undo stack over both tools.
+    /// The author's most recent live item (stroke, text
+    /// label or shape), for undo — one undo stack over
+    /// every tool.
     #[must_use]
     pub fn last_item_by(&self, author: &str) -> Option<Uuid> {
         let stroke = self
@@ -588,12 +865,17 @@ impl CanvasBoard {
             .rev()
             .find(|text| text.author == author)
             .map(|text| (text.started_millis, text.id));
-        match (stroke, text) {
-            (Some(a), Some(b)) => Some(if a >= b { a.1 } else { b.1 }),
-            (Some(a), None) => Some(a.1),
-            (None, Some(b)) => Some(b.1),
-            (None, None) => None,
-        }
+        let shape = self
+            .ordered_shapes()
+            .into_iter()
+            .rev()
+            .find(|shape| shape.author == author)
+            .map(|shape| (shape.started_millis, shape.id));
+        [stroke, text, shape]
+            .into_iter()
+            .flatten()
+            .max()
+            .map(|(_, id)| id)
     }
 
     /// Bounded snapshot chunk ops carrying this whole
@@ -610,10 +892,15 @@ impl CanvasBoard {
     /// chunks, never a refused or oversized frame.
     #[must_use]
     pub fn snapshot_ops(&self, conversation_id: Uuid, author: &str) -> Vec<CanvasOp> {
-        let mut chunks: Vec<(Vec<CanvasStroke>, Vec<CanvasText>, Vec<Uuid>)> = Vec::new();
+        let mut chunks: Vec<(
+            Vec<CanvasStroke>,
+            Vec<CanvasText>,
+            Vec<CanvasShape>,
+            Vec<Uuid>,
+        )> = Vec::new();
         let tombstones: Vec<Uuid> = self.tombstones.iter().copied().collect();
         for group in tombstones.chunks(SNAPSHOT_TOMBSTONES_PER_CHUNK) {
-            chunks.push((Vec::new(), Vec::new(), group.to_vec()));
+            chunks.push((Vec::new(), Vec::new(), Vec::new(), group.to_vec()));
         }
         let mut current: Vec<CanvasStroke> = Vec::new();
         let mut current_points = 0usize;
@@ -633,7 +920,12 @@ impl CanvasBoard {
                             },
                         ));
                     }
-                    chunks.push((std::mem::take(&mut current), Vec::new(), Vec::new()));
+                    chunks.push((
+                        std::mem::take(&mut current),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                    ));
                     current_points = 0;
                 }
                 piece.segments.insert(*index, points.clone());
@@ -647,7 +939,7 @@ impl CanvasBoard {
             }
         }
         if !current.is_empty() {
-            chunks.push((current, Vec::new(), Vec::new()));
+            chunks.push((current, Vec::new(), Vec::new(), Vec::new()));
         }
         // Text labels chunk by characters, split at piece
         // boundaries, after the stroke chunks.
@@ -670,7 +962,12 @@ impl CanvasBoard {
                             },
                         ));
                     }
-                    chunks.push((Vec::new(), std::mem::take(&mut current_texts), Vec::new()));
+                    chunks.push((
+                        Vec::new(),
+                        std::mem::take(&mut current_texts),
+                        Vec::new(),
+                        Vec::new(),
+                    ));
                     current_chars = 0;
                 }
                 piece.pieces.insert(*index, content.clone());
@@ -680,8 +977,16 @@ impl CanvasBoard {
                 current_texts.push(piece);
             }
         }
-        if !current_texts.is_empty() || chunks.is_empty() {
-            chunks.push((Vec::new(), current_texts, Vec::new()));
+        if !current_texts.is_empty() {
+            chunks.push((Vec::new(), current_texts, Vec::new(), Vec::new()));
+        }
+        // Shapes chunk by count after the text chunks.
+        let shapes: Vec<CanvasShape> = self.ordered_shapes().into_iter().cloned().collect();
+        for group in shapes.chunks(SNAPSHOT_SHAPES_PER_CHUNK) {
+            chunks.push((Vec::new(), Vec::new(), group.to_vec(), Vec::new()));
+        }
+        if chunks.is_empty() {
+            chunks.push((Vec::new(), Vec::new(), Vec::new(), Vec::new()));
         }
         let snapshot_id = Uuid::new_v4();
         let total = u32::try_from(chunks.len()).unwrap_or(u32::MAX);
@@ -689,7 +994,7 @@ impl CanvasBoard {
             .into_iter()
             .enumerate()
             .map(
-                |(index, (strokes, texts, tombstones))| CanvasOp::SnapshotChunk {
+                |(index, (strokes, texts, shapes, tombstones))| CanvasOp::SnapshotChunk {
                     conversation_id,
                     author: author.to_string(),
                     epoch: self.epoch,
@@ -698,6 +1003,7 @@ impl CanvasBoard {
                     total,
                     strokes,
                     texts,
+                    shapes,
                     tombstones,
                 },
             )
@@ -716,6 +1022,7 @@ impl CanvasBoard {
             epoch: self.epoch,
             strokes: self.ordered_strokes().into_iter().cloned().collect(),
             texts: self.ordered_texts().into_iter().cloned().collect(),
+            shapes: self.ordered_shapes().into_iter().cloned().collect(),
             tombstones: self.tombstones.iter().copied().collect(),
         }
     }
@@ -787,6 +1094,30 @@ impl CanvasBoard {
                 *size,
                 *transform_millis,
             ),
+            CanvasOp::Shape {
+                shape_id,
+                author,
+                epoch,
+                kind,
+                color,
+                width,
+                filled,
+                start,
+                end,
+                started_millis,
+                ..
+            } => self.apply_shape(CanvasShape {
+                id: *shape_id,
+                author: author.clone(),
+                epoch: *epoch,
+                kind: *kind,
+                color: *color,
+                width: *width,
+                filled: *filled,
+                start: *start,
+                end: *end,
+                started_millis: *started_millis,
+            }),
             CanvasOp::Erase {
                 stroke_id, author, ..
             } => {
@@ -805,8 +1136,14 @@ impl CanvasBoard {
                 {
                     return CanvasOutcome::NotAuthor;
                 }
+                if let Some(shape) = self.shapes.get(stroke_id)
+                    && shape.author != *author
+                {
+                    return CanvasOutcome::NotAuthor;
+                }
                 self.strokes.remove(stroke_id);
                 self.texts.remove(stroke_id);
+                self.shapes.remove(stroke_id);
                 self.pending_transforms.remove(stroke_id);
                 if self.tombstones.insert(*stroke_id) {
                     CanvasOutcome::Erased
@@ -821,6 +1158,7 @@ impl CanvasBoard {
                 self.epoch = *epoch;
                 self.strokes.clear();
                 self.texts.clear();
+                self.shapes.clear();
                 self.tombstones.clear();
                 self.pending_transforms.clear();
                 CanvasOutcome::Cleared
@@ -832,21 +1170,23 @@ impl CanvasBoard {
                 total,
                 strokes,
                 texts,
+                shapes,
                 tombstones,
                 ..
             } => {
                 if *total == 0 || index >= total {
                     return CanvasOutcome::Invalid;
                 }
-                self.merge_snapshot(*epoch, strokes, texts, tombstones)
+                self.merge_snapshot(*epoch, strokes, texts, shapes, tombstones)
             }
             CanvasOp::Snapshot {
                 epoch,
                 strokes,
                 texts,
+                shapes,
                 tombstones,
                 ..
-            } => self.merge_snapshot(*epoch, strokes, texts, tombstones),
+            } => self.merge_snapshot(*epoch, strokes, texts, shapes, tombstones),
         }
     }
 
@@ -882,6 +1222,7 @@ impl CanvasBoard {
             self.epoch = epoch;
             self.strokes.clear();
             self.texts.clear();
+            self.shapes.clear();
             self.tombstones.clear();
             self.pending_transforms.clear();
         }
@@ -939,6 +1280,7 @@ impl CanvasBoard {
             self.epoch = epoch;
             self.strokes.clear();
             self.texts.clear();
+            self.shapes.clear();
             self.tombstones.clear();
             self.pending_transforms.clear();
         }
@@ -998,6 +1340,7 @@ impl CanvasBoard {
             self.epoch = epoch;
             self.strokes.clear();
             self.texts.clear();
+            self.shapes.clear();
             self.tombstones.clear();
             self.pending_transforms.clear();
         }
@@ -1050,6 +1393,7 @@ impl CanvasBoard {
         epoch: u64,
         strokes: &[CanvasStroke],
         texts: &[CanvasText],
+        shapes: &[CanvasShape],
         tombstones: &[Uuid],
     ) -> CanvasOutcome {
         if epoch < self.epoch {
@@ -1059,6 +1403,7 @@ impl CanvasBoard {
             self.epoch = epoch;
             self.strokes.clear();
             self.texts.clear();
+            self.shapes.clear();
             self.tombstones.clear();
             self.pending_transforms.clear();
         }
@@ -1066,6 +1411,7 @@ impl CanvasBoard {
             self.tombstones.insert(*id);
             self.strokes.remove(id);
             self.texts.remove(id);
+            self.shapes.remove(id);
             self.pending_transforms.remove(id);
         }
         for incoming in strokes {
@@ -1156,7 +1502,55 @@ impl CanvasBoard {
                 }
             }
         }
+        for incoming in shapes {
+            if incoming.epoch != self.epoch
+                || self.tombstones.contains(&incoming.id)
+                || !incoming.is_valid()
+                || self.strokes.contains_key(&incoming.id)
+                || self.texts.contains_key(&incoming.id)
+            {
+                continue;
+            }
+            // First copy wins; a same-id shape by someone
+            // else never overwrites the author's shape.
+            self.shapes
+                .entry(incoming.id)
+                .or_insert_with(|| incoming.clone());
+        }
         CanvasOutcome::SnapshotMerged
+    }
+
+    fn apply_shape(&mut self, shape: CanvasShape) -> CanvasOutcome {
+        if !shape.is_valid() {
+            return CanvasOutcome::Invalid;
+        }
+        if shape.epoch < self.epoch {
+            return CanvasOutcome::StaleEpoch;
+        }
+        if shape.epoch > self.epoch {
+            // Same rule as segments: adopt the newer epoch
+            // (a clear we missed) instead of rejecting.
+            self.epoch = shape.epoch;
+            self.strokes.clear();
+            self.texts.clear();
+            self.shapes.clear();
+            self.tombstones.clear();
+            self.pending_transforms.clear();
+        }
+        if self.tombstones.contains(&shape.id)
+            || self.strokes.contains_key(&shape.id)
+            || self.texts.contains_key(&shape.id)
+        {
+            return CanvasOutcome::Duplicate;
+        }
+        match self.shapes.get(&shape.id) {
+            Some(existing) if existing.author != shape.author => CanvasOutcome::NotAuthor,
+            Some(_) => CanvasOutcome::Duplicate,
+            None => {
+                self.shapes.insert(shape.id, shape);
+                CanvasOutcome::ShapeApplied
+            }
+        }
     }
 }
 
@@ -1280,6 +1674,37 @@ pub fn text_transform_op(
         position,
         size,
         transform_millis,
+    }
+}
+
+/// Build one shape-placement op (whole shape, one frame).
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn shape_op(
+    conversation_id: Uuid,
+    shape_id: Uuid,
+    author: &str,
+    epoch: u64,
+    kind: CanvasShapeKind,
+    color: u32,
+    width: u32,
+    filled: bool,
+    start: CanvasPoint,
+    end: CanvasPoint,
+    started_millis: u64,
+) -> CanvasOp {
+    CanvasOp::Shape {
+        conversation_id,
+        shape_id,
+        author: author.to_string(),
+        epoch,
+        kind,
+        color,
+        width,
+        filled,
+        start,
+        end,
+        started_millis,
     }
 }
 
@@ -1854,6 +2279,196 @@ mod tests {
         assert_eq!(
             simplify_points(&raw, 100),
             vec![[0, 0], [1000, 0], [1010, 0]]
+        );
+    }
+
+    #[test]
+    fn shapes_place_erase_tombstone_and_author_only() {
+        let mut board = CanvasBoard::default();
+        let id = Uuid::new_v4();
+        let op = shape_op(
+            Uuid::nil(),
+            id,
+            "alice",
+            0,
+            CanvasShapeKind::Rectangle,
+            0x2C_6BED,
+            60,
+            true,
+            [8000, 7000],
+            [1000, 2000],
+            1000,
+        );
+        assert_eq!(board.apply("alice", &op), CanvasOutcome::ShapeApplied);
+        assert_eq!(board.apply("alice", &op), CanvasOutcome::Duplicate);
+        // Drag direction does not matter for a closed shape.
+        assert_eq!(
+            board.ordered_shapes()[0].path_commands(),
+            "M 1000 2000 L 8000 2000 L 8000 7000 L 1000 7000 L 1000 2000 Z"
+        );
+        assert_eq!(board.last_item_by("alice"), Some(id));
+        // Foreign erase refused; author erase tombstones.
+        let foreign = CanvasOp::Erase {
+            conversation_id: Uuid::nil(),
+            stroke_id: id,
+            author: "bob".to_string(),
+        };
+        assert_eq!(board.apply("bob", &foreign), CanvasOutcome::NotAuthor);
+        let erase = CanvasOp::Erase {
+            conversation_id: Uuid::nil(),
+            stroke_id: id,
+            author: "alice".to_string(),
+        };
+        assert_eq!(board.apply("alice", &erase), CanvasOutcome::Erased);
+        assert_eq!(board.apply("alice", &op), CanvasOutcome::Duplicate);
+        assert!(board.ordered_shapes().is_empty());
+    }
+
+    #[test]
+    fn shapes_invalid_degenerate_and_epoch_rules() {
+        let mut board = CanvasBoard::default();
+        // Tap with no drag: nothing invisible is placed.
+        let tap = shape_op(
+            Uuid::nil(),
+            Uuid::new_v4(),
+            "alice",
+            0,
+            CanvasShapeKind::Ellipse,
+            0,
+            60,
+            false,
+            [5000, 5000],
+            [5000, 5000],
+            1,
+        );
+        assert_eq!(board.apply("alice", &tap), CanvasOutcome::Invalid);
+        let off_board = shape_op(
+            Uuid::nil(),
+            Uuid::new_v4(),
+            "alice",
+            0,
+            CanvasShapeKind::Line,
+            0,
+            60,
+            false,
+            [0, 0],
+            [10_001, 0],
+            1,
+        );
+        assert_eq!(board.apply("alice", &off_board), CanvasOutcome::Invalid);
+        // Clear wins over in-flight shapes; new epoch survives.
+        let old = shape_op(
+            Uuid::nil(),
+            Uuid::new_v4(),
+            "alice",
+            0,
+            CanvasShapeKind::Arrow,
+            0,
+            60,
+            false,
+            [0, 0],
+            [5000, 5000],
+            2,
+        );
+        assert_eq!(board.apply("alice", &old), CanvasOutcome::ShapeApplied);
+        board.apply(
+            "bob",
+            &CanvasOp::Clear {
+                conversation_id: Uuid::nil(),
+                author: "bob".to_string(),
+                epoch: 1,
+            },
+        );
+        assert!(board.ordered_shapes().is_empty());
+        assert_eq!(board.apply("alice", &old), CanvasOutcome::StaleEpoch);
+        let fresh = shape_op(
+            Uuid::nil(),
+            Uuid::new_v4(),
+            "alice",
+            1,
+            CanvasShapeKind::Triangle,
+            0,
+            60,
+            false,
+            [1000, 1000],
+            [9000, 9000],
+            3,
+        );
+        assert_eq!(board.apply("alice", &fresh), CanvasOutcome::ShapeApplied);
+        assert_eq!(
+            board.ordered_shapes()[0].path_commands(),
+            "M 5000 1000 L 9000 9000 L 1000 9000 L 5000 1000 Z"
+        );
+    }
+
+    #[test]
+    fn shape_outlines_arrow_ellipse_and_snapshot_convergence() {
+        // Arrow: shaft plus two barbs meeting at the tip.
+        let lines = shape_outline_polylines(CanvasShapeKind::Arrow, [0, 5000], [10_000, 5000]);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], vec![[0, 5000], [10_000, 5000]]);
+        assert_eq!(lines[1][1], [10_000, 5000]);
+        assert!(lines[1][0][0] < 10_000 && lines[1][0][1] < 5000);
+        assert!(lines[1][2][0] < 10_000 && lines[1][2][1] > 5000);
+        // Ellipse: closed 48-gon on the drag box.
+        let ellipse = shape_outline_polylines(CanvasShapeKind::Ellipse, [1000, 2000], [9000, 8000]);
+        assert_eq!(ellipse[0].len(), 49);
+        assert_eq!(ellipse[0].first(), ellipse[0].last());
+        assert!(ellipse[0].contains(&[9000, 5000]));
+        // Snapshot chunks carry shapes (many shapes, bounded
+        // frames) and converge in any order.
+        let mut alice = CanvasBoard::default();
+        for index in 0..600u64 {
+            #[allow(clippy::cast_possible_truncation)]
+            let x = (index % 90) as i32 * 100;
+            let op = shape_op(
+                Uuid::nil(),
+                Uuid::new_v4(),
+                "alice",
+                0,
+                CanvasShapeKind::Rectangle,
+                0x2C_6BED,
+                30,
+                index % 2 == 0,
+                [x, 0],
+                [x + 500, 500],
+                index,
+            );
+            assert_eq!(alice.apply("alice", &op), CanvasOutcome::ShapeApplied);
+        }
+        let ops = alice.snapshot_ops(Uuid::nil(), "alice");
+        assert!(ops.len() > 1, "600 shapes must be many chunks");
+        let mut bob = CanvasBoard::default();
+        for op in ops.iter().rev() {
+            let frame = op.to_custom_frame().expect("serialise");
+            assert!(frame.payload_json.len() < 64 * 1024);
+            assert_eq!(bob.apply("alice", op), CanvasOutcome::SnapshotMerged);
+        }
+        assert_eq!(bob.ordered_shapes().len(), 600);
+        assert_eq!(bob.ordered_shapes(), alice.ordered_shapes());
+        // Pre-shape saved board (no `shapes` field) loads.
+        let board: CanvasBoard =
+            serde_json::from_str("{\"epoch\":2,\"strokes\":{},\"tombstones\":[]}")
+                .expect("old board");
+        assert!(board.shapes.is_empty());
+        // Shape op frame round-trips.
+        let op = shape_op(
+            Uuid::nil(),
+            Uuid::new_v4(),
+            "alice",
+            0,
+            CanvasShapeKind::Arrow,
+            1,
+            60,
+            false,
+            [0, 0],
+            [100, 100],
+            9,
+        );
+        let frame = op.to_custom_frame().expect("serialise");
+        assert_eq!(
+            CanvasOp::from_custom_frame(&frame).expect("parse"),
+            Some(op)
         );
     }
 }

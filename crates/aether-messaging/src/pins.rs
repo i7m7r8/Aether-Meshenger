@@ -9,6 +9,8 @@
 //! ids the receiver does not know are dropped, so a peer cannot
 //! pin phantom messages into a conversation).
 
+use std::collections::HashSet;
+
 use aether_store::Store;
 use aether_store::records::{ConversationRecord, MessageRecord};
 use uuid::Uuid;
@@ -19,9 +21,7 @@ use crate::{MessagingError, Result, now_millis};
 /// Load a conversation record, or an error naming it.
 fn conversation(store: &Store, conversation_id: Uuid) -> Result<ConversationRecord> {
     store
-        .list_conversations()?
-        .into_iter()
-        .find(|c| c.id == conversation_id.to_string())
+        .get_conversation(&conversation_id.to_string())?
         .ok_or_else(|| MessagingError::Invalid(format!("unknown conversation {conversation_id}")))
 }
 
@@ -127,8 +127,11 @@ pub fn list_pinned(store: &Store, conversation_id: Uuid) -> Result<Vec<MessageRe
 pub fn apply_remote_pin_state(store: &Store, frame: &PinStateFrame) -> Result<Vec<String>> {
     let mut record = conversation(store, frame.conversation_id)?;
     let mut applied = Vec::new();
+    // Dedupe through a set: pin lists are unlimited, and a
+    // peer-supplied frame must not make applying it quadratic.
+    let mut seen: HashSet<&str> = HashSet::new();
     for id in &frame.pinned_message_ids {
-        if applied.contains(id) {
+        if !seen.insert(id.as_str()) {
             continue;
         }
         if let Some(message) = store.get_message(id)?

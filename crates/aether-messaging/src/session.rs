@@ -39,6 +39,7 @@ use aether_p2p::{EndpointAddr, HandshakeFrame, IncomingFrame, Node};
 use aether_store::Store;
 use aether_store::records::{ConversationRecord, MessageRecord, PollRecord, ReactionRecord};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::delete::DeleteOutcome;
 use crate::edit::EditOutcome;
@@ -130,17 +131,18 @@ fn read_identity_field(bytes: &[u8], offset: &mut usize) -> Result<Vec<u8>> {
 fn local_keys_from_identity(
     identity: &Identity,
 ) -> Result<(HybridKemKeypair, HybridSigningKeypair)> {
-    let bytes = identity.to_bytes();
+    // Serialised identity = all long-term secrets: wiped on drop.
+    let bytes = Zeroizing::new(identity.to_bytes());
     if bytes.len() < 6 || &bytes[..6] != b"YZID02" {
         return Err(crate::MessagingError::Invalid(
             "bad identity magic (expected YZID02)".into(),
         ));
     }
     let mut offset = 6;
-    let ed25519_field = read_identity_field(&bytes, &mut offset)?;
-    let mldsa_field = read_identity_field(&bytes, &mut offset)?;
-    let mlkem_field = read_identity_field(&bytes, &mut offset)?;
-    let x25519_field = read_identity_field(&bytes, &mut offset)?;
+    let ed25519_field = Zeroizing::new(read_identity_field(&bytes, &mut offset)?);
+    let mldsa_field = Zeroizing::new(read_identity_field(&bytes, &mut offset)?);
+    let mlkem_field = Zeroizing::new(read_identity_field(&bytes, &mut offset)?);
+    let x25519_field = Zeroizing::new(read_identity_field(&bytes, &mut offset)?);
     if offset != bytes.len() {
         return Err(crate::MessagingError::Invalid(
             "trailing bytes after identity".into(),
@@ -152,9 +154,9 @@ fn local_keys_from_identity(
     let x25519_secret: [u8; 32] = x25519_field
         .try_into()
         .map_err(|_| crate::MessagingError::Invalid("X25519 secret must be 32 bytes".into()))?;
-    let signing = HybridSigningKeypair::from_secret_bytes(ed25519_secret, mldsa_field)
+    let signing = HybridSigningKeypair::from_secret_bytes(ed25519_secret, mldsa_field.to_vec())
         .map_err(crate::MessagingError::Crypto)?;
-    let kem = HybridKemKeypair::from_secret_bytes(mlkem_field, x25519_secret)
+    let kem = HybridKemKeypair::from_secret_bytes(mlkem_field.to_vec(), x25519_secret)
         .map_err(crate::MessagingError::Crypto)?;
     Ok((kem, signing))
 }

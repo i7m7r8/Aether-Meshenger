@@ -495,9 +495,14 @@ impl LiveLocationShare {
     /// "GPS ±12 m", "Network ±48 m", or "Manual (pasted)".
     #[must_use]
     pub fn source_accuracy_text(&self) -> String {
+        // Round the stated accuracy up, never down: Android's
+        // accuracy is a 68%-confidence radius, and printing
+        // 12.4 m as "±12 m" (or 0.4 m as "±0 m") understates
+        // even that. Ceil keeps the label honest.
+        let stated = self.accuracy_meters.ceil().max(1.0);
         match self.source {
-            LocationSource::Gps => format!("GPS ±{:.0} m", self.accuracy_meters),
-            LocationSource::Network => format!("Network ±{:.0} m", self.accuracy_meters),
+            LocationSource::Gps => format!("GPS ±{stated:.0} m"),
+            LocationSource::Network => format!("Network ±{stated:.0} m"),
             LocationSource::Manual => "Manual (pasted)".to_string(),
         }
     }
@@ -1125,6 +1130,13 @@ mod tests {
         .unwrap();
         assert_eq!(share.source_accuracy_text(), "Network ±48 m");
         assert_ne!(share.source_accuracy_text(), "GPS ±48 m");
+        // Stated accuracy rounds up, never down to a
+        // better-looking figure (and never to ±0 m).
+        let mut share = share;
+        share.accuracy_meters = 47.2;
+        assert_eq!(share.source_accuracy_text(), "Network ±48 m");
+        share.accuracy_meters = 0.4;
+        assert_eq!(share.source_accuracy_text(), "Network ±1 m");
     }
 
     #[test]
@@ -1426,5 +1438,48 @@ mod tests {
         }
         let unique: std::collections::HashSet<&String> = messages.iter().collect();
         assert_eq!(unique.len(), messages.len());
+    }
+
+    #[test]
+    fn elevation_rides_the_frame_and_old_payloads_still_decode() {
+        let fix = LocationFix::gps(23.8103, 90.4125, 12.0)
+            .unwrap()
+            .with_elevation(Some(42.5));
+        let share =
+            LiveLocationShare::start_share_from_fix(Uuid::now_v7(), "peer".into(), fix, 900, 1_000)
+                .unwrap();
+        assert_eq!(share.elevation_m, Some(42.5));
+        let (kind, payload) = share.to_frame_payload().unwrap();
+        assert!(payload.contains("\"elevation_m\":42.5"), "{payload}");
+        let decoded = LiveLocationShare::from_frame_payload(&kind, &payload).unwrap();
+        assert_eq!(decoded.elevation_m, Some(42.5));
+        // Older payload without the field: unknown height.
+        let old = payload.replace(",\"elevation_m\":42.5", "");
+        let decoded = LiveLocationShare::from_frame_payload(&kind, &old).unwrap();
+        assert_eq!(decoded.elevation_m, None);
+        // Implausible height: dropped, share still accepted.
+        let forged = payload.replace("42.5", "99999.0");
+        let decoded = LiveLocationShare::from_frame_payload(&kind, &forged).unwrap();
+        assert_eq!(decoded.elevation_m, None);
+        // Manual fix never carries a height; NaN neither.
+        let manual = LocationFix::manual(23.8103, 90.4125)
+            .unwrap()
+            .with_elevation(Some(42.5));
+        assert_eq!(manual.elevation_m, None);
+        let nan = LocationFix::gps(23.8103, 90.4125, 12.0)
+            .unwrap()
+            .with_elevation(Some(f64::NAN));
+        assert_eq!(nan.elevation_m, None);
+        // Unknown height is omitted from the wire entirely.
+        let bare = LiveLocationShare::start_share_from_fix(
+            Uuid::now_v7(),
+            "peer".into(),
+            LocationFix::gps(23.8103, 90.4125, 12.0).unwrap(),
+            900,
+            1_000,
+        )
+        .unwrap();
+        let (_, payload) = bare.to_frame_payload().unwrap();
+        assert!(!payload.contains("elevation"), "{payload}");
     }
 }

@@ -213,13 +213,19 @@ impl SosLocation {
         if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
             return Err(MessagingError::Invalid("sos location out of range".into()));
         }
-        if accuracy_meters < 0.0 {
-            return Err(MessagingError::Invalid("sos accuracy negative".into()));
+        if accuracy_meters <= 0.0 {
+            // Zero would claim a perfect position; a real fix
+            // always reports a positive accuracy radius.
+            return Err(MessagingError::Invalid(
+                "sos accuracy must be positive".into(),
+            ));
         }
         Ok(Self {
             lat_e7: (lat * 10_000_000.0).round() as i32,
             lon_e7: (lon * 10_000_000.0).round() as i32,
-            accuracy_meters: accuracy_meters.round().min(f64::from(u32::MAX)) as u32,
+            // Ceil, never round: the integer on the wire must
+            // not understate the measured radius.
+            accuracy_meters: accuracy_meters.ceil().min(f64::from(u32::MAX)) as u32,
         })
     }
 

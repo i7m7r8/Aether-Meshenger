@@ -130,6 +130,21 @@ pub struct MissedCallRequest {
     pub video: bool,
     /// Unseen missed calls from this caller / group (badge).
     pub count: u32,
+    /// Whether Call-back / Message actions are offered. Off
+    /// while the app screen lock is engaged (or due past its
+    /// relock timeout), mirroring `allow_reply` on message
+    /// notifications: the shade must not dial or open a chat
+    /// around the PIN pad. The notification itself still
+    /// shows and tapping it opens the app onto the pad; the
+    /// action handler re-checks at tap time, because the lock
+    /// can engage after posting.
+    pub allow_actions: bool,
+    /// Silent update: replace the existing notification
+    /// without sound / vibration / heads-up (Android
+    /// `onlyAlertOnce`). Set for the action-less "unlock
+    /// first" repost after a locked shade action is refused,
+    /// so the refusal does not alert a second time.
+    pub silent_update: bool,
     /// Localised action labels.
     pub labels: MissedCallLabels,
 }
@@ -281,6 +296,12 @@ impl LocalNotifier for CommandNotifier {
     }
 
     fn notify_missed_call(&self, request: &MissedCallRequest) -> bool {
+        // As with message notifications: `notify-send` cannot
+        // replace silently, so a silent update (the locked
+        // "unlock first" repost) is coalesced away on desktop.
+        if request.silent_update {
+            return false;
+        }
         #[cfg(target_os = "linux")]
         {
             // notify-send cannot offer a Call-back action (no
@@ -338,8 +359,12 @@ mod tests {
             group_id: String::new(),
             video: false,
             count: 1,
+            allow_actions: false,
+            silent_update: true,
             labels: MissedCallLabels::default(),
         };
+        assert!(!request.allow_actions);
+        assert!(request.silent_update);
         assert_eq!(request.key(), "peer:peer-a");
         assert_ne!(
             CommandNotifier::missed_replace_id(&request.key()),

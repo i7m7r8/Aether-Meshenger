@@ -59,6 +59,7 @@
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Deserialize;
+use zeroize::Zeroize;
 
 use crate::PushError;
 
@@ -95,12 +96,28 @@ fn fcm_v1_send_url(base_url: &str, project_id: &str) -> String {
 /// (see the module docs) and published by the device owner like
 /// any other push endpoint. Validation is the same shape check as
 /// [`crate::PushEndpoint::validate_fcm`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `Debug` is redacted and the token is zeroized on drop.
+#[derive(Clone, PartialEq, Eq)]
 pub struct FcmToken {
     /// Firebase project id the token belongs to.
     pub project_id: String,
     /// Registration token for the device.
     pub token: String,
+}
+
+impl std::fmt::Debug for FcmToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FcmToken")
+            .field("project_id", &self.project_id)
+            .field("token", &"[redacted]")
+            .finish()
+    }
+}
+
+impl Drop for FcmToken {
+    fn drop(&mut self) {
+        self.token.zeroize();
+    }
 }
 
 impl FcmToken {
@@ -269,6 +286,12 @@ pub struct FcmServiceAccount {
     pub token_uri: Option<String>,
 }
 
+impl Drop for FcmServiceAccount {
+    fn drop(&mut self) {
+        self.private_key.zeroize();
+    }
+}
+
 impl std::fmt::Debug for FcmServiceAccount {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FcmServiceAccount")
@@ -282,12 +305,27 @@ impl std::fmt::Debug for FcmServiceAccount {
 
 /// A minted `OAuth2` access token: short-lived (Google issues 1 h),
 /// bearer for one FCM v1 send.
-#[derive(Clone, Debug)]
+/// `Debug` is redacted and the bearer token is zeroized on drop.
+#[derive(Clone)]
 pub struct AccessToken {
     /// The bearer token value.
     pub token: String,
     /// When it stops being valid (local estimate).
     pub expires_at: std::time::Instant,
+}
+
+impl std::fmt::Debug for AccessToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccessToken")
+            .field("token", &"[redacted]")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for AccessToken {
+    fn drop(&mut self) {
+        self.token.zeroize();
+    }
 }
 
 impl AccessToken {

@@ -82,9 +82,8 @@ pub fn schedule_message(
     send_at_millis: u64,
 ) -> Result<ScheduledMessageRecord> {
     if store
-        .list_conversations()?
-        .iter()
-        .all(|c| c.id != conversation_id.to_string())
+        .get_conversation(&conversation_id.to_string())?
+        .is_none()
     {
         return Err(MessagingError::Invalid(format!(
             "unknown conversation {conversation_id}"

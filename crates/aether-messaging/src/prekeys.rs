@@ -94,6 +94,7 @@ use aether_crypto::sig::{HybridSignature, HybridSigningKeypair, HybridVerifyingK
 use aether_crypto::{CryptoError, Identity, PublicIdentity};
 use rand::TryRng;
 use rand::rngs::SysRng;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Wire version of a [`PrekeyBundle`].
 pub const PREKEY_BUNDLE_VERSION: u8 = 1;
@@ -463,7 +464,7 @@ fn combine_secrets(
     signed_secret: &[u8; 32],
     one_time_secret: Option<&[u8; 32]>,
 ) -> [u8; 32] {
-    let mut ikm = signed_secret.to_vec();
+    let mut ikm = Zeroizing::new(signed_secret.to_vec());
     if let Some(secret) = one_time_secret {
         ikm.extend_from_slice(secret);
     }
@@ -526,9 +527,9 @@ pub fn encapsulate_to_bundle(
         &signed_secret,
         one_time_secret.as_ref(),
     );
-    signed_secret.fill(0);
+    signed_secret.zeroize();
     if let Some(mut secret) = one_time_secret {
-        secret.fill(0);
+        secret.zeroize();
     }
     Ok((root, encapsulation))
 }
@@ -841,9 +842,9 @@ impl PrekeyStore {
             &signed_secret,
             one_time_secret.as_ref(),
         );
-        signed_secret.fill(0);
+        signed_secret.zeroize();
         if let Some(mut secret) = one_time_secret {
-            secret.fill(0);
+            secret.zeroize();
         }
         Ok(root)
     }
