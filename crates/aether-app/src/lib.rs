@@ -74,7 +74,10 @@ use aether_store::records::{
 use argon2::{Algorithm, Argon2, Params, Version};
 use rand::{TryRng, rngs::SysRng};
 use serde::{Deserialize, Serialize};
-use slint::{Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel, Weak};
+use slint::{
+    ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel,
+    Weak,
+};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
@@ -767,10 +770,10 @@ pub fn load_identity(
 /// directory (`dirs::data_dir()/aether`), else `~/.aether`.
 #[must_use]
 pub fn resolve_data_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("AETHER_DATA_DIR") {
-        if !dir.trim().is_empty() {
-            return PathBuf::from(dir);
-        }
+    if let Ok(dir) = std::env::var("AETHER_DATA_DIR")
+        && !dir.trim().is_empty()
+    {
+        return PathBuf::from(dir);
     }
     if let Some(dir) = dirs::data_dir() {
         return dir.join("aether");
@@ -924,10 +927,10 @@ unsafe extern "system" {
 
 /// Passphrase source: environment variable first, then one stdin prompt.
 fn passphrase_source() -> anyhow::Result<Option<String>> {
-    if let Ok(passphrase) = std::env::var("AETHER_PASSPHRASE") {
-        if !passphrase.is_empty() {
-            return Ok(Some(passphrase));
-        }
+    if let Ok(passphrase) = std::env::var("AETHER_PASSPHRASE")
+        && !passphrase.is_empty()
+    {
+        return Ok(Some(passphrase));
     }
     prompt_passphrase()
 }
@@ -1775,6 +1778,7 @@ pub(crate) fn mark_conversation_read(state: &Arc<AppState>, conversation_id: Uui
 /// it would sit in the shade forever). The screen-lock gate
 /// runs before this, so a locked tap never reaches either
 /// cancel: the notification stays until unlock + re-tap.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) fn open_conversation_from_notification(state: &Arc<AppState>, conversation_id: Uuid) {
     let Some(record) = conversation_record(state, conversation_id) else {
         state.push.cancel_notification(conversation_id);
@@ -1802,6 +1806,7 @@ pub(crate) fn open_conversation_from_notification(state: &Arc<AppState>, convers
 /// Open the Calls tab from a missed-call notification tap:
 /// missed calls become seen, their notifications cancel, and
 /// the UI switches to the tab (Signal behaviour).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) fn open_calls_from_notification(state: &Arc<AppState>) {
     calls_app::mark_missed_seen(state, "", None);
     state.push.cancel_all_missed_calls();
@@ -1821,6 +1826,7 @@ pub(crate) fn open_calls_from_notification(state: &Arc<AppState>) {
 /// with the same media kind (group rows restart the group
 /// call). Runs on the notification-action thread, like the
 /// Calls-tab call-back.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) fn call_back_from_notification(
     state: &Arc<AppState>,
     peer_id: &str,
@@ -1857,6 +1863,7 @@ pub(crate) fn call_back_from_notification(
 
 /// "Message" from a missed-call notification: settle the
 /// missed badge + notification and open that chat.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) fn message_from_missed_call(state: &Arc<AppState>, peer_id: &str, group_id: &str) {
     let group = group_id.parse::<Uuid>().ok();
     calls_app::mark_missed_seen(state, peer_id, group);
@@ -2848,10 +2855,10 @@ fn load_push_state(store: &Store, data_dir: &Path) -> aether_push::PushState {
         }
         Ok(None) => {
             let state = aether_push::load_push_state(data_dir).unwrap_or_default();
-            if data_dir.join(aether_push::PUSH_STATE_FILE_NAME).exists() {
-                if let Err(e) = save_push_state_to(store, data_dir, &state) {
-                    warn!("could not migrate push state into encrypted store: {e}");
-                }
+            if data_dir.join(aether_push::PUSH_STATE_FILE_NAME).exists()
+                && let Err(e) = save_push_state_to(store, data_dir, &state)
+            {
+                warn!("could not migrate push state into encrypted store: {e}");
             }
             state
         }
@@ -2970,10 +2977,10 @@ fn read_legacy_side_file(data_dir: &Path, name: &str) -> Option<Vec<u8>> {
 /// safely in the encrypted store (best-effort: a leftover file
 /// is retried on next load, and load prefers the store).
 fn remove_legacy_side_file(data_dir: &Path, name: &str) {
-    if let Err(e) = std::fs::remove_file(data_dir.join(name)) {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            warn!("could not delete legacy plaintext {name}: {e}");
-        }
+    if let Err(e) = std::fs::remove_file(data_dir.join(name))
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        warn!("could not delete legacy plaintext {name}: {e}");
     }
 }
 
@@ -3440,10 +3447,10 @@ fn rewrite_restored_media_paths(
                 "local_path".to_string(),
                 serde_json::Value::String(path.clone()),
             );
-        } else if let Some(old) = object.get("local_path").and_then(serde_json::Value::as_str) {
-            if !Path::new(old).exists() {
-                object.insert("local_path".to_string(), serde_json::Value::Null);
-            }
+        } else if let Some(old) = object.get("local_path").and_then(serde_json::Value::as_str)
+            && !Path::new(old).exists()
+        {
+            object.insert("local_path".to_string(), serde_json::Value::Null);
         }
     }
 }
@@ -4574,10 +4581,10 @@ impl AppState {
     /// so a single startup snapshot would go stale.
     fn refresh_dht_status(&self, node: &Node) -> Option<String> {
         let mut current = dht_status_full(node);
-        if let Ok(schedule) = self.node_schedule.lock() {
-            if let Some(line) = schedule.status_line(is_bn(self)) {
-                current = format!("{current} · {line}");
-            }
+        if let Ok(schedule) = self.node_schedule.lock()
+            && let Some(line) = schedule.status_line(is_bn(self))
+        {
+            current = format!("{current} · {line}");
         }
         let mut guard = self.dht_status.lock().ok()?;
         if *guard == current {
@@ -4712,12 +4719,11 @@ impl AppState {
             return None;
         }
         let peer: iroh::EndpointId = peer_id.parse().ok()?;
-        if let Ok(guard) = self.dht_lookup_negative.lock() {
-            if let Some(when) = guard.get(peer_id) {
-                if when.elapsed() < DHT_LOOKUP_NEGATIVE_TTL {
-                    return None;
-                }
-            }
+        if let Ok(guard) = self.dht_lookup_negative.lock()
+            && let Some(when) = guard.get(peer_id)
+            && when.elapsed() < DHT_LOOKUP_NEGATIVE_TTL
+        {
+            return None;
         }
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let found = self.runtime.block_on(async {
@@ -5104,10 +5110,10 @@ fn load_expected_fingerprints(
             }
         };
     for (peer_id, invite) in known_peers {
-        if let Ok(parsed) = KnownPeerCache::parse_invite_full(invite) {
-            if let Some(fingerprint) = parsed.identity_fingerprint {
-                fingerprints.insert(peer_id.clone(), fingerprint);
-            }
+        if let Ok(parsed) = KnownPeerCache::parse_invite_full(invite)
+            && let Some(fingerprint) = parsed.identity_fingerprint
+        {
+            fingerprints.insert(peer_id.clone(), fingerprint);
         }
     }
     fingerprints
@@ -5142,10 +5148,8 @@ fn record_expected_fingerprint(state: &AppState, peer_id: &str, fingerprint: &st
         }
         Err(_) => false,
     };
-    if changed {
-        if let Ok(guard) = state.expected_fingerprints.lock() {
-            save_expected_fingerprints(&state.store, &state.data_dir, &guard);
-        }
+    if changed && let Ok(guard) = state.expected_fingerprints.lock() {
+        save_expected_fingerprints(&state.store, &state.data_dir, &guard);
     }
 }
 
@@ -6027,10 +6031,8 @@ fn redistribute_group_keys_to_peer(state: &AppState, peer_id: &str) {
                     .members
                     .iter()
                     .any(|m| m == &state.local_peer_id));
-        if member {
-            if let Ok(group_id) = conversation.id.parse::<Uuid>() {
-                distribute_group_key_best_effort(state, group_id, peer_id);
-            }
+        if member && let Ok(group_id) = conversation.id.parse::<Uuid>() {
+            distribute_group_key_best_effort(state, group_id, peer_id);
         }
     }
 }
@@ -6370,8 +6372,8 @@ fn handle_group_key_frame(
     if !members.contains(&state.local_peer_id) {
         members.push(state.local_peer_id.clone());
     }
-    if conversation_record(state, group_id).is_none() {
-        if let Err(e) = state.store.put_conversation(&ConversationRecord {
+    if conversation_record(state, group_id).is_none()
+        && let Err(e) = state.store.put_conversation(&ConversationRecord {
             id: group_id.to_string(),
             kind: if frame.is_channel {
                 "channel".to_string()
@@ -6388,10 +6390,10 @@ fn handle_group_key_frame(
             disappearing_timer_secs: None,
             is_saved_messages: false,
             pinned_message_ids: Vec::new(),
-        }) {
-            warn!("could not store group conversation: {e}");
-            return false;
-        }
+        })
+    {
+        warn!("could not store group conversation: {e}");
+        return false;
     }
     // Roles + channel flag from the key frame: the sender is the
     // owner (or an admin re-distributing), so its view of the
@@ -6688,20 +6690,19 @@ fn start_mdns(
     // interfaces, join errors) so logcat shows whether discovery
     // can actually see the LAN, not just that it started — and
     // paint the same three-state snapshot on the Settings page.
-    if let Ok(guard) = state.mdns_discovery.lock() {
-        if let Some(discovery) = guard.as_ref() {
-            if let Some(status) = discovery.daemon_status() {
-                info!(
-                    "mDNS daemon status: ipv4_bound={} ipv6_bound={} joined_lan={:?} join_errors={:?} shutdown={}",
-                    status.ipv4_bound,
-                    status.ipv6_bound,
-                    status.joined_lan_ipv4_interfaces,
-                    status.ipv4_join_errors,
-                    status.daemon_shutdown
-                );
-                set_mdns_status_from_snapshot(state, &status);
-            }
-        }
+    if let Ok(guard) = state.mdns_discovery.lock()
+        && let Some(discovery) = guard.as_ref()
+        && let Some(status) = discovery.daemon_status()
+    {
+        info!(
+            "mDNS daemon status: ipv4_bound={} ipv6_bound={} joined_lan={:?} join_errors={:?} shutdown={}",
+            status.ipv4_bound,
+            status.ipv6_bound,
+            status.joined_lan_ipv4_interfaces,
+            status.ipv4_join_errors,
+            status.daemon_shutdown
+        );
+        set_mdns_status_from_snapshot(state, &status);
     }
     info!("mDNS browser started; advertising this node on the LAN");
     Some(receiver)
@@ -6737,14 +6738,14 @@ fn merge_lan_peer(state: &AppState, peer: PeerInfo) -> bool {
                 .is_none_or(|identity| identity.fingerprint().eq_ignore_ascii_case(fingerprint));
         if fingerprint_trusted && let Ok(contacts) = state.store.list_contacts() {
             for mut contact in contacts {
-                if contact.peer_id == peer_id && contact.safety_number.is_none() {
-                    if let Some(number) =
+                if contact.peer_id == peer_id
+                    && contact.safety_number.is_none()
+                    && let Some(number) =
                         safety_number_for_invite(&state.fingerprint, Some(fingerprint))
-                    {
-                        contact.safety_number = Some(number);
-                        if let Err(e) = state.store.put_contact(&contact) {
-                            warn!("could not store safety number: {e}");
-                        }
+                {
+                    contact.safety_number = Some(number);
+                    if let Err(e) = state.store.put_contact(&contact) {
+                        warn!("could not store safety number: {e}");
                     }
                 }
             }
@@ -7514,10 +7515,10 @@ fn run_in_background_with_deliver<T: Send + 'static>(
 /// Strip the " (N chunks)" suffix media messages carry in their
 /// body, leaving just the file name.
 fn strip_chunk_suffix(body: &str) -> &str {
-    if let Some(start) = body.rfind(" (") {
-        if body.ends_with(" chunks)") {
-            return &body[..start];
-        }
+    if let Some(start) = body.rfind(" (")
+        && body.ends_with(" chunks)")
+    {
+        return &body[..start];
     }
     body
 }
@@ -8348,16 +8349,11 @@ pub fn parse_wav_pcm16(bytes: &[u8]) -> anyhow::Result<(Vec<i16>, u32, u16)> {
 /// does not run at the 48 kHz the Opus codec / output stream use:
 /// without it the audio would play back at the wrong speed.
 #[must_use]
-#[expect(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
+#[expect(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 // Sample indices are bounded by `frames_in` (the loop position
 // stays inside the input) and the interpolated value is clamped
 // to the i16 range before conversion, so the casts cannot lose
 // meaningful data; precision loss at these scales is inaudible.
-#[must_use]
 pub fn resample_pcm_i16(samples: &[i16], in_rate: u32, out_rate: u32, channels: u16) -> Vec<i16> {
     if in_rate == out_rate || in_rate == 0 || out_rate == 0 || channels == 0 {
         return samples.to_vec();
@@ -8500,23 +8496,23 @@ fn message_image(state: &AppState, record: &MessageRecord) -> Image {
     if let Some(media) = &media {
         if let Some(path) = &media.local_path {
             let path = Path::new(path);
-            if media.size_bytes <= 8 * 1024 * 1024 {
-                if let Some(image) = message_thumbnail_path(path) {
-                    return image;
-                }
+            if media.size_bytes <= 8 * 1024 * 1024
+                && let Some(image) = message_thumbnail_path(path)
+            {
+                return image;
             }
         }
-        if matches!(record.kind.as_str(), "gif" | "sticker") {
-            if let Some(name) = &media.file_name {
-                let subdir = if record.kind == "gif" {
-                    "gifs"
-                } else {
-                    "stickers"
-                };
-                let ext = if record.kind == "gif" { "gif" } else { "png" };
-                if let Some(image) = message_thumbnail_asset(subdir, name, ext) {
-                    return image;
-                }
+        if matches!(record.kind.as_str(), "gif" | "sticker")
+            && let Some(name) = &media.file_name
+        {
+            let subdir = if record.kind == "gif" {
+                "gifs"
+            } else {
+                "stickers"
+            };
+            let ext = if record.kind == "gif" { "gif" } else { "png" };
+            if let Some(image) = message_thumbnail_asset(subdir, name, ext) {
+                return image;
             }
         }
     }
@@ -9252,11 +9248,8 @@ fn unarchive_on_message(state: &AppState, conversation_id: Uuid) {
         .extra_settings
         .lock()
         .is_ok_and(|guard| guard.keep_chats_archived);
-    if keep {
-        return;
-    }
     if let Ok(Some(mut conversation)) = state.store.get_conversation(&conversation_id.to_string())
-        && conversation.archived
+        && should_unarchive_on_message(conversation.archived, keep)
     {
         conversation.archived = false;
         if let Err(e) = state.store.put_conversation(&conversation) {
@@ -9676,10 +9669,11 @@ fn wire_profile(app: &AppWindow, state: &Arc<AppState>) {
             .ok()
             .and_then(|guard| *guard)
             .and_then(|id| conversation_record(&state_clone, id));
-        if let Some(record) = &conversation {
-            if selected.is_empty() && show_group_profile(&app, record) {
-                return;
-            }
+        if let Some(record) = &conversation
+            && selected.is_empty()
+            && show_group_profile(&app, record)
+        {
+            return;
         }
         let peer_id = if selected.is_empty() {
             conversation
@@ -10954,10 +10948,10 @@ fn diag_begin_answer(state: &AppState, video: bool) {
 
 /// Mutate the current episode's diagnostics, if any.
 fn diag_with(state: &AppState, f: impl FnOnce(&mut call_diagnostics_app::CallDiag)) {
-    if let Ok(mut guard) = state.call_diagnostics.lock() {
-        if let Some(diag) = guard.as_mut() {
-            f(diag);
-        }
+    if let Ok(mut guard) = state.call_diagnostics.lock()
+        && let Some(diag) = guard.as_mut()
+    {
+        f(diag);
     }
 }
 
@@ -11274,14 +11268,14 @@ fn sync_call_ui(app: &AppWindow, state: &AppState) {
     // the system screen-capture dialog, or capture failed) is a
     // live problem, not a stale warning: surface the pipeline's
     // screen-specific error while sharing is still on.
-    if call.screen_sharing {
-        if let Some(error) = state.media_pipeline.lock().ok().and_then(|guard| {
+    if call.screen_sharing
+        && let Some(error) = state.media_pipeline.lock().ok().and_then(|guard| {
             guard
                 .as_ref()
                 .and_then(|pipeline| pipeline.screen_share_error())
-        }) {
-            app.set_call_error(SharedString::from(localise_ui(error)));
-        }
+        })
+    {
+        app.set_call_error(SharedString::from(localise_ui(error)));
     }
     // A bare "Failed" says nothing: give the reason and the next
     // step, unless a more specific error (permissions, no address)
@@ -11359,11 +11353,11 @@ fn call_video_status_text(
     } else {
         format!("Camera — {}", video.tier_label)
     };
-    if video.send_available {
-        if let Some(notice) = &video.notice {
-            local.push_str(". ");
-            local.push_str(notice);
-        }
+    if video.send_available
+        && let Some(notice) = &video.notice
+    {
+        local.push_str(". ");
+        local.push_str(notice);
     }
     if state != CallState::Connected {
         return local;
@@ -13177,17 +13171,16 @@ fn send_media_source_to(
     meta: &MediaSendMeta,
 ) -> anyhow::Result<()> {
     let is_group = is_group_conversation(state, conversation_id);
-    if is_group {
+    if is_group && let Ok(Some(record)) = state.store.get_group_record(&conversation_id.to_string())
+    {
         // Same posting gate as group text: channels are
         // admin-only, restricted groups honour roles.
-        if let Ok(Some(record)) = state.store.get_group_record(&conversation_id.to_string()) {
-            if record.is_channel {
-                aether_messaging::channels::check_channel_post(&record, &state.local_peer_id)
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-            } else {
-                aether_messaging::roles::check_can_post(&record, &state.local_peer_id)
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-            }
+        if record.is_channel {
+            aether_messaging::channels::check_channel_post(&record, &state.local_peer_id)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+        } else {
+            aether_messaging::roles::check_can_post(&record, &state.local_peer_id)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
         }
     }
     // Privacy: the attachment travels under its generic
@@ -13849,6 +13842,7 @@ fn send_chunks_reader_to<R: std::io::Read>(
 /// offline-queue flush resending a queued transfer's
 /// chunks): same lazy frames, awaited sends.
 #[expect(clippy::too_many_arguments)]
+#[allow(dead_code)]
 async fn send_chunks_async(
     state: &AppState,
     addr: &iroh::EndpointAddr,
@@ -14182,12 +14176,13 @@ fn decode_image_bytes(bytes: &[u8]) -> Option<Image> {
 fn load_image_bytes(bytes: &[u8], format: Option<&str>) -> Option<Image> {
     // Slint's loader ignores EXIF orientation; route rotated
     // photos through the Rust decoder that applies it.
-    if format != Some("gif") && aether_media::exif_orientation(bytes).is_none_or(|o| o == 1) {
-        if let Ok(image) = Image::load_from_data(bytes, format) {
-            if image.size().width > 0 && image.size().height > 0 {
-                return Some(image);
-            }
-        }
+    if format != Some("gif")
+        && aether_media::exif_orientation(bytes).is_none_or(|o| o == 1)
+        && let Ok(image) = Image::load_from_data(bytes, format)
+        && image.size().width > 0
+        && image.size().height > 0
+    {
+        return Some(image);
     }
     decode_image_bytes(bytes)
 }
@@ -14859,10 +14854,10 @@ fn startup_with_key(data_dir: PathBuf, store_key: Zeroizing<[u8; 32]>) -> anyhow
     // skipped — the next DHT lookup refreshes it.
     if let Ok(contacts) = state.store.list_contacts() {
         for contact in contacts {
-            if let Some(encoded) = &contact.push_endpoint {
-                if let Some(endpoint) = PushEndpoint::from_user_data_str(encoded) {
-                    state.push.set_peer_endpoint(&contact.peer_id, endpoint);
-                }
+            if let Some(encoded) = &contact.push_endpoint
+                && let Some(endpoint) = PushEndpoint::from_user_data_str(encoded)
+            {
+                state.push.set_peer_endpoint(&contact.peer_id, endpoint);
             }
         }
     }
@@ -15215,10 +15210,10 @@ fn end_call_cleanup(state: &AppState) {
     // funnel every call end passes through, and stopping is
     // idempotent when nothing is ringing.
     state.push.ringtone().stop_ringing();
-    if let Ok(mut pipeline) = state.media_pipeline.lock() {
-        if let Some(pipeline) = pipeline.take() {
-            pipeline.stop();
-        }
+    if let Ok(mut pipeline) = state.media_pipeline.lock()
+        && let Some(pipeline) = pipeline.take()
+    {
+        pipeline.stop();
     }
     if let Ok(mut pc) = state.peer_connection.lock() {
         *pc = None;
@@ -15936,10 +15931,10 @@ async fn answer_call_offer(
             Some("answer could not be delivered".to_string()),
         );
         clear_early_ice(state, peer_id);
-        if let Ok(mut guard) = state.call.lock() {
-            if let Some(call) = guard.as_mut() {
-                call.fail();
-            }
+        if let Ok(mut guard) = state.call.lock()
+            && let Some(call) = guard.as_mut()
+        {
+            call.fail();
         }
         end_call_cleanup(state);
         return Err(
@@ -15969,11 +15964,11 @@ async fn apply_call_answer(
     };
     match handle_answer(&pc, answer).await {
         Ok(()) => {
-            if let Ok(mut guard) = state.call.lock() {
-                if let Some(call) = guard.as_mut() {
-                    let _ = call.connect();
-                    call.mark_answered();
-                }
+            if let Ok(mut guard) = state.call.lock()
+                && let Some(call) = guard.as_mut()
+            {
+                let _ = call.connect();
+                call.mark_answered();
             }
             // History is keyed by the dialled identity; a
             // fork winner is one of its devices.
@@ -16128,29 +16123,29 @@ fn end_call_from_peer(state: &Arc<AppState>, peer_id: &str) -> bool {
     // The waiting caller hanging up clears only the
     // waiting banner: the live call and its media stay up,
     // so no end-of-call cleanup runs here.
-    if let Ok(mut guard) = state.waiting_call_offer.lock() {
-        if guard.as_ref().is_some_and(|offer| offer.peer_id == peer_id) {
-            *guard = None;
-            clear_early_ice(state, peer_id);
-            info!("waiting caller {peer_id} hung up");
-            return true;
-        }
+    if let Ok(mut guard) = state.waiting_call_offer.lock()
+        && guard.as_ref().is_some_and(|offer| offer.peer_id == peer_id)
+    {
+        *guard = None;
+        clear_early_ice(state, peer_id);
+        info!("waiting caller {peer_id} hung up");
+        return true;
     }
     let mut ended_something = false;
-    if let Ok(mut guard) = state.pending_call_offer.lock() {
-        if guard.as_ref().is_some_and(|offer| offer.peer_id == peer_id) {
-            *guard = None;
-            ended_something = true;
-        }
+    if let Ok(mut guard) = state.pending_call_offer.lock()
+        && guard.as_ref().is_some_and(|offer| offer.peer_id == peer_id)
+    {
+        *guard = None;
+        ended_something = true;
     }
-    if let Ok(mut guard) = state.call.lock() {
-        if guard.as_ref().is_some_and(|call| call.peer_id == peer_id) {
-            if let Some(call) = guard.as_mut() {
-                call.end();
-            }
-            *guard = None;
-            ended_something = true;
+    if let Ok(mut guard) = state.call.lock()
+        && guard.as_ref().is_some_and(|call| call.peer_id == peer_id)
+    {
+        if let Some(call) = guard.as_mut() {
+            call.end();
         }
+        *guard = None;
+        ended_something = true;
     }
     if !ended_something {
         return false;
@@ -16265,69 +16260,66 @@ async fn handle_call_signaling(
             // their devices, they can answer it); yield
             // means answer theirs and cancel our fork on
             // every other device.
-            if let Some(fork) = call_fork_snapshot(state) {
-                if fork.is_leg(&peer_id) && fork.winner().is_none() && fork.identity_id() != peer_id
-                {
-                    let current_call = state.call.lock().ok().and_then(|guard| guard.clone());
-                    if let Some(call) =
-                        current_call.filter(|call| call.peer_id == fork.identity_id())
-                    {
-                        match call.glare_decision(&state.local_peer_id) {
-                            GlareDecision::KeepOwnOffer => {
-                                info!(
-                                    "call fork glare with {peer_id}: our offer wins, ignoring theirs"
-                                );
-                                return false;
-                            }
-                            GlareDecision::YieldToPeerOffer if !call.answered => {
-                                info!(
-                                    "call fork glare with {peer_id}: their offer wins, answering it"
-                                );
-                                let cancel: Vec<String> = fork
-                                    .ringing_devices()
-                                    .into_iter()
-                                    .filter(|device_id| device_id != &peer_id)
-                                    .collect();
-                                end_call_cleanup(state);
-                                for device_id in &cancel {
-                                    clear_early_ice(state, device_id);
-                                    if let Some(device_addr) = state.peer_addr(device_id) {
-                                        send_signaling_async(
-                                            state,
-                                            &device_addr,
-                                            &CallSignaling::Hangup,
-                                        )
-                                        .await;
-                                    }
-                                }
-                                return match answer_call_offer(
-                                    state,
-                                    &peer_id,
-                                    &addr,
-                                    &offer,
-                                    Some(call.media),
-                                )
-                                .await
-                                {
-                                    Ok(()) => {
-                                        calls_app::note_answered(state, fork.identity_id());
-                                        true
-                                    }
-                                    Err(message) => {
-                                        warn!("could not answer glare-winning offer: {message}");
-                                        calls_app::finish_peer(
-                                            state,
-                                            fork.identity_id(),
-                                            aether_messaging::call_history::CallEndReason::SetupFailed,
-                                        );
-                                        send_signaling_async(state, &addr, &CallSignaling::Hangup)
-                                            .await;
-                                        true
-                                    }
-                                };
-                            }
-                            GlareDecision::YieldToPeerOffer | GlareDecision::NotGlare => {}
+            if let Some(fork) = call_fork_snapshot(state)
+                && fork.is_leg(&peer_id)
+                && fork.winner().is_none()
+                && fork.identity_id() != peer_id
+            {
+                let current_call = state.call.lock().ok().and_then(|guard| guard.clone());
+                if let Some(call) = current_call.filter(|call| call.peer_id == fork.identity_id()) {
+                    match call.glare_decision(&state.local_peer_id) {
+                        GlareDecision::KeepOwnOffer => {
+                            info!(
+                                "call fork glare with {peer_id}: our offer wins, ignoring theirs"
+                            );
+                            return false;
                         }
+                        GlareDecision::YieldToPeerOffer if !call.answered => {
+                            info!("call fork glare with {peer_id}: their offer wins, answering it");
+                            let cancel: Vec<String> = fork
+                                .ringing_devices()
+                                .into_iter()
+                                .filter(|device_id| device_id != &peer_id)
+                                .collect();
+                            end_call_cleanup(state);
+                            for device_id in &cancel {
+                                clear_early_ice(state, device_id);
+                                if let Some(device_addr) = state.peer_addr(device_id) {
+                                    send_signaling_async(
+                                        state,
+                                        &device_addr,
+                                        &CallSignaling::Hangup,
+                                    )
+                                    .await;
+                                }
+                            }
+                            return match answer_call_offer(
+                                state,
+                                &peer_id,
+                                &addr,
+                                &offer,
+                                Some(call.media),
+                            )
+                            .await
+                            {
+                                Ok(()) => {
+                                    calls_app::note_answered(state, fork.identity_id());
+                                    true
+                                }
+                                Err(message) => {
+                                    warn!("could not answer glare-winning offer: {message}");
+                                    calls_app::finish_peer(
+                                        state,
+                                        fork.identity_id(),
+                                        aether_messaging::call_history::CallEndReason::SetupFailed,
+                                    );
+                                    send_signaling_async(state, &addr, &CallSignaling::Hangup)
+                                        .await;
+                                    true
+                                }
+                            };
+                        }
+                        GlareDecision::YieldToPeerOffer | GlareDecision::NotGlare => {}
                     }
                 }
             }
@@ -16493,10 +16485,10 @@ async fn handle_call_signaling(
                         }
                         match create_answer(&pc, &offer).await {
                             Ok(answer) => {
-                                if let Ok(mut guard) = state.call.lock() {
-                                    if let Some(call) = guard.as_mut() {
-                                        call.mark_answered();
-                                    }
+                                if let Ok(mut guard) = state.call.lock()
+                                    && let Some(call) = guard.as_mut()
+                                {
+                                    call.mark_answered();
                                 }
                                 // Candidates that overtook the
                                 // restart offer apply now that
@@ -16533,11 +16525,11 @@ async fn handle_call_signaling(
                 let mut received_millis = now_millis();
                 let mut refresh = false;
                 if let Ok(mut guard) = state.waiting_call_offer.lock() {
-                    if let Some(existing) = guard.as_ref() {
-                        if existing.peer_id == peer_id {
-                            received_millis = existing.received_millis;
-                            refresh = true;
-                        }
+                    if let Some(existing) = guard.as_ref()
+                        && existing.peer_id == peer_id
+                    {
+                        received_millis = existing.received_millis;
+                        refresh = true;
                     }
                     *guard = Some(PendingCallOffer {
                         peer_id: peer_id.clone(),
@@ -16999,10 +16991,10 @@ fn promote_waiting_call(state: &Arc<AppState>) {
         .and_then(|mut guard| guard.take());
     let Some(offer) = offer else { return };
     let peer_id = offer.peer_id.clone();
-    if let Ok(mut guard) = state.pending_call_offer.lock() {
-        if guard.is_none() {
-            *guard = Some(offer);
-        }
+    if let Ok(mut guard) = state.pending_call_offer.lock()
+        && guard.is_none()
+    {
+        *guard = Some(offer);
     }
     if notification_profiles_app::call_suppressed_for_peer(state, &peer_id) {
         info!("promoted waiting call ring silenced by notification profile");
@@ -17228,10 +17220,10 @@ async fn handle_incoming_frame(
         if !peer_is_accepted_contact(state, &frame.peer.to_string()) {
             return FrameOutcome::Ignored;
         }
-        if let Ok(guard) = state.mesh_vpn.lock() {
-            if let Some(vpn) = guard.as_ref() {
-                vpn.deliver_inbound(&frame.peer.to_string(), &datagram);
-            }
+        if let Ok(guard) = state.mesh_vpn.lock()
+            && let Some(vpn) = guard.as_ref()
+        {
+            vpn.deliver_inbound(&frame.peer.to_string(), &datagram);
         }
         return FrameOutcome::Ignored;
     }
@@ -17316,98 +17308,95 @@ async fn handle_incoming_frame(
                 FrameOutcome::Ignored
             };
         }
-        if let Ok(header) = serde_json::from_slice::<FileHeader>(&plain) {
-            if header.kind == "file-header" {
-                let transfer_id = header.transfer_id;
-                // Admission first (peer binding + shape): a
-                // refused header must not create the
-                // placeholder message row. File size itself
-                // is unlimited; the declared size must merely
-                // agree with the chunk count, exactly as a
-                // legitimate sender computes both (the u32
-                // chunk count is the wire shape: ~256 TiB at
-                // 64 KiB per chunk).
-                // Group media: the sealed header names a group
-                // conversation; only a current member may post
-                // media into it. A non-member (or a group we do
-                // not know) is refused before any row exists —
-                // ensure_conversation must never invent a
-                // direct chat wearing a group id.
-                // Accepted-contact gate for media, same rule
-                // as text: direct media needs an accepted
-                // contact who belongs to that direct chat;
-                // group/channel media needs current membership
-                // (a non-member, or a group we do not know, is
-                // refused before any row exists —
-                // ensure_conversation must never invent a direct
-                // chat wearing a group id); an unknown
-                // conversation may only be created by an
-                // accepted contact.
-                let header_allowed =
-                    Uuid::parse_str(&header.conversation_id).is_ok_and(|conversation_id| {
-                        inbound_conversation_allowed(
-                            state,
-                            &frame.peer.to_string(),
-                            conversation_id,
-                        ) && channel_media_poster_allowed(
+        if let Ok(header) = serde_json::from_slice::<FileHeader>(&plain)
+            && header.kind == "file-header"
+        {
+            let transfer_id = header.transfer_id;
+            // Admission first (peer binding + shape): a
+            // refused header must not create the
+            // placeholder message row. File size itself
+            // is unlimited; the declared size must merely
+            // agree with the chunk count, exactly as a
+            // legitimate sender computes both (the u32
+            // chunk count is the wire shape: ~256 TiB at
+            // 64 KiB per chunk).
+            // Group media: the sealed header names a group
+            // conversation; only a current member may post
+            // media into it. A non-member (or a group we do
+            // not know) is refused before any row exists —
+            // ensure_conversation must never invent a
+            // direct chat wearing a group id.
+            // Accepted-contact gate for media, same rule
+            // as text: direct media needs an accepted
+            // contact who belongs to that direct chat;
+            // group/channel media needs current membership
+            // (a non-member, or a group we do not know, is
+            // refused before any row exists —
+            // ensure_conversation must never invent a direct
+            // chat wearing a group id); an unknown
+            // conversation may only be created by an
+            // accepted contact.
+            let header_allowed =
+                Uuid::parse_str(&header.conversation_id).is_ok_and(|conversation_id| {
+                    inbound_conversation_allowed(state, &frame.peer.to_string(), conversation_id)
+                        && channel_media_poster_allowed(
                             state,
                             conversation_id,
                             &frame.peer.to_string(),
                         )
-                    });
-                if !header_allowed {
-                    warn!(
-                        "media header {} refused: sender not an accepted contact or group member",
-                        transfer_id
-                    );
-                    return FrameOutcome::Ignored;
-                }
-                let expected_chunks =
-                    u32::try_from(header.size_bytes.div_ceil(FILE_CHUNK_BYTES as u64).max(1))
-                        .unwrap_or(u32::MAX);
-                if header.total_chunks != expected_chunks
-                    || Uuid::parse_str(&header.conversation_id).is_err()
-                {
-                    warn!(
-                        "file header {} rejected: size/chunk-count mismatch",
-                        transfer_id
-                    );
-                    return FrameOutcome::Ignored;
-                }
-                let admitted = state.reassemblers.lock().map(|mut guard| {
-                    guard.admit_header(
-                        &frame.peer.to_string(),
-                        transfer_id,
-                        header.total_chunks,
-                        header.clone(),
-                        std::time::Instant::now(),
-                    )
                 });
-                match admitted {
-                    Ok(Ok(pruned)) => {
-                        if !pruned.is_empty() {
-                            if let Ok(mut downloads) = state.downloads.lock() {
-                                for id in &pruned {
-                                    downloads.remove(id);
-                                }
-                            }
+            if !header_allowed {
+                warn!(
+                    "media header {} refused: sender not an accepted contact or group member",
+                    transfer_id
+                );
+                return FrameOutcome::Ignored;
+            }
+            let expected_chunks =
+                u32::try_from(header.size_bytes.div_ceil(FILE_CHUNK_BYTES as u64).max(1))
+                    .unwrap_or(u32::MAX);
+            if header.total_chunks != expected_chunks
+                || Uuid::parse_str(&header.conversation_id).is_err()
+            {
+                warn!(
+                    "file header {} rejected: size/chunk-count mismatch",
+                    transfer_id
+                );
+                return FrameOutcome::Ignored;
+            }
+            let admitted = state.reassemblers.lock().map(|mut guard| {
+                guard.admit_header(
+                    &frame.peer.to_string(),
+                    transfer_id,
+                    header.total_chunks,
+                    header.clone(),
+                    std::time::Instant::now(),
+                )
+            });
+            match admitted {
+                Ok(Ok(pruned)) => {
+                    if !pruned.is_empty()
+                        && let Ok(mut downloads) = state.downloads.lock()
+                    {
+                        for id in &pruned {
+                            downloads.remove(id);
                         }
                     }
-                    Ok(Err(reject)) => {
-                        warn!("file header {} refused: {}", transfer_id, reject.as_str());
-                        return FrameOutcome::Ignored;
-                    }
-                    Err(_) => return FrameOutcome::Ignored,
                 }
-                ensure_download_placeholder(state, &frame.peer, &header);
-                // Finalized or placeholder row created: either
-                // way only this conversation changed.
-                let _ = try_finalize_transfer(state, &frame.peer, transfer_id);
-                return match Uuid::parse_str(&header.conversation_id) {
-                    Ok(conversation_id) => FrameOutcome::MessageArrived(conversation_id),
-                    Err(_) => FrameOutcome::Handled,
-                };
+                Ok(Err(reject)) => {
+                    warn!("file header {} refused: {}", transfer_id, reject.as_str());
+                    return FrameOutcome::Ignored;
+                }
+                Err(_) => return FrameOutcome::Ignored,
             }
+            ensure_download_placeholder(state, &frame.peer, &header);
+            // Finalized or placeholder row created: either
+            // way only this conversation changed.
+            let _ = try_finalize_transfer(state, &frame.peer, transfer_id);
+            return match Uuid::parse_str(&header.conversation_id) {
+                Ok(conversation_id) => FrameOutcome::MessageArrived(conversation_id),
+                Err(_) => FrameOutcome::Handled,
+            };
         }
         return FrameOutcome::Ignored;
     }
@@ -17431,45 +17420,43 @@ async fn handle_incoming_frame(
     // distribution and group messages. These are tried after the
     // call / media JSON parses above, so a frame is never
     // misread as one of those.
-    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&frame.payload) {
-        if let Some(kind) = value
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&frame.payload)
+        && let Some(kind) = value
             .get("kind")
             .and_then(|kind| kind.as_str())
             .map(str::to_owned)
-        {
-            match kind.as_str() {
-                "aether-public-identity-v1" => {
-                    if let Ok(exchange) = serde_json::from_value::<IdentityExchangeFrame>(value) {
-                        return FrameOutcome::legacy(
-                            handle_identity_exchange(state, node, &frame.peer, &exchange).await,
-                        );
-                    }
-                }
-                "aether-group-key-v2" => {
-                    if let Ok(key_frame) = serde_json::from_value::<GroupKeyFrame>(value) {
-                        return FrameOutcome::legacy(handle_group_key_frame(
-                            state,
-                            &frame.peer,
-                            &key_frame,
-                        ));
-                    }
-                }
-                rendezvous_app::BUNDLE_REQUEST_KIND | rendezvous_app::BUNDLE_RESPONSE_KIND => {
+    {
+        match kind.as_str() {
+            "aether-public-identity-v1" => {
+                if let Ok(exchange) = serde_json::from_value::<IdentityExchangeFrame>(value) {
                     return FrameOutcome::legacy(
-                        rendezvous_app::handle_frame(state, &frame.peer, &kind, value).await,
+                        handle_identity_exchange(state, node, &frame.peer, &exchange).await,
                     );
                 }
-                "aether-group-message-v2" => {
-                    if let Ok(message_frame) = serde_json::from_value::<GroupMessageFrame>(value) {
-                        return match handle_group_message_frame(state, &frame.peer, &message_frame)
-                        {
-                            Some(conversation_id) => FrameOutcome::MessageArrived(conversation_id),
-                            None => FrameOutcome::Ignored,
-                        };
-                    }
-                }
-                _ => {}
             }
+            "aether-group-key-v2" => {
+                if let Ok(key_frame) = serde_json::from_value::<GroupKeyFrame>(value) {
+                    return FrameOutcome::legacy(handle_group_key_frame(
+                        state,
+                        &frame.peer,
+                        &key_frame,
+                    ));
+                }
+            }
+            rendezvous_app::BUNDLE_REQUEST_KIND | rendezvous_app::BUNDLE_RESPONSE_KIND => {
+                return FrameOutcome::legacy(
+                    rendezvous_app::handle_frame(state, &frame.peer, &kind, value).await,
+                );
+            }
+            "aether-group-message-v2" => {
+                if let Ok(message_frame) = serde_json::from_value::<GroupMessageFrame>(value) {
+                    return match handle_group_message_frame(state, &frame.peer, &message_frame) {
+                        Some(conversation_id) => FrameOutcome::MessageArrived(conversation_id),
+                        None => FrameOutcome::Ignored,
+                    };
+                }
+            }
+            _ => {}
         }
     }
     handle_ratchet_frame(state, node, weak, frame).await
@@ -17938,81 +17925,71 @@ pub(crate) fn handle_custom_frame(
         // group key automatically, exactly like an approval.
         // Left: rotate the key so the leaver cannot read later
         // posts. Both dial peers, so they run off this thread.
-        if outcome == "joined" || outcome == "left" {
-            if let Ok(Some(frame)) =
+        if (outcome == "joined" || outcome == "left")
+            && let Ok(Some(frame)) =
                 aether_messaging::channels_v2::ChannelFrame::from_custom_frame(custom)
-            {
-                if let Ok(channel_id) = Uuid::parse_str(&frame.channel_id) {
-                    let state_for_work = state.clone();
-                    let peer_owned = peer.to_string();
-                    let joined = outcome == "joined";
-                    std::thread::spawn(move || {
-                        if joined {
-                            let already_member =
-                                state_for_work.session.group_members(channel_id).is_ok_and(
-                                    |members| members.iter().any(|member| member == &peer_owned),
-                                );
-                            if already_member
-                                || add_group_member(&state_for_work, channel_id, &peer_owned)
-                                    .is_err()
-                            {
-                                distribute_group_key_best_effort(
-                                    &state_for_work,
-                                    channel_id,
-                                    &peer_owned,
-                                );
-                            }
-                            send_channel_decision(&state_for_work, channel_id, &peer_owned, true);
-                            group_media_app::backfill_channel_media_for_subscriber(
-                                &state_for_work,
-                                channel_id,
-                                &peer_owned,
-                            );
-                            channel_history_app::push_history_to_subscriber(
-                                &state_for_work,
-                                channel_id,
-                                &peer_owned,
-                            );
-                        } else {
-                            // Exactly one admin rotates (owner,
-                            // else smallest admin — deterministic
-                            // from the roster); other admins only
-                            // drop the leaver from their session
-                            // roster, so rotations never fork the
-                            // epoch. Record/conversation rosters
-                            // sync for everyone.
-                            let rotator = channel_app::state_for(
-                                &state_for_work.store,
-                                &channel_id.to_string(),
-                            )
+            && let Ok(channel_id) = Uuid::parse_str(&frame.channel_id)
+        {
+            let state_for_work = state.clone();
+            let peer_owned = peer.to_string();
+            let joined = outcome == "joined";
+            std::thread::spawn(move || {
+                if joined {
+                    let already_member = state_for_work
+                        .session
+                        .group_members(channel_id)
+                        .is_ok_and(|members| members.iter().any(|member| member == &peer_owned));
+                    if already_member
+                        || add_group_member(&state_for_work, channel_id, &peer_owned).is_err()
+                    {
+                        distribute_group_key_best_effort(&state_for_work, channel_id, &peer_owned);
+                    }
+                    send_channel_decision(&state_for_work, channel_id, &peer_owned, true);
+                    group_media_app::backfill_channel_media_for_subscriber(
+                        &state_for_work,
+                        channel_id,
+                        &peer_owned,
+                    );
+                    channel_history_app::push_history_to_subscriber(
+                        &state_for_work,
+                        channel_id,
+                        &peer_owned,
+                    );
+                } else {
+                    // Exactly one admin rotates (owner,
+                    // else smallest admin — deterministic
+                    // from the roster); other admins only
+                    // drop the leaver from their session
+                    // roster, so rotations never fork the
+                    // epoch. Record/conversation rosters
+                    // sync for everyone.
+                    let rotator =
+                        channel_app::state_for(&state_for_work.store, &channel_id.to_string())
                             .and_then(|channel| channel.leave_rotator(&peer_owned));
-                            if rotator.as_deref() == Some(state_for_work.local_peer_id.as_str()) {
-                                let _ =
-                                    remove_group_member(&state_for_work, channel_id, &peer_owned);
-                            } else {
-                                let _ = state_for_work
-                                    .session
-                                    .forget_group_member(channel_id, &peer_owned);
-                                if let Ok(Some(mut record)) = state_for_work
-                                    .store
-                                    .get_group_record(&channel_id.to_string())
-                                {
-                                    record.members.retain(|m| m != &peer_owned);
-                                    record.admins.retain(|m| m != &peer_owned);
-                                    let _ = state_for_work.store.put_group_record(&record);
-                                }
-                                if let Ok(Some(mut conversation)) = state_for_work
-                                    .store
-                                    .get_conversation(&channel_id.to_string())
-                                {
-                                    conversation.members.retain(|m| m != &peer_owned);
-                                    let _ = state_for_work.store.put_conversation(&conversation);
-                                }
-                            }
+                    if rotator.as_deref() == Some(state_for_work.local_peer_id.as_str()) {
+                        let _ = remove_group_member(&state_for_work, channel_id, &peer_owned);
+                    } else {
+                        let _ = state_for_work
+                            .session
+                            .forget_group_member(channel_id, &peer_owned);
+                        if let Ok(Some(mut record)) = state_for_work
+                            .store
+                            .get_group_record(&channel_id.to_string())
+                        {
+                            record.members.retain(|m| m != &peer_owned);
+                            record.admins.retain(|m| m != &peer_owned);
+                            let _ = state_for_work.store.put_group_record(&record);
                         }
-                    });
+                        if let Ok(Some(mut conversation)) = state_for_work
+                            .store
+                            .get_conversation(&channel_id.to_string())
+                        {
+                            conversation.members.retain(|m| m != &peer_owned);
+                            let _ = state_for_work.store.put_conversation(&conversation);
+                        }
+                    }
                 }
-            }
+            });
         }
         // Approved join (we are the joiner): pull text history
         // from the approving admin. The admin also pushes
@@ -18044,17 +18021,17 @@ pub(crate) fn handle_custom_frame(
     if custom.kind == TYPING_ACTION_KIND {
         // Rich typing action (recording voice, sending photo…):
         // honoured only from the authenticated sender.
-        if let Ok(Some(frame)) = TypingFrame::from_custom_frame(custom) {
-            if frame.peer_id == peer {
-                record_peer_typing_action(
-                    state,
-                    weak,
-                    frame.conversation_id,
-                    peer,
-                    frame.action,
-                    frame.active,
-                );
-            }
+        if let Ok(Some(frame)) = TypingFrame::from_custom_frame(custom)
+            && frame.peer_id == peer
+        {
+            record_peer_typing_action(
+                state,
+                weak,
+                frame.conversation_id,
+                peer,
+                frame.action,
+                frame.active,
+            );
         }
         return FrameOutcome::Handled;
     }
@@ -18138,28 +18115,27 @@ pub(crate) fn handle_custom_frame(
     if custom.kind == "live_location_stop" {
         // `{"share_id":"<uuid>"}` — stop a share the peer ended,
         // so it stops rendering before its expiry.
-        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&custom.payload_json) {
-            if let Some(share_id) = value.get("share_id").and_then(|id| id.as_str()) {
-                if let Ok(share_id) = Uuid::parse_str(share_id) {
-                    // Only the sharer may stop their share:
-                    // knowing a share id must not let another
-                    // peer kill someone else's live location.
-                    if let Ok(mut tracker) = state.location_tracker.lock()
-                        && tracker
-                            .get(share_id)
-                            .is_some_and(|share| share.peer_id == peer)
-                    {
-                        tracker.stop(share_id);
-                    }
-                    let weak = weak.clone();
-                    let state_clone = state.clone();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(app) = weak.upgrade() {
-                            refresh_messages(&app, &state_clone);
-                        }
-                    });
-                }
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&custom.payload_json)
+            && let Some(share_id) = value.get("share_id").and_then(|id| id.as_str())
+            && let Ok(share_id) = Uuid::parse_str(share_id)
+        {
+            // Only the sharer may stop their share:
+            // knowing a share id must not let another
+            // peer kill someone else's live location.
+            if let Ok(mut tracker) = state.location_tracker.lock()
+                && tracker
+                    .get(share_id)
+                    .is_some_and(|share| share.peer_id == peer)
+            {
+                tracker.stop(share_id);
             }
+            let weak = weak.clone();
+            let state_clone = state.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = weak.upgrade() {
+                    refresh_messages(&app, &state_clone);
+                }
+            });
         }
         return FrameOutcome::Handled;
     }
@@ -18350,12 +18326,12 @@ fn patch_chat_typing_row(app: &AppWindow, state: &AppState, conversation_id: Uui
 /// a lost stopped frame must not leave "typing…" up). The
 /// caller's refresh repaints the surfaces.
 fn clear_peer_typing(state: &AppState, conversation_id: Uuid, peer_id: &str) {
-    if let Ok(mut guard) = state.peer_typing.lock() {
-        if let Some(typers) = guard.get_mut(&conversation_id) {
-            typers.remove(peer_id);
-            if typers.is_empty() {
-                guard.remove(&conversation_id);
-            }
+    if let Ok(mut guard) = state.peer_typing.lock()
+        && let Some(typers) = guard.get_mut(&conversation_id)
+    {
+        typers.remove(peer_id);
+        if typers.is_empty() {
+            guard.remove(&conversation_id);
         }
     }
 }
@@ -18552,7 +18528,11 @@ fn sync_typing_ui(app: &AppWindow, state: &AppState) {
                 .map(|(name, action, _)| (name.clone(), *action))
                 .collect()
         };
-        Some(group_typing_app::summary(&entries, is_bn(state)))
+        Some(if entries.len() == 1 {
+            typing_action_text(state, &entries[0].0, entries[0].1)
+        } else {
+            group_typing_app::summary(&entries, is_bn(state))
+        })
     })()
     .unwrap_or_default();
     let text = localise_ui(text);
@@ -18577,15 +18557,14 @@ fn typing_recipient_addrs(state: &AppState, conversation_id: Uuid) -> Vec<iroh::
     if record.is_saved_messages {
         return Vec::new();
     }
-    if record.kind == "group" {
+    if record.kind == "group"
+        && let Ok(Some(group)) = state.store.get_group_record(&conversation_id.to_string())
+        && aether_messaging::roles::check_can_post(&group, &state.local_peer_id).is_err()
+    {
         // A member who cannot post (removed / restricted role)
         // does not announce typing either. Legacy groups with
         // no group record stay open, like group text.
-        if let Ok(Some(group)) = state.store.get_group_record(&conversation_id.to_string()) {
-            if aether_messaging::roles::check_can_post(&group, &state.local_peer_id).is_err() {
-                return Vec::new();
-            }
-        }
+        return Vec::new();
     }
     let members = conversation_members(state, conversation_id);
     // One contacts read for the whole fan-out, not one per
@@ -18752,11 +18731,11 @@ fn handle_chunk_frame(state: &AppState, peer: &iroh::EndpointId, chunk: Chunk) -
             );
         (outcome.received_bytes, total_bytes, outcome.pruned)
     };
-    if !pruned.is_empty() {
-        if let Ok(mut downloads) = state.downloads.lock() {
-            for id in &pruned {
-                downloads.remove(id);
-            }
+    if !pruned.is_empty()
+        && let Ok(mut downloads) = state.downloads.lock()
+    {
+        for id in &pruned {
+            downloads.remove(id);
         }
     }
     // Download progress for the in-progress row: the message id
@@ -19629,22 +19608,22 @@ fn sweep_disappearing_if_due(state: &Arc<AppState>) -> bool {
         .filter_map(|media_id| state.store.get_media(&media_id).ok().flatten())
         .filter_map(|media| media.local_path)
         .collect();
-    if let Ok(expired) = aether_messaging::disappearing::sweep_expired(&state.store, now) {
-        if !expired.is_empty() {
-            changed = true;
-            for path in &media_paths {
-                view_once_app::remove_under_data_dir(state, path);
-            }
-            // Disappeared messages take their hop record too.
-            for id in &expired_ids {
-                route_hops_app::forget(state, id);
-            }
+    if let Ok(expired) = aether_messaging::disappearing::sweep_expired(&state.store, now)
+        && !expired.is_empty()
+    {
+        changed = true;
+        for path in &media_paths {
+            view_once_app::remove_under_data_dir(state, path);
+        }
+        // Disappeared messages take their hop record too.
+        for id in &expired_ids {
+            route_hops_app::forget(state, id);
         }
     }
-    if let Ok(mut tracker) = state.location_tracker.lock() {
-        if !tracker.cleanup_expired(now).is_empty() {
-            changed = true;
-        }
+    if let Ok(mut tracker) = state.location_tracker.lock()
+        && !tracker.cleanup_expired(now).is_empty()
+    {
+        changed = true;
     }
     changed
 }
@@ -19733,22 +19712,21 @@ async fn poll_call_and_mdns(state: &Arc<AppState>, node: &Node) -> (bool, bool) 
     // ICE reached Connected: mark the call connected (once).
     if state.call_connected.load(Ordering::SeqCst) {
         state.call_connected.store(false, Ordering::SeqCst);
-        if let Ok(mut guard) = state.call.lock() {
-            if let Some(call) = guard.as_mut() {
-                if call.mark_connected().is_ok() {
-                    info!("call with {} connected", call.peer_id);
-                    diag_with(state, |diag| {
-                        diag.connected_millis = Some(now_millis());
-                    });
-                    calls_app::note_connected(state, &call.peer_id.clone());
-                    // The duration clock starts here — ICE
-                    // Connected, not when dialing started.
-                    if let Ok(mut connected_at) = state.call_connected_at.lock() {
-                        *connected_at = Some(std::time::Instant::now());
-                    }
-                    call_changed = true;
-                }
+        if let Ok(mut guard) = state.call.lock()
+            && let Some(call) = guard.as_mut()
+            && call.mark_connected().is_ok()
+        {
+            info!("call with {} connected", call.peer_id);
+            diag_with(state, |diag| {
+                diag.connected_millis = Some(now_millis());
+            });
+            calls_app::note_connected(state, &call.peer_id.clone());
+            // The duration clock starts here — ICE
+            // Connected, not when dialing started.
+            if let Ok(mut connected_at) = state.call_connected_at.lock() {
+                *connected_at = Some(std::time::Instant::now());
             }
+            call_changed = true;
         }
     }
     // Incoming ring auto-expire: a pending 1:1 offer or
@@ -19811,13 +19789,13 @@ async fn poll_call_and_mdns(state: &Arc<AppState>, node: &Node) -> (bool, bool) 
     // A call ringing/connecting past the timeout has failed: end
     // it instead of showing "Ringing" forever.
     let mut expired_peer: Option<(String, bool)> = None;
-    if let Ok(mut guard) = state.call.lock() {
-        if let Some(call) = guard.as_mut() {
-            if call.is_ring_expired() && call.fail() {
-                expired_peer = Some((call.peer_id.clone(), call.answered));
-                call_changed = true;
-            }
-        }
+    if let Ok(mut guard) = state.call.lock()
+        && let Some(call) = guard.as_mut()
+        && call.is_ring_expired()
+        && call.fail()
+    {
+        expired_peer = Some((call.peer_id.clone(), call.answered));
+        call_changed = true;
     }
     if let Some((peer_id, answered)) = expired_peer {
         // Answered both ways but ICE never connected is a
@@ -19916,10 +19894,10 @@ async fn node_task(
     let mut video_note_timer_shown = String::new();
     // The DHT handle, for global endpoint-id search from the UI:
     // cloned once here because the node moves into this task.
-    if let Some(dht) = node.dht_discovery() {
-        if let Ok(mut guard) = state.dht.lock() {
-            *guard = Some(dht.clone());
-        }
+    if let Some(dht) = node.dht_discovery()
+        && let Ok(mut guard) = state.dht.lock()
+    {
+        *guard = Some(dht.clone());
     }
     // Last call-duration text pushed to the UI (same once-a-second
     // push pattern as the voice timer).
@@ -20452,15 +20430,15 @@ async fn node_task(
             let weak = weak.clone();
             let state_clone = state.clone();
             let _ = slint::invoke_from_event_loop(move || {
-                if let Some(app) = weak.upgrade() {
-                    if app.get_current_page() == "call" {
-                        if full_preview {
-                            refresh_call_video(&app, &state_clone);
-                        } else {
-                            refresh_group_rings(&app, &state_clone);
-                        }
-                        refresh_call_coach(&app, &state_clone);
+                if let Some(app) = weak.upgrade()
+                    && app.get_current_page() == "call"
+                {
+                    if full_preview {
+                        refresh_call_video(&app, &state_clone);
+                    } else {
+                        refresh_group_rings(&app, &state_clone);
                     }
+                    refresh_call_coach(&app, &state_clone);
                 }
             });
         }
@@ -21208,19 +21186,18 @@ fn wire_contacts(app: &AppWindow, state: &Arc<AppState>) {
         let peer_id = peer_id.to_string();
         match delete_contact_and_chat(&state_clone, &peer_id) {
             Ok(()) => {
-                if let Ok(mut current) = state_clone.current_conversation.lock() {
+                if let Ok(mut current) = state_clone.current_conversation.lock()
+                    && let Some(id) = *current
+                {
                     // The deleted chat is no longer open.
-                    if let Some(id) = *current {
-                        let gone =
-                            state_clone
-                                .store
-                                .list_conversations()
-                                .is_ok_and(|conversations| {
-                                    !conversations.iter().any(|c| c.id == id.to_string())
-                                });
-                        if gone {
-                            *current = None;
-                        }
+                    let gone = state_clone
+                        .store
+                        .list_conversations()
+                        .is_ok_and(|conversations| {
+                            !conversations.iter().any(|c| c.id == id.to_string())
+                        });
+                    if gone {
+                        *current = None;
                     }
                 }
                 clear_error(&weak);
@@ -21501,10 +21478,10 @@ fn start_qr_scan(weak: &Weak<AppWindow>, state: &Arc<AppState>) {
 /// flag, stops the camera, and posts nothing (its session was
 /// already taken here, so its exit path knows it was cancelled).
 fn cancel_qr_scan(weak: &Weak<AppWindow>, state: &Arc<AppState>) {
-    if let Ok(mut guard) = state.qr_scan.lock() {
-        if let Some(session) = guard.take() {
-            session.stop.store(true, Ordering::SeqCst);
-        }
+    if let Ok(mut guard) = state.qr_scan.lock()
+        && let Some(session) = guard.take()
+    {
+        session.stop.store(true, Ordering::SeqCst);
     }
     if let Some(app) = weak.upgrade() {
         app.set_qr_scanning(false);
@@ -21628,23 +21605,22 @@ fn run_qr_scan_loop(
                     .is_some_and(|(peer, number)| {
                         let digits: String = number.chars().filter(char::is_ascii_digit).collect();
                         if digits == scanned {
-                            if let Ok(mut contacts) = state_found.store.list_contacts() {
-                                if let Some(contact) =
+                            if let Ok(mut contacts) = state_found.store.list_contacts()
+                                && let Some(contact) =
                                     contacts.iter_mut().find(|contact| contact.peer_id == peer)
-                                {
-                                    contact.verified = true;
-                                    contact.safety_number = Some(number.clone());
-                                    let _ = state_found.store.put_contact(contact);
-                                    // Live QR comparison of the new
-                                    // number clears an accepted
-                                    // safety-change alert, same as
-                                    // the manual confirm.
-                                    safety_change_app::clear_alert_if_verified(
-                                        &state_found.store,
-                                        &peer,
-                                        &number,
-                                    );
-                                }
+                            {
+                                contact.verified = true;
+                                contact.safety_number = Some(number.clone());
+                                let _ = state_found.store.put_contact(contact);
+                                // Live QR comparison of the new
+                                // number clears an accepted
+                                // safety-change alert, same as
+                                // the manual confirm.
+                                safety_change_app::clear_alert_if_verified(
+                                    &state_found.store,
+                                    &peer,
+                                    &number,
+                                );
                             }
                             true
                         } else {
@@ -22700,11 +22676,11 @@ fn install_sticker_pack_json(state: &AppState, bytes: &[u8]) -> anyhow::Result<S
     }
     let record = aether_media::install_pack(&manifest).map_err(anyhow::Error::msg)?;
     state.store.put_sticker_pack(&record)?;
-    if let Ok(mut packs) = state.sticker_packs.lock() {
-        if let Err(e) = packs.install_manifest(&manifest) {
-            let _ = state.store.delete_sticker_pack(&manifest.pack_id);
-            return Err(anyhow::Error::msg(e));
-        }
+    if let Ok(mut packs) = state.sticker_packs.lock()
+        && let Err(e) = packs.install_manifest(&manifest)
+    {
+        let _ = state.store.delete_sticker_pack(&manifest.pack_id);
+        return Err(anyhow::Error::msg(e));
     }
     Ok(format!(
         "Installed sticker pack “{}” ({} stickers)",
@@ -22936,11 +22912,11 @@ fn wire_media_pick(app: &AppWindow, state: &Arc<AppState>) {
             // installed, share sheet unavailable) is neutral
             // status, not a red error.
             Err(e) => {
-                if let Some(app) = weak.upgrade() {
-                    if !app.get_can_open_external() {
-                        app.set_status_text(SharedString::from(localise_ui(e.to_string())));
-                        return;
-                    }
+                if let Some(app) = weak.upgrade()
+                    && !app.get_can_open_external()
+                {
+                    app.set_status_text(SharedString::from(localise_ui(e.to_string())));
+                    return;
                 }
                 show_error(&weak, &e.to_string());
             }
@@ -22960,11 +22936,11 @@ fn wire_media_pick(app: &AppWindow, state: &Arc<AppState>) {
                 }
             }
             Err(e) => {
-                if let Some(app) = weak.upgrade() {
-                    if !app.get_can_open_external() {
-                        app.set_status_text(SharedString::from(localise_ui(e.to_string())));
-                        return;
-                    }
+                if let Some(app) = weak.upgrade()
+                    && !app.get_can_open_external()
+                {
+                    app.set_status_text(SharedString::from(localise_ui(e.to_string())));
+                    return;
                 }
                 show_error(&weak, &e.to_string());
             }
@@ -22984,11 +22960,11 @@ fn wire_media_pick(app: &AppWindow, state: &Arc<AppState>) {
                 }
             }
             Err(e) => {
-                if let Some(app) = weak.upgrade() {
-                    if !app.get_can_open_external() {
-                        app.set_status_text(SharedString::from(localise_ui(e.to_string())));
-                        return;
-                    }
+                if let Some(app) = weak.upgrade()
+                    && !app.get_can_open_external()
+                {
+                    app.set_status_text(SharedString::from(localise_ui(e.to_string())));
+                    return;
                 }
                 show_error(&weak, &e.to_string());
             }
@@ -25423,6 +25399,7 @@ fn pick_file_to_send(
 /// alive: on Android each pick is a cache temp copy deleted
 /// when this value drops, so staging must finish before
 /// it does.
+#[allow(dead_code)]
 pub(crate) enum PickedFiles {
     /// Desktop multi-select: real paths, nothing to clean.
     Paths(Vec<PathBuf>),
@@ -26061,10 +26038,10 @@ pub fn toggle_video_note_record(weak: &Weak<AppWindow>, state: &Arc<AppState>) {
     {
         // Stop: the capture thread sees the flag, encodes what it
         // has and sends the note.
-        if let Ok(guard) = state.video_note_recording.lock() {
-            if let Some(recording) = guard.as_ref() {
-                recording.stop.store(true, Ordering::SeqCst);
-            }
+        if let Ok(guard) = state.video_note_recording.lock()
+            && let Some(recording) = guard.as_ref()
+        {
+            recording.stop.store(true, Ordering::SeqCst);
         }
         if let Some(app) = weak.upgrade() {
             app.set_video_note_recording(false);
@@ -26305,20 +26282,20 @@ fn start_voice_playback(
         .and_then(|guard| guard.as_ref().map(|playing| playing.message_id.clone()))
         == Some(message_id.to_string());
     if already_playing && toggle_if_same {
-        if let Ok(guard) = state.voice_playing.lock() {
-            if let Some(playing) = guard.as_ref() {
-                playing.stop.store(true, Ordering::SeqCst);
-            }
+        if let Ok(guard) = state.voice_playing.lock()
+            && let Some(playing) = guard.as_ref()
+        {
+            playing.stop.store(true, Ordering::SeqCst);
         }
         return;
     }
     // Replacing a live playback (chapter seek, or another
     // note): stop the old thread; its generation check keeps
     // it from clearing the new playback's state.
-    if let Ok(guard) = state.voice_playing.lock() {
-        if let Some(playing) = guard.as_ref() {
-            playing.stop.store(true, Ordering::SeqCst);
-        }
+    if let Ok(guard) = state.voice_playing.lock()
+        && let Some(playing) = guard.as_ref()
+    {
+        playing.stop.store(true, Ordering::SeqCst);
     }
     let Ok(Some(message)) = state.store.get_message(message_id) else {
         show_error(weak, "voice note not found");
@@ -26606,10 +26583,10 @@ fn video_note_thumbnail(state: &AppState, record: &MessageRecord) -> Image {
     let Some(media_id) = record.media_id.as_deref() else {
         return Image::default();
     };
-    if let Ok(guard) = state.video_note_thumbs.lock() {
-        if let Some(frame) = guard.get(media_id) {
-            return video_frame_to_image(frame).unwrap_or_default();
-        }
+    if let Ok(guard) = state.video_note_thumbs.lock()
+        && let Some(frame) = guard.get(media_id)
+    {
+        return video_frame_to_image(frame).unwrap_or_default();
     }
     let frame = (|| {
         let media = state.store.get_media(media_id).ok().flatten()?;
@@ -26641,14 +26618,13 @@ fn video_note_ui_state(
         return (false, Image::default(), false, -1.0);
     }
     let playing = playing_id == Some(record.id.as_str());
-    if let Ok(guard) = state.video_note_frame.lock() {
-        if let Some(current) = guard.as_ref() {
-            if current.message_id == record.id {
-                let image = video_frame_to_image(&current.frame).unwrap_or_default();
-                let has_image = image.size().width > 0 && image.size().height > 0;
-                return (playing, image, has_image, current.progress);
-            }
-        }
+    if let Ok(guard) = state.video_note_frame.lock()
+        && let Some(current) = guard.as_ref()
+        && current.message_id == record.id
+    {
+        let image = video_frame_to_image(&current.frame).unwrap_or_default();
+        let has_image = image.size().width > 0 && image.size().height > 0;
+        return (playing, image, has_image, current.progress);
     }
     let thumbnail = video_note_thumbnail(state, record);
     let has_image = thumbnail.size().width > 0 && thumbnail.size().height > 0;
@@ -26698,12 +26674,12 @@ fn update_video_note_row(
 /// video note is reported honestly — the file is still saved on
 /// disk and can be opened externally.
 pub fn toggle_video_note_playback(weak: &Weak<AppWindow>, state: &Arc<AppState>, message_id: &str) {
-    if let Ok(guard) = state.video_note_playing.lock() {
-        if let Some(playing) = guard.as_ref() {
-            playing.stop.store(true, Ordering::SeqCst);
-            if playing.message_id == message_id {
-                return;
-            }
+    if let Ok(guard) = state.video_note_playing.lock()
+        && let Some(playing) = guard.as_ref()
+    {
+        playing.stop.store(true, Ordering::SeqCst);
+        if playing.message_id == message_id {
+            return;
         }
     }
     let Ok(Some(message)) = state.store.get_message(message_id) else {
@@ -26810,21 +26786,19 @@ fn play_video_note_bytes(
     })();
     // Clear only this note's playback state: another note may
     // already have started while this thread was winding down.
-    if let Ok(mut guard) = state.video_note_playing.lock() {
-        if guard
+    if let Ok(mut guard) = state.video_note_playing.lock()
+        && guard
             .as_ref()
             .is_some_and(|playing| playing.message_id == message_id)
-        {
-            *guard = None;
-        }
+    {
+        *guard = None;
     }
-    if let Ok(mut guard) = state.video_note_frame.lock() {
-        if guard
+    if let Ok(mut guard) = state.video_note_frame.lock()
+        && guard
             .as_ref()
             .is_some_and(|frame| frame.message_id == message_id)
-        {
-            *guard = None;
-        }
+    {
+        *guard = None;
     }
     let weak = weak.clone();
     let state_clone = state.clone();
@@ -27094,10 +27068,9 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
             .lock()
             .ok()
             .and_then(|guard| *guard)
+            && conversation_kind(&state_clone, id).as_deref() == Some("group")
         {
-            if conversation_kind(&state_clone, id).as_deref() == Some("group") {
-                info!("group call: calling the first member (group calls are 1:1 for now)");
-            }
+            info!("group call: calling the first member (group calls are 1:1 for now)");
         }
         // Pre-call readiness pill: local-facts check shown
         // while ringing/connecting (blocked verdicts also
@@ -27475,12 +27448,11 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
         };
         // The pipeline mutes the real mic stream, not just the
         // button state.
-        if let Some(muted) = muted {
-            if let Ok(pipeline) = state_clone.media_pipeline.lock() {
-                if let Some(pipeline) = pipeline.as_ref() {
-                    pipeline.set_muted(muted);
-                }
-            }
+        if let Some(muted) = muted
+            && let Ok(pipeline) = state_clone.media_pipeline.lock()
+            && let Some(pipeline) = pipeline.as_ref()
+        {
+            pipeline.set_muted(muted);
         }
         if let Some(app) = weak.upgrade() {
             sync_call_ui(&app, &state_clone);
@@ -27498,10 +27470,10 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
         if peer_id.is_empty() {
             return;
         }
-        if let Ok(pipeline) = state_clone.media_pipeline.lock() {
-            if let Some(pipeline) = pipeline.as_ref() {
-                pipeline.set_peer_volume(&peer_id, gain);
-            }
+        if let Ok(pipeline) = state_clone.media_pipeline.lock()
+            && let Some(pipeline) = pipeline.as_ref()
+        {
+            pipeline.set_peer_volume(&peer_id, gain);
         }
     });
 
@@ -27521,10 +27493,10 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
                 warn!("could not persist spatial audio toggle: {e}");
             }
         }
-        if let Ok(pipeline) = state_clone.media_pipeline.lock() {
-            if let Some(pipeline) = pipeline.as_ref() {
-                pipeline.set_spatial_audio(enabled);
-            }
+        if let Ok(pipeline) = state_clone.media_pipeline.lock()
+            && let Some(pipeline) = pipeline.as_ref()
+        {
+            pipeline.set_spatial_audio(enabled);
         }
         if let Some(app) = weak.upgrade() {
             app.set_spatial_audio(enabled);
@@ -27550,12 +27522,11 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
         } else {
             None
         };
-        if let Some(camera_off) = camera_off {
-            if let Ok(pipeline) = state_clone.media_pipeline.lock() {
-                if let Some(pipeline) = pipeline.as_ref() {
-                    pipeline.set_camera_off(camera_off);
-                }
-            }
+        if let Some(camera_off) = camera_off
+            && let Ok(pipeline) = state_clone.media_pipeline.lock()
+            && let Some(pipeline) = pipeline.as_ref()
+        {
+            pipeline.set_camera_off(camera_off);
         }
         if let Some(app) = weak.upgrade() {
             sync_call_ui(&app, &state_clone);
@@ -27602,10 +27573,10 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
         if !pipeline_running {
             // No media pipeline: undo the flag flip so the UI
             // cannot show a share that is not happening.
-            if let Ok(mut guard) = state_clone.call.lock() {
-                if let Some(call) = guard.as_mut() {
-                    let _ = call.toggle_screen_share();
-                }
+            if let Ok(mut guard) = state_clone.call.lock()
+                && let Some(call) = guard.as_mut()
+            {
+                let _ = call.toggle_screen_share();
             }
             show_error(&weak, "Call media is not running — try calling again.");
             return;
@@ -27853,6 +27824,7 @@ pub(crate) fn group_call_readiness(
     members: &[String],
     video: bool,
 ) -> call_readiness_app::GroupReadinessReport {
+    #[cfg(target_os = "android")]
     let kind = if video {
         MediaKind::Video
     } else {
@@ -28268,10 +28240,10 @@ fn send_call_offer(
             == SendOutcome::Failed
         {
             warn!("call offer to {peer_name} device {device_id} could not be delivered");
-            if let Ok(mut fork) = state.call_fork.lock() {
-                if let Some(fork) = fork.as_mut() {
-                    fork.on_leg_failed(device_id);
-                }
+            if let Ok(mut fork) = state.call_fork.lock()
+                && let Some(fork) = fork.as_mut()
+            {
+                fork.on_leg_failed(device_id);
             }
         } else {
             any_reachable = true;
@@ -28343,16 +28315,15 @@ fn seal_signaling_envelope(
     // covers ICE-restart offers) puts us in
     // have-local-offer, a sealed answer clears it.
     let fork_winner = call_fork_snapshot(state).is_some_and(|fork| fork.winner() == Some(peer_id));
-    if let Ok(mut guard) = state.call.lock() {
-        if let Some(call) = guard
+    if let Ok(mut guard) = state.call.lock()
+        && let Some(call) = guard
             .as_mut()
             .filter(|call| call.peer_id == peer_id || fork_winner)
-        {
-            match signal {
-                CallSignaling::Offer(_) => call.note_local_offer(),
-                CallSignaling::Answer(_) => call.mark_answered(),
-                _ => {}
-            }
+    {
+        match signal {
+            CallSignaling::Offer(_) => call.note_local_offer(),
+            CallSignaling::Answer(_) => call.mark_answered(),
+            _ => {}
         }
     }
     serde_json::to_vec(&envelope).ok()
@@ -30629,13 +30600,9 @@ fn wire_backup_import(app: &AppWindow, state: &Arc<AppState>) {
                         save_identity(&data_dir, &store_key, &summary.identity)?;
                         Ok(summary)
                     })();
-                    if result.is_err() {
-                        if let Ok(mut slot) = PENDING_STREAMING_BACKUP.lock() {
-                            if slot.is_none() {
+                    if result.is_err() && let Ok(mut slot) = PENDING_STREAMING_BACKUP.lock() && slot.is_none() {
                                 *slot = Some(pending);
                             }
-                        }
-                    }
                     return result;
                 }
                 let Some(mut payload) = payload else {
@@ -30672,8 +30639,7 @@ fn wire_backup_import(app: &AppWindow, state: &Arc<AppState>) {
                         // Persist lockout counters back into
                         // the pending payload so retries in
                         // this session keep counting.
-                        if let Ok(value) = serde_json::to_value(&record) {
-                            if let Some(entries) = payload.tables.get_mut("app_state") {
+                        if let Ok(value) = serde_json::to_value(&record) && let Some(entries) = payload.tables.get_mut("app_state") {
                                 for (key, slot_value) in entries.iter_mut() {
                                     if key
                                         == registration_lock_app::APP_STATE_REGISTRATION_LOCK
@@ -30682,7 +30648,6 @@ fn wire_backup_import(app: &AppWindow, state: &Arc<AppState>) {
                                     }
                                 }
                             }
-                        }
                         if let Ok(mut slot) = PENDING_BACKUP.lock() {
                             *slot = Some(payload);
                         }
@@ -30701,13 +30666,9 @@ fn wire_backup_import(app: &AppWindow, state: &Arc<AppState>) {
                     save_identity(&data_dir, &store_key, &summary.identity)?;
                     Ok(summary)
                 })();
-                if result.is_err() {
-                    if let Ok(mut slot) = PENDING_BACKUP.lock() {
-                        if slot.is_none() {
+                if result.is_err() && let Ok(mut slot) = PENDING_BACKUP.lock() && slot.is_none() {
                             *slot = Some(payload);
                         }
-                    }
-                }
                 result
             },
             move |app, result| {
@@ -31121,12 +31082,12 @@ fn wire_safety_confirm(app: &AppWindow, state: &Arc<AppState>) {
             return;
         };
         let mut saved = false;
-        if let Ok(mut contacts) = state_clone.store.list_contacts() {
-            if let Some(contact) = contacts.iter_mut().find(|contact| contact.peer_id == peer) {
-                contact.verified = true;
-                contact.safety_number = Some(number.clone());
-                saved = state_clone.store.put_contact(contact).is_ok();
-            }
+        if let Ok(mut contacts) = state_clone.store.list_contacts()
+            && let Some(contact) = contacts.iter_mut().find(|contact| contact.peer_id == peer)
+        {
+            contact.verified = true;
+            contact.safety_number = Some(number.clone());
+            saved = state_clone.store.put_contact(contact).is_ok();
         }
         if saved {
             // Re-verifying the new number is what clears an
@@ -31593,11 +31554,9 @@ fn hydrate_sticker_packs(state: &AppState) {
             .ok()
             .flatten()
             .is_none()
+            && let Ok(bundled) = aether_media::install_pack(&aether_media::bundled_pack_manifest())
         {
-            if let Ok(bundled) = aether_media::install_pack(&aether_media::bundled_pack_manifest())
-            {
-                let _ = state.store.put_sticker_pack(&bundled);
-            }
+            let _ = state.store.put_sticker_pack(&bundled);
         }
     }
 }
@@ -32921,7 +32880,7 @@ mod tests {
         // with no partial left behind.
         let dir = tempfile::tempdir().unwrap();
         let store = test_store(dir.path(), "a.redb");
-        let identity = PersistedIdentity::generate().unwrap();
+        let identity = PersistedIdentity::from_identity(&Identity::generate());
         let dest = dir.path().join("old-backup.yzbak");
         std::fs::create_dir(&dest).unwrap();
         std::fs::write(dest.join("keep.txt"), b"old backup").unwrap();
@@ -32980,13 +32939,16 @@ mod tests {
     }
 
     #[test]
+    #[allow(unsafe_code)] // test-only env override, restored below
     fn data_dir_env_override() {
-        std::env::set_var("AETHER_DATA_DIR", "/tmp/aether-test-data-dir");
+        // Safety: test-only env override, restored below.
+        unsafe { std::env::set_var("AETHER_DATA_DIR", "/tmp/aether-test-data-dir") };
         assert_eq!(
             resolve_data_dir(),
             PathBuf::from("/tmp/aether-test-data-dir")
         );
-        std::env::remove_var("AETHER_DATA_DIR");
+        // Safety: test-only env override cleanup.
+        unsafe { std::env::remove_var("AETHER_DATA_DIR") };
     }
 
     #[test]
@@ -33011,7 +32973,7 @@ mod tests {
         assert!(store_needs_passphrase(dir.path()));
         let wrapped = std::fs::read(dir.path().join("key-wrap.bin")).unwrap();
         let back = unwrap_store_key(&wrapped, "correct horse battery").unwrap();
-        assert_eq!(back, key);
+        assert_eq!(*back, key);
         // A wrong passphrase is an honest AEAD failure, never a
         // silent re-key or a fallback to a generated key.
         assert!(unwrap_store_key(&wrapped, "wrong passphrase").is_err());
@@ -33028,7 +32990,10 @@ mod tests {
         // Wrong current passphrase: nothing changes.
         assert!(set_store_passphrase(&state, "not the passphrase", "new passphrase").is_err());
         let wrapped = std::fs::read(dir.path().join("key-wrap.bin")).unwrap();
-        assert_eq!(unwrap_store_key(&wrapped, "first passphrase").unwrap(), key);
+        assert_eq!(
+            *unwrap_store_key(&wrapped, "first passphrase").unwrap(),
+            key
+        );
         // Too short: rejected before anything is written.
         assert!(set_store_passphrase(&state, "first passphrase", "short").is_err());
         // Correct current + long enough new: re-wraps under the new one.
@@ -33036,7 +33001,7 @@ mod tests {
         let wrapped = std::fs::read(dir.path().join("key-wrap.bin")).unwrap();
         assert!(unwrap_store_key(&wrapped, "first passphrase").is_err());
         assert_eq!(
-            unwrap_store_key(&wrapped, "second passphrase").unwrap(),
+            *unwrap_store_key(&wrapped, "second passphrase").unwrap(),
             key
         );
     }
@@ -33051,7 +33016,7 @@ mod tests {
         set_store_passphrase(&state, "", "brand new passphrase").unwrap();
         let wrapped = std::fs::read(dir.path().join("key-wrap.bin")).unwrap();
         assert_eq!(
-            unwrap_store_key(&wrapped, "brand new passphrase").unwrap(),
+            *unwrap_store_key(&wrapped, "brand new passphrase").unwrap(),
             [3u8; 32]
         );
         assert!(store_is_passphrase_protected(dir.path()));
@@ -33413,31 +33378,34 @@ mod tests {
         // 2026-12-20 00:00 UTC = day 20807 since epoch.
         let day = 20_807_u64 * 86_400_000;
         let now = day + 20 * 3_600_000; // 20:00 UTC
-        assert_eq!(scheduled_time_label(now - 1, now, 0, false), "sending soon");
         assert_eq!(
-            scheduled_time_label(now + 45 * 60_000, now, 0, false),
+            scheduled_time_label(now - 1, now, 0, 0, false),
+            "sending soon"
+        );
+        assert_eq!(
+            scheduled_time_label(now + 45 * 60_000, now, 0, 0, false),
             "in 45m"
         );
         assert_eq!(
-            scheduled_time_label(now + 45 * 60_000, now, 0, true),
+            scheduled_time_label(now + 45 * 60_000, now, 0, 0, true),
             "45 মিনিটে"
         );
         // Dhaka (+06): 20:00 UTC is 02:00 local next day, so
         // +3h is local Today 05:00, not a bare UTC clock.
         assert_eq!(
-            scheduled_time_label(now + 3 * 3_600_000, now, 360, false),
+            scheduled_time_label(now + 3 * 3_600_000, now, 360, 360, false),
             "Today 05:00"
         );
         assert_eq!(
-            scheduled_time_label(now + 27 * 3_600_000, now, 360, false),
+            scheduled_time_label(now + 27 * 3_600_000, now, 360, 360, false),
             "Tomorrow 05:00"
         );
         assert_eq!(
-            scheduled_time_label(now + 27 * 3_600_000, now, 360, true),
+            scheduled_time_label(now + 27 * 3_600_000, now, 360, 360, true),
             "আগামীকাল 05:00"
         );
         // Days out: calendar date + local clock.
-        let label = scheduled_time_label(now + 5 * 86_400_000, now, 360, false);
+        let label = scheduled_time_label(now + 5 * 86_400_000, now, 360, 360, false);
         assert!(label.ends_with("02:00"), "label: {label}");
         assert!(label.contains("Dec"), "label: {label}");
     }
@@ -34811,7 +34779,7 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(
-            latest_own_message(&state, conversation, "target").map(|record| record.id),
+            latest_own_message(&state, conversation, "target").map(|record| record.id.clone()),
             Some(newest.to_string())
         );
         assert!(latest_own_message(&state, conversation, "absent").is_none());
@@ -34899,7 +34867,7 @@ mod tests {
         let (load2, store_fn2) = sample_keychain();
         let key2 = obtain_store_key_with_keychain(dir2.path(), None, &load2, &store_fn2).unwrap();
         assert_eq!(*key2, file_key);
-        assert_eq!(load2(), Some(file_key));
+        assert_eq!(load2(), Some(Zeroizing::new(file_key)));
         assert!(!dir2.path().join("store-key.bin").exists());
     }
 
@@ -36949,7 +36917,6 @@ mod tests {
 mod localise_ui_tests {
     use super::*;
 
-    #[test]
     #[test]
     fn safety_number_grouping_and_qr_round_trip() {
         let number = "123456789012 345678901234 567890123456 789012345678 901234567890";
