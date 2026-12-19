@@ -577,6 +577,7 @@ mod tests {
         for _ in 0..MAX_INBOUND_CONNECTIONS_PER_PEER {
             permits.push(admission.try_admit(peer).expect("within per-peer cap"));
         }
+        assert_eq!(permits.len(), MAX_INBOUND_CONNECTIONS_PER_PEER);
         assert!(admission.try_admit(peer).is_none(), "per-peer cap holds");
         assert!(
             admission.try_admit(peer_id(2)).is_some(),
@@ -599,6 +600,7 @@ mod tests {
             let peer = iroh::SecretKey::from_bytes(&seed).public();
             permits.push(admission.try_admit(peer).expect("within global cap"));
         }
+        assert_eq!(permits.len(), MAX_INBOUND_CONNECTIONS);
         assert!(
             admission.try_admit(peer_id(200)).is_none(),
             "global cap holds"

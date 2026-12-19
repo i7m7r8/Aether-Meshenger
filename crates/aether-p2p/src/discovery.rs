@@ -793,7 +793,7 @@ mod tests {
         let addr = EndpointAddr::new("00".repeat(32).parse().unwrap())
             .with_ip_addr("127.0.0.1:12345".parse().unwrap());
         let push = PushEndpoint::UnifiedPush {
-            url: "https://ntfy.example.com/aether-abc123".to_string(),
+            url: "https://ntfy.example.com/aether-abc123".into(),
         };
         let invite =
             KnownPeerCache::format_invite_with_push(&addr, Some(&fingerprint), Some(&push));

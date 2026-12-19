@@ -1087,7 +1087,7 @@ mod tests {
         let addr =
             EndpointAddr::new(secret.public()).with_ip_addr("192.0.2.10:12345".parse().unwrap());
         let push = PushEndpoint::UnifiedPush {
-            url: "https://ntfy.example.com/aether-abc123".to_string(),
+            url: "https://ntfy.example.com/aether-abc123".into(),
         };
         let user_data = UserData::from_str(&push.to_user_data_string().unwrap()).unwrap();
         let mut data = endpoint_data_for(&addr);

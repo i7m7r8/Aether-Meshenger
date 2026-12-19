@@ -84,7 +84,7 @@ pub fn parse_endpoint_id(text: &str) -> Option<EndpointId> {
 /// when published), or `None` when the id has no record, the
 /// record is unusable, or the DHT cannot be reached.
 pub async fn search_with_resolver(
-    resolver: &impl EndpointIdResolver,
+    resolver: &(impl EndpointIdResolver + Sync),
     peer: EndpointId,
     timeout: Duration,
 ) -> Option<EndpointSearchResult> {
@@ -136,7 +136,7 @@ pub async fn search_by_endpoint_id_with_timeout(
 /// timeout. Unparseable text is a clean not-found (`None`), not an
 /// error.
 pub async fn search_by_endpoint_id_text(
-    resolver: &impl EndpointIdResolver,
+    resolver: &(impl EndpointIdResolver + Sync),
     text: &str,
 ) -> Option<EndpointSearchResult> {
     let peer = parse_endpoint_id(text)?;
@@ -201,7 +201,7 @@ mod tests {
     async fn search_returns_address_and_push_endpoint() {
         let secret = SecretKey::generate();
         let push = PushEndpoint::UnifiedPush {
-            url: "https://ntfy.example.com/aether-abc123".to_string(),
+            url: "https://ntfy.example.com/aether-abc123".into(),
         };
         let resolver = FakeResolver {
             info: Some(info_for(&secret, Some(&push))),
