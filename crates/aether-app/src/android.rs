@@ -186,17 +186,21 @@ pub const LOCAL_NETWORK_PERMISSION_SDK: i32 = 37;
 /// disables only the feature that needs it (calls, notifications,
 /// picking existing media), never messaging itself.
 pub const RUNTIME_PERMISSIONS: &[&str] = &[
-    "android.permission.CAMERA",
-    "android.permission.RECORD_AUDIO",
+    // Startup only (external-handoffs audit): notifications and
+    // LAN access are core messaging. Camera/mic are requested
+    // on demand at call time ([`request_call_permissions`]);
+    // media-library permissions are never requested — picking
+    // uses the system document picker (SAF), which needs no
+    // library access at all.
     "android.permission.POST_NOTIFICATIONS",
-    "android.permission.READ_MEDIA_IMAGES",
-    "android.permission.READ_MEDIA_VIDEO",
-    "android.permission.READ_MEDIA_AUDIO",
-    "android.permission.READ_EXTERNAL_STORAGE",
     // API 37+ only; filtered out below that in
     // `runtime_permissions_for_sdk`.
     "android.permission.ACCESS_LOCAL_NETWORK",
 ];
+/// Camera, requested on demand for a video call / screen share.
+pub const CAMERA_PERMISSION: &str = "android.permission.CAMERA";
+/// Microphone, requested on demand for any call / voice note.
+pub const RECORD_AUDIO_PERMISSION: &str = "android.permission.RECORD_AUDIO";
 /// Permissions granted at install time; the app can rely on them from
 /// first launch.
 pub const INSTALL_TIME_PERMISSIONS: &[&str] = &[
@@ -683,7 +687,7 @@ pub fn runtime_permission_granted(app: &slint::android::AndroidApp, permission: 
 #[cfg(target_os = "android")]
 #[must_use]
 pub fn audio_permissions_granted(app: &slint::android::AndroidApp) -> bool {
-    runtime_permission_granted(app, "android.permission.RECORD_AUDIO")
+    runtime_permission_granted(app, RECORD_AUDIO_PERMISSION)
 }
 
 /// The runtime permissions a call needs, and whether they are all
@@ -693,9 +697,71 @@ pub fn audio_permissions_granted(app: &slint::android::AndroidApp) -> bool {
 #[cfg(target_os = "android")]
 #[must_use]
 pub fn call_permissions_granted(app: &slint::android::AndroidApp) -> bool {
-    runtime_permission_granted(app, "android.permission.CAMERA")
-        && runtime_permission_granted(app, "android.permission.RECORD_AUDIO")
+    runtime_permission_granted(app, CAMERA_PERMISSION)
+        && runtime_permission_granted(app, RECORD_AUDIO_PERMISSION)
 }
+
+/// Request camera/mic on demand (call tap), once per process:
+/// startup no longer asks for them (external-handoffs audit).
+/// The system dialog is asynchronous; the caller refuses this
+/// attempt honestly and the user retries after granting.
+#[cfg(target_os = "android")]
+pub fn request_call_permissions(video: bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static ASKED: AtomicBool = AtomicBool::new(false);
+    if ASKED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let Some(app) = android_app() else {
+        return;
+    };
+    let wanted: Vec<&'static str> = if video {
+        vec![CAMERA_PERMISSION, RECORD_AUDIO_PERMISSION]
+    } else {
+        vec![RECORD_AUDIO_PERMISSION]
+    };
+    let missing: Vec<&'static str> = wanted
+        .into_iter()
+        .filter(|permission| !runtime_permission_granted(&app, permission))
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    let vm = java_vm(&app);
+    let app_for_request = app.clone();
+    app.run_on_java_main_thread(Box::new(move || {
+        let Some(vm) = vm else {
+            return;
+        };
+        let activity_raw = app_for_request.activity_as_ptr() as jni::sys::jobject;
+        request_permissions_on_ui_thread(&vm, activity_raw, &missing);
+    }));
+}
+
+/// Desktop: no runtime permission model, nothing to request.
+#[cfg(not(target_os = "android"))]
+pub fn request_call_permissions(_video: bool) {}
+
+/// Request the camera on demand (QR scan tap), once per process.
+#[cfg(target_os = "android")]
+pub fn request_camera_permission() {
+    request_call_permissions(true);
+}
+
+/// Desktop: nothing to request.
+#[cfg(not(target_os = "android"))]
+pub fn request_camera_permission() {}
+
+/// Request the microphone on demand (voice-note tap), once per
+/// process.
+#[cfg(target_os = "android")]
+pub fn request_mic_permission() {
+    request_call_permissions(false);
+}
+
+/// Desktop: nothing to request.
+#[cfg(not(target_os = "android"))]
+pub fn request_mic_permission() {}
 
 /// Request every not-yet-granted runtime permission.
 ///
@@ -3079,12 +3145,12 @@ mod tests {
 
     #[test]
     fn runtime_permissions_for_sdk_legacy_storage_only_up_to_32() {
-        // Android 8-12 (API 26-32): file picking still needs the
-        // legacy storage permission.
+        // Legacy storage is never requested at startup any more:
+        // picking uses the system document picker (SAF).
         for sdk in [26, 30, 32] {
             assert!(
-                runtime_permissions_for_sdk(sdk).contains(&LEGACY_STORAGE_PERMISSION),
-                "SDK {sdk} must include the legacy storage permission"
+                !runtime_permissions_for_sdk(sdk).contains(&LEGACY_STORAGE_PERMISSION),
+                "SDK {sdk} must not request legacy storage at startup"
             );
         }
         // API 33+: superseded by READ_MEDIA_*, never requested.
@@ -3099,7 +3165,7 @@ mod tests {
             );
             assert_eq!(
                 runtime_permissions_for_sdk(sdk).len(),
-                RUNTIME_PERMISSIONS.len() - 2
+                RUNTIME_PERMISSIONS.len() - 1
             );
         }
         // API 37+: local-network permission is required for LAN.
@@ -3110,7 +3176,7 @@ mod tests {
             );
             assert_eq!(
                 runtime_permissions_for_sdk(sdk).len(),
-                RUNTIME_PERMISSIONS.len() - 1
+                RUNTIME_PERMISSIONS.len()
             );
         }
         assert!(MANIFEST_PERMISSIONS.contains(&LOCAL_NETWORK_PERMISSION));

@@ -52,7 +52,9 @@ use aether_media::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::group_roster_signature_app::{SignedGroupInvite, SignedGroupSignal};
+use crate::group_roster_signature_app::{
+    SignedAuthorshipKey, SignedGroupInvite, SignedGroupSignal,
+};
 use crate::roster_gossip_app::{EquivocationProof, GossipVerdict, RosterGossipBook};
 
 /// Wire frame for group calls, JSON over the P2P envelope
@@ -117,6 +119,19 @@ pub enum GroupCallFrame {
         /// 32-byte call secret, hex.
         secret_hex: String,
     },
+    /// SFrame authorship key announcement, member -> member:
+    /// the sender's per-call ephemeral Ed25519 public key,
+    /// hybrid-signed per recipient over call / sender /
+    /// recipient / key. Receivers pin it and then require a
+    /// valid per-frame authorship signature from that author
+    /// (see `aether_media::sframe`); a roster member holding
+    /// the call secret can no longer seal media as someone
+    /// else. An unsigned announcement does not parse as this
+    /// variant and is dropped, never pinned.
+    AuthorshipKey {
+        /// The hybrid-signed announcement.
+        announcement: SignedAuthorshipKey,
+    },
 }
 
 impl GroupCallFrame {
@@ -129,6 +144,7 @@ impl GroupCallFrame {
             Self::Leg { call_id, .. } => *call_id,
             Self::RosterGossip { invite } => invite.call_id,
             Self::MediaKey { call_id, .. } => *call_id,
+            Self::AuthorshipKey { announcement } => announcement.call_id,
         }
     }
 
@@ -305,6 +321,55 @@ pub struct GroupCallManager {
     /// host otherwise, rotated by the host on join/leave.
     /// Cleared when the call ends; never persisted.
     media_key: Option<MediaKeyState>,
+    /// Local per-call ephemeral SFrame authorship keypair
+    /// (secret + public), generated at hosting / accept and
+    /// cleared when the call ends; never persisted.
+    authorship: Option<AuthorshipState>,
+    /// Pinned peer authorship keys by call, then peer. Keyed
+    /// by call so announcements arriving while an invite is
+    /// still ringing/waiting (host + early joiners) pin
+    /// before accept, without touching a live call's pins.
+    /// First key wins per (call, peer): a conflicting second
+    /// announcement is refused, never a silent re-pin.
+    pinned_authorship: HashMap<Uuid, HashMap<String, [u8; 32]>>,
+}
+
+/// Local ephemeral authorship keypair for one call.
+struct AuthorshipState {
+    call_id: Uuid,
+    local_id: String,
+    secret: [u8; 32],
+    public: [u8; 32],
+}
+
+impl Drop for AuthorshipState {
+    fn drop(&mut self) {
+        // Best-effort wipe; the pipeline config zeroizes its
+        // own copy on drop too.
+        self.secret = [0; 32];
+    }
+}
+
+/// Generate a fresh ephemeral authorship keypair. RNG
+/// failure is an error: authorship under a weak/predictable
+/// key would be a false claim.
+fn generate_authorship(call_id: Uuid, local_id: &str) -> Result<AuthorshipState, String> {
+    let mut secret = [0_u8; 32];
+    {
+        use rand::{TryRng, rngs::SysRng};
+        SysRng
+            .try_fill_bytes(&mut secret)
+            .map_err(|_| "secure RNG unavailable for authorship key".to_string())?;
+    }
+    let public = ed25519_dalek::SigningKey::from_bytes(&secret)
+        .verifying_key()
+        .to_bytes();
+    Ok(AuthorshipState {
+        call_id,
+        local_id: local_id.to_string(),
+        secret,
+        public,
+    })
 }
 
 /// Host-distributed SFrame call secret (one epoch).
@@ -572,6 +637,10 @@ impl GroupCallManager {
             epoch: 1,
             secret,
         });
+        // Fresh ephemeral authorship keypair for this call;
+        // the public half is distributed hybrid-signed to
+        // every invitee right after the invite + media key.
+        self.authorship = Some(generate_authorship(call_id, local_id)?);
         Ok(events)
     }
 
@@ -636,7 +705,11 @@ impl GroupCallManager {
             .as_ref()
             .is_some_and(|invite| invite.is_expired(now_millis))
         {
-            self.waiting_invite.take()
+            let invite = self.waiting_invite.take();
+            if let Some(invite) = &invite {
+                self.pinned_authorship.remove(&invite.call_id);
+            }
+            invite
         } else {
             None
         }
@@ -666,7 +739,11 @@ impl GroupCallManager {
 
     /// Decline / clear the waiting invite.
     pub fn decline_waiting_invite(&mut self) -> Option<PendingGroupInvite> {
-        self.waiting_invite.take()
+        let invite = self.waiting_invite.take();
+        if let Some(invite) = &invite {
+            self.pinned_authorship.remove(&invite.call_id);
+        }
+        invite
     }
 
     /// Take the waiting invite out (the accept-waiting path
@@ -687,7 +764,11 @@ impl GroupCallManager {
             .as_ref()
             .is_some_and(|invite| invite.is_expired(now_millis))
         {
-            self.pending_invite.take()
+            let invite = self.pending_invite.take();
+            if let Some(invite) = &invite {
+                self.pinned_authorship.remove(&invite.call_id);
+            }
+            invite
         } else {
             None
         }
@@ -743,12 +824,20 @@ impl GroupCallManager {
         self.legs.clear();
         self.sync_legs_to_tree();
         self.reset_budget_state();
+        // Fresh ephemeral authorship keypair for this call;
+        // distributed hybrid-signed to the whole roster with
+        // the Join fan-out. Pins collected while ringing stay.
+        self.authorship = Some(generate_authorship(invite.call_id, local_id)?);
         Ok((invite, events))
     }
 
     /// Decline / clear the pending invite.
     pub fn decline_invite(&mut self) -> Option<PendingGroupInvite> {
-        self.pending_invite.take()
+        let invite = self.pending_invite.take();
+        if let Some(invite) = &invite {
+            self.pinned_authorship.remove(&invite.call_id);
+        }
+        invite
     }
 
     /// Apply a roster signal from an authenticated sender.
@@ -849,6 +938,98 @@ impl GroupCallManager {
         self.media_key
             .as_ref()
             .map(|key| (key.call_id, key.epoch, key.secret))
+    }
+
+    /// Local authorship announcement as a distribution frame
+    /// template (`send_frame` hybrid-signs a fresh
+    /// recipient-bound copy per peer), when we hold a keypair
+    /// for the live call.
+    #[must_use]
+    pub fn authorship_frame(&self) -> Option<GroupCallFrame> {
+        self.authorship
+            .as_ref()
+            .map(|authorship| GroupCallFrame::AuthorshipKey {
+                announcement: SignedAuthorshipKey::unsigned(authorship.call_id, authorship.public),
+            })
+    }
+
+    /// Pin a peer's authorship key for a call. Accepted only
+    /// when the sender is on that call's roster — the live
+    /// session, or the ringing/waiting invite (announcements
+    /// arrive before accept) — and is not us. First key wins:
+    /// the same key again is a harmless `true` (re-sent
+    /// announcements), a different key for the same peer and
+    /// call is refused so a member cannot re-pin themselves
+    /// (or be re-pinned) mid-call. The caller has already
+    /// hybrid-verified the announcement against the sender's
+    /// session identity key.
+    pub fn pin_authorship_key(
+        &mut self,
+        sender_id: &str,
+        call_id: Uuid,
+        key: [u8; 32],
+        local_id: &str,
+    ) -> bool {
+        if sender_id == local_id {
+            return false;
+        }
+        let on_roster = self.session.as_ref().is_some_and(|session| {
+            session.id() == call_id
+                && session
+                    .participant(sender_id)
+                    .is_some_and(|p| p.leg != LegState::Left)
+        }) || self.pending_invite.as_ref().is_some_and(|invite| {
+            invite.call_id == call_id && invite.members.iter().any(|m| m == sender_id)
+        }) || self.waiting_invite.as_ref().is_some_and(|invite| {
+            invite.call_id == call_id && invite.members.iter().any(|m| m == sender_id)
+        });
+        if !on_roster {
+            return false;
+        }
+        let pins = self.pinned_authorship.entry(call_id).or_default();
+        match pins.get(sender_id) {
+            Some(existing) => *existing == key,
+            None => {
+                pins.insert(sender_id.to_string(), key);
+                true
+            }
+        }
+    }
+
+    /// Pipeline authorship configuration for the live call:
+    /// our ephemeral signer, every pinned peer key, and
+    /// `require` once every non-left remote participant is
+    /// pinned (unpinned authors then refused, never
+    /// downgraded). Before that, pinned authors are still
+    /// signature-checked and unpinned ones keep membership
+    /// authentication — the honest incremental window while
+    /// announcements are in flight. `None` without a local
+    /// keypair for the live session.
+    #[must_use]
+    pub fn authorship_config(&self) -> Option<aether_media::SframeAuthorshipConfig> {
+        let authorship = self.authorship.as_ref()?;
+        let session = self.session.as_ref()?;
+        if session.id() != authorship.call_id {
+            return None;
+        }
+        let pins = self.pinned_authorship.get(&authorship.call_id);
+        let verifiers: Vec<(String, [u8; 32])> = pins
+            .map(|pins| {
+                pins.iter()
+                    .map(|(peer, key)| (peer.clone(), *key))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let require = session
+            .remote_peers()
+            .iter()
+            .filter(|peer| peer.leg != LegState::Left)
+            .all(|peer| pins.is_some_and(|pins| pins.contains_key(&peer.peer_id)));
+        Some(aether_media::SframeAuthorshipConfig {
+            signer_secret: Some(authorship.secret),
+            verifiers,
+            require,
+        })
     }
 
     /// Install a host-distributed SFrame secret. Accepted
@@ -980,8 +1161,13 @@ impl GroupCallManager {
         }
         self.session = None;
         self.legs.clear();
-        self.pending_invite = None;
+        if let Some(pending) = self.pending_invite.take() {
+            self.pinned_authorship.remove(&pending.call_id);
+        }
         self.media_key = None;
+        if let Some(authorship) = self.authorship.take() {
+            self.pinned_authorship.remove(&authorship.call_id);
+        }
         self.reset_budget_state();
         // The waiting invite survives ending the live call:
         // it promotes to ringing next (or was taken out by
@@ -1248,6 +1434,77 @@ mod tests {
             None
         );
         assert!(manager.weak_leg_drops().is_empty());
+    }
+
+    #[test]
+    fn authorship_keys_pin_first_wins_and_require_when_roster_complete() {
+        let call_id = Uuid::now_v7();
+        let mut host = GroupCallManager::new();
+        host.start_hosting(
+            call_id,
+            GroupCallKind::Audio,
+            "me",
+            &members(&["alice", "bob"]),
+            1_000,
+        )
+        .unwrap();
+        // Local ephemeral keypair exists and announces.
+        let frame = host.authorship_frame().unwrap();
+        assert_eq!(frame.call_id(), call_id);
+        // Nobody pinned yet: signer armed, require off.
+        let config = host.authorship_config().unwrap();
+        assert!(config.signer_secret.is_some());
+        assert!(config.verifiers.is_empty());
+        assert!(!config.require);
+        // Pin alice; same key again ok, conflicting re-pin
+        // and non-roster / self pins refused.
+        assert!(host.pin_authorship_key("alice", call_id, [3_u8; 32], "me"));
+        assert!(host.pin_authorship_key("alice", call_id, [3_u8; 32], "me"));
+        assert!(!host.pin_authorship_key("alice", call_id, [4_u8; 32], "me"));
+        assert!(!host.pin_authorship_key("mallory", call_id, [5_u8; 32], "me"));
+        assert!(!host.pin_authorship_key("me", call_id, [6_u8; 32], "me"));
+        assert!(!host.pin_authorship_key("bob", Uuid::now_v7(), [7_u8; 32], "me"));
+        // Bob unpinned: require still off, alice enforced.
+        let config = host.authorship_config().unwrap();
+        assert_eq!(config.verifiers, vec![("alice".to_string(), [3_u8; 32])]);
+        assert!(!config.require);
+        // Whole roster pinned: require on.
+        assert!(host.pin_authorship_key("bob", call_id, [8_u8; 32], "me"));
+        let config = host.authorship_config().unwrap();
+        assert_eq!(config.verifiers.len(), 2);
+        assert!(config.require);
+        // End clears keypair + pins.
+        host.end();
+        assert!(host.authorship_frame().is_none());
+        assert!(host.authorship_config().is_none());
+    }
+
+    #[test]
+    fn authorship_key_pins_while_invite_rings() {
+        let call_id = Uuid::now_v7();
+        let mut manager = GroupCallManager::new();
+        manager
+            .note_invite(PendingGroupInvite {
+                host_id: "host".into(),
+                group_id: None,
+                call_id,
+                call_kind: GroupCallKind::Audio,
+                members: members(&["host", "me", "alice"]),
+                received_millis: 1_000,
+            })
+            .unwrap();
+        // Host + early joiner announcements pin pre-accept;
+        // a stranger does not.
+        assert!(manager.pin_authorship_key("host", call_id, [1_u8; 32], "me"));
+        assert!(manager.pin_authorship_key("alice", call_id, [2_u8; 32], "me"));
+        assert!(!manager.pin_authorship_key("mallory", call_id, [3_u8; 32], "me"));
+        // Accept keeps the pins and generates our keypair:
+        // roster complete, require on from the start.
+        manager.accept_invite("me", 2_000).unwrap();
+        assert!(manager.authorship_frame().is_some());
+        let config = manager.authorship_config().unwrap();
+        assert_eq!(config.verifiers.len(), 2);
+        assert!(config.require);
     }
 
     #[test]
@@ -1566,6 +1823,18 @@ fn sign_frame_for(
                 return None;
             }
         }
+        GroupCallFrame::AuthorshipKey { announcement } => {
+            // The hybrid identity binds our ephemeral
+            // authorship key to this call and recipient; an
+            // unsigned announcement is never sent.
+            let identity = state.identity.identity().ok()?;
+            if let Err(e) =
+                announcement.sign_for(&identity, &state.local_peer_id, peer_id, now_millis())
+            {
+                warn!("authorship key to {peer_id} not sent: {e}");
+                return None;
+            }
+        }
         // Gossip evidence keeps the host signature exactly
         // as issued; re-signing would destroy the proof.
         // MediaKey rides the ratchet-sealed envelope channel
@@ -1608,6 +1877,27 @@ fn verify_frame_from(state: &AppState, peer_id: &str, frame: &GroupCallFrame) ->
             }
             (signal.nonce, signal.expires_millis)
         }
+        GroupCallFrame::AuthorshipKey { announcement } => {
+            // Hybrid signature + recipient binding + nonce
+            // already verified; pin first-key-wins for roster
+            // members of the live/ringing/waiting call only.
+            let Some(key) = announcement.authorship_key() else {
+                warn!("rejected malformed authorship key from {peer_id}");
+                return false;
+            };
+            let pinned = state.group_call.lock().is_ok_and(|mut manager| {
+                manager.pin_authorship_key(peer_id, announcement.call_id, key, &state.local_peer_id)
+            });
+            if !pinned {
+                warn!(
+                    "rejected authorship key from {peer_id}: not on this call's roster, or conflicting re-pin"
+                );
+                return false;
+            }
+            arm_relay_tree(state);
+            info!("SFrame authorship key pinned for {peer_id}");
+            true
+        }
         GroupCallFrame::RosterGossip { invite } => {
             // Evidence, not a claim by the forwarder: the
             // copy must be the forwarder's own (recipient =
@@ -1641,6 +1931,19 @@ fn verify_frame_from(state: &AppState, peer_id: &str, frame: &GroupCallFrame) ->
                 return false;
             }
             return true;
+        }
+        GroupCallFrame::AuthorshipKey { announcement } => {
+            let Some(public) = state.session.peer_signing_public(peer_id).ok() else {
+                warn!("rejected authorship key from {peer_id}: no session signing key");
+                return false;
+            };
+            if let Err(e) =
+                announcement.verify(&public, peer_id, &state.local_peer_id, now_millis())
+            {
+                warn!("rejected authorship key from {peer_id}: {e}");
+                return false;
+            }
+            (announcement.nonce, announcement.expires_millis)
         }
         // Host/call/epoch checks happen in the handler;
         // the sealed envelope already authenticated sender.
@@ -1821,9 +2124,15 @@ async fn create_leg(
 /// every leg creation / tree repair; a no-op without a
 /// pipeline or a live session.
 fn arm_relay_tree(state: &Arc<AppState>) {
-    let (neighbors, media_key) = state.group_call.lock().map_or_else(
-        |_| (Vec::new(), None),
-        |manager| (manager.tree_neighbors(), manager.media_key()),
+    let (neighbors, media_key, authorship) = state.group_call.lock().map_or_else(
+        |_| (Vec::new(), None, None),
+        |manager| {
+            (
+                manager.tree_neighbors(),
+                manager.media_key(),
+                manager.authorship_config(),
+            )
+        },
     );
     if let Some(pipeline) = state
         .media_pipeline
@@ -1838,6 +2147,17 @@ fn arm_relay_tree(state: &Arc<AppState>) {
         // per-leg DTLS-SRTP (the honest pre-key window).
         if let Some((call_id, epoch, secret)) = media_key {
             pipeline.arm_sframe(*call_id.as_bytes(), epoch, secret);
+        }
+        // Authorship: sign our media with the per-call
+        // ephemeral key (distributed hybrid-signed before
+        // legs were created) and signature-check pinned
+        // authors; `require` inside the config turns on once
+        // the whole roster is pinned. Re-armed on every tree
+        // repair / key arrival so late pins take effect.
+        if let Some(config) = authorship {
+            if !pipeline.arm_sframe_authorship(config) {
+                warn!("SFrame authorship config refused by pipeline");
+            }
         }
     }
 }
@@ -2016,10 +2336,22 @@ pub fn start_group_call(state: &Arc<AppState>, video: bool) -> Result<(), String
             .lock()
             .ok()
             .and_then(|manager| manager.media_key_frame());
+        let authorship = state_for_work
+            .group_call
+            .lock()
+            .ok()
+            .and_then(|manager| manager.authorship_frame());
         for invitee in &invitees {
             if send_frame(&state_for_work, invitee, &invite).await {
                 reached += 1;
                 if let Some(frame) = &media_key {
+                    send_frame(&state_for_work, invitee, frame).await;
+                }
+                // Authorship public key, hybrid-signed per
+                // invitee, before any leg/media: receivers pin
+                // it while ringing, so our signed media
+                // verifies from the first packet.
+                if let Some(frame) = &authorship {
                     send_frame(&state_for_work, invitee, frame).await;
                 }
             }
@@ -2182,9 +2514,21 @@ pub fn accept_group_invite(state: &Arc<AppState>) -> Result<bool, String> {
     let state_for_work = state.clone();
     state.runtime.block_on(async move {
         let join = GroupCallFrame::signal(invite.call_id, GroupCallSignal::Join);
+        let authorship = state_for_work
+            .group_call
+            .lock()
+            .ok()
+            .and_then(|manager| manager.authorship_frame());
         for member in &invite.members {
             if member != &state_for_work.local_peer_id {
                 send_frame(&state_for_work, member, &join).await;
+                // Our authorship key to the whole roster
+                // (including members who have not accepted
+                // yet — they pin it against the ringing
+                // invite), before legs/media.
+                if let Some(frame) = &authorship {
+                    send_frame(&state_for_work, member, frame).await;
+                }
             }
         }
         // Legs only to tree neighbours: parent first (the
@@ -2768,8 +3112,21 @@ pub async fn handle_group_call_frame(
                     .ok()
                     .and_then(|mut manager| manager.rotate_media_key(&state.local_peer_id));
                 if let Some((frame, recipients)) = rotated {
+                    // Re-announce our authorship key with the
+                    // rotation: a joiner who missed earlier
+                    // announcements (or whose copy expired
+                    // while ringing) pins it now; same key, so
+                    // existing pins are untouched.
+                    let authorship = state
+                        .group_call
+                        .lock()
+                        .ok()
+                        .and_then(|manager| manager.authorship_frame());
                     for recipient in &recipients {
                         send_frame(state, recipient, &frame).await;
+                        if let Some(frame) = &authorship {
+                            send_frame(state, recipient, frame).await;
+                        }
                     }
                     arm_relay_tree(state);
                 }

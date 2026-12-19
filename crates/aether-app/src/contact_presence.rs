@@ -175,16 +175,24 @@ pub fn readiness_presence(
 }
 
 fn peer_is_accepted_contact(state: &AppState, peer_id: &str) -> bool {
-    state
-        .contact_book
-        .lock()
-        .is_ok_and(|book| book.can_message(peer_id))
-        || state
-            .store
-            .get_contact(peer_id)
-            .ok()
-            .flatten()
-            .is_some_and(|contact| !contact.blocked)
+    // Accepted in the book, or a legacy contact row with no
+    // book entry at all (added before request/accept). A
+    // pending/declined/blocked book entry overrides the row:
+    // a stranger whose request we have not accepted must not
+    // receive presence or stories (external-handoffs audit).
+    match state.contact_book.lock() {
+        Ok(book) => match book.state(peer_id) {
+            Some(aether_messaging::contact::ContactState::Accepted) => true,
+            Some(_) => false,
+            None => state
+                .store
+                .get_contact(peer_id)
+                .ok()
+                .flatten()
+                .is_some_and(|contact| !contact.blocked),
+        },
+        Err(_) => false,
+    }
 }
 
 /// Queue one ratchet custom frame to a peer (best-effort).
@@ -262,7 +270,10 @@ pub fn decline_contact(state: &AppState, peer_id: &str) -> anyhow::Result<()> {
         .decline(&state.local_peer_id, peer_id)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     save_contact_book(state);
-    send_contact_frame(state, peer_id, &frame);
+    // Silent decline (external-handoffs audit): the requester
+    // is not told the exact decline moment, matching Signal.
+    // `frame` is the local tombstone only; it is never sent.
+    let _ = frame;
     Ok(())
 }
 

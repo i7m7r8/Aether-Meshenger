@@ -67,8 +67,8 @@ use uuid::Uuid;
 
 use crate::{
     AppState, Message, app_weak, bump_unread, dht_storage_health_app, ensure_conversation,
-    is_blocked, now_millis, refresh_messages_from_event_loop, rendezvous_app, touch_conversation,
-    unarchive_on_message,
+    is_blocked, now_millis, refresh_messages_from_event_loop, rendezvous_app, sos_app,
+    touch_conversation, unarchive_on_message,
 };
 
 /// Encrypted-store keys. All sender books go through
@@ -384,151 +384,6 @@ pub(crate) async fn publish_queued(
         }
         Err(e) => {
             warn!("dht mailbox publish failed for {}: {e}", message.id);
-            false
-        }
-    }
-}
-
-/// Deposit an SOS frame (alert / cancel / ack) on the
-/// public DHT mailbox for every recipient the live mesh did
-/// not reach, and register each deposit with the storage
-/// keeper: the keeper tick verifies the BEP 44 records and
-/// instantly re-seeds when a copy is lost or the alert
-/// expiry nears, until the recipient fetches it (tombstone
-/// ack) or the SOS expires. The recipient sees it the
-/// moment they come online, even if the sender is offline
-/// by then — no server, no peer custody.
-///
-/// Returns how many recipients were eligible for a deposit
-/// (DHT on, established session, SOS still live);
-/// publishing runs on the app runtime so the SOS send path
-/// never waits on DHT round-trips. The count is
-/// eligibility, not stored proof — the keeper health line
-/// reports measured storage honestly.
-pub(crate) fn deposit_sos(
-    state: &Arc<AppState>,
-    frame: &CustomFrame,
-    recipients: &[String],
-    expires_millis: u64,
-) -> usize {
-    if !state.dht_enabled() {
-        return 0;
-    }
-    let now = now_millis();
-    let Some(ttl) = sos_deposit_ttl_millis(expires_millis, now) else {
-        return 0;
-    };
-    let Some(payload) = sos_mailbox_payload(frame) else {
-        warn!("sos frame {} is not depositable; live mesh only", frame.kind);
-        return 0;
-    };
-    let eligible: Vec<String> = recipients
-        .iter()
-        .filter(|peer| {
-            peer.as_str() != state.local_peer_id
-                && !is_blocked(state, peer)
-                && state.session.session_handshake_hash(peer).is_ok()
-        })
-        .cloned()
-        .collect();
-    if eligible.is_empty() {
-        return 0;
-    }
-    let count = eligible.len();
-    let state = state.clone();
-    state.runtime.spawn(async move {
-        for peer in eligible {
-            publish_sos_one(&state, &peer, &payload, ttl).await;
-        }
-    });
-    count
-}
-
-/// Publish one SOS deposit and register it with the keeper
-/// (seed entry from the real receipt + measured health, in
-/// the same encrypted persist as the outbox). An identical
-/// deposit already in flight for this recipient is left to
-/// the keeper instead of duplicated. A deposit that stores
-/// nowhere is still registered with health
-/// `min_stored_at = 0`, so the keeper's next assessment is
-/// an instant re-seed, not silence.
-async fn publish_sos_one(state: &Arc<AppState>, peer_id: &str, payload: &[u8], ttl: u64) -> bool {
-    let Ok(secret) = state.session.session_handshake_hash(peer_id) else {
-        return false;
-    };
-    let now = now_millis();
-    let mut book = load_outbox(state);
-    if book
-        .entries
-        .iter()
-        .any(|e| e.to_peer == peer_id && e.kind == SOS_MAILBOX_KIND && e.payload == payload)
-    {
-        return true; // Already deposited; keeper owns refresh.
-    }
-    let Some(slot) = book.free_slot(peer_id) else {
-        info!("dht mailbox slots full for {peer_id}; SOS deposit waits for a free slot");
-        return false;
-    };
-    let deposit_id = Uuid::new_v4();
-    let epoch = mailbox_epoch(now);
-    let sealed = match seal_payload(
-        &secret,
-        &state.local_peer_id,
-        peer_id,
-        slot,
-        epoch,
-        deposit_id,
-        SOS_MAILBOX_KIND,
-        payload,
-        now,
-        ttl,
-    ) {
-        Ok(sealed) => sealed,
-        Err(e) => {
-            warn!("sos dht mailbox seal failed for {peer_id}: {e}");
-            return false;
-        }
-    };
-    let Some(dht) = rendezvous_app::dht_client(state) else {
-        return false;
-    };
-    match publish_payload(&dht, &secret, &state.local_peer_id, peer_id, &sealed, 0, now).await {
-        Ok((receipt, seq)) => {
-            let stored = receipt.min_stored_at >= 1;
-            if stored {
-                info!(
-                    "sos dht mailbox deposited {deposit_id} for {peer_id}: {} items, min stored_at {}",
-                    receipt.items, receipt.min_stored_at
-                );
-            } else {
-                warn!(
-                    "sos dht mailbox deposit for {peer_id} stored nowhere; keeper will instantly re-seed while the SOS is live"
-                );
-            }
-            let entry = MailboxOutboxEntry {
-                to_peer: peer_id.to_string(),
-                message_id: deposit_id,
-                slot,
-                epoch,
-                last_seq: if stored { seq } else { 0 },
-                last_published_millis: if stored { now } else { 0 },
-                expires_millis: sealed.manifest.expires_millis,
-                payload: payload.to_vec(),
-                kind: SOS_MAILBOX_KIND,
-            };
-            let mut seed_entries = load_seed_entries(state);
-            upsert_seed_entry(&mut seed_entries, SeedEntry::from_outbox(&entry, &receipt));
-            let mut health = load_health(state);
-            let record = health.entry_mut(deposit_id);
-            record.min_stored_at = Some(receipt.min_stored_at);
-            record.missing_chunks = u32::from(!stored);
-            record.last_checked_millis = Some(now);
-            book.upsert(entry);
-            persist_sender_books(state, &book, &seed_entries, &health);
-            stored
-        }
-        Err(e) => {
-            warn!("sos dht mailbox publish failed for {peer_id}: {e}");
             false
         }
     }
@@ -888,28 +743,6 @@ fn ingest(state: &Arc<AppState>, peer: &str, kind: MailboxPayloadKind, payload: 
                 }
             }
         }
-        MailboxPayloadKind::SosFrame => {
-            // Fetched SOS: the exact handler the live mesh
-            // uses (signature verify, dedupe, banner,
-            // notification, relay + onward seeding). The
-            // depositing peer is the mesh parent for ack
-            // return routing.
-            let Some(frame) = parse_sos_mailbox_payload(payload) else {
-                warn!("dht mailbox SOS payload from {peer} is malformed");
-                return false;
-            };
-            if let Some(weak) = app_weak() {
-                let handled = crate::sos_app::handle_frame(state, &weak, peer, &frame);
-                info!("dht mailbox SOS {} from {peer} handled: {handled}", frame.kind);
-            }
-            false
-        }
-        MailboxPayloadKind::StoryFrame => {
-            // Story deposits are fetched/ingested by
-            // story_dht_app's own poll; never double-ingest.
-            info!("dht mailbox story frame from {peer}: {} bytes", payload.len());
-            false
-        }
         MailboxPayloadKind::MediaPointer => {
             info!(
                 "dht mailbox media pointer from {peer}: {} bytes",
@@ -917,7 +750,206 @@ fn ingest(state: &Arc<AppState>, peer: &str, kind: MailboxPayloadKind, payload: 
             );
             false
         }
+        MailboxPayloadKind::SosFrame => {
+            // SOS deposit: same verify/dedupe/banner/
+            // notification/relay path as the live mesh.
+            // `peer` is the depositing peer — the ack-return
+            // parent if this alert is relayed/acked onward.
+            let Some(frame) = parse_sos_mailbox_payload(payload) else {
+                warn!("dht mailbox SOS payload from {peer} is malformed or non-SOS");
+                return false;
+            };
+            let Some(weak) = app_weak() else {
+                warn!("dht mailbox SOS from {peer}: no UI handle yet; retry next poll");
+                return false;
+            };
+            let handled = sos_app::handle_frame(state, &weak, peer, &frame);
+            info!("dht mailbox SOS frame from {peer} handled={handled}");
+            handled
+        }
+        MailboxPayloadKind::StoryFrame => {
+            // Story deposits are owned by the story DHT poll;
+            // the generic mailbox fetch only logs them.
+            info!(
+                "dht mailbox story frame from {peer}: {} bytes (story poll owns ingest)",
+                payload.len()
+            );
+            false
+        }
     }
+}
+
+/// Deterministic deposit id for an SOS frame to one
+/// recipient: identical re-deposits (send + relay seeing
+/// the same frame) dedupe against the outbox instead of
+/// burning another manifest slot.
+fn sos_deposit_id(frame: &CustomFrame, recipient: &str) -> Uuid {
+    let mut material = b"aether sos dht deposit v1".to_vec();
+    material.extend_from_slice(frame.kind.as_bytes());
+    material.push(0);
+    material.extend_from_slice(frame.payload_json.as_bytes());
+    material.push(0);
+    material.extend_from_slice(recipient.as_bytes());
+    let hex = aether_crypto::blake3_hex(&material);
+    let mut bytes = [0u8; 16];
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap_or(0);
+    }
+    Uuid::from_bytes(bytes)
+}
+
+/// Deposit an SOS frame on each recipient's pairwise DHT
+/// mailbox, kept seeded by the storage keeper until the
+/// tombstone ack or the alert's own expiry. Eligible =
+/// DHT on, not blocked, established session (pairwise
+/// secret), SOS still live. Publishing runs on the app
+/// runtime per recipient; the return count is eligibility,
+/// not stored proof — a deposit that stores nowhere is
+/// still registered with `min_stored_at = 0` so the keeper
+/// instantly re-seeds it, and the health line says so.
+pub(crate) fn deposit_sos(
+    state: &Arc<AppState>,
+    frame: &CustomFrame,
+    recipients: &[String],
+    expires_millis: u64,
+) -> usize {
+    let now = now_millis();
+    if !state.dht_enabled() || sos_deposit_ttl_millis(expires_millis, now).is_none() {
+        return 0;
+    }
+    let Some(payload) = sos_mailbox_payload(frame) else {
+        return 0;
+    };
+    let mut eligible = 0_usize;
+    for recipient in recipients {
+        if recipient == &state.local_peer_id
+            || is_blocked(state, recipient)
+            || !state.session.has_session(recipient)
+        {
+            continue;
+        }
+        eligible += 1;
+        let state = state.clone();
+        let payload = payload.clone();
+        let recipient = recipient.clone();
+        let message_id = sos_deposit_id(frame, &recipient);
+        state.runtime.spawn(async move {
+            deposit_sos_one(&state, message_id, &recipient, payload, expires_millis).await;
+        });
+    }
+    eligible
+}
+
+async fn deposit_sos_one(
+    state: &Arc<AppState>,
+    message_id: Uuid,
+    recipient: &str,
+    payload: Vec<u8>,
+    expires_millis: u64,
+) {
+    let now = now_millis();
+    let Some(ttl) = sos_deposit_ttl_millis(expires_millis, now) else {
+        return;
+    };
+    let Ok(secret) = state.session.session_handshake_hash(recipient) else {
+        return;
+    };
+    let book = load_outbox(state);
+    if book.contains(message_id) {
+        info!("dht mailbox SOS deposit {message_id} for {recipient} already in flight; deduped");
+        return;
+    }
+    let Some(slot) = book.free_slot(recipient) else {
+        warn!("dht mailbox SOS slots full for {recipient}; deposit {message_id} not seeded");
+        return;
+    };
+    let epoch = mailbox_epoch(now);
+    let sealed = match seal_payload(
+        &secret,
+        &state.local_peer_id,
+        recipient,
+        slot,
+        epoch,
+        message_id,
+        SOS_MAILBOX_KIND,
+        &payload,
+        now,
+        ttl,
+    ) {
+        Ok(sealed) => sealed,
+        Err(e) => {
+            warn!("dht mailbox SOS seal failed for {recipient}: {e}");
+            return;
+        }
+    };
+    let Some(dht) = rendezvous_app::dht_client(state) else {
+        return;
+    };
+    // Publish; stored-nowhere and transport failure both
+    // register with min_stored_at = 0 for instant keeper
+    // re-seed (an SOS must not silently vanish).
+    let (receipt, seq, published_millis) = match publish_payload(
+        &dht,
+        &secret,
+        &state.local_peer_id,
+        recipient,
+        &sealed,
+        0,
+        now,
+    )
+    .await
+    {
+        Ok((receipt, seq)) => {
+            let published = if receipt.min_stored_at >= 1 { now } else { 0 };
+            (Some(receipt), seq, published)
+        }
+        Err(e) => {
+            warn!("dht mailbox SOS publish for {recipient} failed: {e}; keeper will re-seed");
+            (None, 0, 0)
+        }
+    };
+    let min_stored_at = receipt.as_ref().map_or(0, |r| r.min_stored_at);
+    let entry = MailboxOutboxEntry {
+        to_peer: recipient.to_string(),
+        message_id,
+        slot,
+        epoch,
+        last_seq: seq,
+        last_published_millis: published_millis,
+        expires_millis: sealed.manifest.expires_millis,
+        payload,
+        kind: SOS_MAILBOX_KIND,
+    };
+    // Merge into freshly loaded books (parallel deposits /
+    // keeper tick may have persisted meanwhile), then one
+    // encrypted persist of outbox + seed + health.
+    let mut book = load_outbox(state);
+    if book.contains(message_id) {
+        return;
+    }
+    let mut seed_entries = load_seed_entries(state);
+    let seed_entry = match &receipt {
+        Some(receipt) => SeedEntry::from_outbox(&entry, receipt),
+        None => SeedEntry {
+            message_id,
+            to_peer: recipient.to_string(),
+            last_seq: seq,
+            last_published_millis: 0,
+            expires_millis: entry.expires_millis,
+            records: Vec::new(),
+        },
+    };
+    upsert_seed_entry(&mut seed_entries, seed_entry);
+    let mut health = load_health(state);
+    let record = health.entry_mut(message_id);
+    record.min_stored_at = Some(min_stored_at);
+    record.missing_chunks = if min_stored_at == 0 { 1 } else { 0 };
+    record.last_checked_millis = Some(now);
+    book.upsert(entry);
+    persist_sender_books(state, &book, &seed_entries, &health);
+    info!(
+        "dht mailbox SOS deposit {message_id} for {recipient}: min stored_at {min_stored_at}, keeper seeding until ack/expiry"
+    );
 }
 
 #[cfg(test)]

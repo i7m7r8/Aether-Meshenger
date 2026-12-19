@@ -59,6 +59,11 @@ const MAX_PEER_ID_LEN: usize = 256;
 const INVITE_DOMAIN: &[u8] = b"aether group invite roster v1";
 const SIGNAL_DOMAIN: &[u8] = b"aether group roster signal v1";
 const COMMITMENT_DOMAIN: &[u8] = b"aether group roster commitment v1";
+const AUTHORSHIP_DOMAIN: &[u8] = b"aether sframe authorship key v1";
+/// Authorship-key distribution validity: same window as a
+/// roster signal; re-sent fresh on join / media-key rotation,
+/// so a captured copy cannot re-pin a key in a later call.
+pub const GROUP_AUTHORSHIP_SIGNATURE_TTL_MILLIS: u64 = 120_000;
 
 fn write_field(out: &mut Vec<u8>, field: &[u8]) {
     out.extend_from_slice(&u32::try_from(field.len()).unwrap_or(u32::MAX).to_be_bytes());
@@ -491,6 +496,147 @@ impl SignedGroupSignal {
     }
 }
 
+/// One recipient-bound, hybrid-signed SFrame authorship-key
+/// announcement: the sender's per-call ephemeral Ed25519
+/// public key, bound by their hybrid identity to exactly
+/// this call, sender and recipient. Receivers pin the key
+/// for the sender; per-frame authorship signatures under it
+/// then stop a roster member sealing media as someone else
+/// (see `aether_media::sframe`). The ephemeral secret never
+/// leaves the sender and dies with the call, so compromise
+/// is not identity compromise.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SignedAuthorshipKey {
+    /// Call id this key authors media for.
+    pub call_id: Uuid,
+    /// Sender peer id (the signer and media author).
+    pub sender_id: String,
+    /// The one peer this copy was signed for.
+    pub recipient_id: String,
+    /// Ephemeral Ed25519 verifying key, hex (32 bytes).
+    pub authorship_key_hex: String,
+    /// Unix millis when the sender signed this copy.
+    pub issued_millis: u64,
+    /// Unix millis after which this copy is dead.
+    pub expires_millis: u64,
+    /// Fresh per-copy nonce; the recipient remembers it until
+    /// expiry so the copy cannot be replayed.
+    pub nonce: Uuid,
+    /// Hybrid signature (hex) over [`Self::signing_bytes`].
+    /// Empty only in the unsigned template; never verifies.
+    pub signature_hex: String,
+}
+
+impl SignedAuthorshipKey {
+    /// Unsigned template; [`Self::sign_for`] produces the only
+    /// form that may go on the wire.
+    #[must_use]
+    pub fn unsigned(call_id: Uuid, authorship_key: [u8; 32]) -> Self {
+        Self {
+            call_id,
+            sender_id: String::new(),
+            recipient_id: String::new(),
+            authorship_key_hex: to_hex(&authorship_key),
+            issued_millis: 0,
+            expires_millis: 0,
+            nonce: Uuid::nil(),
+            signature_hex: String::new(),
+        }
+    }
+
+    /// Canonical bytes the hybrid signature covers.
+    #[must_use]
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        write_field(&mut out, AUTHORSHIP_DOMAIN);
+        write_uuid(&mut out, self.call_id);
+        write_str(&mut out, &self.sender_id);
+        write_str(&mut out, &self.recipient_id);
+        write_str(&mut out, &self.authorship_key_hex);
+        write_u64(&mut out, self.issued_millis);
+        write_u64(&mut out, self.expires_millis);
+        write_uuid(&mut out, self.nonce);
+        out
+    }
+
+    /// The announced authorship key, when well-formed hex of
+    /// exactly 32 bytes. Validity as an Ed25519 point (weak /
+    /// small-order refusal) is checked at pin time by
+    /// `SframeAuthorshipConfig::apply`.
+    #[must_use]
+    pub fn authorship_key(&self) -> Option<[u8; 32]> {
+        from_hex(&self.authorship_key_hex)?.try_into().ok()
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if !valid_peer_id(&self.sender_id)
+            || !valid_peer_id(&self.recipient_id)
+            || self.sender_id == self.recipient_id
+        {
+            return Err("authorship key sender/recipient id invalid".to_string());
+        }
+        if self.authorship_key().is_none() {
+            return Err("authorship key is not 32-byte hex".to_string());
+        }
+        Ok(())
+    }
+
+    /// Sign this announcement for one recipient, fresh
+    /// nonce/window.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason when the ids/key are invalid; the
+    /// caller must not send anything in that case.
+    pub fn sign_for(
+        &mut self,
+        identity: &Identity,
+        sender_id: &str,
+        recipient_id: &str,
+        now_millis: u64,
+    ) -> Result<(), String> {
+        self.sender_id = sender_id.to_string();
+        self.recipient_id = recipient_id.to_string();
+        self.issued_millis = now_millis;
+        self.expires_millis = now_millis.saturating_add(GROUP_AUTHORSHIP_SIGNATURE_TTL_MILLIS);
+        self.nonce = Uuid::now_v7();
+        self.validate()?;
+        self.signature_hex = to_hex(&identity.sign(&self.signing_bytes()).to_bytes());
+        Ok(())
+    }
+
+    /// Verify against the sender signing key the session was
+    /// established with; signed sender/recipient must match
+    /// the authenticated frame sender and us exactly.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason on any failed check; the caller
+    /// drops the announcement and pins nothing.
+    pub fn verify(
+        &self,
+        public: &HybridVerifyingKey,
+        expected_sender_id: &str,
+        expected_recipient_id: &str,
+        now_millis: u64,
+    ) -> Result<(), String> {
+        if self.sender_id != expected_sender_id {
+            return Err("authorship key sender is not the frame sender".to_string());
+        }
+        if self.recipient_id != expected_recipient_id {
+            return Err("authorship key signed for a different recipient".to_string());
+        }
+        self.validate()?;
+        check_window(
+            self.issued_millis,
+            self.expires_millis,
+            GROUP_AUTHORSHIP_SIGNATURE_TTL_MILLIS,
+            now_millis,
+        )?;
+        verify_signature(public, &self.signing_bytes(), &self.signature_hex)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -628,6 +774,45 @@ mod tests {
         unsigned.signature_hex.clear();
         assert!(unsigned.verify(&public, "alice", "host", NOW).is_err());
     }
+    #[test]
+    fn signed_authorship_key_binds_call_sender_recipient_and_key() {
+        let alice = Identity::generate();
+        let call_id = Uuid::now_v7();
+        let mut frame = SignedAuthorshipKey::unsigned(call_id, [7_u8; 32]);
+        frame.sign_for(&alice, "alice", "bob", NOW).unwrap();
+        let public = alice.signing_public();
+        frame.verify(&public, "alice", "bob", NOW).unwrap();
+        assert_eq!(frame.authorship_key(), Some([7_u8; 32]));
+        // Forwarded to another recipient, claimed by another
+        // sender, or with the key / call swapped: all dead.
+        assert!(frame.verify(&public, "alice", "carol", NOW).is_err());
+        assert!(frame.verify(&public, "mallory", "bob", NOW).is_err());
+        let mut swapped_key = frame.clone();
+        swapped_key.authorship_key_hex = to_hex(&[9_u8; 32]);
+        assert!(swapped_key.verify(&public, "alice", "bob", NOW).is_err());
+        let mut swapped_call = frame.clone();
+        swapped_call.call_id = Uuid::now_v7();
+        assert!(swapped_call.verify(&public, "alice", "bob", NOW).is_err());
+        // Expired / unsigned copies are dead; malformed key
+        // never signs.
+        assert!(
+            frame
+                .verify(
+                    &public,
+                    "alice",
+                    "bob",
+                    NOW + GROUP_AUTHORSHIP_SIGNATURE_TTL_MILLIS
+                )
+                .is_err()
+        );
+        let mut unsigned = frame;
+        unsigned.signature_hex.clear();
+        assert!(unsigned.verify(&public, "alice", "bob", NOW).is_err());
+        let mut bad = SignedAuthorshipKey::unsigned(call_id, [7_u8; 32]);
+        bad.authorship_key_hex = "zz".to_string();
+        assert!(bad.sign_for(&alice, "alice", "bob", NOW).is_err());
+    }
+
     #[test]
     fn commitment_matches_across_recipients_and_evidence_verifies() {
         let (host, alice_copy) = invite();
