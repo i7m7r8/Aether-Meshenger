@@ -169,6 +169,22 @@ pub enum LinkedDeviceFrame {
         body: String,
         /// Send time (Unix millis).
         sent_at_millis: u64,
+        /// Quoted message id, when the sent message was a
+        /// reply. `#[serde(default)]` so sync frames from
+        /// older builds still parse.
+        #[serde(default)]
+        reply_to: Option<String>,
+        /// Disappearing-message expiry (Unix millis), when
+        /// the conversation timer was on. Without this the
+        /// synced copy on our other devices never expired
+        /// while the original did. `#[serde(default)]` for
+        /// older builds.
+        #[serde(default)]
+        expires_at_millis: Option<u64>,
+        /// Forwarded-from attribution JSON, when forwarded.
+        /// `#[serde(default)]` for older builds.
+        #[serde(default)]
+        forwarded_from: Option<String>,
     },
     /// Own device → own devices: we edited one of our own
     /// messages. Carries the same fields as the peer-facing
@@ -565,6 +581,9 @@ mod tests {
             message_id: "m1".into(),
             body: "hi".into(),
             sent_at_millis: 5,
+            reply_to: Some("m0".into()),
+            expires_at_millis: Some(99),
+            forwarded_from: None,
         };
         let custom = frame.to_custom_frame().unwrap();
         assert_eq!(LinkedDeviceFrame::from_custom_frame(&custom), Some(frame));

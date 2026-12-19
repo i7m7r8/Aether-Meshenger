@@ -41,6 +41,18 @@
 //!   app obtained (or none) is attached, with its measured
 //!   accuracy; coordinates are never fabricated and never
 //!   logged by this module.
+//! - Location updates: while an alert is live the origin
+//!   may issue signed [`SosLocationUpdate`] frames (a fresh
+//!   fix, a monotonic sequence, the fix's own measurement
+//!   time) that mesh like the alert and replace the point
+//!   responders see. Only the origin key can move the
+//!   point; a replayed or out-of-order update never rolls
+//!   it back, an update that outruns its alert is held
+//!   pending and applied when the alert lands, and a
+//!   cancel kills updates with the alert. This is what
+//!   makes a moving sender (or a first fix that landed
+//!   after the alert left without one) reachable at their
+//!   current position instead of their send-time point.
 //! - Acknowledgements travel back to the origin over the
 //!   reverse mesh route (each relay remembers which peer it
 //!   first received the alert from and forwards acks back
@@ -68,6 +80,9 @@ pub const SOS_ALERT_FRAME_KIND: &str = "sos_alert";
 pub const SOS_CANCEL_FRAME_KIND: &str = "sos_cancel";
 /// Custom-frame kind for an SOS acknowledgement.
 pub const SOS_ACK_FRAME_KIND: &str = "sos_ack";
+/// Custom-frame kind for an origin-signed SOS location
+/// update (a fresher fix for a live alert).
+pub const SOS_LOCATION_UPDATE_FRAME_KIND: &str = "sos_location_update";
 
 /// Default mesh hop budget: origin → circle (hop 1) → their
 /// circles (hop 2) → one more ring (hop 3). The sender may
@@ -102,10 +117,31 @@ pub const SOS_MAX_NOTE_CHARS: usize = usize::MAX;
 /// ±0 m (a perfect position) or an absurd radius is rejected
 /// on receipt, not just never produced by an honest sender.
 pub const SOS_MAX_ACCURACY_METERS: u32 = 100_000;
+/// Shortest gap between two applied location updates for
+/// one alert, by the updates' signed issue times. The app
+/// sends at most one a minute; this bound only stops a
+/// compromised or buggy origin flooding the mesh with
+/// signed updates (safety rate-limit, not a feature cap —
+/// the next update after the gap applies normally, however
+/// large its sequence jump).
+pub const SOS_UPDATE_MIN_INTERVAL_MILLIS: u64 = 5_000;
+/// Most location updates held for alerts not seen yet.
+/// Anti-DoS bound on the pending map: a stranger can sign
+/// updates for random alert ids, so the map evicts the
+/// soonest-expiring entry past this size instead of
+/// growing without limit.
+pub const SOS_MAX_PENDING_LOCATION_UPDATES: usize = 1_024;
+/// How far before the alert's issue time an update's fix
+/// may have been measured: the first fix can be a
+/// last-known reading tens of seconds old when the alert
+/// leaves. Older than this is not a position for this
+/// emergency.
+const SOS_UPDATE_FIX_SLACK_MILLIS: u64 = 120_000;
 
 const ALERT_DOMAIN: &[u8] = b"aether sos alert v1";
 const CANCEL_DOMAIN: &[u8] = b"aether sos cancel v1";
 const ACK_DOMAIN: &[u8] = b"aether sos ack v1";
+const LOCATION_UPDATE_DOMAIN: &[u8] = b"aether sos location update v1";
 
 fn write_field(out: &mut Vec<u8>, field: &[u8]) {
     out.extend_from_slice(&u32::try_from(field.len()).unwrap_or(u32::MAX).to_be_bytes());
@@ -266,9 +302,7 @@ impl SosLocation {
             // Receiver-side mirror of `from_fix`: a signed but
             // crafted alert must not claim a perfect position
             // (±0 m) or a meaningless radius.
-            return Err(MessagingError::Invalid(
-                "sos accuracy implausible".into(),
-            ));
+            return Err(MessagingError::Invalid("sos accuracy implausible".into()));
         }
         Ok(())
     }
@@ -738,6 +772,262 @@ impl SosAck {
     }
 }
 
+/// Origin-signed location update for a live alert: "I have
+/// moved / a fix just landed — here is my current point".
+/// Meshes exactly like the alert (same hop budget rule:
+/// everything signed except `hops_remaining`), so a relay
+/// can pass it on or drop it but never move the point.
+///
+/// Ordering is by `sequence` alone (monotonic per alert,
+/// origin-assigned): mesh paths reorder freely, and the
+/// highest sequence a book has applied is the current
+/// point — a replayed older update is stale, never a
+/// rollback. `fix_millis` is when the platform measured
+/// the fix, signed, so the banner states the position's
+/// real age (a last-known fix can be tens of seconds old
+/// when the update leaves) instead of implying "now".
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SosLocationUpdate {
+    /// Alert this update moves.
+    pub alert_id: Uuid,
+    /// Origin peer id (must match the alert's origin).
+    pub origin_peer_id: String,
+    /// Monotonic per-alert sequence, starting at 1. The
+    /// alert's own attached location is sequence 0.
+    pub sequence: u64,
+    /// The fresh real position. Required: an update with
+    /// no fix is not sent (the previous point stands,
+    /// with its age stated).
+    pub location: SosLocation,
+    /// Unix millis the fix was measured.
+    pub fix_millis: u64,
+    /// Unix millis this update was issued.
+    pub issued_millis: u64,
+    /// The alert's expiry, signed: an update can never
+    /// extend the alert's life past what the alert claimed.
+    pub alert_expires_millis: u64,
+    /// Mesh hops still allowed (unsigned, relays decrement).
+    pub hops_remaining: u8,
+    /// Origin hybrid signing public key (hex).
+    pub origin_signing_public_hex: String,
+    /// Hybrid signature (hex). Empty never verifies.
+    pub signature_hex: String,
+}
+
+impl SosLocationUpdate {
+    /// Create and sign an update for `alert`.
+    #[must_use]
+    pub fn new_signed(
+        identity: &Identity,
+        alert: &SosAlert,
+        sequence: u64,
+        location: SosLocation,
+        fix_millis: u64,
+        now_millis: u64,
+        hops: u8,
+    ) -> Self {
+        let mut update = Self {
+            alert_id: alert.alert_id,
+            origin_peer_id: alert.origin_peer_id.clone(),
+            sequence,
+            location,
+            fix_millis,
+            issued_millis: now_millis,
+            alert_expires_millis: alert.expires_millis,
+            hops_remaining: hops,
+            origin_signing_public_hex: to_hex(&identity.signing_public().to_bytes()),
+            signature_hex: String::new(),
+        };
+        update.signature_hex = to_hex(&identity.sign(&update.signing_bytes()).to_bytes());
+        update
+    }
+
+    /// Canonical signed bytes (everything except hops and
+    /// the signature).
+    #[must_use]
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        write_field(&mut out, LOCATION_UPDATE_DOMAIN);
+        write_field(&mut out, self.alert_id.as_bytes());
+        write_str(&mut out, &self.origin_peer_id);
+        write_u64(&mut out, self.sequence);
+        write_field(&mut out, &self.location.lat_e7.to_be_bytes());
+        write_field(&mut out, &self.location.lon_e7.to_be_bytes());
+        write_field(&mut out, &self.location.accuracy_meters.to_be_bytes());
+        write_u64(&mut out, self.fix_millis);
+        write_u64(&mut out, self.issued_millis);
+        write_u64(&mut out, self.alert_expires_millis);
+        write_str(&mut out, &self.origin_signing_public_hex);
+        out
+    }
+
+    /// Shape + lifetime validation (not the signature, and
+    /// not the binding to a specific alert — that is
+    /// [`Self::verify_for`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a malformed origin, sequence 0,
+    /// an implausible accuracy, a fix measured after the
+    /// update was issued, a future-dated update, or one
+    /// whose alert has already expired.
+    pub fn validate(&self, now_millis: u64) -> Result<()> {
+        if !valid_peer_id(&self.origin_peer_id) {
+            return Err(MessagingError::Invalid(
+                "sos location update origin malformed".into(),
+            ));
+        }
+        if self.sequence == 0 {
+            return Err(MessagingError::Invalid(
+                "sos location update sequence must start at 1".into(),
+            ));
+        }
+        self.location.validate()?;
+        if self.fix_millis == 0
+            || self.fix_millis > self.issued_millis.saturating_add(MAX_FUTURE_SKEW_MILLIS)
+        {
+            return Err(MessagingError::Invalid(
+                "sos location update fix time implausible".into(),
+            ));
+        }
+        if self.issued_millis > now_millis.saturating_add(MAX_FUTURE_SKEW_MILLIS) {
+            return Err(MessagingError::Invalid(
+                "sos location update issued in the future".into(),
+            ));
+        }
+        if self.alert_expires_millis <= self.issued_millis
+            || self.alert_expires_millis - self.issued_millis > SOS_MAX_TTL_MILLIS
+        {
+            return Err(MessagingError::Invalid(
+                "sos location update lifetime implausible".into(),
+            ));
+        }
+        if now_millis >= self.alert_expires_millis {
+            return Err(MessagingError::Invalid(
+                "sos location update for an expired alert".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Verify signature + that this update belongs to
+    /// `alert`: same alert, same origin, same origin key
+    /// (only the origin can move the point), the alert's
+    /// own expiry, issued inside the alert's lifetime, and
+    /// a fix measured for this emergency (not a stale
+    /// reading from before it, beyond last-known slack).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unsigned/malformed/wrong-key or
+    /// an update that does not name this alert.
+    pub fn verify_for(&self, alert: &SosAlert) -> Result<()> {
+        if self.alert_id != alert.alert_id || self.origin_peer_id != alert.origin_peer_id {
+            return Err(MessagingError::Invalid(
+                "sos location update does not name this alert".into(),
+            ));
+        }
+        if self.origin_signing_public_hex != alert.origin_signing_public_hex {
+            return Err(MessagingError::Invalid(
+                "sos location update key is not the origin key".into(),
+            ));
+        }
+        if self.alert_expires_millis != alert.expires_millis {
+            return Err(MessagingError::Invalid(
+                "sos location update expiry is not the alert expiry".into(),
+            ));
+        }
+        if self.issued_millis < alert.issued_millis || self.issued_millis >= alert.expires_millis {
+            return Err(MessagingError::Invalid(
+                "sos location update issued outside the alert lifetime".into(),
+            ));
+        }
+        if self.fix_millis
+            < alert
+                .issued_millis
+                .saturating_sub(SOS_UPDATE_FIX_SLACK_MILLIS)
+        {
+            return Err(MessagingError::Invalid(
+                "sos location update fix predates the alert".into(),
+            ));
+        }
+        self.verify(None)
+    }
+
+    /// Verify the signature against the carried key alone
+    /// (update arrived before the alert), binding to the
+    /// known contact key when supplied.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unsigned/malformed/wrong-key.
+    pub fn verify(&self, known_origin_key: Option<&HybridVerifyingKey>) -> Result<()> {
+        if self.signature_hex.is_empty() || !valid_peer_id(&self.origin_peer_id) {
+            return Err(MessagingError::Invalid(
+                "sos location update unsigned/malformed".into(),
+            ));
+        }
+        let key_bytes = from_hex(&self.origin_signing_public_hex)
+            .ok_or_else(|| MessagingError::Invalid("sos location update key not hex".into()))?;
+        let carried = HybridVerifyingKey::from_bytes(&key_bytes).map_err(|e| {
+            MessagingError::Invalid(format!("sos location update key malformed: {e}"))
+        })?;
+        if let Some(known) = known_origin_key
+            && known.to_bytes() != carried.to_bytes()
+        {
+            return Err(MessagingError::Invalid(
+                "sos location update key does not match known contact".into(),
+            ));
+        }
+        let sig_bytes = from_hex(&self.signature_hex).ok_or_else(|| {
+            MessagingError::Invalid("sos location update signature not hex".into())
+        })?;
+        let signature = HybridSignature::from_bytes(&sig_bytes).map_err(|e| {
+            MessagingError::Invalid(format!("sos location update signature malformed: {e}"))
+        })?;
+        HybridSigningKeypair::verify(&carried, &self.signing_bytes(), &signature)
+            .map_err(|_| MessagingError::Invalid("sos location update verification failed".into()))
+    }
+
+    /// Relay copy with one hop spent.
+    #[must_use]
+    pub fn relay_copy(&self) -> Option<Self> {
+        if self.hops_remaining == 0 {
+            return None;
+        }
+        let mut copy = self.clone();
+        copy.hops_remaining -= 1;
+        Some(copy)
+    }
+
+    /// Encode as a ratchet custom frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when serialisation fails.
+    pub fn to_custom_frame(&self) -> Result<CustomFrame> {
+        Ok(CustomFrame {
+            kind: SOS_LOCATION_UPDATE_FRAME_KIND.to_string(),
+            payload_json: serde_json::to_string(self)
+                .map_err(|e| MessagingError::Invalid(e.to_string()))?,
+        })
+    }
+
+    /// Decode a custom frame; `Ok(None)` for other kinds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a malformed payload.
+    pub fn from_custom_frame(frame: &CustomFrame) -> Result<Option<Self>> {
+        if frame.kind != SOS_LOCATION_UPDATE_FRAME_KIND {
+            return Ok(None);
+        }
+        let parsed: Self = serde_json::from_str(&frame.payload_json)
+            .map_err(|e| MessagingError::Invalid(e.to_string()))?;
+        Ok(Some(parsed))
+    }
+}
+
 /// The user's trusted circle: contacts who receive my SOS
 /// first and whose SOS I relay onward. No size cap.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -832,6 +1122,79 @@ pub struct SosRecord {
     /// before the return route.
     #[serde(default)]
     pub received_from: Option<String>,
+    /// Newest applied location update's point, when the
+    /// origin has moved the alert since issuing it.
+    #[serde(default)]
+    pub latest_location: Option<SosLocation>,
+    /// Sequence of that update (0 = only the alert's own
+    /// attached location, if any).
+    #[serde(default)]
+    pub location_update_sequence: u64,
+    /// When that update's fix was measured (unix millis).
+    #[serde(default)]
+    pub location_update_fix_millis: u64,
+    /// When that update was issued (unix millis); the
+    /// rate-limit clock for the next one.
+    #[serde(default)]
+    pub location_update_issued_millis: u64,
+}
+
+impl SosRecord {
+    /// The point responders should go to, and when it was
+    /// measured: the newest location update when one has
+    /// applied, else the alert's attached location as of
+    /// the alert's issue time. `None` when the sender has
+    /// never attached a fix.
+    #[must_use]
+    pub fn current_location(&self) -> Option<(SosLocation, u64)> {
+        match self.latest_location {
+            Some(location) => Some((location, self.location_update_fix_millis)),
+            None => self
+                .alert
+                .location
+                .map(|location| (location, self.alert.issued_millis)),
+        }
+    }
+
+    /// Sequence the origin assigns its next update.
+    #[must_use]
+    pub fn next_location_sequence(&self) -> u64 {
+        self.location_update_sequence.saturating_add(1)
+    }
+
+    fn apply_location_update(&mut self, update: &SosLocationUpdate) {
+        self.latest_location = Some(update.location);
+        self.location_update_sequence = update.sequence;
+        self.location_update_fix_millis = update.fix_millis;
+        self.location_update_issued_millis = update.issued_millis;
+    }
+}
+
+/// What the book decided about an incoming location update.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SosUpdateDecision {
+    /// Newest point applied: repaint, relay onward.
+    Applied,
+    /// The alert has not arrived yet: held pending (and
+    /// worth relaying — another node may hold the alert).
+    /// Applied when the alert lands, if the keys match.
+    PendingStored,
+    /// Sequence at or below the applied/pending one: a
+    /// replay or an out-of-order older point. The current
+    /// point never rolls back.
+    Stale,
+    /// Inside [`SOS_UPDATE_MIN_INTERVAL_MILLIS`] of the
+    /// last applied update: dropped, not relayed. The
+    /// origin's next update applies normally.
+    RateLimited,
+    /// The alert is cancelled (or a cancel tombstone beat
+    /// the update here): the point does not resurrect.
+    Cancelled,
+    /// Signed by a key that is not the alert's origin key
+    /// (or a pending update for this alert already waits
+    /// under a different key — first key wins until the
+    /// alert itself settles which is the origin).
+    WrongOrigin,
 }
 
 /// What to do with an incoming ack.
@@ -857,6 +1220,12 @@ pub struct SosBook {
     /// alert_id → (origin key hex, cancel expiry millis):
     /// cancels that arrived before their alert.
     cancel_tombstones: BTreeMap<Uuid, (String, u64)>,
+    /// alert_id → newest location update that outran its
+    /// alert over the mesh. Applied on the alert's arrival
+    /// only when the signing key is the alert's origin key;
+    /// a mismatched entry is discarded then, never shown.
+    #[serde(default)]
+    pending_location_updates: BTreeMap<Uuid, SosLocationUpdate>,
 }
 
 impl SosBook {
@@ -900,20 +1269,33 @@ impl SosBook {
                 return SosDecision::FloodDropped;
             }
         }
-        self.records.insert(
-            alert.alert_id,
-            SosRecord {
-                alert,
-                received_millis: now_millis,
-                mine,
-                cancelled: false,
-                acked_by: BTreeMap::new(),
-                i_acked: false,
-                received_from: received_from
-                    .filter(|peer| *peer != alert.origin_peer_id)
-                    .map(ToString::to_string),
-            },
-        );
+        let mut record = SosRecord {
+            received_from: received_from
+                .filter(|peer| *peer != alert.origin_peer_id)
+                .map(ToString::to_string),
+            alert,
+            received_millis: now_millis,
+            mine,
+            cancelled: false,
+            acked_by: BTreeMap::new(),
+            i_acked: false,
+            latest_location: None,
+            location_update_sequence: 0,
+            location_update_fix_millis: 0,
+            location_update_issued_millis: 0,
+        };
+        // A location update may have outrun the alert over
+        // the mesh. Apply it only when it is bound to this
+        // alert (origin key, expiry, lifetime — the caller
+        // verified the signature); a mismatched pending
+        // entry was someone else signing for this alert id
+        // and is discarded, never shown.
+        if let Some(pending) = self.pending_location_updates.remove(&record.alert.alert_id)
+            && pending.verify_for(&record.alert).is_ok()
+        {
+            record.apply_location_update(&pending);
+        }
+        self.records.insert(record.alert.alert_id, record);
         SosDecision::New
     }
 
@@ -921,6 +1303,9 @@ impl SosBook {
     /// record was cancelled (UI should clear the banner).
     pub fn record_cancel(&mut self, cancel: &SosCancel, now_millis: u64) -> bool {
         self.prune(now_millis);
+        // A cancelled alert's point is dead with it: a
+        // pending update must not apply to a later copy.
+        self.pending_location_updates.remove(&cancel.alert_id);
         match self.records.get_mut(&cancel.alert_id) {
             Some(record)
                 if record.alert.origin_signing_public_hex == cancel.origin_signing_public_hex
@@ -943,6 +1328,88 @@ impl SosBook {
                 false
             }
         }
+    }
+
+    /// Record a verified location update. The caller has
+    /// run [`SosLocationUpdate::validate`] and
+    /// [`SosLocationUpdate::verify`] (and `verify_for` when
+    /// it holds the alert); the book enforces ordering,
+    /// the origin binding, cancellation and the update
+    /// rate bound, and holds the update pending when the
+    /// alert itself has not arrived yet.
+    pub fn record_location_update(
+        &mut self,
+        update: SosLocationUpdate,
+        now_millis: u64,
+    ) -> SosUpdateDecision {
+        self.prune(now_millis);
+        if let Some((key_hex, _)) = self.cancel_tombstones.get(&update.alert_id)
+            && *key_hex == update.origin_signing_public_hex
+        {
+            return SosUpdateDecision::Cancelled;
+        }
+        if let Some(record) = self.records.get_mut(&update.alert_id) {
+            if record.alert.origin_signing_public_hex != update.origin_signing_public_hex
+                || record.alert.origin_peer_id != update.origin_peer_id
+                || record.alert.expires_millis != update.alert_expires_millis
+            {
+                return SosUpdateDecision::WrongOrigin;
+            }
+            if record.cancelled {
+                return SosUpdateDecision::Cancelled;
+            }
+            if update.sequence <= record.location_update_sequence {
+                return SosUpdateDecision::Stale;
+            }
+            if record.location_update_issued_millis != 0
+                && update.issued_millis
+                    < record
+                        .location_update_issued_millis
+                        .saturating_add(SOS_UPDATE_MIN_INTERVAL_MILLIS)
+            {
+                return SosUpdateDecision::RateLimited;
+            }
+            record.apply_location_update(&update);
+            self.pending_location_updates.remove(&update.alert_id);
+            return SosUpdateDecision::Applied;
+        }
+        // Alert not seen yet: hold the newest update
+        // pending. First signing key wins for this alert
+        // id — the alert's arrival settles which key is
+        // the origin, and a mismatched entry is discarded
+        // then; until then a second key cannot displace
+        // the first, so pre-positioning cannot move a
+        // point the real origin already updated.
+        if let Some(pending) = self.pending_location_updates.get(&update.alert_id) {
+            if pending.origin_signing_public_hex != update.origin_signing_public_hex {
+                return SosUpdateDecision::WrongOrigin;
+            }
+            if update.sequence <= pending.sequence {
+                return SosUpdateDecision::Stale;
+            }
+            if update.issued_millis
+                < pending
+                    .issued_millis
+                    .saturating_add(SOS_UPDATE_MIN_INTERVAL_MILLIS)
+            {
+                return SosUpdateDecision::RateLimited;
+            }
+        }
+        self.pending_location_updates
+            .insert(update.alert_id, update);
+        // Anti-DoS bound: evict soonest-expiring entries.
+        while self.pending_location_updates.len() > SOS_MAX_PENDING_LOCATION_UPDATES {
+            let Some(victim) = self
+                .pending_location_updates
+                .iter()
+                .min_by_key(|(_, pending)| pending.alert_expires_millis)
+                .map(|(id, _)| *id)
+            else {
+                break;
+            };
+            self.pending_location_updates.remove(&victim);
+        }
+        SosUpdateDecision::PendingStored
     }
 
     /// Record a verified ack; returns true when it is new.
@@ -1027,6 +1494,8 @@ impl SosBook {
             .retain(|_, r| now_millis < r.alert.expires_millis);
         self.cancel_tombstones
             .retain(|_, (_, expiry)| now_millis < *expiry);
+        self.pending_location_updates
+            .retain(|_, pending| now_millis < pending.alert_expires_millis);
     }
 }
 
@@ -1110,8 +1579,7 @@ mod tests {
                 lon_e7: 904_125_000,
                 accuracy_meters: bad_accuracy,
             });
-            crafted.signature_hex =
-                to_hex(&identity.sign(&crafted.signing_bytes()).to_bytes());
+            crafted.signature_hex = to_hex(&identity.sign(&crafted.signing_bytes()).to_bytes());
             crafted.verify(None).unwrap();
             assert!(crafted.validate(now).is_err(), "accuracy {bad_accuracy}");
         }
@@ -1295,5 +1763,265 @@ mod tests {
             relay.ack_route(&ack, "peer-parent", "peer-relay"),
             SosAckRoute::Forward("peer-origin".into())
         );
+    }
+    fn update(
+        identity: &Identity,
+        alert: &SosAlert,
+        sequence: u64,
+        lat: f64,
+        issued: u64,
+    ) -> SosLocationUpdate {
+        SosLocationUpdate::new_signed(
+            identity,
+            alert,
+            sequence,
+            SosLocation::from_fix(lat, 90.4125, 9.0).unwrap(),
+            issued - 2_000,
+            issued,
+            SOS_DEFAULT_HOPS,
+        )
+    }
+
+    #[test]
+    fn location_update_moves_point_and_replay_never_rolls_back() {
+        let identity = Identity::generate();
+        let now = 1_800_000_000_000;
+        let signed = alert(&identity, now);
+        let mut book = SosBook::default();
+        assert_eq!(
+            book.record_alert(signed.clone(), false, now),
+            SosDecision::New
+        );
+        // Alert's own point first, measured at issue time.
+        let (loc, fix) = book
+            .get(signed.alert_id)
+            .unwrap()
+            .current_location()
+            .unwrap();
+        assert_eq!(fix, now);
+        assert!((loc.lat() - 23.8103).abs() < 0.000_01);
+
+        let first = update(&identity, &signed, 1, 23.8200, now + 60_000);
+        first.validate(now + 60_000).unwrap();
+        first.verify_for(&signed).unwrap();
+        // Relay decrementing hops keeps the signature valid.
+        first.relay_copy().unwrap().verify_for(&signed).unwrap();
+        assert_eq!(
+            book.record_location_update(first.clone(), now + 60_000),
+            SosUpdateDecision::Applied
+        );
+        let record = book.get(signed.alert_id).unwrap();
+        let (loc, fix) = record.current_location().unwrap();
+        assert!((loc.lat() - 23.8200).abs() < 0.000_01);
+        assert_eq!(fix, now + 58_000);
+        assert_eq!(record.next_location_sequence(), 2);
+
+        // Replay of the same update, and an older sequence
+        // arriving late over a slow mesh path: stale, the
+        // point does not roll back.
+        assert_eq!(
+            book.record_location_update(first, now + 61_000),
+            SosUpdateDecision::Stale
+        );
+        let newer = update(&identity, &signed, 3, 23.8300, now + 180_000);
+        assert_eq!(
+            book.record_location_update(newer, now + 180_000),
+            SosUpdateDecision::Applied
+        );
+        let older = update(&identity, &signed, 2, 23.8150, now + 120_000);
+        assert_eq!(
+            book.record_location_update(older, now + 181_000),
+            SosUpdateDecision::Stale
+        );
+        let (loc, _) = book
+            .get(signed.alert_id)
+            .unwrap()
+            .current_location()
+            .unwrap();
+        assert!((loc.lat() - 23.8300).abs() < 0.000_01);
+
+        // Tampering with the point breaks the signature; a
+        // relay cannot move it.
+        let mut tampered = update(&identity, &signed, 4, 23.8400, now + 240_000);
+        tampered.location.lat_e7 += 10_000_000;
+        assert!(tampered.verify_for(&signed).is_err());
+
+        // Another identity signing an update for this alert
+        // fails the origin binding even with a higher
+        // sequence, in verify_for and in the book.
+        let impostor = Identity::generate();
+        let forged = update(&impostor, &signed, 99, 24.0000, now + 240_000);
+        forged.verify(None).unwrap(); // continuity only…
+        assert!(forged.verify_for(&signed).is_err()); // …not the origin
+        assert_eq!(
+            book.record_location_update(forged, now + 240_000),
+            SosUpdateDecision::WrongOrigin
+        );
+        let (loc, _) = book
+            .get(signed.alert_id)
+            .unwrap()
+            .current_location()
+            .unwrap();
+        assert!((loc.lat() - 23.8300).abs() < 0.000_01);
+    }
+
+    #[test]
+    fn location_update_rate_bound_and_cancel_kills_it() {
+        let identity = Identity::generate();
+        let now = 1_800_000_000_000;
+        let signed = alert(&identity, now);
+        let mut book = SosBook::default();
+        book.record_alert(signed.clone(), false, now);
+        let first = update(&identity, &signed, 1, 23.8200, now + 60_000);
+        assert_eq!(
+            book.record_location_update(first, now + 60_000),
+            SosUpdateDecision::Applied
+        );
+        // A burst inside the minimum interval is dropped…
+        let burst = update(&identity, &signed, 2, 23.8210, now + 61_000);
+        assert_eq!(
+            book.record_location_update(burst, now + 61_000),
+            SosUpdateDecision::RateLimited
+        );
+        // …and the next update after the gap applies, with
+        // its sequence jump intact.
+        let later = update(&identity, &signed, 3, 23.8220, now + 66_000);
+        assert_eq!(
+            book.record_location_update(later, now + 66_000),
+            SosUpdateDecision::Applied
+        );
+
+        // Cancel kills the point with the alert: a later
+        // update does not resurrect either.
+        let cancel = SosCancel::new_signed(&identity, &signed, now + 70_000, 3);
+        assert!(book.record_cancel(&cancel, now + 70_000));
+        let after = update(&identity, &signed, 4, 23.8230, now + 120_000);
+        assert_eq!(
+            book.record_location_update(after, now + 120_000),
+            SosUpdateDecision::Cancelled
+        );
+        assert!(book.live(now + 120_000).is_empty());
+    }
+
+    #[test]
+    fn location_update_outrunning_alert_applies_on_arrival() {
+        let identity = Identity::generate();
+        let now = 1_800_000_000_000;
+        let signed = alert(&identity, now);
+        let mut book = SosBook::default();
+        // Update first (direct path), alert later (relay).
+        let early = update(&identity, &signed, 1, 23.8200, now + 60_000);
+        early.verify(None).unwrap();
+        assert_eq!(
+            book.record_location_update(early, now + 60_000),
+            SosUpdateDecision::PendingStored
+        );
+        assert_eq!(
+            book.record_alert(signed.clone(), false, now + 61_000),
+            SosDecision::New
+        );
+        let (loc, fix) = book
+            .get(signed.alert_id)
+            .unwrap()
+            .current_location()
+            .unwrap();
+        assert!((loc.lat() - 23.8200).abs() < 0.000_01);
+        assert_eq!(fix, now + 58_000);
+
+        // A stranger pre-positioning an update for a real
+        // alert id: held pending under their key, discarded
+        // when the alert lands — the alert's own point (or
+        // the real origin's later update) is what shows.
+        let impostor = Identity::generate();
+        let signed2 = alert(&identity, now);
+        let mut book2 = SosBook::default();
+        let forged = update(&impostor, &signed2, 50, 24.5000, now + 60_000);
+        assert_eq!(
+            book2.record_location_update(forged, now + 60_000),
+            SosUpdateDecision::PendingStored
+        );
+        // The real origin's update cannot displace the
+        // pending first key until the alert settles it…
+        let real = update(&identity, &signed2, 1, 23.8200, now + 61_000);
+        assert_eq!(
+            book2.record_location_update(real.clone(), now + 61_000),
+            SosUpdateDecision::WrongOrigin
+        );
+        assert_eq!(
+            book2.record_alert(signed2.clone(), false, now + 62_000),
+            SosDecision::New
+        );
+        let (loc, _) = book2
+            .get(signed2.alert_id)
+            .unwrap()
+            .current_location()
+            .unwrap();
+        assert!((loc.lat() - 23.8103).abs() < 0.000_01, "forged point shown");
+        // …after which the real update applies normally.
+        assert_eq!(
+            book2.record_location_update(real, now + 63_000),
+            SosUpdateDecision::Applied
+        );
+
+        // Cancel tombstone first: the update is dead on
+        // arrival, and the alert stays dead too.
+        let signed3 = alert(&identity, now);
+        let cancel3 = SosCancel::new_signed(&identity, &signed3, now + 1_000, 3);
+        let mut book3 = SosBook::default();
+        assert!(!book3.record_cancel(&cancel3, now + 2_000));
+        let dead = update(&identity, &signed3, 1, 23.8200, now + 60_000);
+        assert_eq!(
+            book3.record_location_update(dead, now + 60_000),
+            SosUpdateDecision::Cancelled
+        );
+    }
+
+    #[test]
+    fn location_update_validation_and_frame_round_trip() {
+        let identity = Identity::generate();
+        let now = 1_800_000_000_000;
+        let signed = alert(&identity, now);
+        let good = update(&identity, &signed, 1, 23.8200, now + 60_000);
+        let frame = good.to_custom_frame().unwrap();
+        assert_eq!(frame.kind, SOS_LOCATION_UPDATE_FRAME_KIND);
+        let parsed = SosLocationUpdate::from_custom_frame(&frame)
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed, good);
+        let other = CustomFrame {
+            kind: SOS_ALERT_FRAME_KIND.into(),
+            payload_json: "{}".into(),
+        };
+        assert!(
+            SosLocationUpdate::from_custom_frame(&other)
+                .unwrap()
+                .is_none()
+        );
+
+        // Sequence 0, implausible accuracy, fix after issue,
+        // expired alert: all rejected on receipt even when
+        // genuinely signed.
+        let mut zero_seq = update(&identity, &signed, 0, 23.8200, now + 60_000);
+        zero_seq.signature_hex = to_hex(&identity.sign(&zero_seq.signing_bytes()).to_bytes());
+        assert!(zero_seq.validate(now + 60_000).is_err());
+        let mut bad_accuracy = good.clone();
+        bad_accuracy.location.accuracy_meters = 0;
+        bad_accuracy.signature_hex =
+            to_hex(&identity.sign(&bad_accuracy.signing_bytes()).to_bytes());
+        bad_accuracy.verify_for(&signed).unwrap();
+        assert!(bad_accuracy.validate(now + 60_000).is_err());
+        assert!(good.validate(signed.expires_millis).is_err());
+
+        // An update claiming a longer life than the alert,
+        // or a fix from before the emergency, fails the
+        // alert binding.
+        let mut extended = good.clone();
+        extended.alert_expires_millis += 3_600_000;
+        extended.signature_hex = to_hex(&identity.sign(&extended.signing_bytes()).to_bytes());
+        assert!(extended.verify_for(&signed).is_err());
+        let mut stale_fix = good.clone();
+        stale_fix.fix_millis = now - SOS_UPDATE_FIX_SLACK_MILLIS - 1;
+        stale_fix.signature_hex = to_hex(&identity.sign(&stale_fix.signing_bytes()).to_bytes());
+        assert!(stale_fix.verify_for(&signed).is_err());
     }
 }

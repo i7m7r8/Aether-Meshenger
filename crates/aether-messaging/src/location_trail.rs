@@ -184,6 +184,10 @@ impl SharePrecision {
             // can name a floor or a hillside house even when
             // the horizontal position is a neighbourhood.
             elevation_m: None,
+            // The measurement time survives snapping: the
+            // share itself is live, so its age is not a
+            // location leak beyond what sending it states.
+            fix_millis: fix.fix_millis,
         }
     }
 }

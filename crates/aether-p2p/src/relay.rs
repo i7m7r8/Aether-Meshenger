@@ -1072,8 +1072,8 @@ impl RelayPayloadKind {
 #[derive(Clone)]
 pub struct RelaySessionKeys {
     session_id: RelaySessionId,
-    initiator_to_responder: [u8; 32],
-    responder_to_initiator: [u8; 32],
+    initiator_to_responder: Zeroizing<[u8; 32]>,
+    responder_to_initiator: Zeroizing<[u8; 32]>,
 }
 
 impl RelaySessionKeys {
@@ -1090,11 +1090,7 @@ impl RelaySessionKeys {
         let mut salt = Vec::with_capacity(64);
         salt.extend_from_slice(initiator.as_bytes());
         salt.extend_from_slice(responder.as_bytes());
-        let id_key = Zeroizing::new(aether_crypto::derive_key(
-            shared_secret,
-            &salt,
-            b"aether relay session id v1",
-        ));
+        let id_key = aether_crypto::derive_key(shared_secret, &salt, b"aether relay session id v1");
         let mut session_id = [0u8; 16];
         session_id.copy_from_slice(&id_key[..16]);
         Self {

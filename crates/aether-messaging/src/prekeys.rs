@@ -461,9 +461,9 @@ impl PrekeyEncapsulation {
 fn combine_secrets(
     owner_fingerprint: &str,
     encapsulation: &PrekeyEncapsulation,
-    signed_secret: &[u8; 32],
-    one_time_secret: Option<&[u8; 32]>,
-) -> [u8; 32] {
+    signed_secret: &Zeroizing<[u8; 32]>,
+    one_time_secret: Option<&Zeroizing<[u8; 32]>>,
+) -> Zeroizing<[u8; 32]> {
     let mut ikm = Zeroizing::new(signed_secret.to_vec());
     if let Some(secret) = one_time_secret {
         ikm.extend_from_slice(secret);
@@ -502,10 +502,10 @@ pub fn encapsulate_to_bundle(
     bundle: &PrekeyBundle,
     now_millis: u64,
     expected_fingerprint: Option<&str>,
-) -> Result<([u8; 32], PrekeyEncapsulation)> {
+) -> Result<(Zeroizing<[u8; 32]>, PrekeyEncapsulation)> {
     bundle.verify(now_millis, expected_fingerprint)?;
     let signed_public = HybridKemPublicKey::from_bytes(&bundle.signed_prekey.kem_public)?;
-    let (mut signed_secret, signed_ciphertext) = Identity::encapsulate_to(&signed_public)?;
+    let (signed_secret, signed_ciphertext) = Identity::encapsulate_to(&signed_public)?;
     let (one_time_prekey_id, one_time_ciphertext, one_time_secret) =
         match bundle.one_time_prekeys.first() {
             Some(prekey) => {
@@ -527,10 +527,6 @@ pub fn encapsulate_to_bundle(
         &signed_secret,
         one_time_secret.as_ref(),
     );
-    signed_secret.zeroize();
-    if let Some(mut secret) = one_time_secret {
-        secret.zeroize();
-    }
     Ok((root, encapsulation))
 }
 
@@ -811,12 +807,12 @@ impl PrekeyStore {
         encapsulation: &PrekeyEncapsulation,
         now_millis: u64,
         require_one_time: bool,
-    ) -> Result<[u8; 32]> {
+    ) -> Result<Zeroizing<[u8; 32]>> {
         if require_one_time && !encapsulation.used_one_time_prekey() {
             return Err(PrekeyError::OneTimePrekeyRequired);
         }
         let signed_keypair = self.signed_keypair(encapsulation.signed_prekey_id, now_millis)?;
-        let mut signed_secret = signed_keypair.decapsulate(&encapsulation.signed_ciphertext)?;
+        let signed_secret = signed_keypair.decapsulate(&encapsulation.signed_ciphertext)?;
         let one_time_secret = match (
             encapsulation.one_time_prekey_id,
             &encapsulation.one_time_ciphertext,
@@ -842,10 +838,6 @@ impl PrekeyStore {
             &signed_secret,
             one_time_secret.as_ref(),
         );
-        signed_secret.zeroize();
-        if let Some(mut secret) = one_time_secret {
-            secret.zeroize();
-        }
         Ok(root)
     }
 
@@ -865,8 +857,8 @@ impl PrekeyStore {
     /// Serialise the store, **including secret keys**, for encrypted
     /// at-rest storage. Never transmit these bytes.
     #[must_use]
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::new();
+    pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
+        let mut out = Zeroizing::new(Vec::new());
         out.extend_from_slice(STORE_MAGIC);
         write_field(&mut out, self.owner_fingerprint.as_bytes());
         write_stored_signed(&mut out, &self.signed);
@@ -885,7 +877,7 @@ impl PrekeyStore {
         for (id, keypair) in &self.one_time {
             out.extend_from_slice(&id.to_be_bytes());
             write_field(&mut out, &keypair.mlkem_secret_bytes());
-            out.extend_from_slice(&keypair.x25519_secret_bytes());
+            out.extend_from_slice(&*keypair.x25519_secret_bytes());
             let allocated = self.allocated_at.get(id).copied().unwrap_or(0);
             out.extend_from_slice(&allocated.to_be_bytes());
         }
@@ -925,7 +917,10 @@ impl PrekeyStore {
             }
             one_time.insert(
                 id,
-                HybridKemKeypair::from_secret_bytes(mlkem_secret, x25519_secret)?,
+                HybridKemKeypair::from_secret_bytes(
+                    Zeroizing::new(mlkem_secret),
+                    Zeroizing::new(x25519_secret),
+                )?,
             );
             if allocated != 0 {
                 allocated_at.insert(id, allocated);
@@ -945,7 +940,7 @@ impl PrekeyStore {
 fn write_stored_signed(out: &mut Vec<u8>, stored: &StoredSignedPrekey) {
     out.extend_from_slice(&stored.id.to_be_bytes());
     write_field(out, &stored.keypair.mlkem_secret_bytes());
-    out.extend_from_slice(&stored.keypair.x25519_secret_bytes());
+    out.extend_from_slice(&*stored.keypair.x25519_secret_bytes());
     out.extend_from_slice(&stored.created_at_millis.to_be_bytes());
     out.extend_from_slice(&stored.expires_at_millis.to_be_bytes());
     out.extend_from_slice(&stored.retained_until_millis.to_be_bytes());
@@ -960,7 +955,10 @@ fn read_stored_signed(reader: &mut Reader<'_>) -> Result<StoredSignedPrekey> {
     let x25519_secret = reader.array::<32>()?;
     Ok(StoredSignedPrekey {
         id,
-        keypair: HybridKemKeypair::from_secret_bytes(mlkem_secret, x25519_secret)?,
+        keypair: HybridKemKeypair::from_secret_bytes(
+            Zeroizing::new(mlkem_secret),
+            Zeroizing::new(x25519_secret),
+        )?,
         created_at_millis: reader.u64()?,
         expires_at_millis: reader.u64()?,
         retained_until_millis: reader.u64()?,

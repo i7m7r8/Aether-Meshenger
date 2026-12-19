@@ -57,6 +57,7 @@ use std::collections::HashSet;
 use aether_crypto::aead::{decrypt, derive_key, encrypt};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::{MessagingError, Result};
 
@@ -158,7 +159,7 @@ pub fn media_frame_aad(
 /// conversation id (see the module docs). Different conversations
 /// derive different media keys from the same root.
 #[must_use]
-pub fn derive_media_key(root_key: &[u8; 32], conversation_id: Uuid) -> [u8; 32] {
+pub fn derive_media_key(root_key: &[u8; 32], conversation_id: Uuid) -> Zeroizing<[u8; 32]> {
     let mut info = MEDIA_KEY_INFO_PREFIX.to_vec();
     info.extend_from_slice(conversation_id.as_bytes());
     derive_key(root_key, conversation_id.as_bytes(), &info)
@@ -169,7 +170,7 @@ pub fn derive_media_key(root_key: &[u8; 32], conversation_id: Uuid) -> [u8; 32] 
 /// [`derive_media_key`] with the group key as the root, so a
 /// group-key rotation rekeys media as well.
 #[must_use]
-pub fn derive_group_media_key(group_key: &[u8; 32], conversation_id: Uuid) -> [u8; 32] {
+pub fn derive_group_media_key(group_key: &[u8; 32], conversation_id: Uuid) -> Zeroizing<[u8; 32]> {
     derive_media_key(group_key, conversation_id)
 }
 

@@ -1063,7 +1063,7 @@ mod tests {
             Uuid::now_v7()
         ));
         let _ = std::fs::remove_file(&path);
-        let store = Store::open(&path, [77u8; 32]).unwrap();
+        let store = Store::open(&path, zeroize::Zeroizing::new([77u8; 32])).unwrap();
         let conv = Uuid::now_v7();
         // Send a message: it lands in the store as "sent".
         let message = Message::text(conv, "peer-a".into(), "hello receipt world".into());

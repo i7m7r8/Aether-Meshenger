@@ -169,6 +169,13 @@ pub struct LocationFix {
     /// is unknown — never rendered as 0 m. Manual fixes
     /// never carry one.
     pub elevation_m: Option<f64>,
+    /// When the platform measured this fix (unix millis,
+    /// Android `Location.getTime`), when it reported one.
+    /// `None` is unknown — a last-known fix can be tens of
+    /// seconds old, and consumers that state a position's
+    /// age (SOS updates) must not invent freshness.
+    /// Manual fixes never carry one.
+    pub fix_millis: Option<u64>,
 }
 
 impl LocationFix {
@@ -194,6 +201,7 @@ impl LocationFix {
             accuracy_meters,
             source: LocationSource::Gps,
             elevation_m: None,
+            fix_millis: None,
         })
     }
 
@@ -218,6 +226,7 @@ impl LocationFix {
             accuracy_meters,
             source: LocationSource::Network,
             elevation_m: None,
+            fix_millis: None,
         })
     }
 
@@ -237,6 +246,7 @@ impl LocationFix {
             accuracy_meters: MAX_LOCATION_ACCURACY_METERS,
             source: LocationSource::Manual,
             elevation_m: None,
+            fix_millis: None,
         })
     }
 
@@ -251,6 +261,19 @@ impl LocationFix {
             (LocationSource::Manual, _) => None,
             (_, Some(elevation)) if valid_elevation_m(elevation) => Some(elevation),
             _ => None,
+        };
+        self
+    }
+
+    /// Attach the platform's measurement time (unix millis)
+    /// to a real fix. Zero (no reading) and any time on a
+    /// manual fix (pasted coordinates were measured at no
+    /// time) drop to `None` — unknown, never "now".
+    #[must_use]
+    pub fn with_fix_millis(mut self, fix_millis: Option<u64>) -> Self {
+        self.fix_millis = match (self.source, fix_millis) {
+            (LocationSource::Manual, _) | (_, None | Some(0)) => None,
+            (_, Some(millis)) => Some(millis),
         };
         self
     }
@@ -385,7 +408,7 @@ impl LiveLocationShare {
     /// Returns an error for an invalid position (see
     /// [`Self::validate_position`]) or a duration that is not one
     /// of [`LIVE_LOCATION_DURATIONS_SECS`].
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn start_share(
         conversation_id: Uuid,
         peer_id: String,
@@ -426,7 +449,7 @@ impl LiveLocationShare {
     /// Returns an error for an invalid position, a
     /// source/accuracy mismatch, or a duration that is not one
     /// of [`LIVE_LOCATION_DURATIONS_SECS`].
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn start_share_with_source(
         conversation_id: Uuid,
         peer_id: String,
@@ -1268,6 +1291,7 @@ mod tests {
             accuracy_meters: 5.0,
             source: LocationSource::Manual,
             elevation_m: None,
+            fix_millis: None,
         };
         assert!(tracker.update_from_fix(id, bad, now + 2000).is_err());
         assert_eq!(tracker.get(id).unwrap().accuracy_meters, 8.0);

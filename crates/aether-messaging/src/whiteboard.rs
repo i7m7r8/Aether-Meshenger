@@ -36,6 +36,16 @@
 //!   commutative, so chunks may arrive in any order, be
 //!   duplicated, or interleave with live ops.
 //!
+//! - An inserted image is a first-class item too: its
+//!   bytes (metadata-stripped by the inserting app) travel
+//!   in numbered base64 pieces with a BLAKE3 digest of the
+//!   whole file, so pieces apply idempotently in any order
+//!   and the image renders only once every piece is present
+//!   and the digest verifies — a partial or corrupted image
+//!   is a labelled placeholder, never a broken picture.
+//!   Image size and count are unlimited (more pieces, more
+//!   snapshot chunks); only the piece frame is bounded.
+//!
 //! Coordinates are normalised to `0..=10000` on both axes,
 //! so the same board renders identically on a 360px phone
 //! and a desktop window. Width is in the same normalised
@@ -79,6 +89,14 @@ pub const SNAPSHOT_SHAPES_PER_CHUNK: usize = 256;
 pub const TEXT_CHARS_PER_PIECE: usize = 1024;
 /// Text characters carried by one snapshot chunk frame.
 pub const SNAPSHOT_TEXT_CHARS_PER_CHUNK: usize = 4096;
+/// Raw image bytes carried by one piece frame (32 KiB of
+/// base64 on the wire). A transport chunk size, not a
+/// feature limit: an image of any size is more pieces.
+pub const IMAGE_BYTES_PER_PIECE: usize = 24_576;
+/// Base64 image characters carried by one snapshot chunk
+/// frame (one full piece). A transport chunk size, not a
+/// feature limit: a board of any size is more chunks.
+pub const SNAPSHOT_IMAGE_CHARS_PER_CHUNK: usize = 32_768;
 /// Smallest/largest text size, normalised units (100 = 1%
 /// of board width). The top is the board itself — a
 /// physical bound, not a feature cap.
@@ -655,6 +673,369 @@ pub fn resized_shape_geometry(
     (new_start, new_end)
 }
 
+/// Raster formats an inserted board image may use: the
+/// formats every member can decode on-device and the
+/// metadata stripper can clean losslessly. Anything else
+/// (HEIC, TIFF, SVG-as-image, ...) is refused at insert
+/// with a localised reason, never silently transcoded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CanvasImageFormat {
+    /// PNG.
+    #[default]
+    Png,
+    /// JPEG.
+    Jpeg,
+    /// GIF (first frame renders; bytes kept whole).
+    Gif,
+    /// WebP (first frame renders; bytes kept whole).
+    WebP,
+}
+
+impl CanvasImageFormat {
+    /// MIME type, for export data URIs and decoders.
+    #[must_use]
+    pub fn mime(self) -> &'static str {
+        match self {
+            Self::Png => "image/png",
+            Self::Jpeg => "image/jpeg",
+            Self::Gif => "image/gif",
+            Self::WebP => "image/webp",
+        }
+    }
+
+    /// Whether `bytes` start with this format's magic.
+    /// Checked on piece 0 whenever it lands, so a forged
+    /// format claim never reaches a decoder as that format.
+    #[must_use]
+    pub fn magic_ok(self, bytes: &[u8]) -> bool {
+        match self {
+            Self::Png => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+            Self::Jpeg => bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+            Self::Gif => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+            Self::WebP => bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+        }
+    }
+
+    /// Detect the format from magic bytes, if supported.
+    #[must_use]
+    pub fn detect(bytes: &[u8]) -> Option<Self> {
+        [Self::Png, Self::Jpeg, Self::Gif, Self::WebP]
+            .into_iter()
+            .find(|format| format.magic_ok(bytes))
+    }
+}
+
+/// A move/resize that arrived before its image's pieces.
+/// Held on the board and applied when the image lands
+/// (author must match), so transform-before-image
+/// delivery converges instead of dropping the move.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanvasImageTransform {
+    /// Author peer id (must equal the image author).
+    pub author: String,
+    /// New top-left corner, normalised coordinates.
+    pub start: CanvasPoint,
+    /// New bottom-right corner, normalised coordinates.
+    pub end: CanvasPoint,
+    /// Unix millis the transform was made (LWW key).
+    pub transform_millis: u64,
+}
+
+impl CanvasImageTransform {
+    /// Deterministic ordering key: newest wins; equal
+    /// millis break by (start, end) so concurrent
+    /// transforms converge in any delivery order.
+    fn key(&self) -> (u64, CanvasPoint, CanvasPoint) {
+        (self.transform_millis, self.start, self.end)
+    }
+}
+
+/// One inserted image on a board: a first-class item
+/// beside strokes, texts and shapes (same author / epoch
+/// / tombstone / clear / snapshot rules), rendered as the
+/// backdrop layer under the drawing. Bytes arrive in
+/// numbered base64 pieces; the image is complete only
+/// when every piece is present and the BLAKE3 digest of
+/// the assembled bytes matches — until then members show
+/// a placeholder with progress, never a partial picture.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanvasImage {
+    /// Image id (random, chosen by the author).
+    pub id: Uuid,
+    /// Author peer id. Only the author may erase it.
+    pub author: String,
+    /// Epoch the image was inserted in.
+    pub epoch: u64,
+    /// Raster format of the bytes.
+    pub format: CanvasImageFormat,
+    /// Top-left corner, normalised coordinates.
+    pub start: CanvasPoint,
+    /// Bottom-right corner, normalised coordinates.
+    pub end: CanvasPoint,
+    /// Total pieces the whole file splits into.
+    pub total_pieces: u32,
+    /// Total raw byte length of the whole file.
+    pub total_len: u64,
+    /// BLAKE3 digest of the whole file, lowercase hex.
+    pub blake3: String,
+    /// Base64 pieces by piece index.
+    #[serde(deserialize_with = "de_u32_map")]
+    pub pieces: BTreeMap<u32, String>,
+    /// Unix millis the image was inserted (render order).
+    pub started_millis: u64,
+    /// Unix millis of the newest applied move/resize
+    /// (0 = never moved). Last-writer-wins key with a
+    /// deterministic (start, end) tie-break.
+    #[serde(default)]
+    pub transform_millis: u64,
+    /// Every piece present and digest + magic verified.
+    /// Recomputed locally whenever pieces merge — a
+    /// sender's claimed flag is never trusted.
+    #[serde(default)]
+    pub verified: bool,
+}
+
+impl CanvasImage {
+    /// Whether the whole verified file is present.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.verified
+    }
+
+    /// Raw bytes received so far (sum of piece lengths),
+    /// for placeholder progress. Exact: piece lengths are
+    /// validated against the declared total on apply.
+    #[must_use]
+    pub fn received_len(&self) -> u64 {
+        self.pieces
+            .values()
+            .map(|piece| u64::try_from(base64_decoded_len(piece)).unwrap_or(0))
+            .sum()
+    }
+
+    /// The assembled file bytes, only when complete and
+    /// verified. `None` for a partial/corrupt image —
+    /// callers render a placeholder instead.
+    #[must_use]
+    pub fn bytes(&self) -> Option<Vec<u8>> {
+        if !self.verified {
+            return None;
+        }
+        let mut out = Vec::with_capacity(usize::try_from(self.total_len).ok()?);
+        for index in 0..self.total_pieces {
+            out.extend(canvas_base64_decode(self.pieces.get(&index)?)?);
+        }
+        (u64::try_from(out.len()).ok()? == self.total_len).then_some(out)
+    }
+
+    /// Recompute `verified` from the pieces present:
+    /// all pieces, exact total length, magic matches the
+    /// claimed format, BLAKE3 digest matches.
+    fn refresh_verified(&mut self) {
+        self.verified = false;
+        if u32::try_from(self.pieces.len()).ok() != Some(self.total_pieces)
+            || self.total_pieces == 0
+        {
+            return;
+        }
+        let Some(bytes) = self.assemble_unchecked() else {
+            return;
+        };
+        self.verified = u64::try_from(bytes.len()).ok() == Some(self.total_len)
+            && self.format.magic_ok(&bytes)
+            && blake3::hash(&bytes).to_hex().as_str() == self.blake3;
+    }
+
+    fn assemble_unchecked(&self) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        for index in 0..self.total_pieces {
+            out.extend(canvas_base64_decode(self.pieces.get(&index)?)?);
+        }
+        Some(out)
+    }
+}
+
+/// Whether image placement geometry is well-formed:
+/// corners on the board and a non-degenerate box.
+#[must_use]
+pub fn canvas_image_geometry_ok(start: CanvasPoint, end: CanvasPoint) -> bool {
+    [start, end]
+        .iter()
+        .all(|[x, y]| (0..=CANVAS_COORD_MAX).contains(x) && (0..=CANVAS_COORD_MAX).contains(y))
+        && start[0] != end[0]
+        && start[1] != end[1]
+}
+
+/// Whether declared image metadata is self-consistent:
+/// geometry on the board, piece count/length agreeing
+/// with the piece size, and a 64-hex-digit digest. This
+/// bounds nothing about image size — any total is fine
+/// as long as the arithmetic agrees, so a forged header
+/// cannot make receivers expect (or allocate) nonsense.
+#[must_use]
+pub fn canvas_image_metadata_ok(
+    start: CanvasPoint,
+    end: CanvasPoint,
+    total_pieces: u32,
+    total_len: u64,
+    blake3_hex: &str,
+) -> bool {
+    if !canvas_image_geometry_ok(start, end) || total_pieces == 0 || total_len == 0 {
+        return false;
+    }
+    let piece = u64::try_from(IMAGE_BYTES_PER_PIECE).unwrap_or(u64::MAX);
+    let pieces = u64::from(total_pieces);
+    // (pieces-1)*piece < total_len <= pieces*piece
+    if total_len <= (pieces - 1) * piece || total_len > pieces * piece {
+        return false;
+    }
+    blake3_hex.len() == 64 && blake3_hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Expected raw length of piece `index` of an image.
+fn image_piece_len(total_pieces: u32, total_len: u64, index: u32) -> Option<usize> {
+    if index >= total_pieces {
+        return None;
+    }
+    let piece = u64::try_from(IMAGE_BYTES_PER_PIECE).ok()?;
+    let remaining = total_len.checked_sub(u64::from(index) * piece)?;
+    usize::try_from(remaining.min(piece)).ok()
+}
+
+/// Whether one image piece is well-formed: strict
+/// base64, exact expected length, and (piece 0) magic
+/// matching the claimed format.
+fn canvas_image_piece_ok(
+    format: CanvasImageFormat,
+    total_pieces: u32,
+    total_len: u64,
+    index: u32,
+    data: &str,
+) -> bool {
+    let Some(expected) = image_piece_len(total_pieces, total_len, index) else {
+        return false;
+    };
+    // Bound the decode work by the declared piece size
+    // before touching the string.
+    if data.len() > IMAGE_BYTES_PER_PIECE.div_ceil(3) * 4 {
+        return false;
+    }
+    let Some(bytes) = canvas_base64_decode(data) else {
+        return false;
+    };
+    bytes.len() == expected && (index != 0 || format.magic_ok(&bytes))
+}
+
+/// Squared distance from `point` to an image box: 0
+/// inside, else to the nearest edge. Hit-testing for
+/// the move tool only — never on the wire.
+#[must_use]
+pub fn image_hit_distance_sq(start: CanvasPoint, end: CanvasPoint, point: CanvasPoint) -> i64 {
+    let (x0, x1) = (start[0].min(end[0]), start[0].max(end[0]));
+    let (y0, y1) = (start[1].min(end[1]), start[1].max(end[1]));
+    let dx = i64::from((x0 - point[0]).max(point[0] - x1).max(0));
+    let dy = i64::from((y0 - point[1]).max(point[1] - y1).max(0));
+    dx * dx + dy * dy
+}
+
+const BASE64_ALPHABET: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Standard base64 encoding (with padding), for image
+/// pieces and SVG data URIs. Hand-rolled so the core
+/// crate needs no extra dependency for one codec; the
+/// decoder below is strict (canonical padding and pad
+/// bits), so non-canonical pieces are refused, not
+/// reinterpreted.
+#[must_use]
+pub fn canvas_base64_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            u32::from(chunk[0]),
+            u32::from(*chunk.get(1).unwrap_or(&0)),
+            u32::from(*chunk.get(2).unwrap_or(&0)),
+        ];
+        let n = (b[0] << 16) | (b[1] << 8) | b[2];
+        #[expect(clippy::cast_possible_truncation)]
+        let pick = |shift: u32| BASE64_ALPHABET[((n >> shift) & 0x3F) as usize] as char;
+        out.push(pick(18));
+        out.push(pick(12));
+        out.push(if chunk.len() > 1 { pick(6) } else { '=' });
+        out.push(if chunk.len() > 2 { pick(0) } else { '=' });
+    }
+    out
+}
+
+/// Strict base64 decoding: canonical alphabet, padding
+/// only at the end (max two), zero pad bits, length a
+/// multiple of four. `None` for anything else.
+#[must_use]
+pub fn canvas_base64_decode(data: &str) -> Option<Vec<u8>> {
+    let bytes = data.as_bytes();
+    if bytes.is_empty() || bytes.len() % 4 != 0 {
+        return None;
+    }
+    let value = |byte: u8| -> Option<u32> {
+        match byte {
+            b'A'..=b'Z' => Some(u32::from(byte - b'A')),
+            b'a'..=b'z' => Some(u32::from(byte - b'a') + 26),
+            b'0'..=b'9' => Some(u32::from(byte - b'0') + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let padding = bytes.iter().rev().take_while(|b| **b == b'=').count();
+    if padding > 2 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for (index, quad) in bytes.chunks_exact(4).enumerate() {
+        let last = (index + 1) * 4 == bytes.len();
+        let pad = if last { padding } else { 0 };
+        let mut n: u32 = 0;
+        for (offset, byte) in quad.iter().enumerate() {
+            n <<= 6;
+            if offset < 4 - pad {
+                n |= value(*byte)?;
+            } else if *byte != b'=' {
+                return None;
+            }
+        }
+        // Canonical pad bits must be zero.
+        if (pad == 1 && n & 0xFF != 0) || (pad == 2 && n & 0xFFFF != 0) {
+            return None;
+        }
+        #[expect(clippy::cast_possible_truncation)]
+        {
+            out.push((n >> 16) as u8);
+            if pad < 2 {
+                out.push((n >> 8) as u8);
+            }
+            if pad < 1 {
+                out.push(n as u8);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Decoded length of a base64 string without decoding
+/// (0 when the shape is not canonical length/padding).
+fn base64_decoded_len(data: &str) -> usize {
+    let bytes = data.as_bytes();
+    if bytes.is_empty() || bytes.len() % 4 != 0 {
+        return 0;
+    }
+    let padding = bytes.iter().rev().take_while(|b| **b == b'=').count();
+    if padding > 2 {
+        return 0;
+    }
+    bytes.len() / 4 * 3 - padding
+}
+
 /// One whiteboard operation on the wire.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -769,7 +1150,60 @@ pub enum CanvasOp {
         /// Unix millis the transform was made.
         transform_millis: u64,
     },
-    /// Erase one stroke, text label or shape (author only).
+    /// One piece of an inserted image (any piece creates
+    /// it; every piece carries the full metadata so pieces
+    /// apply in any order). The image renders only once
+    /// all pieces are present and the digest verifies.
+    ImagePiece {
+        /// Conversation the board belongs to.
+        conversation_id: Uuid,
+        /// Image id.
+        image_id: Uuid,
+        /// Author peer id (must equal the frame sender).
+        author: String,
+        /// Epoch the image was inserted in.
+        epoch: u64,
+        /// Raster format of the bytes.
+        format: CanvasImageFormat,
+        /// Top-left corner, normalised coordinates.
+        start: CanvasPoint,
+        /// Bottom-right corner, normalised coordinates.
+        end: CanvasPoint,
+        /// Piece index within the file.
+        piece: u32,
+        /// Total pieces in the file.
+        total_pieces: u32,
+        /// Total raw byte length of the file.
+        total_len: u64,
+        /// BLAKE3 digest of the whole file, hex.
+        blake3: String,
+        /// This piece, base64.
+        data: String,
+        /// Unix millis the image was inserted.
+        started_millis: u64,
+    },
+    /// Move and/or resize one image (author only).
+    /// Carries the full new corners; last-writer-wins by
+    /// `transform_millis` with a deterministic tie-break.
+    /// Bytes/format never change here.
+    ImageTransform {
+        /// Conversation the board belongs to.
+        conversation_id: Uuid,
+        /// Image id.
+        image_id: Uuid,
+        /// Author peer id (must equal the frame sender).
+        author: String,
+        /// Epoch the image lives in.
+        epoch: u64,
+        /// New top-left corner, normalised coordinates.
+        start: CanvasPoint,
+        /// New bottom-right corner, normalised coordinates.
+        end: CanvasPoint,
+        /// Unix millis the transform was made.
+        transform_millis: u64,
+    },
+    /// Erase one stroke, text label, shape or image
+    /// (author only).
     Erase {
         /// Conversation the board belongs to.
         conversation_id: Uuid,
@@ -825,6 +1259,10 @@ pub enum CanvasOp {
         /// chunks still parse.
         #[serde(default)]
         shapes: Vec<CanvasShape>,
+        /// Image pieces in this chunk (whole pieces).
+        /// Defaulted so older builds' chunks still parse.
+        #[serde(default)]
+        images: Vec<CanvasImage>,
         /// Erased item ids in this chunk (tombstones).
         tombstones: Vec<Uuid>,
     },
@@ -848,6 +1286,9 @@ pub enum CanvasOp {
         /// Live shapes at that epoch.
         #[serde(default)]
         shapes: Vec<CanvasShape>,
+        /// Live images at that epoch.
+        #[serde(default)]
+        images: Vec<CanvasImage>,
         /// Erased item ids (tombstones).
         tombstones: Vec<Uuid>,
     },
@@ -871,6 +1312,12 @@ impl CanvasOp {
                 conversation_id, ..
             }
             | Self::ShapeTransform {
+                conversation_id, ..
+            }
+            | Self::ImagePiece {
+                conversation_id, ..
+            }
+            | Self::ImageTransform {
                 conversation_id, ..
             }
             | Self::Erase {
@@ -901,6 +1348,8 @@ impl CanvasOp {
             | Self::TextTransform { author, .. }
             | Self::Shape { author, .. }
             | Self::ShapeTransform { author, .. }
+            | Self::ImagePiece { author, .. }
+            | Self::ImageTransform { author, .. }
             | Self::Erase { author, .. }
             | Self::Clear { author, .. }
             | Self::SyncRequest { author, .. }
@@ -955,6 +1404,12 @@ pub enum CanvasOutcome {
     /// A shape move/resize was applied (or held pending
     /// its shape).
     ShapeTransformed,
+    /// An image piece was stored (new image or
+    /// continuation; complete only when verified).
+    ImageApplied,
+    /// An image move/resize was applied (or held pending
+    /// its image).
+    ImageTransformed,
     /// The stroke was erased (tombstone recorded).
     Erased,
     /// The board cleared to a newer epoch.
@@ -992,6 +1447,10 @@ pub struct CanvasBoard {
     /// before the shapes tool still load.
     #[serde(default)]
     pub shapes: HashMap<Uuid, CanvasShape>,
+    /// Live images by id. Defaulted so boards saved
+    /// before image insert still load.
+    #[serde(default)]
+    pub images: HashMap<Uuid, CanvasImage>,
     /// Erased stroke ids. Kept so late segments of an
     /// erased stroke cannot resurrect it. Cleared with
     /// the epoch (old-epoch strokes drop by epoch anyway).
@@ -1006,9 +1465,28 @@ pub struct CanvasBoard {
     /// cleared with the epoch and on erase.
     #[serde(default)]
     pub pending_shape_transforms: HashMap<Uuid, CanvasShapeTransform>,
+    /// Moves/resizes waiting for their image to arrive,
+    /// by image id. Defaulted for pre-image saved boards;
+    /// cleared with the epoch and on erase.
+    #[serde(default)]
+    pub pending_image_transforms: HashMap<Uuid, CanvasImageTransform>,
 }
 
 impl CanvasBoard {
+    /// Adopt a newer epoch (a clear we missed): every
+    /// pre-clear item and pending transform drops.
+    fn adopt_epoch(&mut self, epoch: u64) {
+        self.epoch = epoch;
+        self.strokes.clear();
+        self.texts.clear();
+        self.shapes.clear();
+        self.images.clear();
+        self.tombstones.clear();
+        self.pending_transforms.clear();
+        self.pending_shape_transforms.clear();
+        self.pending_image_transforms.clear();
+    }
+
     /// Live strokes in render order (start time, then id
     /// for a deterministic tie-break every member shares).
     #[must_use]
@@ -1048,6 +1526,19 @@ impl CanvasBoard {
         shapes
     }
 
+    /// Live images in render order (inserted time, then
+    /// id tie-break, same rule as strokes).
+    #[must_use]
+    pub fn ordered_images(&self) -> Vec<&CanvasImage> {
+        let mut images: Vec<&CanvasImage> = self.images.values().collect();
+        images.sort_by(|a, b| {
+            a.started_millis
+                .cmp(&b.started_millis)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        images
+    }
+
     /// The author's most recent live stroke, for undo.
     #[must_use]
     pub fn last_stroke_by(&self, author: &str) -> Option<Uuid> {
@@ -1059,7 +1550,7 @@ impl CanvasBoard {
     }
 
     /// The author's most recent live item (stroke, text
-    /// label or shape), for undo — one undo stack over
+    /// label, shape or image), for undo — one undo stack over
     /// every tool.
     #[must_use]
     pub fn last_item_by(&self, author: &str) -> Option<Uuid> {
@@ -1081,7 +1572,13 @@ impl CanvasBoard {
             .rev()
             .find(|shape| shape.author == author)
             .map(|shape| (shape.started_millis, shape.id));
-        [stroke, text, shape]
+        let image = self
+            .ordered_images()
+            .into_iter()
+            .rev()
+            .find(|image| image.author == author)
+            .map(|image| (image.started_millis, image.id));
+        [stroke, text, shape, image]
             .into_iter()
             .flatten()
             .max()
@@ -1102,15 +1599,23 @@ impl CanvasBoard {
     /// chunks, never a refused or oversized frame.
     #[must_use]
     pub fn snapshot_ops(&self, conversation_id: Uuid, author: &str) -> Vec<CanvasOp> {
+        #[expect(clippy::type_complexity)]
         let mut chunks: Vec<(
             Vec<CanvasStroke>,
             Vec<CanvasText>,
             Vec<CanvasShape>,
+            Vec<CanvasImage>,
             Vec<Uuid>,
         )> = Vec::new();
         let tombstones: Vec<Uuid> = self.tombstones.iter().copied().collect();
         for group in tombstones.chunks(SNAPSHOT_TOMBSTONES_PER_CHUNK) {
-            chunks.push((Vec::new(), Vec::new(), Vec::new(), group.to_vec()));
+            chunks.push((
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                group.to_vec(),
+            ));
         }
         let mut current: Vec<CanvasStroke> = Vec::new();
         let mut current_points = 0usize;
@@ -1135,6 +1640,7 @@ impl CanvasBoard {
                         Vec::new(),
                         Vec::new(),
                         Vec::new(),
+                        Vec::new(),
                     ));
                     current_points = 0;
                 }
@@ -1149,7 +1655,7 @@ impl CanvasBoard {
             }
         }
         if !current.is_empty() {
-            chunks.push((current, Vec::new(), Vec::new(), Vec::new()));
+            chunks.push((current, Vec::new(), Vec::new(), Vec::new(), Vec::new()));
         }
         // Text labels chunk by characters, split at piece
         // boundaries, after the stroke chunks.
@@ -1177,6 +1683,7 @@ impl CanvasBoard {
                         std::mem::take(&mut current_texts),
                         Vec::new(),
                         Vec::new(),
+                        Vec::new(),
                     ));
                     current_chars = 0;
                 }
@@ -1188,15 +1695,78 @@ impl CanvasBoard {
             }
         }
         if !current_texts.is_empty() {
-            chunks.push((Vec::new(), current_texts, Vec::new(), Vec::new()));
+            chunks.push((
+                Vec::new(),
+                current_texts,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ));
         }
         // Shapes chunk by count after the text chunks.
         let shapes: Vec<CanvasShape> = self.ordered_shapes().into_iter().cloned().collect();
         for group in shapes.chunks(SNAPSHOT_SHAPES_PER_CHUNK) {
-            chunks.push((Vec::new(), Vec::new(), group.to_vec(), Vec::new()));
+            chunks.push((
+                Vec::new(),
+                Vec::new(),
+                group.to_vec(),
+                Vec::new(),
+                Vec::new(),
+            ));
+        }
+        // Images chunk by base64 characters, split at
+        // piece boundaries, after the shape chunks. An
+        // incomplete image syncs its pieces too, so a
+        // member who missed pieces heals from any peer.
+        let mut current_images: Vec<CanvasImage> = Vec::new();
+        let mut current_image_chars = 0usize;
+        for image in self.ordered_images() {
+            let mut piece = CanvasImage {
+                pieces: BTreeMap::new(),
+                verified: false,
+                ..image.clone()
+            };
+            for (index, data) in &image.pieces {
+                if current_image_chars > 0
+                    && current_image_chars + data.len() > SNAPSHOT_IMAGE_CHARS_PER_CHUNK
+                {
+                    if !piece.pieces.is_empty() {
+                        current_images.push(std::mem::replace(
+                            &mut piece,
+                            CanvasImage {
+                                pieces: BTreeMap::new(),
+                                verified: false,
+                                ..image.clone()
+                            },
+                        ));
+                    }
+                    chunks.push((
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        std::mem::take(&mut current_images),
+                        Vec::new(),
+                    ));
+                    current_image_chars = 0;
+                }
+                piece.pieces.insert(*index, data.clone());
+                current_image_chars += data.len();
+            }
+            if !piece.pieces.is_empty() || image.pieces.is_empty() {
+                current_images.push(piece);
+            }
+        }
+        if !current_images.is_empty() {
+            chunks.push((
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                current_images,
+                Vec::new(),
+            ));
         }
         if chunks.is_empty() {
-            chunks.push((Vec::new(), Vec::new(), Vec::new(), Vec::new()));
+            chunks.push((Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()));
         }
         let snapshot_id = Uuid::new_v4();
         let total = u32::try_from(chunks.len()).unwrap_or(u32::MAX);
@@ -1204,7 +1774,7 @@ impl CanvasBoard {
             .into_iter()
             .enumerate()
             .map(
-                |(index, (strokes, texts, shapes, tombstones))| CanvasOp::SnapshotChunk {
+                |(index, (strokes, texts, shapes, images, tombstones))| CanvasOp::SnapshotChunk {
                     conversation_id,
                     author: author.to_string(),
                     epoch: self.epoch,
@@ -1214,6 +1784,7 @@ impl CanvasBoard {
                     strokes,
                     texts,
                     shapes,
+                    images,
                     tombstones,
                 },
             )
@@ -1233,6 +1804,7 @@ impl CanvasBoard {
             strokes: self.ordered_strokes().into_iter().cloned().collect(),
             texts: self.ordered_texts().into_iter().cloned().collect(),
             shapes: self.ordered_shapes().into_iter().cloned().collect(),
+            images: self.ordered_images().into_iter().cloned().collect(),
             tombstones: self.tombstones.iter().copied().collect(),
         }
     }
@@ -1345,6 +1917,50 @@ impl CanvasBoard {
                 *end,
                 *transform_millis,
             ),
+            CanvasOp::ImagePiece {
+                image_id,
+                author,
+                epoch,
+                format,
+                start,
+                end,
+                piece,
+                total_pieces,
+                total_len,
+                blake3,
+                data,
+                started_millis,
+                ..
+            } => self.apply_image_piece(
+                *image_id,
+                author,
+                *epoch,
+                *format,
+                *start,
+                *end,
+                *piece,
+                *total_pieces,
+                *total_len,
+                blake3,
+                data,
+                *started_millis,
+            ),
+            CanvasOp::ImageTransform {
+                image_id,
+                author,
+                epoch,
+                start,
+                end,
+                transform_millis,
+                ..
+            } => self.apply_image_transform(
+                *image_id,
+                author,
+                *epoch,
+                *start,
+                *end,
+                *transform_millis,
+            ),
             CanvasOp::Erase {
                 stroke_id, author, ..
             } => {
@@ -1368,11 +1984,18 @@ impl CanvasBoard {
                 {
                     return CanvasOutcome::NotAuthor;
                 }
+                if let Some(image) = self.images.get(stroke_id)
+                    && image.author != *author
+                {
+                    return CanvasOutcome::NotAuthor;
+                }
                 self.strokes.remove(stroke_id);
                 self.texts.remove(stroke_id);
                 self.shapes.remove(stroke_id);
+                self.images.remove(stroke_id);
                 self.pending_transforms.remove(stroke_id);
                 self.pending_shape_transforms.remove(stroke_id);
+                self.pending_image_transforms.remove(stroke_id);
                 if self.tombstones.insert(*stroke_id) {
                     CanvasOutcome::Erased
                 } else {
@@ -1383,13 +2006,7 @@ impl CanvasBoard {
                 if *epoch <= self.epoch {
                     return CanvasOutcome::Duplicate;
                 }
-                self.epoch = *epoch;
-                self.strokes.clear();
-                self.texts.clear();
-                self.shapes.clear();
-                self.tombstones.clear();
-                self.pending_transforms.clear();
-                self.pending_shape_transforms.clear();
+                self.adopt_epoch(*epoch);
                 CanvasOutcome::Cleared
             }
             CanvasOp::SyncRequest { .. } => CanvasOutcome::SyncRequested,
@@ -1400,22 +2017,24 @@ impl CanvasBoard {
                 strokes,
                 texts,
                 shapes,
+                images,
                 tombstones,
                 ..
             } => {
                 if *total == 0 || index >= total {
                     return CanvasOutcome::Invalid;
                 }
-                self.merge_snapshot(*epoch, strokes, texts, shapes, tombstones)
+                self.merge_snapshot(*epoch, strokes, texts, shapes, images, tombstones)
             }
             CanvasOp::Snapshot {
                 epoch,
                 strokes,
                 texts,
                 shapes,
+                images,
                 tombstones,
                 ..
-            } => self.merge_snapshot(*epoch, strokes, texts, shapes, tombstones),
+            } => self.merge_snapshot(*epoch, strokes, texts, shapes, images, tombstones),
         }
     }
 
@@ -1448,13 +2067,7 @@ impl CanvasBoard {
             // The author saw a clear we missed: adopt the
             // newer epoch (dropping pre-clear strokes)
             // rather than rejecting their drawing.
-            self.epoch = epoch;
-            self.strokes.clear();
-            self.texts.clear();
-            self.shapes.clear();
-            self.tombstones.clear();
-            self.pending_transforms.clear();
-            self.pending_shape_transforms.clear();
+            self.adopt_epoch(epoch);
         }
         if self.tombstones.contains(&stroke_id) {
             return CanvasOutcome::Duplicate;
@@ -1507,13 +2120,7 @@ impl CanvasBoard {
         if epoch > self.epoch {
             // Same rule as segments: adopt the newer epoch
             // (a clear we missed) instead of rejecting.
-            self.epoch = epoch;
-            self.strokes.clear();
-            self.texts.clear();
-            self.shapes.clear();
-            self.tombstones.clear();
-            self.pending_transforms.clear();
-            self.pending_shape_transforms.clear();
+            self.adopt_epoch(epoch);
         }
         if self.tombstones.contains(&text_id) {
             return CanvasOutcome::Duplicate;
@@ -1568,13 +2175,7 @@ impl CanvasBoard {
             return CanvasOutcome::StaleEpoch;
         }
         if epoch > self.epoch {
-            self.epoch = epoch;
-            self.strokes.clear();
-            self.texts.clear();
-            self.shapes.clear();
-            self.tombstones.clear();
-            self.pending_transforms.clear();
-            self.pending_shape_transforms.clear();
+            self.adopt_epoch(epoch);
         }
         if self.tombstones.contains(&text_id) {
             return CanvasOutcome::Duplicate;
@@ -1620,33 +2221,31 @@ impl CanvasBoard {
         }
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn merge_snapshot(
         &mut self,
         epoch: u64,
         strokes: &[CanvasStroke],
         texts: &[CanvasText],
         shapes: &[CanvasShape],
+        images: &[CanvasImage],
         tombstones: &[Uuid],
     ) -> CanvasOutcome {
         if epoch < self.epoch {
             return CanvasOutcome::StaleEpoch;
         }
         if epoch > self.epoch {
-            self.epoch = epoch;
-            self.strokes.clear();
-            self.texts.clear();
-            self.shapes.clear();
-            self.tombstones.clear();
-            self.pending_transforms.clear();
-            self.pending_shape_transforms.clear();
+            self.adopt_epoch(epoch);
         }
         for id in tombstones {
             self.tombstones.insert(*id);
             self.strokes.remove(id);
             self.texts.remove(id);
             self.shapes.remove(id);
+            self.images.remove(id);
             self.pending_transforms.remove(id);
             self.pending_shape_transforms.remove(id);
+            self.pending_image_transforms.remove(id);
         }
         for incoming in strokes {
             if incoming.epoch != self.epoch || self.tombstones.contains(&incoming.id) {
@@ -1742,6 +2341,7 @@ impl CanvasBoard {
                 || !incoming.is_valid()
                 || self.strokes.contains_key(&incoming.id)
                 || self.texts.contains_key(&incoming.id)
+                || self.images.contains_key(&incoming.id)
             {
                 continue;
             }
@@ -1792,6 +2392,81 @@ impl CanvasBoard {
                 }
             }
         }
+        for incoming in images {
+            if incoming.epoch != self.epoch
+                || self.tombstones.contains(&incoming.id)
+                || !canvas_image_metadata_ok(
+                    incoming.start,
+                    incoming.end,
+                    incoming.total_pieces,
+                    incoming.total_len,
+                    &incoming.blake3,
+                )
+                || self.strokes.contains_key(&incoming.id)
+                || self.texts.contains_key(&incoming.id)
+                || self.shapes.contains_key(&incoming.id)
+                || incoming.pieces.iter().any(|(index, data)| {
+                    !canvas_image_piece_ok(
+                        incoming.format,
+                        incoming.total_pieces,
+                        incoming.total_len,
+                        *index,
+                        data,
+                    )
+                })
+            {
+                continue;
+            }
+            match self.images.get_mut(&incoming.id) {
+                Some(existing) => {
+                    // Identity (author/format/totals/digest)
+                    // first-copy-wins; pieces union, geometry
+                    // last-writer-wins. A same-id image by
+                    // someone else, or with different bytes
+                    // declared, changes nothing.
+                    if existing.author == incoming.author
+                        && existing.format == incoming.format
+                        && existing.total_pieces == incoming.total_pieces
+                        && existing.total_len == incoming.total_len
+                        && existing.blake3 == incoming.blake3
+                    {
+                        for (index, data) in &incoming.pieces {
+                            existing
+                                .pieces
+                                .entry(*index)
+                                .or_insert_with(|| data.clone());
+                        }
+                        let incoming_key =
+                            (incoming.transform_millis, incoming.start, incoming.end);
+                        let existing_key =
+                            (existing.transform_millis, existing.start, existing.end);
+                        if incoming_key > existing_key
+                            && canvas_image_geometry_ok(incoming.start, incoming.end)
+                        {
+                            existing.start = incoming.start;
+                            existing.end = incoming.end;
+                            existing.transform_millis = incoming.transform_millis;
+                        }
+                        existing.refresh_verified();
+                    }
+                }
+                None => {
+                    let mut image = incoming.clone();
+                    // Never trust the sender's verified flag.
+                    image.refresh_verified();
+                    if let Some(pending) = self.pending_image_transforms.remove(&incoming.id)
+                        && pending.author == image.author
+                        && pending.key() > (image.transform_millis, image.start, image.end)
+                        && canvas_image_geometry_ok(pending.start, pending.end)
+                    {
+                        image.start = pending.start;
+                        image.end = pending.end;
+                        image.transform_millis = pending.transform_millis;
+                    }
+                    self.images.insert(incoming.id, image);
+                }
+            }
+        }
         CanvasOutcome::SnapshotMerged
     }
 
@@ -1805,17 +2480,12 @@ impl CanvasBoard {
         if shape.epoch > self.epoch {
             // Same rule as segments: adopt the newer epoch
             // (a clear we missed) instead of rejecting.
-            self.epoch = shape.epoch;
-            self.strokes.clear();
-            self.texts.clear();
-            self.shapes.clear();
-            self.tombstones.clear();
-            self.pending_transforms.clear();
-            self.pending_shape_transforms.clear();
+            self.adopt_epoch(shape.epoch);
         }
         if self.tombstones.contains(&shape.id)
             || self.strokes.contains_key(&shape.id)
             || self.texts.contains_key(&shape.id)
+            || self.images.contains_key(&shape.id)
         {
             return CanvasOutcome::Duplicate;
         }
@@ -1863,13 +2533,7 @@ impl CanvasBoard {
             return CanvasOutcome::StaleEpoch;
         }
         if epoch > self.epoch {
-            self.epoch = epoch;
-            self.strokes.clear();
-            self.texts.clear();
-            self.shapes.clear();
-            self.tombstones.clear();
-            self.pending_transforms.clear();
-            self.pending_shape_transforms.clear();
+            self.adopt_epoch(epoch);
         }
         if self.tombstones.contains(&shape_id) {
             return CanvasOutcome::Duplicate;
@@ -1913,6 +2577,156 @@ impl CanvasBoard {
                     _ => {
                         self.pending_shape_transforms.insert(shape_id, incoming);
                         CanvasOutcome::ShapeTransformed
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl CanvasBoard {
+    #[expect(clippy::too_many_arguments)]
+    fn apply_image_piece(
+        &mut self,
+        image_id: Uuid,
+        author: &str,
+        epoch: u64,
+        format: CanvasImageFormat,
+        start: CanvasPoint,
+        end: CanvasPoint,
+        piece: u32,
+        total_pieces: u32,
+        total_len: u64,
+        blake3_hex: &str,
+        data: &str,
+        started_millis: u64,
+    ) -> CanvasOutcome {
+        if !canvas_image_metadata_ok(start, end, total_pieces, total_len, blake3_hex)
+            || !canvas_image_piece_ok(format, total_pieces, total_len, piece, data)
+        {
+            return CanvasOutcome::Invalid;
+        }
+        if epoch < self.epoch {
+            return CanvasOutcome::StaleEpoch;
+        }
+        if epoch > self.epoch {
+            // Same rule as segments: adopt the newer epoch
+            // (a clear we missed) instead of rejecting.
+            self.adopt_epoch(epoch);
+        }
+        if self.tombstones.contains(&image_id)
+            || self.strokes.contains_key(&image_id)
+            || self.texts.contains_key(&image_id)
+            || self.shapes.contains_key(&image_id)
+        {
+            return CanvasOutcome::Duplicate;
+        }
+        if let Some(existing) = self.images.get_mut(&image_id) {
+            if existing.author != author {
+                return CanvasOutcome::NotAuthor;
+            }
+            // Declared identity must agree with the first
+            // piece; placement geometry is not compared
+            // (a transform may already have moved it, and
+            // late pieces carry the original corners).
+            if existing.format != format
+                || existing.total_pieces != total_pieces
+                || existing.total_len != total_len
+                || existing.blake3 != blake3_hex
+            {
+                return CanvasOutcome::Invalid;
+            }
+            if existing.pieces.contains_key(&piece) {
+                return CanvasOutcome::Duplicate;
+            }
+            existing.pieces.insert(piece, data.to_string());
+            existing.refresh_verified();
+            return CanvasOutcome::ImageApplied;
+        }
+        let mut image = CanvasImage {
+            id: image_id,
+            author: author.to_string(),
+            epoch,
+            format,
+            start,
+            end,
+            total_pieces,
+            total_len,
+            blake3: blake3_hex.to_string(),
+            pieces: BTreeMap::from([(piece, data.to_string())]),
+            started_millis,
+            transform_millis: 0,
+            verified: false,
+        };
+        if let Some(pending) = self.pending_image_transforms.remove(&image_id)
+            && pending.author == author
+            && canvas_image_geometry_ok(pending.start, pending.end)
+        {
+            image.start = pending.start;
+            image.end = pending.end;
+            image.transform_millis = pending.transform_millis;
+        }
+        image.refresh_verified();
+        self.images.insert(image_id, image);
+        CanvasOutcome::ImageApplied
+    }
+
+    fn apply_image_transform(
+        &mut self,
+        image_id: Uuid,
+        author: &str,
+        epoch: u64,
+        start: CanvasPoint,
+        end: CanvasPoint,
+        transform_millis: u64,
+    ) -> CanvasOutcome {
+        if !canvas_image_geometry_ok(start, end) {
+            return CanvasOutcome::Invalid;
+        }
+        if epoch < self.epoch {
+            return CanvasOutcome::StaleEpoch;
+        }
+        if epoch > self.epoch {
+            self.adopt_epoch(epoch);
+        }
+        if self.tombstones.contains(&image_id) {
+            return CanvasOutcome::Duplicate;
+        }
+        let incoming = CanvasImageTransform {
+            author: author.to_string(),
+            start,
+            end,
+            transform_millis,
+        };
+        match self.images.get_mut(&image_id) {
+            Some(image) => {
+                if image.author != author {
+                    return CanvasOutcome::NotAuthor;
+                }
+                let current = CanvasImageTransform {
+                    author: image.author.clone(),
+                    start: image.start,
+                    end: image.end,
+                    transform_millis: image.transform_millis,
+                };
+                if incoming.key() <= current.key() {
+                    return CanvasOutcome::Duplicate;
+                }
+                image.start = start;
+                image.end = end;
+                image.transform_millis = transform_millis;
+                CanvasOutcome::ImageTransformed
+            }
+            None => {
+                // Image pieces still in flight: hold the
+                // newest transform; author is re-checked
+                // when it lands, so a foreign pending
+                // transform never applies.
+                match self.pending_image_transforms.get(&image_id) {
+                    Some(existing) if existing.key() >= incoming.key() => CanvasOutcome::Duplicate,
+                    _ => {
+                        self.pending_image_transforms.insert(image_id, incoming);
+                        CanvasOutcome::ImageTransformed
                     }
                 }
             }
@@ -2089,6 +2903,71 @@ pub fn shape_transform_op(
     CanvasOp::ShapeTransform {
         conversation_id,
         shape_id,
+        author: author.to_string(),
+        epoch,
+        start,
+        end,
+        transform_millis,
+    }
+}
+
+/// Split an inserted image's bytes into piece ops.
+/// Unlimited size: more bytes, more pieces. The digest
+/// is computed here so every piece declares the same
+/// whole-file BLAKE3.
+#[must_use]
+#[expect(clippy::too_many_arguments)]
+pub fn image_ops(
+    conversation_id: Uuid,
+    image_id: Uuid,
+    author: &str,
+    epoch: u64,
+    format: CanvasImageFormat,
+    start: CanvasPoint,
+    end: CanvasPoint,
+    bytes: &[u8],
+    started_millis: u64,
+) -> Vec<CanvasOp> {
+    let digest = blake3::hash(bytes).to_hex().to_string();
+    let total_pieces =
+        u32::try_from(bytes.len().div_ceil(IMAGE_BYTES_PER_PIECE)).unwrap_or(u32::MAX);
+    let total_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    bytes
+        .chunks(IMAGE_BYTES_PER_PIECE)
+        .enumerate()
+        .map(|(index, chunk)| CanvasOp::ImagePiece {
+            conversation_id,
+            image_id,
+            author: author.to_string(),
+            epoch,
+            format,
+            start,
+            end,
+            piece: u32::try_from(index).unwrap_or(u32::MAX),
+            total_pieces,
+            total_len,
+            blake3: digest.clone(),
+            data: canvas_base64_encode(chunk),
+            started_millis,
+        })
+        .collect()
+}
+
+/// Build one move/resize op for an image (full new
+/// corners; author-only, last-writer-wins).
+#[must_use]
+pub fn image_transform_op(
+    conversation_id: Uuid,
+    image_id: Uuid,
+    author: &str,
+    epoch: u64,
+    start: CanvasPoint,
+    end: CanvasPoint,
+    transform_millis: u64,
+) -> CanvasOp {
+    CanvasOp::ImageTransform {
+        conversation_id,
+        image_id,
         author: author.to_string(),
         epoch,
         start,
@@ -2421,6 +3300,8 @@ mod tests {
             total: 3,
             strokes: Vec::new(),
             texts: Vec::new(),
+            shapes: Vec::new(),
+            images: Vec::new(),
             tombstones: Vec::new(),
         };
         assert_eq!(board.apply("alice", &bad), CanvasOutcome::Invalid);
@@ -2797,8 +3678,8 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0], vec![[0, 5000], [10_000, 5000]]);
         assert_eq!(lines[1][1], [10_000, 5000]);
-        assert!(lines[1][0][0] < 10_000 && lines[1][0][1] < 5000);
-        assert!(lines[1][2][0] < 10_000 && lines[1][2][1] > 5000);
+        assert!(lines[1][0][0] < 10_000 && lines[1][0][1] > 5000);
+        assert!(lines[1][2][0] < 10_000 && lines[1][2][1] < 5000);
         // Ellipse: closed 48-gon on the drag box.
         let ellipse = shape_outline_polylines(CanvasShapeKind::Ellipse, [1000, 2000], [9000, 8000]);
         assert_eq!(ellipse[0].len(), 49);
@@ -3024,5 +3905,279 @@ mod tests {
             resized_shape_geometry(CanvasShapeKind::Line, [5000, 5000], [5001, 5000], 1, 100),
             ([5000, 5000], [5001, 5000])
         );
+    }
+    fn fake_png(len: usize) -> Vec<u8> {
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.resize(len.max(8), 0xAB);
+        bytes
+    }
+
+    #[test]
+    fn base64_codec_strict_round_trip() {
+        // RFC 4648 vectors.
+        for (raw, encoded) in [
+            (&b""[..], ""),
+            (b"f", "Zg=="),
+            (b"fo", "Zm8="),
+            (b"foo", "Zm9v"),
+            (b"foob", "Zm9vYg=="),
+            (b"fooba", "Zm9vYmE="),
+            (b"foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(canvas_base64_encode(raw), encoded);
+            if !encoded.is_empty() {
+                assert_eq!(canvas_base64_decode(encoded).unwrap(), raw);
+            }
+        }
+        // Non-canonical input is refused, not reinterpreted.
+        for bad in [
+            "Zg=", "Zg===", "Zh==", "Zm9=", "Zm9v!", "Zm 9", "====", "Z===",
+        ] {
+            assert!(canvas_base64_decode(bad).is_none(), "{bad}");
+        }
+        assert!(canvas_base64_decode("").is_none());
+        let big: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        assert_eq!(
+            canvas_base64_decode(&canvas_base64_encode(&big)).unwrap(),
+            big
+        );
+    }
+
+    #[test]
+    fn image_pieces_out_of_order_verify_and_render_only_complete() {
+        let bytes = fake_png(IMAGE_BYTES_PER_PIECE * 2 + 123);
+        let id = Uuid::new_v4();
+        let ops = image_ops(
+            Uuid::nil(),
+            id,
+            "alice",
+            0,
+            CanvasImageFormat::Png,
+            [1000, 1000],
+            [7000, 4000],
+            &bytes,
+            1000,
+        );
+        assert_eq!(ops.len(), 3);
+        let mut board = CanvasBoard::default();
+        // Reverse order: incomplete until the last piece.
+        for op in ops.iter().rev().take(2) {
+            assert_eq!(board.apply("alice", op), CanvasOutcome::ImageApplied);
+            let image = board.ordered_images()[0];
+            assert!(!image.is_complete());
+            assert!(image.bytes().is_none());
+            assert!(image.received_len() < image.total_len);
+        }
+        assert_eq!(board.apply("alice", &ops[0]), CanvasOutcome::ImageApplied);
+        let image = board.ordered_images()[0];
+        assert!(image.is_complete());
+        assert_eq!(image.bytes().unwrap(), bytes);
+        assert_eq!(image.received_len(), image.total_len);
+        assert_eq!(board.last_item_by("alice"), Some(id));
+        // Duplicate piece changes nothing.
+        assert_eq!(board.apply("alice", &ops[0]), CanvasOutcome::Duplicate);
+        // Wire round-trip.
+        let frame = ops[1].to_custom_frame().expect("serialise");
+        assert!(frame.payload_json.len() < 64 * 1024);
+        assert_eq!(
+            CanvasOp::from_custom_frame(&frame).expect("parse"),
+            Some(ops[1].clone())
+        );
+    }
+
+    #[test]
+    fn image_forged_pieces_never_verify() {
+        let bytes = fake_png(1000);
+        let id = Uuid::new_v4();
+        let ops = image_ops(
+            Uuid::nil(),
+            id,
+            "alice",
+            0,
+            CanvasImageFormat::Png,
+            [0, 0],
+            [5000, 5000],
+            &bytes,
+            1,
+        );
+        // Tampered data (same length, valid base64): stored
+        // but the digest never verifies, so it never renders.
+        let mut board = CanvasBoard::default();
+        let mut tampered = ops[0].clone();
+        if let CanvasOp::ImagePiece { data, .. } = &mut tampered {
+            let mut raw = canvas_base64_decode(data).unwrap();
+            raw[100] ^= 0xFF;
+            *data = canvas_base64_encode(&raw);
+        }
+        assert_eq!(board.apply("alice", &tampered), CanvasOutcome::ImageApplied);
+        assert!(!board.ordered_images()[0].is_complete());
+        assert!(board.ordered_images()[0].bytes().is_none());
+        // Wrong magic for the claimed format: refused.
+        let mut board = CanvasBoard::default();
+        let wrong = image_ops(
+            Uuid::nil(),
+            Uuid::new_v4(),
+            "alice",
+            0,
+            CanvasImageFormat::Jpeg,
+            [0, 0],
+            [5000, 5000],
+            &bytes,
+            1,
+        );
+        assert_eq!(board.apply("alice", &wrong[0]), CanvasOutcome::Invalid);
+        assert!(board.ordered_images().is_empty());
+        // Inconsistent totals / bad digest / degenerate box.
+        for mutate in [
+            |op: &mut CanvasOp| {
+                if let CanvasOp::ImagePiece { total_len, .. } = op {
+                    *total_len += IMAGE_BYTES_PER_PIECE as u64;
+                }
+            },
+            |op: &mut CanvasOp| {
+                if let CanvasOp::ImagePiece { blake3, .. } = op {
+                    *blake3 = "zz".to_string();
+                }
+            },
+            |op: &mut CanvasOp| {
+                if let CanvasOp::ImagePiece { end, .. } = op {
+                    *end = [0, 5000];
+                }
+            },
+        ] {
+            let mut board = CanvasBoard::default();
+            let mut op = ops[0].clone();
+            mutate(&mut op);
+            assert_eq!(board.apply("alice", &op), CanvasOutcome::Invalid);
+        }
+        // Foreign piece for a known image: not author.
+        let mut board = CanvasBoard::default();
+        board.apply("alice", &ops[0]);
+        let foreign = image_ops(
+            Uuid::nil(),
+            id,
+            "bob",
+            0,
+            CanvasImageFormat::Png,
+            [0, 0],
+            [5000, 5000],
+            &bytes,
+            1,
+        );
+        assert_eq!(board.apply("bob", &foreign[0]), CanvasOutcome::NotAuthor);
+    }
+
+    #[test]
+    fn image_erase_clear_epoch_and_transform_rules() {
+        let bytes = fake_png(500);
+        let id = Uuid::new_v4();
+        let place = image_ops(
+            Uuid::nil(),
+            id,
+            "alice",
+            0,
+            CanvasImageFormat::Png,
+            [1000, 1000],
+            [4000, 3000],
+            &bytes,
+            1000,
+        );
+        // Transform before pieces: held, then applied.
+        let mut board = CanvasBoard::default();
+        let mv = image_transform_op(
+            Uuid::nil(),
+            id,
+            "alice",
+            0,
+            [2000, 2000],
+            [5000, 4000],
+            5000,
+        );
+        assert_eq!(board.apply("alice", &mv), CanvasOutcome::ImageTransformed);
+        assert_eq!(board.apply("alice", &place[0]), CanvasOutcome::ImageApplied);
+        assert_eq!(board.ordered_images()[0].start, [2000, 2000]);
+        // Older transform cannot rewind; foreign refused.
+        let old = image_transform_op(Uuid::nil(), id, "alice", 0, [0, 0], [1000, 1000], 4000);
+        assert_eq!(board.apply("alice", &old), CanvasOutcome::Duplicate);
+        let foreign = image_transform_op(Uuid::nil(), id, "bob", 0, [0, 0], [1000, 1000], 6000);
+        assert_eq!(board.apply("bob", &foreign), CanvasOutcome::NotAuthor);
+        // Foreign pending transform never lands.
+        let mut board2 = CanvasBoard::default();
+        board2.apply("bob", &foreign);
+        board2.apply("alice", &place[0]);
+        assert_eq!(board2.ordered_images()[0].start, [1000, 1000]);
+        // Erase tombstones: late pieces cannot resurrect.
+        let erase = CanvasOp::Erase {
+            conversation_id: Uuid::nil(),
+            stroke_id: id,
+            author: "alice".to_string(),
+        };
+        assert_eq!(board.apply("alice", &erase), CanvasOutcome::Erased);
+        assert_eq!(board.apply("alice", &place[0]), CanvasOutcome::Duplicate);
+        assert!(board.ordered_images().is_empty());
+        // Clear drops images; pre-clear pieces are stale.
+        board2.apply(
+            "bob",
+            &CanvasOp::Clear {
+                conversation_id: Uuid::nil(),
+                author: "bob".to_string(),
+                epoch: 1,
+            },
+        );
+        assert!(board2.ordered_images().is_empty());
+        assert_eq!(board2.apply("alice", &place[0]), CanvasOutcome::StaleEpoch);
+        // Hit test: inside is 0, outside measures to the box.
+        assert_eq!(
+            image_hit_distance_sq([1000, 1000], [4000, 3000], [2000, 2000]),
+            0
+        );
+        assert_eq!(
+            image_hit_distance_sq([1000, 1000], [4000, 3000], [5000, 2000]),
+            1000 * 1000
+        );
+    }
+
+    #[test]
+    fn image_snapshot_chunks_converge_and_old_frames_parse() {
+        // ~200 KiB image: many snapshot chunks, each bounded.
+        let bytes = fake_png(200_000);
+        let mut alice = CanvasBoard::default();
+        for op in image_ops(
+            Uuid::nil(),
+            Uuid::new_v4(),
+            "alice",
+            0,
+            CanvasImageFormat::Png,
+            [500, 500],
+            [9500, 6000],
+            &bytes,
+            7,
+        ) {
+            alice.apply("alice", &op);
+        }
+        assert!(alice.ordered_images()[0].is_complete());
+        let ops = alice.snapshot_ops(Uuid::nil(), "alice");
+        assert!(ops.len() > 1, "large image must be many chunks");
+        let mut bob = CanvasBoard::default();
+        for op in ops.iter().rev() {
+            let frame = op.to_custom_frame().expect("serialise");
+            assert!(frame.payload_json.len() < 64 * 1024);
+            assert_eq!(bob.apply("alice", op), CanvasOutcome::SnapshotMerged);
+        }
+        assert_eq!(bob.ordered_images(), alice.ordered_images());
+        assert_eq!(bob.ordered_images()[0].bytes().unwrap(), bytes);
+        // A sender claiming verified with no pieces does
+        // not fool the merge.
+        let mut forged = alice.ordered_images()[0].clone();
+        forged.pieces.clear();
+        forged.verified = true;
+        let mut carol = CanvasBoard::default();
+        carol.merge_snapshot(0, &[], &[], &[], &[forged], &[]);
+        assert!(!carol.ordered_images()[0].is_complete());
+        // Pre-image saved board (no `images` field) loads.
+        let board: CanvasBoard =
+            serde_json::from_str("{\"epoch\":2,\"strokes\":{},\"tombstones\":[]}")
+                .expect("old board");
+        assert!(board.images.is_empty());
     }
 }

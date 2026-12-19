@@ -132,7 +132,7 @@ fn local_keys_from_identity(
     identity: &Identity,
 ) -> Result<(HybridKemKeypair, HybridSigningKeypair)> {
     // Serialised identity = all long-term secrets: wiped on drop.
-    let bytes = Zeroizing::new(identity.to_bytes());
+    let bytes = identity.to_bytes();
     if bytes.len() < 6 || &bytes[..6] != b"YZID02" {
         return Err(crate::MessagingError::Invalid(
             "bad identity magic (expected YZID02)".into(),
@@ -154,9 +154,10 @@ fn local_keys_from_identity(
     let x25519_secret: [u8; 32] = x25519_field
         .try_into()
         .map_err(|_| crate::MessagingError::Invalid("X25519 secret must be 32 bytes".into()))?;
-    let signing = HybridSigningKeypair::from_secret_bytes(ed25519_secret, mldsa_field.to_vec())
-        .map_err(crate::MessagingError::Crypto)?;
-    let kem = HybridKemKeypair::from_secret_bytes(mlkem_field.to_vec(), x25519_secret)
+    let signing =
+        HybridSigningKeypair::from_secret_bytes(Zeroizing::new(ed25519_secret), mldsa_field)
+            .map_err(crate::MessagingError::Crypto)?;
+    let kem = HybridKemKeypair::from_secret_bytes(mlkem_field, Zeroizing::new(x25519_secret))
         .map_err(crate::MessagingError::Crypto)?;
     Ok((kem, signing))
 }
@@ -551,11 +552,12 @@ impl MessagingSession {
     ///
     /// Returns an error when the peer is unknown or has no completed
     /// session.
-    pub fn session_handshake_hash(&self, peer_id: &str) -> Result<[u8; 32]> {
+    pub fn session_handshake_hash(&self, peer_id: &str) -> Result<Zeroizing<[u8; 32]>> {
         let peer_keys = self.peer_keys.lock().map_err(|e| lock_error(&e))?;
         peer_keys
             .get(peer_id)
             .and_then(|keys| keys.handshake_hash)
+            .map(Zeroizing::new)
             .ok_or_else(|| {
                 crate::MessagingError::Invalid(format!("no completed session for peer {peer_id}"))
             })
@@ -946,7 +948,7 @@ impl MessagingSession {
         sender_id: &str,
         ratchet_bytes: &[u8],
         metadata_ciphertext: &[u8],
-    ) -> Result<([u8; 32], Vec<u8>)> {
+    ) -> Result<(Zeroizing<[u8; 32]>, Vec<u8>)> {
         let message =
             RatchetMessage::from_bytes(ratchet_bytes).map_err(crate::MessagingError::Crypto)?;
         let key = {
@@ -975,7 +977,7 @@ impl MessagingSession {
         group_id: Uuid,
         epoch: u32,
         sender_id: &str,
-        key: [u8; 32],
+        key: Zeroizing<[u8; 32]>,
     ) -> Result<()> {
         let mut groups = self.groups.lock().map_err(|e| lock_error(&e))?;
         // Never downgrade: a replayed key frame from an older
@@ -2079,7 +2081,10 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_file(&path);
-        (Arc::new(Store::open(&path, [7u8; 32]).unwrap()), path)
+        (
+            Arc::new(Store::open(&path, zeroize::Zeroizing::new([7u8; 32])).unwrap()),
+            path,
+        )
     }
 
     fn cleanup(path: &PathBuf) {
