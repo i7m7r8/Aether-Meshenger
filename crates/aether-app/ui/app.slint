@@ -133,6 +133,15 @@ struct SearchResultItem {
     avatar-index: int,
 }
 
+// One saved/recent search row: label (name or query or
+// filter summary) + detail (filter summary). Tap applies
+// the whole spec (query + chips) in Rust.
+struct SearchHistoryItem {
+    id: string,
+    label: string,
+    detail: string,
+}
+
 // One notification profile row (Settings). Rust fills status
 // / schedule text from the real book; `manual` is the
 // turned-on-now activation, `active` includes schedules.
@@ -316,6 +325,10 @@ struct MessageItem {
     // message (localised in Rust; empty elsewhere). No time is
     // shown until the store records receipt times.
     seen-label: string,
+    // Channel aggregate view count ("3 views" / "3 ভিউ"),
+    // self-reported; empty outside channels, at zero, or
+    // when read receipts are off (reciprocity).
+    views-label: string,
     // Pinned in this conversation (Rust fills from the pin
     // book): the action sheet says Unpin, not Pin, for it.
     pinned: bool,
@@ -339,44 +352,26 @@ struct JourneyStepItem {
     last: bool,
 }
 
-// One whiteboard stroke (collaborative canvas): SVG-style
-// path commands in normalised 0..10000 coordinates, colour
-// and width in the same normalised units. Rust fills from
-// the CRDT board; the overlay renders one Path per stroke.
-struct CanvasStrokeItem {
+// One whiteboard item in unified paint order (back to
+// front, Rust fills from the CRDT z-order): kind 0 = path
+// (stroke/shape), 1 = text label, 2 = image. One model in
+// paint order because Slint has no z-index — declaration
+// order is paint order, so layers need a single list.
+struct CanvasItem {
+    kind: int,
     commands: string,
     color: color,
     width: float,
-    // Closed shape with painted area (shapes tool).
     filled: bool,
-    // Selected with the move tool (shapes only): halo.
     selected: bool,
-}
-
-// One whiteboard text label: typed text at a normalised
-// top-left position, font size in the same normalised
-// units. Rust fills from the CRDT board.
-struct CanvasTextItem {
     text: string,
-    color: color,
     x: float,
     y: float,
     size: float,
-    selected: bool,
-}
-
-// One whiteboard inserted image (backdrop layer under
-// the drawing): decoded picture when every piece has
-// arrived and verified, otherwise a labelled progress
-// placeholder. Geometry is normalised 0..10000.
-struct CanvasImageItem {
     image: image,
     has-image: bool,
-    x: float,
-    y: float,
-    width: float,
-    height: float,
-    selected: bool,
+    img-width: float,
+    img-height: float,
     label: string,
 }
 
@@ -873,11 +868,26 @@ export component AppWindow inherits Window {
     // "year"), kind ("" | "text" | "media" | "voice" |
     // "files" | "polls" | "location"). Empty = filter off.
     in-out property <string> search-sender-filter: "";
+    // Display name when the sender filter is a specific
+    // contact picked from the picker (filter holds peer id).
+    in-out property <string> search-sender-label: "";
+    in-out property <bool> show-search-sender-picker: false;
+    in-out property <string> search-sender-picker-query: "";
+    in-out property <[ContactItem]> search-sender-contacts: [];
     in-out property <string> search-date-filter: "";
     in-out property <string> search-kind-filter: "";
     // Per-message snippet results (empty unless searching);
     // Rust fills from the same resolver as the chat rows.
     in-out property <[SearchResultItem]> search-results: [];
+    // Saved + recent searches (encrypted book in Rust);
+    // shown while the search box is idle, like Telegram.
+    in-out property <[SearchHistoryItem]> saved-searches: [];
+    in-out property <[SearchHistoryItem]> recent-searches: [];
+    // True when the current query+chips already match a
+    // saved search (Save button becomes "Saved ✓").
+    in-out property <bool> current-search-saved: false;
+    in-out property <string> renaming-search-id: "";
+    in-out property <string> rename-search-input: "";
     // Message jumped to from a search result: accent border
     // until another chat/message is opened.
     in-out property <string> highlighted-message-id: "";
@@ -1023,6 +1033,17 @@ export component AppWindow inherits Window {
     in-out property <string> group-leg-diagnostics-text: "";
     in-out property <string> settings-error: "";
     in-out property <string> busy-text: "";
+    // Video transcode progress banner (Rust
+    // `transcode_progress_app`): shown while a Standard/High
+    // video send re-encodes on Android. Percent is the
+    // measured slowest job, -1 = indeterminate (container
+    // stated no duration); count > 1 means several videos
+    // are transcoding at once; cancelling flips the button
+    // to its winding-down state until the jobs end.
+    in-out property <bool> transcode-active: false;
+    in-out property <int> transcode-percent: -1;
+    in-out property <int> transcode-count: 0;
+    in-out property <bool> transcode-cancelling: false;
     in-out property <string> relay-warning: "";
     in-out property <bool> backup-restart-needed: false;
     // True on desktop (files can be opened by another app from a
@@ -1113,9 +1134,7 @@ export component AppWindow inherits Window {
     // strokes + status from Rust, live preview path while
     // drawing, colour/width chip selection by index.
     in-out property <bool> canvas-visible: false;
-    in-out property <[CanvasStrokeItem]> canvas-strokes: [];
-    in-out property <[CanvasTextItem]> canvas-texts: [];
-    in-out property <[CanvasImageItem]> canvas-images: [];
+    in-out property <[CanvasItem]> canvas-items: [];
     // 0 = pen, 1 = text tool, 2 = move/resize label or
     // shape, 3 = shapes tool.
     in-out property <int> canvas-tool: 0;
@@ -1386,6 +1405,9 @@ export component AppWindow inherits Window {
     // (privacy, default on). Wired by Rust
     // (`rename_attachments`).
     in-out property <bool> rename-attachments: true;
+    // Clipboard auto-clear delay seconds: 15|30|60|120|300,
+    // 0 = never. Wired by Rust (`clipboard_clear_secs`).
+    in-out property <int> clipboard-clear-secs: 60;
     // Media send quality (Signal): standard | high | original.
     in-out property <string> media-send-quality: "standard";
     in-out property <bool> app-lock-enabled: false;
@@ -1561,6 +1583,12 @@ export component AppWindow inherits Window {
     // Search result tap: open the chat, jump to the message.
     callback open-search-result(string, string);
     callback load-older-messages();
+    // Per-post channel views: a message row entered/left
+    // the viewport (geometry on the row delegate below).
+    // Rust dwells it 600 ms before counting a view, so a
+    // fast fling past a post never counts.
+    callback message-viewport-visible(string);
+    callback message-viewport-hidden(string);
     callback open-contact-chat(string);
     callback rename-contact(string, string);
     callback delete-contact(string);
@@ -1599,6 +1627,7 @@ export component AppWindow inherits Window {
     callback set-reply(string);
     callback clear-reply();
     callback pick-media();
+    callback cancel-video-transcode();
     callback set-view-once-next(bool);
     callback pick-voice();
     callback play-voice-message(string);
@@ -1689,6 +1718,18 @@ export component AppWindow inherits Window {
     // system haptic setting is off.
     callback haptic-feedback(string);
     callback search-chats();
+    // Sender contact picker: Rust fills the filtered list.
+    callback search-sender-picker-query(string);
+    // Saved/recent searches: Enter commits a recent, save
+    // pins the current spec, row tap applies by id.
+    callback search-commit();
+    callback save-current-search();
+    callback apply-search-history(string);
+    callback pin-recent-search(string);
+    callback rename-saved-search(string, string);
+    callback delete-saved-search(string);
+    callback delete-recent-search(string);
+    callback clear-recent-searches();
     // Profile overlay (Modern UI): fill + show the overlay.
     callback open-my-profile();
     callback open-peer-profile();
@@ -1704,6 +1745,7 @@ export component AppWindow inherits Window {
     callback canvas-label-drag(int, float, float, float, float);
     // Resize selected label: -1 smaller, +1 bigger.
     callback canvas-label-resize(int);
+    callback canvas-z-order(int);
     // Shapes tool: phase 0 down / 1 move / 2 up / 3 cancel,
     // kind chip, filled, colour/width chips, board px.
     callback canvas-shape-drag(int, int, bool, int, int, float, float, float, float);
@@ -1737,6 +1779,7 @@ export component AppWindow inherits Window {
     callback keep-chats-archived-changed(bool);
     callback strip-media-metadata-changed(bool);
     callback rename-attachments-changed(bool);
+    callback clipboard-clear-secs-changed(int);
     callback media-send-quality-changed(string);
     callback app-lock-enabled-changed(bool);
     callback app-lock-set-pin(string, string, string);
@@ -2137,6 +2180,9 @@ export component AppWindow inherits Window {
                             selection-background-color: col-accent;
                             selection-foreground-color: col-on-accent;
                             edited => { root.search-chats(); }
+                            // Enter commits the search to recents
+                            // (keystrokes alone never record).
+                            accepted => { root.search-commit(); }
                         }
                     } }
                     // Signal-style search filter chips: sender /
@@ -2155,10 +2201,22 @@ export component AppWindow inherits Window {
                                 height: 36px; background: search-sender-filter == chip.code ? col-accent : col-btn; border-radius: 18px;
                                 accessible-role: tab; accessible-label: chip.label;
                                 accessible-item-selected: search-sender-filter == chip.code;
-                                accessible-action-default => { search-sender-filter = chip.code; root.search-chats(); }
+                                accessible-action-default => { search-sender-filter = chip.code; search-sender-label = ""; show-search-sender-picker = false; root.search-chats(); }
                                 HorizontalLayout { padding-left: 12px; padding-right: 12px;
                                     Text { text: chip.label; font-size: 12px * Theme.font-scale; font-weight: 600; color: search-sender-filter == chip.code ? col-on-accent : col-on-chip; vertical-alignment: center; } }
-                                TouchArea { clicked => { search-sender-filter = chip.code; root.search-chats(); } }
+                                TouchArea { clicked => { search-sender-filter = chip.code; search-sender-label = ""; show-search-sender-picker = false; root.search-chats(); } }
+                            }
+                            // Specific-contact sender: opens the
+                            // picker panel below; chip shows the
+                            // picked name while active.
+                            Rectangle {
+                                height: 36px; background: search-sender-label != "" ? col-accent : col-btn; border-radius: 18px;
+                                accessible-role: tab; accessible-label: search-sender-label != "" ? search-sender-label : S.search-filter-contact;
+                                accessible-item-selected: search-sender-label != "";
+                                accessible-action-default => { show-search-sender-picker = !show-search-sender-picker; if show-search-sender-picker { root.search-sender-picker-query(search-sender-picker-query); } }
+                                HorizontalLayout { padding-left: 12px; padding-right: 12px;
+                                    Text { text: search-sender-label != "" ? search-sender-label : S.search-filter-contact; font-size: 12px * Theme.font-scale; font-weight: 600; color: search-sender-label != "" ? col-on-accent : col-on-chip; vertical-alignment: center; overflow: elide; } }
+                                TouchArea { clicked => { show-search-sender-picker = !show-search-sender-picker; if show-search-sender-picker { root.search-sender-picker-query(search-sender-picker-query); } } }
                             }
                             Text { text: S.search-filter-date; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-muted; vertical-alignment: center; }
                             for chip in [{ code: "", label: S.search-filter-any-date }, { code: "today", label: S.search-filter-today }, { code: "week", label: S.search-filter-week }, { code: "month", label: S.search-filter-month }, { code: "year", label: S.search-filter-year }]: Rectangle {
@@ -2183,10 +2241,197 @@ export component AppWindow inherits Window {
                             if search-sender-filter != "" || search-date-filter != "" || search-kind-filter != "": Rectangle {
                                 height: 36px; background: col-btn; border-radius: 18px;
                                 accessible-role: button; accessible-label: S.search-filter-clear;
-                                accessible-action-default => { search-sender-filter = ""; search-date-filter = ""; search-kind-filter = ""; root.search-chats(); }
+                                accessible-action-default => { search-sender-filter = ""; search-sender-label = ""; show-search-sender-picker = false; search-date-filter = ""; search-kind-filter = ""; root.search-chats(); }
                                 HorizontalLayout { padding-left: 12px; padding-right: 12px;
                                     Text { text: S.search-filter-clear; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-danger; vertical-alignment: center; } }
-                                TouchArea { clicked => { search-sender-filter = ""; search-date-filter = ""; search-kind-filter = ""; root.search-chats(); } }
+                                TouchArea { clicked => { search-sender-filter = ""; search-sender-label = ""; show-search-sender-picker = false; search-date-filter = ""; search-kind-filter = ""; root.search-chats(); } }
+                            }
+                        }
+                    }
+                    // Sender contact picker panel: search by
+                    // name, tap a contact to filter messages
+                    // from exactly that peer.
+                    if show-search-sender-picker: VerticalLayout {
+                        padding-left: 16px; padding-right: 16px; spacing: 6px;
+                        Text { text: S.search-filter-pick-contact; font-size: 12px * Theme.font-scale; font-weight: 700; color: col-muted; }
+                        Rectangle {
+                            height: 40px; background: col-raised; border-radius: 20px;
+                            Icon { name: "search"; size: 18px; tint: col-muted; x: 14px; y: (parent.height - self.height) / 2; }
+                            Text { text: S.search-filter-search-contacts; x: 38px; font-size: 15px * Theme.font-scale; color: col-muted; visible: search-sender-picker-query == ""; height: parent.height; vertical-alignment: center; }
+                            TextInput {
+                                accessible-label: S.search-filter-search-contacts;
+                                x: 38px; width: parent.width - 50px; height: parent.height; min-width: 0px;
+                                text <=> search-sender-picker-query;
+                                font-size: 15px * Theme.font-scale; color: col-text; vertical-alignment: center;
+                                selection-background-color: col-accent; selection-foreground-color: col-on-accent;
+                                edited => { root.search-sender-picker-query(search-sender-picker-query); }
+                            }
+                        }
+                        if search-sender-contacts.length == 0: Text { text: S.search-filter-no-contacts; font-size: 13px * Theme.font-scale; color: col-muted; horizontal-alignment: center; }
+                        ListView {
+                            height: 208px;
+                            for contact in search-sender-contacts: Rectangle {
+                                height: 52px; clip: true;
+                                background: search-sender-filter == contact.peer-id ? col-raised : col-bg;
+                                border-radius: 12px;
+                                accessible-role: button; accessible-label: contact.name;
+                                accessible-action-default => { search-sender-filter = contact.peer-id; search-sender-label = contact.name; show-search-sender-picker = false; root.search-chats(); }
+                                HorizontalLayout {
+                                    padding-left: 12px; padding-right: 12px; spacing: 12px;
+                                    Rectangle {
+                                        width: 36px; height: 36px; background: col-raised; border-radius: 18px;
+                                        Text { text: "æ"; font-size: 14px * Theme.font-scale; font-weight: 700; color: col-accent-text; horizontal-alignment: center; vertical-alignment: center; }
+                                    }
+                                    VerticalLayout {
+                                        horizontal-stretch: 1; min-width: 0px; alignment: center;
+                                        Text { text: contact.name; font-size: 15px * Theme.font-scale; font-weight: 600; color: col-text; overflow: elide; }
+                                        Text { text: contact.peer-id; font-size: 11px * Theme.font-scale; color: col-text2; overflow: elide; }
+                                    }
+                                    if search-sender-filter == contact.peer-id: Text { text: "✓"; font-size: 16px * Theme.font-scale; font-weight: 700; color: col-accent-text; vertical-alignment: center; }
+                                }
+                                TouchArea { clicked => { search-sender-filter = contact.peer-id; search-sender-label = contact.name; show-search-sender-picker = false; root.search-chats(); } }
+                            }
+                        }
+                    }
+                    // Save-this-search row while a search is
+                    // active; saved/recent sections while idle
+                    // (Telegram-style, encrypted book in Rust).
+                    if search-text != "" || search-sender-filter != "" || search-date-filter != "" || search-kind-filter != "": HorizontalLayout {
+                        padding-left: 16px; padding-right: 16px;
+                        Rectangle {
+                            height: 36px; border-radius: 18px;
+                            background: current-search-saved ? col-raised : col-btn;
+                            accessible-role: button;
+                            accessible-label: current-search-saved ? S.search-saved-state : S.search-save-current;
+                            accessible-action-default => { if !current-search-saved { root.save-current-search(); } }
+                            HorizontalLayout { padding-left: 12px; padding-right: 12px; spacing: 6px;
+                                Icon { name: "pin"; size: 14px; tint: current-search-saved ? col-accent-text : col-text; }
+                                Text { text: current-search-saved ? S.search-saved-state : S.search-save-current; font-size: 12px * Theme.font-scale; font-weight: 600; color: current-search-saved ? col-accent-text : col-text; vertical-alignment: center; } }
+                            TouchArea { clicked => { if !current-search-saved { root.save-current-search(); } } }
+                        }
+                    }
+                    if search-text == "" && search-sender-filter == "" && search-date-filter == "" && search-kind-filter == "" && saved-searches.length > 0: VerticalLayout {
+                        padding-left: 16px; padding-right: 16px; spacing: 4px;
+                        Text { text: S.search-saved; font-size: 12px * Theme.font-scale; font-weight: 700; color: col-muted; }
+                        ListView {
+                            height: min(saved-searches.length * 52px, 156px);
+                            for item in saved-searches: Rectangle {
+                                height: 52px; clip: true; border-radius: 12px;
+                                HorizontalLayout {
+                                    padding-left: 8px; padding-right: 4px; spacing: 4px;
+                                    Rectangle {
+                                        horizontal-stretch: 1; min-width: 0px;
+                                        accessible-role: button;
+                                        accessible-label: S.search-apply + ": " + item.label + (item.detail != "" ? ", " + item.detail : "");
+                                        accessible-action-default => { root.apply-search-history(item.id); }
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            Icon { name: "pin"; size: 18px; tint: col-accent-text; }
+                                            VerticalLayout {
+                                                horizontal-stretch: 1; min-width: 0px; alignment: center;
+                                                Text { text: item.label; font-size: 15px * Theme.font-scale; font-weight: 600; color: col-text; overflow: elide; }
+                                                if item.detail != "": Text { text: item.detail; font-size: 12px * Theme.font-scale; color: col-text2; overflow: elide; }
+                                            }
+                                        }
+                                        TouchArea { clicked => { root.apply-search-history(item.id); } }
+                                    }
+                                    Rectangle {
+                                        width: 44px; height: 44px; border-radius: 22px;
+                                        accessible-role: button; accessible-label: S.search-rename + ": " + item.label;
+                                        accessible-action-default => { renaming-search-id = item.id; rename-search-input = item.label; }
+                                        Icon { name: "edit"; size: 18px; tint: col-muted; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+                                        TouchArea { clicked => { renaming-search-id = item.id; rename-search-input = item.label; } }
+                                    }
+                                    Rectangle {
+                                        width: 44px; height: 44px; border-radius: 22px;
+                                        accessible-role: button; accessible-label: S.search-delete + ": " + item.label;
+                                        accessible-action-default => { root.delete-saved-search(item.id); }
+                                        Icon { name: "trash"; size: 18px; tint: col-danger; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+                                        TouchArea { clicked => { root.delete-saved-search(item.id); } }
+                                    }
+                                }
+                            }
+                        }
+                        if renaming-search-id != "": HorizontalLayout {
+                            spacing: 8px;
+                            Rectangle {
+                                horizontal-stretch: 1; min-width: 0px; height: 40px; background: col-raised; border-radius: 20px;
+                                Text { text: S.search-rename-hint; x: 14px; font-size: 14px * Theme.font-scale; color: col-muted; visible: rename-search-input == ""; height: parent.height; vertical-alignment: center; }
+                                TextInput {
+                                    accessible-label: S.search-rename-hint;
+                                    x: 14px; width: parent.width - 24px; height: parent.height; min-width: 0px;
+                                    text <=> rename-search-input;
+                                    font-size: 14px * Theme.font-scale; color: col-text; vertical-alignment: center;
+                                    selection-background-color: col-accent; selection-foreground-color: col-on-accent;
+                                    accepted => { root.rename-saved-search(renaming-search-id, rename-search-input); renaming-search-id = ""; }
+                                }
+                            }
+                            Rectangle {
+                                width: 72px; height: 40px; background: col-accent; border-radius: 20px;
+                                accessible-role: button; accessible-label: S.save;
+                                accessible-action-default => { root.rename-saved-search(renaming-search-id, rename-search-input); renaming-search-id = ""; }
+                                Text { text: S.save; font-size: 13px * Theme.font-scale; font-weight: 700; color: col-on-accent; horizontal-alignment: center; vertical-alignment: center; }
+                                TouchArea { clicked => { root.rename-saved-search(renaming-search-id, rename-search-input); renaming-search-id = ""; } }
+                            }
+                            Rectangle {
+                                width: 72px; height: 40px; background: col-btn; border-radius: 20px;
+                                accessible-role: button; accessible-label: S.cancel;
+                                accessible-action-default => { renaming-search-id = ""; }
+                                Text { text: S.cancel; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; horizontal-alignment: center; vertical-alignment: center; }
+                                TouchArea { clicked => { renaming-search-id = ""; } }
+                            }
+                        }
+                    }
+                    if search-text == "" && search-sender-filter == "" && search-date-filter == "" && search-kind-filter == "" && recent-searches.length > 0: VerticalLayout {
+                        padding-left: 16px; padding-right: 16px; spacing: 4px;
+                        HorizontalLayout {
+                            Text { text: S.search-recent; font-size: 12px * Theme.font-scale; font-weight: 700; color: col-muted; vertical-alignment: center; horizontal-stretch: 1; }
+                            Rectangle {
+                                height: 32px; border-radius: 16px;
+                                accessible-role: button; accessible-label: S.search-clear-recents;
+                                accessible-action-default => { root.clear-recent-searches(); }
+                                HorizontalLayout { padding-left: 10px; padding-right: 10px;
+                                    Text { text: S.search-clear-recents; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-danger; vertical-alignment: center; } }
+                                TouchArea { clicked => { root.clear-recent-searches(); } }
+                            }
+                        }
+                        ListView {
+                            height: min(recent-searches.length * 52px, 208px);
+                            for item in recent-searches: Rectangle {
+                                height: 52px; clip: true; border-radius: 12px;
+                                HorizontalLayout {
+                                    padding-left: 8px; padding-right: 4px; spacing: 4px;
+                                    Rectangle {
+                                        horizontal-stretch: 1; min-width: 0px;
+                                        accessible-role: button;
+                                        accessible-label: S.search-apply + ": " + item.label + (item.detail != "" ? ", " + item.detail : "");
+                                        accessible-action-default => { root.apply-search-history(item.id); }
+                                        HorizontalLayout {
+                                            spacing: 10px;
+                                            Icon { name: "clock"; size: 18px; tint: col-muted; }
+                                            VerticalLayout {
+                                                horizontal-stretch: 1; min-width: 0px; alignment: center;
+                                                Text { text: item.label; font-size: 15px * Theme.font-scale; color: col-text; overflow: elide; }
+                                                if item.detail != "": Text { text: item.detail; font-size: 12px * Theme.font-scale; color: col-text2; overflow: elide; }
+                                            }
+                                        }
+                                        TouchArea { clicked => { root.apply-search-history(item.id); } }
+                                    }
+                                    Rectangle {
+                                        width: 44px; height: 44px; border-radius: 22px;
+                                        accessible-role: button; accessible-label: S.search-pin + ": " + item.label;
+                                        accessible-action-default => { root.pin-recent-search(item.id); }
+                                        Icon { name: "pin"; size: 18px; tint: col-muted; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+                                        TouchArea { clicked => { root.pin-recent-search(item.id); } }
+                                    }
+                                    Rectangle {
+                                        width: 44px; height: 44px; border-radius: 22px;
+                                        accessible-role: button; accessible-label: S.search-delete + ": " + item.label;
+                                        accessible-action-default => { root.delete-recent-search(item.id); }
+                                        Icon { name: "close"; size: 18px; tint: col-muted; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+                                        TouchArea { clicked => { root.delete-recent-search(item.id); } }
+                                    }
+                                }
                             }
                         }
                     }
@@ -2471,7 +2716,7 @@ export component AppWindow inherits Window {
                                 TouchArea {
                                     accessible-role: button;
                                     accessible-label: S.clear-search;
-                                    accessible-action-default => { search-text = ""; search-sender-filter = ""; search-date-filter = ""; search-kind-filter = ""; root.search-chats(); } clicked => { search-text = ""; search-sender-filter = ""; search-date-filter = ""; search-kind-filter = ""; root.search-chats(); } }
+                                    accessible-action-default => { search-text = ""; search-sender-filter = ""; search-sender-label = ""; show-search-sender-picker = false; search-date-filter = ""; search-kind-filter = ""; root.search-chats(); } clicked => { search-text = ""; search-sender-filter = ""; search-sender-label = ""; show-search-sender-picker = false; search-date-filter = ""; search-kind-filter = ""; root.search-chats(); } }
                             }
                         }
                         if !(search-text != "" || search-sender-filter != "" || search-date-filter != "" || search-kind-filter != ""): HorizontalLayout {
@@ -2605,6 +2850,14 @@ export component AppWindow inherits Window {
                                 + (chat.unread > 0 ? ", " + chat.unread + " " + S.a11y-unread : "")
                                 + (chat.last-message != "" ? ", " + chat.last-message : "");
                             accessible-action-default => { self.tapped(); }
+                            // TalkBack long-press custom action
+                            // (talkback-bridge): the marker id
+                            // carries the localised menu label,
+                            // expand invokes the same handler
+                            // as the 450ms touch long-press.
+                            accessible-id: "aether-long-press:" + S.a11y-chat-actions;
+                            accessible-expandable: true;
+                            accessible-action-expand => { self.long-pressed(); }
                             tapped => {
                                 if (forward-pick-for != "") {
                                     root.forward-to-chat(forward-pick-for, chat.name);
@@ -3438,9 +3691,43 @@ export component AppWindow inherits Window {
                                 self.ensure-row-visible(root.messages.length - 1, ScrollBehavior.instant);
                             }
                         }
-                    for msg in messages: VerticalLayout {
+                    for msg in messages: msg-row := VerticalLayout {
                         spacing: 4px;
                         padding-bottom: 6px;
+                        // Per-post viewport tracking (channel
+                        // views): overlap of this row with the
+                        // message list, in window coordinates.
+                        // Referencing `content-y` re-evaluates
+                        // the overlap on every scroll step.
+                        // At least half the row — or half the
+                        // viewport for rows taller than it —
+                        // must show, on the chats page, unlocked,
+                        // in a channel; Rust then dwells 600 ms
+                        // before counting the view.
+                        property <length> viewport-overlap:
+                            Math.min(self.absolute-position.y + self.height,
+                                     msg-list.absolute-position.y + msg-list.height)
+                            - Math.max(self.absolute-position.y,
+                                       msg-list.absolute-position.y)
+                            + msg-list.content-y * 0;
+                        property <bool> in-viewport:
+                            root.current-chat-kind == "channel"
+                            && root.current-page == "chats"
+                            && !root.locked
+                            && self.viewport-overlap
+                                >= Math.min(self.height, msg-list.height) / 2;
+                        changed in-viewport => {
+                            if (self.in-viewport) {
+                                root.message-viewport-visible(msg.id);
+                            } else {
+                                root.message-viewport-hidden(msg.id);
+                            }
+                        }
+                        init => {
+                            if (self.in-viewport) {
+                                root.message-viewport-visible(msg.id);
+                            }
+                        }
                         // Date separator: a centred pill on the
                         // first message of each day (Rust sets
                         // date-label only there, else "").
@@ -3536,6 +3823,17 @@ export component AppWindow inherits Window {
                                     accessible-label: (msg.text != "" ? msg.text : msg.media-label)
                                         + ", " + S.a11y-message-actions;
                                     accessible-action-default => { self.long-pressed(); }
+                                    // TalkBack long-press custom
+                                    // action, same sheet as the
+                                    // default action above.
+                                    // In select mode long-press
+                                    // toggles instead of opening
+                                    // options, so no marker then
+                                    // (the shield's default action
+                                    // is the toggle).
+                                    accessible-id: selection-active ? "" : "aether-long-press:" + S.a11y-message-actions;
+                                    accessible-expandable: true;
+                                    accessible-action-expand => { self.long-pressed(); }
                                     max-offset: 88px;
                                     allow-left: false;
                                     threshold: 64px;
@@ -3982,6 +4280,12 @@ export component AppWindow inherits Window {
                         if msg.seen-label != "": HorizontalLayout {
                             alignment: end;
                             Text { text: msg.seen-label; font-size: 11px * Theme.font-scale; font-weight: 600; color: col-text2; }
+                        }
+                        if msg.views-label != "": HorizontalLayout {
+                            alignment: end;
+                            accessible-role: text;
+                            accessible-label: msg.views-label + " (" + S.channel-views-self-reported + ")";
+                            Text { text: msg.views-label; font-size: 11px * Theme.font-scale; color: col-text2; }
                         }
                         if msg.retry-label != "": HorizontalLayout {
                             alignment: end;
@@ -8273,6 +8577,24 @@ export component AppWindow inherits Window {
                             }
                         }
                         Text { text: S.rename-attachments-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        // Clipboard auto-clear delay (privacy):
+                        // bearer links / message copies leave the
+                        // system clipboard after the picked time.
+                        Text { text: S.clipboard-clear; font-size: 15px * Theme.font-scale; color: col-text; wrap: word-wrap; }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            for opt in [{v: 15, label: S.clipboard-clear-15}, {v: 30, label: S.clipboard-clear-30}, {v: 60, label: S.clipboard-clear-60}, {v: 120, label: S.clipboard-clear-120}, {v: 300, label: S.clipboard-clear-300}, {v: 0, label: S.clipboard-clear-never}]: Rectangle {
+                                horizontal-stretch: 1; min-width: 0px; height: 36px; border-radius: 18px;
+                                background: clipboard-clear-secs == opt.v ? col-accent : col-bg;
+                                accessible-role: button;
+                                accessible-label: S.clipboard-clear + " — " + opt.label;
+                                accessible-item-selected: clipboard-clear-secs == opt.v;
+                                accessible-action-default => { clipboard-clear-secs = opt.v; root.clipboard-clear-secs-changed(opt.v); }
+                                Text { text: opt.label; font-size: 12px * Theme.font-scale; color: clipboard-clear-secs == opt.v ? white : col-text2; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+                                TouchArea { y: -6px; height: 48px; clicked => { clipboard-clear-secs = opt.v; root.clipboard-clear-secs-changed(opt.v); } }
+                            }
+                        }
+                        Text { text: S.clipboard-clear-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         // Cover traffic (innovation beyond Signal):
                         // decoy frames fill silence gaps so network
                         // observers see steadier timing. Off default.
@@ -10001,6 +10323,111 @@ export component AppWindow inherits Window {
             }
         }
     }
+    // ---- Video transcode progress banner ----
+    // Bottom card over the current page (above the bottom
+    // nav on phones): measured percent + bar + Cancel.
+    // Cancel stops the send entirely (the note says so);
+    // it never falls back to the original file silently.
+    if transcode-active: Rectangle {
+        width: min(root.width - 24px, 520px);
+        x: (root.width - self.width) / 2;
+        y: root.height - self.height - (show-bottom-nav ? 76px : 16px);
+        background: col-surface;
+        border-radius: 16px;
+        border-width: 1px;
+        border-color: col-border;
+        drop-shadow-blur: 16px;
+        drop-shadow-color: col-scrim;
+        VerticalLayout {
+            padding: 14px;
+            spacing: 8px;
+            HorizontalLayout {
+                spacing: 12px;
+                cross-axis-alignment: center;
+                VerticalLayout {
+                    spacing: 2px;
+                    horizontal-stretch: 1;
+                    Text {
+                        text: transcode-count > 1
+                            ? S.transcode-preparing + " (" + transcode-count + ")"
+                            : S.transcode-preparing;
+                        font-size: 14px * Theme.font-scale;
+                        font-weight: 600;
+                        color: col-text;
+                        wrap: word-wrap;
+                        accessible-role: text;
+                        accessible-label: self.text;
+                    }
+                    Text {
+                        text: transcode-cancelling
+                            ? S.transcode-cancelling
+                            : transcode-percent >= 0
+                                ? transcode-percent + "%"
+                                : S.transcode-working;
+                        font-size: 12px * Theme.font-scale;
+                        color: col-text2;
+                        accessible-role: text;
+                        accessible-label: S.transcode-preparing + " " + self.text;
+                    }
+                }
+                Rectangle {
+                    width: 92px;
+                    height: 44px;
+                    border-radius: 22px;
+                    background: transcode-cancelling ? col-raised : col-danger-bg;
+                    Text {
+                        text: S.cancel;
+                        font-size: 13px * Theme.font-scale;
+                        font-weight: 600;
+                        color: transcode-cancelling ? col-muted : col-danger;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    TouchArea {
+                        enabled: !transcode-cancelling;
+                        accessible-role: button;
+                        accessible-label: S.transcode-cancel;
+                        accessible-action-default => { root.cancel-video-transcode(); }
+                        clicked => { root.cancel-video-transcode(); }
+                    }
+                }
+            }
+            // Progress track: determinate fill from the
+            // measured percent; indeterminate segment when
+            // the container stated no duration (never a
+            // fake percent). Reduced motion stills it.
+            Rectangle {
+                height: 6px;
+                border-radius: 3px;
+                background: col-raised;
+                clip: true;
+                if transcode-percent >= 0: Rectangle {
+                    x: 0px;
+                    width: parent.width * transcode-percent / 100;
+                    height: parent.height;
+                    border-radius: 3px;
+                    background: col-accent;
+                    animate width { duration: Theme.motion; }
+                }
+                if transcode-percent < 0: Rectangle {
+                    width: parent.width / 3;
+                    height: parent.height;
+                    border-radius: 3px;
+                    background: col-accent;
+                    x: Theme.reduced-motion
+                        ? parent.width / 3
+                        : (parent.width - self.width)
+                            * (0.5 + 0.5 * sin(360deg * animation-tick() / 1.6s));
+                }
+            }
+            Text {
+                text: S.transcode-cancel-note;
+                font-size: 11px * Theme.font-scale;
+                color: col-muted;
+                wrap: word-wrap;
+            }
+        }
+    }
     // ---- Signal verify safety number screen ----
     if safety-verify-visible: Rectangle {
         width: root.width; height: root.height;
@@ -10274,56 +10701,70 @@ export component AppWindow inherits Window {
                 clip: true;
                 accessible-role: image;
                 accessible-label: S.whiteboard-draw + ". " + canvas-status;
-                for item in canvas-images: Rectangle {
-                    x: item.x * parent.width / 10000;
-                    y: item.y * parent.height / 10000;
-                    width: item.width * parent.width / 10000;
-                    height: item.height * parent.height / 10000;
-                    background: item.has-image ? transparent : col-raised;
-                    border-width: item.selected ? 3px : item.has-image ? 0px : 1px;
-                    border-color: item.selected ? #2C6BED : col-hairline;
-                    border-radius: 8px;
-                    clip: true;
-                    accessible-role: image;
-                    accessible-label: S.whiteboard-image + (item.label != "" ? ". " + item.label : "");
-                    if item.has-image: Image {
-                        width: parent.width; height: parent.height;
-                        source: item.image;
-                        image-fit: fill;
-                        accessible-role: none;
-                    }
-                    if item.label != "": Text {
-                        width: parent.width; height: parent.height;
-                        text: item.label;
-                        font-size: 13px * Theme.font-scale;
-                        color: col-text2;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                        wrap: word-wrap;
-                        accessible-role: text;
-                        accessible-live-region: polite;
-                    }
-                }
-                for stroke in canvas-strokes: Path {
+                for item in canvas-items: Rectangle {
                     width: parent.width; height: parent.height;
-                    viewbox-x: 0; viewbox-y: 0; viewbox-width: 10000; viewbox-height: 10000;
-                    commands: stroke.commands;
-                    // Selected shape: wider translucent halo
-                    // under the outline (same path, drawn
-                    // first by the duplicate Path below).
-                    stroke: stroke.selected ? #2C6BED66 : stroke.color;
-                    // Width is normalised (10000 = board width);
-                    // stroke-width itself is element-space.
-                    stroke-width: (stroke.selected ? stroke.width * 3 : stroke.width) * parent.width / 10000;
-                    fill: stroke.filled ? stroke.color : transparent;
-                }
-                for stroke in canvas-strokes: Path {
-                    width: parent.width; height: parent.height;
-                    viewbox-x: 0; viewbox-y: 0; viewbox-width: 10000; viewbox-height: 10000;
-                    commands: stroke.selected ? stroke.commands : "";
-                    stroke: stroke.color;
-                    stroke-width: stroke.width * parent.width / 10000;
-                    fill: stroke.filled ? stroke.color : transparent;
+                    if item.kind == 2: Rectangle {
+                        x: item.x * parent.width / 10000;
+                        y: item.y * parent.height / 10000;
+                        width: item.img-width * parent.width / 10000;
+                        height: item.img-height * parent.height / 10000;
+                        background: item.has-image ? transparent : col-raised;
+                        border-width: item.selected ? 3px : item.has-image ? 0px : 1px;
+                        border-color: item.selected ? #2C6BED : col-hairline;
+                        border-radius: 8px;
+                        clip: true;
+                        accessible-role: image;
+                        accessible-label: S.whiteboard-image + (item.label != "" ? ". " + item.label : "");
+                        if item.has-image: Image {
+                            width: parent.width; height: parent.height;
+                            source: item.image;
+                            image-fit: fill;
+                            accessible-role: none;
+                        }
+                        if item.label != "": Text {
+                            width: parent.width; height: parent.height;
+                            text: item.label;
+                            font-size: 13px * Theme.font-scale;
+                            color: col-text2;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            wrap: word-wrap;
+                            accessible-role: text;
+                            accessible-live-region: polite;
+                        }
+                    }
+                    if item.kind == 0: Path {
+                        width: parent.width; height: parent.height;
+                        viewbox-x: 0; viewbox-y: 0; viewbox-width: 10000; viewbox-height: 10000;
+                        commands: item.commands;
+                        stroke: item.selected ? #2C6BED66 : item.color;
+                        stroke-width: (item.selected ? item.width * 3 : item.width) * parent.width / 10000;
+                        fill: item.filled ? item.color : transparent;
+                    }
+                    if item.kind == 0 && item.selected: Path {
+                        width: parent.width; height: parent.height;
+                        viewbox-x: 0; viewbox-y: 0; viewbox-width: 10000; viewbox-height: 10000;
+                        commands: item.commands;
+                        stroke: item.color;
+                        stroke-width: item.width * parent.width / 10000;
+                        fill: item.filled ? item.color : transparent;
+                    }
+                    if item.kind == 1: Rectangle {
+                        x: item.x * parent.width / 10000;
+                        y: item.y * parent.height / 10000;
+                        width: parent.width - self.x;
+                        height: item.size * parent.width / 10000 * 3 / 2;
+                        background: item.selected ? #2C6BED33 : transparent;
+                        border-radius: 6px;
+                        Text {
+                            width: parent.width;
+                            text: item.text;
+                            color: item.color;
+                            font-size: item.size * canvas-board.width / 10000;
+                            font-weight: 600;
+                            wrap: word-wrap;
+                        }
+                    }
                 }
                 if canvas-preview != "": Path {
                     width: parent.width; height: parent.height;
@@ -10332,22 +10773,6 @@ export component AppWindow inherits Window {
                     stroke: canvas-color-index == 0 ? #111822 : canvas-color-index == 1 ? #2C6BED : canvas-color-index == 2 ? #00D09C : canvas-color-index == 3 ? #E53935 : canvas-color-index == 4 ? #FB8C00 : #8E24AA;
                     stroke-width: (canvas-width-index == 0 ? 30 : canvas-width-index == 1 ? 60 : 130) * parent.width / 10000;
                     fill: canvas-tool == 3 && canvas-shape-filled && canvas-shape-kind >= 1 && canvas-shape-kind != 3 ? (canvas-color-index == 0 ? #111822 : canvas-color-index == 1 ? #2C6BED : canvas-color-index == 2 ? #00D09C : canvas-color-index == 3 ? #E53935 : canvas-color-index == 4 ? #FB8C00 : #8E24AA) : transparent;
-                }
-                for label in canvas-texts: Rectangle {
-                    x: label.x * parent.width / 10000;
-                    y: label.y * parent.height / 10000;
-                    width: parent.width - self.x;
-                    height: label.size * parent.width / 10000 * 3 / 2;
-                    background: label.selected ? #2C6BED33 : transparent;
-                    border-radius: 6px;
-                    Text {
-                        width: parent.width;
-                        text: label.text;
-                        color: label.color;
-                        font-size: label.size * canvas-board.width / 10000;
-                        font-weight: 600;
-                        wrap: word-wrap;
-                    }
                 }
                 TouchArea {
                     accessible-role: button;
@@ -10435,6 +10860,21 @@ export component AppWindow inherits Window {
                     TouchArea {
                         accessible-role: button; accessible-label: resize.label;
                         accessible-action-default => { root.canvas-label-resize(resize.dir); } clicked => { root.canvas-label-resize(resize.dir); } }
+                }
+            }
+            if canvas-tool == 2: HorizontalLayout {
+                spacing: 6px;
+                for layer in [
+                    { label: S.whiteboard-z-front, dir: 0 },
+                    { label: S.whiteboard-z-forward, dir: 2 },
+                    { label: S.whiteboard-z-backward, dir: 3 },
+                    { label: S.whiteboard-z-back, dir: 1 },
+                ]: Rectangle {
+                    horizontal-stretch: 1; height: 44px; border-radius: 22px; background: col-raised;
+                    Text { text: layer.label; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-text; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                    TouchArea {
+                        accessible-role: button; accessible-label: layer.label;
+                        accessible-action-default => { root.canvas-z-order(layer.dir); } clicked => { root.canvas-z-order(layer.dir); } }
                 }
             }
             if canvas-tool == 3: HorizontalLayout {
