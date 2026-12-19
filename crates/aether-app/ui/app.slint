@@ -4799,13 +4799,17 @@ export component AppWindow inherits Window {
                                         if !item.has-image: Text { text: S.gif-label; font-size: 14px * Theme.font-scale; font-weight: 700; color: col-muted; horizontal-alignment: center; }
                                         Text { text: item.label; font-size: 11px * Theme.font-scale; color: col-text; horizontal-alignment: center; overflow: elide; }
                                     }
-                                    TouchArea {
+                                    GestureArea {
                                         accessible-role: button;
                                         accessible-label: item.label;
                                         accessible-id: "aether-grid:3";
                                         accessible-item-index: row-idx * 3 + cell-idx;
                                         accessible-item-count: gif-total;
-                                        accessible-action-default => { show-gif-picker = false; root.send-gif(item.name); } clicked => { show-gif-picker = false; root.send-gif(item.name); } }
+                                        accessible-expandable: true;
+                                        accessible-action-default => { show-gif-picker = false; root.send-gif(item.name); }
+                                        accessible-action-expand => { root.save-gif(item.name); }
+                                        tapped => { show-gif-picker = false; root.send-gif(item.name); }
+                                        long-pressed => { root.haptic-feedback("long-press"); root.save-gif(item.name); } }
                                 }
                                 if row.cells.length < 3: Rectangle { horizontal-stretch: 1; min-width: 0px; }
                                 if row.cells.length < 2: Rectangle { horizontal-stretch: 1; min-width: 0px; }

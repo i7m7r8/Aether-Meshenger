@@ -1136,7 +1136,7 @@ public class PushNotifications {
                     }
                 }
                 String text = "";
-                if (parts.length == 3 && !parts[2].isEmpty()) {
+                if (parts.length >= 3 && !parts[2].isEmpty()) {
                     text = new String(
                             Base64.decode(parts[2], Base64.NO_WRAP),
                             StandardCharsets.UTF_8);

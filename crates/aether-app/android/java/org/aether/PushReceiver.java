@@ -77,7 +77,15 @@ public class PushReceiver extends BroadcastReceiver {
                 if (id != null) {
                     PushConnector.sendAck(context, token, id);
                 }
-                nativeOnNewEndpoint(token, endpoint, id);
+                try {
+                    nativeOnNewEndpoint(token, endpoint, id);
+                } catch (UnsatisfiedLinkError e) {
+                    // Cold process: Rust natives not registered yet.
+                    // Queue for replay at next start instead of
+                    // crashing (the ACK above already went out).
+                    PushNotifications.queuePendingAction(
+                            context, "push_endpoint", token, endpoint);
+                }
                 break;
             }
             case ACTION_MESSAGE: {
@@ -94,22 +102,43 @@ public class PushReceiver extends BroadcastReceiver {
                 if (id != null) {
                     PushConnector.sendAck(context, token, id);
                 }
-                nativeOnMessage(token, bytes, id);
+                try {
+                    nativeOnMessage(token, bytes, id);
+                } catch (UnsatisfiedLinkError e) {
+                    PushNotifications.queuePendingAction(context, "push_message", token,
+                            android.util.Base64.encodeToString(
+                                    bytes, android.util.Base64.NO_WRAP));
+                }
                 break;
             }
             case ACTION_REGISTRATION_FAILED: {
                 String reason = intent.getStringExtra(PushConnector.EXTRA_REASON);
-                nativeOnRegistrationFailed(token, reason);
+                try {
+                    nativeOnRegistrationFailed(token, reason);
+                } catch (UnsatisfiedLinkError e) {
+                    PushNotifications.queuePendingAction(
+                            context, "push_failed", token, reason == null ? "" : reason);
+                }
                 break;
             }
             case ACTION_UNREGISTERED: {
-                nativeOnUnregistered(token);
+                try {
+                    nativeOnUnregistered(token);
+                } catch (UnsatisfiedLinkError e) {
+                    PushNotifications.queuePendingAction(
+                            context, "push_unregistered", token, "");
+                }
                 break;
             }
             case ACTION_TEMP_UNAVAILABLE: {
                 String useDistributor =
                         intent.getStringExtra(PushConnector.EXTRA_USE_DISTRIBUTOR);
-                nativeOnTempUnavailable(token, useDistributor);
+                try {
+                    nativeOnTempUnavailable(token, useDistributor);
+                } catch (UnsatisfiedLinkError e) {
+                    PushNotifications.queuePendingAction(context, "push_temp", token,
+                            useDistributor == null ? "" : useDistributor);
+                }
                 break;
             }
             default:
