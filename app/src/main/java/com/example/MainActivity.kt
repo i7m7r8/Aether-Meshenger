@@ -219,11 +219,15 @@ private fun AetherMeshRoot(
     val ledgerWarning by vm.ledgerWarning.collectAsStateWithLifecycle()
     val groupMembersState = remember(activeChatId) {
         vm.observeGroupMembers(activeChatId ?: "")
-    }.collectAsStateWithLifecycle(initialValue = emptyList())
+    }.collectAsStateWithLifecycle(
+        initialValue = emptyList<com.example.data.local.GroupMemberEntity>()
+    )
     val groupMembers = groupMembersState.value
     val messageReadsState = remember(activeChatId) {
         vm.observeMessageReads(activeChatId ?: "")
-    }.collectAsStateWithLifecycle(initialValue = emptyList())
+    }.collectAsStateWithLifecycle(
+        initialValue = emptyList<com.example.data.local.MessageReadEntity>()
+    )
     val messageReads = messageReadsState.value
     LaunchedEffect(activeChatId, activeMessages.size) {
         activeChatId?.let { vm.markChatRead(it) }

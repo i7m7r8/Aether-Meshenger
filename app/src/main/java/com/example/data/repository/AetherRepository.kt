@@ -2148,7 +2148,9 @@ class AetherRepository(
 
     suspend fun markChatRead(chatId: String) = sendReadReceipts(chatId)
 
-    fun observeMessageReads(chatId: String) =
+    fun observeMessageReads(
+        chatId: String
+    ): kotlinx.coroutines.flow.Flow<List<MessageReadEntity>> =
         db.messageReadDao().observeForChat(chatId)
 
     /** Media pic/video/audio viewed/played time receipt. */
