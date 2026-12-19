@@ -241,6 +241,15 @@ impl PeerCallSignaling {
         self.call_id
     }
 
+    /// Whether a hangup has been sent or received on this
+    /// call. Only terminated state may be evicted from the
+    /// book; a live call's replay state is never dropped
+    /// to make room.
+    #[must_use]
+    pub fn is_terminated(&self) -> bool {
+        self.sender.is_terminated() || self.receiver.is_terminated()
+    }
+
     /// Seal one non-offer message hybrid-signed.
     ///
     /// # Errors
@@ -292,12 +301,44 @@ impl PeerEntry {
     }
 }
 
+/// Peer entries kept before terminated ones are evicted.
+/// An internal memory bound, not a contact limit: entries
+/// are only evicted once their call has terminated, oldest
+/// first, and a book full of unterminated entries (which
+/// requires that many accepted contacts with live
+/// sessions) simply grows until calls end.
+const MAX_CALL_SIGNALING_PEERS: usize = 1024;
+
 /// Per-peer call-signalling state, held in `AppState`.
 /// One live call per peer, matching the app's single 1:1
 /// call slot.
 #[derive(Default)]
 pub struct CallSignalingBook {
     peers: HashMap<String, PeerEntry>,
+    order: VecDeque<String>,
+}
+
+impl CallSignalingBook {
+    fn insert_peer(&mut self, peer_id: &str, entry: PeerEntry) {
+        if !self.peers.contains_key(peer_id) {
+            self.order.push_back(peer_id.to_string());
+            while self.peers.len() >= MAX_CALL_SIGNALING_PEERS {
+                let Some(oldest) = self.order.front().cloned() else {
+                    break;
+                };
+                let terminated = self
+                    .peers
+                    .get(&oldest)
+                    .is_some_and(|entry| entry.current.is_terminated());
+                if !terminated {
+                    break;
+                }
+                self.order.pop_front();
+                self.peers.remove(&oldest);
+            }
+        }
+        self.peers.insert(peer_id.to_string(), entry);
+    }
 }
 
 impl CallSignalingBook {
@@ -331,8 +372,8 @@ impl CallSignalingBook {
             match self.peers.get_mut(peer_id) {
                 Some(entry) => entry.retire_current(next),
                 None => {
-                    self.peers.insert(
-                        peer_id.to_string(),
+                    self.insert_peer(
+                        peer_id,
                         PeerEntry {
                             current: next,
                             retired_call_ids: VecDeque::new(),
@@ -394,8 +435,8 @@ impl CallSignalingBook {
             match self.peers.get_mut(peer_id) {
                 Some(entry) => entry.retire_current(next),
                 None => {
-                    self.peers.insert(
-                        peer_id.to_string(),
+                    self.insert_peer(
+                        peer_id,
                         PeerEntry {
                             current: next,
                             retired_call_ids: VecDeque::new(),
@@ -753,6 +794,51 @@ mod tests {
         assert_eq!(signature.len(), 64 + 3309);
         assert!(verifier.verify(b"message", &signature));
         assert!(!verifier.verify(b"tampered", &signature));
+    }
+
+    #[test]
+    fn book_evicts_oldest_terminated_peer_only() {
+        struct DummySigner;
+        impl SignalingSigner for DummySigner {
+            fn sign(&self, _message: &[u8]) -> Vec<u8> {
+                vec![0u8; 8]
+            }
+        }
+        let mut book = CallSignalingBook::default();
+        for i in 0..MAX_CALL_SIGNALING_PEERS {
+            let peer = format!("peer-{i}");
+            book.seal(
+                SECRET,
+                "local",
+                &peer,
+                CallSignaling::Offer(sdp("offer", "AA")),
+                NOW,
+                &DummySigner,
+            )
+            .unwrap();
+            // Terminate every call except peer-1, whose live
+            // state must survive eviction pressure.
+            if i != 1 {
+                book.seal(SECRET, "local", &peer, CallSignaling::Hangup, NOW, &DummySigner)
+                    .unwrap();
+            }
+        }
+        assert_eq!(book.peers.len(), MAX_CALL_SIGNALING_PEERS);
+        book.seal(
+            SECRET,
+            "local",
+            "peer-new",
+            CallSignaling::Offer(sdp("offer", "AA")),
+            NOW,
+            &DummySigner,
+        )
+        .unwrap();
+        // Oldest terminated (peer-0) evicted; live peer-1 and
+        // the new peer remain; size stays bounded.
+        assert_eq!(book.peers.len(), MAX_CALL_SIGNALING_PEERS);
+        assert!(!book.peers.contains_key("peer-0"));
+        assert!(book.peers.contains_key("peer-1"));
+        assert!(book.peers.contains_key("peer-new"));
     }
 
     #[test]

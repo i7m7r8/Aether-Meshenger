@@ -13,6 +13,7 @@
 //! signal here, so relock there is launch + "Lock now" only,
 //! and biometric is Android-only (PIN everywhere).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,6 +22,7 @@ use tracing::warn;
 
 use crate::app_lock::{
     LockState, LockTimeout, PinAttempt, PinError, PinRecord, create_pin_record, validate_pin,
+    wipe_pin_string,
 };
 use crate::{AppState, AppWindow, ExtraSettings, is_bn, now_millis, save_extra_settings, tr};
 
@@ -42,6 +44,58 @@ static LOCK: Mutex<LockState> = Mutex::new(LockState {
 static BIOMETRIC_PROMPTED: Mutex<bool> = Mutex::new(false);
 /// Last foreground observation, for transition detection.
 static WAS_FOREGROUND: Mutex<bool> = Mutex::new(true);
+/// One Argon2 PIN verification at a time: a second submit
+/// while one is running (double-tap on the pad or the
+/// settings button) must not spawn a parallel attempt —
+/// it would double-count failures against the lockout and
+/// keep a second copy of the PIN alive.
+static VERIFY_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+/// Last FLAG_SECURE value this module applied, so the
+/// locked-overlay forcing below only touches JNI on change.
+static SECURE_APPLIED: Mutex<Option<bool>> = Mutex::new(None);
+
+/// Clear every PIN entry property in the UI — screen-lock
+/// pad + settings fields, registration-lock fields and
+/// reminder, and the backup-restore PIN. Called on submit
+/// (before verification, so the digits do not sit in a
+/// bound property for the whole Argon2 wait) and when the
+/// app leaves the foreground (a partial PIN must not be
+/// waiting, dots showing its length, when the user — or
+/// whoever picked the phone up — comes back).
+fn clear_all_pin_fields(app: &AppWindow) {
+    let empty = SharedString::default();
+    app.set_app_lock_pin_input(empty.clone());
+    app.set_app_lock_current_pin(empty.clone());
+    app.set_app_lock_new_pin(empty.clone());
+    app.set_app_lock_confirm_pin(empty.clone());
+    app.set_reg_lock_current_pin(empty.clone());
+    app.set_reg_lock_new_pin(empty.clone());
+    app.set_reg_lock_confirm_pin(empty.clone());
+    app.set_reg_lock_reminder_pin(empty.clone());
+    app.set_backup_reg_lock_pin(empty);
+}
+
+/// While the lock overlay is up, force Android FLAG_SECURE
+/// even when the user's screenshot-block toggle is off:
+/// the pad dots reveal the entered length, and a recents
+/// thumbnail of the lock screen (or a screen recording
+/// started before locking) should not capture entry
+/// progress. Restores the user's own toggle on unlock.
+fn apply_lock_screen_security(locked: bool, user_screenshot_block: bool) {
+    let want = locked || user_screenshot_block;
+    if let Ok(mut applied) = SECURE_APPLIED.lock() {
+        if *applied == Some(want) {
+            return;
+        }
+        *applied = Some(want);
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = crate::android::set_screen_security(want);
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = want;
+}
 
 fn load_pin_record(state: &AppState) -> Option<PinRecord> {
     match state
@@ -87,6 +141,29 @@ fn call_active(state: &AppState) -> bool {
         || state.group_call.lock().is_ok_and(|guard| guard.is_active())
 }
 
+/// Whether a notification-shade action must be refused
+/// because the screen lock is engaged — or would engage on
+/// the next foreground return (backgrounded past the relock
+/// timeout). The shade bypassed the PIN pad entirely before
+/// this gate: anyone holding the unlocked phone could reply,
+/// mark read (sending read receipts), or call back as the
+/// user while the lock was on. Callers must drop the action,
+/// never defer it: executing an unauthenticated shade action
+/// after a later, unrelated unlock would still send as the
+/// user without their review. Fail-closed: a poisoned lock
+/// mutex refuses rather than waves actions through.
+pub(crate) fn notification_action_blocked(state: &AppState) -> bool {
+    let timeout = LockTimeout::from_seconds(extra(state).app_lock_timeout_secs);
+    let call_active = call_active(state);
+    match LOCK.lock() {
+        Ok(mut guard) => guard.notification_action_blocked(now_millis(), timeout, call_active),
+        Err(_) => {
+            warn!("app-lock state poisoned; refusing notification action");
+            true
+        }
+    }
+}
+
 fn refresh_ui(app: &AppWindow, state: &AppState) {
     let settings = extra(state);
     let pin_record = load_pin_record(state);
@@ -104,6 +181,7 @@ fn refresh_ui(app: &AppWindow, state: &AppState) {
     app.set_app_lock_biometric(settings.app_lock_biometric);
     app.set_app_lock_biometric_available(crate::android::biometric_available());
     app.set_app_lock_locked(locked);
+    apply_lock_screen_security(locked, settings.screenshot_block);
     if !locked {
         app.set_app_lock_pin_input(SharedString::default());
         app.set_app_lock_error(SharedString::default());
@@ -140,24 +218,34 @@ fn pin_error_text(error: PinError) -> (&'static str, &'static str) {
 /// (Argon2id is deliberately slow), persist counters, then
 /// run `on_result` on the UI thread with the attempt outcome.
 /// `None` outcome = no PIN record exists.
-fn verify_pin_async<F>(app: &AppWindow, state: &Arc<AppState>, pin: String, on_result: F)
+fn verify_pin_async<F>(app: &AppWindow, state: &Arc<AppState>, pin: String, on_result: F) -> bool
 where
     F: FnOnce(&AppWindow, &Arc<AppState>, Option<PinAttempt>) + Send + 'static,
 {
+    if VERIFY_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        // Already checking a PIN; the first attempt reports.
+        let mut pin = pin;
+        wipe_pin_string(&mut pin);
+        return false;
+    }
     let weak = app.as_weak();
     let state = state.clone();
     std::thread::spawn(move || {
+        let mut pin = pin;
         let outcome = load_pin_record(&state).map(|mut record| {
             let attempt = record.attempt(&pin, now_millis());
             save_pin_record(&state, &record);
             attempt
         });
+        wipe_pin_string(&mut pin);
         let _ = slint::invoke_from_event_loop(move || {
+            VERIFY_IN_FLIGHT.store(false, Ordering::SeqCst);
             if let Some(app) = weak.upgrade() {
                 on_result(&app, &state, outcome);
             }
         });
     });
+    true
 }
 
 fn unlock_now(app: &AppWindow, state: &AppState) {
@@ -228,6 +316,9 @@ fn tick(app: &AppWindow, state: &Arc<AppState>) {
         if let Ok(mut guard) = LOCK.lock() {
             guard.on_background(now_millis());
         }
+        // No PIN entry survives backgrounding (see
+        // clear_all_pin_fields).
+        clear_all_pin_fields(app);
         return;
     }
     if foreground {
@@ -295,6 +386,12 @@ fn wire_pin_pad(app: &AppWindow, state: &Arc<AppState>) {
         if pin.is_empty() {
             return;
         }
+        // Clear the pad before the Argon2 wait, not after:
+        // the entered digits must not stay in the bound
+        // property (dots showing) while verification runs,
+        // and extra taps then append to an empty pad instead
+        // of re-submitting the same PIN.
+        app.set_app_lock_pin_input(SharedString::default());
         app.set_app_lock_error(SharedString::default());
         verify_pin_async(
             &app,
@@ -386,6 +483,7 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
             );
         } else {
             let current = app.get_app_lock_current_pin().to_string();
+            app.set_app_lock_current_pin(SharedString::default());
             if current.is_empty() {
                 refresh_ui(&app, &state_clone);
                 set_status(
@@ -427,12 +525,19 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
     let state_clone = state.clone();
     app.on_app_lock_set_pin(move |current, new_pin, confirm| {
         let Some(app) = weak.upgrade() else { return };
-        let (current, new_pin, confirm) = (
+        let (current, mut new_pin, mut confirm) = (
             current.to_string(),
             new_pin.to_string(),
             confirm.to_string(),
         );
+        // Whatever happens next (mismatch, weak, wrong
+        // current, saved), the fields do not keep the PINs:
+        // a rejected entry left sitting in Settings is a
+        // shoulder-surfing / later-reader gift.
+        clear_all_pin_fields(&app);
         if new_pin != confirm {
+            wipe_pin_string(&mut new_pin);
+            wipe_pin_string(&mut confirm);
             set_status(
                 &app,
                 &state_clone,
@@ -441,7 +546,9 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
             );
             return;
         }
+        wipe_pin_string(&mut confirm);
         if let Err(error) = validate_pin(&new_pin) {
+            wipe_pin_string(&mut new_pin);
             let (en, bn) = pin_error_text(error);
             set_status(&app, &state_clone, en, bn);
             return;
@@ -450,7 +557,9 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
             let weak = app.as_weak();
             let state = state.clone();
             std::thread::spawn(move || {
+                let mut new_pin = new_pin;
                 let created = create_pin_record(&new_pin);
+                wipe_pin_string(&mut new_pin);
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(app) = weak.upgrade() else { return };
                     match created {
@@ -477,6 +586,8 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
         };
         if load_pin_record(&state_clone).is_some() {
             if current.is_empty() {
+                let mut new_pin = new_pin;
+                wipe_pin_string(&mut new_pin);
                 set_status(
                     &app,
                     &state_clone,
@@ -485,10 +596,19 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
                 );
                 return;
             }
-            verify_pin_async(&app, &state_clone, current, move |app, state, outcome| {
+            if VERIFY_IN_FLIGHT.load(Ordering::SeqCst) {
+                let mut new_pin = new_pin;
+                wipe_pin_string(&mut new_pin);
+                let mut current = current;
+                wipe_pin_string(&mut current);
+                return;
+            }
+            let _ = verify_pin_async(&app, &state_clone, current, move |app, state, outcome| {
                 if outcome == Some(PinAttempt::Unlocked) {
                     apply(app, state, new_pin);
                 } else {
+                    let mut new_pin = new_pin;
+                    wipe_pin_string(&mut new_pin);
                     set_status(
                         app,
                         state,

@@ -21,7 +21,12 @@ import android.util.Log;
  * action is queued in app-private storage and Rust consumes it
  * on the next start — for a reply the app is also launched so
  * the send happens now, not whenever the user next opens it.
- * A typed reply is never silently dropped.
+ * One exception: while the app PIN lock is engaged (or due
+ * past its relock timeout) Rust refuses every shade action —
+ * reply, mark-read, call-back, message — so the shade cannot
+ * bypass the PIN pad; a refused reply/mark-read reposts an
+ * action-less "unlock first" notification instead of sending
+ * or emitting read receipts.
  */
 public class NotificationActionReceiver extends BroadcastReceiver {
     private static final String TAG = "aether-push";

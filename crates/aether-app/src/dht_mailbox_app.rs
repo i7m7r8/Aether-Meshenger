@@ -12,10 +12,13 @@
 //! - Send path: when the live flush cannot reach the peer
 //!   (no address, dial failure, timeout), the sealed
 //!   envelope is published as encrypted BEP 44 chunks on
-//!   the public mainline DHT. The message stays `queued`
-//!   locally: direct delivery may still win, the recipient
-//!   dedupes by message id, and the tombstone ack marks it
-//!   delivered.
+//!   the public mainline DHT. A media message deposits its
+//!   real bytes the same way (`MediaBytes`: header prefix
+//!   + file streamed from disk, never buffered whole and
+//!   never an envelope-only pointer the recipient cannot
+//!   open). The message stays `queued` locally: direct
+//!   delivery may still win, the recipient dedupes by
+//!   message id, and the tombstone ack marks it delivered.
 //! - Keeper: every publish also records a [`SeedEntry`]
 //!   (per-record storage receipts) and a storage-health
 //!   record. Outbox, seed entries and health all persist
@@ -30,8 +33,12 @@
 //! - Receive path: while online, manifest slots of every
 //!   session peer are polled once a minute (current +
 //!   previous epoch). A fetched envelope goes through the
-//!   exact session ingest the live path uses, then the
-//!   slot is tombstoned as the delivery ack.
+//!   exact session ingest the live path uses; media bytes
+//!   stream to a spool file and finalize through the same
+//!   hash-verify/download path as a live transfer. Only a
+//!   successful ingest tombstones the slot as the ack — a
+//!   failed ingest retries next poll instead of acking
+//!   mail nobody received.
 //! - Maintenance: ack tombstones retire the deposit
 //!   (delivered); expired unacked entries mark the message
 //!   failed — honestly, never as delivered. Ack/expire
@@ -41,8 +48,12 @@
 //! Honest limits live in the core modules: DHT retention
 //! is best-effort (hours without re-seeding; the keeper
 //! only runs while this app is online periodically),
-//! media bytes stay off the DHT (pointer only), and
-//! nothing runs with DHT discovery off in Settings.
+//! media bytes ride the DHT sealed like everything else
+//! (anyone without the session secret sees only BEP 44
+//! ciphertext records), payload size is uncapped (chained
+//! segment manifests, streaming deposit/fetch, keeper
+//! re-seeds media from the local file), cost scales
+//! linearly with size, and nothing runs with DHT off.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -50,15 +61,18 @@ use std::time::Duration;
 
 use aether_messaging::dht_mailbox::{
     DEFAULT_MAILBOX_TTL_MILLIS, MAILBOX_POLL_INTERVAL_MILLIS, MANIFEST_SLOTS, MailboxInboxBook,
-    MailboxOutboxBook, MailboxOutboxEntry, MailboxPayloadKind, ManifestSlotState,
-    ack_manifest_slot, fetch_payload, mailbox_epoch, publish_payload, read_manifest_slot,
-    seal_payload,
+    MailboxMediaSource, MailboxOutboxBook, MailboxOutboxEntry, MailboxPayloadKind,
+    MailboxStreamingDeposit, ManifestSlotState, ack_manifest_slot, fetch_payload,
+    fetch_payload_to_writer, mailbox_epoch, publish_payload_streaming, read_manifest_slot,
 };
 use aether_messaging::dht_storage_check::{
     SeedEntry, StorageAction, StorageCheckEnv, StorageHealthBook, StorageHealthSummary,
     ensure_seeded, summarise,
 };
 use aether_messaging::envelope::{CustomFrame, Envelope};
+use aether_messaging::media_mailbox::{
+    MediaMailboxHeader, MediaMailboxReader, read_media_mailbox_header,
+};
 use aether_messaging::sos_mailbox::{
     SOS_MAILBOX_KIND, parse_sos_mailbox_payload, sos_deposit_ttl_millis, sos_mailbox_payload,
 };
@@ -293,9 +307,104 @@ pub(crate) async fn publish_queued(
         );
         return false;
     };
-    let envelope = Envelope::for_message(state.local_peer_id.clone(), message.clone());
-    let Ok(payload) = serde_json::to_vec(&envelope) else {
+    // Media messages deposit the real bytes, streamed
+    // from the local file (header prefix + bytes); text
+    // deposits the sealed envelope. A media message whose
+    // bytes are missing/changed deposits nothing — never
+    // an envelope-only pointer marked delivered later.
+    // Bulk battery/network deferral holds a big media
+    // deposit for better conditions, like the live path.
+    let record = state
+        .store
+        .get_message(&message.id.to_string())
+        .ok()
+        .flatten();
+    let media_record = record
+        .as_ref()
+        .and_then(|r| r.media_id.as_ref())
+        .and_then(|id| state.store.get_media(id).ok().flatten());
+    let (kind, payload, media_source, mut reader): (
+        MailboxPayloadKind,
+        Vec<u8>,
+        Option<MailboxMediaSource>,
+        Box<dyn std::io::Read>,
+    ) = if let Some(media) = media_record {
+        if state.bulk_deferred(media.size_bytes) {
+            info!(
+                "dht mailbox media {} ({} bytes) bulk-deferred; stays queued",
+                message.id, media.size_bytes
+            );
+            return false;
+        }
+        let Some(local_path) = media.local_path.clone() else {
+            warn!(
+                "dht mailbox media {} has no local bytes; not depositing a pointer",
+                message.id
+            );
+            return false;
+        };
+        let Ok(mut file) = std::fs::File::open(&local_path) else {
+            warn!("dht mailbox media {} local file unreadable", message.id);
+            return false;
+        };
+        let size_ok = file.metadata().map(|m| m.len()).ok() == Some(media.size_bytes);
+        let hash_ok = aether_crypto::blake3_hex_reader(&mut file)
+            .map(|hash| hash == media.blake3_hex)
+            .unwrap_or(false);
+        if !size_ok || !hash_ok {
+            warn!(
+                "dht mailbox media {} local file size/hash mismatch; not depositing",
+                message.id
+            );
+            return false;
+        }
+        use std::io::{Seek, SeekFrom};
+        if file.seek(SeekFrom::Start(0)).is_err() {
+            return false;
+        }
+        let header = MediaMailboxHeader {
+            transfer_id: message.id,
+            file_name: media
+                .file_name
+                .clone()
+                .unwrap_or_else(|| "file".to_string()),
+            media_kind: record
+                .as_ref()
+                .map_or_else(|| media.kind.clone(), |r| r.kind.clone()),
+            conversation_id: message.conversation_id.to_string(),
+            size_bytes: media.size_bytes,
+            blake3_hex: media.blake3_hex.clone(),
+            view_once: crate::view_once_app::suppress_thumbnail(state, &message.id.to_string()),
+            expires_at_millis: record.as_ref().and_then(|r| r.expires_at_millis),
+            reply_to: record.as_ref().and_then(|r| r.reply_to.clone()),
+            forwarded_from: record.as_ref().and_then(|r| r.forwarded_from.clone()),
+            sent_millis: record
+                .as_ref()
+                .map_or(message.sent_millis, |r| r.sent_millis),
+        };
+        let Ok(reader) = MediaMailboxReader::new(&header, file) else {
+            warn!("dht mailbox media {} header invalid", message.id);
+            return false;
+        };
+        (
+            MailboxPayloadKind::MediaBytes,
+            Vec::new(),
+            Some(MailboxMediaSource { local_path, header }),
+            Box::new(reader),
+        )
+    } else if record.as_ref().is_some_and(|r| r.media_id.is_some()) {
+        warn!(
+            "dht mailbox media {} record missing; not depositing a pointer",
+            message.id
+        );
         return false;
+    } else {
+        let envelope = Envelope::for_message(state.local_peer_id.clone(), message.clone());
+        let Ok(payload) = serde_json::to_vec(&envelope) else {
+            return false;
+        };
+        let reader: Box<dyn std::io::Read> = Box::new(std::io::Cursor::new(payload.clone()));
+        (MailboxPayloadKind::Envelope, payload, None, reader)
     };
     let epoch = mailbox_epoch(now);
     // Republish never extends the promised expiry.
@@ -309,24 +418,6 @@ pub(crate) async fn publish_queued(
     if ttl == 0 {
         return false;
     }
-    let sealed = match seal_payload(
-        &secret,
-        &state.local_peer_id,
-        peer_id,
-        slot,
-        epoch,
-        message.id,
-        MailboxPayloadKind::Envelope,
-        &payload,
-        now,
-        ttl,
-    ) {
-        Ok(sealed) => sealed,
-        Err(e) => {
-            warn!("dht mailbox seal failed for {}: {e}", message.id);
-            return false;
-        }
-    };
     let Some(dht) = rendezvous_app::dht_client(state) else {
         return false;
     };
@@ -335,18 +426,28 @@ pub(crate) async fn publish_queued(
         .iter()
         .find(|e| e.message_id == message.id)
         .map_or(0, |e| e.last_seq);
-    match publish_payload(
+    // Streaming deposit: chained segment manifests, u32
+    // indexes, no payload cap, bounded RAM at any size.
+    match publish_payload_streaming(
         &dht,
-        &secret,
-        &state.local_peer_id,
-        peer_id,
-        &sealed,
-        last_seq,
-        now,
+        MailboxStreamingDeposit {
+            secret: &secret,
+            from_peer: &state.local_peer_id,
+            to_peer: peer_id,
+            slot,
+            message_id: message.id,
+            kind,
+            now_millis: now,
+            ttl_millis: ttl,
+            last_seq,
+        },
+        &mut *reader,
     )
     .await
     {
-        Ok((receipt, seq)) if receipt.min_stored_at >= 1 => {
+        Ok((receipt, seq, manifest)) if receipt.min_stored_at >= 1 => {
+            let expires_millis =
+                manifest.map_or_else(|| now.saturating_add(ttl), |m| m.expires_millis);
             info!(
                 "dht mailbox published {} for {peer_id}: {} items, min stored_at {}",
                 message.id, receipt.items, receipt.min_stored_at
@@ -358,9 +459,10 @@ pub(crate) async fn publish_queued(
                 epoch,
                 last_seq: seq,
                 last_published_millis: now,
-                expires_millis: sealed.manifest.expires_millis,
+                expires_millis,
                 payload,
-                kind: MailboxPayloadKind::Envelope,
+                kind,
+                media: media_source,
             };
             // Register with the keeper in the same encrypted
             // persist as the outbox.
@@ -375,7 +477,7 @@ pub(crate) async fn publish_queued(
             persist_sender_books(state, &book, &seed_entries, &health);
             true
         }
-        Ok((receipt, _)) => {
+        Ok((receipt, _, _)) => {
             warn!(
                 "dht mailbox publish for {} stored nowhere (min stored_at {})",
                 message.id, receipt.min_stored_at
@@ -662,42 +764,55 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) 
                     .await;
                     continue;
                 }
-                match fetch_payload(
-                    dht,
-                    &secret,
-                    &peer,
-                    &state.local_peer_id,
-                    check_epoch,
-                    &manifest,
-                    LOOKUP_TIMEOUT,
-                )
-                .await
-                {
-                    Ok(Some(payload)) => {
-                        if ingest(state, &peer, manifest.kind, &payload) {
-                            messages_changed = true;
+                // Media bytes stream to a spool file (RAM
+                // never scales with file size); small kinds
+                // fetch in memory as before. Only a
+                // successful ingest records dedupe + acks:
+                // acking a failed ingest would lose mail
+                // nobody received.
+                let ingested = if manifest.kind == MailboxPayloadKind::MediaBytes {
+                    fetch_and_ingest_media(state, dht, &secret, &peer, check_epoch, &manifest).await
+                } else {
+                    match fetch_payload(
+                        dht,
+                        &secret,
+                        &peer,
+                        &state.local_peer_id,
+                        check_epoch,
+                        &manifest,
+                        LOOKUP_TIMEOUT,
+                    )
+                    .await
+                    {
+                        Ok(Some(payload)) => Some(ingest(state, &peer, manifest.kind, &payload)),
+                        Ok(None) => {
+                            info!(
+                                "dht mailbox manifest {} from {peer} has missing chunks; retry next poll",
+                                manifest.message_id
+                            );
+                            None
                         }
-                        inbox.record(manifest.message_id, now);
-                        inbox_changed = true;
-                        let _ = ack_manifest_slot(
-                            dht,
-                            &secret,
-                            &peer,
-                            &state.local_peer_id,
-                            check_epoch,
-                            slot,
-                            manifest.message_id,
-                            now,
-                        )
-                        .await;
+                        Err(e) => {
+                            warn!("dht mailbox fetch from {peer} failed: {e}");
+                            None
+                        }
                     }
-                    Ok(None) => {
-                        info!(
-                            "dht mailbox manifest {} from {peer} has missing chunks; retry next poll",
-                            manifest.message_id
-                        );
-                    }
-                    Err(e) => warn!("dht mailbox fetch from {peer} failed: {e}"),
+                };
+                if let Some(true) = ingested {
+                    messages_changed = true;
+                    inbox.record(manifest.message_id, now);
+                    inbox_changed = true;
+                    let _ = ack_manifest_slot(
+                        dht,
+                        &secret,
+                        &peer,
+                        &state.local_peer_id,
+                        check_epoch,
+                        slot,
+                        manifest.message_id,
+                        now,
+                    )
+                    .await;
                 }
             }
         }
@@ -710,6 +825,130 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) 
             refresh_messages_from_event_loop(state, &weak);
         }
     }
+}
+
+/// Fetch one media-bytes deposit streaming into a spool
+/// file under `incoming/`, then ingest from disk.
+/// `None` = missing chunks / transport failure (retry
+/// next poll, no ack); `Some(false)` = fetched but
+/// rejected; `Some(true)` = ingested (caller acks).
+async fn fetch_and_ingest_media(
+    state: &Arc<AppState>,
+    dht: &aether_p2p::RendezvousDht,
+    secret: &[u8; 32],
+    peer: &str,
+    epoch: u64,
+    manifest: &aether_messaging::dht_mailbox::MailboxManifest,
+) -> Option<bool> {
+    let dir = state.data_dir.join("incoming");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return None;
+    }
+    let spool = dir.join(format!("mailbox-{}.spool", manifest.message_id));
+    // A stale spool from a crashed fetch is replaced; the
+    // manifest hash chain re-verifies every segment.
+    let _ = std::fs::remove_file(&spool);
+    let mut file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&spool)
+    {
+        Ok(file) => file,
+        Err(e) => {
+            warn!("dht mailbox media spool create failed: {e}");
+            return None;
+        }
+    };
+    let fetched = fetch_payload_to_writer(
+        dht,
+        secret,
+        peer,
+        &state.local_peer_id,
+        epoch,
+        manifest,
+        LOOKUP_TIMEOUT,
+        &mut file,
+    )
+    .await;
+    drop(file);
+    let result = match fetched {
+        Ok(Some(written)) if written == manifest.payload_len => {
+            Some(ingest_media_spool(state, peer, manifest, &spool))
+        }
+        Ok(Some(written)) => {
+            warn!(
+                "dht mailbox media {} size mismatch: wrote {written}, manifest {}",
+                manifest.message_id, manifest.payload_len
+            );
+            Some(false)
+        }
+        Ok(None) => {
+            info!(
+                "dht mailbox media {} from {peer} has missing chunks; retry next poll",
+                manifest.message_id
+            );
+            None
+        }
+        Err(e) => {
+            warn!("dht mailbox media fetch from {peer} failed: {e}");
+            None
+        }
+    };
+    let _ = std::fs::remove_file(&spool);
+    result
+}
+
+/// Ingest a fetched media spool: parse + validate the
+/// header prefix, then hand the byte range to the same
+/// hash-verify/finalize path a live transfer uses.
+/// Disappearing media already expired is consumed
+/// (acked) without creating a row nobody may see.
+fn ingest_media_spool(
+    state: &Arc<AppState>,
+    peer: &str,
+    manifest: &aether_messaging::dht_mailbox::MailboxManifest,
+    spool: &std::path::Path,
+) -> bool {
+    let Ok(mut file) = std::fs::File::open(spool) else {
+        return false;
+    };
+    let Ok((header, offset)) = read_media_mailbox_header(&mut file) else {
+        warn!(
+            "dht mailbox media {} from {peer} has a malformed header",
+            manifest.message_id
+        );
+        return false;
+    };
+    if header.transfer_id != manifest.message_id
+        || offset.saturating_add(header.size_bytes) != manifest.payload_len
+    {
+        warn!(
+            "dht mailbox media {} header/manifest mismatch; refused",
+            manifest.message_id
+        );
+        return false;
+    }
+    if header
+        .expires_at_millis
+        .is_some_and(|expiry| expiry <= now_millis())
+    {
+        info!(
+            "dht mailbox media {} already expired; consumed without a row",
+            manifest.message_id
+        );
+        return true;
+    }
+    let changed = crate::ingest_mailbox_media(state, peer, &header, spool, offset);
+    if changed {
+        if let Ok(conversation_id) = Uuid::parse_str(&header.conversation_id) {
+            crate::push::notify_for_incoming_message(state, conversation_id, peer, None);
+        }
+        info!(
+            "dht mailbox media {} ingested from {peer}: {} bytes",
+            manifest.message_id, header.size_bytes
+        );
+    }
+    changed
 }
 
 fn ingest(state: &Arc<AppState>, peer: &str, kind: MailboxPayloadKind, payload: &[u8]) -> bool {
@@ -742,6 +981,13 @@ fn ingest(state: &Arc<AppState>, peer: &str, kind: MailboxPayloadKind, payload: 
                     false
                 }
             }
+        }
+        MailboxPayloadKind::MediaBytes => {
+            // Bytes never take the in-memory path; fetch
+            // streams them to a spool (see
+            // `fetch_and_ingest_media`).
+            warn!("dht mailbox media bytes from {peer} reached in-memory ingest; refused");
+            false
         }
         MailboxPayloadKind::MediaPointer => {
             info!(
@@ -864,48 +1110,39 @@ async fn deposit_sos_one(
         return;
     };
     let epoch = mailbox_epoch(now);
-    let sealed = match seal_payload(
-        &secret,
-        &state.local_peer_id,
-        recipient,
-        slot,
-        epoch,
-        message_id,
-        SOS_MAILBOX_KIND,
-        &payload,
-        now,
-        ttl,
-    ) {
-        Ok(sealed) => sealed,
-        Err(e) => {
-            warn!("dht mailbox SOS seal failed for {recipient}: {e}");
-            return;
-        }
-    };
     let Some(dht) = rendezvous_app::dht_client(state) else {
         return;
     };
-    // Publish; stored-nowhere and transport failure both
-    // register with min_stored_at = 0 for instant keeper
-    // re-seed (an SOS must not silently vanish).
-    let (receipt, seq, published_millis) = match publish_payload(
+    // Streaming publish (chained, uncapped); stored-nowhere
+    // and transport failure both register with
+    // min_stored_at = 0 for instant keeper re-seed (an SOS
+    // must not silently vanish).
+    let mut reader = std::io::Cursor::new(payload.as_slice());
+    let (receipt, seq, published_millis, expires_millis) = match publish_payload_streaming(
         &dht,
-        &secret,
-        &state.local_peer_id,
-        recipient,
-        &sealed,
-        0,
-        now,
+        MailboxStreamingDeposit {
+            secret: &secret,
+            from_peer: &state.local_peer_id,
+            to_peer: recipient,
+            slot,
+            message_id,
+            kind: SOS_MAILBOX_KIND,
+            now_millis: now,
+            ttl_millis: ttl,
+            last_seq: 0,
+        },
+        &mut reader,
     )
     .await
     {
-        Ok((receipt, seq)) => {
+        Ok((receipt, seq, manifest)) => {
             let published = if receipt.min_stored_at >= 1 { now } else { 0 };
-            (Some(receipt), seq, published)
+            let expires = manifest.map_or_else(|| now.saturating_add(ttl), |m| m.expires_millis);
+            (Some(receipt), seq, published, expires)
         }
         Err(e) => {
             warn!("dht mailbox SOS publish for {recipient} failed: {e}; keeper will re-seed");
-            (None, 0, 0)
+            (None, 0, 0, now.saturating_add(ttl))
         }
     };
     let min_stored_at = receipt.as_ref().map_or(0, |r| r.min_stored_at);
@@ -916,9 +1153,10 @@ async fn deposit_sos_one(
         epoch,
         last_seq: seq,
         last_published_millis: published_millis,
-        expires_millis: sealed.manifest.expires_millis,
+        expires_millis,
         payload,
         kind: SOS_MAILBOX_KIND,
+        media: None,
     };
     // Merge into freshly loaded books (parallel deposits /
     // keeper tick may have persisted meanwhile), then one
@@ -967,6 +1205,7 @@ mod tests {
             expires_millis: 2_000,
             payload: b"envelope".to_vec(),
             kind: MailboxPayloadKind::Envelope,
+            media: None,
         }
     }
 

@@ -701,27 +701,19 @@ pub fn call_permissions_granted(app: &slint::android::AndroidApp) -> bool {
         && runtime_permission_granted(app, RECORD_AUDIO_PERMISSION)
 }
 
-/// Request camera/mic on demand (call tap), once per process:
-/// startup no longer asks for them (external-handoffs audit).
-/// The system dialog is asynchronous; the caller refuses this
-/// attempt honestly and the user retries after granting.
+/// Request permissions on demand, once per process per
+/// permission set: startup no longer asks for camera/mic
+/// (external-handoffs audit). The system dialog is
+/// asynchronous; the caller refuses this attempt honestly and
+/// the user retries after granting.
 #[cfg(target_os = "android")]
-pub fn request_call_permissions(video: bool) {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static ASKED: AtomicBool = AtomicBool::new(false);
-    if ASKED.swap(true, Ordering::Relaxed) {
-        return;
-    }
+fn request_permissions_on_demand(wanted: &[&'static str]) {
     let Some(app) = android_app() else {
         return;
     };
-    let wanted: Vec<&'static str> = if video {
-        vec![CAMERA_PERMISSION, RECORD_AUDIO_PERMISSION]
-    } else {
-        vec![RECORD_AUDIO_PERMISSION]
-    };
     let missing: Vec<&'static str> = wanted
-        .into_iter()
+        .iter()
+        .copied()
         .filter(|permission| !runtime_permission_granted(&app, permission))
         .collect();
     if missing.is_empty() {
@@ -738,72 +730,39 @@ pub fn request_call_permissions(video: bool) {
     }));
 }
 
+/// Request camera/mic on demand (call tap).
+#[cfg(target_os = "android")]
+pub fn request_call_permissions(video: bool) {
+    if video {
+        request_permissions_on_demand(&[CAMERA_PERMISSION, RECORD_AUDIO_PERMISSION]);
+    } else {
+        request_permissions_on_demand(&[RECORD_AUDIO_PERMISSION]);
+    }
+}
+
 /// Desktop: no runtime permission model, nothing to request.
 #[cfg(not(target_os = "android"))]
 pub fn request_call_permissions(_video: bool) {}
 
-/// Request the camera on demand (QR scan tap), once per process.
+/// Request the camera only, on demand (QR scan tap).
 #[cfg(target_os = "android")]
 pub fn request_camera_permission() {
-    request_call_permissions(true);
+    request_permissions_on_demand(&[CAMERA_PERMISSION]);
 }
 
 /// Desktop: nothing to request.
 #[cfg(not(target_os = "android"))]
 pub fn request_camera_permission() {}
 
-/// Request the microphone on demand (voice-note tap), once per
-/// process.
+/// Request the microphone only, on demand (voice-note tap).
 #[cfg(target_os = "android")]
 pub fn request_mic_permission() {
-    request_call_permissions(false);
+    request_permissions_on_demand(&[RECORD_AUDIO_PERMISSION]);
 }
 
 /// Desktop: nothing to request.
 #[cfg(not(target_os = "android"))]
 pub fn request_mic_permission() {}
-
-/// Request every not-yet-granted runtime permission.
-///
-/// The grant check runs here, on the calling thread; the actual
-/// `Activity.requestPermissions` call must run on the Java UI thread,
-/// so it is posted there with `run_on_java_main_thread`. Returns the
-/// permissions that were missing (and therefore requested). The
-/// dialog's result is asynchronous and is not forwarded to Rust, so
-/// the returned list means "asked, outcome still pending", not
-/// "granted": callers re-check with `granted_runtime_permissions`
-/// before starting a call or picking media. Returns an empty list
-/// when everything is already granted.
-#[cfg(target_os = "android")]
-#[must_use]
-pub fn request_runtime_permissions(app: &slint::android::AndroidApp) -> Vec<&'static str> {
-    let granted = granted_runtime_permissions(app);
-    let sdk = android_sdk_int(app);
-    let missing: Vec<&'static str> = runtime_permissions_for_sdk(sdk)
-        .into_iter()
-        .filter(|permission| !granted.contains(permission))
-        .collect();
-    if missing.is_empty() {
-        return missing;
-    }
-    let vm = java_vm(app);
-    // The closure runs on the Java UI thread, so it must only capture
-    // `Send` values. A raw activity pointer is not `Send`; capture a
-    // clone of the `AndroidApp` instead and read the pointer back on
-    // the UI thread. The clone keeps the activity alive until the
-    // request has run.
-    let app_for_request = app.clone();
-    let request = missing.clone();
-    app.run_on_java_main_thread(Box::new(move || {
-        let Some(vm) = vm else {
-            eprintln!("aether: no JavaVM, cannot request Android permissions");
-            return;
-        };
-        let activity_raw = app_for_request.activity_as_ptr() as jni::sys::jobject;
-        request_permissions_on_ui_thread(&vm, activity_raw, &request);
-    }));
-    missing
-}
 
 /// Wrap the activity's `JavaVM` pointer as a `jni::JavaVM`. The
 /// pointer comes from android-activity and is valid while the

@@ -128,14 +128,38 @@ pub fn validate_pin(pin: &str) -> Result<(), PinError> {
     if !pin.bytes().all(|b| b.is_ascii_digit()) {
         return Err(PinError::NotNumeric);
     }
-    let digits: Vec<u8> = pin.bytes().map(|b| b - b'0').collect();
+    let mut digits: Vec<u8> = pin.bytes().map(|b| b - b'0').collect();
     let all_same = digits.iter().all(|d| *d == digits[0]);
     let ascending = digits.windows(2).all(|w| w[1] == w[0] + 1);
     let descending = digits.windows(2).all(|w| w[0] == w[1] + 1);
+    wipe_bytes(&mut digits);
     if all_same || ascending || descending {
         return Err(PinError::TooWeak);
     }
     Ok(())
+}
+
+/// Best-effort wipe of PIN material held in a `String`:
+/// overwrite the bytes before dropping the length, so the
+/// digits do not linger in freed heap for a later dump.
+/// (Copies the UI/IME made are outside our reach — see
+/// docs/audit/pin-entry-privacy.md.)
+pub(crate) fn wipe_pin_string(pin: &mut String) {
+    // Safety: overwriting ASCII/UTF-8 bytes with zeroes
+    // keeps the buffer valid UTF-8 (NUL is a valid char)
+    // for the brief moment before `clear`.
+    for byte in unsafe { pin.as_bytes_mut() } {
+        *byte = 0;
+    }
+    std::hint::black_box(pin.as_bytes());
+    pin.clear();
+}
+
+/// Best-effort wipe of a byte buffer holding PIN digits or
+/// verifier material.
+pub(crate) fn wipe_bytes(bytes: &mut [u8]) {
+    bytes.fill(0);
+    std::hint::black_box(&*bytes);
 }
 
 pub(crate) fn argon2_verifier(pin: &str, salt: &[u8]) -> anyhow::Result<[u8; 32]> {
@@ -180,11 +204,13 @@ pub fn create_pin_record(pin: &str) -> anyhow::Result<PinRecord> {
     SysRng
         .try_fill_bytes(&mut salt)
         .map_err(|e| anyhow::anyhow!("system RNG failed: {e}"))?;
-    let verifier = argon2_verifier(pin, &salt)?;
+    let mut verifier = argon2_verifier(pin, &salt)?;
+    let verifier_hex = to_hex(&verifier);
+    wipe_bytes(&mut verifier);
     Ok(PinRecord {
         version: 1,
         salt_hex: to_hex(&salt),
-        verifier_hex: to_hex(&verifier),
+        verifier_hex,
         pin_len: pin.len(),
         failed_attempts: 0,
         locked_until_millis: 0,
@@ -214,19 +240,25 @@ impl PinRecord {
                 remaining_millis: self.locked_until_millis - now_millis,
             };
         }
-        let correct = from_hex(&self.salt_hex)
-            .zip(from_hex(&self.verifier_hex))
-            .is_some_and(|(salt, expected)| {
-                argon2_verifier(pin, &salt).is_ok_and(|actual| {
+        let correct = match (from_hex(&self.salt_hex), from_hex(&self.verifier_hex)) {
+            (Some(mut salt), Some(mut expected)) => {
+                let matched = argon2_verifier(pin, &salt).is_ok_and(|mut actual| {
                     // Constant-time compare over the verifier.
-                    actual.len() == expected.len()
+                    let equal = actual.len() == expected.len()
                         && actual
                             .iter()
                             .zip(expected.iter())
                             .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-                            == 0
-                })
-            });
+                            == 0;
+                    wipe_bytes(&mut actual);
+                    equal
+                });
+                wipe_bytes(&mut salt);
+                wipe_bytes(&mut expected);
+                matched
+            }
+            _ => false,
+        };
         if correct {
             self.failed_attempts = 0;
             self.locked_until_millis = 0;
@@ -308,6 +340,47 @@ impl LockState {
         }
     }
 
+    /// Whether a notification-shade action (Reply, Mark as
+    /// read, Call back, tap-to-open, ...) must be refused
+    /// right now. The shade is reachable while the app sits
+    /// in the background, where the relock timeout has not
+    /// been evaluated yet — `on_foreground` only runs when
+    /// the user returns — so this applies the same policy
+    /// the next foreground return would: enabled + locked
+    /// refuses, and enabled + backgrounded past the timeout
+    /// refuses *and* engages the lock, so opening the app
+    /// afterwards shows the PIN pad instead of the chats.
+    /// Inside the timeout grace period the action is allowed,
+    /// exactly like reopening the app without a PIN in that
+    /// window. A live call suppresses locking here too, for
+    /// the same reason as in `on_foreground`; the background
+    /// clock keeps running, so the first action after the
+    /// call ends is refused and locks.
+    pub fn notification_action_blocked(
+        &mut self,
+        now_millis: u64,
+        timeout: LockTimeout,
+        call_active: bool,
+    ) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if self.locked {
+            return true;
+        }
+        let Some(since) = self.backgrounded_at_millis else {
+            return false;
+        };
+        let away = now_millis.saturating_sub(since);
+        if away >= timeout.seconds().saturating_mul(1000) && !call_active {
+            self.locked = true;
+            self.backgrounded_at_millis = None;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Successful PIN/biometric unlock.
     pub fn unlock(&mut self) {
         self.locked = false;
@@ -325,6 +398,20 @@ impl LockState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wipe_pin_string_zeroes_and_clears() {
+        let mut pin = String::from("2580");
+        let capacity = pin.capacity();
+        wipe_pin_string(&mut pin);
+        assert!(pin.is_empty());
+        // Capacity is kept (no realloc copy of the digits);
+        // the bytes behind it were overwritten with zeroes.
+        assert_eq!(pin.capacity(), capacity);
+        let mut bytes = [2u8, 5, 8, 0];
+        wipe_bytes(&mut bytes);
+        assert_eq!(bytes, [0, 0, 0, 0]);
+    }
 
     #[test]
     fn pin_validation_rejects_weak_and_malformed() {
@@ -397,6 +484,49 @@ mod tests {
         state.on_background(50_000);
         assert!(state.on_foreground(111_000, LockTimeout::OneMinute, false));
         assert!(state.locked);
+    }
+
+    #[test]
+    fn notification_actions_blocked_while_locked_or_past_timeout() {
+        // Locked at launch: shade actions refuse.
+        let mut state = LockState::at_launch(true);
+        assert!(state.notification_action_blocked(0, LockTimeout::OneMinute, false));
+        // Unlocked in the foreground: allowed.
+        state.unlock();
+        assert!(!state.notification_action_blocked(1_000, LockTimeout::OneMinute, false));
+        // Backgrounded inside the grace period: allowed, and
+        // the check does not engage the lock early.
+        state.on_background(10_000);
+        assert!(!state.notification_action_blocked(40_000, LockTimeout::OneMinute, false));
+        assert!(!state.locked);
+        // Backgrounded past the timeout: refused, and the
+        // lock engages so the next app open shows the PIN pad.
+        assert!(state.notification_action_blocked(71_000, LockTimeout::OneMinute, false));
+        assert!(state.locked);
+        assert_eq!(state.backgrounded_at_millis, None);
+        // Immediate timeout: any backgrounded action refuses.
+        state.unlock();
+        state.on_background(100_000);
+        assert!(state.notification_action_blocked(100_000, LockTimeout::Immediate, false));
+        assert!(state.locked);
+    }
+
+    #[test]
+    fn notification_actions_call_suppression_and_disabled() {
+        // Due but a call is live: allowed, clock kept; the
+        // first action after the call refuses and locks.
+        let mut state = LockState::at_launch(true);
+        state.unlock();
+        state.on_background(0);
+        assert!(!state.notification_action_blocked(1_000, LockTimeout::Immediate, true));
+        assert!(!state.locked);
+        assert!(state.notification_action_blocked(2_000, LockTimeout::Immediate, false));
+        assert!(state.locked);
+        // Disabled lock never blocks shade actions.
+        let mut off = LockState::at_launch(false);
+        off.on_background(0);
+        assert!(!off.notification_action_blocked(9_999_999, LockTimeout::Immediate, false));
+        assert!(!off.locked);
     }
 
     #[test]

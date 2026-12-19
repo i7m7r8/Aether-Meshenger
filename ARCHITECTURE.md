@@ -155,9 +155,11 @@ small and testable.
    refreshes on incoming signalling.
 4. ICE candidates are exchanged the same way.
 5. Media flows directly peer to peer (Opus audio, video up to 4K).
-6. No STUN/TURN server is contacted by default. A user may
-   configure their own; the app never contacts a third-party
-   STUN server on its own.
+6. No call STUN/TURN server is contacted by default; a user may
+   opt in or configure their own. (Node bind in DHT mode does
+   probe public Google/Cloudflare STUN once at launch for the
+   reflexive dial address — disclosed in Settings and README;
+   DHT off stops it.)
 
 ## Media
 

@@ -16,7 +16,7 @@ import java.util.List;
 
 /**
  * Serves received files (app-private internal storage) to other
- * apps through {@code content://org.aether.files/...} URIs, so
+ * apps through {@code content://com.aethermesh.p2p.qzkxvm.files/...} URIs, so
  * the system viewer and the share sheet can open them. No
  * androidx dependency: this is a plain {@link ContentProvider},
  * declared in AndroidManifest.xml with {@code exported=false} +
@@ -34,8 +34,16 @@ import java.util.List;
  * intent; the provider itself never starts anything.
  */
 public class AetherFileProvider extends ContentProvider {
+    /** Media/export subdirectories that may be handed to other apps. */
+    private static final String[] SERVABLE_DIRS = {
+        "media-shared", "media-sent", "downloads", "incoming",
+        "outgoing-media", "voice-notes", "video-notes",
+        "story-media", "story-cache", "updates", "proof-exports",
+        "whiteboard-exports", "trail-exports"
+    };
+
     /** Must stay in sync with the manifest and `FILE_PROVIDER_AUTHORITY` in `src/android.rs`. */
-    public static final String AUTHORITY = "org.aether.files";
+    public static final String AUTHORITY = "com.aethermesh.p2p.qzkxvm.files";
 
     @Override
     public boolean onCreate() {
@@ -63,6 +71,23 @@ public class AetherFileProvider extends ContentProvider {
         // escapes the files dir is rejected here, not just in Rust.
         if (!file.getPath().startsWith(base.getPath() + File.separator)) {
             throw new FileNotFoundException("file is outside app storage");
+        }
+        // Allowlist (external-handoffs audit): only media/export
+        // subdirectories may ever be handed out. The store, key
+        // files and identity live at the files-dir root and must
+        // stay unservable even if a future caller builds a URI
+        // for them by mistake.
+        String relative = file.getPath().substring(base.getPath().length() + 1);
+        String top = relative.split(File.separator, 2)[0];
+        boolean allowed = false;
+        for (String dir : SERVABLE_DIRS) {
+            if (dir.equals(top)) {
+                allowed = true;
+                break;
+            }
+        }
+        if (!allowed) {
+            throw new FileNotFoundException("file is not in a shareable directory");
         }
         if (!file.isFile()) {
             throw new FileNotFoundException("file not found: " + uri.getPath());

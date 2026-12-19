@@ -157,6 +157,23 @@ public class PushNotifications {
         return new Notification.Builder(context);
     }
 
+    /**
+     * Require device authentication before a shade action
+     * fires (API 31+): on a locked device, Reply / Mark as
+     * read / Call back / Message prompt for the keyguard
+     * first. Defense in depth only — the app PIN lock is
+     * enforced in Rust ({@code handle_notification_action}),
+     * which refuses every shade action while it is engaged,
+     * including on an already-unlocked device.
+     */
+    private static Notification.Action.Builder authenticated(
+            Notification.Action.Builder builder) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setAuthenticationRequired(true);
+        }
+        return builder;
+    }
+
     private static int smallIcon(Context context) {
         int icon = context.getApplicationInfo().icon;
         return icon == 0 ? android.R.drawable.ic_dialog_info : icon;
@@ -245,10 +262,10 @@ public class PushNotifications {
             PendingIntent replyPending = PendingIntent.getBroadcast(
                     context, notificationId * 2, replyIntent,
                     PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-            builder.addAction(new Notification.Action.Builder(
+            builder.addAction(authenticated(new Notification.Action.Builder(
                     android.R.drawable.ic_menu_send, replyLabel, replyPending)
                     .addRemoteInput(remoteInput)
-                    .setAllowGeneratedReplies(false)
+                    .setAllowGeneratedReplies(false))
                     .build());
 
             Intent markReadIntent = new Intent(context, NotificationActionReceiver.class)
@@ -258,8 +275,8 @@ public class PushNotifications {
             PendingIntent markReadPending = PendingIntent.getBroadcast(
                     context, notificationId * 2 + 1, markReadIntent,
                     PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-            builder.addAction(new Notification.Action.Builder(
-                    android.R.drawable.ic_menu_view, markReadLabel, markReadPending)
+            builder.addAction(authenticated(new Notification.Action.Builder(
+                    android.R.drawable.ic_menu_view, markReadLabel, markReadPending))
                     .build());
         }
 
@@ -349,10 +366,10 @@ public class PushNotifications {
             PendingIntent callBackPending = PendingIntent.getBroadcast(
                     context, notificationId * 2, callBack,
                     PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-            builder.addAction(new Notification.Action.Builder(
+            builder.addAction(authenticated(new Notification.Action.Builder(
                     video ? android.R.drawable.presence_video_online
                             : android.R.drawable.sym_call_outgoing,
-                    callBackLabel, callBackPending).build());
+                    callBackLabel, callBackPending)).build());
 
             Intent message = new Intent(context, NotificationActionReceiver.class)
                     .setAction(NotificationActionReceiver.ACTION_MESSAGE)
@@ -362,9 +379,9 @@ public class PushNotifications {
             PendingIntent messagePending = PendingIntent.getBroadcast(
                     context, notificationId * 2 + 1, message,
                     PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
-            builder.addAction(new Notification.Action.Builder(
+            builder.addAction(authenticated(new Notification.Action.Builder(
                     android.R.drawable.sym_action_chat,
-                    messageLabel, messagePending).build());
+                    messageLabel, messagePending)).build());
         }
 
         try {
@@ -471,8 +488,10 @@ public class PushNotifications {
      * yet (process dead / natives unregistered / store locked).
      * App-private file, one TSV line per action:
      * {@code type \t conversationId \t base64(text)}. Rust
-     * consumes and deletes it on the next start — a reply typed
-     * in the shade is never silently lost. The text sits in
+     * consumes and deletes it on the next start; if the app
+     * PIN lock is engaged then, the replayed action is
+     * refused like any shade action (see
+     * {@link NotificationActionReceiver}). The text sits in
      * app-private storage only until that next start (the same
      * exposure as the notification shade itself, which held it).
      */

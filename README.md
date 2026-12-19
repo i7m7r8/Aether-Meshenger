@@ -22,12 +22,18 @@ and no proprietary component. Concretely:
   app at a relay you run yourself), and it forwards encrypted
   packets only — it cannot read anything.
 - **No tracking, no ads.** The app contains no telemetry, no
-  analytics, no ads, and no update checks, and there is no aether
-  server to phone home to. Two network features are on by default
-  and are disclosed in Settings: DHT discovery (publishes a signed
-  pkarr record with your direct addresses so peers can find you by
-  endpoint id — turn it off in Settings) and LAN mDNS. Relay and
-  STUN are strictly opt-in.
+  analytics, and no ads, and there is no aether server to phone
+  home to. Default-on network contacts, all disclosed in
+  Settings: DHT discovery (publishes a signed pkarr record with
+  your direct addresses, including LAN addresses, and your push
+  wake endpoint, so peers can find you by endpoint id — turn it
+  off in Settings), a launch-time STUN reflexive probe to public
+  Google/Cloudflare servers while DHT is on (they learn your
+  public address only), LAN mDNS (broadcasts endpoint id +
+  identity fingerprint locally), an automatic GitHub Releases
+  update check at launch (GitHub learns IP + timing), and — if
+  a UnifiedPush distributor is installed — wake-ping
+  registration with it. Relay and call STUN are strictly opt-in.
 - **Quantum-resistant crypto.** Hybrid post-quantum key agreement
   (ML-KEM-768 + X25519) and signatures (ML-DSA-65 + Ed25519), Double
   Ratchet forward secrecy, Noise IK handshake — all implemented in
@@ -155,11 +161,13 @@ A peer-to-peer messenger where:
   falls back to the opt-in n0 relay. The n0 relay is used only
   when the relay is on and no custom URL is set. Changing the URL
   takes effect on the next launch.
-- **No STUN by default**: calls gather host candidates only and
-  contact no server. STUN (public Google server
-  `stun:stun.l.google.com:19302`, NAT discovery only) is strictly
-  opt-in in Settings, off by default; TURN is used only when the
-  user configures one.
+- **Call STUN off by default**: calls gather host candidates only.
+  Call STUN (public Google server `stun:stun.l.google.com:19302`,
+  NAT discovery only) is opt-in in Settings; TURN is used only
+  when the user configures one. Separately, while DHT discovery
+  is on, node bind probes public STUN servers (Google +
+  Cloudflare) once at launch for the reflexive address peers
+  dial; turning DHT off stops that probe too.
 - **Identity restore**: the full identity (secrets included) is
   persisted encrypted in `identity.bin` and restored on launch,
   so signing and decapsulation work after a restart; backups store
