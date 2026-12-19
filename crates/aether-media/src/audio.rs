@@ -31,6 +31,24 @@ pub const MAX_FRAME_SAMPLES: usize = 11_520;
 /// Length of one capture/playback frame in milliseconds.
 pub const AUDIO_FRAME_MILLIS: u32 = 20;
 
+/// Largest Opus packet accepted for decode. A 120 ms frame at
+/// the encoder's 128 kbit/s ceiling is under 2 KiB; 8 KiB is
+/// generous headroom and keeps a remote peer from handing the
+/// native decoder (whose Rust wrapper panics on lengths that
+/// do not fit `c_int`) an unbounded slice.
+pub const MAX_OPUS_PACKET_BYTES: usize = 8192;
+
+/// Bounded capture channel depth (chunks). The realtime input
+/// callback must never queue without bound behind a stalled
+/// consumer: a full channel drops the chunk.
+const CAPTURE_CHANNEL_CHUNKS: usize = 50;
+/// Playback queue ceiling, in seconds of negotiated audio.
+/// `play_pcm` callers pace frames in real time; anything
+/// beyond this is a flooding peer / stalled device, and the
+/// oldest samples are dropped instead of growing latency and
+/// memory without bound.
+const MAX_PLAYBACK_SECONDS: usize = 2;
+
 /// Opus encoder + decoder pair.
 pub struct OpusAudio {
     encoder: Encoder,
@@ -107,7 +125,22 @@ impl OpusAudio {
     /// # Errors
     ///
     /// Returns an error if the operation fails.
+    /// An `opus::Error` for inputs rejected before the native
+    /// call. The `opus` crate exposes no error constructor, so
+    /// elicit `OPUS_BAD_ARG` with an empty encode, which
+    /// libopus rejects without touching encoder state.
+    fn bad_arg(&mut self) -> opus::Error {
+        let mut out = [0u8; 1];
+        match self.encoder.encode(&[], &mut out) {
+            Ok(_) => unreachable!("empty Opus encode must be rejected"),
+            Err(error) => error,
+        }
+    }
+
     pub fn encode_pcm(&mut self, pcm: &[i16]) -> std::result::Result<Vec<u8>, opus::Error> {
+        if pcm.len() > MAX_FRAME_SAMPLES {
+            return Err(self.bad_arg());
+        }
         let mut out = vec![0u8; 4096];
         let len = self.encoder.encode(pcm, &mut out)?;
         out.truncate(len);
@@ -121,6 +154,9 @@ impl OpusAudio {
     ///
     /// Returns an error if the operation fails.
     pub fn decode_frame(&mut self, packet: &[u8]) -> std::result::Result<Vec<i16>, opus::Error> {
+        if packet.len() > MAX_OPUS_PACKET_BYTES {
+            return Err(self.bad_arg());
+        }
         let channel_count = match self.channels {
             Channels::Mono => 1,
             Channels::Stereo => 2,
@@ -172,6 +208,9 @@ impl OpusAudio {
     /// FEC data or the decoder rejects it — the caller
     /// then falls back to [`Self::decode_plc`].
     pub fn decode_fec(&mut self, next_packet: &[u8]) -> std::result::Result<Vec<i16>, opus::Error> {
+        if next_packet.len() > MAX_OPUS_PACKET_BYTES {
+            return Err(self.bad_arg());
+        }
         let channel_count = match self.channels {
             Channels::Mono => 1,
             Channels::Stereo => 2,
@@ -305,6 +344,19 @@ pub fn list_output_devices() -> Vec<String> {
     )
 }
 
+/// Reject negotiated formats outside sane audio bounds. A
+/// device (or driver) reporting e.g. a 4 GHz rate or 65k
+/// channels would otherwise size frame buffers / queues from
+/// those numbers.
+fn validate_stream_format(sample_rate: u32, channels: u16) -> std::result::Result<(), MediaError> {
+    if !(8_000..=192_000).contains(&sample_rate) || !(1..=8).contains(&channels) {
+        return Err(MediaError::AudioUnavailable(format!(
+            "unsupported audio format: {sample_rate} Hz, {channels} channels"
+        )));
+    }
+    Ok(())
+}
+
 /// Pick a stream config for a device: 48 kHz when the device
 /// reports a supported config that covers it, otherwise the
 /// device's default config. Only i16/f32/u16 sample formats are
@@ -356,7 +408,7 @@ fn pick_config(
 /// count.
 fn open_input(
     device: &cpal::Device,
-    tx: mpsc::Sender<Vec<i16>>,
+    tx: mpsc::SyncSender<Vec<i16>>,
 ) -> std::result::Result<(Stream, u32, u16), MediaError> {
     let (config, sample_format) = pick_config(device, true)?;
     let sample_rate = config.sample_rate;
@@ -365,7 +417,7 @@ fn open_input(
         SampleFormat::I16 => device.build_input_stream(
             config,
             move |data: &[i16], _| {
-                let _ = tx.send(data.to_vec());
+                let _ = tx.try_send(data.to_vec());
             },
             |_err| {},
             None,
@@ -377,7 +429,7 @@ fn open_input(
                     .iter()
                     .map(|sample| sample.to_sample::<i16>())
                     .collect();
-                let _ = tx.send(converted);
+                let _ = tx.try_send(converted);
             },
             |_err| {},
             None,
@@ -389,7 +441,7 @@ fn open_input(
                     .iter()
                     .map(|sample| i16::try_from(i32::from(*sample) - 32_768).unwrap_or(0))
                     .collect();
-                let _ = tx.send(converted);
+                let _ = tx.try_send(converted);
             },
             |_err| {},
             None,
@@ -504,8 +556,9 @@ impl AudioInput {
             ));
         };
         let name = device_name(&device);
-        let (capture_tx, capture_rx) = mpsc::channel();
+        let (capture_tx, capture_rx) = mpsc::sync_channel(CAPTURE_CHANNEL_CHUNKS);
         let (stream, sample_rate, channels) = open_input(&device, capture_tx)?;
+        validate_stream_format(sample_rate, channels)?;
         Ok(Self {
             stream: Some(stream),
             capture_rx,
@@ -531,9 +584,24 @@ impl MicSource for AudioInput {
             ));
         }
         let want = self.frame_len();
+        if want == 0 {
+            return Err(MediaError::AudioUnavailable(
+                "audio input frame length is zero".to_string(),
+            ));
+        }
+        // Drop stale audio if the consumer stalled: capture is
+        // live voice, not a recording to catch up on.
+        while self.pending.len() > want.saturating_mul(10) {
+            self.pending.drain(..want);
+        }
         while self.pending.len() < want {
             match self.capture_rx.recv_timeout(Duration::from_millis(200)) {
-                Ok(chunk) => self.pending.extend(chunk),
+                Ok(chunk) => {
+                    // A single chunk larger than ~10 frames is
+                    // a misbehaving backend; keep only its tail.
+                    let skip = chunk.len().saturating_sub(want.saturating_mul(10));
+                    self.pending.extend(chunk.into_iter().skip(skip));
+                }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     return Err(MediaError::AudioUnavailable(
                         "timed out waiting for audio input".to_string(),
@@ -598,6 +666,7 @@ impl AudioOutput {
         };
         let name = device_name(&device);
         let (config, _format) = pick_config(&device, false)?;
+        validate_stream_format(config.sample_rate, config.channels)?;
         let playback = Arc::new(Mutex::new(VecDeque::new()));
         let stream = open_output(&device, Arc::clone(&playback))?;
         Ok(Self {
@@ -626,6 +695,20 @@ impl SpeakerSink for AudioOutput {
         let mut queue = self.playback.lock().map_err(|_| {
             MediaError::AudioUnavailable("playback queue lock poisoned".to_string())
         })?;
+        let cap = usize::try_from(self.sample_rate)
+            .unwrap_or(48_000)
+            .saturating_mul(usize::from(self.channels.max(1)))
+            .saturating_mul(MAX_PLAYBACK_SECONDS)
+            .max(1);
+        // Keep only the newest `cap` samples: a flooding peer
+        // or stalled device drops old audio instead of growing
+        // the queue (and its latency) without bound.
+        let samples = &samples[samples.len().saturating_sub(cap)..];
+        let overflow = (queue.len() + samples.len()).saturating_sub(cap);
+        if overflow > 0 {
+            let drain_count = overflow.min(queue.len());
+            queue.drain(..drain_count);
+        }
         queue.extend(samples.iter().copied());
         Ok(())
     }
@@ -923,5 +1006,28 @@ mod tests {
         assert_eq!(audio.bitrate_bps(), Some(128_000));
         let packet = audio.encode_pcm(&vec![0i16; 960 * 2]).unwrap();
         assert_ne!(packet, [] as [u8; 0]);
+    }
+
+    #[test]
+    fn opus_rejects_oversized_inputs_without_panicking() {
+        let mut audio = OpusAudio::new().unwrap();
+        assert!(
+            audio
+                .encode_pcm(&vec![0i16; MAX_FRAME_SAMPLES + 2])
+                .is_err()
+        );
+        assert!(
+            audio
+                .decode_frame(&vec![0u8; MAX_OPUS_PACKET_BYTES + 1])
+                .is_err()
+        );
+        assert!(
+            audio
+                .decode_fec(&vec![0u8; MAX_OPUS_PACKET_BYTES + 1])
+                .is_err()
+        );
+        // Still usable afterwards.
+        let packet = audio.encode_pcm(&vec![0i16; 960 * 2]).unwrap();
+        assert_eq!(audio.decode_frame(&packet).unwrap().len(), 960 * 2);
     }
 }

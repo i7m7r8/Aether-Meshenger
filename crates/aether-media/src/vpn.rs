@@ -73,6 +73,39 @@ pub const FLAG_EXIT: u8 = 0x01;
 pub const MAX_DATAGRAMS_PER_KEY: u64 = 1 << 32;
 const REPLAY_WINDOW: u64 = 256;
 const KEY_CONTEXT: &str = "aether mesh vpn key v1";
+/// Hard caps so a hostile / buggy caller cannot grow this
+/// core without bound: peer ids are identity strings, session
+/// secrets are ratchet outputs, and a mesh VPN has a bounded
+/// set of simultaneously routed peers.
+const MAX_PEER_ID_BYTES: usize = 512;
+const MAX_SESSION_SECRET_BYTES: usize = 4096;
+const MAX_VPN_PEERS: usize = 1024;
+
+/// Whether `ip` is a globally routable unicast address.
+/// Exit-node forwarding must only ever touch these: a peer
+/// authorised to use our exit must not be able to pivot
+/// through us into our LAN, loopback services, link-local
+/// metadata endpoints (169.254.169.254), or documentation /
+/// benchmarking / reserved space.
+fn is_global_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    !matches!(
+        (a, b, c),
+        (0, _, _)
+            | (10, _, _)
+            | (127, _, _)
+            | (169, 254, _)
+            | (192, 168, _)
+            | (192, 0, 0)
+            | (192, 0, 2)
+            | (192, 88, 99)
+            | (198, 51, 100)
+            | (203, 0, 113)
+    ) && !(a == 100 && (64..=127).contains(&b))
+        && !(a == 172 && (16..=31).contains(&b))
+        && !(a == 198 && (18..=19).contains(&b))
+        && a < 224
+}
 
 /// Deterministic virtual IP for a peer id, in 100.64.0.0/10.
 /// Both sides derive the same address from the fingerprint
@@ -252,8 +285,10 @@ impl MeshVpn {
     ///
     /// Returns an error if `own_id` is empty.
     pub fn new(own_id: &str) -> Result<Self> {
-        if own_id.is_empty() {
-            return Err(MediaError::Invalid("VPN own id is empty".into()));
+        if own_id.is_empty() || own_id.len() > MAX_PEER_ID_BYTES {
+            return Err(MediaError::Invalid(
+                "VPN own id is empty or too long".into(),
+            ));
         }
         Ok(Self {
             own_vip: virtual_ip_for_peer(own_id),
@@ -310,13 +345,17 @@ impl MeshVpn {
         session_secret: &[u8],
         policy: VpnPeerPolicy,
     ) -> Result<Ipv4Addr> {
-        if peer_id.is_empty() || peer_id == self.own_id {
+        if peer_id.is_empty() || peer_id.len() > MAX_PEER_ID_BYTES || peer_id == self.own_id {
             return Err(MediaError::Invalid("invalid VPN peer".into()));
         }
-        if session_secret.len() < 32 {
+        if session_secret.len() < 32 || session_secret.len() > MAX_SESSION_SECRET_BYTES {
             return Err(MediaError::Invalid(
-                "VPN session secret must be at least 32 bytes".into(),
+                "VPN session secret must be 32..=4096 bytes".into(),
             ));
+        }
+        let is_existing_peer = self.peers_by_vip.values().any(|p| p.peer_id == peer_id);
+        if !is_existing_peer && self.peers_by_vip.len() >= MAX_VPN_PEERS {
+            return Err(MediaError::Invalid("too many VPN peers".into()));
         }
         if !is_mesh_ip(vip) || vip == self.own_vip {
             return Err(MediaError::Invalid(
@@ -330,17 +369,31 @@ impl MeshVpn {
                 "virtual IP {vip} already assigned to another peer; negotiate an override"
             )));
         }
+        let send_key = derive_key(session_secret, &self.own_id, peer_id);
+        let recv_key = derive_key(session_secret, peer_id, &self.own_id);
+        // Re-adding a peer with the SAME secret (reconnect,
+        // policy change, vip move) must preserve the counters:
+        // resetting them under unchanged keys would reuse
+        // XChaCha20-Poly1305 counter nonces for new plaintext
+        // and reopen the replay window. Only a genuinely new
+        // secret (a rekey) may reset them.
+        let preserved = self
+            .peers_by_vip
+            .values()
+            .find(|p| p.peer_id == peer_id && *p.send_key == *send_key && *p.recv_key == *recv_key)
+            .map(|p| (p.send_counter, p.highest_recv, p.recv_window));
         // A peer moving to a new vip leaves no stale route.
         self.peers_by_vip.retain(|_, p| p.peer_id != peer_id);
+        let (send_counter, highest_recv, recv_window) = preserved.unwrap_or((0, 0, [0; 4]));
         let session = PeerSession {
             peer_id: peer_id.to_string(),
             vip,
             policy,
-            send_key: derive_key(session_secret, &self.own_id, peer_id),
-            recv_key: derive_key(session_secret, peer_id, &self.own_id),
-            send_counter: 0,
-            highest_recv: 0,
-            recv_window: [0; 4],
+            send_key,
+            recv_key,
+            send_counter,
+            highest_recv,
+            recv_window,
         };
         self.peers_by_vip.insert(vip, session);
         Ok(vip)
@@ -419,6 +472,11 @@ impl MeshVpn {
             }
             (info.dst, 0)
         } else {
+            if !is_global_ipv4(info.dst) {
+                // Never ask an exit peer to reach a private /
+                // loopback / link-local address on its side.
+                return Err(self.count_drop(VpnDrop::NoRoute));
+            }
             let Some(exit_id) = self.exit_peer.clone() else {
                 return Err(self.count_drop(VpnDrop::NoRoute));
             };
@@ -464,13 +522,15 @@ impl MeshVpn {
         let flags = datagram[5];
         let policy = self.peers_by_vip[&peer_vip].policy;
         if flags & FLAG_EXIT != 0 {
-            if info.src == peer_vip && !is_mesh_ip(info.dst) {
-                // Peer -> internet via us.
+            if info.src == peer_vip && is_global_ipv4(info.dst) {
+                // Peer -> internet via us. Global destinations
+                // only: exit authorisation is not a licence to
+                // pivot into our LAN / loopback / metadata IPs.
                 if !policy.may_use_our_exit {
                     return Err(self.count_drop(VpnDrop::ExitNotAuthorised));
                 }
             } else if info.dst == self.own_vip
-                && !is_mesh_ip(info.src)
+                && is_global_ipv4(info.src)
                 && self.exit_peer.as_deref() == Some(peer_id)
                 && policy.may_be_our_exit
             {
@@ -516,7 +576,7 @@ impl MeshVpn {
             Ok(info) => info,
             Err(drop) => return Err(self.count_drop(drop)),
         };
-        if info.dst != peer_vip || is_mesh_ip(info.src) {
+        if info.dst != peer_vip || !is_global_ipv4(info.src) {
             return Err(self.count_drop(VpnDrop::SpoofedSource));
         }
         match self.seal_for(peer_vip, FLAG_EXIT, packet) {
@@ -596,7 +656,7 @@ impl MeshVpn {
                 .try_into()
                 .map_err(|_| VpnDrop::MalformedDatagram)?,
         );
-        if counter == 0 {
+        if counter == 0 || counter > MAX_DATAGRAMS_PER_KEY {
             return Err(VpnDrop::MalformedDatagram);
         }
         let header_src = Ipv4Addr::new(datagram[14], datagram[15], datagram[16], datagram[17]);
@@ -778,8 +838,12 @@ fn header_checksum_valid(header: &[u8]) -> bool {
 }
 
 /// Build a minimal valid IPv4 packet (tests, app diagnostics).
+/// Payloads longer than an IPv4 packet can carry are truncated
+/// to 65_515 bytes instead of overflowing the length field /
+/// allocating without bound.
 #[must_use]
 pub fn build_ipv4_packet(src: Ipv4Addr, dst: Ipv4Addr, protocol: u8, payload: &[u8]) -> Vec<u8> {
+    let payload = &payload[..payload.len().min(65_515)];
     let total = 20 + payload.len();
     let mut packet = vec![0u8; total];
     packet[0] = 0x45;
@@ -1082,5 +1146,65 @@ mod tests {
         for dg in &datagrams {
             assert_eq!(bob.receive("alice", dg), Err(VpnDrop::Replay));
         }
+    }
+
+    #[test]
+    fn readding_peer_with_same_secret_never_reuses_nonce_or_replay_window() {
+        let (mut alice, mut bob) = pair();
+        let packet = build_ipv4_packet(alice.own_vip(), bob.own_vip(), 17, b"one");
+        let VpnOutbound::Sealed { datagram, .. } = alice.route_outbound(&packet).unwrap() else {
+            panic!("expected sealed");
+        };
+        bob.receive("alice", &datagram).unwrap();
+        // Reconnect / policy refresh with the same secret.
+        alice
+            .add_peer("bob", SECRET, VpnPeerPolicy::default())
+            .unwrap();
+        bob.add_peer("alice", SECRET, VpnPeerPolicy::default())
+            .unwrap();
+        let packet2 = build_ipv4_packet(alice.own_vip(), bob.own_vip(), 17, b"two");
+        let VpnOutbound::Sealed {
+            datagram: datagram2,
+            ..
+        } = alice.route_outbound(&packet2).unwrap()
+        else {
+            panic!("expected sealed");
+        };
+        // Counter (header bytes 6..14) must advance, not reset.
+        assert_ne!(datagram[6..14], datagram2[6..14]);
+        assert_eq!(bob.receive("alice", &datagram), Err(VpnDrop::Replay));
+        bob.receive("alice", &datagram2).unwrap();
+    }
+
+    #[test]
+    fn exit_forwarding_rejects_non_global_destinations() {
+        let mut alice = MeshVpn::new("alice").unwrap();
+        let mut bob = MeshVpn::new("bob").unwrap();
+        let policy = VpnPeerPolicy {
+            may_be_our_exit: true,
+            may_use_our_exit: true,
+        };
+        alice.add_peer("bob", SECRET, policy).unwrap();
+        bob.add_peer("alice", SECRET, policy).unwrap();
+        alice.set_exit_peer(Some("bob")).unwrap();
+        for dst in [
+            Ipv4Addr::new(192, 168, 1, 1),
+            Ipv4Addr::new(127, 0, 0, 1),
+            Ipv4Addr::new(169, 254, 169, 254),
+            Ipv4Addr::new(10, 0, 0, 5),
+        ] {
+            let packet = build_ipv4_packet(alice.own_vip(), dst, 17, b"x");
+            assert_eq!(alice.route_outbound(&packet), Err(VpnDrop::NoRoute));
+            // Even a hand-sealed exit packet to a LAN address
+            // (seal_exit_reply with a LAN source is the mirror)
+            // must not be produced / accepted.
+            let reply = build_ipv4_packet(dst, alice.own_vip(), 17, b"x");
+            assert_eq!(
+                bob.seal_exit_reply("alice", &reply),
+                Err(VpnDrop::SpoofedSource)
+            );
+        }
+        assert!(is_global_ipv4(Ipv4Addr::new(8, 8, 8, 8)));
+        assert!(!is_global_ipv4(Ipv4Addr::new(100, 64, 0, 1)));
     }
 }

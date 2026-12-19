@@ -75,8 +75,13 @@ pub fn rms_level(pcm: &[i16]) -> f32 {
 /// saturating toward full scale. Hard clipping a sum of
 /// voices sounds harsh; this keeps two loud speakers
 /// intelligible instead of square-waved.
-fn soft_clip(sum: i32) -> i16 {
-    let x = f64::from(sum) / f64::from(i16::MAX);
+fn soft_clip(sum: i64) -> i16 {
+    // i64 throughout: with no participant cap the summed
+    // sample count is unbounded, and an i32 sum would
+    // overflow (panic in debug, wrap in release) once
+    // enough full-scale voices mixed at once.
+    #[expect(clippy::cast_precision_loss)]
+    let x = sum as f64 / f64::from(i16::MAX);
     let y = x / (1.0 + x.abs());
     #[expect(clippy::cast_possible_truncation)] // |y| < 1, scaled to i16 range
     let sample = (y * f64::from(i16::MAX)) as i32;
@@ -198,12 +203,12 @@ impl AudioMixer {
         let gain = 1.0 / (active.len() as f64).sqrt();
         let mut mixed = vec![0i16; OPUS_FRAME_SAMPLES_STEREO];
         for (index, out) in mixed.iter_mut().enumerate() {
-            let sum: i32 = active
+            let sum: i64 = active
                 .iter()
-                .map(|frame| i32::from(frame.get(index).copied().unwrap_or(0)))
+                .map(|frame| i64::from(frame.get(index).copied().unwrap_or(0)))
                 .sum();
-            #[expect(clippy::cast_possible_truncation)] // gain <= 1, soft_clip clamps
-            let scaled = (f64::from(sum) * gain) as i32;
+            #[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+            let scaled = (sum as f64 * gain) as i64;
             *out = soft_clip(scaled);
         }
         Some(mixed)
@@ -272,7 +277,9 @@ impl AudioMixer {
     /// Oldest-frame drops across all peers (jitter overflow).
     #[must_use]
     pub fn dropped_frames(&self) -> u64 {
-        self.peers.values().map(|queue| queue.dropped).sum()
+        self.peers
+            .values()
+            .fold(0_u64, |total, queue| total.saturating_add(queue.dropped))
     }
 }
 
@@ -295,13 +302,19 @@ impl TileStore {
     /// Store `peer_id`'s newest decoded frame; returns the
     /// tile's new generation.
     pub fn set(&mut self, peer_id: &str, frame: VideoFrame) -> u64 {
-        let entry = self
-            .tiles
-            .entry(peer_id.to_string())
-            .or_insert_with(|| (frame.clone(), 0));
-        entry.0 = frame;
-        entry.1 = entry.1.saturating_add(1);
-        entry.1
+        // No clone of the incoming frame on first insert:
+        // a decoded tile can be megabytes at 4K.
+        match self.tiles.get_mut(peer_id) {
+            Some(entry) => {
+                entry.0 = frame;
+                entry.1 = entry.1.saturating_add(1);
+                entry.1
+            }
+            None => {
+                self.tiles.insert(peer_id.to_string(), (frame, 1));
+                1
+            }
+        }
     }
 
     /// One peer's latest frame + generation, if any decoded.
@@ -436,6 +449,14 @@ mod tests {
         mixer.push("b", frame(4_000));
         let output = mixer.mix_frame().unwrap();
         assert_eq!(output[output.len() - 2], output[output.len() - 1]);
+    }
+
+    #[test]
+    fn soft_clip_handles_unbounded_voice_sums() {
+        // Far past i32 range: saturates, never wraps/panics.
+        assert!(soft_clip(i64::from(i32::MAX) * 4) > 30_000);
+        assert!(soft_clip(i64::from(i32::MIN) * 4) < -30_000);
+        assert_eq!(soft_clip(0), 0);
     }
 
     #[test]

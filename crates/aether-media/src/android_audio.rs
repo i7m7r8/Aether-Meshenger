@@ -65,6 +65,11 @@ use crate::{MediaError, Result};
 /// Timeout for one `capture_frame` call: matches the cpal
 /// backend's 200 ms `recv_timeout`.
 const CAPTURE_TIMEOUT: Duration = Duration::from_millis(200);
+/// Frames per AAudio FFI call. The frame count handed to
+/// AAudio must never exceed the buffer actually backing it
+/// (the old `unwrap_or(i32::MAX)` did exactly that for huge
+/// inputs), so reads/writes are chunked to this bound.
+const MAX_FFI_FRAMES: usize = 8192;
 
 /// Map an AAudio error into the media error type.
 fn audio_unavailable(error: ndk::audio::AudioError) -> MediaError {
@@ -128,10 +133,21 @@ fn open_output_stream() -> Result<AudioStream> {
 fn negotiated(stream: &AudioStream) -> (u32, u16) {
     let rate = stream.sample_rate();
     let channels = stream.channel_count();
+    // Clamp to sane audio bounds: these numbers size frame
+    // buffers, so a driver reporting an absurd rate/channel
+    // count must not turn into an absurd allocation.
     let rate = u32::try_from(rate).unwrap_or(OPUS_SAMPLE_RATE);
-    let rate = if rate == 0 { OPUS_SAMPLE_RATE } else { rate };
+    let rate = if (8_000..=192_000).contains(&rate) {
+        rate
+    } else {
+        OPUS_SAMPLE_RATE
+    };
     let channels = u16::try_from(channels).unwrap_or(2);
-    let channels = if channels == 0 { 2 } else { channels };
+    let channels = if (1..=8).contains(&channels) {
+        channels
+    } else {
+        2
+    };
     (rate, channels)
 }
 
@@ -185,7 +201,7 @@ impl MicSource for AndroidMic {
                     "timed out waiting for audio input".to_string(),
                 ));
             }
-            let need_frames = (want - self.pending.len()) / channels;
+            let need_frames = ((want - self.pending.len()) / channels).min(MAX_FFI_FRAMES);
             if need_frames == 0 {
                 break;
             }
@@ -198,15 +214,26 @@ impl MicSource for AndroidMic {
             let read = unsafe {
                 self.stream.read(
                     buf.as_mut_ptr().cast::<c_void>(),
-                    i32::try_from(need_frames).unwrap_or(i32::MAX),
+                    i32::try_from(need_frames).unwrap_or(0),
                     timeout_nanos,
                 )
             };
             match read {
-                Ok(0) => continue,
+                Ok(0) => {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                Ok(frames) if frames < 0 => {
+                    return Err(MediaError::AudioUnavailable(
+                        "audio input read returned a negative frame count".to_string(),
+                    ));
+                }
                 Ok(frames) => {
+                    // Never trust the HAL to stay inside the
+                    // buffer it was given.
                     let got = usize::try_from(frames)
                         .unwrap_or(0)
+                        .min(need_frames)
                         .saturating_mul(channels);
                     self.pending.extend(buf.iter().take(got).copied());
                 }
@@ -224,7 +251,7 @@ impl MicSource for AndroidMic {
                         return Err(audio_unavailable(error));
                     }
                     reopened = true;
-                    let same_format = open_input_stream().map_or(false, |stream| {
+                    let same_format = open_input_stream().is_ok_and(|stream| {
                         let (rate, stream_channels) = negotiated(&stream);
                         if rate == self.sample_rate && stream_channels == self.channels {
                             self.stream = stream;
@@ -240,7 +267,8 @@ impl MicSource for AndroidMic {
                 }
             }
         }
-        Ok(self.pending.drain(..want).collect())
+        let take = want.min(self.pending.len());
+        Ok(self.pending.drain(..take).collect())
     }
 
     fn frame_len(&self) -> usize {
@@ -335,23 +363,24 @@ impl SpeakerSink for AndroidSpeaker {
         // once, same format, and the write retried — a stream
         // that dies on every write must not spin stream opens.
         let mut reopened = false;
-        // The write timeout covers the audio being written plus
-        // 50 ms slack, so a slow device does not stall the caller
-        // forever: duration_ns = samples / (rate * channels) * 1e9.
-        let duration_nanos = i64::try_from(samples.len()).unwrap_or(0) * 1_000_000_000
-            / i64::from(self.sample_rate)
-            / i64::from(self.channels);
-        let timeout_nanos = 50_000_000i64.saturating_add(duration_nanos);
         while written_frames < total_frames {
             let offset = written_frames.saturating_mul(channels);
-            let frames_left = total_frames - written_frames;
+            let frames_left = (total_frames - written_frames).min(MAX_FFI_FRAMES);
+            // Per-chunk write timeout: the chunk's own duration
+            // plus 50 ms slack, so a slow device cannot stall
+            // the caller for the whole slice's duration per chunk.
+            let duration_nanos = i64::try_from(frames_left)
+                .unwrap_or(i64::MAX)
+                .saturating_mul(1_000_000_000)
+                / i64::from(self.sample_rate.max(1));
+            let timeout_nanos = 50_000_000i64.saturating_add(duration_nanos);
             // Safety: `samples[offset..]` is live for the whole
             // call and holds at least `frames_left * channels`
             // samples; the stream is open and owned by this struct.
             let written = unsafe {
                 stream.write(
                     samples[offset..].as_ptr().cast::<c_void>(),
-                    i32::try_from(frames_left).unwrap_or(i32::MAX),
+                    i32::try_from(frames_left).unwrap_or(0),
                     timeout_nanos,
                 )
             };
@@ -361,15 +390,20 @@ impl SpeakerSink for AndroidSpeaker {
                         "audio output write timed out".to_string(),
                     ));
                 }
+                Ok(frames) if frames < 0 => {
+                    return Err(MediaError::AudioUnavailable(
+                        "audio output write returned a negative frame count".to_string(),
+                    ));
+                }
                 Ok(frames) => {
-                    written_frames += usize::try_from(frames).unwrap_or(0);
+                    written_frames += usize::try_from(frames).unwrap_or(0).min(frames_left);
                 }
                 Err(error) => {
                     if reopened {
                         return Err(audio_unavailable(error));
                     }
                     reopened = true;
-                    let same_format = open_output_stream().map_or(false, |new_stream| {
+                    let same_format = open_output_stream().is_ok_and(|new_stream| {
                         let (rate, stream_channels) = negotiated(&new_stream);
                         if rate == self.sample_rate && stream_channels == self.channels {
                             *stream = new_stream;

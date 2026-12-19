@@ -35,7 +35,8 @@
 //! (metered link, low battery, user opt-out) are placed as
 //! leaves; they still receive everything.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 /// Default per-node fan-out when uplink is unmeasured:
 /// enough branching for logarithmic depth, small enough
@@ -176,7 +177,25 @@ impl RelayTree {
         }
         let mut by_id: BTreeMap<&str, &RelayCapacity> = BTreeMap::new();
         for capacity in capacities {
-            by_id.entry(capacity.peer_id.as_str()).or_insert(capacity);
+            // Duplicate roster entries resolve the same way
+            // regardless of input order (willing, then larger
+            // fan-out, then larger uplink), so two phones
+            // holding the roster in different orders still
+            // compute the identical tree.
+            let replace = by_id.get(capacity.peer_id.as_str()).is_none_or(|existing| {
+                (
+                    capacity.relay_willing,
+                    capacity.fanout(stream_bps),
+                    capacity.uplink_bps,
+                ) > (
+                    existing.relay_willing,
+                    existing.fanout(stream_bps),
+                    existing.uplink_bps,
+                )
+            });
+            if replace {
+                by_id.insert(capacity.peer_id.as_str(), capacity);
+            }
         }
         // Placement order: root first, then willing nodes by
         // fan-out descending, then unwilling leaves; peer id
@@ -262,6 +281,17 @@ impl RelayTree {
             .iter()
             .map(|c| (c.peer_id.clone(), Vec::new()))
             .collect();
+        // Least-loaded *placed* node for the exhausted-
+        // capacity fallback, as a lazy heap of
+        // (child count, peer id). Placed-only is what keeps
+        // the fallback acyclic and root-connected by
+        // construction (the previous scan over every roster
+        // entry could parent a node under one not yet
+        // placed), and the heap keeps a large all-opted-out
+        // roster near-linear instead of rescanning the whole
+        // roster per fallback claim (O(n^2)).
+        let mut placed: BinaryHeap<Reverse<(usize, String)>> = BinaryHeap::new();
+        placed.push(Reverse((0, root.to_string())));
         for capacity in claimants.iter().filter(|c| c.peer_id != root) {
             let own_rank = rank(capacity);
             let start =
@@ -292,19 +322,27 @@ impl RelayTree {
                 // placed node rather than rejecting anyone.
                 // Degree may exceed fan-out only here, where
                 // no willing relay exists at all.
-                None => children
-                    .iter()
-                    .filter(|(id, _)| id.as_str() != capacity.peer_id)
-                    .min_by(|(a_id, a_kids), (b_id, b_kids)| {
-                        a_kids.len().cmp(&b_kids.len()).then_with(|| a_id.cmp(b_id))
-                    })
-                    .map_or_else(|| root.to_string(), |(id, _)| id.clone()),
+                None => loop {
+                    // Skip stale entries (child count moved
+                    // since the entry was pushed); the root's
+                    // current entry always remains, so this
+                    // terminates.
+                    match placed.pop() {
+                        Some(Reverse((count, id)))
+                            if children.get(&id).is_some_and(|kids| kids.len() == count) =>
+                        {
+                            break id;
+                        }
+                        Some(_) => {}
+                        None => break root.to_string(),
+                    }
+                },
             };
             parent.insert(capacity.peer_id.clone(), parent_id.clone());
-            children
-                .entry(parent_id)
-                .or_default()
-                .push(capacity.peer_id.clone());
+            let parent_kids = children.entry(parent_id.clone()).or_default();
+            parent_kids.push(capacity.peer_id.clone());
+            placed.push(Reverse((parent_kids.len(), parent_id)));
+            placed.push(Reverse((0, capacity.peer_id.clone())));
         }
         for kids in children.values_mut() {
             kids.sort_unstable();
@@ -597,6 +635,44 @@ mod tests {
         }
         let tree = RelayTree::build("peer0000", &all_unwilling, 1_200_000);
         assert_eq!(tree.len(), 20);
+    }
+
+    #[test]
+    fn exhausted_capacity_fallback_stays_root_connected() {
+        // Everyone opted out (including the root): the
+        // fallback must still produce one root-connected,
+        // acyclic tree, and duplicate roster entries must
+        // not depend on input order.
+        let mut capacities = roster(500);
+        for capacity in &mut capacities {
+            capacity.relay_willing = false;
+        }
+        let tree = RelayTree::build_seeded("peer0000", &capacities, 1_200_000, b"call-x");
+        assert_eq!(tree.len(), 500);
+        assert_eq!(tree.edge_count(), 499);
+        for i in 0..500 {
+            let mut cursor = format!("peer{i:04}");
+            let mut steps = 0;
+            while cursor != "peer0000" {
+                cursor = tree.parent_of(&cursor).expect("parent").to_string();
+                steps += 1;
+                assert!(steps <= 500, "cycle or disconnect at peer{i:04}");
+            }
+            assert_eq!(tree.depth_of(&format!("peer{i:04}")), Some(steps));
+        }
+        let mut dup_a = roster(20);
+        dup_a.push(RelayCapacity {
+            peer_id: "peer0005".into(),
+            uplink_bps: Some(24_000_000),
+            relay_willing: true,
+        });
+        let mut dup_b = dup_a.clone();
+        dup_b.reverse();
+        assert_eq!(
+            RelayTree::build("peer0000", &dup_a, 1_200_000),
+            RelayTree::build("peer0000", &dup_b, 1_200_000),
+            "duplicate resolution is input-order independent"
+        );
     }
 
     #[test]

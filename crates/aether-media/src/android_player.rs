@@ -29,6 +29,14 @@ unsafe extern "C" {}
 const FLAG_EOS: u32 = 4;
 /// `AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG`.
 const FLAG_CODEC_CONFIG: u32 = 2;
+/// Caps against hostile containers / codecs: track count,
+/// decoded dimensions, events drained per pass, and how long
+/// `next_event` waits with no progress before declaring the
+/// clip ended instead of hanging the playback thread forever.
+const MAX_TRACKS: usize = 64;
+const MAX_PLAYER_PIXELS: u64 = 3840 * 2160;
+const MAX_DRAIN_EVENTS: usize = 8;
+const MAX_STALLED_PASSES: u32 = 1000; // ~2 s at the 2 ms poll
 
 /// One decoded unit from [`AndroidPlayer::next_event`].
 #[derive(Debug)]
@@ -191,7 +199,7 @@ impl AndroidPlayer {
                 rotation_degrees: 0,
             };
             let (mut audio_rate, mut audio_channels) = (48_000u32, 2u32);
-            for track in 0..ffi::AMediaExtractor_getTrackCount(extractor) {
+            for track in 0..ffi::AMediaExtractor_getTrackCount(extractor).min(MAX_TRACKS) {
                 let format = ffi::AMediaExtractor_getTrackFormat(extractor, track);
                 if format.is_null() {
                     continue;
@@ -211,12 +219,22 @@ impl AndroidPlayer {
                             u32::try_from(format_i32(format, c"width").unwrap_or(0)).unwrap_or(0);
                         info.height =
                             u32::try_from(format_i32(format, c"height").unwrap_or(0)).unwrap_or(0);
+                        if u64::from(info.width) * u64::from(info.height) > MAX_PLAYER_PIXELS {
+                            ffi::AMediaFormat_delete(format);
+                            let _ = ffi::AMediaExtractor_delete(extractor);
+                            return Err("video dimensions too large".to_string());
+                        }
                         info.rotation_degrees =
-                            format_i32(format, c"rotation-degrees").unwrap_or(0);
+                            match format_i32(format, c"rotation-degrees").unwrap_or(0) {
+                                r @ (0 | 90 | 180 | 270) => r,
+                                _ => 0,
+                            };
                     } else {
                         audio_rate = u32::try_from(format_i32(format, c"sample-rate").unwrap_or(0))
-                            .unwrap_or(48_000)
-                            .max(1);
+                            .unwrap_or(48_000);
+                        if !(8_000..=192_000).contains(&audio_rate) {
+                            audio_rate = 48_000;
+                        }
                         audio_channels =
                             u32::try_from(format_i32(format, c"channel-count").unwrap_or(0))
                                 .unwrap_or(2)
@@ -323,6 +341,7 @@ impl AndroidPlayer {
     /// Next decoded event, feeding the decoders as needed.
     /// Blocks briefly (≤10 ms) waiting for output.
     pub fn next_event(&mut self) -> PlayerEvent {
+        let mut stalled = 0u32;
         loop {
             if !self.pending.is_empty() {
                 return self.pending.remove(0);
@@ -336,6 +355,12 @@ impl AndroidPlayer {
             self.drain(true);
             self.drain(false);
             if self.pending.is_empty() {
+                // A corrupt clip / wedged codec must not hang
+                // the playback thread forever.
+                stalled += 1;
+                if stalled >= MAX_STALLED_PASSES {
+                    return PlayerEvent::Ended;
+                }
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
         }
@@ -343,6 +368,13 @@ impl AndroidPlayer {
 
     fn feed(&mut self) {
         if self.extractor_done {
+            // EOS may not have queued yet (no input buffer was
+            // free when the extractor ran out); retry it here
+            // or the decoders never finish and playback hangs.
+            for codec in [&mut self.video, &mut self.audio].into_iter().flatten() {
+                // Safety: live codec.
+                unsafe { Self::queue_eos(codec) };
+            }
             return;
         }
         // Safety: live extractor; sample buffer sized by the
@@ -357,11 +389,14 @@ impl AndroidPlayer {
                 return;
             }
             let track = usize::try_from(track).unwrap_or(usize::MAX);
-            let target_is_video = self.video.as_ref().is_some_and(|c| c.track == track);
-            let codec = if target_is_video {
+            // Exact track match only: a sample from any other
+            // track must never be fed into the audio decoder.
+            let codec = if self.video.as_ref().is_some_and(|c| c.track == track) {
                 self.video.as_mut()
-            } else {
+            } else if self.audio.as_ref().is_some_and(|c| c.track == track) {
                 self.audio.as_mut()
+            } else {
+                None
             };
             let Some(codec) = codec else {
                 let _ = ffi::AMediaExtractor_advance(self.extractor);
@@ -379,6 +414,13 @@ impl AndroidPlayer {
             let mut buf_size = 0usize;
             let buf = ffi::AMediaCodec_getInputBuffer(codec.ptr, index, &mut buf_size);
             if buf.is_null() {
+                return;
+            }
+            let sample_size = ffi::AMediaExtractor_getSampleSize(self.extractor);
+            if sample_size < 0 || usize::try_from(sample_size).unwrap_or(usize::MAX) > buf_size {
+                // Oversized sample: drop it whole instead of
+                // queueing a truncated buffer into the decoder.
+                let _ = ffi::AMediaExtractor_advance(self.extractor);
                 return;
             }
             let read = ffi::AMediaExtractor_readSampleData(self.extractor, buf, buf_size);
@@ -441,7 +483,10 @@ impl AndroidPlayer {
         // Safety: live codec; buffers released exactly once;
         // output format deleted after reading.
         unsafe {
-            loop {
+            // Bounded drain: a codec that keeps producing
+            // output must not grow `pending` (each video event
+            // is a full RGBA frame) without limit in one pass.
+            for _ in 0..MAX_DRAIN_EVENTS {
                 let mut info = ffi::AMediaCodecBufferInfo {
                     offset: 0,
                     size: 0,

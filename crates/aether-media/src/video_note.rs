@@ -7,7 +7,7 @@
 //! device storage/memory), recorded
 //! from the front camera through the existing [`VideoCapture`] API
 //! and encoded with the existing VP8 encoder — the pure-Rust
-//! [`crate::vp8::Vp8Encoder`] on desktop, the `MediaCodec` hardware
+//! `crate::vp8::Vp8Encoder` on desktop, the `MediaCodec` hardware
 //! encoder ([`crate::android_vp8::Vp8Encoder`]) on Android. The
 //! camera frame is centre-cropped to a square first
 //! ([`square_crop`]); the round mask is UI-side, so playback just

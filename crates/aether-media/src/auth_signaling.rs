@@ -293,12 +293,20 @@ impl SignalingSender {
                 "verified offer is from a different peer".into(),
             ));
         }
-        self.offer_binding = Some(offer_binding_hash(
-            self.call_id,
-            &self.recipient,
-            &self.sender,
-            offer,
-        ));
+        let binding = offer_binding_hash(self.call_id, &self.recipient, &self.sender, offer);
+        // One binding per call direction: re-noting the same
+        // offer is idempotent, but silently rebinding to a
+        // different offer (glare, or an offer from another
+        // call with the same peer) would splice our answer /
+        // ICE onto an offer this call never agreed.
+        if let Some(existing) = self.offer_binding
+            && existing != binding
+        {
+            return Err(MediaError::Invalid(
+                "signalling already bound to a different offer".into(),
+            ));
+        }
+        self.offer_binding = Some(binding);
         Ok(())
     }
 
@@ -347,6 +355,14 @@ impl SignalingSender {
                 "signalling already terminated by hangup".into(),
             ));
         }
+        // Sequence availability is checked before any state
+        // mutation below, so a failed seal cannot mark an
+        // offer sent / the call terminated without producing
+        // the envelope.
+        let seq = self.next_seq;
+        let next_seq = seq
+            .checked_add(1)
+            .ok_or_else(|| MediaError::Invalid("signalling sequence exhausted".into()))?;
         let binding = match &payload {
             CallSignaling::Offer(offer) => {
                 if self.sent_offer || self.offer_binding.is_some() {
@@ -372,10 +388,7 @@ impl SignalingSender {
         if matches!(payload, CallSignaling::Hangup) {
             self.terminated = true;
         }
-        let seq = self.next_seq;
-        self.next_seq = seq
-            .checked_add(1)
-            .ok_or_else(|| MediaError::Invalid("signalling sequence exhausted".into()))?;
+        self.next_seq = next_seq;
         let mut envelope = AuthenticatedSignaling {
             version: SIGNALING_VERSION,
             call_id: self.call_id,
@@ -537,7 +550,12 @@ impl SignalingReceiver {
         if envelope.issued_millis > now_millis.saturating_add(MAX_CLOCK_SKEW_MILLIS) {
             return Err(invalid("signalling issued in the future"));
         }
-        validate_payload(&envelope.payload)?;
+        // Only O(1) size bounds before authentication (they
+        // cap the canonical-encoding copy); the SDP scan and
+        // ICE JSON parse in `validate_payload` run after the
+        // MAC/signature pass, so an unauthenticated frame
+        // cannot force that work.
+        validate_payload_size(&envelope.payload)?;
         let binding = match &envelope.offer_binding {
             Some(hex) => {
                 Some(hex_decode_32(hex).ok_or_else(|| invalid("malformed offer binding"))?)
@@ -554,6 +572,12 @@ impl SignalingReceiver {
         }
         match (&envelope.signature, verifier) {
             (Some(hex), Some(verifier)) => {
+                // Bound the hex length before decoding, so an
+                // oversized signature cannot force a
+                // proportional allocation first.
+                if hex.is_empty() || hex.len() > 128 * 1024 {
+                    return Err(invalid("signalling signature size out of range"));
+                }
                 let signature =
                     hex_decode(hex).ok_or_else(|| invalid("malformed signalling signature"))?;
                 if signature.is_empty() || signature.len() > 64 * 1024 {
@@ -571,6 +595,7 @@ impl SignalingReceiver {
             }
             _ => {}
         }
+        validate_payload(&envelope.payload)?;
         self.check_state_and_binding(envelope, binding)?;
         // Replay window last: only authenticated, in-state
         // frames consume sequence numbers.
@@ -742,6 +767,25 @@ pub fn sdp_dtls_fingerprint(sdp: &str) -> Option<String> {
         return None;
     }
     None
+}
+
+/// O(1) size bounds only, safe to run on an
+/// unauthenticated envelope before the MAC check.
+fn validate_payload_size(payload: &CallSignaling) -> Result<()> {
+    match payload {
+        CallSignaling::Offer(offer) | CallSignaling::Answer(offer) => {
+            if offer.sdp.is_empty() || offer.sdp.len() > MAX_SDP_BYTES {
+                return Err(invalid("SDP size out of range"));
+            }
+        }
+        CallSignaling::IceCandidate(json) => {
+            if json.is_empty() || json.len() > MAX_ICE_BYTES {
+                return Err(invalid("ICE candidate size out of range"));
+            }
+        }
+        CallSignaling::Hangup | CallSignaling::ScreenShare(_) => {}
+    }
+    Ok(())
 }
 
 fn validate_payload(payload: &CallSignaling) -> Result<()> {
@@ -920,6 +964,12 @@ fn hex_decode(text: &str) -> Option<Vec<u8>> {
 }
 
 fn hex_decode_32(text: &str) -> Option<[u8; 32]> {
+    // Length first: decoding an attacker-sized hex string
+    // (tag / offer binding) would allocate half its length
+    // before the size check ever ran.
+    if text.len() != 64 {
+        return None;
+    }
     let decoded = hex_decode(text)?;
     decoded.try_into().ok()
 }
@@ -1248,6 +1298,35 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn oversized_tag_and_offer_rebinding_rejected() {
+        let (call_id, mut alice_tx, mut bob_rx) = pair();
+        let env = alice_tx
+            .seal(CallSignaling::Offer(sdp("offer", "AA")), NOW)
+            .unwrap();
+        // Oversized hex fields are refused by length, before
+        // any proportional decode allocation.
+        let mut huge_tag = env.clone();
+        huge_tag.tag = "aa".repeat(100_000);
+        assert!(bob_rx.verify(&huge_tag, NOW).is_err());
+        let mut huge_binding = env.clone();
+        huge_binding.offer_binding = Some("aa".repeat(100_000));
+        assert!(bob_rx.verify(&huge_binding, NOW).is_err());
+
+        // Noting a second, different offer must not rebind
+        // this direction (glare / cross-call splice).
+        let verified = bob_rx.verify(&env, NOW).unwrap();
+        let mut bob_tx = SignalingSender::new(SECRET, call_id, "bob", "alice").unwrap();
+        bob_tx.note_remote_offer(&verified).unwrap();
+        bob_tx.note_remote_offer(&verified).unwrap();
+        let (_other_call, mut alice_tx2, mut bob_rx2) = pair();
+        let env2 = alice_tx2
+            .seal(CallSignaling::Offer(sdp("offer", "BB")), NOW)
+            .unwrap();
+        let verified2 = bob_rx2.verify(&env2, NOW).unwrap();
+        assert!(bob_tx.note_remote_offer(&verified2).is_err());
     }
 
     #[test]

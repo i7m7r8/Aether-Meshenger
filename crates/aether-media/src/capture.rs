@@ -34,6 +34,53 @@ use nokhwa::{Camera, query};
 
 use crate::video::VideoFrame;
 
+/// Largest capture dimension / pixel count accepted. Call
+/// video tops out at 4K; 8K pixels is generous headroom for a
+/// desktop screen, and anything beyond it is a misbehaving
+/// backend asking for an unbounded RGBA allocation.
+const MAX_CAPTURE_DIMENSION: u32 = 7680;
+const MAX_CAPTURE_PIXELS: u64 = 7680 * 4320;
+const MAX_CAPTURE_FPS: u32 = 240;
+
+fn validate_capture_request(width: u32, height: u32, fps: u32) -> Result<(), CaptureError> {
+    if width == 0
+        || height == 0
+        || width > MAX_CAPTURE_DIMENSION
+        || height > MAX_CAPTURE_DIMENSION
+        || u64::from(width) * u64::from(height) > MAX_CAPTURE_PIXELS
+        || fps == 0
+        || fps > MAX_CAPTURE_FPS
+    {
+        return Err(CaptureError::Unavailable(format!(
+            "invalid capture request {width}x{height}@{fps}"
+        )));
+    }
+    Ok(())
+}
+
+/// A frame whose byte length does not match its claimed
+/// RGBA dimensions must never reach the encoder / preview.
+fn validate_rgba_frame(frame: &VideoFrame) -> Result<(), CaptureError> {
+    let expected = u64::from(frame.width)
+        .checked_mul(u64::from(frame.height))
+        .and_then(|pixels| pixels.checked_mul(4));
+    if frame.width == 0
+        || frame.height == 0
+        || frame.width > MAX_CAPTURE_DIMENSION
+        || frame.height > MAX_CAPTURE_DIMENSION
+        || u64::from(frame.width) * u64::from(frame.height) > MAX_CAPTURE_PIXELS
+        || expected != u64::try_from(frame.data.len()).ok()
+    {
+        return Err(CaptureError::Device(format!(
+            "capture frame shape mismatch: {}x{} with {} bytes",
+            frame.width,
+            frame.height,
+            frame.data.len()
+        )));
+    }
+    Ok(())
+}
+
 /// Capture errors.
 #[derive(Debug, thiserror::Error)]
 pub enum CaptureError {
@@ -157,6 +204,10 @@ impl CaptureSessionState {
 
     /// Record a device failure (`onDisconnected` / `onError`).
     pub fn note_device_error(&mut self, error: String) {
+        // Bounded: this string can originate in a platform
+        // callback and is cloned on every failure check.
+        let mut error = error;
+        error.truncate(256);
         self.device_error = Some(error);
     }
 
@@ -296,6 +347,14 @@ fn closest_format(
             continue;
         }
         let res = format.resolution();
+        if res.x() == 0
+            || res.y() == 0
+            || res.x() > MAX_CAPTURE_DIMENSION
+            || res.y() > MAX_CAPTURE_DIMENSION
+            || u64::from(res.x()) * u64::from(res.y()) > MAX_CAPTURE_PIXELS
+        {
+            continue;
+        }
         let dw = u64::from(res.x().abs_diff(width));
         let dh = u64::from(res.y().abs_diff(height));
         let dfps = u64::from(format.frame_rate().abs_diff(fps));
@@ -370,6 +429,7 @@ impl NokhwaCamera {
 #[cfg(not(target_os = "android"))]
 impl VideoCapture for NokhwaCamera {
     fn start(&mut self, width: u32, height: u32, fps: u32) -> Result<(), CaptureError> {
+        validate_capture_request(width, height, fps)?;
         let camera = self
             .camera
             .as_mut()
@@ -418,12 +478,14 @@ impl VideoCapture for NokhwaCamera {
         let image = buffer
             .decode_image::<RgbAFormat>()
             .map_err(|e| CaptureError::Device(e.to_string()))?;
-        Ok(Some(VideoFrame {
+        let frame = VideoFrame {
             width: resolution.x(),
             height: resolution.y(),
             format: "RGBA".to_string(),
             data: image.into_raw(),
-        }))
+        };
+        validate_rgba_frame(&frame)?;
+        Ok(Some(frame))
     }
 
     fn stop(&mut self) {
@@ -522,6 +584,7 @@ impl XcapScreen {
 #[cfg(not(target_os = "android"))]
 impl ScreenCapture for XcapScreen {
     fn start(&mut self, fps: u32) -> Result<(), CaptureError> {
+        validate_capture_request(1, 1, fps)?;
         self.monitor_id =
             Some(select_primary_monitor_id().or_else(|err| self.monitor_id.take().ok_or(err))?);
         self.fps = fps;
@@ -540,12 +603,14 @@ impl ScreenCapture for XcapScreen {
         let image = monitor
             .capture_image()
             .map_err(|e| CaptureError::Device(e.to_string()))?;
-        Ok(Some(VideoFrame {
+        let frame = VideoFrame {
             width: image.width(),
             height: image.height(),
             format: "RGBA".to_string(),
             data: image.into_raw(),
-        }))
+        };
+        validate_rgba_frame(&frame)?;
+        Ok(Some(frame))
     }
 
     fn stop(&mut self) {
@@ -669,7 +734,8 @@ impl ChannelScreenCapture {
 }
 
 impl ScreenCapture for ChannelScreenCapture {
-    fn start(&mut self, _fps: u32) -> Result<(), CaptureError> {
+    fn start(&mut self, fps: u32) -> Result<(), CaptureError> {
+        validate_capture_request(1, 1, fps)?;
         self.started = true;
         Ok(())
     }
@@ -678,13 +744,30 @@ impl ScreenCapture for ChannelScreenCapture {
         if !self.started {
             return Ok(None);
         }
-        match self.receiver.try_recv() {
-            Ok(frame) => Ok(Some(frame)),
-            Err(mpsc::TryRecvError::Empty) => Ok(None),
-            Err(mpsc::TryRecvError::Disconnected) => Err(CaptureError::Device(
-                "screen capture frame channel closed".to_string(),
-            )),
+        // Newest-wins, bounded: drain whatever queued behind a
+        // slow consumer (stale screen frames are pure latency)
+        // and drop shape-mismatched frames instead of handing
+        // them to the encoder.
+        let mut latest = None;
+        for _ in 0..64 {
+            match self.receiver.try_recv() {
+                Ok(frame) => {
+                    if validate_rgba_frame(&frame).is_ok() {
+                        latest = Some(frame);
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return match latest {
+                        Some(frame) => Ok(Some(frame)),
+                        None => Err(CaptureError::Device(
+                            "screen capture frame channel closed".to_string(),
+                        )),
+                    };
+                }
+            }
         }
+        Ok(latest)
     }
 
     fn stop(&mut self) {
@@ -877,6 +960,31 @@ mod tests {
         assert_eq!(state.failure_reason(), None);
         state.note_session_created();
         assert!(state.can_submit_request());
+    }
+
+    #[test]
+    fn channel_screen_capture_drops_stale_and_mismatched_frames() {
+        let (tx, rx) = mpsc::channel();
+        let mut screen = ChannelScreenCapture::new(rx);
+        screen.start(30).unwrap();
+        let frame = |fill: u8| VideoFrame {
+            width: 2,
+            height: 2,
+            format: "RGBA".to_string(),
+            data: vec![fill; 16],
+        };
+        tx.send(frame(1)).unwrap();
+        tx.send(VideoFrame {
+            width: 9999,
+            height: 9999,
+            format: "RGBA".to_string(),
+            data: vec![0; 4],
+        })
+        .unwrap();
+        tx.send(frame(2)).unwrap();
+        assert_eq!(screen.next_frame().unwrap().unwrap().data, vec![2; 16]);
+        assert!(screen.start(0).is_err());
+        assert!(validate_capture_request(u32::MAX, u32::MAX, 30).is_err());
     }
 
     #[test]

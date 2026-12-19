@@ -74,6 +74,10 @@ pub const MAX_BUFFERED_FRAMES: usize = 25;
 pub const MAX_CONCEAL_FRAMES: u32 = 5;
 /// Maximum per-peer volume gain (boost). 2.0 = +6 dB.
 pub const MAX_PEER_GAIN: f32 = 2.0;
+/// Largest Opus payload buffered. The frame-count cap alone
+/// does not bound memory if each payload is huge; a real
+/// 20 ms Opus packet is well under this.
+pub const MAX_PACKET_BYTES: usize = 8192;
 
 /// What the caller should do at a playout tick.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,6 +120,9 @@ pub enum PushOutcome {
     /// Buffer full; the oldest packet was dropped to
     /// make room (counted, latency stays bounded).
     AcceptedDroppedOldest,
+    /// Payload larger than [`MAX_PACKET_BYTES`]: dropped
+    /// before it can occupy buffer memory.
+    TooLarge,
 }
 
 /// Live counters for one jitter buffer. Every number is
@@ -220,10 +227,10 @@ impl JitterBuffer {
         // Pick the representative closest to `highest`:
         // a packet more than half the sequence space away
         // belongs to the neighbouring cycle.
-        if candidate < highest - 0x8000 {
-            candidate += 0x1_0000;
-        } else if candidate > highest + 0x8000 {
-            candidate -= 0x1_0000;
+        if candidate < highest.saturating_sub(0x8000) {
+            candidate = candidate.saturating_add(0x1_0000);
+        } else if candidate > highest.saturating_add(0x8000) {
+            candidate = candidate.saturating_sub(0x1_0000);
         }
         candidate
     }
@@ -232,6 +239,10 @@ impl JitterBuffer {
     /// monotonic millisecond clock.
     pub fn push(&mut self, sequence: u16, payload: Vec<u8>, arrival_ms: u64) -> PushOutcome {
         self.stats.received = self.stats.received.saturating_add(1);
+        if payload.len() > MAX_PACKET_BYTES {
+            self.stats.late = self.stats.late.saturating_add(1);
+            return PushOutcome::TooLarge;
+        }
         let extended = self.extend(sequence);
         if let Some(next) = self.next_sequence
             && extended < next
@@ -270,12 +281,15 @@ impl JitterBuffer {
             .highest_sequence
             .is_none_or(|highest| extended > highest);
         if is_forward {
-            #[expect(clippy::cast_possible_wrap)] // monotonic ms fits i64 for any call
-            let transit = arrival_ms as i64 - extended * 20;
+            let arrival = i64::try_from(arrival_ms).unwrap_or(i64::MAX);
+            let transit = arrival.saturating_sub(extended.saturating_mul(20));
             if let Some(previous) = self.previous_transit_ms {
                 #[expect(clippy::cast_precision_loss)] // ms differences are small
-                let delta = (transit - previous).abs() as f32;
+                let delta = transit.saturating_sub(previous).unsigned_abs() as f32;
                 self.jitter_ms += (delta - self.jitter_ms) / 16.0;
+                // A bogus clock jump must not pin the target
+                // at maximum for the rest of the call.
+                self.jitter_ms = self.jitter_ms.clamp(0.0, 1_000.0);
                 self.adapt_target();
             }
             self.previous_transit_ms = Some(transit);
@@ -312,6 +326,9 @@ impl JitterBuffer {
     /// shrinks one frame per second of calm (delay that
     /// yo-yos is more audible than delay that lingers).
     fn adapt_target(&mut self) {
+        if !self.jitter_ms.is_finite() {
+            self.jitter_ms = 0.0;
+        }
         #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let wanted = ((40.0 + 2.0 * self.jitter_ms) / 20.0).ceil() as usize;
         let wanted = wanted.clamp(MIN_TARGET_FRAMES, MAX_TARGET_FRAMES);
@@ -375,7 +392,7 @@ impl JitterBuffer {
                 self.packets.remove(&oldest);
                 self.stats.overflow_drops = self.stats.overflow_drops.saturating_add(1);
                 if self.next_sequence == Some(oldest) {
-                    self.next_sequence = Some(oldest + 1);
+                    self.next_sequence = Some(oldest.saturating_add(1));
                 }
             } else {
                 break;
@@ -389,7 +406,7 @@ impl JitterBuffer {
             self.next_deadline_ms = now_ms.saturating_add(FRAME_MILLIS);
         }
         if let Some(payload) = self.packets.remove(&next) {
-            self.next_sequence = Some(next + 1);
+            self.next_sequence = Some(next.saturating_add(1));
             self.consecutive_conceal = 0;
             self.stats.played = self.stats.played.saturating_add(1);
             let sequence = (next & 0xFFFF) as u16;
@@ -408,9 +425,9 @@ impl JitterBuffer {
         }
         self.consecutive_conceal = self.consecutive_conceal.saturating_add(1);
         self.stats.concealed = self.stats.concealed.saturating_add(1);
-        self.next_sequence = Some(next + 1);
+        self.next_sequence = Some(next.saturating_add(1));
         let sequence = (next & 0xFFFF) as u16;
-        let next_payload = self.packets.get(&(next + 1)).cloned();
+        let next_payload = self.packets.get(&next.saturating_add(1)).cloned();
         Playout::Conceal {
             sequence,
             next_payload,
@@ -995,6 +1012,20 @@ mod tests {
             energy_after > energy_before * 0.7,
             "near-end speech suppressed: {energy_after} vs {energy_before}"
         );
+    }
+
+    #[test]
+    fn jitter_buffer_rejects_oversized_payloads_and_extreme_clocks() {
+        let mut buffer = JitterBuffer::new();
+        assert_eq!(
+            buffer.push(1, vec![0u8; MAX_PACKET_BYTES + 1], 0),
+            PushOutcome::TooLarge
+        );
+        assert_eq!(buffer.stats().buffered, 0);
+        // Extreme arrival clocks must not overflow-panic.
+        buffer.push(1, packet(1), u64::MAX);
+        buffer.push(2, packet(2), 0);
+        let _ = buffer.pop_due(u64::MAX);
     }
 
     #[test]

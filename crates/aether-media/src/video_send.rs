@@ -310,12 +310,21 @@ pub fn resolve_video_tier(
     // Even 720p does not fit: run at the device maximum itself
     // (even dimensions, 15 fps, conservative bitrate) rather
     // than failing the video or upscaling a smaller capture.
+    // A maximum below one even pixel in either dimension
+    // cannot encode at all — say so instead of returning a
+    // 2x2 tier above the reported cap.
     let width = max_resolution.0 & !1;
     let height = max_resolution.1 & !1;
+    if width < 2 || height < 2 {
+        return Err(
+            "Video sending is not available on this device — the call is audio-only; the camera still previews locally."
+                .to_string(),
+        );
+    }
     let tier = VideoTier {
         label: "device maximum",
-        width: width.max(2),
-        height: height.max(2),
+        width,
+        height,
         fps: 15,
         bitrate_bps: 1_500_000,
     };
@@ -544,6 +553,10 @@ mod tests {
         // needs even sizes, and rounding up would exceed the cap.
         let resolved = resolve_video_tier(VideoQuality::P1080, (641, 479), true).unwrap();
         assert_eq!((resolved.tier.width, resolved.tier.height), (640, 478));
+        // A degenerate maximum cannot encode: no tier above
+        // the reported cap is invented for it.
+        assert!(resolve_video_tier(VideoQuality::P720, (1, 720), true).is_err());
+        assert!(resolve_video_tier(VideoQuality::P720, (1280, 0), true).is_err());
     }
 
     #[test]

@@ -43,6 +43,10 @@ pub const SPEAKING_LEVEL_THRESHOLD: f32 = 0.08;
 /// How long the current speaker keeps the floor against a
 /// slightly louder challenger (avoids tile flicker).
 pub const SPEAKER_HOLD_MILLIS: u64 = 1_500;
+/// Largest peer id accepted into the roster (fingerprint
+/// hex is 64 chars; anti-DoS bound only, matching
+/// `auth_signaling::MAX_PEER_ID_BYTES`).
+pub const MAX_GROUP_PEER_ID_BYTES: usize = 1024;
 
 /// Audio-only or audio+video group call. Neither kind has a
 /// participant cap; video adapts its encode rung to each
@@ -186,8 +190,12 @@ impl GroupCallSession {
         host_id: &str,
         now_millis: u64,
     ) -> Result<Self> {
-        if local_id.is_empty() || host_id.is_empty() {
-            return Err(MediaError::Invalid("group call peer id is empty".into()));
+        if local_id.is_empty()
+            || host_id.is_empty()
+            || local_id.len() > MAX_GROUP_PEER_ID_BYTES
+            || host_id.len() > MAX_GROUP_PEER_ID_BYTES
+        {
+            return Err(MediaError::Invalid("group call peer id is invalid".into()));
         }
         let mut participants = BTreeMap::new();
         participants.insert(
@@ -355,7 +363,8 @@ impl GroupCallSession {
     /// is already in the call. A participant who left may
     /// rejoin.
     pub fn admit(&mut self, peer_id: &str, now_millis: u64) -> Result<GroupCallEvent> {
-        if peer_id.is_empty() || peer_id == self.local_id {
+        if peer_id.is_empty() || peer_id.len() > MAX_GROUP_PEER_ID_BYTES || peer_id == self.local_id
+        {
             return Err(MediaError::Invalid("invalid group call peer".into()));
         }
         if self.ended {
@@ -409,6 +418,15 @@ impl GroupCallSession {
             .participants
             .get_mut(peer_id)
             .ok_or_else(|| MediaError::Invalid("unknown group call peer".into()))?;
+        // Left is terminal: a leg event must not resurrect
+        // a participant who left/declined back into the
+        // roster (and thus the relay tree / epoch-secret
+        // distribution) without a fresh invite (`admit`).
+        if participant.leg == LegState::Left && leg != LegState::Left {
+            return Err(MediaError::Invalid(
+                "group call peer has left; rejoin requires a new invite".into(),
+            ));
+        }
         participant.leg = leg;
         if leg == LegState::Left || leg == LegState::Failed {
             self.clear_sharer_if(peer_id);
@@ -470,7 +488,10 @@ impl GroupCallSession {
         if participant.leg == LegState::Left {
             return;
         }
-        let level = if participant.muted {
+        // A non-finite sample must not poison the EMA:
+        // NaN would stick forever and silently remove the
+        // participant from speaker detection.
+        let level = if participant.muted || !level.is_finite() {
             0.0
         } else {
             level.clamp(0.0, 1.0)
@@ -664,6 +685,9 @@ impl GroupCallSession {
     /// not-connected participant, or when someone else is
     /// already sharing.
     pub fn claim_screen_share(&mut self, peer_id: &str) -> Result<GroupCallEvent> {
+        if self.ended {
+            return Err(MediaError::Invalid("group call has ended".into()));
+        }
         if self.kind == GroupCallKind::Audio {
             return Err(MediaError::Invalid(
                 "screen share requires a video group call".into(),
@@ -771,7 +795,9 @@ impl GroupCallSession {
                 }
             }
             GroupCallSignal::Leave | GroupCallSignal::Decline => {
-                if !self.participants.contains_key(sender) {
+                // A remote signal can never be the local
+                // participant leaving their own call.
+                if sender == self.local_id || !self.participants.contains_key(sender) {
                     return Err(MediaError::Invalid(
                         "group call signal from non-participant".into(),
                     ));
@@ -904,6 +930,34 @@ mod tests {
         call.claim_screen_share("a").unwrap();
         call.release_screen_share("a").unwrap();
         assert_eq!(call.screen_sharer(), None);
+    }
+
+    #[test]
+    fn left_is_terminal_and_local_signal_cannot_leave() {
+        let mut call = video_call();
+        call.admit("a", 0).unwrap();
+        call.set_leg("a", LegState::Connected).unwrap();
+        // A remote Leave naming the local peer is refused.
+        assert!(call.apply_signal("me", &GroupCallSignal::Leave, 0).is_err());
+        assert_eq!(call.participant_count(), 2);
+        call.apply_signal("a", &GroupCallSignal::Leave, 0).unwrap();
+        // A stray leg event cannot resurrect the leaver;
+        // only a fresh admit (new invite) can.
+        assert!(call.set_leg("a", LegState::Connected).is_err());
+        assert_eq!(call.participant_count(), 1);
+        call.admit("a", 1).unwrap();
+        assert_eq!(call.participant_count(), 2);
+        // Oversized peer ids and NaN levels are bounded.
+        assert!(
+            call.admit(&"x".repeat(MAX_GROUP_PEER_ID_BYTES + 1), 1)
+                .is_err()
+        );
+        call.set_leg("a", LegState::Connected).unwrap();
+        call.observe_audio_level("a", f32::NAN, 2);
+        assert!(call.participant("a").unwrap().audio_level.is_finite());
+        // No screen-share claim after the call ends.
+        call.end();
+        assert!(call.claim_screen_share("me").is_err());
     }
 
     #[test]

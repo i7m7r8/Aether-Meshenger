@@ -27,7 +27,7 @@
 //! requires.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
@@ -169,8 +169,77 @@ impl IceConfig {
     /// the ICE agent gathered them despite the relay policy.
     #[must_use]
     pub fn candidate_may_be_signalled(&self, candidate: &str) -> bool {
-        !self.relay_only || candidate.contains(" typ relay")
+        // Parse the `typ` field exactly: a substring search
+        // for " typ relay" would also match that text inside
+        // a later extension value of a host/srflx candidate.
+        !self.relay_only || candidate_type(candidate) == Some("relay")
     }
+}
+
+/// The `typ` value of an ICE candidate string
+/// (`candidate:… typ <type> …`), parsed by field position.
+fn candidate_type(candidate: &str) -> Option<&str> {
+    let candidate = candidate
+        .trim()
+        .strip_prefix("a=")
+        .unwrap_or(candidate.trim());
+    let rest = candidate.strip_prefix("candidate:")?;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    if fields.len() < 8 || fields[6] != "typ" {
+        return None;
+    }
+    Some(fields[7])
+}
+
+/// Strip the `raddr` / `rport` extension pair from a locally
+/// gathered candidate before it is signalled. The related
+/// address is the base (host / server-reflexive) address the
+/// candidate was derived from — for a relay candidate it is
+/// our own public/LAN address, so signalling it verbatim
+/// would hand the contact exactly the address always-relay
+/// mode promises to hide (and leak the LAN address behind a
+/// srflx candidate in normal mode). The peer probes the
+/// candidate address itself; `raddr` is informational only,
+/// so removing it costs no connectivity.
+fn strip_related_address(candidate: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let mut fields = candidate.split_whitespace();
+    while let Some(field) = fields.next() {
+        if field == "raddr" || field == "rport" {
+            // Skip the extension value as well.
+            let _ = fields.next();
+        } else {
+            out.push(field);
+        }
+    }
+    out.join(" ")
+}
+
+/// Sanitise candidate lines embedded in locally generated
+/// SDP: strip `raddr` / `rport` (see
+/// [`strip_related_address`]) and drop candidates the peer's
+/// address policy would refuse anyway (our loopback socket's
+/// 127.0.0.1 candidate above all — signalling it only gets
+/// the whole offer rejected by the authenticated-signalling
+/// validator, and no peer may probe it). An offer/answer
+/// created after gathering started carries candidates
+/// inline; trickled candidates get the same treatment in
+/// `on_ice_candidate`.
+fn strip_sdp_related_addresses(sdp: &str) -> String {
+    let mut out = String::with_capacity(sdp.len());
+    for line in sdp.lines() {
+        if line.trim_start().starts_with("a=candidate:") {
+            let candidate = strip_related_address(line.trim());
+            if !remote_ice_candidate_allowed(&candidate) {
+                continue;
+            }
+            out.push_str(&candidate);
+        } else {
+            out.push_str(line);
+        }
+        out.push_str("\r\n");
+    }
+    out
 }
 
 /// An SDP offer / answer, as carried over P2P messaging.
@@ -409,6 +478,11 @@ pub struct CallEventHandler {
     /// Always-relay-calls: drop non-relay candidates instead
     /// of signalling them (see `IceConfig::candidate_may_be_signalled`).
     relay_only: bool,
+    /// Live remote-track pump tasks. A leg carries one audio
+    /// and one video track; a peer offering many m-lines
+    /// must not be able to spawn unbounded pump tasks (each
+    /// holding a track and buffering into the sink).
+    active_track_pumps: Arc<AtomicUsize>,
 }
 
 impl CallEventHandler {
@@ -422,6 +496,7 @@ impl CallEventHandler {
             connected: None,
             spawn_handle: None,
             relay_only: false,
+            active_track_pumps: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -438,6 +513,7 @@ impl CallEventHandler {
             connected: None,
             spawn_handle: None,
             relay_only: false,
+            active_track_pumps: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -455,6 +531,7 @@ impl CallEventHandler {
             connected: Some(connected),
             spawn_handle: None,
             relay_only: false,
+            active_track_pumps: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -490,10 +567,19 @@ impl PeerConnectionEventHandler for CallEventHandler {
         let Some(signalling) = self.signalling.as_ref() else {
             return;
         };
-        let Ok(init) = event.candidate.to_json() else {
+        let Ok(mut init) = event.candidate.to_json() else {
             return;
         };
-        if self.relay_only && !init.candidate.contains(" typ relay") {
+        if self.relay_only && candidate_type(&init.candidate) != Some("relay") {
+            return;
+        }
+        // Never signal the related (base) address: for a
+        // relay candidate it is our own address, which
+        // always-relay mode exists to hide. Candidates the
+        // peer's policy would refuse (loopback, link-local)
+        // are not signalled at all.
+        init.candidate = strip_related_address(&init.candidate);
+        if !init.candidate.is_empty() && !remote_ice_candidate_allowed(&init.candidate) {
             return;
         }
         let Ok(json) = serde_json::to_string(&init) else {
@@ -521,6 +607,16 @@ impl PeerConnectionEventHandler for CallEventHandler {
         let Some(sink) = self.track_sink.clone() else {
             return;
         };
+        // Bound pump tasks per connection (one audio + one
+        // video track per leg, with headroom for
+        // renegotiation): extra remote tracks are refused
+        // rather than spawning a task each.
+        const MAX_TRACK_PUMPS: usize = 16;
+        if self.active_track_pumps.fetch_add(1, Ordering::AcqRel) >= MAX_TRACK_PUMPS {
+            self.active_track_pumps.fetch_sub(1, Ordering::AcqRel);
+            return;
+        }
+        let active_track_pumps = Arc::clone(&self.active_track_pumps);
         // Spawn the pump on the captured runtime handle when
         // there is one; only fall back to the ambient `tokio::
         // spawn` for handlers built outside a runtime (which
@@ -534,16 +630,32 @@ impl PeerConnectionEventHandler for CallEventHandler {
             };
             while let Some(event) = track.poll().await {
                 if let TrackRemoteEvent::OnRtpPacket(packet) = event {
-                    sink.send_rtp_marker(
+                    // A real Opus/VP8 RTP payload is at most
+                    // ~1.2 KiB of media plus relay/SFrame
+                    // overhead; anything far larger is not a
+                    // frame this pipeline can use, and copying
+                    // it into the 128-deep sink would let one
+                    // peer pin megabytes per track.
+                    const MAX_RTP_PAYLOAD_BYTES: usize = 16 * 1024;
+                    if packet.payload.len() > MAX_RTP_PAYLOAD_BYTES {
+                        continue;
+                    }
+                    // Drop, never block, when the sink is
+                    // full: this is live media (a queued
+                    // packet is already stale), and blocking
+                    // here stalls the track pump — and, once
+                    // the pipeline has stopped consuming,
+                    // leaks the task holding the track.
+                    let _ = sink.sender().try_send(RemoteTrackPayload::with_rtp_marker(
                         kind,
                         packet.payload.to_vec(),
                         packet.header.sequence_number,
                         packet.header.timestamp,
                         packet.header.marker,
-                    )
-                    .await;
+                    ));
                 }
             }
+            active_track_pumps.fetch_sub(1, Ordering::AcqRel);
         };
         match &self.spawn_handle {
             Some(handle) => {
@@ -748,7 +860,7 @@ pub async fn create_offer(pc: &Arc<dyn PeerConnection>) -> Result<SdpOffer> {
         .await
         .map_err(|e| MediaError::WebRtc(e.to_string()))?;
     let sdp_type = offer.sdp_type.to_string();
-    let sdp = offer.sdp.clone();
+    let sdp = strip_sdp_related_addresses(&offer.sdp);
     pc.set_local_description(offer)
         .await
         .map_err(|e| MediaError::WebRtc(e.to_string()))?;
@@ -775,7 +887,7 @@ pub async fn create_ice_restart_offer(pc: &Arc<dyn PeerConnection>) -> Result<Sd
         .await
         .map_err(|e| MediaError::WebRtc(e.to_string()))?;
     let sdp_type = offer.sdp_type.to_string();
-    let sdp = offer.sdp.clone();
+    let sdp = strip_sdp_related_addresses(&offer.sdp);
     pc.set_local_description(offer)
         .await
         .map_err(|e| MediaError::WebRtc(e.to_string()))?;
@@ -915,7 +1027,11 @@ pub async fn run_adaptive_loop<F, G>(
             if let Some(tx) = &restart_tx
                 && let Ok(offer) = create_ice_restart_offer(&pc).await
             {
-                let _ = tx.send(offer).await;
+                // Bounded: a full restart channel (app not
+                // draining) must not wedge this loop forever,
+                // past `stop` and past every later adaptation.
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), tx.send(offer)).await;
             }
         }
         let snapshot = collect_counter_snapshot(&pc, now_ms).await;
@@ -943,6 +1059,39 @@ pub async fn run_adaptive_loop<F, G>(
     }
 }
 
+/// Largest remote SDP handed to the stack. A real
+/// audio+video offer/answer is a few KiB; the cap bounds the
+/// parser (and the number of m-lines / remote tracks a peer
+/// can make us allocate) even for callers that bypass the
+/// authenticated-signalling size check.
+const MAX_REMOTE_SDP_BYTES: usize = 256 * 1024;
+/// Largest trickled ICE candidate JSON handed to the stack.
+const MAX_ICE_CANDIDATE_JSON_BYTES: usize = 8 * 1024;
+
+/// Validate a remote SDP before it reaches the ICE agent:
+/// size-capped, and inline `a=candidate:` lines obey the
+/// same address policy as trickled candidates (a candidate
+/// embedded in SDP is probed exactly like a trickled one, so
+/// checking only the trickle path would leave loopback /
+/// metadata probing open through the offer). Disallowed
+/// candidate lines are dropped, not fatal — the call
+/// continues on its remaining candidates, as with trickle.
+fn sanitize_remote_sdp(sdp: &str) -> Result<String> {
+    if sdp.is_empty() || sdp.len() > MAX_REMOTE_SDP_BYTES {
+        return Err(MediaError::WebRtc("remote SDP size out of range".into()));
+    }
+    let mut out = String::with_capacity(sdp.len());
+    for line in sdp.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("a=candidate:") && !remote_ice_candidate_allowed(trimmed) {
+            continue;
+        }
+        out.push_str(line);
+        out.push_str("\r\n");
+    }
+    Ok(out)
+}
+
 /// Set a remote SDP offer on a peer connection.
 ///
 /// # Errors
@@ -950,7 +1099,7 @@ pub async fn run_adaptive_loop<F, G>(
 /// Returns an error if the offer does not parse or cannot be
 /// applied.
 pub async fn set_remote_offer(pc: &Arc<dyn PeerConnection>, offer: &SdpOffer) -> Result<()> {
-    let desc = RTCSessionDescription::offer(offer.sdp.clone())
+    let desc = RTCSessionDescription::offer(sanitize_remote_sdp(&offer.sdp)?)
         .map_err(|e| MediaError::WebRtc(e.to_string()))?;
     pc.set_remote_description(desc)
         .await
@@ -971,7 +1120,7 @@ pub async fn create_answer(pc: &Arc<dyn PeerConnection>, offer: &SdpOffer) -> Re
         .await
         .map_err(|e| MediaError::WebRtc(e.to_string()))?;
     let sdp_type = answer.sdp_type.to_string();
-    let sdp = answer.sdp.clone();
+    let sdp = strip_sdp_related_addresses(&answer.sdp);
     pc.set_local_description(answer)
         .await
         .map_err(|e| MediaError::WebRtc(e.to_string()))?;
@@ -1004,7 +1153,7 @@ pub async fn rollback_local_offer(pc: &Arc<dyn PeerConnection>) -> Result<()> {
 /// Returns an error if the answer does not parse or cannot be
 /// applied.
 pub async fn handle_answer(pc: &Arc<dyn PeerConnection>, answer: &SdpOffer) -> Result<()> {
-    let desc = RTCSessionDescription::answer(answer.sdp.clone())
+    let desc = RTCSessionDescription::answer(sanitize_remote_sdp(&answer.sdp)?)
         .map_err(|e| MediaError::WebRtc(e.to_string()))?;
     pc.set_remote_description(desc)
         .await
@@ -1025,6 +1174,12 @@ pub async fn handle_answer(pc: &Arc<dyn PeerConnection>, answer: &SdpOffer) -> R
 /// stay allowed — same-Wi-Fi calls depend on them.
 #[must_use]
 pub fn remote_ice_candidate_allowed(candidate: &str) -> bool {
+    // One candidate, bounded: a real candidate is ~100
+    // bytes. Rejecting newlines also stops a second,
+    // unchecked candidate riding inside the first string.
+    if candidate.len() > 1024 || candidate.contains(['\r', '\n']) {
+        return false;
+    }
     let candidate = candidate.trim();
     let candidate = candidate.strip_prefix("a=").unwrap_or(candidate);
     let Some(rest) = candidate.strip_prefix("candidate:") else {
@@ -1054,28 +1209,86 @@ pub fn remote_ice_candidate_allowed(candidate: &str) -> bool {
     let Ok(address) = fields[4].parse::<std::net::IpAddr>() else {
         return false;
     };
-    ip_may_be_probed(address)
+    if !ip_may_be_probed(address) {
+        return false;
+    }
+    // Extension pairs: a related address, when present, must
+    // obey the same policy — it must not smuggle a loopback
+    // or metadata address past the candidate-address check
+    // for any stack path that reads it.
+    let mut extensions = fields[8..].iter();
+    while let Some(name) = extensions.next() {
+        let Some(value) = extensions.next() else {
+            return false;
+        };
+        if *name == "raddr" {
+            let Ok(related) = value.parse::<std::net::IpAddr>() else {
+                return false;
+            };
+            if !ip_may_be_probed(related) {
+                return false;
+            }
+        }
+        if *name == "rport" && value.parse::<u16>().is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 fn ip_may_be_probed(address: std::net::IpAddr) -> bool {
     match address {
         std::net::IpAddr::V4(ip) => {
+            let octets = ip.octets();
             !(ip.is_loopback()
                 || ip.is_unspecified()
                 || ip.is_multicast()
                 || ip.is_broadcast()
                 || ip.is_link_local()
                 || ip.is_documentation()
-                || ip.octets()[0] >= 240)
+                // 0.0.0.0/8 "this host on this network":
+                // 0.0.0.1 and friends route locally on
+                // Linux/Android, like loopback.
+                || octets[0] == 0
+                // 198.18.0.0/15 benchmarking space.
+                || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
+                || octets[0] >= 240)
         }
         std::net::IpAddr::V6(ip) => {
             if let Some(mapped) = ip.to_ipv4_mapped() {
                 return ip_may_be_probed(std::net::IpAddr::V4(mapped));
             }
+            let segments = ip.segments();
+            // IPv4-embedding forms must not smuggle a
+            // disallowed IPv4 address past the check:
+            // IPv4-compatible ::a.b.c.d, NAT64
+            // 64:ff9b::/96 (the
+            // well-known prefix is how 169.254.169.254
+            // would be reached from an IPv6-only path),
+            // and 6to4 2002::/16 (embedded in bits 16-48).
+            let embedded_v4 = if segments[..6] == [0, 0, 0, 0, 0, 0] {
+                Some([segments[6], segments[7]])
+            } else if segments[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+                Some([segments[6], segments[7]])
+            } else if segments[0] == 0x2002 {
+                Some([segments[1], segments[2]])
+            } else {
+                None
+            };
+            if let Some([hi, lo]) = embedded_v4 {
+                let v4 = std::net::Ipv4Addr::from(u32::from(hi) << 16 | u32::from(lo));
+                return ip_may_be_probed(std::net::IpAddr::V4(v4));
+            }
             !(ip.is_loopback()
                 || ip.is_unspecified()
                 || ip.is_multicast()
-                || ip.segments()[..2] == [0x2001, 0x0db8])
+                || segments[..2] == [0x2001, 0x0db8]
+                // Teredo 2001:0000::/32 tunnels to an
+                // embedded, obfuscated IPv4 endpoint, and
+                // local-use NAT64 64:ff9b:1::/48 embeds
+                // IPv4 at a prefix-dependent offset.
+                || segments[..2] == [0x2001, 0x0000]
+                || segments[..3] == [0x0064, 0xff9b, 0x0001])
         }
     }
 }
@@ -1094,6 +1307,11 @@ pub async fn handle_ice_candidate(
     pc: &Arc<dyn PeerConnection>,
     candidate_json: &str,
 ) -> Result<()> {
+    if candidate_json.len() > MAX_ICE_CANDIDATE_JSON_BYTES {
+        return Err(MediaError::WebRtc(
+            "ICE candidate JSON size out of range".into(),
+        ));
+    }
     let init: RTCIceCandidateInit =
         serde_json::from_str(candidate_json).map_err(|e| MediaError::WebRtc(e.to_string()))?;
     if !remote_ice_candidate_allowed(&init.candidate) {
@@ -1457,7 +1675,7 @@ mod tests {
         // nothing like a virtual-clock read and the test cannot
         // pass by accident (the webrtc crate's own pair test
         // does the same).
-        rt.clock().advance(Duration::from_secs(3600));
+        rt.clock().advance(Duration::from_hours(1));
         let (tx, rx) = mpsc::channel(64);
         let sink = RemoteTrackSink::new();
         let connected = Arc::new(AtomicBool::new(false));
@@ -2540,6 +2758,17 @@ mod tests {
             "candidate:1 1 udp 2130706431 example.com 5000 typ host",
             "candidate:1 1 udp 2130706431 192.168.0.5 0 typ host",
             "candidate:1 1 udp 2130706431 192.168.0.5 5000 typ bogus",
+            // 0.0.0.0/8 routes locally; benchmarking space;
+            // IPv4-embedded forms of loopback/metadata;
+            // Teredo; a loopback related address.
+            "candidate:1 1 udp 2130706431 0.0.0.1 5000 typ host",
+            "candidate:1 1 udp 2130706431 198.18.0.1 5000 typ host",
+            "candidate:1 1 udp 2130706431 ::127.0.0.1 5000 typ host",
+            "candidate:1 1 udp 2130706431 64:ff9b::a9fe:a9fe 80 typ host",
+            "candidate:1 1 udp 2130706431 2002:7f00:1::1 5000 typ host",
+            "candidate:1 1 udp 2130706431 2001:0::1 5000 typ host",
+            "candidate:1 1 udp 2130706431 45.67.89.10 6000 typ srflx raddr 127.0.0.1 rport 5000",
+            "candidate:1 1 udp 2130706431 192.168.0.5 5000 typ host\r\na=candidate:2 1 udp 1 127.0.0.1 5000 typ host",
             "x",
             "",
         ];
@@ -2596,6 +2825,43 @@ mod tests {
         );
         assert_eq!(servers[0].username, "user");
         assert_eq!(servers[0].credential, "secret");
+    }
+
+    #[test]
+    fn signalled_candidates_never_carry_the_related_address() {
+        // A relay candidate's raddr is our own base address:
+        // signalling it would defeat always-relay mode.
+        assert_eq!(
+            strip_related_address(
+                "candidate:3 1 udp 16777215 45.67.89.11 3478 typ relay raddr 203.0.113.9 rport 5000 generation 0"
+            ),
+            "candidate:3 1 udp 16777215 45.67.89.11 3478 typ relay generation 0"
+        );
+        // SDP-embedded candidates are stripped the same way;
+        // other lines pass through untouched.
+        let sdp = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=candidate:3 1 udp 16777215 45.67.89.11 3478 typ relay raddr 192.168.0.5 rport 5000\r\na=ice-ufrag:abcd\r\n";
+        let stripped = strip_sdp_related_addresses(sdp);
+        assert!(!stripped.contains("raddr"), "{stripped}");
+        assert!(!stripped.contains("192.168.0.5"), "{stripped}");
+        assert!(stripped.contains("a=ice-ufrag:abcd"), "{stripped}");
+        // The relay-only gate parses `typ` by position: the
+        // text " typ relay" inside an extension value of a
+        // host candidate does not pass it.
+        let mut config = IceConfig::direct_only();
+        config.relay_only = true;
+        assert!(!config.candidate_may_be_signalled(
+            "candidate:1 1 udp 1 192.168.0.5 5000 typ host generation 0 note typ relay"
+        ));
+    }
+
+    #[test]
+    fn remote_sdp_inline_candidates_obey_the_address_policy() {
+        let sdp = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=candidate:1 1 udp 1 127.0.0.1 5000 typ host\r\na=candidate:2 1 udp 1 192.168.0.5 5000 typ host\r\n";
+        let sanitized = sanitize_remote_sdp(sdp).unwrap();
+        assert!(!sanitized.contains("127.0.0.1"), "{sanitized}");
+        assert!(sanitized.contains("192.168.0.5"), "{sanitized}");
+        assert!(sanitize_remote_sdp("").is_err());
+        assert!(sanitize_remote_sdp(&"x".repeat(MAX_REMOTE_SDP_BYTES + 1)).is_err());
     }
 
     #[tokio::test]

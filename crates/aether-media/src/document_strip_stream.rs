@@ -375,7 +375,7 @@ fn copy_with_patches<R: Read + Seek, W: Write>(
     // Sweep segments between patch boundaries so the active
     // set is constant inside a segment.
     let mut bounds: Vec<u64> = vec![0, len];
-    for patch in patches.iter() {
+    for patch in &*patches {
         bounds.push(patch.start.min(len));
         bounds.push(patch.end.min(len));
     }

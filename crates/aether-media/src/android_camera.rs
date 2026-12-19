@@ -45,8 +45,16 @@
 
 use std::ffi::{CStr, CString, c_int, c_void};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+
+/// Largest camera frame accepted (call video tops out at 4K;
+/// 8K pixels is headroom, beyond it is a misbehaving HAL
+/// asking for an unbounded RGBA allocation in the callback).
+const MAX_CAMERA_DIMENSION: i32 = 7680;
+const MAX_CAMERA_PIXELS: i64 = 7680 * 4320;
+const MAX_CAMERAS_LISTED: usize = 64;
 
 use ndk_sys as ffi;
 
@@ -105,6 +113,17 @@ struct Shared {
     /// Frames, newest-wins (bound 2; a slow consumer drops
     /// frames instead of growing a queue).
     frames_tx: Mutex<mpsc::SyncSender<VideoFrame>>,
+    /// Whether callbacks may touch the camera objects.
+    /// Cleared at teardown before anything is freed; a
+    /// callback that starts after that returns immediately.
+    accepting: AtomicBool,
+    /// Callbacks currently executing. Teardown waits
+    /// (bounded) for this to reach zero before freeing the
+    /// session/device/reader they may be using.
+    in_flight: AtomicUsize,
+    /// Bumped at every teardown so a callback from a previous
+    /// session cannot deliver frames / state into the next.
+    generation: AtomicU64,
     /// Capture-session lifecycle, fed by the C callbacks below
     /// and read by `start` / `next_frame` / `teardown`. See
     /// [`CaptureSessionState`]: a created session is submittable
@@ -133,18 +152,68 @@ impl Shared {
     }
 }
 
+/// RAII guard for one C callback invocation: registers as
+/// in-flight *before* checking `accepting`, so teardown
+/// either sees this callback and waits for it, or has
+/// already cleared `accepting` and this callback bails
+/// without touching any camera object. The `Shared` itself
+/// is leaked once callbacks are registered (see `Drop`), so
+/// the atomics stay valid even for a late callback.
+struct CallbackGuard<'a> {
+    shared: &'a Shared,
+    generation: u64,
+}
+
+impl Drop for CallbackGuard<'_> {
+    fn drop(&mut self) {
+        self.shared.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl CallbackGuard<'_> {
+    fn is_current(&self) -> bool {
+        self.shared.accepting.load(Ordering::SeqCst)
+            && self.shared.generation.load(Ordering::SeqCst) == self.generation
+    }
+}
+
+/// Enter a callback, or `None` when tearing down.
+///
+/// # Safety
+/// `context` must be the `Arc::into_raw` pointer handed to
+/// the callbacks (or null).
+unsafe fn enter_callback<'a>(context: *mut c_void) -> Option<CallbackGuard<'a>> {
+    // Safety: caller guarantees the context pointer.
+    let shared = unsafe { Shared::from_raw(context) }?;
+    shared.in_flight.fetch_add(1, Ordering::SeqCst);
+    let guard = CallbackGuard {
+        shared,
+        generation: shared.generation.load(Ordering::SeqCst),
+    };
+    if shared.accepting.load(Ordering::SeqCst) {
+        Some(guard)
+    } else {
+        None // guard drop unregisters
+    }
+}
+
 /// Camera device disconnected (or errored): record it so the
 /// next `next_frame` can report it instead of hanging.
 unsafe extern "C" fn on_device_disconnected(
     context: *mut c_void,
     _device: *mut ffi::ACameraDevice,
 ) {
-    // Safety: the context is the shared state (see `Shared::from_raw`).
-    if let Some(shared) = unsafe { Shared::from_raw(context) } {
-        if let Ok(mut state) = shared.session.lock() {
+    // Safety: the context is the shared state.
+    let Some(guard) = (unsafe { enter_callback(context) }) else {
+        return;
+    };
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if guard.is_current()
+            && let Ok(mut state) = guard.shared.session.lock()
+        {
             state.note_device_error("camera disconnected".to_string());
         }
-    }
+    }));
 }
 
 /// Camera device error: record the NDK error code.
@@ -153,12 +222,17 @@ unsafe extern "C" fn on_device_error(
     _device: *mut ffi::ACameraDevice,
     error: c_int,
 ) {
-    // Safety: the context is the shared state (see `Shared::from_raw`).
-    if let Some(shared) = unsafe { Shared::from_raw(context) } {
-        if let Ok(mut state) = shared.session.lock() {
+    // Safety: the context is the shared state.
+    let Some(guard) = (unsafe { enter_callback(context) }) else {
+        return;
+    };
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if guard.is_current()
+            && let Ok(mut state) = guard.shared.session.lock()
+        {
             state.note_device_error(format!("camera error {error}"));
         }
-    }
+    }));
 }
 
 /// Capture session started actively processing capture requests.
@@ -168,12 +242,17 @@ unsafe extern "C" fn on_session_active(
     context: *mut c_void,
     _session: *mut ffi::ACameraCaptureSession,
 ) {
-    // Safety: the context is the shared state (see `Shared::from_raw`).
-    if let Some(shared) = unsafe { Shared::from_raw(context) } {
-        if let Ok(mut state) = shared.session.lock() {
+    // Safety: the context is the shared state.
+    let Some(guard) = (unsafe { enter_callback(context) }) else {
+        return;
+    };
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if guard.is_current()
+            && let Ok(mut state) = guard.shared.session.lock()
+        {
             state.note_active();
         }
-    }
+    }));
 }
 
 /// Capture session has no more capture requests to process.
@@ -186,12 +265,17 @@ unsafe extern "C" fn on_session_ready(
     context: *mut c_void,
     _session: *mut ffi::ACameraCaptureSession,
 ) {
-    // Safety: the context is the shared state (see `Shared::from_raw`).
-    if let Some(shared) = unsafe { Shared::from_raw(context) } {
-        if let Ok(mut state) = shared.session.lock() {
+    // Safety: the context is the shared state.
+    let Some(guard) = (unsafe { enter_callback(context) }) else {
+        return;
+    };
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if guard.is_current()
+            && let Ok(mut state) = guard.shared.session.lock()
+        {
             state.note_idle();
         }
-    }
+    }));
 }
 
 /// Capture session closed: the session object must no longer be
@@ -202,12 +286,20 @@ unsafe extern "C" fn on_session_closed(
     context: *mut c_void,
     _session: *mut ffi::ACameraCaptureSession,
 ) {
-    // Safety: the context is the shared state (see `Shared::from_raw`).
-    if let Some(shared) = unsafe { Shared::from_raw(context) } {
+    // Safety: the context is the shared state. `onClosed`
+    // deliberately bypasses the accepting/generation check:
+    // teardown is waiting for exactly this callback. It only
+    // touches the (leaked-once-registered) shared state.
+    let Some(shared) = (unsafe { Shared::from_raw(context) }) else {
+        return;
+    };
+    shared.in_flight.fetch_add(1, Ordering::SeqCst);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if let Ok(mut state) = shared.session.lock() {
             state.note_closed();
         }
-    }
+    }));
+    shared.in_flight.fetch_sub(1, Ordering::SeqCst);
 }
 
 /// A frame is available in the image reader: drain the reader,
@@ -215,17 +307,27 @@ unsafe extern "C" fn on_session_closed(
 /// Runs on a binder thread owned by the camera service; it must
 /// never block, so a full frame channel drops the frame.
 unsafe extern "C" fn on_image_available(context: *mut c_void, reader: *mut ffi::AImageReader) {
-    // Safety: the context is the shared state (see `Shared::from_raw`).
-    let Some(shared) = (unsafe { Shared::from_raw(context) }) else {
+    // Safety: the context is the shared state.
+    let Some(guard) = (unsafe { enter_callback(context) }) else {
         return;
     };
     if reader.is_null() {
         return;
     }
+    // A panic must never unwind across the C boundary.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        on_image_available_inner(&guard, reader);
+    }));
+}
+
+fn on_image_available_inner(guard: &CallbackGuard<'_>, reader: *mut ffi::AImageReader) {
+    let shared = guard.shared;
     // Drain every queued image, keeping only the newest: the
     // reader holds up to 4, and stale frames are pure latency.
     let mut latest: *mut ffi::AImage = ptr::null_mut();
-    loop {
+    // Bounded drain (reader holds at most 4): a HAL that
+    // always has another image must not starve this thread.
+    for _ in 0..8 {
         let mut image: *mut ffi::AImage = ptr::null_mut();
         // Safety: `reader` is the live reader that fired this
         // callback; `acquireNextImage` returns null when empty.
@@ -242,10 +344,11 @@ unsafe extern "C" fn on_image_available(context: *mut c_void, reader: *mut ffi::
     if latest.is_null() {
         return;
     }
-    if let Some(frame) = image_to_frame(latest) {
-        if let Ok(tx) = shared.frames_tx.lock() {
-            let _ = tx.try_send(frame);
-        }
+    if guard.is_current()
+        && let Some(frame) = image_to_frame(latest)
+        && let Ok(tx) = shared.frames_tx.lock()
+    {
+        let _ = tx.try_send(frame);
     }
     // Safety: `latest` came from `acquireNextImage` above.
     unsafe { ffi::AImage_delete(latest) };
@@ -266,6 +369,9 @@ fn image_to_frame(image: *mut ffi::AImage) -> Option<VideoFrame> {
             || !status_ok(ffi::AImage_getHeight(image, &mut height))
             || width <= 0
             || height <= 0
+            || width > MAX_CAMERA_DIMENSION
+            || height > MAX_CAMERA_DIMENSION
+            || i64::from(width) * i64::from(height) > MAX_CAMERA_PIXELS
         {
             return None;
         }
@@ -280,6 +386,19 @@ fn image_to_frame(image: *mut ffi::AImage) -> Option<VideoFrame> {
         let mut v_pixel_stride = 1i32;
         let _ = ffi::AImage_getPlanePixelStride(image, 1, &mut u_pixel_stride);
         let _ = ffi::AImage_getPlanePixelStride(image, 2, &mut v_pixel_stride);
+        // Strides must be plausible for the claimed size;
+        // anything else is a broken HAL, not a frame.
+        if y_stride < width
+            || u_stride <= 0
+            || v_stride <= 0
+            || y_stride > width.saturating_mul(2).saturating_add(64)
+            || u_stride > width.saturating_add(64)
+            || v_stride > width.saturating_add(64)
+            || !(1..=4).contains(&u_pixel_stride)
+            || !(1..=4).contains(&v_pixel_stride)
+        {
+            return None;
+        }
         let y_plane = std::slice::from_raw_parts(y_data, y_len);
         let u_plane = std::slice::from_raw_parts(u_data, u_len);
         let v_plane = std::slice::from_raw_parts(v_data, v_len);
@@ -377,13 +496,18 @@ fn list_cameras_with_facing(manager: *mut ffi::ACameraManager) -> Vec<(String, O
         let count = (*list).numCameras;
         let mut ids: Vec<(String, Option<u8>)> = Vec::new();
         if count > 0 && !(*list).cameraIds.is_null() {
-            let raw =
-                std::slice::from_raw_parts((*list).cameraIds, usize::try_from(count).unwrap_or(0));
+            // Cap before forming the slice: the count comes
+            // from the HAL and sizes an FFI array read.
+            let count = usize::try_from(count).unwrap_or(0).min(MAX_CAMERAS_LISTED);
+            let raw = std::slice::from_raw_parts((*list).cameraIds, count);
             for id_ptr in raw {
                 if id_ptr.is_null() {
                     continue;
                 }
                 let id = CStr::from_ptr(*id_ptr).to_string_lossy().into_owned();
+                if id.len() > 128 {
+                    continue;
+                }
                 let c_id = CString::new(id.clone()).unwrap_or_default();
                 let facing = camera_facing(manager, &c_id);
                 ids.push((id, facing));
@@ -447,6 +571,14 @@ pub struct AndroidCamera {
     session_callbacks: Box<ffi::ACameraCaptureSession_stateCallbacks>,
     image_listener: Box<ffi::AImageReader_ImageListener>,
     frames_rx: mpsc::Receiver<VideoFrame>,
+    /// Callbacks have been handed to the HAL: the shared
+    /// state must then be leaked, never freed, because a
+    /// late callback can still arrive after teardown.
+    callbacks_registered: bool,
+    /// A teardown timed out with a callback still in flight
+    /// and leaked the NDK objects instead of freeing them
+    /// under it; this camera must not be restarted.
+    poisoned: bool,
     started: bool,
     width: u32,
     height: u32,
@@ -598,6 +730,9 @@ impl AndroidCamera {
             let (frames_tx, frames_rx) = mpsc::sync_channel(2);
             let shared = Arc::new(Shared {
                 frames_tx: Mutex::new(frames_tx),
+                accepting: AtomicBool::new(false),
+                in_flight: AtomicUsize::new(0),
+                generation: AtomicU64::new(0),
                 session: Mutex::new(CaptureSessionState::new()),
             });
             let shared_raw = Arc::into_raw(Arc::clone(&shared))
@@ -638,6 +773,8 @@ impl AndroidCamera {
                     onImageAvailable: Some(on_image_available),
                 }),
                 frames_rx,
+                callbacks_registered: false,
+                poisoned: false,
                 started: false,
                 width: 0,
                 height: 0,
@@ -675,12 +812,12 @@ impl AndroidCamera {
     fn wait_for_session_closed(&self) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
         loop {
-            if self
+            let closed = self
                 .shared
                 .session
                 .lock()
-                .is_ok_and(|state| state.is_closed())
-            {
+                .is_ok_and(|state| state.is_closed());
+            if closed && self.shared.in_flight.load(Ordering::SeqCst) == 0 {
                 return;
             }
             if std::time::Instant::now() >= deadline {
@@ -700,6 +837,10 @@ impl AndroidCamera {
     /// closed, which could leave the HAL holding a half-torn-down
     /// session and make the next open fail.
     fn teardown(&mut self) {
+        // Stop new callbacks touching the objects and
+        // invalidate any from this session generation.
+        self.shared.accepting.store(false, Ordering::SeqCst);
+        self.shared.generation.fetch_add(1, Ordering::SeqCst);
         let had_session = !self.session.is_null();
         // Safety: every pointer here is either null or a live
         // NDK object created by this struct; each is closed at
@@ -713,6 +854,21 @@ impl AndroidCamera {
         }
         if had_session {
             self.wait_for_session_closed();
+        }
+        if self.shared.in_flight.load(Ordering::SeqCst) > 0 {
+            // A callback is still executing after the bounded
+            // wait. Freeing the request/device/reader under
+            // it would be use-after-free; leak them instead
+            // (bounded, once) and poison this camera.
+            self.poisoned = true;
+            self.request = ptr::null_mut();
+            self.output_target = ptr::null_mut();
+            self.output = ptr::null_mut();
+            self.output_container = ptr::null_mut();
+            self.device = ptr::null_mut();
+            self.reader = ptr::null_mut();
+            self.started = false;
+            return;
         }
         // Safety: as above; the session is closed by now (or the
         // bounded wait expired), so nothing still references
@@ -793,9 +949,34 @@ impl AndroidCamera {
 
 impl VideoCapture for AndroidCamera {
     fn start(&mut self, width: u32, height: u32, _fps: u32) -> Result<(), CaptureError> {
+        if self.poisoned {
+            return Err(CaptureError::Unavailable(
+                "camera teardown timed out with a callback in flight; reopen the camera"
+                    .to_string(),
+            ));
+        }
+        if width == 0
+            || height == 0
+            || i32::try_from(width).unwrap_or(i32::MAX) > MAX_CAMERA_DIMENSION
+            || i32::try_from(height).unwrap_or(i32::MAX) > MAX_CAMERA_DIMENSION
+            || i64::try_from(u64::from(width) * u64::from(height)).unwrap_or(i64::MAX)
+                > MAX_CAMERA_PIXELS
+        {
+            return Err(CaptureError::Unavailable(format!(
+                "invalid camera size {width}x{height}"
+            )));
+        }
         if self.started {
             self.teardown();
+            if self.poisoned {
+                return Err(CaptureError::Unavailable(
+                    "camera teardown timed out with a callback in flight; reopen the camera"
+                        .to_string(),
+                ));
+            }
         }
+        self.callbacks_registered = true;
+        self.shared.accepting.store(true, Ordering::SeqCst);
         // Drain stale frames from a previous run.
         while self.frames_rx.try_recv().is_ok() {}
         if let Ok(mut state) = self.shared.session.lock() {
@@ -1010,11 +1191,16 @@ impl Drop for AndroidCamera {
         // is the `Arc::into_raw` from `new` and is recovered
         // exactly once here.
         unsafe {
-            if !self.manager.is_null() {
+            if !self.manager.is_null() && !self.poisoned {
                 ffi::ACameraManager_delete(self.manager);
                 self.manager = ptr::null_mut();
             }
-            if !self.shared_raw.is_null() {
+            if !self.shared_raw.is_null() && !self.callbacks_registered {
+                // Never handed to the HAL: safe to recover.
+                // Once registered, a late callback may still
+                // dereference it, so it is leaked deliberately
+                // (one small allocation per camera instance)
+                // rather than risking use-after-free.
                 let _ = Arc::from_raw(self.shared_raw.cast::<Shared>());
                 self.shared_raw = ptr::null_mut();
             }

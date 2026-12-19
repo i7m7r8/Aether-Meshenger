@@ -914,6 +914,7 @@ impl MediaPipeline {
     /// applied to the context when it is created, and
     /// epoch rotation keeps it. Returns false (installing
     /// nothing) when a pinned key is invalid.
+    #[must_use]
     pub fn arm_sframe_authorship(&self, config: SframeAuthorshipConfig) -> bool {
         let Ok(mut relay) = self.relay.lock() else {
             return false;
@@ -974,6 +975,7 @@ impl MediaPipeline {
     /// copied the sealed bytes along the tree.
     fn open_remote_codec<'a>(
         &self,
+        leg_peer: &str,
         source: &str,
         kind: u8,
         codec: &'a [u8],
@@ -981,8 +983,21 @@ impl MediaPipeline {
         let Ok(mut relay) = self.relay.lock() else {
             return None;
         };
-        if !relay.local_id.is_empty() && !relay.roster.is_empty() && !relay.roster.contains(source)
-        {
+        // Source gate, before any per-source state is
+        // allocated downstream (Opus decoder + jitter buffer
+        // per audio source, VP8 assembler + decode task per
+        // video source): the leg peer's own stream is always
+        // allowed; any other (forwarded) source must be on
+        // the signed roster of an armed relay. Without this,
+        // one peer could mint unbounded distinct relay tags
+        // and grow those maps/tasks until OOM — in a 1:1 call
+        // (relay unarmed, roster empty) the old check never
+        // fired at all. Forwarded packets arriving in the
+        // brief window before the roster is supplied are
+        // dropped; the stream's next packets pass.
+        let source_allowed =
+            source == leg_peer || (!relay.local_id.is_empty() && relay.roster.contains(source));
+        if !source_allowed {
             self.sframe_dropped_packets.fetch_add(1, Ordering::Release);
             return None;
         }
@@ -1040,9 +1055,13 @@ impl MediaPipeline {
         let source = source.to_string();
         let targets: Vec<String> = match self.relay.lock() {
             Ok(relay) => {
+                // Only the arriving leg peer's own stream or
+                // a signed-roster source may be amplified
+                // around the tree; an invented source id is
+                // dropped here even before a roster arrives.
                 if relay.local_id.is_empty()
                     || source == relay.local_id
-                    || (!relay.roster.is_empty() && !relay.roster.contains(&source))
+                    || (source != from_neighbor && !relay.roster.contains(&source))
                 {
                     return 0;
                 }
@@ -1235,10 +1254,19 @@ impl MediaPipeline {
             leg_media_loop(pipeline, peer, sink, video_frame_tx).await;
         });
         if let Ok(mut guard) = self.leg_tasks.lock() {
-            guard.insert(
+            // Re-attaching the same peer (tree repair) must
+            // abort the previous leg's tasks, not orphan
+            // them: orphaned loops would keep decoding the
+            // old sink into the mixer/tiles alongside the
+            // new leg for the rest of the call.
+            if let Some(previous) = guard.insert(
                 peer_id.to_string(),
                 vec![decode.abort_handle(), media.abort_handle()],
-            );
+            ) {
+                for handle in previous {
+                    handle.abort();
+                }
+            }
         }
     }
 
@@ -1559,7 +1587,7 @@ fn png_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
     let mut writer = encoder.write_header().ok()?;
-    writer.write_image_data(rgba).ok()?;
+    writer.write_image_data(&rgba[..expected]).ok()?;
     writer.finish().ok()?;
     Some(buf)
 }
@@ -1881,6 +1909,17 @@ async fn forward_relay_if_enabled(
     }
 }
 
+/// Per-source VP8 assemblers with the bytes fed into the
+/// frame currently being assembled, so assembly can be
+/// capped (see [`route_remote_video`]).
+type AssemblerMap = std::collections::BTreeMap<String, (Vp8FrameAssembler, usize)>;
+
+/// Largest VP8 frame assembled from the network. A 4K60
+/// keyframe at the ladder's top bitrate is a few MiB; a
+/// peer that never starts a new frame must not grow the
+/// assembler's buffer without bound.
+const MAX_ASSEMBLED_VIDEO_FRAME_BYTES: usize = 8 * 1024 * 1024;
+
 /// Reassemble one remote video payload and route a complete
 /// frame: the leg peer's own frames go to `video_frame_tx`,
 /// a forwarded participant's frames go to their own tile
@@ -1890,7 +1929,7 @@ fn route_remote_video(
     leg_peer: &str,
     source: &str,
     codec: &[u8],
-    assemblers: &mut std::collections::BTreeMap<String, Vp8FrameAssembler>,
+    assemblers: &mut AssemblerMap,
     tile_txs: &mut TileTxMap,
     video_frame_tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
 ) {
@@ -1898,10 +1937,25 @@ fn route_remote_video(
     pipeline
         .remote_video_bytes
         .fetch_add(codec.len() as u64, Ordering::Release);
-    let assembler = assemblers.entry(source.to_string()).or_default();
+    let (assembler, assembled_bytes) = assemblers.entry(source.to_string()).or_default();
+    *assembled_bytes = assembled_bytes.saturating_add(codec.len());
+    if *assembled_bytes > MAX_ASSEMBLED_VIDEO_FRAME_BYTES {
+        // Frame never terminates (or is far larger than any
+        // rung produces): drop the partial frame and the
+        // assembler state with it, count it, and resync on
+        // the next frame start.
+        *assembler = Vp8FrameAssembler::default();
+        *assembled_bytes = 0;
+        pipeline.remote_video_errors.fetch_add(1, Ordering::Release);
+        return;
+    }
     let Some(frame) = assembler.feed(codec) else {
         return;
     };
+    // A completed frame was returned: the bytes now held
+    // belong to the next frame, whose first packet is the
+    // one just fed.
+    *assembled_bytes = codec.len();
     if source == leg_peer {
         match video_frame_tx.try_send(frame) {
             Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
@@ -1959,7 +2013,9 @@ fn queue_remote_audio(
             return;
         }
     }
-    let state = sources.get_mut(source).expect("source just inserted");
+    let Some(state) = sources.get_mut(source) else {
+        return;
+    };
     let sequence = sequence.unwrap_or(state.synthetic_sequence);
     state.synthetic_sequence = sequence.wrapping_add(1);
     #[expect(clippy::cast_possible_truncation)]
@@ -2008,8 +2064,7 @@ pub(crate) async fn remote_media_loop(
     // one source (the leg peer, untagged).
     let mut sources: std::collections::BTreeMap<String, SourceAudio> =
         std::collections::BTreeMap::new();
-    let mut assemblers: std::collections::BTreeMap<String, Vp8FrameAssembler> =
-        std::collections::BTreeMap::new();
+    let mut assemblers: AssemblerMap = std::collections::BTreeMap::new();
     let mut tile_txs: std::collections::BTreeMap<String, tokio::sync::mpsc::Sender<Vec<u8>>> =
         std::collections::BTreeMap::new();
     let started = std::time::Instant::now();
@@ -2048,7 +2103,7 @@ pub(crate) async fn remote_media_loop(
                 } else {
                     SFRAME_KIND_AUDIO
                 };
-                let Some(codec) = pipeline.open_remote_codec(&source, kind_byte, codec)
+                let Some(codec) = pipeline.open_remote_codec(&leg_peer, &source, kind_byte, codec)
                 else {
                     continue;
                 };
@@ -2281,45 +2336,54 @@ fn fanout_video_fragment(
     keyframe: bool,
     runtime: &tokio::runtime::Handle,
 ) {
-    let Ok(mut guard) = pipeline.fanout_video.lock() else {
-        return;
-    };
-    for leg in guard.iter_mut() {
-        if leg.current_timestamp != Some(timestamp) {
-            // New frame on this leg: one shed decision for
-            // every fragment of it. Keyframes never shed.
-            leg.current_timestamp = Some(timestamp);
-            leg.dropping_current =
-                !keyframe && should_drop_frame(leg.frame_index, leg.drop_permille);
-            leg.frame_index = leg.frame_index.wrapping_add(1);
-            if leg.dropping_current {
-                pipeline
-                    .weak_leg_frames_dropped
-                    .fetch_add(1, Ordering::Release);
-            }
-        }
-        if leg.dropping_current {
-            continue;
-        }
-        let packet = RtpPacket {
-            header: RtpHeader {
-                version: 2,
-                padding: false,
-                extension: false,
-                marker,
-                payload_type: VP8_PAYLOAD_TYPE,
-                sequence_number: leg.sequence,
-                timestamp,
-                ssrc: leg.ssrc,
-                csrc: Vec::new(),
-                extension_profile: 0,
-                extensions: Vec::new(),
-                extensions_padding: 0,
-            },
-            payload: fragment.clone(),
+    // Assign sequences / shed decisions under the lock,
+    // then write after releasing it: a stuck leg write must
+    // not block leg removal or drop-fraction updates.
+    let mut writes: Vec<(Arc<TrackLocalStaticRTP>, RtpPacket)> = Vec::new();
+    {
+        let Ok(mut guard) = pipeline.fanout_video.lock() else {
+            return;
         };
-        leg.sequence = leg.sequence.wrapping_add(1);
-        if runtime.block_on(leg.track.write_rtp(packet)).is_ok() {
+        for leg in guard.iter_mut() {
+            if leg.current_timestamp != Some(timestamp) {
+                // New frame on this leg: one shed decision for
+                // every fragment of it. Keyframes never shed.
+                leg.current_timestamp = Some(timestamp);
+                leg.dropping_current =
+                    !keyframe && should_drop_frame(leg.frame_index, leg.drop_permille);
+                leg.frame_index = leg.frame_index.wrapping_add(1);
+                if leg.dropping_current {
+                    pipeline
+                        .weak_leg_frames_dropped
+                        .fetch_add(1, Ordering::Release);
+                }
+            }
+            if leg.dropping_current {
+                continue;
+            }
+            let packet = RtpPacket {
+                header: RtpHeader {
+                    version: 2,
+                    padding: false,
+                    extension: false,
+                    marker,
+                    payload_type: VP8_PAYLOAD_TYPE,
+                    sequence_number: leg.sequence,
+                    timestamp,
+                    ssrc: leg.ssrc,
+                    csrc: Vec::new(),
+                    extension_profile: 0,
+                    extensions: Vec::new(),
+                    extensions_padding: 0,
+                },
+                payload: fragment.clone(),
+            };
+            leg.sequence = leg.sequence.wrapping_add(1);
+            writes.push((Arc::clone(&leg.track), packet));
+        }
+    }
+    for (track, packet) in writes {
+        if runtime.block_on(track.write_rtp(packet)).is_ok() {
             pipeline
                 .group_fanout_packets
                 .fetch_add(1, Ordering::Release);
@@ -2387,8 +2451,7 @@ async fn leg_media_loop(
     // subtree behind it.
     let mut sources: std::collections::BTreeMap<String, SourceAudio> =
         std::collections::BTreeMap::new();
-    let mut assemblers: std::collections::BTreeMap<String, Vp8FrameAssembler> =
-        std::collections::BTreeMap::new();
+    let mut assemblers: AssemblerMap = std::collections::BTreeMap::new();
     let mut tile_txs: std::collections::BTreeMap<String, tokio::sync::mpsc::Sender<Vec<u8>>> =
         std::collections::BTreeMap::new();
     let started = std::time::Instant::now();
@@ -2413,7 +2476,7 @@ async fn leg_media_loop(
                 } else {
                     SFRAME_KIND_AUDIO
                 };
-                let Some(codec) = pipeline.open_remote_codec(&source, kind_byte, codec)
+                let Some(codec) = pipeline.open_remote_codec(&peer_id, &source, kind_byte, codec)
                 else {
                     continue;
                 };
@@ -3146,8 +3209,12 @@ fn resample_pcm(
     out_rate: u32,
     out_channels: u16,
 ) -> Vec<i16> {
-    let in_channels = usize::from(in_channels.max(1));
-    let out_channels = usize::from(out_channels.max(1));
+    // Channel counts come from device negotiation; cap
+    // them so a bogus backend report cannot turn one 20 ms
+    // frame into a huge allocation. Real devices are at
+    // most 7.1.
+    let in_channels = usize::from(in_channels.clamp(1, 32));
+    let out_channels = usize::from(out_channels.clamp(1, 32));
     if pcm.is_empty() || in_rate == 0 || out_rate == 0 {
         return Vec::new();
     }
@@ -3158,15 +3225,24 @@ fn resample_pcm(
     if in_rate == out_rate && in_channels == out_channels {
         return pcm.to_vec();
     }
+    // Saturating throughout, and the output is capped at a
+    // generous multiple of the input: legitimate ratios are
+    // at most 8 kHz -> 48 kHz (6x) or 48 kHz -> 192 kHz
+    // (4x), so a larger claim is a bogus rate report, not
+    // audio to allocate for.
     let frames_out = usize::try_from(
-        u64::try_from(frames_in).unwrap_or(0) * u64::from(out_rate) / u64::from(in_rate),
+        u128::try_from(frames_in).unwrap_or(0) * u128::from(out_rate) / u128::from(in_rate),
     )
-    .unwrap_or(0);
-    let frames_out = frames_out.max(1);
+    .unwrap_or(usize::MAX)
+    .min(frames_in.saturating_mul(16).max(1))
+    .max(1);
     let mut out = Vec::with_capacity(frames_out.saturating_mul(out_channels));
     for out_frame in 0..frames_out {
         // Fixed-point source position: out_frame * in_rate / out_rate.
-        let pos_fp = (u64::try_from(out_frame).unwrap_or(0) * u64::from(in_rate) * 65_536)
+        let pos_fp = (u64::try_from(out_frame)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(u64::from(in_rate))
+            .saturating_mul(65_536))
             / u64::from(out_rate);
         let index = (pos_fp >> 16) as usize;
         let frac = (pos_fp & 0xFFFF) as i32;
@@ -3210,6 +3286,41 @@ mod tests {
     use crate::video::TestPatternSource;
     use crate::webrtc::{add_audio_track, add_video_track, create_peer_connection};
     use rtc::rtp::packetizer::Payloader;
+
+    #[test]
+    fn remote_source_gate_refuses_invented_sources() {
+        // The leg peer's own stream always passes; a tagged
+        // source that is neither the leg peer nor on an armed
+        // relay's signed roster is refused before any
+        // per-source decoder/assembler/task state is
+        // allocated for it — including in a 1:1 call, where
+        // relay mode is unarmed and the roster is empty.
+        let pipeline = MediaPipeline::new_for_test();
+        assert!(
+            pipeline
+                .open_remote_codec("peer-a", "peer-a", SFRAME_KIND_AUDIO, &[1, 2, 3])
+                .is_some()
+        );
+        assert!(
+            pipeline
+                .open_remote_codec("peer-a", "invented-1", SFRAME_KIND_AUDIO, &[1, 2, 3])
+                .is_none()
+        );
+        // Armed relay + roster: roster sources pass, others
+        // still do not.
+        pipeline.set_relay_neighbors("me", &["peer-a".to_string()]);
+        pipeline.set_relay_roster(&["peer-a".to_string(), "peer-b".to_string()]);
+        assert!(
+            pipeline
+                .open_remote_codec("peer-a", "peer-b", SFRAME_KIND_AUDIO, &[1, 2, 3])
+                .is_some()
+        );
+        assert!(
+            pipeline
+                .open_remote_codec("peer-a", "invented-2", SFRAME_KIND_AUDIO, &[1, 2, 3])
+                .is_none()
+        );
+    }
 
     #[test]
     fn weak_leg_drop_pattern_sheds_exact_fraction() {

@@ -58,7 +58,10 @@ pub fn seat_for(index: usize, count: usize) -> Seat {
             delay_left: false,
         };
     }
-    #[expect(clippy::cast_precision_loss)] // count <= 7 remote legs
+    // An out-of-range index seats at the arc end rather
+    // than wrapping the pan law past it.
+    let index = index.min(count - 1);
+    #[expect(clippy::cast_precision_loss)]
     let fraction = index as f32 / (count - 1) as f32; // 0..=1
     let spread = if count == 2 { 30.0 } else { MAX_SEAT_ANGLE_DEG };
     let angle_deg = (fraction * 2.0 - 1.0) * spread;
@@ -83,7 +86,12 @@ pub fn seat_for(index: usize, count: usize) -> Seat {
 /// centre).
 #[must_use]
 pub fn equal_power_gains(pan: f32) -> (f32, f32) {
-    let pan = pan.clamp(-1.0, 1.0);
+    // Non-finite pan is centre, never NaN gains.
+    let pan = if pan.is_finite() {
+        pan.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
     let angle = (pan + 1.0) * std::f32::consts::FRAC_PI_4; // 0..=π/2
     (angle.cos(), angle.sin())
 }
@@ -112,7 +120,24 @@ impl SpatialVoice {
     /// toggling spatial on/off does not change timbre
     /// per peer, only placement.
     pub fn render(&mut self, frame: &mut [i16], seat: Seat) {
-        let from_pan = self.previous_pan.unwrap_or(seat.pan);
+        // Seat fields are public: cap the delay at the
+        // physical maximum so a bogus `itd_samples` cannot
+        // grow the delay line without bound, and sanitise
+        // the pan so NaN cannot poison `previous_pan` and
+        // silence the voice for every later frame.
+        let seat = Seat {
+            pan: if seat.pan.is_finite() {
+                seat.pan.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            },
+            itd_samples: seat.itd_samples.min(MAX_ITD_SAMPLES),
+            delay_left: seat.delay_left,
+        };
+        let from_pan = self
+            .previous_pan
+            .filter(|pan| pan.is_finite())
+            .unwrap_or(seat.pan);
         let pairs = frame.len() / 2;
         for pair in 0..pairs {
             let left = f32::from(frame[pair * 2]);
@@ -218,6 +243,27 @@ mod tests {
         let left_last = frame[frame.len() - 2];
         let right_last = frame[frame.len() - 1];
         assert!(left_last > 0 && left_last < right_last);
+    }
+
+    #[test]
+    fn bogus_seat_values_are_bounded_and_do_not_poison() {
+        assert_eq!(seat_for(99, 2), seat_for(1, 2));
+        let mut voice = SpatialVoice::new();
+        let mut frame = vec![10_000i16; 1920];
+        voice.render(
+            &mut frame,
+            Seat {
+                pan: f32::NAN,
+                itd_samples: usize::MAX,
+                delay_left: true,
+            },
+        );
+        assert!(frame.iter().all(|sample| *sample != 0) || frame[frame.len() - 1] != 0);
+        // The next, valid frame renders normally again.
+        let mut frame = vec![8_000i16; 1920];
+        voice.render(&mut frame, seat_for(0, 1));
+        assert!((i32::from(frame[0]) - 8_000).abs() < 50, "{}", frame[0]);
+        assert_eq!(equal_power_gains(f32::NAN), equal_power_gains(0.0));
     }
 
     #[test]

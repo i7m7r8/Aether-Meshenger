@@ -190,7 +190,11 @@ impl MeshBudget {
     /// tax and about unmeasured uplinks; never "unlimited".
     #[must_use]
     pub fn status_line(&self) -> String {
-        let rung = QUALITY_LADDER[self.rung_cap].label;
+        // `rung_cap` is a public/deserialisable field: an
+        // out-of-range value must not panic the call screen.
+        let rung = QUALITY_LADDER
+            .get(self.rung_cap)
+            .map_or("audio only", |rung| rung.label);
         match self.mode {
             MeshBudgetMode::Idle => String::new(),
             MeshBudgetMode::Full => format!(
@@ -546,6 +550,13 @@ mod tests {
         let _ = controller.update(Some(8_000_000), &legs(1), 6_000);
         let climbed = controller.update(Some(8_000_000), &legs(1), 7_000);
         assert_eq!(climbed.rung_cap, joined.rung_cap + 1);
+    }
+
+    #[test]
+    fn status_line_tolerates_out_of_range_rung_cap() {
+        let mut budget = allocate_mesh_budget(Some(8_000_000), &legs(1));
+        budget.rung_cap = usize::MAX;
+        assert!(!budget.status_line().is_empty());
     }
 
     #[test]

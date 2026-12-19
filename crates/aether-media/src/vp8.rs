@@ -54,6 +54,39 @@ pub const VP8_PAYLOAD_TYPE: u8 = 96;
 pub const VP8_CLOCK_RATE: u32 = 90_000;
 /// RTP payload budget per packet (descriptor + VP8 bytes).
 pub const VP8_RTP_MTU: usize = 1200;
+/// Largest complete VP8 frame accepted / assembled. A 4K
+/// keyframe at the top tier's 50 Mbit/s is a few MiB; beyond
+/// this a peer is flooding memory, not sending video.
+pub const MAX_VP8_FRAME_BYTES: usize = 8 * 1024 * 1024;
+/// Largest frame area (4K) either direction will process.
+const MAX_VP8_PIXELS: u64 = 3840 * 2160;
+const MAX_VP8_DIMENSION: u32 = 7680;
+
+fn validate_vp8_dimensions(width: u32, height: u32) -> Result<(), MediaError> {
+    if width == 0
+        || height == 0
+        || width > MAX_VP8_DIMENSION
+        || height > MAX_VP8_DIMENSION
+        || u64::from(width) * u64::from(height) > MAX_VP8_PIXELS
+    {
+        return Err(MediaError::Media(format!(
+            "VP8 dimensions out of range: {width}x{height}"
+        )));
+    }
+    Ok(())
+}
+
+/// Keyframe dimensions from the VP8 header (RFC 6386 §9.1),
+/// for rejecting oversized remote frames before the decoder
+/// allocates for them.
+fn keyframe_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    if data.len() < 10 || data[0] & 0x01 != 0 || data[3..6] != [0x9d, 0x01, 0x2a] {
+        return None;
+    }
+    let width = (u32::from(data[6]) | (u32::from(data[7]) << 8)) & 0x3fff;
+    let height = (u32::from(data[8]) | (u32::from(data[9]) << 8)) & 0x3fff;
+    (width != 0 && height != 0).then_some((width, height))
+}
 
 /// One VP8-encoded frame: raw VP8 bytes starting at the frame tag.
 #[derive(Clone, Debug)]
@@ -160,6 +193,12 @@ impl Vp8Encoder {
         fps: u32,
         bitrate_bps: u32,
     ) -> Result<vp8_encoder::Encoder, MediaError> {
+        validate_vp8_dimensions(width, height)?;
+        if fps == 0 || fps > 240 || bitrate_bps == 0 || bitrate_bps > 100_000_000 {
+            return Err(MediaError::Media(format!(
+                "VP8 fps/bitrate out of range: {fps} fps, {bitrate_bps} bit/s"
+            )));
+        }
         // A keyframe every 5 s bounds recovery from a lost
         // keyframe (no PLI yet): at least 30 frames apart, so a
         // 1 fps source still gets one every 30 s.
@@ -198,10 +237,8 @@ impl Vp8Encoder {
     /// Returns an error for a zero bitrate or a rebuild
     /// failure (the old encoder is kept then).
     pub fn set_bitrate_bps(&mut self, bitrate_bps: u32) -> Result<(), MediaError> {
-        if bitrate_bps == 0 {
-            return Err(MediaError::Media(
-                "VP8 bitrate must be non-zero".to_string(),
-            ));
+        if bitrate_bps == 0 || bitrate_bps > 100_000_000 {
+            return Err(MediaError::Media("VP8 bitrate out of range".to_string()));
         }
         if bitrate_bps == self.bitrate_bps {
             return Ok(());
@@ -237,7 +274,7 @@ impl Vp8Encoder {
                         frame.height
                     )));
                 }
-                frame.data.clone()
+                frame.data[..VideoFrame::i420_len(frame.width, frame.height)].to_vec()
             }
             "RGBA" => rgba_to_i420(&frame.data, frame.width, frame.height).ok_or_else(|| {
                 MediaError::Media(format!(
@@ -291,13 +328,27 @@ impl Vp8Decoder {
     /// with no keyframe yet, or [`Vp8DecodeError::Corrupt`] for a
     /// truncated or malformed frame.
     pub fn decode(&mut self, frame: &[u8]) -> Result<Option<VideoFrame>, Vp8DecodeError> {
+        if frame.len() > MAX_VP8_FRAME_BYTES {
+            return Err(Vp8DecodeError::Corrupt(format!(
+                "VP8 frame too large: {} bytes",
+                frame.len()
+            )));
+        }
+        if let Some((width, height)) = keyframe_dimensions(frame) {
+            validate_vp8_dimensions(width, height)
+                .map_err(|e| Vp8DecodeError::Corrupt(e.to_string()))?;
+        }
         match self.inner.decode(frame) {
-            Ok(Some(picture)) => Ok(Some(VideoFrame {
-                width: picture.width,
-                height: picture.height,
-                format: "I420".to_string(),
-                data: picture.to_i420(),
-            })),
+            Ok(Some(picture)) => {
+                validate_vp8_dimensions(picture.width, picture.height)
+                    .map_err(|e| Vp8DecodeError::Corrupt(e.to_string()))?;
+                Ok(Some(VideoFrame {
+                    width: picture.width,
+                    height: picture.height,
+                    format: "I420".to_string(),
+                    data: picture.to_i420(),
+                }))
+            }
             Ok(None) => Ok(None),
             Err(vp8_decoder::DecodeError::NeedKeyframe) => Err(Vp8DecodeError::NeedKeyframe),
             Err(error) => Err(Vp8DecodeError::Corrupt(error.to_string())),
@@ -334,8 +385,14 @@ impl Vp8FrameAssembler {
     pub fn feed(&mut self, payload: &[u8]) -> Option<Vec<u8>> {
         use rtc::rtp::packetizer::Depacketizer;
         let mut packet = rtc::rtp::codec::vp8::Vp8Packet::default();
+        if payload.len() > MAX_VP8_FRAME_BYTES {
+            self.dropped_packets = self.dropped_packets.saturating_add(1);
+            self.current.clear();
+            self.in_frame = false;
+            return None;
+        }
         let Ok(bytes) = packet.depacketize(&bytes::Bytes::copy_from_slice(payload)) else {
-            self.dropped_packets += 1;
+            self.dropped_packets = self.dropped_packets.saturating_add(1);
             return None;
         };
         if packet.s == 1 {
@@ -344,15 +401,28 @@ impl Vp8FrameAssembler {
             } else {
                 None
             };
+            if bytes.len() > MAX_VP8_FRAME_BYTES {
+                self.dropped_packets = self.dropped_packets.saturating_add(1);
+                self.in_frame = false;
+                return completed;
+            }
             self.current.extend_from_slice(&bytes);
             self.in_frame = true;
             completed
         } else if self.in_frame {
+            if self.current.len().saturating_add(bytes.len()) > MAX_VP8_FRAME_BYTES {
+                // Endless continuation packets: drop the whole
+                // frame instead of growing without bound.
+                self.current.clear();
+                self.in_frame = false;
+                self.dropped_packets = self.dropped_packets.saturating_add(1);
+                return None;
+            }
             self.current.extend_from_slice(&bytes);
             None
         } else {
             // Mid-frame packet with no frame start seen yet.
-            self.dropped_packets += 1;
+            self.dropped_packets = self.dropped_packets.saturating_add(1);
             None
         }
     }
@@ -778,5 +848,23 @@ mod tests {
         assert_eq!(fresh.dropped_packets(), 1);
         assert!(fresh.feed(&[0u8; 2]).is_none(), "short packet dropped");
         assert_eq!(fresh.dropped_packets(), 2);
+    }
+
+    #[test]
+    fn oversized_frames_and_dimensions_are_rejected() {
+        assert!(Vp8Encoder::new(16382, 16382, 30, 500_000).is_err());
+        assert!(Vp8Encoder::new(320, 240, u32::MAX, 500_000).is_err());
+        let mut decoder = Vp8Decoder::new();
+        assert!(matches!(
+            decoder.decode(&vec![0u8; MAX_VP8_FRAME_BYTES + 1]),
+            Err(Vp8DecodeError::Corrupt(_))
+        ));
+        let mut assembler = Vp8FrameAssembler::new();
+        assert!(
+            assembler
+                .feed(&vec![0u8; MAX_VP8_FRAME_BYTES + 1])
+                .is_none()
+        );
+        assert_eq!(assembler.dropped_packets(), 1);
     }
 }

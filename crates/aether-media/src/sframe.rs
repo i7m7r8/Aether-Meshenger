@@ -430,24 +430,38 @@ impl SframeContext {
         // from two epochs ago is no longer accepted at all.
         self.previous = Some(old);
         self.send_counter = 0;
+        // Keep replay state for exactly the epochs still
+        // openable (current + retained previous), however
+        // far the epoch jumped: retaining by `epoch + 1`
+        // arithmetic dropped the previous epoch's replay
+        // state on a jump of more than one, so an already
+        // accepted in-flight packet could be replayed once
+        // more after rotation.
         let current = self.current.epoch;
+        let previous = self.previous.as_ref().map(|previous| previous.epoch);
         self.replay
-            .retain(|(_, seen_epoch), _| *seen_epoch + 1 >= current);
+            .retain(|(_, seen_epoch), _| *seen_epoch == current || Some(*seen_epoch) == previous);
         Ok(())
     }
 
-    fn sender_key_salt(&self, epoch_secret: &EpochSecret, sender_id: &str) -> ([u8; 32], [u8; 12]) {
+    fn sender_key_salt(
+        &self,
+        epoch_secret: &EpochSecret,
+        sender_id: &str,
+    ) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 12]>) {
+        // Derived key material is wiped on drop, never left
+        // in a plain stack array after sealing/opening.
         let derive = |context: &str| {
             let mut hasher = blake3::Hasher::new_derive_key(context);
             hasher.update(&*epoch_secret.secret);
             hasher.update(&self.call_id);
             hasher.update(&epoch_secret.epoch.to_be_bytes());
             hasher.update(sender_id.as_bytes());
-            *hasher.finalize().as_bytes()
+            Zeroizing::new(*hasher.finalize().as_bytes())
         };
         let key = derive(KEY_CONTEXT);
         let salt_full = derive(SALT_CONTEXT);
-        let mut salt = [0_u8; 12];
+        let mut salt = Zeroizing::new([0_u8; 12]);
         salt.copy_from_slice(&salt_full[..12]);
         (key, salt)
     }
@@ -487,7 +501,7 @@ impl SframeContext {
         header.extend_from_slice(&counter.to_be_bytes());
         let (key, salt) = self.sender_key_salt(&self.current, source_id);
         let nonce = nonce_for(&salt, counter);
-        let cipher = ChaCha20Poly1305::new(&Key::from(key));
+        let cipher = ChaCha20Poly1305::new(&Key::from(**key));
         let ciphertext = cipher
             .encrypt(
                 &Nonce::from(nonce),
@@ -545,6 +559,17 @@ impl SframeContext {
         } else {
             return Err(SframeError::UnknownEpoch);
         };
+        // Replay check (read-only) before any expensive
+        // verification: a relay flooding duplicates of a
+        // genuine signed packet must not force an Ed25519
+        // verify per copy. Nothing is marked here, so a
+        // forged copy still cannot burn the genuine counter.
+        let replay_key = (source_id.to_string(), epoch);
+        if let Some(state) = self.replay.get(&replay_key) {
+            state.check(counter)?;
+        } else if counter == 0 {
+            return Err(SframeError::Malformed);
+        }
         // Authorship: a pinned author must sign; an unpinned
         // author is refused when authorship is required and
         // membership-only otherwise. The signature is
@@ -570,15 +595,9 @@ impl SframeContext {
             None if self.authorship_required => return Err(SframeError::UnknownAuthor),
             None => sealed,
         };
-        let replay_key = (source_id.to_string(), epoch);
-        if let Some(state) = self.replay.get(&replay_key) {
-            state.check(counter)?;
-        } else if counter == 0 {
-            return Err(SframeError::Malformed);
-        }
         let (key, salt) = self.sender_key_salt(epoch_secret, source_id);
         let nonce = nonce_for(&salt, counter);
-        let cipher = ChaCha20Poly1305::new(&Key::from(key));
+        let cipher = ChaCha20Poly1305::new(&Key::from(**key));
         let plaintext = cipher
             .decrypt(
                 &Nonce::from(nonce),
@@ -734,6 +753,20 @@ mod tests {
             bob.rotate(2, Zeroizing::new([10; 32])),
             Err(SframeError::UnknownEpoch)
         );
+    }
+
+    #[test]
+    fn epoch_jump_rotation_keeps_previous_replay_state() {
+        // Rotation may jump more than one epoch (host
+        // re-keys after several joins at once). The retained
+        // previous epoch's replay state must survive the
+        // jump, or an already accepted packet replays.
+        let mut alice = context(1, 9);
+        let mut bob = context(1, 9);
+        let old = alice.seal("alice", AUDIO, b"epoch-one").unwrap();
+        assert_eq!(bob.open("alice", AUDIO, &old).unwrap(), b"epoch-one");
+        bob.rotate(4, Zeroizing::new([10; 32])).unwrap();
+        assert_eq!(bob.open("alice", AUDIO, &old), Err(SframeError::Replay));
     }
 
     #[test]

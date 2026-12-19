@@ -143,6 +143,20 @@ pub const VP8_CLOCK_RATE: u32 = 90_000;
 /// RTP payload budget per packet (descriptor + VP8 bytes).
 /// Mirrors `vp8::VP8_RTP_MTU`.
 pub const VP8_RTP_MTU: usize = 1200;
+/// Largest complete VP8 frame accepted / assembled (mirrors
+/// `vp8::MAX_VP8_FRAME_BYTES`).
+pub const MAX_VP8_FRAME_BYTES: usize = 8 * 1024 * 1024;
+/// Largest frame area (4K) either direction will process.
+const MAX_VP8_PIXELS: u64 = 3840 * 2160;
+const MAX_VP8_DIMENSION: u32 = 7680;
+
+fn vp8_dimensions_ok(width: u32, height: u32) -> bool {
+    width != 0
+        && height != 0
+        && width <= MAX_VP8_DIMENSION
+        && height <= MAX_VP8_DIMENSION
+        && u64::from(width) * u64::from(height) <= MAX_VP8_PIXELS
+}
 
 /// `MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar`
 /// (I420): three separate planes, Y then U then V.
@@ -268,11 +282,11 @@ pub fn yuv_buffer_to_rgba(
     stride: u32,
     slice_height: u32,
 ) -> Option<Vec<u8>> {
-    let w = usize::try_from(width).ok()?;
-    let h = usize::try_from(height).ok()?;
-    if w == 0 || h == 0 {
+    if !vp8_dimensions_ok(width, height) {
         return None;
     }
+    let w = usize::try_from(width).ok()?;
+    let h = usize::try_from(height).ok()?;
     let row_stride = usize::try_from(stride).ok()?.max(w);
     let slice_h = usize::try_from(slice_height).ok()?.max(h);
     let y_len = row_stride.saturating_mul(slice_h);
@@ -377,8 +391,14 @@ impl Vp8FrameAssembler {
     pub fn feed(&mut self, payload: &[u8]) -> Option<Vec<u8>> {
         use rtc::rtp::packetizer::Depacketizer;
         let mut packet = rtc::rtp::codec::vp8::Vp8Packet::default();
+        if payload.len() > MAX_VP8_FRAME_BYTES {
+            self.dropped_packets = self.dropped_packets.saturating_add(1);
+            self.current.clear();
+            self.in_frame = false;
+            return None;
+        }
         let Ok(bytes) = packet.depacketize(&bytes::Bytes::copy_from_slice(payload)) else {
-            self.dropped_packets += 1;
+            self.dropped_packets = self.dropped_packets.saturating_add(1);
             return None;
         };
         if packet.s == 1 {
@@ -387,15 +407,26 @@ impl Vp8FrameAssembler {
             } else {
                 None
             };
+            if bytes.len() > MAX_VP8_FRAME_BYTES {
+                self.dropped_packets = self.dropped_packets.saturating_add(1);
+                self.in_frame = false;
+                return completed;
+            }
             self.current.extend_from_slice(&bytes);
             self.in_frame = true;
             completed
         } else if self.in_frame {
+            if self.current.len().saturating_add(bytes.len()) > MAX_VP8_FRAME_BYTES {
+                self.current.clear();
+                self.in_frame = false;
+                self.dropped_packets = self.dropped_packets.saturating_add(1);
+                return None;
+            }
             self.current.extend_from_slice(&bytes);
             None
         } else {
             // Mid-frame packet with no frame start seen yet.
-            self.dropped_packets += 1;
+            self.dropped_packets = self.dropped_packets.saturating_add(1);
             None
         }
     }
@@ -462,6 +493,9 @@ unsafe impl Send for Codec {}
 /// Read one int32 key from an `AMediaFormat`, if present.
 #[cfg(target_os = "android")]
 fn format_get_i32(format: *mut ffi::AMediaFormat, key: &std::ffi::CStr) -> Option<i32> {
+    if format.is_null() {
+        return None;
+    }
     // Safety: `format` is a live format; the key is a valid
     // NUL-terminated C string.
     unsafe {
@@ -643,9 +677,14 @@ impl Vp8Encoder {
                 "encoder dimensions must be even, got {width}x{height}"
             )));
         }
-        if fps == 0 || bitrate_bps == 0 {
+        if !vp8_dimensions_ok(width, height) {
+            return Err(Vp8Error::InvalidInput(format!(
+                "encoder dimensions out of range: {width}x{height}"
+            )));
+        }
+        if fps == 0 || fps > 240 || bitrate_bps == 0 || bitrate_bps > 100_000_000 {
             return Err(Vp8Error::InvalidInput(
-                "encoder frame rate and bitrate must be non-zero".to_string(),
+                "encoder frame rate / bitrate out of range".to_string(),
             ));
         }
         let (codec, color_format) = create_configured_encoder(width, height, fps, bitrate_bps)?;
@@ -699,9 +738,9 @@ impl Vp8Encoder {
     ///
     /// Returns [`Vp8Error::InvalidInput`] for a zero bitrate.
     pub fn set_bitrate_bps(&mut self, bitrate_bps: u32) -> Result<(), Vp8Error> {
-        if bitrate_bps == 0 {
+        if bitrate_bps == 0 || bitrate_bps > 100_000_000 {
             return Err(Vp8Error::InvalidInput(
-                "encoder bitrate must be non-zero".to_string(),
+                "encoder bitrate out of range".to_string(),
             ));
         }
         if bitrate_bps == self.bitrate_bps {
@@ -841,7 +880,9 @@ impl Vp8Encoder {
     /// collect the frames, skipping codec-config buffers.
     fn drain_outputs(&mut self) -> Result<Vec<EncodedFrame>, Vp8Error> {
         let mut frames = Vec::new();
-        loop {
+        // Bounded: a codec endlessly reporting format changes
+        // or output must not spin / grow `frames` forever.
+        for _ in 0..64 {
             let mut info = ffi::AMediaCodecBufferInfo {
                 offset: 0,
                 size: 0,
@@ -925,6 +966,10 @@ pub struct Vp8Decoder {
     /// them as errors instead of silently showing nothing while
     /// the "decoded" counter climbs.
     dropped_outputs: u64,
+    /// When the decoder was last (re)configured. A peer
+    /// alternating keyframe sizes must not force a codec
+    /// create/configure/start per frame.
+    last_configure: Option<std::time::Instant>,
 }
 
 #[cfg(target_os = "android")]
@@ -950,6 +995,7 @@ impl Vp8Decoder {
             height: 0,
             configured: false,
             dropped_outputs: 0,
+            last_configure: None,
         })
     }
 
@@ -1015,6 +1061,19 @@ impl Vp8Decoder {
                 "cannot decode an empty VP8 frame".to_string(),
             ));
         }
+        if data.len() > MAX_VP8_FRAME_BYTES {
+            return Err(Vp8Error::InvalidInput(format!(
+                "VP8 frame too large: {} bytes",
+                data.len()
+            )));
+        }
+        if let Some((width, height)) = parse_vp8_keyframe_dimensions(data)
+            && !vp8_dimensions_ok(width, height)
+        {
+            return Err(Vp8Error::InvalidInput(format!(
+                "VP8 dimensions out of range: {width}x{height}"
+            )));
+        }
         if !self.configured {
             let Some((width, height)) = parse_vp8_keyframe_dimensions(data) else {
                 // Waiting for a keyframe: drop the interframe,
@@ -1032,6 +1091,16 @@ impl Vp8Decoder {
             // so a configured decoder keeps decoding them at
             // the size it has.
             if (width, height) != (self.width, self.height) {
+                // Rate-limit rebuilds: alternating keyframe
+                // sizes are a codec-churn DoS. Drop this frame;
+                // the next keyframe (<=1 s later from a real
+                // sender) reconfigures.
+                if self
+                    .last_configure
+                    .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(500))
+                {
+                    return Ok(None);
+                }
                 self.configure(width, height)?;
             }
         }
@@ -1122,6 +1191,7 @@ impl Vp8Decoder {
         self.width = width;
         self.height = height;
         self.configured = true;
+        self.last_configure = Some(std::time::Instant::now());
         Ok(())
     }
 
@@ -1131,7 +1201,7 @@ impl Vp8Decoder {
     /// latest frame, never a queue of stale ones).
     fn drain_outputs(&mut self) -> Result<Option<DecodedFrame>, Vp8Error> {
         let mut latest: Option<DecodedFrame> = None;
-        loop {
+        for _ in 0..64 {
             let mut info = ffi::AMediaCodecBufferInfo {
                 offset: 0,
                 size: 0,
@@ -1301,9 +1371,14 @@ impl Vp8Encoder {
                 "encoder dimensions must be even, got {width}x{height}"
             )));
         }
-        if fps == 0 || bitrate_bps == 0 {
+        if !vp8_dimensions_ok(width, height) {
+            return Err(Vp8Error::InvalidInput(format!(
+                "encoder dimensions out of range: {width}x{height}"
+            )));
+        }
+        if fps == 0 || fps > 240 || bitrate_bps == 0 || bitrate_bps > 100_000_000 {
             return Err(Vp8Error::InvalidInput(
-                "encoder frame rate and bitrate must be non-zero".to_string(),
+                "encoder frame rate / bitrate out of range".to_string(),
             ));
         }
         // Stub: the MediaCodec body is Android-only. The error
@@ -1497,6 +1572,36 @@ mod tests {
             Vp8Encoder::new(640, 479, 30, 2_500_000),
             Err(Vp8Error::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    fn encoder_and_assembler_reject_oversized_inputs() {
+        assert!(matches!(
+            Vp8Encoder::new(16382, 16382, 30, 2_500_000),
+            Err(Vp8Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            Vp8Encoder::new(1280, 720, u32::MAX, 2_500_000),
+            Err(Vp8Error::InvalidInput(_))
+        ));
+        let mut assembler = Vp8FrameAssembler::new();
+        assert!(
+            assembler
+                .feed(&vec![0u8; MAX_VP8_FRAME_BYTES + 1])
+                .is_none()
+        );
+        assert_eq!(assembler.dropped_packets(), 1);
+        assert!(
+            yuv_buffer_to_rgba(
+                &[0u8; 6],
+                16383,
+                16383,
+                COLOR_FORMAT_YUV420_PLANAR,
+                16383,
+                16383
+            )
+            .is_none()
+        );
     }
 
     #[test]
