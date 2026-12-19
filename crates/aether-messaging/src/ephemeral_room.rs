@@ -459,12 +459,22 @@ impl EphemeralRoomBook {
 /// Ratchet custom frame by which the scanner proves it holds
 /// the one-time token. Honoured only from the authenticated
 /// envelope sender.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+/// `Debug` is redacted: the one-time token never prints.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EphemeralRoomRedeemFrame {
     /// Room being redeemed.
     pub room_id: Uuid,
     /// The one-time token from the QR.
     pub token: String,
+}
+
+impl std::fmt::Debug for EphemeralRoomRedeemFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EphemeralRoomRedeemFrame")
+            .field("room_id", &self.room_id)
+            .field("token", &"[redacted]")
+            .finish()
+    }
 }
 
 impl EphemeralRoomRedeemFrame {

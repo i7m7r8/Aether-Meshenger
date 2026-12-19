@@ -532,7 +532,8 @@ impl ChannelAction {
 /// One channel wire frame (JSON payload of a [`CustomFrame`],
 /// sent over the peer's 1:1 ratchet; channel posts themselves
 /// keep using the group-key fan-out).
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+/// `Debug` is redacted: the link join secret never prints.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChannelFrame {
     /// Invite / join request / decision / leave / view.
     pub action: ChannelAction,
@@ -552,6 +553,16 @@ pub struct ChannelFrame {
     /// Unix millis when created.
     /// Unix millis of creation.
     pub created_millis: u64,
+}
+
+impl std::fmt::Debug for ChannelFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChannelFrame")
+            .field("action", &self.action)
+            .field("channel_id", &self.channel_id)
+            .field("join_secret", &"[redacted]")
+            .finish_non_exhaustive()
+    }
 }
 
 impl ChannelFrame {

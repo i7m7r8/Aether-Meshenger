@@ -404,6 +404,20 @@ mod tests {
     }
 
     #[test]
+    fn fifty_thousand_participants_still_bounded() {
+        // Large-roster assembly must stay near-linear: the
+        // parent queue is popped from the front, never
+        // rescanned per node. Shape assertions only (no
+        // timing assert to flake on a loaded CI runner).
+        let tree = RelayTree::build("peer0000", &roster(50_000), 1_200_000);
+        assert_eq!(tree.len(), 50_000);
+        assert_eq!(tree.edge_count(), 49_999);
+        assert!(tree.max_degree() <= DEFAULT_RELAY_FANOUT + 1);
+        assert!(tree.max_depth() <= 12, "depth {}", tree.max_depth());
+        assert!(tree.depth_of("peer49999").is_some());
+    }
+
+    #[test]
     fn forwarding_flood_reaches_everyone_exactly_once() {
         let tree = RelayTree::build("peer0000", &roster(200), 40_000);
         // Simulate a stream originating at a leaf flooding

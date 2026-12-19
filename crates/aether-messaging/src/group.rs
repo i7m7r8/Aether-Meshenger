@@ -674,4 +674,14 @@ mod tests {
         assert_eq!(page_of_member(&members, "nobody", MEMBER_PAGE_SIZE), None);
         assert_eq!(page_of_member(&members, "member-00", 0), None);
     }
+    #[test]
+    fn debug_never_prints_group_key() {
+        let session = GroupSession::new(Uuid::new_v4(), vec!["a".to_string()]);
+        let shown = format!("{session:?}");
+        assert!(shown.contains("[redacted]"), "{shown}");
+        assert!(
+            !shown.contains(&format!("{:?}", session.group_key)),
+            "{shown}"
+        );
+    }
 }

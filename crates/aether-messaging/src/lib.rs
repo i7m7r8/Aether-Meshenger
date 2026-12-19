@@ -44,6 +44,7 @@ pub mod ephemeral_room;
 pub mod folders;
 pub mod forward;
 pub mod group;
+pub mod group_media_mailbox;
 pub mod linked_devices;
 pub mod location;
 pub mod location_trail;
@@ -208,11 +209,13 @@ pub use view_once::{
 pub use whiteboard::{
     CANVAS_CAPABILITY, CANVAS_COORD_MAX, CANVAS_FRAME_KIND, CANVAS_TEXT_SIZE_MAX,
     CANVAS_TEXT_SIZE_MIN, CANVAS_WIDTH_MAX, CanvasBoard, CanvasBook, CanvasOp, CanvasOutcome,
-    CanvasPoint, CanvasShape, CanvasShapeKind, CanvasStroke, CanvasText, CanvasTextTransform,
+    CanvasPoint, CanvasShape, CanvasShapeKind, CanvasShapeTransform, CanvasStroke, CanvasText,
+    CanvasTextTransform,
     POINTS_PER_SEGMENT, SNAPSHOT_POINTS_PER_CHUNK, SNAPSHOT_SHAPES_PER_CHUNK,
     SNAPSHOT_TEXT_CHARS_PER_CHUNK, SNAPSHOT_TOMBSTONES_PER_CHUNK, TEXT_CHARS_PER_PIECE,
-    canvas_shape_geometry_ok, canvas_text_char_ok, canvas_text_piece_ok, clamp_point, segment_ops,
-    shape_op, shape_outline_polylines, shape_path_commands, simplify_points, text_ops,
+    canvas_shape_geometry_ok, canvas_text_char_ok, canvas_text_piece_ok, clamp_point,
+    moved_shape_geometry, resized_shape_geometry, segment_ops, shape_hit_distance_sq, shape_op,
+    shape_outline_polylines, shape_path_commands, shape_transform_op, simplify_points, text_ops,
     text_transform_op,
 };
 
