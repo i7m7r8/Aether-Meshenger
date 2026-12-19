@@ -28,11 +28,18 @@
 //! answered here cancels the ring and the missed row on
 //! every sibling), finished outgoing calls (the Calls
 //! tab shows the dialled call on every device, not only
-//! the one that dialled), composer drafts (half-typed
+//! the one that dialled), finished incoming calls (a
+//! device that never rang still shows the missed /
+//! declined / completed row, badge included), call-
+//! history deletions and clears (deleted history stays
+//! deleted everywhere), composer drafts (half-typed
 //! text follows the user between devices; sending or
 //! clearing anywhere clears it everywhere), and identity-
 //! level privacy settings (one privacy choice must not
-//! silently differ by device)
+//! silently differ by device), and chat organisation
+//! (folders, per-chat mutes and archiving follow the
+//! identity, not the device), and unread-chat reminder
+//! timers (set on one device, read-cancels everywhere)
 //! fan out to own devices as
 //! [`LinkedDeviceFrame::SyncSent`] etc. over the per-device
 //! ratchet; [`SyncDedupe`] makes re-delivery harmless, and
@@ -55,7 +62,8 @@ use aether_crypto::Identity;
 use aether_crypto::hash::blake3_hex;
 use aether_crypto::sig::{HybridSignature, HybridSigningKeypair, HybridVerifyingKey};
 
-use crate::call_history::{CallRecord, HistoryMedia};
+use crate::call_history::{CallHistoryTombstone, CallRecord, HistoryMedia};
+use crate::drafts::StoryDraftMedia;
 use crate::envelope::CustomFrame;
 use crate::{MessagingError, Result};
 
@@ -379,6 +387,52 @@ pub enum LinkedDeviceFrame {
         /// The finished outgoing call's history record.
         record: CallRecord,
     },
+    /// Own device → own devices: an incoming call that
+    /// finished here (missed / declined / completed /
+    /// failed / answered-elsewhere), with its final
+    /// history record. Siblings that never rang record
+    /// the same row — a missed call badges there too —
+    /// and siblings that did ring merge their per-device
+    /// copy by outcome rank (see
+    /// `CallHistoryBook::apply_synced_incoming`). Also
+    /// resent as a backlog when a new device is linked,
+    /// and re-sent with `seen = true` when the user
+    /// looks at the missed call here, so the badge
+    /// clears everywhere. Only trusted from an own
+    /// device in our signed list: a peer sending this
+    /// could otherwise plant missed-call rows and badge
+    /// state on our devices.
+    SyncIncomingCall {
+        /// The finished incoming call's history record.
+        record: CallRecord,
+    },
+    /// Own device → own devices: the user deleted one
+    /// call-history row here. Siblings remove their copy
+    /// (exact id, or the per-device-id 1:1 incoming copy
+    /// matched by caller + media + start window) and
+    /// keep the tombstone, so a later backlog resend
+    /// cannot resurrect the row. Also resent in the
+    /// link-approval backlog, before the records. Only
+    /// trusted from an own device in our signed list: a
+    /// peer sending this could otherwise erase our call
+    /// history.
+    SyncCallHistoryDelete {
+        /// The deleted row's tombstone.
+        tombstone: CallHistoryTombstone,
+    },
+    /// Own device → own devices: the user cleared call
+    /// history here. Siblings drop every row that had
+    /// ended by `cleared_millis` and raise their clear
+    /// watermark, so cleared history cannot resurrect
+    /// from a backlog; a call still in progress at clear
+    /// time survives. Also resent in the link-approval
+    /// backlog. Only trusted from an own device in our
+    /// signed list, for the same reason as
+    /// [`Self::SyncCallHistoryDelete`].
+    SyncCallHistoryClear {
+        /// When history was cleared (Unix millis).
+        cleared_millis: u64,
+    },
     /// Own device → own devices: the composer draft for one
     /// conversation changed here. An empty `body` is the
     /// clear tombstone (sent, or erased): receivers merge
@@ -413,6 +467,32 @@ pub enum LinkedDeviceFrame {
     /// weaken read/typing/presence/story privacy, disable
     /// metadata stripping, or turn always-relay off and
     /// expose this device's IP in calls.
+    /// Own device → own devices: the story-composer draft
+    /// changed here. An empty `body` is the clear tombstone
+    /// (posted or discarded): receivers merge
+    /// last-writer-wins by `updated_millis`, so a stale copy
+    /// can never resurrect a story already posted. Draft
+    /// text is unsent plaintext, so this rides the ratchet
+    /// and is only trusted from an own device in our signed
+    /// list: a peer sending this could otherwise plant text
+    /// in, or erase text from, our story composer.
+    SyncStoryDraft {
+        /// Draft text/caption; empty with no media means
+        /// cleared.
+        body: String,
+        /// Background colour index.
+        color_index: u8,
+        /// Staged photo/video descriptor + preview, when
+        /// the draft is a media story. The bytes stay on
+        /// the picking device; receivers show the preview
+        /// and caption but cannot post the original.
+        /// `serde(default)`: pre-media frames still parse,
+        /// and older builds ignore the field.
+        #[serde(default)]
+        media: Option<StoryDraftMedia>,
+        /// Edit/clear time (Unix millis); newer wins.
+        updated_millis: u64,
+    },
     SyncPrivacySettings {
         /// The privacy snapshot.
         settings: PrivacySettingsSync,
@@ -420,6 +500,80 @@ pub enum LinkedDeviceFrame {
         /// Zero only for a pre-sync snapshot sent at link
         /// approval to a device that has never synced.
         updated_millis: u64,
+    },
+    /// Own device -> own devices: folder / mute / archive
+    /// organisation book snapshot (JSON; see
+    /// `crate::chat_organization`). Folder names and which
+    /// chats are muted/archived are private organisation,
+    /// so this rides the ratchet like every sync frame and
+    /// is only trusted from an own device in our signed
+    /// list: a peer sending this could otherwise reorganise
+    /// our chat list, silence chats, or archive them away.
+    /// Receivers merge per entry (last-writer-wins +
+    /// tombstones), never whole-book replace.
+    SyncChatOrganization {
+        /// Serialised organisation book.
+        book_json: String,
+        /// Snapshot time (Unix millis).
+        updated_millis: u64,
+    },
+    /// Own device -> own devices: read / unread state
+    /// book snapshot (JSON; see `crate::read_state`).
+    /// Conversations are named canonically and each entry
+    /// carries a read watermark plus manual-unread flag,
+    /// replacing the raw-local-id `SyncRead` (kept for
+    /// older builds). Only trusted from an own device in
+    /// our signed list: a peer sending this could
+    /// otherwise clear our badges or mark chats unread.
+    /// Receivers merge per entry, never whole-book replace.
+    SyncReadState {
+        /// Serialised read-state book.
+        book_json: String,
+        /// Snapshot time (Unix millis).
+        updated_millis: u64,
+    },
+    /// Own device -> own devices: unread-chat reminder
+    /// timer book snapshot (JSON; see
+    /// `crate::unread_reminders`). Which chats the user
+    /// asked to be reminded about, and when, is private,
+    /// so this rides the ratchet like every sync frame
+    /// and is only trusted from an own device in our
+    /// signed list: a peer sending this could otherwise
+    /// plant reminder notifications on our devices or
+    /// cancel real ones. Receivers merge per entry
+    /// (last-writer-wins + cancel tombstones), never
+    /// whole-book replace, and never echo. Firing is
+    /// device-local: the entry stays until a read or
+    /// cancel tombstones it.
+    SyncUnreadReminders {
+        /// Serialised reminder book.
+        book_json: String,
+        /// Snapshot time (Unix millis).
+        updated_millis: u64,
+    },
+    /// Own device -> own devices: notification-profile sync
+    /// book snapshot (JSON; see
+    /// `crate::notification_profiles`). OPT-IN on both
+    /// sides: profiles are device-local by default, a
+    /// device only sends after the user turns sync on
+    /// there, and a device that has not turned it on drops
+    /// this frame unstored — a sibling can never silently
+    /// start silencing this device. Profile names and
+    /// allowed-exception chats are private, so this rides
+    /// the ratchet and is only trusted from an own device
+    /// in our signed list: a peer sending this could
+    /// otherwise silence our notifications and calls.
+    /// Receivers merge per profile (last-writer-wins +
+    /// tombstones) and never echo, except the one reply a
+    /// `request_reply` snapshot asks for when a device
+    /// first opts in, so both books converge then.
+    SyncNotificationProfiles {
+        /// Serialised sync book.
+        book_json: String,
+        /// Ask an opted-in receiver to send its merged book
+        /// back once (opt-in enable / convergence).
+        #[serde(default)]
+        request_reply: bool,
     },
 }
 
@@ -439,8 +593,20 @@ impl fmt::Debug for LinkedDeviceFrame {
             Self::SyncSearchHistory { book_json, .. } => ("SyncSearchHistory", book_json.len()),
             Self::SyncCallAnswered { .. } => ("SyncCallAnswered", 0),
             Self::SyncOutgoingCall { record } => ("SyncOutgoingCall", record.display_name.len()),
+            Self::SyncIncomingCall { record } => ("SyncIncomingCall", record.display_name.len()),
+            Self::SyncCallHistoryDelete { .. } => ("SyncCallHistoryDelete", 0),
+            Self::SyncCallHistoryClear { .. } => ("SyncCallHistoryClear", 0),
             Self::SyncDraft { body, .. } => ("SyncDraft", body.len()),
+            Self::SyncStoryDraft { body, .. } => ("SyncStoryDraft", body.len()),
             Self::SyncPrivacySettings { .. } => ("SyncPrivacySettings", 0),
+            Self::SyncChatOrganization { book_json, .. } => {
+                ("SyncChatOrganization", book_json.len())
+            }
+            Self::SyncReadState { book_json, .. } => ("SyncReadState", book_json.len()),
+            Self::SyncNotificationProfiles { book_json, .. } => {
+                ("SyncNotificationProfiles", book_json.len())
+            }
+            Self::SyncUnreadReminders { book_json, .. } => ("SyncUnreadReminders", book_json.len()),
         };
         write!(f, "LinkedDeviceFrame::{name}([{bytes} bytes redacted])")
     }
@@ -452,6 +618,11 @@ impl Drop for LinkedDeviceFrame {
             Self::SyncEdit { new_body, .. } => new_body.zeroize(),
             Self::SyncSearchHistory { book_json, .. } => book_json.zeroize(),
             Self::SyncDraft { body, .. } => body.zeroize(),
+            Self::SyncChatOrganization { book_json, .. } => book_json.zeroize(),
+            Self::SyncReadState { book_json, .. } => book_json.zeroize(),
+            Self::SyncNotificationProfiles { book_json, .. } => book_json.zeroize(),
+            Self::SyncUnreadReminders { book_json, .. } => book_json.zeroize(),
+            Self::SyncStoryDraft { body, .. } => body.zeroize(),
             _ => {}
         }
     }
@@ -844,6 +1015,59 @@ mod tests {
                     ended_millis: 165_000,
                     seen: true,
                 },
+            },
+            LinkedDeviceFrame::SyncIncomingCall {
+                record: CallRecord {
+                    id: uuid::Uuid::from_u128(10),
+                    peer_id: "peer".into(),
+                    display_name: "Peer".into(),
+                    group_id: None,
+                    direction: crate::call_history::HistoryDirection::Incoming,
+                    media: HistoryMedia::Audio,
+                    outcome: crate::call_history::CallOutcome::Missed,
+                    started_millis: 100_000,
+                    connected_millis: None,
+                    ended_millis: 145_000,
+                    seen: false,
+                },
+            },
+            LinkedDeviceFrame::SyncCallHistoryDelete {
+                tombstone: CallHistoryTombstone {
+                    id: uuid::Uuid::from_u128(10),
+                    peer_id: "peer".into(),
+                    group_id: None,
+                    direction: crate::call_history::HistoryDirection::Incoming,
+                    media: HistoryMedia::Audio,
+                    started_millis: 100_000,
+                    ended_millis: 145_000,
+                    deleted_millis: 200_000,
+                },
+            },
+            LinkedDeviceFrame::SyncCallHistoryClear {
+                cleared_millis: 200_000,
+            },
+            LinkedDeviceFrame::SyncStoryDraft {
+                body: "half a story".into(),
+                color_index: 3,
+                media: None,
+                updated_millis: 43,
+            },
+            LinkedDeviceFrame::SyncStoryDraft {
+                body: "caption".into(),
+                color_index: 0,
+                media: Some(StoryDraftMedia {
+                    kind: "video".into(),
+                    mime_type: "video/mp4".into(),
+                    file_name: "video-abc.mp4".into(),
+                    size_bytes: 9_876_543,
+                    width: 0,
+                    height: 0,
+                    preview_b64: "aGVsbG8=".into(),
+                    duration_ms: 0,
+                    trim_start_ms: 0,
+                    trim_end_ms: 0,
+                }),
+                updated_millis: 44,
             },
         ] {
             let custom = frame.to_custom_frame().unwrap();

@@ -254,6 +254,30 @@ pub fn edit_scheduled_text(store: &Store, id: &str, body: &str) -> Result<bool> 
     Ok(true)
 }
 
+/// Replace the caption of a scheduled *media* message in
+/// place, keeping its send time, media, reply reference and
+/// status. An empty caption is valid (caption optional).
+/// Returns `false` when no row has that id.
+///
+/// # Errors
+///
+/// Returns an error when the row is text (use
+/// [`edit_scheduled_text`]) or the store itself fails.
+pub fn edit_scheduled_caption(store: &Store, id: &str, caption: &str) -> Result<bool> {
+    let Some(mut record) = store.get_scheduled_message(id)? else {
+        return Ok(false);
+    };
+    if record.kind == "text" {
+        return Err(MessagingError::Invalid(
+            "only a scheduled media caption can be edited here".to_string(),
+        ));
+    }
+    record.body.zeroize();
+    record.body = caption.to_string();
+    store.put_scheduled_message(&record)?;
+    Ok(true)
+}
+
 /// Send every due scheduled message with the caller-supplied
 /// `send`. Each due row is passed to `send` once; a success
 /// deletes the row, a failure marks it `failed` with the error
@@ -481,6 +505,64 @@ mod tests {
         // Due again, and this time it sends.
         let report = send_due_with(&store, 200, |_| Ok(())).unwrap();
         assert_eq!(report.sent, vec![due.id]);
+        cleanup(&path);
+    }
+
+    #[test]
+    fn scheduled_media_caption_and_reply_round_trip_and_edit() {
+        let (store, path) = temp_store("media-caption");
+        let conv = Uuid::now_v7();
+        put_conversation(&store, conv);
+        store
+            .put_media(&aether_store::records::MediaRecord {
+                id: "media-9".to_string(),
+                kind: "image".to_string(),
+                file_name: Some("a.jpg".to_string()),
+                mime_type: Some("image/jpeg".to_string()),
+                size_bytes: 3,
+                blake3_hex: "abc".to_string(),
+                local_path: Some("/tmp/a.jpg".to_string()),
+            })
+            .unwrap();
+        let quoted = Uuid::now_v7();
+        store
+            .put_message(&aether_store::records::MessageRecord {
+                id: quoted.to_string(),
+                conversation_id: conv.to_string(),
+                sender_id: "alice".to_string(),
+                kind: "text".to_string(),
+                body: "quoted".to_string(),
+                reply_to: None,
+                media_id: None,
+                sent_millis: 1,
+                status: "delivered".to_string(),
+                edited_millis: None,
+                forwarded_from: None,
+                expires_at_millis: None,
+            })
+            .unwrap();
+        let row = schedule_message(
+            &store,
+            conv,
+            "image",
+            "sunset",
+            Some("media-9".into()),
+            Some(quoted),
+            100,
+        )
+        .unwrap();
+        assert_eq!(row.body, "sunset");
+        assert_eq!(row.reply_to.as_deref(), Some(quoted.to_string().as_str()));
+        // Caption edits keep media + reply; empty is valid.
+        assert!(edit_scheduled_caption(&store, &row.id, "").unwrap());
+        let row = store.get_scheduled_message(&row.id).unwrap().unwrap();
+        assert_eq!(row.body, "");
+        assert_eq!(row.media_id.as_deref(), Some("media-9"));
+        assert!(row.reply_to.is_some());
+        assert!(!edit_scheduled_caption(&store, "nope", "x").unwrap());
+        // Text rows refuse the caption path.
+        let text = schedule_message(&store, conv, "text", "hi", None, None, 100).unwrap();
+        assert!(edit_scheduled_caption(&store, &text.id, "x").is_err());
         cleanup(&path);
     }
 

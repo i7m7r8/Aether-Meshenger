@@ -171,6 +171,12 @@ pub enum MailboxPayloadKind {
     /// the storage keeper until ack/statement expiry. See
     /// `crate::key_rotation`.
     KeyRotationGossipFrame,
+    /// Group/channel leave frame, deposited for a member
+    /// or admin who is offline now; fetched + handled on
+    /// their next online through the exact live leave
+    /// gates, kept seeded until ack/expiry. See
+    /// `crate::group_leave`.
+    LeaveFrame,
 }
 
 impl MailboxPayloadKind {
@@ -182,6 +188,7 @@ impl MailboxPayloadKind {
             Self::StoryFrame => 4,
             Self::MediaBytes => 5,
             Self::KeyRotationGossipFrame => 6,
+            Self::LeaveFrame => 7,
         }
     }
     fn from_byte(byte: u8) -> Result<Self> {
@@ -192,6 +199,7 @@ impl MailboxPayloadKind {
             4 => Ok(Self::StoryFrame),
             5 => Ok(Self::MediaBytes),
             6 => Ok(Self::KeyRotationGossipFrame),
+            7 => Ok(Self::LeaveFrame),
             other => Err(invalid(format!("unknown mailbox payload kind {other}"))),
         }
     }

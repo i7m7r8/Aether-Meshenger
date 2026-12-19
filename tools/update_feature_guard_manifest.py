@@ -75,6 +75,7 @@ MARKERS = re.compile(
 ALLOWLIST = {
     "crates/aether-messaging/src/store_forward.rs",
     "crates/aether-messaging/src/mesh_sync.rs",
+    "crates/aether-messaging/src/mesh_vpn.rs",
     "crates/aether-app/src/mailbox_map_app.rs",
     "crates/aether-app/src/story_dht_health_app.rs",
     "crates/aether-app/ui/main.slint",

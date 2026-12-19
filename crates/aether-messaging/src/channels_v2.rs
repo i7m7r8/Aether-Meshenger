@@ -353,16 +353,46 @@ impl ChannelState {
         true
     }
 
-    /// Subscriber leaves on their own (missing today). Caller then
-    /// rotates the group key (existing remove-member path) so the
-    /// leaver cannot read future posts.
+    /// Whether `peer` may leave on their own: any subscriber
+    /// may, except the owner while other subscribers remain
+    /// (transfer ownership first, so the channel is never
+    /// left ownerless). A sole-subscriber owner may leave;
+    /// the channel dissolves with them.
+    #[must_use]
+    pub fn can_leave(&self, peer: &str) -> bool {
+        self.subscribers.contains(peer)
+            && !(peer == self.meta().owner_id && self.subscribers.len() > 1)
+    }
+
+    /// Subscriber leaves on their own. The designated rotator
+    /// (see [`ChannelState::leave_rotator`]) then rotates the
+    /// group key so the leaver cannot read future posts.
     pub fn leave(&mut self, peer: &str) -> bool {
-        if peer == self.meta().owner_id {
-            return false; // owner must transfer ownership or delete
+        if !self.can_leave(peer) {
+            return false;
         }
         self.admins.remove(peer);
         self.pending_join.remove(peer);
+        self.invited.remove(peer);
         self.subscribers.remove(peer)
+    }
+
+    /// Who rotates the group key after `leaver` leaves: the
+    /// owner, or the lexicographically smallest remaining
+    /// admin. Deterministic from the same roster on every
+    /// device, so exactly one admin rotates — two rotations
+    /// at the same epoch would fork the key. `None` when no
+    /// admin remains (sole owner leaving).
+    #[must_use]
+    pub fn leave_rotator(&self, leaver: &str) -> Option<String> {
+        let owner = &self.meta().owner_id;
+        if owner != leaver && self.subscribers.contains(owner) {
+            return Some(owner.clone());
+        }
+        self.admins
+            .iter()
+            .find(|admin| admin.as_str() != leaver && self.subscribers.contains(*admin))
+            .cloned()
     }
 
     /// Revoke all outstanding links (admin only).
@@ -633,6 +663,21 @@ impl ChannelFrame {
             channel_id,
             peer_id,
             join_secret: Some(SecretString::new(secret)),
+            post_id: None,
+            view_count: None,
+            approved: None,
+            created_millis: crate::now_millis(),
+        }
+    }
+
+    /// Build a leave frame (subscriber -> admins).
+    #[must_use]
+    pub fn leave(channel_id: String, peer_id: String) -> Self {
+        Self {
+            action: ChannelAction::Leave,
+            channel_id,
+            peer_id,
+            join_secret: None,
             post_id: None,
             view_count: None,
             approved: None,

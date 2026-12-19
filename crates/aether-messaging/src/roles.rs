@@ -389,6 +389,71 @@ pub fn apply_remove_member(
     Ok(())
 }
 
+/// Whether `peer` may leave `group` on their own: any member
+/// may, except the owner while other members remain — the
+/// owner must transfer ownership first, so the group is never
+/// left ownerless. A sole-member owner may leave (the group
+/// dissolves with them).
+#[must_use]
+pub fn can_leave(group: &impl GroupShape, peer: &str) -> bool {
+    is_member(group, peer) && !(is_owner(group, peer) && group.members().len() > 1)
+}
+
+/// Leave `group`: remove `peer` from members and admins,
+/// enforcing [`can_leave`]. The caller must notify the
+/// remaining members and the designated rotator (see
+/// [`leave_rotator`]) must rotate the group key afterwards,
+/// so the leaver cannot read later messages.
+///
+/// # Errors
+///
+/// Returns an error when `peer` is not a member, or is the
+/// owner with other members remaining.
+pub fn apply_leave(group: &mut impl GroupShapeMut, peer: &str) -> Result<()> {
+    if !is_member(group, peer) {
+        return Err(MessagingError::Invalid(
+            "only a member of the group can leave it".into(),
+        ));
+    }
+    if is_owner(group, peer) && group.members().len() > 1 {
+        return Err(MessagingError::Invalid(
+            "the group owner cannot leave while members remain; transfer ownership first".into(),
+        ));
+    }
+    group.members_mut().retain(|member| member != peer);
+    group.admins_mut().retain(|admin| admin != peer);
+    if group.members().is_empty() {
+        group.set_owner_id(None);
+    }
+    Ok(())
+}
+
+/// Who rotates the group key after `leaver` leaves: the
+/// owner, or — when the owner is the leaver / there is no
+/// tracked owner — the lexicographically smallest remaining
+/// admin. Deterministic on every device from the same
+/// roster, so exactly one member rotates (two rotations at
+/// the same epoch would fork the key). `None` when no
+/// owner/admin remains: nobody may rotate (higher-epoch key
+/// frames are only accepted from owner/admin), so the
+/// leaver is simply excluded from future fan-out until an
+/// admin is appointed.
+#[must_use]
+pub fn leave_rotator(group: &impl GroupShape, leaver: &str) -> Option<String> {
+    if let Some(owner) = effective_owner(group)
+        && owner != leaver
+        && is_member(group, owner)
+    {
+        return Some(owner.to_string());
+    }
+    group
+        .admins()
+        .iter()
+        .filter(|admin| admin.as_str() != leaver && is_member(group, admin))
+        .min()
+        .cloned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -605,5 +670,44 @@ mod tests {
         assert_eq!(r.owner_id.as_deref(), Some("member"));
         assert!(apply_remove_member(&mut r, "member", "owner").is_ok());
         assert!(!r.members.contains(&"owner".to_string()));
+    }
+
+    #[test]
+    fn leave_rules_owner_guard_and_rotator() {
+        let mut g = group();
+        assert!(can_leave(&g, "member"));
+        assert!(can_leave(&g, "admin"));
+        assert!(
+            !can_leave(&g, "owner"),
+            "owner blocked while members remain"
+        );
+        assert!(!can_leave(&g, "outsider"));
+        assert!(apply_leave(&mut g, "owner").is_err());
+        assert!(apply_leave(&mut g, "outsider").is_err());
+        // Rotator: owner normally, smallest admin when owner leaves.
+        assert_eq!(leave_rotator(&g, "member").as_deref(), Some("owner"));
+        assert_eq!(leave_rotator(&g, "admin").as_deref(), Some("owner"));
+        apply_leave(&mut g, "admin").unwrap();
+        assert!(!is_member(&g, "admin"));
+        assert!(g.admins.is_empty(), "leaving admin loses admin role");
+        apply_leave(&mut g, "member").unwrap();
+        // Sole owner may leave; group dissolves.
+        assert!(can_leave(&g, "owner"));
+        assert_eq!(leave_rotator(&g, "owner"), None);
+        apply_leave(&mut g, "owner").unwrap();
+        assert!(g.members.is_empty() && g.owner_id.is_none());
+    }
+
+    #[test]
+    fn leave_rotator_falls_back_to_smallest_admin() {
+        let mut g = group();
+        g.owner_id = None;
+        g.admins = vec!["zeta".to_string(), "admin".to_string()];
+        g.members.push("zeta".to_string());
+        // Effective owner is first admin; when they leave the
+        // smallest remaining admin rotates.
+        assert_eq!(leave_rotator(&g, "zeta").as_deref(), Some("admin"));
+        g.admins.clear();
+        assert_eq!(leave_rotator(&g, "member"), None);
     }
 }

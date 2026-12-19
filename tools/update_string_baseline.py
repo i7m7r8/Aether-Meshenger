@@ -30,6 +30,13 @@ mechanical part while refusing to bless a removal:
     - placeholder counts ({, }, %) differing EN vs BN;
     - an S.<key> used in another ui/*.slint file but not
       defined in strings.slint (half-done rename);
+    - a declared key used in no other ui/*.slint file and
+      not listed in string-unused-justified.txt (wire it
+      into the UI, or justify it there deliberately — Rust-
+      generated status text localised via tr()/localise_ui
+      is the usual legitimate case); a stale justification
+      (key now used, or no longer declared) also blocks,
+      so the table cannot rot;
     - zero keys (tombstone shape).
 
   EXPLICIT OVERRIDE (legitimate retirement only)
@@ -95,6 +102,12 @@ BENGALI_RE = re.compile(r"[\u0980-\u09ff]")
 USED_RE = re.compile(r"S\.([a-z][a-z0-9-]*)")
 # Frame properties, not string rows.
 USED_OK = {"lang", "bn"}
+# Declared keys deliberately not referenced as S.<key> in
+# ui/*.slint are listed, with reasons, in
+# tools/string-unused-justified.txt (audited 2026-12-19:
+# 30 unused found, 11 wired, 19 justified). See
+# docs/audit/unused-strings.md.
+JUSTIFIED_REL = "tools/string-unused-justified.txt"
 
 
 def parse_strings(text):
@@ -180,13 +193,58 @@ def quality_blocks(rows):
     return blocked
 
 
-def plan(rows, baseline_keys, used_keys, allow_remove):
+def parse_justified(text):
+    """Return {key: reason}; raise ValueError."""
+    justified = {}
+    for lineno, line in enumerate(text.splitlines(), 1):
+        if not line or line.startswith("#"):
+            continue
+        key, sep, reason = line.partition("\t")
+        if not sep or not KEY_RE.match(key) \
+                or not reason.strip():
+            raise ValueError(
+                f"justified line {lineno}: expected "
+                f"key<TAB>reason, got {line!r}")
+        if key in justified:
+            raise ValueError(
+                f"justified line {lineno}: duplicate {key}")
+        justified[key] = reason.strip()
+    return justified
+
+
+def plan(rows, baseline_keys, used_keys, allow_remove,
+         check_unused=False, justified=None):
+    justified = justified or {}
     """Classify. Returns (actions, blocked)."""
     actions = []
     blocked = quality_blocks(rows)
     local_keys = [key for key, _, _ in rows]
     local_set = set(local_keys)
     baseline_set = set(baseline_keys)
+    if check_unused:
+        for key in sorted(local_set - used_keys
+                          - set(justified)):
+            blocked.append({
+                "id": key,
+                "why": "declared but used in no ui/*.slint "
+                       "file; wire it into the UI or add a "
+                       "justified row in "
+                       "string-unused-justified.txt",
+            })
+        for key in sorted(set(justified) & used_keys):
+            blocked.append({
+                "id": key,
+                "why": "stale justified row: key "
+                       "is now used in ui/*.slint; remove "
+                       "the justification",
+            })
+        for key in sorted(set(justified) - local_set):
+            blocked.append({
+                "id": key,
+                "why": "stale justified row: key "
+                       "no longer declared; remove the "
+                       "justification",
+            })
     for key in sorted(used_keys - local_set - USED_OK):
         blocked.append({"id": key, "why": "S." + key +
                         " used in ui/*.slint but not "
@@ -272,11 +330,13 @@ def main(argv=None):
             encoding="utf-8")
         rows = parse_strings(source)
         used_keys = set()
+        ui_files_present = False
         ui_dir = root / UI_DIR_REL
         if ui_dir.is_dir():
             for path in sorted(ui_dir.glob("*.slint")):
                 if path.name == "strings.slint":
                     continue
+                ui_files_present = True
                 used_keys |= set(USED_RE.findall(
                     path.read_text(encoding="utf-8")))
     except (OSError, UnicodeDecodeError, ValueError) as exc:
@@ -285,8 +345,19 @@ def main(argv=None):
         return 2
     digest = hashlib.sha256(original).hexdigest()
 
+    justified_path = root / JUSTIFIED_REL
+    try:
+        justified = parse_justified(
+            justified_path.read_text(encoding="utf-8")) \
+            if justified_path.is_file() else {}
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        print(f"string baseline error: {exc}",
+              file=sys.stderr)
+        return 2
     actions, blocked = plan(rows, baseline_keys, used_keys,
-                            set(args.allow_remove))
+                            set(args.allow_remove),
+                            check_unused=ui_files_present,
+                            justified=justified)
 
     def report(written):
         if args.json:

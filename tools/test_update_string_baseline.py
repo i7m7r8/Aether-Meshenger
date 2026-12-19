@@ -99,7 +99,8 @@ class TestSafeUpdates(Fixture):
         self.source(GOOD)
         self.baseline(["chats", "settings"])
         self.write("crates/aether-app/ui/app.slint",
-                   "text: S.chats; lang: S.lang;\n")
+                   "text: S.chats; other: S.settings; "
+                   "lang: S.lang;\n")
         self.assertEqual(self.run_tool("--check").returncode, 0)
 
 
@@ -146,6 +147,32 @@ class TestBlocked(Fixture):
         self.source([("count", "{}টি", "items")])
         self.baseline(["count"])
         self.check_blocked("placeholder")
+
+    def test_unused_unjustified_blocked(self):
+        self.source(GOOD)
+        self.baseline(["chats", "settings"])
+        self.write("crates/aether-app/ui/app.slint",
+                   "text: S.chats;\n")
+        self.check_blocked("BLOCKED settings")
+
+    def test_unused_justified_ok(self):
+        self.source(GOOD + [("stories", "স্টোরি", "Stories")])
+        self.baseline(["chats", "settings", "stories"])
+        self.write("tools/string-unused-justified.txt",
+                   "stories\theading-less row by design\n")
+        self.write("crates/aether-app/ui/app.slint",
+                   "text: S.chats; other: S.settings;\n")
+        self.assertEqual(self.run_tool("--check").returncode, 0)
+
+    def test_stale_justification_blocked(self):
+        self.source(GOOD + [("stories", "স্টোরি", "Stories")])
+        self.baseline(["chats", "settings", "stories"])
+        self.write("tools/string-unused-justified.txt",
+                   "stories\theading-less row by design\n")
+        self.write("crates/aether-app/ui/app.slint",
+                   "text: S.chats; other: S.settings; "
+                   "row: S.stories;\n")
+        self.check_blocked("stale justified row")
 
     def test_used_undefined_blocked(self):
         self.source(GOOD)

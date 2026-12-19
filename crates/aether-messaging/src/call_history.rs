@@ -28,6 +28,16 @@
 //!   device that dialled.
 //! - A call that could not even be set up (no address, no
 //!   permission, media setup failure) is `Failed`.
+//!
+//! The whole book is identity-level, not per-device: a
+//! finished incoming call syncs to our own linked devices
+//! ([`CallHistoryBook::apply_synced_incoming`]) so a device
+//! that never rang (offline, powered off) still shows the
+//! missed / declined / completed row, and deleting a row
+//! or clearing history propagates as a tombstone / clear
+//! watermark ([`CallHistoryBook::apply_synced_delete`],
+//! [`CallHistoryBook::apply_synced_clear`]) so a deleted
+//! row cannot resurrect from a sibling's backlog resend.
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -203,6 +213,236 @@ impl CallRecord {
     }
 }
 
+/// Normalise text for call-history search: Unicode
+/// lowercase, Bengali digits folded to ASCII (so `২০২৬`
+/// finds a 2026 date and vice versa), and runs of
+/// punctuation/whitespace collapsed to single spaces.
+/// Bengali combining marks are alphanumeric-adjacent in
+/// Unicode and must survive, so only characters that are
+/// neither alphanumeric nor combining marks become spaces.
+fn normalise_call_search(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last_was_space = true;
+    for ch in text.chars() {
+        let ch = match ch {
+            '০'..='৯' => char::from_digit(ch as u32 - '০' as u32, 10).unwrap_or(ch),
+            _ => ch,
+        };
+        for lowered in ch.to_lowercase() {
+            if lowered.is_alphanumeric()
+                || ('\u{0900}'..='\u{097f}').contains(&lowered)
+                || ('\u{0980}'..='\u{09ff}').contains(&lowered)
+            {
+                out.push(lowered);
+                last_was_space = false;
+            } else if !last_was_space {
+                out.push(' ');
+                last_was_space = true;
+            }
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Whether `record` matches a free-text call-history
+/// search. `resolved_name` is the name the UI currently
+/// shows (current contact/group name); the snapshot name
+/// stored on the record is searched too, so a renamed
+/// contact is findable by either name. Every
+/// whitespace-separated query token must appear
+/// (substring, after normalisation) in the combined
+/// searchable text: names, peer/group/call ids,
+/// direction/media/outcome words in English and Bengali,
+/// group marker, and the UTC start date (`2026-12-19`)
+/// and time (`14:32`). An empty query matches everything.
+#[must_use]
+pub fn record_matches_call_search(record: &CallRecord, resolved_name: &str, query: &str) -> bool {
+    let query = normalise_call_search(query);
+    if query.is_empty() {
+        return true;
+    }
+    let direction = match record.direction {
+        HistoryDirection::Incoming => "incoming ইনকামিং আসা",
+        HistoryDirection::Outgoing => "outgoing আউটগোয়িং যাওয়া",
+    };
+    let media = match record.media {
+        HistoryMedia::Audio => "audio অডিও voice ভয়েস",
+        HistoryMedia::Video => "video ভিডিও",
+    };
+    let outcome = match record.outcome {
+        CallOutcome::Completed => "completed complete connected সম্পন্ন সংযুক্ত",
+        CallOutcome::Missed => "missed মিসড",
+        CallOutcome::Declined => "declined rejected প্রত্যাখ্যাত",
+        CallOutcome::AnsweredElsewhere => "answered elsewhere another device অন্য ডিভাইসে ধরা",
+        CallOutcome::NoAnswer => "no answer unanswered উত্তর নেই",
+        CallOutcome::Failed => "failed failure ব্যর্থ",
+    };
+    let group = if record.is_group() {
+        "group গ্রুপ"
+    } else {
+        ""
+    };
+    let started = utc_iso_millis(record.started_millis);
+    let haystack = normalise_call_search(&format!(
+        "{resolved_name} {} {} {} {} {direction} {media} {outcome} {group} {started}",
+        record.display_name,
+        record.peer_id,
+        record
+            .group_id
+            .map_or_else(String::new, |id| id.to_string()),
+        record.id,
+    ));
+    query
+        .split_whitespace()
+        .all(|token| haystack.contains(token))
+}
+
+/// UTC ISO-8601 timestamp for Unix millis
+/// (`2026-12-19T08:32:05.123Z`). Civil-date conversion
+/// is Howard Hinnant's algorithm; no date crate needed
+/// for one export format. Years outside 0000..=9999 are
+/// still printed in full rather than truncated.
+#[must_use]
+pub fn utc_iso_millis(millis: u64) -> String {
+    let secs = millis / 1000;
+    let days = i64::try_from(secs / 86_400).unwrap_or(i64::MAX);
+    let day_secs = secs % 86_400;
+    let (hour, minute, second) = (day_secs / 3600, (day_secs % 3600) / 60, day_secs % 60);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    format!(
+        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{:03}Z",
+        millis % 1000
+    )
+}
+
+/// One row of a call-history CSV export: the record plus
+/// the display name resolved at export time (current
+/// contact/group name, falling back to the snapshot).
+#[derive(Clone, Copy, Debug)]
+pub struct CallHistoryExportRow<'a> {
+    /// The finished call.
+    pub record: &'a CallRecord,
+    /// Name to write in the `display_name` column.
+    pub display_name: &'a str,
+}
+
+/// What a CSV export wrote, for an honest status line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CallHistoryExportStats {
+    /// Data rows written (header excluded).
+    pub rows: usize,
+    /// Total bytes written, BOM and header included.
+    pub bytes: u64,
+}
+
+fn csv_field(out: &mut String, value: &str) {
+    // Spreadsheet formula injection: a contact named
+    // `=cmd|...` must open as text, not a formula. A
+    // leading apostrophe is the standard neutraliser;
+    // leading whitespace/control before the sigil counts
+    // too because some parsers trim first.
+    let trimmed = value.trim_start_matches([' ', '\t', '\r', '\n']);
+    let formula_like = trimmed.starts_with(['=', '+', '-', '@', '|', '%']);
+    let needs_quotes = value.contains([',', '"', '\n', '\r']);
+    if needs_quotes {
+        out.push('"');
+    }
+    if formula_like {
+        out.push('\'');
+    }
+    for ch in value.chars() {
+        if ch == '"' {
+            out.push('"');
+        }
+        out.push(ch);
+    }
+    if needs_quotes {
+        out.push('"');
+    }
+}
+
+/// Stream call history as RFC 4180 CSV (UTF-8 with BOM,
+/// so spreadsheet apps render Bengali names instead of
+/// mojibake). Columns: start/end/connect UTC ISO times,
+/// connected duration seconds, direction, media,
+/// outcome, display name, peer id, group id, call id,
+/// seen. The file is plaintext by design — it is the
+/// user's own explicit export — and the app says so
+/// before/after writing it. Rows are written in the
+/// order given (the book is newest first); an empty
+/// iterator writes just the header.
+pub fn write_call_history_csv<'a, W: std::io::Write>(
+    rows: impl IntoIterator<Item = CallHistoryExportRow<'a>>,
+    writer: &mut W,
+) -> std::io::Result<CallHistoryExportStats> {
+    let mut stats = CallHistoryExportStats::default();
+    let mut line = String::from(
+        "\u{feff}started_utc,ended_utc,connected_utc,duration_seconds,\
+         direction,media,outcome,display_name,peer_id,group_id,call_id,seen\r\n",
+    );
+    writer.write_all(line.as_bytes())?;
+    stats.bytes += line.len() as u64;
+    for row in rows {
+        let record = row.record;
+        line.clear();
+        let direction = match record.direction {
+            HistoryDirection::Incoming => "incoming",
+            HistoryDirection::Outgoing => "outgoing",
+        };
+        let media = match record.media {
+            HistoryMedia::Audio => "audio",
+            HistoryMedia::Video => "video",
+        };
+        let outcome = match record.outcome {
+            CallOutcome::Completed => "completed",
+            CallOutcome::Missed => "missed",
+            CallOutcome::Declined => "declined",
+            CallOutcome::AnsweredElsewhere => "answered_elsewhere",
+            CallOutcome::NoAnswer => "no_answer",
+            CallOutcome::Failed => "failed",
+        };
+        let fields: [String; 12] = [
+            utc_iso_millis(record.started_millis),
+            utc_iso_millis(record.ended_millis),
+            record
+                .connected_millis
+                .map_or_else(String::new, utc_iso_millis),
+            record.duration_secs().to_string(),
+            direction.to_string(),
+            media.to_string(),
+            outcome.to_string(),
+            row.display_name.to_string(),
+            record.peer_id.clone(),
+            record
+                .group_id
+                .map_or_else(String::new, |id| id.to_string()),
+            record.id.to_string(),
+            record.seen.to_string(),
+        ];
+        for (index, field) in fields.iter().enumerate() {
+            if index > 0 {
+                line.push(',');
+            }
+            csv_field(&mut line, field);
+        }
+        line.push_str("\r\n");
+        writer.write_all(line.as_bytes())?;
+        stats.bytes += line.len() as u64;
+        stats.rows += 1;
+    }
+    writer.flush()?;
+    Ok(stats)
+}
+
 /// How far apart two devices' ring-start clocks may be
 /// for an answered-elsewhere fact to match a 1:1 row
 /// minted under a per-device history id. Ring timeout is
@@ -210,6 +450,24 @@ impl CallRecord {
 /// skew without swallowing a genuine redial minutes
 /// later.
 pub const ANSWERED_ELSEWHERE_MATCH_WINDOW_MILLIS: u64 = 120_000;
+
+/// How far apart the ring intervals of two devices'
+/// copies of one 1:1 incoming call may sit and still be
+/// the same call. Copies of one call ring at overlapping
+/// times (fork delivery delay and clock skew are
+/// seconds); a genuine redial starts after the previous
+/// call ended. Without this, syncing a redial placed a
+/// minute after a decline would merge it into the
+/// declined row on siblings and lose a call from
+/// history.
+pub const CALL_HISTORY_MATCH_GAP_MILLIS: u64 = 10_000;
+
+/// Whether two call intervals overlap or nearly touch
+/// (see [`CALL_HISTORY_MATCH_GAP_MILLIS`]).
+fn intervals_near(a_started: u64, a_ended: u64, b_started: u64, b_ended: u64) -> bool {
+    a_started <= b_ended.saturating_add(CALL_HISTORY_MATCH_GAP_MILLIS)
+        && b_started <= a_ended.saturating_add(CALL_HISTORY_MATCH_GAP_MILLIS)
+}
 
 /// The own-device fact: a sibling linked device answered
 /// this incoming call at `answered_millis`.
@@ -232,6 +490,106 @@ pub struct AnsweredElsewhereEvent {
     pub answered_millis: u64,
 }
 
+/// A deleted call-history row, kept so the deletion
+/// propagates to own linked devices and a later backlog
+/// resend (link approval, re-delivered sync frame) cannot
+/// resurrect the row. Carries the row's matching facts,
+/// not only its id: a 1:1 incoming call is minted under a
+/// per-device history id on every device that rang, so a
+/// sibling's copy of the same call has a different id and
+/// is matched by peer + media + start window (the same
+/// rule as answered-elsewhere). Outgoing and group rows
+/// share their id across devices and match exactly only —
+/// a fuzzy outgoing delete could otherwise erase a
+/// distinct call another device dialled to the same peer
+/// at nearly the same time.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CallHistoryTombstone {
+    /// History id of the deleted row on the deleting
+    /// device (shared id for outgoing / group calls).
+    pub id: Uuid,
+    /// Peer id of the deleted row (empty only for a
+    /// hosted group call).
+    #[serde(default)]
+    pub peer_id: String,
+    /// Group conversation id for a group call.
+    #[serde(default)]
+    pub group_id: Option<Uuid>,
+    /// Outgoing or incoming.
+    pub direction: HistoryDirection,
+    /// Audio or video.
+    pub media: HistoryMedia,
+    /// Unix millis when the deleted call started.
+    pub started_millis: u64,
+    /// Unix millis when the deleted call ended.
+    pub ended_millis: u64,
+    /// Unix millis when the user deleted the row.
+    pub deleted_millis: u64,
+}
+
+impl CallHistoryTombstone {
+    /// Tombstone for one row being deleted at
+    /// `deleted_millis`.
+    #[must_use]
+    pub fn of(record: &CallRecord, deleted_millis: u64) -> Self {
+        Self {
+            id: record.id,
+            peer_id: record.peer_id.clone(),
+            group_id: record.group_id,
+            direction: record.direction,
+            media: record.media,
+            started_millis: record.started_millis,
+            ended_millis: record.ended_millis,
+            deleted_millis,
+        }
+    }
+
+    /// Whether this tombstone names `record`: exact id
+    /// with agreeing identity facts, or — 1:1 incoming
+    /// only, whose ids are per-device — same caller, same
+    /// media, ring starts inside the match window.
+    #[must_use]
+    pub fn matches(&self, record: &CallRecord) -> bool {
+        if self.id == record.id {
+            return self.direction == record.direction
+                && self.peer_id == record.peer_id
+                && self.group_id == record.group_id
+                && self.media == record.media;
+        }
+        self.direction == HistoryDirection::Incoming
+            && record.direction == HistoryDirection::Incoming
+            && self.group_id.is_none()
+            && record.group_id.is_none()
+            && self.peer_id == record.peer_id
+            && self.media == record.media
+            && self.started_millis.abs_diff(record.started_millis)
+                <= ANSWERED_ELSEWHERE_MATCH_WINDOW_MILLIS
+            && intervals_near(
+                self.started_millis,
+                self.ended_millis,
+                record.started_millis,
+                record.ended_millis,
+            )
+    }
+}
+
+/// How authoritative an incoming outcome is when two own
+/// devices recorded the same call differently: the device
+/// that actually talked wins over the one that only knows
+/// a sibling answered, which wins over our own decline,
+/// which wins over a ring nobody touched, which wins over
+/// a setup failure on one device while another rang.
+fn incoming_outcome_rank(outcome: CallOutcome) -> u8 {
+    match outcome {
+        CallOutcome::Completed => 5,
+        CallOutcome::AnsweredElsewhere => 4,
+        CallOutcome::Declined => 3,
+        CallOutcome::Missed => 2,
+        CallOutcome::Failed => 1,
+        CallOutcome::NoAnswer => 0,
+    }
+}
+
 /// Upgrade one row to answered-elsewhere when its outcome
 /// allows it; completed / failed / outgoing rows and an
 /// already-elsewhere row never change.
@@ -247,11 +605,26 @@ fn upgrade_answered_elsewhere(record: &mut CallRecord, answered_millis: u64) -> 
     true
 }
 
-/// The call-history book: newest first, capped, deduped by
-/// call id.
+/// The call-history book: newest first, deduped by call
+/// id, plus the deletion state (row tombstones and the
+/// clear watermark) that keeps deleted history deleted
+/// across own linked devices. Tombstones are kept like
+/// records are — no fixed limit; dropping one would let
+/// a sibling's backlog resurrect that row.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CallHistoryBook {
     records: Vec<CallRecord>,
+    /// Deleted rows, for delete propagation and
+    /// anti-resurrection. Absent in books persisted
+    /// before delete sync existed.
+    #[serde(default)]
+    deleted: Vec<CallHistoryTombstone>,
+    /// Clear watermark: every call that ended at or
+    /// before this instant was cleared by the user on
+    /// some own device and must never re-enter the book.
+    /// Absent (0) in older books.
+    #[serde(default)]
+    cleared_before_millis: u64,
 }
 
 impl CallHistoryBook {
@@ -261,11 +634,42 @@ impl CallHistoryBook {
         Self::default()
     }
 
+    /// Whether `record` is deleted history: a tombstone
+    /// names it, or it ended at or before the clear
+    /// watermark. Deleted rows never re-enter the book —
+    /// not from a replayed invite, not from a sibling's
+    /// backlog, not from a re-delivered sync frame.
+    #[must_use]
+    pub fn is_deleted(&self, record: &CallRecord) -> bool {
+        (self.cleared_before_millis > 0 && record.ended_millis <= self.cleared_before_millis)
+            || self.deleted.iter().any(|stone| stone.matches(record))
+    }
+
+    /// Deleted-row tombstones, for the link-approval
+    /// backlog (sent before the records, so a fresh
+    /// device learns what must stay deleted first).
+    #[must_use]
+    pub fn tombstones(&self) -> &[CallHistoryTombstone] {
+        &self.deleted
+    }
+
+    /// Clear watermark (0 = never cleared), for the
+    /// link-approval backlog.
+    #[must_use]
+    pub fn cleared_before_millis(&self) -> u64 {
+        self.cleared_before_millis
+    }
+
     /// Record one finished call. Same id replaces the old
     /// record (racing exit paths finish a call once in the
     /// log, however many of them fire). Keeps newest first
-    /// and enforces [`MAX_CALL_HISTORY_RECORDS`].
+    /// and enforces [`MAX_CALL_HISTORY_RECORDS`]. A record
+    /// the user already deleted (tombstone / clear
+    /// watermark) is refused, never resurrected.
     pub fn record(&mut self, record: CallRecord) {
+        if self.is_deleted(&record) {
+            return;
+        }
         self.records.retain(|existing| existing.id != record.id);
         self.records.push(record);
         self.records
@@ -366,6 +770,27 @@ impl CallHistoryBook {
         if already {
             return false;
         }
+        // Deleted history stays deleted: a re-delivered
+        // answered-elsewhere fact must not resurrect a row
+        // the user removed (or cleared) here. (A row still
+        // present above upgrades normally — presence means
+        // it was not the deleted one.)
+        let probe = CallRecord {
+            id: event.call_id,
+            peer_id: event.peer_id.clone(),
+            display_name: String::new(),
+            group_id: event.group_id,
+            direction: HistoryDirection::Incoming,
+            media: event.media,
+            outcome: CallOutcome::AnsweredElsewhere,
+            started_millis: event.started_millis,
+            connected_millis: None,
+            ended_millis: event.answered_millis.max(event.started_millis),
+            seen: true,
+        };
+        if self.is_deleted(&probe) {
+            return false;
+        }
         self.record(CallRecord {
             id: event.call_id,
             peer_id: event.peer_id.clone(),
@@ -422,26 +847,222 @@ impl CallHistoryBook {
                 }
                 None => true,
             };
-        if !plausible {
+        if !plausible || self.is_deleted(record) {
             return false;
         }
         let mut synced = record.clone();
         synced.seen = true;
-        if let Some(existing) = self.records.iter().find(|r| r.id == synced.id) {
-            if existing.direction != HistoryDirection::Outgoing
+        if let Some(existing) = self.records.iter().find(|r| r.id == synced.id)
+            && (existing.direction != HistoryDirection::Outgoing
                 || existing.peer_id != synced.peer_id
                 || existing.group_id != synced.group_id
                 || synced.ended_millis < existing.ended_millis
                 || (synced.ended_millis == existing.ended_millis
                     && existing.outcome == CallOutcome::Completed
                     && synced.outcome != CallOutcome::Completed)
-                || *existing == synced
-            {
-                return false;
-            }
+                || *existing == synced)
+        {
+            return false;
         }
         self.record(synced);
         true
+    }
+
+    /// Apply an own-device synced incoming-call record:
+    /// a sibling linked device rang (or was busy) and the
+    /// call finished there, so this device — which may
+    /// never have rung — shows the same row. Also resent
+    /// as a backlog at link approval, and re-sent with
+    /// `seen = true` when the user looks at the missed
+    /// call on a sibling, so the badge agrees everywhere.
+    ///
+    /// Matching: exact call id (group calls share it), or
+    /// for 1:1 calls — whose history id is minted per
+    /// device — same caller + media with ring starts
+    /// inside [`ANSWERED_ELSEWHERE_MATCH_WINDOW_MILLIS`],
+    /// closest start first. When both devices recorded
+    /// the same call differently the more authoritative
+    /// outcome wins (completed > answered-elsewhere >
+    /// declined > missed > failed: we declined on the
+    /// phone while the tablet's ring was cancelled as
+    /// missed — the identity-level truth is declined),
+    /// ties keep the later end, and `seen` only ever
+    /// merges towards seen. The local row id and ring
+    /// start survive a merge.
+    ///
+    /// Refused, never rewritten: anything not incoming;
+    /// `NoAnswer` (an outgoing outcome); impossible times
+    /// (ended before started, connected outside the call
+    /// or on an unconnected outcome); no caller id (an
+    /// incoming group call still names its host); a row
+    /// the user deleted here (tombstone / clear
+    /// watermark); an exact id naming a different
+    /// caller/group/media. Returns whether the book
+    /// changed.
+    pub fn apply_synced_incoming(&mut self, record: &CallRecord) -> bool {
+        let plausible = record.direction == HistoryDirection::Incoming
+            && record.outcome != CallOutcome::NoAnswer
+            && !record.peer_id.is_empty()
+            && record.started_millis > 0
+            && record.ended_millis >= record.started_millis
+            && match record.connected_millis {
+                Some(connected) => {
+                    record.outcome == CallOutcome::Completed
+                        && connected >= record.started_millis
+                        && connected <= record.ended_millis
+                }
+                None => true,
+            };
+        if !plausible || self.is_deleted(record) {
+            return false;
+        }
+        let mut synced = record.clone();
+        // Only a missed row can be unseen; anything else
+        // lands seen whatever the sender put in the flag.
+        synced.seen = synced.seen || synced.outcome != CallOutcome::Missed;
+        let existing_id = if let Some(existing) = self.records.iter().find(|r| r.id == synced.id) {
+            if existing.direction != HistoryDirection::Incoming
+                || existing.peer_id != synced.peer_id
+                || existing.group_id != synced.group_id
+                || existing.media != synced.media
+            {
+                return false;
+            }
+            Some(existing.id)
+        } else if synced.group_id.is_none() {
+            self.records
+                .iter()
+                .filter(|r| {
+                    r.direction == HistoryDirection::Incoming
+                        && r.group_id.is_none()
+                        && r.peer_id == synced.peer_id
+                        && r.media == synced.media
+                        && r.started_millis.abs_diff(synced.started_millis)
+                            <= ANSWERED_ELSEWHERE_MATCH_WINDOW_MILLIS
+                        && intervals_near(
+                            r.started_millis,
+                            r.ended_millis,
+                            synced.started_millis,
+                            synced.ended_millis,
+                        )
+                })
+                .min_by_key(|r| r.started_millis.abs_diff(synced.started_millis))
+                .map(|r| r.id)
+        } else {
+            None
+        };
+        let Some(existing_id) = existing_id else {
+            self.record(synced);
+            return true;
+        };
+        let Some(existing) = self.records.iter().find(|r| r.id == existing_id).cloned() else {
+            return false;
+        };
+        let synced_wins = incoming_outcome_rank(synced.outcome)
+            > incoming_outcome_rank(existing.outcome)
+            || (synced.outcome == existing.outcome && synced.ended_millis > existing.ended_millis);
+        let mut merged = existing.clone();
+        if synced_wins {
+            merged.outcome = synced.outcome;
+            merged.connected_millis = synced.connected_millis;
+            merged.ended_millis = synced.ended_millis;
+        } else if merged.outcome == CallOutcome::Completed
+            && synced.outcome == CallOutcome::Completed
+        {
+            // Both devices talked (answered race): keep the
+            // earliest connect and latest end either saw.
+            merged.connected_millis = match (merged.connected_millis, synced.connected_millis) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            merged.ended_millis = merged.ended_millis.max(synced.ended_millis);
+        }
+        merged.seen = existing.seen || synced.seen || merged.outcome != CallOutcome::Missed;
+        if merged.display_name.trim().is_empty() {
+            merged.display_name = synced.display_name;
+        }
+        if merged == existing {
+            return false;
+        }
+        self.record(merged);
+        true
+    }
+
+    /// Apply an own-device call-history deletion: the
+    /// user deleted this row on a sibling. The tombstone
+    /// is stored even when no row matches here (this
+    /// device may receive the row later from a backlog —
+    /// it must land already deleted), and the matching
+    /// row — exact id, or the per-device-id 1:1 incoming
+    /// copy — is removed. An exact id naming a different
+    /// call is refused whole, never stored. Returns
+    /// whether a row was removed.
+    pub fn apply_synced_delete(&mut self, tombstone: &CallHistoryTombstone) -> bool {
+        let plausible = tombstone.started_millis > 0
+            && tombstone.ended_millis >= tombstone.started_millis
+            && tombstone.deleted_millis > 0
+            && (tombstone.group_id.is_some() || !tombstone.peer_id.is_empty());
+        if !plausible {
+            return false;
+        }
+        if let Some(existing) = self.records.iter().find(|r| r.id == tombstone.id)
+            && !tombstone.matches(existing)
+        {
+            return false;
+        }
+        if !self.deleted.iter().any(|stone| stone.id == tombstone.id) {
+            self.deleted.push(tombstone.clone());
+        }
+        let before = self.records.len();
+        // Exact id first; the fuzzy 1:1 match only when
+        // the exact row is not here, so one deletion can
+        // never erase two distinct rows.
+        if self.records.iter().any(|r| r.id == tombstone.id) {
+            self.records.retain(|r| r.id != tombstone.id);
+        } else if let Some(victim) = self
+            .records
+            .iter()
+            .filter(|r| tombstone.matches(r))
+            .min_by_key(|r| r.started_millis.abs_diff(tombstone.started_millis))
+            .map(|r| r.id)
+        {
+            self.records.retain(|r| r.id != victim);
+        }
+        self.records.len() != before
+    }
+
+    /// Apply an own-device clear-history: the user
+    /// cleared call history on a sibling at
+    /// `cleared_millis`. Every row that had already ended
+    /// by then goes, each leaving a tombstone (so a
+    /// future-dated copy in a sibling backlog still
+    /// cannot resurrect it), and the watermark rises so
+    /// nothing that old ever re-enters. A call still in
+    /// progress at clear time on this device ends after
+    /// the watermark and survives — it was not history
+    /// yet when the user cleared. `now_millis` clamps a
+    /// sibling's fast clock: without it, a clear stamped
+    /// an hour in the future would block this device's
+    /// new history for an hour. Returns whether anything
+    /// changed.
+    pub fn apply_synced_clear(&mut self, cleared_millis: u64, now_millis: u64) -> bool {
+        let cleared = cleared_millis.min(now_millis);
+        if cleared == 0 {
+            return false;
+        }
+        let mut changed = cleared > self.cleared_before_millis;
+        self.cleared_before_millis = self.cleared_before_millis.max(cleared);
+        let (gone, kept): (Vec<CallRecord>, Vec<CallRecord>) = std::mem::take(&mut self.records)
+            .into_iter()
+            .partition(|r| r.ended_millis <= cleared);
+        self.records = kept;
+        for record in &gone {
+            changed = true;
+            if !self.deleted.iter().any(|stone| stone.id == record.id) {
+                self.deleted.push(CallHistoryTombstone::of(record, cleared));
+            }
+        }
+        changed
     }
 
     /// Mark every record seen (the user opened the Calls
@@ -457,18 +1078,35 @@ impl CallHistoryBook {
         changed
     }
 
-    /// Delete one record by id. Returns whether it existed.
-    pub fn remove(&mut self, id: Uuid) -> bool {
-        let before = self.records.len();
-        self.records.retain(|record| record.id != id);
-        self.records.len() != before
+    /// Delete one record by id at `deleted_millis`,
+    /// leaving a tombstone so the deletion propagates to
+    /// own linked devices and the row cannot resurrect
+    /// from a backlog. Returns the tombstone to sync, or
+    /// `None` when no such row exists.
+    pub fn remove(&mut self, id: Uuid, deleted_millis: u64) -> Option<CallHistoryTombstone> {
+        let record = self.records.iter().find(|r| r.id == id)?.clone();
+        self.records.retain(|r| r.id != id);
+        let tombstone = CallHistoryTombstone::of(&record, deleted_millis);
+        if !self.deleted.iter().any(|stone| stone.id == id) {
+            self.deleted.push(tombstone.clone());
+        }
+        Some(tombstone)
     }
 
     /// Clear the whole history (Signal's "Clear call
-    /// history"). Returns how many records went.
-    pub fn clear(&mut self) -> usize {
+    /// history") at `cleared_millis`: every row goes,
+    /// each leaving a tombstone, and the clear watermark
+    /// rises so cleared history cannot resurrect from a
+    /// sibling's backlog. Returns how many records went.
+    pub fn clear(&mut self, cleared_millis: u64) -> usize {
         let count = self.records.len();
-        self.records.clear();
+        for record in std::mem::take(&mut self.records) {
+            if !self.deleted.iter().any(|stone| stone.id == record.id) {
+                self.deleted
+                    .push(CallHistoryTombstone::of(&record, cleared_millis));
+            }
+        }
+        self.cleared_before_millis = self.cleared_before_millis.max(cleared_millis);
         count
     }
 }
@@ -585,7 +1223,7 @@ mod tests {
         assert_eq!(row.outcome, CallOutcome::AnsweredElsewhere);
         assert!(row.seen);
         assert_eq!(book.unseen_missed_count(), 0);
-        assert!(book.entries(true).is_empty());
+        assert_eq!(book.entries(true).len(), 0);
         // Re-delivered sync frame: no change, no duplicate.
         assert!(!book.apply_answered_elsewhere(&elsewhere_event(99, 102_000)));
         assert_eq!(book.len(), 1);
@@ -743,12 +1381,15 @@ mod tests {
         book.record(record(2, 300, CallOutcome::Completed));
         assert_eq!(book.len(), 3);
         assert_eq!(book.entries(true).len(), 0);
-        // Retention bound is a flood safety bound far above a
-        // lifetime of calls, not a feature cap (looping to it
-        // here would sort 100k records 100k times).
-        assert!(MAX_CALL_HISTORY_RECORDS >= 100_000);
+        // No fixed retention cap: a thousand more records
+        // all stay (looping to a lifetime of calls here
+        // would sort them 100k times).
         for i in 0..1_000u128 {
-            book.record(record(1000 + i, 10_000 + i as u64, CallOutcome::NoAnswer));
+            book.record(record(
+                1000 + i,
+                10_000 + u64::try_from(i).unwrap(),
+                CallOutcome::NoAnswer,
+            ));
         }
         assert_eq!(book.len(), 1_003);
     }
@@ -765,9 +1406,9 @@ mod tests {
         assert_eq!(book.unseen_missed_count(), 0);
         // History itself survives marking seen.
         assert_eq!(book.len(), 3);
-        assert!(book.remove(Uuid::from_u128(1)));
-        assert!(!book.remove(Uuid::from_u128(99)));
-        assert_eq!(book.clear(), 2);
+        assert!(book.remove(Uuid::from_u128(1), 1_000).is_some());
+        assert!(book.remove(Uuid::from_u128(99), 1_000).is_none());
+        assert_eq!(book.clear(2_000), 2);
         assert!(book.is_empty());
     }
 
@@ -784,6 +1425,212 @@ mod tests {
     }
 
     #[test]
+    fn synced_incoming_lands_on_device_that_never_rang() {
+        let mut book = CallHistoryBook::new();
+        // Missed on the phone, unseen there: the tablet
+        // that was off shows the row and badges it.
+        let mut missed = record(1, 100_000, CallOutcome::Missed);
+        missed.seen = false;
+        assert!(book.apply_synced_incoming(&missed));
+        assert_eq!(book.unseen_missed_count(), 1);
+        // Re-delivery is a no-op; the seen re-send (user
+        // opened the Calls tab on the phone) clears the
+        // badge here without touching the row otherwise.
+        assert!(!book.apply_synced_incoming(&missed));
+        let mut seen = missed.clone();
+        seen.seen = true;
+        assert!(book.apply_synced_incoming(&seen));
+        assert_eq!(book.unseen_missed_count(), 0);
+        assert_eq!(book.len(), 1);
+        // Declined and completed incoming rows sync too;
+        // completed keeps its real duration.
+        assert!(book.apply_synced_incoming(&record(2, 200_000, CallOutcome::Declined)));
+        let mut completed = record(3, 300_000, CallOutcome::Completed);
+        completed.connected_millis = Some(305_000);
+        completed.ended_millis = 365_000;
+        assert!(book.apply_synced_incoming(&completed));
+        assert_eq!(book.entries(false)[0].duration_secs(), 60);
+        assert_eq!(book.len(), 3);
+    }
+
+    #[test]
+    fn synced_incoming_merges_per_device_copies_by_rank() {
+        // Declined on the phone, ring cancelled as missed
+        // on the tablet under a different history id: one
+        // row, declined, seen — not a missed badge.
+        let mut book = CallHistoryBook::new();
+        let mut missed = record(1, 100_000, CallOutcome::Missed);
+        missed.seen = false;
+        book.record(missed);
+        assert!(book.apply_synced_incoming(&record(99, 102_000, CallOutcome::Declined)));
+        assert_eq!(book.len(), 1);
+        let row = book.entries(false)[0];
+        assert_eq!(row.id, Uuid::from_u128(1));
+        assert_eq!(row.outcome, CallOutcome::Declined);
+        assert!(row.seen);
+        assert_eq!(book.unseen_missed_count(), 0);
+        // Reverse arrival: missed sync must not downgrade
+        // the declined row, nor un-see it.
+        let mut stale_missed = record(98, 101_000, CallOutcome::Missed);
+        stale_missed.seen = false;
+        assert!(!book.apply_synced_incoming(&stale_missed));
+        assert_eq!(book.entries(false)[0].outcome, CallOutcome::Declined);
+        // Completed beats answered-elsewhere beats missed,
+        // same call, three devices' copies.
+        let mut book = CallHistoryBook::new();
+        let mut missed = record(1, 100_000, CallOutcome::Missed);
+        missed.seen = false;
+        book.record(missed);
+        assert!(book.apply_synced_incoming(&record(97, 101_000, CallOutcome::AnsweredElsewhere)));
+        assert_eq!(
+            book.entries(false)[0].outcome,
+            CallOutcome::AnsweredElsewhere
+        );
+        let mut completed = record(96, 100_500, CallOutcome::Completed);
+        completed.connected_millis = Some(105_000);
+        completed.ended_millis = 165_000;
+        assert!(book.apply_synced_incoming(&completed));
+        assert_eq!(book.len(), 1);
+        assert_eq!(book.entries(false)[0].outcome, CallOutcome::Completed);
+        assert_eq!(book.entries(false)[0].duration_secs(), 60);
+        // A redial placed after the previous call ended
+        // is a second row even inside the start window:
+        // copies of one call ring at overlapping times, a
+        // redial does not.
+        let mut book = CallHistoryBook::new();
+        book.record(record(1, 100_000, CallOutcome::Declined));
+        let mut redial = record(2, 160_000, CallOutcome::Completed);
+        redial.connected_millis = Some(165_000);
+        redial.ended_millis = 225_000;
+        assert!(book.apply_synced_incoming(&redial));
+        assert_eq!(book.len(), 2);
+        // A genuine redial minutes later is a second row,
+        // never swallowed by the match window.
+        let mut book = CallHistoryBook::new();
+        book.record(record(1, 100_000, CallOutcome::Completed));
+        assert!(book.apply_synced_incoming(&record(
+            95,
+            100_000 + ANSWERED_ELSEWHERE_MATCH_WINDOW_MILLIS + 60_000,
+            CallOutcome::Missed
+        )));
+        assert_eq!(book.len(), 2);
+    }
+
+    #[test]
+    fn synced_incoming_refuses_implausible() {
+        let mut book = CallHistoryBook::new();
+        // Outgoing record / outgoing outcome cannot plant
+        // incoming history.
+        assert!(!book.apply_synced_incoming(&outgoing_record(1, 100_000, CallOutcome::Completed)));
+        assert!(!book.apply_synced_incoming(&record(1, 100_000, CallOutcome::NoAnswer)));
+        // No caller, backwards time, connected-but-missed.
+        let mut peerless = record(1, 100_000, CallOutcome::Missed);
+        peerless.peer_id = String::new();
+        assert!(!book.apply_synced_incoming(&peerless));
+        let mut backwards = record(1, 100_000, CallOutcome::Missed);
+        backwards.ended_millis = 99_000;
+        assert!(!book.apply_synced_incoming(&backwards));
+        let mut connected_missed = record(1, 100_000, CallOutcome::Missed);
+        connected_missed.connected_millis = Some(100_500);
+        assert!(!book.apply_synced_incoming(&connected_missed));
+        assert!(book.is_empty());
+        // Exact group id naming another host is refused.
+        let mut group = record(3, 100_000, CallOutcome::Missed);
+        group.group_id = Some(Uuid::from_u128(42));
+        book.record(group.clone());
+        let mut forged = group;
+        forged.peer_id = "mallory".to_string();
+        forged.outcome = CallOutcome::Completed;
+        assert!(!book.apply_synced_incoming(&forged));
+        assert_eq!(book.entries(false)[0].outcome, CallOutcome::Missed);
+    }
+
+    #[test]
+    fn delete_propagates_and_blocks_resurrection() {
+        // Phone deletes its missed row; the tablet holds
+        // the same call under its own history id.
+        let mut phone = CallHistoryBook::new();
+        phone.record(record(1, 100_000, CallOutcome::Missed));
+        let tombstone = phone.remove(Uuid::from_u128(1), 200_000).unwrap();
+        assert!(phone.is_empty());
+        let mut tablet = CallHistoryBook::new();
+        let mut missed = record(2, 102_000, CallOutcome::Missed);
+        missed.seen = false;
+        tablet.record(missed);
+        assert!(tablet.apply_synced_delete(&tombstone));
+        assert!(tablet.is_empty());
+        assert_eq!(tablet.unseen_missed_count(), 0);
+        // Backlog resend of the row (either device's copy)
+        // lands already deleted, on both devices.
+        assert!(!tablet.apply_synced_incoming(&record(1, 100_000, CallOutcome::Missed)));
+        assert!(!tablet.apply_synced_incoming(&record(2, 102_000, CallOutcome::Missed)));
+        assert!(!phone.apply_synced_incoming(&record(2, 102_000, CallOutcome::Missed)));
+        // Answered-elsewhere re-delivery cannot resurrect
+        // it either.
+        assert!(!tablet.apply_answered_elsewhere(&elsewhere_event(1, 100_000)));
+        // A tombstone arriving before the row (fresh
+        // device, backlog order) still blocks the row.
+        let mut fresh = CallHistoryBook::new();
+        assert!(!fresh.apply_synced_delete(&tombstone));
+        assert!(!fresh.apply_synced_incoming(&record(1, 100_000, CallOutcome::Missed)));
+        assert!(fresh.is_empty());
+        // Outgoing delete is exact-id only: a distinct
+        // call another device dialled to the same peer at
+        // nearly the same time survives.
+        let mut book = CallHistoryBook::new();
+        book.record(outgoing_record(10, 100_000, CallOutcome::NoAnswer));
+        let other = outgoing_record(11, 101_000, CallOutcome::NoAnswer);
+        let stone = CallHistoryTombstone::of(&other, 200_000);
+        assert!(!book.apply_synced_delete(&stone));
+        assert_eq!(book.len(), 1);
+        // Exact id naming a different call is refused
+        // whole — not stored, row untouched.
+        let mut forged =
+            CallHistoryTombstone::of(&record(10, 100_000, CallOutcome::Missed), 200_000);
+        forged.peer_id = "mallory".to_string();
+        assert!(!book.apply_synced_delete(&forged));
+        assert_eq!(book.len(), 1);
+        assert!(
+            book.tombstones()
+                .iter()
+                .all(|s| s.id != Uuid::from_u128(10))
+        );
+    }
+
+    #[test]
+    fn clear_propagates_and_blocks_backlog() {
+        let mut phone = CallHistoryBook::new();
+        phone.record(record(1, 100_000, CallOutcome::Missed));
+        phone.record(outgoing_record(2, 150_000, CallOutcome::NoAnswer));
+        assert_eq!(phone.clear(200_000), 2);
+        assert_eq!(phone.cleared_before_millis(), 200_000);
+        // Tablet: same rows plus one call still in
+        // progress at clear time (ended after it) and one
+        // future-dated row from a skewed sibling clock.
+        let mut tablet = CallHistoryBook::new();
+        tablet.record(record(1, 100_000, CallOutcome::Missed));
+        tablet.record(outgoing_record(2, 150_000, CallOutcome::NoAnswer));
+        let mut live_at_clear = record(3, 190_000, CallOutcome::Completed);
+        live_at_clear.connected_millis = Some(195_000);
+        live_at_clear.ended_millis = 260_000;
+        tablet.record(live_at_clear);
+        assert!(tablet.apply_synced_clear(200_000, 210_000));
+        assert_eq!(tablet.len(), 1);
+        assert_eq!(tablet.entries(false)[0].id, Uuid::from_u128(3));
+        // Backlog copies of cleared rows stay deleted.
+        assert!(!tablet.apply_synced_incoming(&record(1, 100_000, CallOutcome::Missed)));
+        assert!(!tablet.apply_synced_outgoing(&outgoing_record(2, 150_000, CallOutcome::NoAnswer)));
+        // A sibling clock an hour fast cannot block new
+        // history here: the watermark clamps to our now.
+        let mut book = CallHistoryBook::new();
+        assert!(book.apply_synced_clear(200_000 + 3_600_000, 200_000));
+        assert_eq!(book.cleared_before_millis(), 200_000);
+        assert!(book.apply_synced_incoming(&record(9, 200_500, CallOutcome::Missed)));
+        // Re-delivered clear is a no-op.
+        assert!(!book.apply_synced_clear(200_000, 300_000));
+    }
+
+    #[test]
     fn book_round_trips_through_json() {
         let mut book = CallHistoryBook::new();
         let mut group = record(7, 500, CallOutcome::Missed);
@@ -794,5 +1641,89 @@ mod tests {
         let back: CallHistoryBook = serde_json::from_str(&json).unwrap();
         assert_eq!(back, book);
         assert!(back.entries(false)[0].is_group());
+        // A book persisted before delete sync existed (no
+        // tombstone / watermark fields) still loads.
+        let legacy: CallHistoryBook = serde_json::from_str(r#"{"records":[]}"#).unwrap();
+        assert!(legacy.is_empty());
+        assert_eq!(legacy.tombstones().len(), 0);
+        assert_eq!(legacy.cleared_before_millis(), 0);
+    }
+
+    #[test]
+    fn search_matches_names_terms_dates_and_bengali_digits() {
+        // 2026-12-19T08:32:05.123Z
+        let mut entry = record(7, 1_797_669_125_123, CallOutcome::Missed);
+        entry.media = HistoryMedia::Video;
+        entry.display_name = "Old Name".to_string();
+        // Empty query matches; resolved and snapshot names
+        // both find a renamed contact; tokens AND together.
+        assert!(record_matches_call_search(&entry, "রহিম", ""));
+        assert!(record_matches_call_search(&entry, "রহিম", "রহিম"));
+        assert!(record_matches_call_search(&entry, "রহিম", "old name"));
+        assert!(record_matches_call_search(&entry, "রহিম", "missed video"));
+        assert!(record_matches_call_search(&entry, "রহিম", "মিসড ভিডিও"));
+        assert!(record_matches_call_search(&entry, "রহিম", "incoming"));
+        assert!(!record_matches_call_search(&entry, "রহিম", "missed audio"));
+        assert!(!record_matches_call_search(&entry, "রহিম", "outgoing"));
+        // UTC date/time, with Bengali digits in the query.
+        assert!(record_matches_call_search(&entry, "রহিম", "2026-12-19"));
+        assert!(record_matches_call_search(&entry, "রহিম", "২০২৬"));
+        assert!(record_matches_call_search(&entry, "রহিম", "08:32"));
+        assert!(!record_matches_call_search(&entry, "রহিম", "2025"));
+        // Peer id substring still works (the fallback name
+        // for unknown callers is a peer-id prefix).
+        assert!(record_matches_call_search(&entry, "রহিম", "peer"));
+        // Group marker only on group rows.
+        assert!(!record_matches_call_search(&entry, "রহিম", "group"));
+        entry.group_id = Some(Uuid::from_u128(42));
+        assert!(record_matches_call_search(&entry, "রহিম", "গ্রুপ"));
+    }
+
+    #[test]
+    fn csv_export_escapes_neutralises_and_stamps_utc() {
+        assert_eq!(utc_iso_millis(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(
+            utc_iso_millis(1_797_669_125_123),
+            "2026-12-19T08:32:05.123Z"
+        );
+        // Leap day: 2024-02-29T12:00:00Z.
+        assert_eq!(
+            utc_iso_millis(1_709_208_000_000),
+            "2024-02-29T12:00:00.000Z"
+        );
+        let mut entry = record(7, 1_797_669_125_123, CallOutcome::Completed);
+        entry.connected_millis = Some(1_797_669_130_123);
+        entry.ended_millis = 1_797_669_190_123;
+        entry.media = HistoryMedia::Video;
+        let mut bytes = Vec::new();
+        let stats = write_call_history_csv(
+            [CallHistoryExportRow {
+                record: &entry,
+                display_name: "=cmd,\"রহিম\"\nline",
+            }],
+            &mut bytes,
+        )
+        .unwrap();
+        assert_eq!(stats.rows, 1);
+        assert_eq!(stats.bytes, bytes.len() as u64);
+        let csv = String::from_utf8(bytes).unwrap();
+        assert!(csv.starts_with('\u{feff}'), "{csv:?}");
+        assert!(csv.contains("started_utc,ended_utc,connected_utc"), "{csv}");
+        assert!(
+            csv.contains(
+                "2026-12-19T08:32:05.123Z,2026-12-19T08:33:10.123Z,\
+                 2026-12-19T08:32:10.123Z,60,incoming,video,completed,"
+            ),
+            "{csv}"
+        );
+        // Formula-like name is apostrophe-neutralised and
+        // RFC 4180 quoted with doubled inner quotes.
+        assert!(csv.contains("\"'=cmd,\"\"রহিম\"\"\nline\""), "{csv}");
+        assert!(csv.ends_with(",true\r\n"), "{csv}");
+        // Empty export is a header-only file, not an error.
+        let mut bytes = Vec::new();
+        let stats = write_call_history_csv([], &mut bytes).unwrap();
+        assert_eq!(stats.rows, 0);
+        assert!(String::from_utf8(bytes).unwrap().ends_with("seen\r\n"));
     }
 }

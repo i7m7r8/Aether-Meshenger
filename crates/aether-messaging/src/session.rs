@@ -1077,6 +1077,35 @@ impl MessagingSession {
         Ok(group.epoch)
     }
 
+    /// Drop a member from the session roster without
+    /// rotating (non-rotator side of a leave; see
+    /// `GroupSession::forget_member`). No-op for an unknown
+    /// group.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error only on lock poisoning.
+    pub fn forget_group_member(&self, group_id: Uuid, member_id: &str) -> Result<()> {
+        let mut groups = self.groups.lock().map_err(|e| lock_error(&e))?;
+        if let Some(group) = groups.get_mut(&group_id) {
+            group.forget_member(member_id);
+        }
+        Ok(())
+    }
+
+    /// Forget a group session entirely, key included: the
+    /// local user left, so this device must not keep reading
+    /// (or be able to send into) the group. History in the
+    /// store is untouched. Returns whether a session was held.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error only on lock poisoning.
+    pub fn forget_group(&self, group_id: Uuid) -> Result<bool> {
+        let mut groups = self.groups.lock().map_err(|e| lock_error(&e))?;
+        Ok(groups.remove(&group_id).is_some())
+    }
+
     /// Replace a group member with their key-rotation
     /// successor, rotating the group key once. Returns the
     /// new epoch, or `None` when the group session is not

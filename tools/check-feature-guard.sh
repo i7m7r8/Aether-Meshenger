@@ -43,6 +43,9 @@
 #   store_forward.rs / mesh_sync.rs — peer-custody offline
 #     delivery, removed by owner directive 2026-12-19
 #     (online P2P + public-DHT mailbox instead).
+#   mesh_vpn.rs (aether-messaging) — unauthenticated duplicate
+#     core deleted; real mesh VPN is aether_media::vpn, wired
+#     by mesh_vpn_app, capability still advertised.
 #   mailbox_map_app.rs — renamed relay_map_app.rs.
 #   story_dht_health_app.rs — folded into story_dht_app.
 #   ui/main.slint — 8-line unimported stub, app.slint is real.
@@ -76,6 +79,7 @@ allowlisted() {
     case "$1" in
         crates/aether-messaging/src/store_forward.rs|\
         crates/aether-messaging/src/mesh_sync.rs|\
+        crates/aether-messaging/src/mesh_vpn.rs|\
         crates/aether-app/src/mailbox_map_app.rs|\
         crates/aether-app/src/story_dht_health_app.rs|\
         crates/aether-app/ui/main.slint|\
@@ -220,6 +224,7 @@ if [ "$fail" -ne 0 ]; then
     echo "FEATURE GUARD FAILED — a feature was stubbed, gutted,"
     echo "unwired or de-advertised. Restore it (bundles listed in"
     echo "docs/audit/feature-tombstone-guard.md); do not push."
+    echo "Baseline drift only? Run: python3 tools/prepush_guard.py"
     exit 1
 fi
 echo "Feature guard OK"

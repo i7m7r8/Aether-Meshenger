@@ -1,5 +1,7 @@
-//! Notification profiles, Signal style (local-only, no wire
-//! frame — peers never learn a profile exists).
+//! Notification profiles, Signal style. Peers never learn a
+//! profile exists; the only wire form is the opt-in
+//! own-device sync book at the bottom of this module
+//! (ratchet-sealed between linked devices, off by default).
 //!
 //! A profile silences notifications from every conversation
 //! except its allowed exceptions while it is active. A profile
@@ -326,6 +328,37 @@ impl NotificationProfileBook {
         }
     }
 
+    /// Raw manual activation (id + deadline), even when the
+    /// deadline has passed — sync capture reads this so an
+    /// expired bounded activation is not mistaken for a
+    /// user turning the profile off.
+    #[must_use]
+    pub fn manual_activation(&self) -> (Option<&str>, Option<u64>) {
+        (self.manual_active_id.as_deref(), self.manual_until_millis)
+    }
+
+    /// Rebuild a book from synced parts (app-side apply).
+    /// A manual id naming no live profile is dropped rather
+    /// than silencing everything behind a ghost.
+    #[must_use]
+    pub fn from_parts(
+        profiles: Vec<NotificationProfile>,
+        manual_active_id: Option<String>,
+        manual_until_millis: Option<u64>,
+    ) -> Self {
+        let manual_active_id =
+            manual_active_id.filter(|id| profiles.iter().any(|profile| &profile.id == id));
+        Self {
+            profiles,
+            manual_active_id,
+            manual_until_millis: if manual_active_id.is_some() {
+                manual_until_millis
+            } else {
+                None
+            },
+        }
+    }
+
     /// Whether one profile is active now (manual or schedule).
     #[must_use]
     pub fn is_active(&self, id: &str, now_millis: u64, utc_offset_minutes: i32) -> bool {
@@ -468,6 +501,187 @@ impl NotificationProfileBook {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Opt-in own-device sync
+//
+// Profiles are device-local by default. When the user turns
+// sync on (on each device — sending and receiving are both
+// gated), this book rides the ratchet between own linked
+// devices. Allowed-exception chats are keyed canonically
+// (`direct:<peer identity>`, `group:<id>`, `channel:<id>`,
+// `saved:self`, `unknown:<id>`) because direct-chat local
+// ids differ between devices; the app maps local ids to
+// keys on capture and back on apply. Merge is per profile
+// (last-writer-wins + delete tombstones) plus a separately
+// stamped manual activation, so concurrent edits to
+// different profiles union instead of clobbering.
+
+/// One synced profile entry. `deleted` is the tombstone: a
+/// stale sibling copy can never resurrect the profile.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncedNotificationProfile {
+    /// The profile; `allowed_conversations` holds canonical
+    /// conversation keys, not local ids.
+    pub profile: NotificationProfile,
+    /// Last local change (Unix millis); 0 = pre-sync
+    /// baseline captured before sync was first enabled.
+    #[serde(default)]
+    pub updated_millis: u64,
+    /// Delete tombstone.
+    #[serde(default)]
+    pub deleted: bool,
+}
+
+impl SyncedNotificationProfile {
+    fn same_content(&self, other: &Self) -> bool {
+        self.profile == other.profile && self.deleted == other.deleted
+    }
+
+    /// Deterministic tie-break for equal stamps (baseline
+    /// conflicts, same-millisecond edits): a tombstone beats
+    /// a live copy, then the greater serialised content
+    /// wins, so every device converges on the same entry.
+    fn tie_wins_over(&self, other: &Self) -> bool {
+        if self.deleted != other.deleted {
+            return self.deleted;
+        }
+        let mine = serde_json::to_string(&self.profile).unwrap_or_default();
+        let theirs = serde_json::to_string(&other.profile).unwrap_or_default();
+        mine > theirs
+    }
+}
+
+/// The manual "turn on now" activation as synced state.
+/// `profile_id: None` is the turned-off tombstone.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncedManualActivation {
+    /// Manually active profile id, if any.
+    #[serde(default)]
+    pub profile_id: Option<String>,
+    /// Bounded-activation deadline (Unix millis).
+    #[serde(default)]
+    pub until_millis: Option<u64>,
+    /// Last local change (Unix millis); 0 = baseline.
+    #[serde(default)]
+    pub updated_millis: u64,
+}
+
+/// The whole opt-in sync book.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NotificationProfileSyncBook {
+    /// Profile entries incl. tombstones, creation order.
+    #[serde(default)]
+    pub profiles: Vec<SyncedNotificationProfile>,
+    /// Manual activation, stamped separately so turning a
+    /// profile on/off never rewrites profile definitions.
+    #[serde(default)]
+    pub manual: SyncedManualActivation,
+}
+
+fn valid_canonical_key(key: &str) -> bool {
+    let Some((kind, rest)) = key.split_once(':') else {
+        return false;
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    match kind {
+        "direct" | "group" | "channel" | "unknown" | "direct-id" => true,
+        "saved" => rest == "self",
+        _ => false,
+    }
+}
+
+impl NotificationProfileSyncBook {
+    /// Exact-shape validation of a received book. Anything
+    /// malformed refuses the whole snapshot rather than
+    /// applying a profile that silences the wrong chats.
+    #[must_use]
+    pub fn validate(&self) -> bool {
+        let mut ids = BTreeSet::new();
+        for entry in &self.profiles {
+            let profile = &entry.profile;
+            if profile.id.is_empty()
+                || !ids.insert(profile.id.as_str())
+                || validate_profile_name(&profile.name).is_ok_and(|trimmed| trimmed != profile.name)
+                || validate_profile_name(&profile.name).is_err()
+                || profile.days_mask == 0
+                || profile.days_mask & !DAYS_ALL != 0
+                || profile.start_minute >= 1_440
+                || profile.end_minute >= 1_440
+                || profile.start_minute == profile.end_minute
+                || !profile
+                    .allowed_conversations
+                    .iter()
+                    .all(|key| valid_canonical_key(key))
+            {
+                return false;
+            }
+        }
+        // A deadline without an activation, or a zero
+        // deadline, is a shape no local mutation produces.
+        !(self.manual.profile_id.is_none() && self.manual.until_millis.is_some())
+            && self.manual.until_millis != Some(0)
+            && self
+                .manual
+                .profile_id
+                .as_deref()
+                .is_none_or(|id| !id.is_empty())
+    }
+
+    /// Newest stamp anywhere in the book (clock-skew guard).
+    #[must_use]
+    pub fn newest_stamp(&self) -> u64 {
+        self.profiles
+            .iter()
+            .map(|entry| entry.updated_millis)
+            .chain([self.manual.updated_millis])
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Merge a sibling book: per-profile last-writer-wins
+    /// with tombstones, manual activation by its own stamp.
+    /// Returns whether anything changed. Idempotent; a stale
+    /// snapshot never resurrects a deleted profile or a
+    /// turned-off activation.
+    pub fn merge(&mut self, other: &Self) -> bool {
+        let mut changed = false;
+        for incoming in &other.profiles {
+            match self
+                .profiles
+                .iter_mut()
+                .find(|entry| entry.profile.id == incoming.profile.id)
+            {
+                Some(entry) => {
+                    let wins = incoming.updated_millis > entry.updated_millis
+                        || (incoming.updated_millis == entry.updated_millis
+                            && !entry.same_content(incoming)
+                            && incoming.tie_wins_over(entry));
+                    if wins {
+                        *entry = incoming.clone();
+                        changed = true;
+                    }
+                }
+                None => {
+                    self.profiles.push(incoming.clone());
+                    changed = true;
+                }
+            }
+        }
+        let manual_wins = other.manual.updated_millis > self.manual.updated_millis
+            || (other.manual.updated_millis == self.manual.updated_millis
+                && other.manual != self.manual
+                && (&other.manual.profile_id, other.manual.until_millis)
+                    > (&self.manual.profile_id, self.manual.until_millis));
+        if manual_wins {
+            self.manual = other.manual.clone();
+            changed = true;
+        }
+        changed
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -491,6 +705,50 @@ mod tests {
         assert_eq!(local_weekday_minute(SAT_UTC_MIDNIGHT, 0), (5, 0));
         assert_eq!(local_weekday_minute(SAT_UTC_MIDNIGHT, 360), (5, 360));
         assert_eq!(local_weekday_minute(SAT_UTC_MIDNIGHT, -300), (4, 19 * 60));
+        // Kathmandu (+05:45): Saturday 00:00 UTC is 05:45
+        // Saturday; Friday 18:30 UTC is already Saturday
+        // 00:15 there — the weekday flips on the 45 minutes.
+        assert_eq!(local_weekday_minute(SAT_UTC_MIDNIGHT, 345), (5, 345));
+        assert_eq!(
+            local_weekday_minute(SAT_UTC_MIDNIGHT - 5 * HOUR - 30 * 60_000, 345),
+            (5, 15)
+        );
+    }
+
+    #[test]
+    fn schedule_follows_travel_and_dst_wall_clock() {
+        // Sleep 22:00–07:00 every day. The schedule stores
+        // wall-clock minutes only; the caller supplies the
+        // device's current offset at each decision, so the
+        // same instant silences or not depending on where
+        // the device is — travelling moves the window.
+        let mut book = book_with_sleep();
+        book.set_schedule("sleep", true, DAYS_ALL, 22 * 60, 7 * 60)
+            .unwrap();
+        // Saturday 17:00 UTC: 23:00 in Dhaka (+06:00, inside
+        // the window), 12:00 in New York (-05:00, outside).
+        let instant = SAT_UTC_MIDNIGHT + 17 * HOUR;
+        assert!(book.is_active("sleep", instant, 360));
+        assert!(!book.is_active("sleep", instant, -300));
+        // DST spring forward (offset +01:00 → +02:00 at
+        // 01:00 UTC): local 02:00–02:59 never happens, so a
+        // 02:00–03:00 window simply does not fire that day
+        // instead of firing an hour late; 03:30 local (after
+        // the jump) is outside it either way.
+        book.set_schedule("sleep", true, DAYS_ALL, 2 * 60, 3 * 60)
+            .unwrap();
+        let before_jump = SAT_UTC_MIDNIGHT + HOUR / 2; // 01:30 local (+01:00)
+        let after_jump = SAT_UTC_MIDNIGHT + 3 * HOUR / 2; // 03:30 local (+02:00)
+        assert!(!book.is_active("sleep", before_jump, 60));
+        assert!(!book.is_active("sleep", after_jump, 120));
+        // DST fall back (offset +02:00 → +01:00): the
+        // repeated 02:00–02:59 hour is inside the window
+        // both times it occurs — silencing twice is the
+        // safe direction for a sleep profile.
+        let first_pass = SAT_UTC_MIDNIGHT + HOUR / 2; // 02:30 local (+02:00)
+        let second_pass = SAT_UTC_MIDNIGHT + 3 * HOUR / 2; // 02:30 local (+01:00)
+        assert!(book.is_active("sleep", first_pass, 120));
+        assert!(book.is_active("sleep", second_pass, 60));
     }
 
     #[test]
@@ -549,7 +807,9 @@ mod tests {
         let mut book = book_with_sleep();
         assert!(book.create("x".into(), "  ").is_err());
         assert!(book.create("x".into(), "sleep").is_err(), "duplicate name");
-        assert!(book.create("x".into(), &"n".repeat(41)).is_err());
+        // Profile names are unlimited (no fixed cap).
+        assert!(book.create("long".into(), &"n".repeat(200)).is_ok());
+        assert!(book.delete("long"));
         assert!(book.set_schedule("sleep", true, 0, 60, 120).is_err());
         assert!(book.set_schedule("sleep", true, DAYS_ALL, 60, 60).is_err());
         assert!(
@@ -572,5 +832,81 @@ mod tests {
         );
         assert!(book.delete("sleep"));
         assert!(!book.delete("sleep"));
+    }
+    fn sync_entry(id: &str, name: &str, stamp: u64, deleted: bool) -> SyncedNotificationProfile {
+        let mut profile = NotificationProfile::new(id.into(), name.into());
+        profile.allowed_conversations.insert("direct:peer-a".into());
+        SyncedNotificationProfile {
+            profile,
+            updated_millis: stamp,
+            deleted,
+        }
+    }
+
+    #[test]
+    fn sync_merge_unions_tombstones_and_manual() {
+        let mut mine = NotificationProfileSyncBook {
+            profiles: vec![sync_entry("sleep", "Sleep", 100, false)],
+            manual: SyncedManualActivation {
+                profile_id: Some("sleep".into()),
+                until_millis: Some(9_999),
+                updated_millis: 100,
+            },
+        };
+        let sibling = NotificationProfileSyncBook {
+            profiles: vec![
+                // Deleted later on the sibling: tombstone wins.
+                sync_entry("sleep", "Sleep", 200, true),
+                // Created concurrently there: unions in.
+                sync_entry("work", "Work", 150, false),
+            ],
+            manual: SyncedManualActivation {
+                profile_id: None,
+                until_millis: None,
+                updated_millis: 200,
+            },
+        };
+        assert!(mine.merge(&sibling));
+        assert!(mine.profiles[0].deleted);
+        assert_eq!(mine.profiles.len(), 2);
+        assert_eq!(mine.manual.profile_id, None);
+        // Idempotent, and a stale pre-delete snapshot cannot
+        // resurrect the profile or the activation.
+        assert!(!mine.merge(&sibling));
+        let stale = NotificationProfileSyncBook {
+            profiles: vec![sync_entry("sleep", "Sleep", 100, false)],
+            manual: SyncedManualActivation {
+                profile_id: Some("sleep".into()),
+                until_millis: None,
+                updated_millis: 100,
+            },
+        };
+        assert!(!mine.merge(&stale));
+        assert!(mine.profiles[0].deleted);
+        assert_eq!(mine.newest_stamp(), 200);
+        assert!(mine.validate());
+    }
+
+    #[test]
+    fn sync_validate_refuses_malformed_books() {
+        let mut book = NotificationProfileSyncBook {
+            profiles: vec![sync_entry("sleep", "Sleep", 0, false)],
+            manual: SyncedManualActivation::default(),
+        };
+        assert!(book.validate(), "baseline book is valid");
+        book.profiles.push(sync_entry("sleep", "Again", 0, false));
+        assert!(!book.validate(), "duplicate id");
+        book.profiles.pop();
+        book.profiles[0]
+            .profile
+            .allowed_conversations
+            .insert("not-a-canonical-key".into());
+        assert!(!book.validate(), "local id leaked as exception key");
+        book.profiles[0].profile.allowed_conversations.clear();
+        book.profiles[0].profile.days_mask = 0;
+        assert!(!book.validate(), "empty schedule days");
+        book.profiles[0].profile.days_mask = DAYS_ALL;
+        book.manual.until_millis = Some(123);
+        assert!(!book.validate(), "deadline without activation");
     }
 }

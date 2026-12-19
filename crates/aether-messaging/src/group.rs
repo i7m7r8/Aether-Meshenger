@@ -329,6 +329,16 @@ impl GroupSession {
         self.rotate_key();
     }
 
+    /// Drop a member from the roster WITHOUT rotating: used
+    /// by non-rotator members when someone leaves — the one
+    /// designated rotator rotates and distributes the new
+    /// key, and a second local rotation at the same epoch
+    /// would fork it. The leaver is excluded from fan-out
+    /// immediately either way.
+    pub fn forget_member(&mut self, peer_id: &str) {
+        self.members.retain(|m| m != peer_id);
+    }
+
     /// Add a member and rotate the key, so the new member cannot
     /// read earlier messages.
     pub fn add_member(&mut self, peer_id: &str) {

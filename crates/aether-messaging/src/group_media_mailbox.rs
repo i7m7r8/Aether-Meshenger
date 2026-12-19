@@ -89,6 +89,15 @@ pub struct GroupMediaManifest {
     /// Disappearing-message expiry, when set.
     #[serde(default)]
     pub expires_at_millis: Option<u64>,
+    /// Caption text, if any. The manifest is one BEP 44
+    /// record, so a long caption may not fit; the publisher
+    /// then deposits without it rather than not at all
+    /// (the live header still carries it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+    /// Reply target message id, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
     /// Sender sent time, Unix millis.
     pub sent_millis: u64,
     /// Deposit expiry (keeper stops re-seeding after this).
@@ -349,6 +358,8 @@ mod tests {
             chunk_count: GroupMediaManifest::chunk_count_for(size),
             view_once: false,
             expires_at_millis: None,
+            caption: Some("caption".to_string()),
+            reply_to: Some(Uuid::now_v7().to_string()),
             sent_millis: 1_000,
             deposit_expires_millis: 9_999_999,
         }

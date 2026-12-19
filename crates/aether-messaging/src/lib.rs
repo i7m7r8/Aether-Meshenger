@@ -34,6 +34,8 @@ pub mod capabilities;
 pub mod channel_history;
 pub mod channels;
 pub mod channels_v2;
+pub mod chat_export;
+pub mod chat_organization;
 pub mod contact;
 pub mod cover;
 pub mod delete;
@@ -49,6 +51,7 @@ pub mod ephemeral_room;
 pub mod folders;
 pub mod forward;
 pub mod group;
+pub mod group_leave;
 pub mod group_media_mailbox;
 pub mod key_rotation;
 pub mod linked_devices;
@@ -67,6 +70,7 @@ pub mod prekey_dht;
 pub mod prekeys;
 pub mod presence;
 pub mod queue;
+pub mod read_state;
 pub mod roles;
 pub mod route_hops;
 pub mod saved;
@@ -80,6 +84,7 @@ pub mod story_dht_mailbox;
 pub mod transfer;
 pub mod types;
 pub mod typing;
+pub mod unread_reminders;
 pub mod username;
 pub mod username_dht;
 pub mod view_once;
@@ -92,12 +97,18 @@ pub use aether_crypto::noise::{
 pub use aether_p2p::HandshakeFrame;
 pub use call_history::{
     ANSWERED_ELSEWHERE_MATCH_WINDOW_MILLIS, AnsweredElsewhereEvent, CallEndReason, CallHistoryBook,
-    CallOutcome, CallRecord, HistoryDirection, HistoryMedia, MAX_CALL_HISTORY_RECORDS,
-    derive_outcome,
+    CallHistoryExportRow, CallHistoryExportStats, CallOutcome, CallRecord, HistoryDirection,
+    HistoryMedia, MAX_CALL_HISTORY_RECORDS, derive_outcome, record_matches_call_search,
+    utc_iso_millis, write_call_history_csv,
 };
 pub use capabilities::{
     CAPABILITIES_FRAME_KIND, CAPABILITY_PROTOCOL, CapabilityFrame, CapabilityGate,
     LOCAL_CAPABILITIES, PeerCapabilityBook,
+};
+pub use chat_export::{
+    CHAT_EXPORT_FORMAT, CHAT_EXPORT_VERSION, ChatExportAttachment, ChatExportHeader,
+    ChatExportMessage, ChatExportOmission, ChatExportPoll, ChatExportStats, ChatExportZipWriter,
+    is_safe_bundle_name, write_chat_export,
 };
 pub use contact::{
     CONTACT_ACCEPT_KIND, CONTACT_BLOCK_KIND, CONTACT_DECLINE_KIND, CONTACT_REQUEST_KIND,
@@ -157,7 +168,10 @@ pub use media_mailbox::{
     MediaMailboxReader, read_media_mailbox_header, verify_media_source,
 };
 pub use mute::{MuteBook, MuteDuration, MuteState};
-pub use notification_profiles::{NotificationProfile, NotificationProfileBook};
+pub use notification_profiles::{
+    NotificationProfile, NotificationProfileBook, NotificationProfileSyncBook,
+    SyncedManualActivation, SyncedNotificationProfile,
+};
 pub use polls::{
     MAX_POLL_OPTION_CHARS, MAX_POLL_QUESTION_CHARS, MIN_POLL_OPTIONS, PollOutcome,
     apply_remote_close, apply_remote_poll_create, apply_remote_vote, cast_vote, close_poll,
@@ -232,20 +246,29 @@ pub use view_once::{
     ViewOnceState, view_once_eligible,
 };
 pub use whiteboard::{
-    CANVAS_CAPABILITY, CANVAS_COORD_MAX, CANVAS_FRAME_KIND, CANVAS_TEXT_SIZE_MAX,
+    CANVAS_CAPABILITY, CANVAS_COORD_MAX, CANVAS_FRAME_KIND, CANVAS_IMAGE_CROP_MIN_PERMILLE,
+    CANVAS_IMAGE_CROP_STEP_PERMILLE, CANVAS_ROTATION_FULL_MILLIDEGREES,
+    CANVAS_STROKE_SCALE_MAX_PERMILLE, CANVAS_STROKE_SCALE_MIN_PERMILLE, CANVAS_TEXT_SIZE_MAX,
     CANVAS_TEXT_SIZE_MIN, CANVAS_WIDTH_MAX, CANVAS_Z_KEY_MAX_LEN, CanvasBoard, CanvasBook,
-    CanvasImage, CanvasImageFormat, CanvasImageTransform, CanvasItemKind, CanvasItemRef, CanvasOp,
-    CanvasOutcome, CanvasPoint, CanvasShape, CanvasShapeKind, CanvasShapeTransform, CanvasStroke,
-    CanvasText, CanvasTextTransform, CanvasZDirection, CanvasZOrder, CanvasZOrderEntry,
-    IMAGE_BYTES_PER_PIECE, POINTS_PER_SEGMENT, SNAPSHOT_IMAGE_CHARS_PER_CHUNK,
-    SNAPSHOT_POINTS_PER_CHUNK, SNAPSHOT_SHAPES_PER_CHUNK, SNAPSHOT_TEXT_CHARS_PER_CHUNK,
-    SNAPSHOT_TOMBSTONES_PER_CHUNK, SNAPSHOT_Z_ORDERS_PER_CHUNK, TEXT_CHARS_PER_PIECE,
-    canvas_base64_decode, canvas_base64_encode, canvas_image_geometry_ok, canvas_image_metadata_ok,
-    canvas_shape_geometry_ok, canvas_text_char_ok, canvas_text_piece_ok, canvas_z_key_between,
-    canvas_z_key_ok, clamp_point, image_hit_distance_sq, image_ops, image_transform_op,
-    moved_shape_geometry, resized_shape_geometry, segment_ops, shape_hit_distance_sq, shape_op,
-    shape_outline_polylines, shape_path_commands, shape_transform_op, simplify_points,
-    stroke_hit_distance_sq, text_ops, text_transform_op, z_order_op,
+    CanvasImage, CanvasImageCrop, CanvasImageCropEntry, CanvasImageCropRegister, CanvasImageFormat,
+    CanvasImageTransform, CanvasItemKind, CanvasItemRef, CanvasOp, CanvasOutcome, CanvasPoint,
+    CanvasRotation, CanvasRotationEntry, CanvasShape, CanvasShapeKind, CanvasShapeTransform,
+    CanvasStroke, CanvasStrokeTransform, CanvasText, CanvasTextTransform, CanvasZDirection,
+    CanvasZOrder, CanvasZOrderEntry, IMAGE_BYTES_PER_PIECE, POINTS_PER_SEGMENT,
+    SNAPSHOT_IMAGE_CHARS_PER_CHUNK, SNAPSHOT_IMAGE_CROPS_PER_CHUNK, SNAPSHOT_POINTS_PER_CHUNK,
+    SNAPSHOT_ROTATIONS_PER_CHUNK, SNAPSHOT_SHAPES_PER_CHUNK, SNAPSHOT_TEXT_CHARS_PER_CHUNK,
+    SNAPSHOT_TOMBSTONES_PER_CHUNK, SNAPSHOT_Z_ORDERS_PER_CHUNK, TEXT_CHARS_PER_PIECE, box_centre,
+    canvas_base64_decode, canvas_base64_encode, canvas_image_crop_ok, canvas_image_geometry_ok,
+    canvas_image_metadata_ok, canvas_rotation_ok, canvas_shape_geometry_ok,
+    canvas_stroke_transform_ok, canvas_text_box_size, canvas_text_centre, canvas_text_char_ok,
+    canvas_text_piece_ok, canvas_z_key_between, canvas_z_key_ok, clamp_point, image_crop_op,
+    image_hit_distance_sq, image_ops, image_transform_op, moved_shape_geometry,
+    moved_stroke_transform, normalize_rotation_millidegrees, resized_shape_geometry,
+    resized_stroke_transform, rotated_point, rotated_point_unclamped, rotation_op, segment_ops,
+    shape_hit_distance_sq, shape_op, shape_outline_polylines, shape_outline_polylines_rotated,
+    shape_path_commands, shape_path_commands_rotated, shape_transform_op, simplify_points,
+    stepped_image_crop, stroke_hit_distance_sq, stroke_transform_op, text_ops, text_transform_op,
+    unrotated_point, z_order_op,
 };
 /// Secret buffers handed across this crate's API boundary are
 /// wrapped so they are wiped on drop; re-exported so callers

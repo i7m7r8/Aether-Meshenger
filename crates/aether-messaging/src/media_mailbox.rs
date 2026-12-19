@@ -60,6 +60,10 @@ pub struct MediaMailboxHeader {
     /// Disappearing-message expiry (millis), if any.
     #[serde(default)]
     pub expires_at_millis: Option<u64>,
+    /// Caption text, if any. Travels inside the sealed
+    /// header stream, never in a DHT manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
     /// Reply target message id, if any.
     #[serde(default)]
     pub reply_to: Option<String>,
@@ -218,6 +222,7 @@ mod tests {
             blake3_hex: hash.into(),
             view_once: false,
             expires_at_millis: None,
+            caption: Some("caption".into()),
             reply_to: None,
             forwarded_from: None,
             sent_millis: 123,

@@ -6,6 +6,12 @@ Each ASSET is a local file; delta files (*.aedelta) are matched to their APK
 by stripping the suffix. URLs are tag-pinned GitHub release download URLs.
 Previous-release info for deltas comes from env DELTA_FROM_VERSION_CODE and
 per-ABI env DELTA_FROM_SHA256_<ABI with - and . as _> (set by CI).
+
+The changelog file is bilingual: an English section followed by a
+line containing only `<!-- bn -->` and the Bengali section. The
+manifest carries them as `changelog` (EN) and `changelogBn` (BN);
+a file without the marker is English-only (changelogBn empty, the
+client falls back to English).
 """
 import hashlib
 import json
@@ -28,8 +34,13 @@ def main(argv):
     tag, version_code, version_name, changelog_file = argv[1:5]
     files = argv[5:]
     changelog = ""
+    changelog_bn = ""
     if changelog_file and os.path.exists(changelog_file):
-        changelog = open(changelog_file, encoding="utf-8").read().strip()
+        text = open(changelog_file, encoding="utf-8").read()
+        parts = text.split("<!-- bn -->", 1)
+        changelog = parts[0].strip()
+        if len(parts) == 2:
+            changelog_bn = parts[1].strip()
 
     def url(name):
         return f"https://github.com/{REPO}/releases/download/{tag}/{name}"
@@ -70,6 +81,7 @@ def main(argv):
         "versionName": version_name,
         "tag": tag,
         "changelog": changelog,
+        "changelogBn": changelog_bn,
         "assets": assets,
     }
     with open("aether-update.json", "w", encoding="utf-8") as f:

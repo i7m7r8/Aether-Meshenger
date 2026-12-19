@@ -270,6 +270,24 @@ impl MuteBook {
         changed
     }
 
+    /// Every stored mute entry (conversation id, state),
+    /// including expired timed entries not yet swept.
+    /// Linked-device organisation sync captures from this.
+    pub fn entries(&self) -> impl Iterator<Item = (&str, MuteState)> {
+        self.states.iter().map(|(id, state)| (id.as_str(), *state))
+    }
+
+    /// Set one conversation's state directly (linked-device
+    /// sync apply; `Unmuted` removes the entry, the sync
+    /// book keeps the tombstone).
+    pub fn set_state(&mut self, conversation_id: &str, state: MuteState) {
+        if state == MuteState::Unmuted {
+            self.states.remove(conversation_id);
+        } else {
+            self.states.insert(conversation_id.to_string(), state);
+        }
+    }
+
     /// Adopt a legacy record's bool as a forever mute (migration
     /// from bool-only mutes), unless a state already exists.
     pub fn adopt_legacy_bool(&mut self, record: &ConversationRecord) {

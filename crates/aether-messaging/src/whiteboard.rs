@@ -92,7 +92,7 @@ pub const SNAPSHOT_TOMBSTONES_PER_CHUNK: usize = 512;
 /// Shapes carried by one snapshot chunk frame. A shape is
 /// one small geometry record, so this keeps frames bounded
 /// while board shape count stays unlimited (more chunks).
-pub const SNAPSHOT_SHAPES_PER_CHUNK: usize = 256;
+pub const SNAPSHOT_SHAPES_PER_CHUNK: usize = 160;
 /// Characters carried by one text piece frame. A transport
 /// chunk size, not a feature limit: a text label of any
 /// length is simply more pieces (like stroke segments).
@@ -115,6 +115,24 @@ pub const SNAPSHOT_Z_ORDERS_PER_CHUNK: usize = 256;
 /// item can always be re-layered however deep its key grew
 /// from repeated one-step moves between the same pair.
 pub const CANVAS_Z_KEY_MAX_LEN: usize = 128;
+/// Full turn in millidegrees. Item rotation is stored
+/// normalised to `0..CANVAS_ROTATION_FULL_MILLIDEGREES`;
+/// the wire accepts one turn either way and normalises,
+/// anything beyond refuses as forged.
+pub const CANVAS_ROTATION_FULL_MILLIDEGREES: i32 = 360_000;
+/// Rotation entries carried by one snapshot chunk frame.
+pub const SNAPSHOT_ROTATIONS_PER_CHUNK: usize = 256;
+/// Image-crop entries carried by one snapshot chunk frame.
+pub const SNAPSHOT_IMAGE_CROPS_PER_CHUNK: usize = 256;
+/// Smallest crop window edge, permille of the source
+/// image (5%): below this a crop is a sliver nobody can
+/// see or un-crop, so wire crops under it refuse as
+/// forged. A visibility bound, not a size cap — the
+/// window may cover anything from this to the full image.
+pub const CANVAS_IMAGE_CROP_MIN_PERMILLE: u32 = 50;
+/// One crop-button step: each side moves this many
+/// permille (5% of the source) per tap.
+pub const CANVAS_IMAGE_CROP_STEP_PERMILLE: u32 = 50;
 /// Smallest/largest text size, normalised units (100 = 1%
 /// of board width). The top is the board itself — a
 /// physical bound, not a feature cap.
@@ -191,10 +209,35 @@ pub struct CanvasStroke {
     /// Uniform scale, permille (1000 = drawn size).
     #[serde(default = "default_stroke_scale_permille")]
     pub transform_scale_permille: u32,
+    /// Rotation about the item centre, millidegrees
+    /// clockwise, normalised `0..360000` (0 = unrotated).
+    /// A separate last-writer-wins register from the
+    /// move/resize transform, so an older build's move
+    /// never silently un-rotates the item. Defaulted so
+    /// boards/snapshots from before rotation still load.
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub rotation_millidegrees: i32,
+    /// Unix millis of the newest applied rotation
+    /// (0 = never rotated). LWW key, tie-broken by the
+    /// angle itself.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub rotation_millis: u64,
 }
 
 fn default_stroke_scale_permille() -> u32 {
     1000
+}
+
+/// Serde skip for default rotation fields, so an
+/// unrotated item serialises exactly as before rotation
+/// existed (snapshot frame sizes unchanged).
+fn is_zero_i32(value: &i32) -> bool {
+    *value == 0
+}
+
+/// See [`is_zero_i32`].
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 impl Default for CanvasStroke {
@@ -211,6 +254,8 @@ impl Default for CanvasStroke {
             transform_anchor: [0, 0],
             transform_offset: [0, 0],
             transform_scale_permille: default_stroke_scale_permille(),
+            rotation_millidegrees: 0,
+            rotation_millis: 0,
         }
     }
 }
@@ -261,7 +306,7 @@ impl CanvasStroke {
     pub fn transformed_point(&self, point: CanvasPoint) -> CanvasPoint {
         let scale = i64::from(self.effective_scale_permille());
         let axis = |value: i32, anchor: i32, offset: i32| {
-            let scaled = div_round(i64::from(value - anchor) * scale, 1000);
+            let scaled = div_round((i64::from(value) - i64::from(anchor)) * scale, 1000);
             let out = i64::from(anchor) + scaled + i64::from(offset);
             i32::try_from(out.clamp(0, i64::from(CANVAS_COORD_MAX))).unwrap_or(0)
         };
@@ -271,14 +316,30 @@ impl CanvasStroke {
         ]
     }
 
+    /// Rotation pivot: centre of the move/resize
+    /// transformed (unrotated) bounding box, so rotating
+    /// never moves the pivot itself.
+    #[must_use]
+    pub fn centre(&self) -> Option<[f64; 2]> {
+        let (min, max) = self.unrotated_bounds()?;
+        Some(box_centre(min, max))
+    }
+
     /// All points in draw order, under the current
-    /// transform — what every renderer (screen, PNG,
-    /// SVG) and hit-test sees.
+    /// transform and rotation — what every renderer
+    /// (screen, PNG, SVG) and hit-test sees.
     #[must_use]
     pub fn points(&self) -> Vec<CanvasPoint> {
+        let centre = self.centre();
         self.segments
             .values()
             .flat_map(|s| s.iter().map(|point| self.transformed_point(*point)))
+            .map(|point| match centre {
+                Some(centre) if self.rotation_millidegrees != 0 => {
+                    rotated_point(point, centre, self.rotation_millidegrees)
+                }
+                _ => point,
+            })
             .collect()
     }
 
@@ -299,18 +360,38 @@ impl CanvasStroke {
         bounds
     }
 
-    /// Transformed bounding box, if any point has
-    /// arrived. The transform is uniform scale +
-    /// translation, so transforming the drawn corners
-    /// bounds every transformed point.
+    /// Move/resize transformed (unrotated) bounding box.
+    /// The transform is uniform scale + translation, so
+    /// transforming the drawn corners bounds every
+    /// transformed point.
     #[must_use]
-    pub fn bounds(&self) -> Option<(CanvasPoint, CanvasPoint)> {
+    pub fn unrotated_bounds(&self) -> Option<(CanvasPoint, CanvasPoint)> {
         let (min, max) = self.raw_bounds()?;
         let (a, b) = (self.transformed_point(min), self.transformed_point(max));
         Some((
             [a[0].min(b[0]), a[1].min(b[1])],
             [a[0].max(b[0]), a[1].max(b[1])],
         ))
+    }
+
+    /// Bounding box as rendered (rotation included), if
+    /// any point has arrived.
+    #[must_use]
+    pub fn bounds(&self) -> Option<(CanvasPoint, CanvasPoint)> {
+        if self.rotation_millidegrees == 0 {
+            return self.unrotated_bounds();
+        }
+        let mut bounds: Option<(CanvasPoint, CanvasPoint)> = None;
+        for point in self.points() {
+            bounds = Some(match bounds {
+                None => (point, point),
+                Some((min, max)) => (
+                    [min[0].min(point[0]), min[1].min(point[1])],
+                    [max[0].max(point[0]), max[1].max(point[1])],
+                ),
+            });
+        }
+        bounds
     }
 
     /// SVG-style path commands in normalised coordinates,
@@ -346,6 +427,296 @@ fn div_round(numerator: i64, denominator: i64) -> i64 {
     } else {
         (numerator - denominator / 2) / denominator
     }
+}
+
+/// Normalise an angle to `0..360000` millidegrees.
+#[must_use]
+pub fn normalize_rotation_millidegrees(millidegrees: i32) -> i32 {
+    millidegrees.rem_euclid(CANVAS_ROTATION_FULL_MILLIDEGREES)
+}
+
+/// Whether a wire rotation is well-formed: within one
+/// turn either way (normalised on apply). Refuses forged
+/// angles only; every legitimate rotation passes.
+#[must_use]
+pub fn canvas_rotation_ok(millidegrees: i32) -> bool {
+    (-CANVAS_ROTATION_FULL_MILLIDEGREES..=CANVAS_ROTATION_FULL_MILLIDEGREES).contains(&millidegrees)
+}
+
+/// Rotate `point` about `centre` by `millidegrees`
+/// clockwise (screen coordinates, y down), clamped to
+/// the board. Deterministic rounding, so every member
+/// renders the identical item; a rotated corner past the
+/// board edge clips at the edge like every other
+/// transform here.
+#[must_use]
+pub fn rotated_point(point: CanvasPoint, centre: [f64; 2], millidegrees: i32) -> CanvasPoint {
+    let out = rotated_point_unclamped(point, centre, millidegrees);
+    [
+        out[0].clamp(0, CANVAS_COORD_MAX),
+        out[1].clamp(0, CANVAS_COORD_MAX),
+    ]
+}
+
+/// [`rotated_point`] without the board clamp, for
+/// bounding-box arithmetic that must see the overhang.
+#[must_use]
+pub fn rotated_point_unclamped(
+    point: CanvasPoint,
+    centre: [f64; 2],
+    millidegrees: i32,
+) -> CanvasPoint {
+    let angle = f64::from(normalize_rotation_millidegrees(millidegrees)).to_radians() / 1000.0;
+    let (sin, cos) = angle.sin_cos();
+    let dx = f64::from(point[0]) - centre[0];
+    let dy = f64::from(point[1]) - centre[1];
+    #[expect(clippy::cast_possible_truncation)]
+    [
+        (centre[0] + dx * cos - dy * sin).round() as i32,
+        (centre[1] + dx * sin + dy * cos).round() as i32,
+    ]
+}
+
+/// Inverse of [`rotated_point`]: where a board tap lands
+/// in an item's unrotated frame, for hit-testing a
+/// rotated item with its axis-aligned geometry.
+#[must_use]
+pub fn unrotated_point(point: CanvasPoint, centre: [f64; 2], millidegrees: i32) -> CanvasPoint {
+    rotated_point_unclamped(point, centre, -millidegrees)
+}
+
+/// Centre of an axis-aligned box, for rotation pivots.
+#[must_use]
+pub fn box_centre(start: CanvasPoint, end: CanvasPoint) -> [f64; 2] {
+    [
+        f64::from(start[0] + end[0]) / 2.0,
+        f64::from(start[1] + end[1]) / 2.0,
+    ]
+}
+
+/// Approximate rendered size of a text label
+/// (`width`, `height`) in normalised units: ~0.6em per
+/// char on the longest line, 1.2em per line. The one
+/// estimate hit-testing, the rotation pivot and the
+/// on-screen box all share, so they never disagree
+/// about where the label is. Rendering only — never on
+/// the wire.
+#[must_use]
+pub fn canvas_text_box_size(text: &CanvasText) -> (i64, i64) {
+    let label = text.text();
+    let lines = label.lines().count().max(1);
+    let chars = label
+        .lines()
+        .map(|line| line.chars().count())
+        .max()
+        .unwrap_or(1);
+    (
+        i64::from(text.size) * 3 * i64::try_from(chars).unwrap_or(1) / 5,
+        i64::from(text.size) * 6 * i64::try_from(lines).unwrap_or(1) / 5,
+    )
+}
+
+/// Rotation pivot of a text label: centre of its
+/// approximate rendered box.
+#[must_use]
+pub fn canvas_text_centre(text: &CanvasText) -> [f64; 2] {
+    let (width, height) = canvas_text_box_size(text);
+    #[expect(clippy::cast_precision_loss)]
+    [
+        f64::from(text.position[0]) + width as f64 / 2.0,
+        f64::from(text.position[1]) + height as f64 / 2.0,
+    ]
+}
+
+/// One item's rotation register: the angle plus its
+/// last-writer-wins stamp. Held on the board when it
+/// arrives before its item (author must match when the
+/// item lands), so rotate-before-item delivery
+/// converges instead of dropping the rotation. Separate
+/// from the move/resize transform register, so the two
+/// never rewind each other.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanvasRotation {
+    /// Author peer id (must equal the item author).
+    pub author: String,
+    /// Angle, millidegrees clockwise, normalised.
+    pub millidegrees: i32,
+    /// Unix millis the rotation was made (LWW key).
+    pub rotation_millis: u64,
+}
+
+impl CanvasRotation {
+    /// Deterministic ordering key: newest wins; equal
+    /// millis break by the angle so concurrent rotations
+    /// converge in any delivery order.
+    fn key(&self) -> (u64, i32) {
+        (self.rotation_millis, self.millidegrees)
+    }
+}
+
+/// One rotation entry in a snapshot chunk.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanvasRotationEntry {
+    /// Item the rotation belongs to.
+    pub item_id: Uuid,
+    /// Author peer id (must equal the item author).
+    pub author: String,
+    /// Angle, millidegrees clockwise, normalised.
+    pub millidegrees: i32,
+    /// Unix millis the rotation was made (LWW key).
+    pub rotation_millis: u64,
+}
+
+/// Visible window of an inserted image, in permille of
+/// the source pixels (`0..=1000` per edge): the full
+/// image is `0,0,1000,1000`. Cropping never touches the
+/// bytes — every member keeps the whole verified file
+/// and renders only this window stretched over the
+/// placement box, so un-cropping is lossless and a crop
+/// frame is tiny however large the image is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanvasImageCrop {
+    /// Left edge, permille of source width.
+    pub left: u32,
+    /// Top edge, permille of source height.
+    pub top: u32,
+    /// Right edge, permille of source width.
+    pub right: u32,
+    /// Bottom edge, permille of source height.
+    pub bottom: u32,
+}
+
+impl Default for CanvasImageCrop {
+    fn default() -> Self {
+        Self::FULL
+    }
+}
+
+impl CanvasImageCrop {
+    /// The whole image, uncropped.
+    pub const FULL: Self = Self {
+        left: 0,
+        top: 0,
+        right: 1000,
+        bottom: 1000,
+    };
+
+    /// Whether this window shows the whole image.
+    #[must_use]
+    pub fn is_full(self) -> bool {
+        self == Self::FULL
+    }
+
+    /// Window width, permille of source width.
+    #[must_use]
+    pub fn width_permille(self) -> u32 {
+        self.right.saturating_sub(self.left)
+    }
+
+    /// Window height, permille of source height.
+    #[must_use]
+    pub fn height_permille(self) -> u32 {
+        self.bottom.saturating_sub(self.top)
+    }
+
+    /// Deterministic ordering key parts (after the LWW
+    /// stamp): concurrent crops converge in any order.
+    fn key(self) -> (u32, u32, u32, u32) {
+        (self.left, self.top, self.right, self.bottom)
+    }
+}
+
+/// Whether a wire crop window is well-formed: edges on
+/// the source, window at least the minimum visible size.
+#[must_use]
+pub fn canvas_image_crop_ok(crop: CanvasImageCrop) -> bool {
+    crop.left < crop.right
+        && crop.top < crop.bottom
+        && crop.right <= 1000
+        && crop.bottom <= 1000
+        && crop.width_permille() >= CANVAS_IMAGE_CROP_MIN_PERMILLE
+        && crop.height_permille() >= CANVAS_IMAGE_CROP_MIN_PERMILLE
+}
+
+/// Step a crop window one button tap: `direction > 0`
+/// insets every side (crop tighter, clamped at the
+/// minimum window, centred), `< 0` outsets toward the
+/// full image, `0` resets to full. `None` when the step
+/// changes nothing (already tightest/full), so the app
+/// sends no no-op frame.
+#[must_use]
+pub fn stepped_image_crop(crop: CanvasImageCrop, direction: i32) -> Option<CanvasImageCrop> {
+    if !canvas_image_crop_ok(crop) {
+        return None;
+    }
+    let step = CANVAS_IMAGE_CROP_STEP_PERMILLE;
+    let next = if direction > 0 {
+        // Inset, but never past the minimum window: the
+        // last tap lands exactly on it instead of refusing.
+        let inset_x = step.min((crop.width_permille() - CANVAS_IMAGE_CROP_MIN_PERMILLE) / 2);
+        let inset_y = step.min((crop.height_permille() - CANVAS_IMAGE_CROP_MIN_PERMILLE) / 2);
+        CanvasImageCrop {
+            left: crop.left + inset_x,
+            top: crop.top + inset_y,
+            right: crop.right - inset_x,
+            bottom: crop.bottom - inset_y,
+        }
+    } else if direction < 0 {
+        CanvasImageCrop {
+            left: crop.left.saturating_sub(step),
+            top: crop.top.saturating_sub(step),
+            right: (crop.right + step).min(1000),
+            bottom: (crop.bottom + step).min(1000),
+        }
+    } else {
+        CanvasImageCrop::FULL
+    };
+    (next != crop && canvas_image_crop_ok(next)).then_some(next)
+}
+
+/// One image's crop register: the window plus its
+/// last-writer-wins stamp. Held on the board when it
+/// arrives before its image's pieces (author must match
+/// when the image lands), so crop-before-image delivery
+/// converges instead of dropping the crop. Separate from
+/// the move/resize and rotation registers, so none of
+/// them rewinds another.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanvasImageCropRegister {
+    /// Author peer id (must equal the image author).
+    pub author: String,
+    /// Visible window, permille of the source.
+    pub crop: CanvasImageCrop,
+    /// Unix millis the crop was made (LWW key).
+    pub crop_millis: u64,
+}
+
+impl CanvasImageCropRegister {
+    /// Deterministic ordering key: newest wins; equal
+    /// millis break by the window itself.
+    fn key(&self) -> (u64, u32, u32, u32, u32) {
+        let (left, top, right, bottom) = self.crop.key();
+        (self.crop_millis, left, top, right, bottom)
+    }
+}
+
+/// One held image-crop entry in a snapshot chunk.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanvasImageCropEntry {
+    /// Image the crop belongs to.
+    pub image_id: Uuid,
+    /// Author peer id (must equal the image author).
+    pub author: String,
+    /// Visible window, permille of the source.
+    pub crop: CanvasImageCrop,
+    /// Unix millis the crop was made (LWW key).
+    pub crop_millis: u64,
+}
+
+/// Serde skip for a full crop window, so an uncropped
+/// image serialises exactly as before crop existed.
+fn is_full_crop(crop: &CanvasImageCrop) -> bool {
+    crop.is_full()
 }
 
 /// A stroke move/resize: uniform scale about `anchor`
@@ -436,6 +807,11 @@ pub fn moved_stroke_transform(stroke: &CanvasStroke, dx: i32, dy: i32) -> Canvas
     }
     let dx = dx.clamp(-min[0], CANVAS_COORD_MAX - max[0]);
     let dy = dy.clamp(-min[1], CANVAS_COORD_MAX - max[1]);
+    if dx == 0 && dy == 0 {
+        // Already against the edge: no-op (an anchor-only
+        // change would fan a frame that moves nothing).
+        return stroke.transform();
+    }
     transform.offset = [
         transform.offset[0].saturating_add(dx),
         transform.offset[1].saturating_add(dy),
@@ -515,10 +891,16 @@ pub fn resized_stroke_transform(
         let scale = i64::from(transform.scale_permille);
         [
             i64::from(transform.anchor[0])
-                + div_round(i64::from(point[0] - transform.anchor[0]) * scale, 1000)
+                + div_round(
+                    (i64::from(point[0]) - i64::from(transform.anchor[0])) * scale,
+                    1000,
+                )
                 + i64::from(transform.offset[0]),
             i64::from(transform.anchor[1])
-                + div_round(i64::from(point[1] - transform.anchor[1]) * scale, 1000)
+                + div_round(
+                    (i64::from(point[1]) - i64::from(transform.anchor[1])) * scale,
+                    1000,
+                )
                 + i64::from(transform.offset[1]),
         ]
     };
@@ -535,7 +917,9 @@ pub fn resized_stroke_transform(
         transform.offset[axis] =
             transform.offset[axis].saturating_add(i32::try_from(shift).unwrap_or(0));
     }
-    if transform.same_geometry(&current) {
+    if transform.offset == current.offset && transform.scale_permille == current.scale_permille {
+        // Scale/offset unchanged (an anchor-only change
+        // moves nothing): no-op.
         return current;
     }
     transform
@@ -574,6 +958,19 @@ pub struct CanvasText {
     /// move tool still load.
     #[serde(default)]
     pub transform_millis: u64,
+    /// Rotation about the item centre, millidegrees
+    /// clockwise, normalised `0..360000` (0 = unrotated).
+    /// A separate last-writer-wins register from the
+    /// move/resize transform, so an older build's move
+    /// never silently un-rotates the item. Defaulted so
+    /// boards/snapshots from before rotation still load.
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub rotation_millidegrees: i32,
+    /// Unix millis of the newest applied rotation
+    /// (0 = never rotated). LWW key, tie-broken by the
+    /// angle itself.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub rotation_millis: u64,
 }
 
 impl CanvasText {
@@ -741,6 +1138,19 @@ pub struct CanvasShape {
     /// load.
     #[serde(default)]
     pub transform_millis: u64,
+    /// Rotation about the item centre, millidegrees
+    /// clockwise, normalised `0..360000` (0 = unrotated).
+    /// A separate last-writer-wins register from the
+    /// move/resize transform, so an older build's move
+    /// never silently un-rotates the item. Defaulted so
+    /// boards/snapshots from before rotation still load.
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub rotation_millidegrees: i32,
+    /// Unix millis of the newest applied rotation
+    /// (0 = never rotated). LWW key, tie-broken by the
+    /// angle itself.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub rotation_millis: u64,
 }
 
 impl CanvasShape {
@@ -761,7 +1171,13 @@ impl CanvasShape {
     /// member renders the identical shape.
     #[must_use]
     pub fn outline_polylines(&self) -> Vec<Vec<CanvasPoint>> {
-        shape_outline_polylines(self.kind, self.start, self.end)
+        shape_outline_polylines_rotated(self.kind, self.start, self.end, self.rotation_millidegrees)
+    }
+
+    /// Rotation pivot: centre of the drag box.
+    #[must_use]
+    pub fn centre(&self) -> [f64; 2] {
+        box_centre(self.start, self.end)
     }
 
     /// SVG-style path commands in normalised coordinates,
@@ -769,7 +1185,7 @@ impl CanvasShape {
     /// Closed kinds end with `Z` so `fill` paints the area.
     #[must_use]
     pub fn path_commands(&self) -> String {
-        shape_path_commands(self.kind, self.start, self.end)
+        shape_path_commands_rotated(self.kind, self.start, self.end, self.rotation_millidegrees)
     }
 }
 
@@ -886,6 +1302,61 @@ pub fn shape_path_commands(kind: CanvasShapeKind, start: CanvasPoint, end: Canva
     out
 }
 
+/// Outline polylines for one shape geometry rotated
+/// about its box centre (see
+/// [`CanvasShape::outline_polylines`]).
+#[must_use]
+pub fn shape_outline_polylines_rotated(
+    kind: CanvasShapeKind,
+    start: CanvasPoint,
+    end: CanvasPoint,
+    rotation_millidegrees: i32,
+) -> Vec<Vec<CanvasPoint>> {
+    let lines = shape_outline_polylines(kind, start, end);
+    if rotation_millidegrees == 0 {
+        return lines;
+    }
+    let centre = box_centre(start, end);
+    lines
+        .into_iter()
+        .map(|line| {
+            line.into_iter()
+                .map(|point| rotated_point(point, centre, rotation_millidegrees))
+                .collect()
+        })
+        .collect()
+}
+
+/// SVG-style path commands for one rotated shape
+/// geometry. The app move-drag preview uses this so a
+/// rotated shape stays rotated while it is dragged.
+#[must_use]
+pub fn shape_path_commands_rotated(
+    kind: CanvasShapeKind,
+    start: CanvasPoint,
+    end: CanvasPoint,
+    rotation_millidegrees: i32,
+) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for line in shape_outline_polylines_rotated(kind, start, end, rotation_millidegrees) {
+        for (index, [x, y]) in line.iter().enumerate() {
+            if index == 0 {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                let _ = write!(out, "M {x} {y}");
+            } else {
+                let _ = write!(out, " L {x} {y}");
+            }
+        }
+    }
+    if kind.is_closed() {
+        out.push_str(" Z");
+    }
+    out
+}
+
 /// Squared distance from `point` to the nearest point of
 /// a shape, normalised units². A filled closed shape
 /// contains its interior (distance 0 inside); an unfilled
@@ -898,12 +1369,21 @@ pub fn shape_hit_distance_sq(
     filled: bool,
     start: CanvasPoint,
     end: CanvasPoint,
+    rotation_millidegrees: i32,
     point: CanvasPoint,
 ) -> i64 {
-    if filled && kind.is_closed() && shape_contains_point(kind, start, end, point) {
+    // Filled interior is tested in the unrotated frame;
+    // the outline distance uses the rotated outline, so
+    // both describe the shape as rendered.
+    let unrotated = if rotation_millidegrees == 0 {
+        point
+    } else {
+        unrotated_point(point, box_centre(start, end), rotation_millidegrees)
+    };
+    if filled && kind.is_closed() && shape_contains_point(kind, start, end, unrotated) {
         return 0;
     }
-    shape_outline_polylines(kind, start, end)
+    shape_outline_polylines_rotated(kind, start, end, rotation_millidegrees)
         .iter()
         .flat_map(|line| line.windows(2))
         .map(|pair| segment_distance_sq(pair[0], pair[1], point))
@@ -921,25 +1401,22 @@ pub fn shape_hit_distance_sq(
 /// boundaries are crossed in draw order — the split into
 /// wire segments is invisible to the finger, and points
 /// are measured under the stroke's move/resize transform
-/// at its painted width. Hit-testing
+/// and rotation at its painted width. Hit-testing
 /// for the move tool only — never on the wire.
 #[must_use]
 pub fn stroke_hit_distance_sq(stroke: &CanvasStroke, point: CanvasPoint) -> i64 {
     let mut centreline_sq = i64::MAX;
     let mut previous: Option<CanvasPoint> = None;
-    for segment in stroke.segments.values() {
-        for &raw in segment {
-            let current = stroke.transformed_point(raw);
-            centreline_sq = match previous {
-                Some(prev) => centreline_sq.min(segment_distance_sq(prev, current, point)),
-                None => {
-                    let dx = i64::from(current[0] - point[0]);
-                    let dy = i64::from(current[1] - point[1]);
-                    dx * dx + dy * dy
-                }
-            };
-            previous = Some(current);
-        }
+    for current in stroke.points() {
+        centreline_sq = match previous {
+            Some(prev) => centreline_sq.min(segment_distance_sq(prev, current, point)),
+            None => {
+                let dx = i64::from(current[0] - point[0]);
+                let dy = i64::from(current[1] - point[1]);
+                dx * dx + dy * dy
+            }
+        };
+        previous = Some(current);
     }
     if centreline_sq == i64::MAX {
         return i64::MAX;
@@ -1191,9 +1668,40 @@ pub struct CanvasImage {
     /// sender's claimed flag is never trusted.
     #[serde(default)]
     pub verified: bool,
+    /// Rotation about the item centre, millidegrees
+    /// clockwise, normalised `0..360000` (0 = unrotated).
+    /// A separate last-writer-wins register from the
+    /// move/resize transform, so an older build's move
+    /// never silently un-rotates the item. Defaulted so
+    /// boards/snapshots from before rotation still load.
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub rotation_millidegrees: i32,
+    /// Unix millis of the newest applied rotation
+    /// (0 = never rotated). LWW key, tie-broken by the
+    /// angle itself.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub rotation_millis: u64,
+    /// Visible crop window (full = uncropped). A
+    /// separate last-writer-wins register from the
+    /// move/resize transform and rotation, so an older
+    /// build's move never silently un-crops the image.
+    /// Defaulted so boards/snapshots from before crop
+    /// still load.
+    #[serde(default, skip_serializing_if = "is_full_crop")]
+    pub crop: CanvasImageCrop,
+    /// Unix millis of the newest applied crop (0 = never
+    /// cropped). LWW key, tie-broken by the window.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub crop_millis: u64,
 }
 
 impl CanvasImage {
+    /// Rotation pivot: centre of the placement box.
+    #[must_use]
+    pub fn centre(&self) -> [f64; 2] {
+        box_centre(self.start, self.end)
+    }
+
     /// Whether the whole verified file is present.
     #[must_use]
     pub fn is_complete(&self) -> bool {
@@ -1328,7 +1836,19 @@ fn canvas_image_piece_ok(
 /// inside, else to the nearest edge. Hit-testing for
 /// the move tool only — never on the wire.
 #[must_use]
-pub fn image_hit_distance_sq(start: CanvasPoint, end: CanvasPoint, point: CanvasPoint) -> i64 {
+pub fn image_hit_distance_sq(
+    start: CanvasPoint,
+    end: CanvasPoint,
+    rotation_millidegrees: i32,
+    point: CanvasPoint,
+) -> i64 {
+    // Tested in the unrotated frame, so the box the
+    // finger grabs is the rotated box on screen.
+    let point = if rotation_millidegrees == 0 {
+        point
+    } else {
+        unrotated_point(point, box_centre(start, end), rotation_millidegrees)
+    };
     let (x0, x1) = (start[0].min(end[0]), start[0].max(end[0]));
     let (y0, y1) = (start[1].min(end[1]), start[1].max(end[1]));
     let dx = i64::from((x0 - point[0]).max(point[0] - x1).max(0));
@@ -1780,6 +2300,26 @@ pub enum CanvasOp {
         /// Unix millis the transform was made.
         transform_millis: u64,
     },
+    /// Crop one image (author only): set its visible
+    /// window. One frame carries the whole window; the
+    /// bytes never change, so un-cropping restores the
+    /// full picture. Older builds drop the unknown op
+    /// and keep showing the full image.
+    ImageCrop {
+        /// Conversation the board belongs to.
+        conversation_id: Uuid,
+        /// Image id.
+        image_id: Uuid,
+        /// Author peer id (must equal the frame sender and
+        /// the image author).
+        author: String,
+        /// Epoch the image lives in.
+        epoch: u64,
+        /// Visible window, permille of the source.
+        crop: CanvasImageCrop,
+        /// Unix millis the crop was made (LWW key).
+        crop_millis: u64,
+    },
     /// Re-layer one item (author only): set its fractional
     /// z-key. One frame carries the whole layer; older
     /// builds drop the unknown op and keep legacy order.
@@ -1797,6 +2337,28 @@ pub enum CanvasOp {
         key: Vec<i64>,
         /// Unix millis the reorder was made (LWW key).
         z_millis: u64,
+    },
+    /// Rotate one item about its centre (author only):
+    /// set its rotation register. One frame carries the
+    /// whole angle; older builds drop the unknown op and
+    /// keep the item unrotated. Separate from the
+    /// move/resize transform so neither register rewinds
+    /// the other.
+    Rotate {
+        /// Conversation the board belongs to.
+        conversation_id: Uuid,
+        /// Item to rotate (any kind).
+        item_id: Uuid,
+        /// Author peer id (must equal the frame sender and
+        /// the item author).
+        author: String,
+        /// Epoch the item lives in.
+        epoch: u64,
+        /// Angle, millidegrees clockwise (normalised on
+        /// apply).
+        millidegrees: i32,
+        /// Unix millis the rotation was made (LWW key).
+        rotation_millis: u64,
     },
     /// Erase one stroke, text label, shape or image
     /// (author only).
@@ -1865,6 +2427,14 @@ pub enum CanvasOp {
         /// Defaulted so older builds' chunks still parse.
         #[serde(default)]
         z_orders: Vec<CanvasZOrderEntry>,
+        /// Held rotations for items not in this chunk.
+        /// Defaulted so older builds' chunks still parse.
+        #[serde(default)]
+        rotations: Vec<CanvasRotationEntry>,
+        /// Held image crops for images not in this chunk.
+        /// Defaulted so older builds' chunks still parse.
+        #[serde(default)]
+        image_crops: Vec<CanvasImageCropEntry>,
     },
     /// Legacy whole-board snapshot in one frame, kept so
     /// older builds' answers still merge. New code answers
@@ -1895,6 +2465,14 @@ pub enum CanvasOp {
         /// builds' snapshots still parse.
         #[serde(default)]
         z_orders: Vec<CanvasZOrderEntry>,
+        /// Held rotations. Defaulted so older builds'
+        /// snapshots still parse.
+        #[serde(default)]
+        rotations: Vec<CanvasRotationEntry>,
+        /// Held image crops for images not in this chunk.
+        /// Defaulted so older builds' chunks still parse.
+        #[serde(default)]
+        image_crops: Vec<CanvasImageCropEntry>,
     },
 }
 
@@ -1927,7 +2505,13 @@ impl CanvasOp {
             | Self::ImageTransform {
                 conversation_id, ..
             }
+            | Self::ImageCrop {
+                conversation_id, ..
+            }
             | Self::ZOrder {
+                conversation_id, ..
+            }
+            | Self::Rotate {
                 conversation_id, ..
             }
             | Self::Erase {
@@ -1961,7 +2545,9 @@ impl CanvasOp {
             | Self::ShapeTransform { author, .. }
             | Self::ImagePiece { author, .. }
             | Self::ImageTransform { author, .. }
+            | Self::ImageCrop { author, .. }
             | Self::ZOrder { author, .. }
+            | Self::Rotate { author, .. }
             | Self::Erase { author, .. }
             | Self::Clear { author, .. }
             | Self::SyncRequest { author, .. }
@@ -2025,9 +2611,15 @@ pub enum CanvasOutcome {
     /// An image move/resize was applied (or held pending
     /// its image).
     ImageTransformed,
+    /// An image crop was applied (or held pending its
+    /// image's pieces).
+    ImageCropped,
     /// An item was re-layered (or the layer is held until
     /// its item arrives).
     ZOrdered,
+    /// An item was rotated (or the rotation is held until
+    /// its item arrives).
+    Rotated,
     /// The stroke was erased (tombstone recorded).
     Erased,
     /// The board cleared to a newer epoch.
@@ -2102,6 +2694,22 @@ pub struct CanvasBoard {
     /// on erase.
     #[serde(default)]
     pub z_orders: HashMap<Uuid, CanvasZOrder>,
+    /// Rotations waiting for their item to arrive, by
+    /// item id. Applied on landing only when the author
+    /// matches the item author, so a planted foreign
+    /// rotation never turns someone else's item.
+    /// Defaulted for boards saved before rotation;
+    /// cleared with the epoch and on erase.
+    #[serde(default)]
+    pub pending_rotations: HashMap<Uuid, CanvasRotation>,
+    /// Crops waiting for their image to arrive, by image
+    /// id. Applied on landing only when the author
+    /// matches the image author, so a planted foreign
+    /// crop never windows someone else's image.
+    /// Defaulted for boards saved before crop; cleared
+    /// with the epoch and on erase.
+    #[serde(default)]
+    pub pending_image_crops: HashMap<Uuid, CanvasImageCropRegister>,
 }
 
 impl CanvasBoard {
@@ -2119,6 +2727,8 @@ impl CanvasBoard {
         self.pending_shape_transforms.clear();
         self.pending_image_transforms.clear();
         self.z_orders.clear();
+        self.pending_rotations.clear();
+        self.pending_image_crops.clear();
     }
 
     /// Live strokes in render order (start time, then id
@@ -2186,6 +2796,124 @@ impl CanvasBoard {
             return Some(&item.author);
         }
         self.images.get(&item_id).map(|item| item.author.as_str())
+    }
+
+    /// Current rotation of a live item
+    /// `(millidegrees, rotation_millis)`, whichever kind.
+    #[must_use]
+    pub fn item_rotation(&self, item_id: Uuid) -> Option<(i32, u64)> {
+        if let Some(item) = self.strokes.get(&item_id) {
+            return Some((item.rotation_millidegrees, item.rotation_millis));
+        }
+        if let Some(item) = self.texts.get(&item_id) {
+            return Some((item.rotation_millidegrees, item.rotation_millis));
+        }
+        if let Some(item) = self.shapes.get(&item_id) {
+            return Some((item.rotation_millidegrees, item.rotation_millis));
+        }
+        self.images
+            .get(&item_id)
+            .map(|item| (item.rotation_millidegrees, item.rotation_millis))
+    }
+
+    /// Build the op that rotates our own item by
+    /// `delta_millidegrees` from its current angle, or
+    /// `None` when the item is not ours / the step is a
+    /// whole turn. The stamp is forced past the item's
+    /// current rotation version, so rapid taps in one
+    /// millisecond still order.
+    #[must_use]
+    pub fn rotate_op_for(
+        &self,
+        conversation_id: Uuid,
+        item_id: Uuid,
+        author: &str,
+        delta_millidegrees: i32,
+        rotation_millis: u64,
+    ) -> Option<CanvasOp> {
+        if self.item_author(item_id) != Some(author) {
+            return None;
+        }
+        let (current, version) = self.item_rotation(item_id)?;
+        let angle = normalize_rotation_millidegrees(current.saturating_add(delta_millidegrees));
+        if angle == normalize_rotation_millidegrees(current) {
+            return None;
+        }
+        Some(rotation_op(
+            conversation_id,
+            item_id,
+            author,
+            self.epoch,
+            angle,
+            rotation_millis.max(version + 1),
+        ))
+    }
+
+    /// Current crop of a live image
+    /// `(window, crop_millis)`, if it exists.
+    #[must_use]
+    pub fn image_crop(&self, image_id: Uuid) -> Option<(CanvasImageCrop, u64)> {
+        self.images
+            .get(&image_id)
+            .map(|image| (image.crop, image.crop_millis))
+    }
+
+    /// Build the op that steps our own image's crop one
+    /// button tap (`direction > 0` tighter, `< 0` looser,
+    /// `0` reset to full), or `None` when the image is
+    /// not ours / the step changes nothing. The stamp is
+    /// forced past the image's current crop version, so
+    /// rapid taps in one millisecond still order.
+    #[must_use]
+    pub fn crop_op_for(
+        &self,
+        conversation_id: Uuid,
+        image_id: Uuid,
+        author: &str,
+        direction: i32,
+        crop_millis: u64,
+    ) -> Option<CanvasOp> {
+        let image = self.images.get(&image_id)?;
+        if image.author != author {
+            return None;
+        }
+        let crop = stepped_image_crop(image.crop, direction)?;
+        Some(image_crop_op(
+            conversation_id,
+            image_id,
+            author,
+            self.epoch,
+            crop,
+            crop_millis.max(image.crop_millis + 1),
+        ))
+    }
+
+    /// Take a held crop for a just-landed image when it
+    /// is the image author's and newer than the image's
+    /// own register. A foreign held crop is dropped
+    /// here, never applied.
+    fn take_pending_image_crop(
+        &mut self,
+        image_id: Uuid,
+        author: &str,
+        current: (u64, u32, u32, u32, u32),
+    ) -> Option<CanvasImageCropRegister> {
+        let pending = self.pending_image_crops.remove(&image_id)?;
+        (pending.author == author && pending.key() > current).then_some(pending)
+    }
+
+    /// Take a held rotation for a just-landed item when
+    /// it is the item author's and newer than the item's
+    /// own register. A foreign held rotation is dropped
+    /// here, never applied.
+    fn take_pending_rotation(
+        &mut self,
+        item_id: Uuid,
+        author: &str,
+        current: (u64, i32),
+    ) -> Option<CanvasRotation> {
+        let pending = self.pending_rotations.remove(&item_id)?;
+        (pending.author == author && pending.key() > current).then_some(pending)
     }
 
     /// Every live item in unified paint order, back to
@@ -2596,6 +3324,8 @@ impl CanvasBoard {
                     images,
                     tombstones,
                     z_orders: Vec::new(),
+                    rotations: Vec::new(),
+                    image_crops: Vec::new(),
                 },
             )
             .collect();
@@ -2635,6 +3365,88 @@ impl CanvasBoard {
                 images: Vec::new(),
                 tombstones: Vec::new(),
                 z_orders: group.to_vec(),
+                rotations: Vec::new(),
+                image_crops: Vec::new(),
+            });
+        }
+        // Held rotations chunk after the layers, same
+        // rule: a requester holding the items converges,
+        // entries for absent items are held until they
+        // land. Live items carry their own rotation in
+        // their record, so only held ones travel here.
+        let mut rotation_entries: Vec<CanvasRotationEntry> = self
+            .pending_rotations
+            .iter()
+            .filter(|(id, entry)| {
+                !self.tombstones.contains(id)
+                    && canvas_rotation_ok(entry.millidegrees)
+                    && self
+                        .item_author(**id)
+                        .is_none_or(|item_author| item_author == entry.author)
+            })
+            .map(|(id, entry)| CanvasRotationEntry {
+                item_id: *id,
+                author: entry.author.clone(),
+                millidegrees: normalize_rotation_millidegrees(entry.millidegrees),
+                rotation_millis: entry.rotation_millis,
+            })
+            .collect();
+        rotation_entries.sort_by_key(|entry| entry.item_id);
+        for group in rotation_entries.chunks(SNAPSHOT_ROTATIONS_PER_CHUNK) {
+            ops.push(CanvasOp::SnapshotChunk {
+                conversation_id,
+                author: author.to_string(),
+                epoch: self.epoch,
+                snapshot_id,
+                index: 0,
+                total: 0,
+                strokes: Vec::new(),
+                texts: Vec::new(),
+                shapes: Vec::new(),
+                images: Vec::new(),
+                tombstones: Vec::new(),
+                z_orders: Vec::new(),
+                rotations: group.to_vec(),
+                image_crops: Vec::new(),
+            });
+        }
+        // Held image crops chunk last, same rule as held
+        // rotations: live images carry their own crop in
+        // their record, so only held ones travel here.
+        let mut crop_entries: Vec<CanvasImageCropEntry> = self
+            .pending_image_crops
+            .iter()
+            .filter(|(id, entry)| {
+                !self.tombstones.contains(id)
+                    && canvas_image_crop_ok(entry.crop)
+                    && self
+                        .item_author(**id)
+                        .is_none_or(|item_author| item_author == entry.author)
+            })
+            .map(|(id, entry)| CanvasImageCropEntry {
+                image_id: *id,
+                author: entry.author.clone(),
+                crop: entry.crop,
+                crop_millis: entry.crop_millis,
+            })
+            .collect();
+        crop_entries.sort_by_key(|entry| entry.image_id);
+        for group in crop_entries.chunks(SNAPSHOT_IMAGE_CROPS_PER_CHUNK) {
+            ops.push(CanvasOp::SnapshotChunk {
+                conversation_id,
+                author: author.to_string(),
+                epoch: self.epoch,
+                snapshot_id,
+                index: 0,
+                total: 0,
+                strokes: Vec::new(),
+                texts: Vec::new(),
+                shapes: Vec::new(),
+                images: Vec::new(),
+                tombstones: Vec::new(),
+                z_orders: Vec::new(),
+                rotations: Vec::new(),
+                image_crops: group.to_vec(),
             });
         }
         let total = u32::try_from(ops.len()).unwrap_or(u32::MAX);
@@ -2675,6 +3487,26 @@ impl CanvasBoard {
                     author: entry.author.clone(),
                     key: entry.key.clone(),
                     z_millis: entry.z_millis,
+                })
+                .collect(),
+            rotations: self
+                .pending_rotations
+                .iter()
+                .map(|(id, entry)| CanvasRotationEntry {
+                    item_id: *id,
+                    author: entry.author.clone(),
+                    millidegrees: entry.millidegrees,
+                    rotation_millis: entry.rotation_millis,
+                })
+                .collect(),
+            image_crops: self
+                .pending_image_crops
+                .iter()
+                .map(|(id, entry)| CanvasImageCropEntry {
+                    image_id: *id,
+                    author: entry.author.clone(),
+                    crop: entry.crop,
+                    crop_millis: entry.crop_millis,
                 })
                 .collect(),
         }
@@ -2789,6 +3621,8 @@ impl CanvasBoard {
                 end: *end,
                 started_millis: *started_millis,
                 transform_millis: 0,
+                rotation_millidegrees: 0,
+                rotation_millis: 0,
             }),
             CanvasOp::ShapeTransform {
                 shape_id,
@@ -2850,6 +3684,14 @@ impl CanvasBoard {
                 *end,
                 *transform_millis,
             ),
+            CanvasOp::ImageCrop {
+                image_id,
+                author,
+                epoch,
+                crop,
+                crop_millis,
+                ..
+            } => self.apply_image_crop(*image_id, author, *epoch, *crop, *crop_millis),
             CanvasOp::ZOrder {
                 item_id,
                 author,
@@ -2858,6 +3700,14 @@ impl CanvasBoard {
                 z_millis,
                 ..
             } => self.apply_z_order(*item_id, author, *epoch, key, *z_millis),
+            CanvasOp::Rotate {
+                item_id,
+                author,
+                epoch,
+                millidegrees,
+                rotation_millis,
+                ..
+            } => self.apply_rotation(*item_id, author, *epoch, *millidegrees, *rotation_millis),
             CanvasOp::Erase {
                 stroke_id, author, ..
             } => {
@@ -2895,6 +3745,8 @@ impl CanvasBoard {
                 self.pending_shape_transforms.remove(stroke_id);
                 self.pending_image_transforms.remove(stroke_id);
                 self.z_orders.remove(stroke_id);
+                self.pending_rotations.remove(stroke_id);
+                self.pending_image_crops.remove(stroke_id);
                 if self.tombstones.insert(*stroke_id) {
                     CanvasOutcome::Erased
                 } else {
@@ -2919,12 +3771,24 @@ impl CanvasBoard {
                 images,
                 tombstones,
                 z_orders,
+                rotations,
+                image_crops,
                 ..
             } => {
                 if *total == 0 || index >= total {
                     return CanvasOutcome::Invalid;
                 }
-                self.merge_snapshot(*epoch, strokes, texts, shapes, images, tombstones, z_orders)
+                self.merge_snapshot(
+                    *epoch,
+                    strokes,
+                    texts,
+                    shapes,
+                    images,
+                    tombstones,
+                    z_orders,
+                    rotations,
+                    image_crops,
+                )
             }
             CanvasOp::Snapshot {
                 epoch,
@@ -2934,8 +3798,20 @@ impl CanvasBoard {
                 images,
                 tombstones,
                 z_orders,
+                rotations,
+                image_crops,
                 ..
-            } => self.merge_snapshot(*epoch, strokes, texts, shapes, images, tombstones, z_orders),
+            } => self.merge_snapshot(
+                *epoch,
+                strokes,
+                texts,
+                shapes,
+                images,
+                tombstones,
+                z_orders,
+                rotations,
+                image_crops,
+            ),
         }
     }
 
@@ -2989,6 +3865,8 @@ impl CanvasBoard {
                 transform_anchor: [0, 0],
                 transform_offset: [0, 0],
                 transform_scale_permille: default_stroke_scale_permille(),
+                rotation_millidegrees: 0,
+                rotation_millis: 0,
             });
         if is_new
             && stroke.author == author
@@ -3000,6 +3878,15 @@ impl CanvasBoard {
             stroke.transform_offset = pending.offset;
             stroke.transform_scale_permille = pending.scale_permille;
             stroke.transform_millis = pending.transform_millis;
+        }
+        if is_new
+            && stroke.author == author
+            && let Some(pending) = self.pending_rotations.remove(&stroke_id)
+            && pending.author == author
+            && pending.key() > (stroke.rotation_millis, stroke.rotation_millidegrees)
+        {
+            stroke.rotation_millidegrees = pending.millidegrees;
+            stroke.rotation_millis = pending.rotation_millis;
         }
         if stroke.author != author {
             return CanvasOutcome::NotAuthor;
@@ -3113,6 +4000,8 @@ impl CanvasBoard {
             pieces: BTreeMap::new(),
             started_millis,
             transform_millis: 0,
+            rotation_millidegrees: 0,
+            rotation_millis: 0,
         });
         if is_new
             && label.author == author
@@ -3122,6 +4011,15 @@ impl CanvasBoard {
             label.position = pending.position;
             label.size = pending.size;
             label.transform_millis = pending.transform_millis;
+        }
+        if is_new
+            && label.author == author
+            && let Some(pending) = self.pending_rotations.remove(&text_id)
+            && pending.author == author
+            && pending.key() > (label.rotation_millis, label.rotation_millidegrees)
+        {
+            label.rotation_millidegrees = pending.millidegrees;
+            label.rotation_millis = pending.rotation_millis;
         }
         if label.author != author {
             return CanvasOutcome::NotAuthor;
@@ -3208,6 +4106,8 @@ impl CanvasBoard {
         images: &[CanvasImage],
         tombstones: &[Uuid],
         z_orders: &[CanvasZOrderEntry],
+        rotations: &[CanvasRotationEntry],
+        image_crops: &[CanvasImageCropEntry],
     ) -> CanvasOutcome {
         if epoch < self.epoch {
             return CanvasOutcome::StaleEpoch;
@@ -3226,6 +4126,8 @@ impl CanvasBoard {
             self.pending_shape_transforms.remove(id);
             self.pending_image_transforms.remove(id);
             self.z_orders.remove(id);
+            self.pending_rotations.remove(id);
+            self.pending_image_crops.remove(id);
         }
         for incoming in strokes {
             if incoming.epoch != self.epoch || self.tombstones.contains(&incoming.id) {
@@ -3271,6 +4173,12 @@ impl CanvasBoard {
                             existing.transform_scale_permille = incoming.effective_scale_permille();
                             existing.transform_millis = incoming.transform_millis;
                         }
+                        merge_rotation(
+                            &mut existing.rotation_millidegrees,
+                            &mut existing.rotation_millis,
+                            incoming.rotation_millidegrees,
+                            incoming.rotation_millis,
+                        );
                     }
                 }
                 None => {
@@ -3289,6 +4197,18 @@ impl CanvasBoard {
                         stroke.transform_offset = pending.offset;
                         stroke.transform_scale_permille = pending.scale_permille;
                         stroke.transform_millis = pending.transform_millis;
+                    }
+                    sanitize_rotation(
+                        &mut stroke.rotation_millidegrees,
+                        &mut stroke.rotation_millis,
+                    );
+                    if let Some(pending) = self.take_pending_rotation(
+                        incoming.id,
+                        &stroke.author.clone(),
+                        (stroke.rotation_millis, stroke.rotation_millidegrees),
+                    ) {
+                        stroke.rotation_millidegrees = pending.millidegrees;
+                        stroke.rotation_millis = pending.rotation_millis;
                     }
                     self.strokes.insert(incoming.id, stroke);
                 }
@@ -3330,6 +4250,12 @@ impl CanvasBoard {
                             existing.size = incoming.size;
                             existing.transform_millis = incoming.transform_millis;
                         }
+                        merge_rotation(
+                            &mut existing.rotation_millidegrees,
+                            &mut existing.rotation_millis,
+                            incoming.rotation_millidegrees,
+                            incoming.rotation_millis,
+                        );
                     }
                 }
                 None => {
@@ -3341,6 +4267,15 @@ impl CanvasBoard {
                         label.position = pending.position;
                         label.size = pending.size;
                         label.transform_millis = pending.transform_millis;
+                    }
+                    sanitize_rotation(&mut label.rotation_millidegrees, &mut label.rotation_millis);
+                    if let Some(pending) = self.take_pending_rotation(
+                        incoming.id,
+                        &label.author.clone(),
+                        (label.rotation_millis, label.rotation_millidegrees),
+                    ) {
+                        label.rotation_millidegrees = pending.millidegrees;
+                        label.rotation_millis = pending.rotation_millis;
                     }
                     self.texts.insert(incoming.id, label);
                 }
@@ -3381,6 +4316,12 @@ impl CanvasBoard {
                             existing.end = incoming.end;
                             existing.transform_millis = incoming.transform_millis;
                         }
+                        merge_rotation(
+                            &mut existing.rotation_millidegrees,
+                            &mut existing.rotation_millis,
+                            incoming.rotation_millidegrees,
+                            incoming.rotation_millis,
+                        );
                     }
                 }
                 None => {
@@ -3398,6 +4339,15 @@ impl CanvasBoard {
                         shape.start = pending.start;
                         shape.end = pending.end;
                         shape.transform_millis = pending.transform_millis;
+                    }
+                    sanitize_rotation(&mut shape.rotation_millidegrees, &mut shape.rotation_millis);
+                    if let Some(pending) = self.take_pending_rotation(
+                        incoming.id,
+                        &shape.author.clone(),
+                        (shape.rotation_millis, shape.rotation_millidegrees),
+                    ) {
+                        shape.rotation_millidegrees = pending.millidegrees;
+                        shape.rotation_millis = pending.rotation_millis;
                     }
                     self.shapes.insert(incoming.id, shape);
                 }
@@ -3458,6 +4408,18 @@ impl CanvasBoard {
                             existing.end = incoming.end;
                             existing.transform_millis = incoming.transform_millis;
                         }
+                        merge_rotation(
+                            &mut existing.rotation_millidegrees,
+                            &mut existing.rotation_millis,
+                            incoming.rotation_millidegrees,
+                            incoming.rotation_millis,
+                        );
+                        merge_image_crop(
+                            &mut existing.crop,
+                            &mut existing.crop_millis,
+                            incoming.crop,
+                            incoming.crop_millis,
+                        );
                         existing.refresh_verified();
                     }
                 }
@@ -3473,6 +4435,26 @@ impl CanvasBoard {
                         image.start = pending.start;
                         image.end = pending.end;
                         image.transform_millis = pending.transform_millis;
+                    }
+                    sanitize_rotation(&mut image.rotation_millidegrees, &mut image.rotation_millis);
+                    if let Some(pending) = self.take_pending_rotation(
+                        incoming.id,
+                        &image.author.clone(),
+                        (image.rotation_millis, image.rotation_millidegrees),
+                    ) {
+                        image.rotation_millidegrees = pending.millidegrees;
+                        image.rotation_millis = pending.rotation_millis;
+                    }
+                    sanitize_image_crop(&mut image.crop, &mut image.crop_millis);
+                    let crop_key = {
+                        let (left, top, right, bottom) = image.crop.key();
+                        (image.crop_millis, left, top, right, bottom)
+                    };
+                    if let Some(pending) =
+                        self.take_pending_image_crop(incoming.id, &image.author.clone(), crop_key)
+                    {
+                        image.crop = pending.crop;
+                        image.crop_millis = pending.crop_millis;
                     }
                     self.images.insert(incoming.id, image);
                 }
@@ -3498,6 +4480,60 @@ impl CanvasBoard {
                 Some(existing) if existing.order_key() >= incoming.order_key() => {}
                 _ => {
                     self.z_orders.insert(entry.item_id, incoming);
+                }
+            }
+        }
+        for entry in rotations {
+            if self.tombstones.contains(&entry.item_id) || !canvas_rotation_ok(entry.millidegrees) {
+                continue;
+            }
+            // Held for a not-yet-arrived item, but never
+            // applied over someone else's item.
+            if let Some(item_author) = self.item_author(entry.item_id)
+                && item_author != entry.author
+            {
+                continue;
+            }
+            let incoming = CanvasRotation {
+                author: entry.author.clone(),
+                millidegrees: normalize_rotation_millidegrees(entry.millidegrees),
+                rotation_millis: entry.rotation_millis,
+            };
+            if self.item_author(entry.item_id).is_some() {
+                self.set_item_rotation(entry.item_id, &incoming);
+            } else {
+                match self.pending_rotations.get(&entry.item_id) {
+                    Some(existing) if existing.key() >= incoming.key() => {}
+                    _ => {
+                        self.pending_rotations.insert(entry.item_id, incoming);
+                    }
+                }
+            }
+        }
+        for entry in image_crops {
+            if self.tombstones.contains(&entry.image_id) || !canvas_image_crop_ok(entry.crop) {
+                continue;
+            }
+            // Held for a not-yet-arrived image, but never
+            // applied over someone else's image.
+            if let Some(item_author) = self.item_author(entry.image_id)
+                && item_author != entry.author
+            {
+                continue;
+            }
+            let incoming = CanvasImageCropRegister {
+                author: entry.author.clone(),
+                crop: entry.crop,
+                crop_millis: entry.crop_millis,
+            };
+            if self.images.contains_key(&entry.image_id) {
+                self.set_image_crop(entry.image_id, &incoming);
+            } else {
+                match self.pending_image_crops.get(&entry.image_id) {
+                    Some(existing) if existing.key() >= incoming.key() => {}
+                    _ => {
+                        self.pending_image_crops.insert(entry.image_id, incoming);
+                    }
                 }
             }
         }
@@ -3545,6 +4581,84 @@ impl CanvasBoard {
         }
     }
 
+    /// Set a live item's rotation register when
+    /// `incoming` wins LWW. Returns whether it applied.
+    fn set_item_rotation(&mut self, item_id: Uuid, incoming: &CanvasRotation) -> bool {
+        let Some((angle, millis)) = self.item_rotation(item_id) else {
+            return false;
+        };
+        if incoming.key() <= (millis, angle) {
+            return false;
+        }
+        if let Some(item) = self.strokes.get_mut(&item_id) {
+            item.rotation_millidegrees = incoming.millidegrees;
+            item.rotation_millis = incoming.rotation_millis;
+        } else if let Some(item) = self.texts.get_mut(&item_id) {
+            item.rotation_millidegrees = incoming.millidegrees;
+            item.rotation_millis = incoming.rotation_millis;
+        } else if let Some(item) = self.shapes.get_mut(&item_id) {
+            item.rotation_millidegrees = incoming.millidegrees;
+            item.rotation_millis = incoming.rotation_millis;
+        } else if let Some(item) = self.images.get_mut(&item_id) {
+            item.rotation_millidegrees = incoming.millidegrees;
+            item.rotation_millis = incoming.rotation_millis;
+        } else {
+            return false;
+        }
+        true
+    }
+
+    fn apply_rotation(
+        &mut self,
+        item_id: Uuid,
+        author: &str,
+        epoch: u64,
+        millidegrees: i32,
+        rotation_millis: u64,
+    ) -> CanvasOutcome {
+        if !canvas_rotation_ok(millidegrees) {
+            return CanvasOutcome::Invalid;
+        }
+        if epoch < self.epoch {
+            return CanvasOutcome::StaleEpoch;
+        }
+        if epoch > self.epoch {
+            self.adopt_epoch(epoch);
+        }
+        if self.tombstones.contains(&item_id) {
+            return CanvasOutcome::Duplicate;
+        }
+        if let Some(item_author) = self.item_author(item_id)
+            && item_author != author
+        {
+            return CanvasOutcome::NotAuthor;
+        }
+        let incoming = CanvasRotation {
+            author: author.to_string(),
+            millidegrees: normalize_rotation_millidegrees(millidegrees),
+            rotation_millis,
+        };
+        if self.item_author(item_id).is_some() {
+            if self.set_item_rotation(item_id, &incoming) {
+                CanvasOutcome::Rotated
+            } else {
+                CanvasOutcome::Duplicate
+            }
+        } else {
+            // Item still in flight: hold the newest
+            // rotation; author is re-checked when it
+            // lands, so a foreign pending rotation never
+            // applies.
+            match self.pending_rotations.get(&item_id) {
+                Some(existing) if existing.key() >= incoming.key() => CanvasOutcome::Duplicate,
+                _ => {
+                    self.pending_rotations.insert(item_id, incoming);
+                    CanvasOutcome::Rotated
+                }
+            }
+        }
+    }
+
     fn apply_shape(&mut self, shape: CanvasShape) -> CanvasOutcome {
         if !shape.is_valid() {
             return CanvasOutcome::Invalid;
@@ -3578,6 +4692,14 @@ impl CanvasBoard {
                     shape.start = pending.start;
                     shape.end = pending.end;
                     shape.transform_millis = pending.transform_millis;
+                }
+                if let Some(pending) = self.take_pending_rotation(
+                    shape.id,
+                    &shape.author.clone(),
+                    (shape.rotation_millis, shape.rotation_millidegrees),
+                ) {
+                    shape.rotation_millidegrees = pending.millidegrees;
+                    shape.rotation_millis = pending.rotation_millis;
                 }
                 self.shapes.insert(shape.id, shape);
                 CanvasOutcome::ShapeApplied
@@ -3732,6 +4854,10 @@ impl CanvasBoard {
             started_millis,
             transform_millis: 0,
             verified: false,
+            rotation_millidegrees: 0,
+            rotation_millis: 0,
+            crop: CanvasImageCrop::FULL,
+            crop_millis: 0,
         };
         if let Some(pending) = self.pending_image_transforms.remove(&image_id)
             && pending.author == author
@@ -3740,6 +4866,19 @@ impl CanvasBoard {
             image.start = pending.start;
             image.end = pending.end;
             image.transform_millis = pending.transform_millis;
+        }
+        if let Some(pending) = self.take_pending_rotation(
+            image_id,
+            author,
+            (image.rotation_millis, image.rotation_millidegrees),
+        ) {
+            image.rotation_millidegrees = pending.millidegrees;
+            image.rotation_millis = pending.rotation_millis;
+        }
+        if let Some(pending) = self.take_pending_image_crop(image_id, author, (0, 0, 0, 1000, 1000))
+        {
+            image.crop = pending.crop;
+            image.crop_millis = pending.crop_millis;
         }
         image.refresh_verified();
         self.images.insert(image_id, image);
@@ -3806,6 +4945,132 @@ impl CanvasBoard {
                 }
             }
         }
+    }
+}
+
+impl CanvasBoard {
+    /// Set a live image's crop register when `incoming`
+    /// wins LWW. Returns whether it applied.
+    fn set_image_crop(&mut self, image_id: Uuid, incoming: &CanvasImageCropRegister) -> bool {
+        let Some(image) = self.images.get_mut(&image_id) else {
+            return false;
+        };
+        let (left, top, right, bottom) = image.crop.key();
+        if incoming.key() <= (image.crop_millis, left, top, right, bottom) {
+            return false;
+        }
+        image.crop = incoming.crop;
+        image.crop_millis = incoming.crop_millis;
+        true
+    }
+
+    fn apply_image_crop(
+        &mut self,
+        image_id: Uuid,
+        author: &str,
+        epoch: u64,
+        crop: CanvasImageCrop,
+        crop_millis: u64,
+    ) -> CanvasOutcome {
+        if !canvas_image_crop_ok(crop) {
+            return CanvasOutcome::Invalid;
+        }
+        if epoch < self.epoch {
+            return CanvasOutcome::StaleEpoch;
+        }
+        if epoch > self.epoch {
+            self.adopt_epoch(epoch);
+        }
+        if self.tombstones.contains(&image_id) {
+            return CanvasOutcome::Duplicate;
+        }
+        if let Some(item_author) = self.item_author(image_id)
+            && item_author != author
+        {
+            return CanvasOutcome::NotAuthor;
+        }
+        let incoming = CanvasImageCropRegister {
+            author: author.to_string(),
+            crop,
+            crop_millis,
+        };
+        if self.images.contains_key(&image_id) {
+            if self.set_image_crop(image_id, &incoming) {
+                CanvasOutcome::ImageCropped
+            } else {
+                CanvasOutcome::Duplicate
+            }
+        } else {
+            // Image pieces still in flight: hold the
+            // newest crop; author is re-checked when it
+            // lands, so a foreign pending crop never
+            // applies.
+            match self.pending_image_crops.get(&image_id) {
+                Some(existing) if existing.key() >= incoming.key() => CanvasOutcome::Duplicate,
+                _ => {
+                    self.pending_image_crops.insert(image_id, incoming);
+                    CanvasOutcome::ImageCropped
+                }
+            }
+        }
+    }
+}
+
+/// Merge an incoming crop register into an image's own:
+/// last-writer-wins, forged windows ignored, so a
+/// snapshot carries a crop the requester missed and
+/// never rewinds a newer one.
+fn merge_image_crop(
+    crop: &mut CanvasImageCrop,
+    millis: &mut u64,
+    incoming_crop: CanvasImageCrop,
+    incoming_millis: u64,
+) {
+    if !canvas_image_crop_ok(incoming_crop) {
+        return;
+    }
+    let (left, top, right, bottom) = crop.key();
+    let (i_left, i_top, i_right, i_bottom) = incoming_crop.key();
+    if (incoming_millis, i_left, i_top, i_right, i_bottom) > (*millis, left, top, right, bottom) {
+        *crop = incoming_crop;
+        *millis = incoming_millis;
+    }
+}
+
+/// Normalise a snapshot image's crop register; a forged
+/// window resets to the full image rather than
+/// poisoning the board.
+fn sanitize_image_crop(crop: &mut CanvasImageCrop, millis: &mut u64) {
+    if !canvas_image_crop_ok(*crop) {
+        *crop = CanvasImageCrop::FULL;
+        *millis = 0;
+    }
+}
+
+/// Merge an incoming rotation register into an item's
+/// own: last-writer-wins, forged angles ignored, so a
+/// snapshot carries a rotation the requester missed and
+/// never rewinds a newer one.
+fn merge_rotation(angle: &mut i32, millis: &mut u64, incoming_angle: i32, incoming_millis: u64) {
+    if !canvas_rotation_ok(incoming_angle) {
+        return;
+    }
+    let incoming_angle = normalize_rotation_millidegrees(incoming_angle);
+    if (incoming_millis, incoming_angle) > (*millis, *angle) {
+        *angle = incoming_angle;
+        *millis = incoming_millis;
+    }
+}
+
+/// Normalise a snapshot item's rotation register; a
+/// forged angle resets to unrotated rather than
+/// poisoning the board.
+fn sanitize_rotation(angle: &mut i32, millis: &mut u64) {
+    if canvas_rotation_ok(*angle) {
+        *angle = normalize_rotation_millidegrees(*angle);
+    } else {
+        *angle = 0;
+        *millis = 0;
     }
 }
 
@@ -4077,6 +5342,29 @@ pub fn image_transform_op(
     }
 }
 
+/// Build one crop op for an image (author-only,
+/// last-writer-wins). Prefer
+/// [`CanvasBoard::crop_op_for`], which steps from the
+/// image's current window.
+#[must_use]
+pub fn image_crop_op(
+    conversation_id: Uuid,
+    image_id: Uuid,
+    author: &str,
+    epoch: u64,
+    crop: CanvasImageCrop,
+    crop_millis: u64,
+) -> CanvasOp {
+    CanvasOp::ImageCrop {
+        conversation_id,
+        image_id,
+        author: author.to_string(),
+        epoch,
+        crop,
+        crop_millis,
+    }
+}
+
 /// Build one re-layer op for an item (author-only,
 /// last-writer-wins). Prefer
 /// [`CanvasBoard::reorder_op`], which chooses the key
@@ -4097,6 +5385,29 @@ pub fn z_order_op(
         epoch,
         key,
         z_millis,
+    }
+}
+
+/// Build one rotate op for an item (author-only,
+/// last-writer-wins). Prefer
+/// [`CanvasBoard::rotate_op_for`], which steps from the
+/// item's current angle.
+#[must_use]
+pub fn rotation_op(
+    conversation_id: Uuid,
+    item_id: Uuid,
+    author: &str,
+    epoch: u64,
+    millidegrees: i32,
+    rotation_millis: u64,
+) -> CanvasOp {
+    CanvasOp::Rotate {
+        conversation_id,
+        item_id,
+        author: author.to_string(),
+        epoch,
+        millidegrees,
+        rotation_millis,
     }
 }
 
@@ -4428,6 +5739,8 @@ mod tests {
             images: Vec::new(),
             tombstones: Vec::new(),
             z_orders: Vec::new(),
+            rotations: Vec::new(),
+            image_crops: Vec::new(),
         };
         assert_eq!(board.apply("alice", &bad), CanvasOutcome::Invalid);
         assert_eq!(board.ordered_strokes().len(), 1);
@@ -4993,12 +6306,12 @@ mod tests {
         // is outline-only so taps pass through the middle.
         let rect = (CanvasShapeKind::Rectangle, [1000, 1000], [5000, 5000]);
         assert_eq!(
-            shape_hit_distance_sq(rect.0, true, rect.1, rect.2, [3000, 3000]),
+            shape_hit_distance_sq(rect.0, true, rect.1, rect.2, 0, [3000, 3000]),
             0
         );
-        assert!(shape_hit_distance_sq(rect.0, false, rect.1, rect.2, [3000, 3000]) > 0);
+        assert!(shape_hit_distance_sq(rect.0, false, rect.1, rect.2, 0, [3000, 3000]) > 0);
         assert_eq!(
-            shape_hit_distance_sq(rect.0, false, rect.1, rect.2, [1000, 3000]),
+            shape_hit_distance_sq(rect.0, false, rect.1, rect.2, 0, [1000, 3000]),
             0
         );
         // Ellipse corner of the box is outside the shape.
@@ -5008,6 +6321,7 @@ mod tests {
                 true,
                 [1000, 1000],
                 [5000, 5000],
+                0,
                 [1100, 1100]
             ) > 0
         );
@@ -5253,13 +6567,180 @@ mod tests {
         assert_eq!(board2.apply("alice", &place[0]), CanvasOutcome::StaleEpoch);
         // Hit test: inside is 0, outside measures to the box.
         assert_eq!(
-            image_hit_distance_sq([1000, 1000], [4000, 3000], [2000, 2000]),
+            image_hit_distance_sq([1000, 1000], [4000, 3000], 0, [2000, 2000]),
             0
         );
         assert_eq!(
-            image_hit_distance_sq([1000, 1000], [4000, 3000], [5000, 2000]),
+            image_hit_distance_sq([1000, 1000], [4000, 3000], 0, [5000, 2000]),
             1000 * 1000
         );
+    }
+
+    #[test]
+    fn image_crop_lww_pending_snapshot_and_forged_rules() {
+        let bytes = fake_png(500);
+        let id = Uuid::new_v4();
+        let place = image_ops(
+            Uuid::nil(),
+            id,
+            "alice",
+            0,
+            CanvasImageFormat::Png,
+            [1000, 1000],
+            [4000, 3000],
+            &bytes,
+            1000,
+        );
+        let window = CanvasImageCrop {
+            left: 100,
+            top: 200,
+            right: 900,
+            bottom: 800,
+        };
+        // Crop before pieces: held, then applied on landing.
+        let mut board = CanvasBoard::default();
+        let crop = image_crop_op(Uuid::nil(), id, "alice", 0, window, 5000);
+        assert_eq!(board.apply("alice", &crop), CanvasOutcome::ImageCropped);
+        assert_eq!(board.apply("alice", &place[0]), CanvasOutcome::ImageApplied);
+        assert_eq!(board.image_crop(id), Some((window, 5000)));
+        assert!(board.pending_image_crops.is_empty());
+        // Bytes are untouched: un-crop restores everything.
+        assert_eq!(board.ordered_images()[0].bytes().unwrap(), bytes);
+        // Older crop cannot rewind; foreign refused; forged
+        // windows (sliver / off-source) invalid.
+        let old = image_crop_op(Uuid::nil(), id, "alice", 0, CanvasImageCrop::FULL, 4000);
+        assert_eq!(board.apply("alice", &old), CanvasOutcome::Duplicate);
+        let foreign = image_crop_op(Uuid::nil(), id, "bob", 0, CanvasImageCrop::FULL, 6000);
+        assert_eq!(board.apply("bob", &foreign), CanvasOutcome::NotAuthor);
+        for bad in [
+            CanvasImageCrop {
+                left: 0,
+                top: 0,
+                right: 10,
+                bottom: 1000,
+            },
+            CanvasImageCrop {
+                left: 0,
+                top: 0,
+                right: 1001,
+                bottom: 1000,
+            },
+            CanvasImageCrop {
+                left: 600,
+                top: 0,
+                right: 500,
+                bottom: 1000,
+            },
+        ] {
+            let op = image_crop_op(Uuid::nil(), id, "alice", 0, bad, 7000);
+            assert_eq!(board.apply("alice", &op), CanvasOutcome::Invalid);
+        }
+        assert_eq!(board.image_crop(id), Some((window, 5000)));
+        // Foreign pending crop never lands.
+        let mut board2 = CanvasBoard::default();
+        board2.apply("bob", &foreign);
+        board2.apply("alice", &place[0]);
+        assert_eq!(board2.image_crop(id), Some((CanvasImageCrop::FULL, 0)));
+        assert!(board2.pending_image_crops.is_empty());
+        // Concurrent same-millis crops converge either order.
+        let a = image_crop_op(
+            Uuid::nil(),
+            id,
+            "alice",
+            0,
+            CanvasImageCrop {
+                left: 0,
+                top: 0,
+                right: 500,
+                bottom: 1000,
+            },
+            8000,
+        );
+        let b = image_crop_op(
+            Uuid::nil(),
+            id,
+            "alice",
+            0,
+            CanvasImageCrop {
+                left: 500,
+                top: 0,
+                right: 1000,
+                bottom: 1000,
+            },
+            8000,
+        );
+        let mut one = board.clone();
+        one.apply("alice", &a);
+        one.apply("alice", &b);
+        let mut two = board.clone();
+        two.apply("alice", &b);
+        two.apply("alice", &a);
+        assert_eq!(one.image_crop(id), two.image_crop(id));
+        // Snapshot carries the crop and never rewinds it;
+        // a held crop travels in its own chunk too.
+        let mut fresh = CanvasBoard::default();
+        for op in one.snapshot_ops(Uuid::nil(), "alice") {
+            assert_eq!(fresh.apply("alice", &op), CanvasOutcome::SnapshotMerged);
+        }
+        assert_eq!(fresh.image_crop(id), one.image_crop(id));
+        for op in board.snapshot_ops(Uuid::nil(), "alice") {
+            one.apply("alice", &op);
+        }
+        assert_eq!(one.image_crop(id), two.image_crop(id));
+        let mut held = CanvasBoard::default();
+        held.apply("alice", &crop);
+        let mut healed = CanvasBoard::default();
+        for op in held.snapshot_ops(Uuid::nil(), "alice") {
+            healed.apply("alice", &op);
+        }
+        healed.apply("alice", &place[0]);
+        assert_eq!(healed.image_crop(id), Some((window, 5000)));
+        // Erase drops a held crop; clear drops the register.
+        let mut board3 = CanvasBoard::default();
+        board3.apply("alice", &crop);
+        board3.apply(
+            "alice",
+            &CanvasOp::Erase {
+                conversation_id: Uuid::nil(),
+                stroke_id: id,
+                author: "alice".to_string(),
+            },
+        );
+        assert!(board3.pending_image_crops.is_empty());
+        // Stepped helper: inset/outset/reset and the floor.
+        let mut stepped = CanvasImageCrop::FULL;
+        for _ in 0..30 {
+            if let Some(next) = stepped_image_crop(stepped, 1) {
+                stepped = next;
+            }
+        }
+        assert_eq!(stepped.width_permille(), CANVAS_IMAGE_CROP_MIN_PERMILLE);
+        assert_eq!(stepped_image_crop(stepped, 1), None);
+        assert_eq!(stepped_image_crop(CanvasImageCrop::FULL, -1), None);
+        assert_eq!(stepped_image_crop(stepped, 0), Some(CanvasImageCrop::FULL));
+        // crop_op_for steps from current and stamps past it.
+        let op = board
+            .crop_op_for(Uuid::nil(), id, "alice", 1, 10)
+            .expect("step op");
+        assert!(matches!(
+            op,
+            CanvasOp::ImageCrop {
+                crop_millis: 5001,
+                ..
+            }
+        ));
+        assert!(board.crop_op_for(Uuid::nil(), id, "bob", 1, 10).is_none());
+        // Wire round-trip + pre-crop image JSON still loads.
+        let frame = crop.to_custom_frame().expect("serialise");
+        assert_eq!(
+            CanvasOp::from_custom_frame(&frame).expect("parse"),
+            Some(crop.clone())
+        );
+        let mut value = serde_json::to_value(board.ordered_images()[0]).expect("json");
+        value.as_object_mut().unwrap().remove("crop");
+        value.as_object_mut().unwrap().remove("crop_millis");
+        let loaded: CanvasImage = serde_json::from_value(value).expect("old image");
+        assert_eq!(loaded.crop, CanvasImageCrop::FULL);
     }
 
     #[test]
@@ -5297,7 +6778,7 @@ mod tests {
         forged.pieces.clear();
         forged.verified = true;
         let mut carol = CanvasBoard::default();
-        carol.merge_snapshot(0, &[], &[], &[], &[forged], &[], &[]);
+        carol.merge_snapshot(0, &[], &[], &[], &[forged], &[], &[], &[], &[]);
         assert!(!carol.ordered_images()[0].is_complete());
         // Pre-image saved board (no `images` field) loads.
         let board: CanvasBoard =
@@ -5526,6 +7007,200 @@ mod tests {
     }
 
     #[test]
+    fn stroke_transform_move_resize_helpers_clamp_to_board() {
+        let mut stroke = CanvasStroke {
+            author: "alice".to_string(),
+            width: 100,
+            ..CanvasStroke::default()
+        };
+        stroke.segments.insert(0, vec![[1000, 1000], [3000, 3000]]);
+        // Move clamps the whole box to the board edge.
+        let moved = moved_stroke_transform(&stroke, 99_000, -99_000);
+        assert_eq!(moved.anchor, [2000, 2000]);
+        assert_eq!(moved.offset, [7000, -1000]);
+        assert_eq!(moved.scale_permille, 1000);
+        // Resize about the centre: 5/4 grows the box
+        // 2000 -> 2500 wide, centre stays put.
+        let grown = resized_stroke_transform(&stroke, 5, 4);
+        assert_eq!(grown.scale_permille, 1250);
+        assert_eq!(grown.offset, [0, 0]);
+        let mut applied = stroke.clone();
+        applied.transform_anchor = grown.anchor;
+        applied.transform_offset = grown.offset;
+        applied.transform_scale_permille = grown.scale_permille;
+        applied.transform_millis = 10;
+        assert_eq!(applied.bounds(), Some(([750, 750], [3250, 3250])));
+        assert_eq!(applied.effective_width(), 125);
+        // Growing near an edge slides inward, never clips.
+        let mut edge = stroke.clone();
+        edge.segments.insert(0, vec![[0, 4000], [2000, 6000]]);
+        let grown_edge = resized_stroke_transform(&edge, 5, 4);
+        assert_eq!(grown_edge.offset, [250, 0]);
+        // Board-filling stroke cannot grow: no-op.
+        let mut full = stroke.clone();
+        full.segments.insert(0, vec![[0, 0], [10_000, 5000]]);
+        assert!(resized_stroke_transform(&full, 5, 4).same_geometry(&full.transform()));
+        // Shrinking steps the scale down; a dot at the
+        // painted-width bound cannot grow visibly.
+        assert_eq!(resized_stroke_transform(&stroke, 4, 5).scale_permille, 800);
+        let mut dot = CanvasStroke {
+            width: 500,
+            ..CanvasStroke::default()
+        };
+        dot.segments.insert(0, vec![[5000, 5000]]);
+        assert!(resized_stroke_transform(&dot, 5, 4).same_geometry(&dot.transform()));
+        // Forged transforms refuse; legitimate ones pass.
+        assert!(canvas_stroke_transform_ok([0, 0], [-10_000, 10_000], 1000));
+        assert!(!canvas_stroke_transform_ok([10_001, 0], [0, 0], 1000));
+        assert!(!canvas_stroke_transform_ok([0, 0], [10_001, 0], 1000));
+        assert!(!canvas_stroke_transform_ok([0, 0], [0, 0], 0));
+        assert!(!canvas_stroke_transform_ok(
+            [0, 0],
+            [0, 0],
+            CANVAS_STROKE_SCALE_MAX_PERMILLE + 1
+        ));
+    }
+
+    #[test]
+    fn stroke_transform_pending_converges_and_snapshot_carries() {
+        let id = Uuid::new_v4();
+        let segments = segment_ops(
+            Uuid::nil(),
+            id,
+            "alice",
+            0,
+            0x112233,
+            100,
+            &[[1000, 1000], [3000, 1000]],
+            100,
+        );
+        // Transform before segments: held, then applied;
+        // late segments land already moved.
+        let mv = stroke_transform_op(
+            Uuid::nil(),
+            id,
+            "alice",
+            0,
+            [2000, 1000],
+            [500, 250],
+            2000,
+            5000,
+        );
+        let mut board = CanvasBoard::default();
+        assert_eq!(board.apply("alice", &mv), CanvasOutcome::StrokeTransformed);
+        for op in &segments {
+            assert_eq!(board.apply("alice", op), CanvasOutcome::SegmentApplied);
+        }
+        assert_eq!(board.strokes[&id].points(), vec![[500, 1250], [4500, 1250]]);
+        assert_eq!(board.strokes[&id].effective_width(), 200);
+        // Hit-testing follows the transform, not the ink's
+        // drawn position.
+        assert_eq!(stroke_hit_distance_sq(&board.strokes[&id], [2500, 1250]), 0);
+        assert!(stroke_hit_distance_sq(&board.strokes[&id], [2000, 1000]) > 0);
+        // Older transform cannot rewind; foreign and
+        // forged transforms refuse.
+        let old = stroke_transform_op(Uuid::nil(), id, "alice", 0, [0, 0], [0, 0], 1000, 4000);
+        assert_eq!(board.apply("alice", &old), CanvasOutcome::Duplicate);
+        let foreign =
+            stroke_transform_op(Uuid::nil(), id, "bob", 0, [2000, 1000], [0, 0], 1000, 6000);
+        assert_eq!(board.apply("bob", &foreign), CanvasOutcome::NotAuthor);
+        let forged = stroke_transform_op(
+            Uuid::nil(),
+            id,
+            "alice",
+            0,
+            [2000, 1000],
+            [0, 0],
+            CANVAS_STROKE_SCALE_MAX_PERMILLE + 1,
+            6000,
+        );
+        assert_eq!(board.apply("alice", &forged), CanvasOutcome::Invalid);
+        // Concurrent same-millis transforms converge in
+        // either delivery order.
+        let a = stroke_transform_op(
+            Uuid::nil(),
+            id,
+            "alice",
+            0,
+            [2000, 1000],
+            [0, 0],
+            1500,
+            8000,
+        );
+        let b = stroke_transform_op(
+            Uuid::nil(),
+            id,
+            "alice",
+            0,
+            [2000, 1000],
+            [100, 0],
+            1500,
+            8000,
+        );
+        let mut first = board.clone();
+        first.apply("alice", &a);
+        first.apply("alice", &b);
+        let mut second = board.clone();
+        second.apply("alice", &b);
+        second.apply("alice", &a);
+        assert_eq!(first.strokes[&id].points(), second.strokes[&id].points());
+        // Snapshot carries the transform to a fresh member
+        // and never rewinds a newer one.
+        let mut bob = CanvasBoard::default();
+        for op in first.snapshot_ops(Uuid::nil(), "alice") {
+            bob.apply("alice", &op);
+        }
+        assert_eq!(bob.strokes[&id].points(), first.strokes[&id].points());
+        for op in board.snapshot_ops(Uuid::nil(), "alice") {
+            bob.apply("alice", &op);
+        }
+        assert_eq!(bob.strokes[&id].points(), first.strokes[&id].points());
+        // Erased stroke: late transform is a duplicate and
+        // the pending slot is gone; clear drops pending.
+        let mut carol = CanvasBoard::default();
+        carol.apply("alice", &mv);
+        carol.apply(
+            "alice",
+            &CanvasOp::Erase {
+                conversation_id: Uuid::nil(),
+                stroke_id: id,
+                author: "alice".to_string(),
+            },
+        );
+        assert!(!carol.pending_stroke_transforms.contains_key(&id));
+        assert_eq!(carol.apply("alice", &mv), CanvasOutcome::Duplicate);
+        // Foreign pending transform never lands.
+        let mut dave = CanvasBoard::default();
+        let planted = stroke_transform_op(
+            Uuid::nil(),
+            id,
+            "bob",
+            0,
+            [2000, 1000],
+            [9000, 9000],
+            1000,
+            9000,
+        );
+        assert_eq!(
+            dave.apply("bob", &planted),
+            CanvasOutcome::StrokeTransformed
+        );
+        for op in &segments {
+            dave.apply("alice", op);
+        }
+        assert_eq!(dave.strokes[&id].points(), vec![[1000, 1000], [3000, 1000]]);
+        // Pre-transform saved stroke/board still load at
+        // drawn size.
+        let old_board: CanvasBoard = serde_json::from_str(
+            "{\"epoch\":0,\"strokes\":{\"00000000-0000-0000-0000-000000000001\":{\"id\":\"00000000-0000-0000-0000-000000000001\",\"author\":\"alice\",\"epoch\":0,\"color\":1,\"width\":60,\"segments\":{\"0\":[[0,0],[100,100]]},\"started_millis\":5}},\"tombstones\":[]}",
+        )
+        .expect("old board");
+        let only = old_board.strokes.values().next().expect("stroke");
+        assert_eq!(only.effective_scale_permille(), 1000);
+        assert_eq!(only.points(), vec![[0, 0], [100, 100]]);
+    }
+
+    #[test]
     fn z_key_between_properties_and_old_frames_parse() {
         let cases: Vec<(Option<Vec<i64>>, Option<Vec<i64>>)> = vec![
             (None, None),
@@ -5561,5 +7236,176 @@ mod tests {
             CanvasOp::from_custom_frame(&frame).expect("parse"),
             Some(CanvasOp::SnapshotChunk { .. })
         ));
+    }
+
+    #[test]
+    fn rotation_register_pending_lww_and_snapshot() {
+        let (mut board, image, stroke, shape, text) = z_board();
+        // Rotate every kind; step helper normalises and
+        // forces the stamp past the current version.
+        for (index, item) in [image, stroke, shape, text].into_iter().enumerate() {
+            let op = board
+                .rotate_op_for(
+                    Uuid::nil(),
+                    item,
+                    "alice",
+                    15_000,
+                    1000 + u64::try_from(index).unwrap_or(0),
+                )
+                .expect("rotate op");
+            assert_eq!(board.apply("alice", &op), CanvasOutcome::Rotated);
+            assert_eq!(
+                board.item_rotation(item),
+                Some((15_000, 1000 + u64::try_from(index).unwrap_or(0)))
+            );
+        }
+        // A whole-turn step is a no-op; someone else's item
+        // never rotates.
+        assert!(
+            board
+                .rotate_op_for(Uuid::nil(), shape, "alice", 360_000, 2000)
+                .is_none()
+        );
+        assert!(
+            board
+                .rotate_op_for(Uuid::nil(), shape, "bob", 15_000, 2000)
+                .is_none()
+        );
+        let foreign = rotation_op(Uuid::nil(), shape, "bob", 0, 90_000, 2000);
+        assert_eq!(board.apply("bob", &foreign), CanvasOutcome::NotAuthor);
+        // Forged angle refused; negative angle normalises.
+        let forged = rotation_op(Uuid::nil(), shape, "alice", 0, 360_001, 2000);
+        assert_eq!(board.apply("alice", &forged), CanvasOutcome::Invalid);
+        let negative = rotation_op(Uuid::nil(), shape, "alice", 0, -90_000, 2000);
+        assert_eq!(board.apply("alice", &negative), CanvasOutcome::Rotated);
+        assert_eq!(board.item_rotation(shape), Some((270_000, 2000)));
+        // Concurrent same-millis rotations converge either
+        // order (angle tie-break).
+        let a = rotation_op(Uuid::nil(), text, "alice", 0, 45_000, 3000);
+        let b = rotation_op(Uuid::nil(), text, "alice", 0, 90_000, 3000);
+        let mut one = board.clone();
+        let mut two = board.clone();
+        one.apply("alice", &a);
+        one.apply("alice", &b);
+        two.apply("alice", &b);
+        two.apply("alice", &a);
+        assert_eq!(one.item_rotation(text), two.item_rotation(text));
+        assert_eq!(one.item_rotation(text), Some((90_000, 3000)));
+        // Snapshot carries rotations and never rewinds a
+        // newer one.
+        let mut fresh = CanvasBoard::default();
+        for op in one.snapshot_ops(Uuid::nil(), "alice") {
+            fresh.apply("alice", &op);
+        }
+        assert_eq!(fresh.item_rotation(shape), Some((270_000, 2000)));
+        assert_eq!(fresh.item_rotation(text), Some((90_000, 3000)));
+        for op in board.snapshot_ops(Uuid::nil(), "alice") {
+            one.apply("alice", &op);
+        }
+        assert_eq!(one.item_rotation(text), Some((90_000, 3000)));
+        // Wire round-trip.
+        let frame = a.to_custom_frame().expect("serialise");
+        assert_eq!(CanvasOp::from_custom_frame(&frame).expect("parse"), Some(a));
+    }
+
+    #[test]
+    fn rotation_before_item_held_foreign_inert_and_erase_drops() {
+        let id = Uuid::new_v4();
+        let place = shape_op(
+            Uuid::nil(),
+            id,
+            "alice",
+            0,
+            CanvasShapeKind::Rectangle,
+            2,
+            60,
+            true,
+            [1000, 1000],
+            [5000, 3000],
+            100,
+        );
+        // Rotate before the shape: held, then applied.
+        let mut board = CanvasBoard::default();
+        let rotate = rotation_op(Uuid::nil(), id, "alice", 0, 90_000, 5000);
+        assert_eq!(board.apply("alice", &rotate), CanvasOutcome::Rotated);
+        assert_eq!(board.apply("alice", &rotate), CanvasOutcome::Duplicate);
+        assert_eq!(board.apply("alice", &place), CanvasOutcome::ShapeApplied);
+        assert_eq!(board.item_rotation(id), Some((90_000, 5000)));
+        assert!(board.pending_rotations.is_empty());
+        // Foreign held rotation never lands.
+        let mut board = CanvasBoard::default();
+        let planted = rotation_op(Uuid::nil(), id, "bob", 0, 90_000, 5000);
+        board.apply("bob", &planted);
+        board.apply("alice", &place);
+        assert_eq!(board.item_rotation(id), Some((0, 0)));
+        assert!(board.pending_rotations.is_empty());
+        // Held rotation travels in a snapshot to a member
+        // who has neither item nor rotation yet.
+        let mut holder = CanvasBoard::default();
+        holder.apply("alice", &rotate);
+        let mut fresh = CanvasBoard::default();
+        for op in holder.snapshot_ops(Uuid::nil(), "alice") {
+            fresh.apply("alice", &op);
+        }
+        fresh.apply("alice", &place);
+        assert_eq!(fresh.item_rotation(id), Some((90_000, 5000)));
+        // Erase drops the held rotation; a late rotate is
+        // a duplicate, never a resurrection.
+        let mut board = CanvasBoard::default();
+        board.apply("alice", &rotate);
+        board.apply(
+            "alice",
+            &CanvasOp::Erase {
+                conversation_id: Uuid::nil(),
+                stroke_id: id,
+                author: "alice".to_string(),
+            },
+        );
+        assert!(board.pending_rotations.is_empty());
+        assert_eq!(board.apply("alice", &rotate), CanvasOutcome::Duplicate);
+        // Pre-rotation saved board loads unrotated.
+        let board: CanvasBoard =
+            serde_json::from_str("{\"epoch\":0,\"strokes\":{},\"tombstones\":[]}")
+                .expect("old board");
+        assert!(board.pending_rotations.is_empty());
+    }
+
+    #[test]
+    fn rotation_geometry_stroke_shape_image_hit() {
+        // Normalise + forged bounds.
+        assert_eq!(normalize_rotation_millidegrees(-90_000), 270_000);
+        assert_eq!(normalize_rotation_millidegrees(360_000), 0);
+        assert!(canvas_rotation_ok(-360_000));
+        assert!(!canvas_rotation_ok(360_001));
+        // A horizontal stroke rotated 90 degrees about its
+        // centre renders vertical.
+        let mut stroke = CanvasStroke {
+            author: "alice".to_string(),
+            width: 100,
+            rotation_millidegrees: 90_000,
+            rotation_millis: 10,
+            ..CanvasStroke::default()
+        };
+        stroke.segments.insert(0, vec![[1000, 5000], [9000, 5000]]);
+        assert_eq!(stroke.points(), vec![[5000, 1000], [5000, 9000]]);
+        assert_eq!(stroke.bounds(), Some(([5000, 1000], [5000, 9000])));
+        assert_eq!(stroke_hit_distance_sq(&stroke, [5000, 5000]), 0);
+        assert!(stroke_hit_distance_sq(&stroke, [1000, 5000]) > 0);
+        // Wide filled rectangle rotated 90 degrees: the
+        // interior follows the rotation.
+        let rect = (CanvasShapeKind::Rectangle, [1000, 4000], [9000, 6000]);
+        assert_eq!(
+            shape_hit_distance_sq(rect.0, true, rect.1, rect.2, 90_000, [5000, 1000]),
+            0
+        );
+        assert!(shape_hit_distance_sq(rect.0, true, rect.1, rect.2, 90_000, [1000, 5000]) > 0);
+        let outline = shape_outline_polylines_rotated(rect.0, rect.1, rect.2, 90_000);
+        assert!(outline[0].contains(&[6000, 1000]));
+        // Image box hit follows rotation the same way.
+        assert_eq!(
+            image_hit_distance_sq([1000, 4000], [9000, 6000], 90_000, [5000, 1000]),
+            0
+        );
+        assert!(image_hit_distance_sq([1000, 4000], [9000, 6000], 90_000, [1000, 5000]) > 0);
     }
 }
