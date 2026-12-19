@@ -22,6 +22,27 @@ export global S {
     out property <string> groups: bn ? "গ্রুপ" : "Groups";
     out property <string> settings: bn ? "সেটিংস" : "Settings";
     out property <string> search-chats: bn ? "চ্যাট খুঁজুন" : "Search chats";
+    // Signal-style search filter chips (sender / date / kind).
+    out property <string> search-filter-from: bn ? "প্রেরক" : "From";
+    out property <string> search-filter-me: bn ? "আমি" : "Me";
+    out property <string> search-filter-others: bn ? "অন্যরা" : "Others";
+    out property <string> search-filter-date: bn ? "তারিখ" : "Date";
+    out property <string> search-filter-any-date: bn ? "যেকোনো" : "Any date";
+    out property <string> search-filter-today: bn ? "আজ" : "Today";
+    out property <string> search-filter-week: bn ? "এই সপ্তাহ" : "This week";
+    out property <string> search-filter-month: bn ? "এই মাস" : "This month";
+    out property <string> search-filter-year: bn ? "এই বছর" : "This year";
+    out property <string> search-filter-type: bn ? "ধরন" : "Type";
+    out property <string> search-filter-text: bn ? "লেখা" : "Text";
+    out property <string> search-filter-media: bn ? "মিডিয়া" : "Media";
+    out property <string> search-filter-voice: bn ? "ভয়েস" : "Voice";
+    out property <string> search-filter-files: bn ? "ফাইল" : "Files";
+    out property <string> search-filter-polls: bn ? "পোল" : "Polls";
+    out property <string> search-filter-location: bn ? "লোকেশন" : "Location";
+    out property <string> search-filter-clear: bn ? "ফিল্টার মুছুন" : "Clear filters";
+    // Per-message snippet results under the chat list.
+    out property <string> search-messages: bn ? "বার্তা" : "Messages";
+    out property <string> search-you: bn ? "আপনি" : "You";
     out property <string> search-id: bn ? "এন্ডপয়েন্ট আইডি দিয়ে খুঁজুন…" : "Search by endpoint ID…";
     out property <string> all: bn ? "সব" : "All";
     out property <string> archived: bn ? "আর্কাইভ" : "Archived";
@@ -775,6 +796,18 @@ export global S {
     out property <string> storage-delete-orphans: bn ? "অব্যবহৃত মিডিয়া ফাইল মুছুন" : "Delete unused media files";
     out property <string> storage-delete-orphans-note: bn ? "কোনো বার্তার সঙ্গে যুক্ত নয় এমন মিডিয়া ফাইল, অন্তত এক ঘণ্টা পুরনো হলেই কেবল।" : "Media files no message references, only once they are at least an hour old.";
     out property <string> storage-confirm: bn ? "নিশ্চিত? আবার চাপুন" : "Sure? Tap again";
+    out property <string> media-quality: bn ? "মিডিয়ার মান" : "Media quality";
+    out property <string> media-quality-note: bn ? "পাঠানো ছবি ও ভিডিওর মান (Signal-এর মতো)। স্ট্যান্ডার্ড: ছবির সবচেয়ে লম্বা ধার 2048px, ভিডিও 720p — কম ডেটা খরচ। হাই: ছবি 4096px, ভিডিও 1080p। অরিজিনাল: হুবহু ফাইল। স্ট্যান্ডার্ড/হাই-তে ছবি আবার এনকোড হয়, তাই EXIF তথ্য থাকে না (ঘোরানো ঠিক করে দেওয়া হয়)। Android-এ ভিডিও MP4-তে ট্রান্সকোড হয় শুধু ছোট হলেই; ডেস্কটপে, HDR ভিডিও ও অ্যানিমেটেড ছবি হুবহু যায়।" : "Quality of photos and videos you send (like Signal). Standard: photo longest edge 2048px, video 720p, less data. High: photo 4096px, video 1080p. Original: the exact file. Standard/High re-encode the photo, so EXIF info does not survive (rotation is applied to the pixels). On Android, video is transcoded to MP4 only when that makes it smaller; on desktop, and for HDR video and animated images, the file goes as picked.";
+    out property <string> media-quality-standard: bn ? "স্ট্যান্ডার্ড" : "Standard";
+    out property <string> media-quality-high: bn ? "হাই" : "High";
+    out property <string> media-quality-original: bn ? "অরিজিনাল" : "Original";
+    out property <string> storage-auto-delete: bn ? "পুরনো মিডিয়া নিজে থেকে মুছুন" : "Auto-delete old media";
+    out property <string> storage-auto-delete-note: bn ? "বেছে নেওয়া সময়ের চেয়ে পুরনো ছবি, ভিডিও ও ফাইল এই ডিভাইস থেকে নিজে থেকে মুছে যাবে। বার্তাগুলো থেকে যাবে। পিন করা বার্তা, স্টিকার প্যাক ও নির্ধারিত পাঠানোর মিডিয়া, আর ডেটা ফোল্ডারের বাইরের আপনার নিজের ফাইল কখনো মোছা হয় না।" : "Photos, videos and files older than the time you pick are removed from this device automatically. Messages stay. Pinned-message, sticker-pack and scheduled-send media, and your own files outside the data folder, are never deleted.";
+    out property <string> storage-auto-never: bn ? "কখনো নয়" : "Never";
+    out property <string> storage-auto-30: bn ? "৩০ দিন" : "30 days";
+    out property <string> storage-auto-90: bn ? "৯০ দিন" : "90 days";
+    out property <string> storage-auto-180: bn ? "১৮০ দিন" : "180 days";
+    out property <string> storage-auto-365: bn ? "১ বছর" : "1 year";
     out property <string> app-title: bn ? "aether — বিশুদ্ধ P2P মেসেঞ্জার" : "aether — pure P2P messenger";
 
     // App updates (Settings → About, Signal style)

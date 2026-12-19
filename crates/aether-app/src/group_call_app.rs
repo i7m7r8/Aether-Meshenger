@@ -40,6 +40,7 @@
 //! not device-proven: no multi-phone group call has run on
 //! hardware yet, and the UI must not claim otherwise.
 
+use aether_crypto::SecretString;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -52,6 +53,9 @@ use aether_media::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::group_fork_app::{
+    DeclineDecision, GroupForkBook, JoinDecision, dedupe_roster_identities,
+};
 use crate::group_roster_signature_app::{
     SignedAuthorshipKey, SignedGroupInvite, SignedGroupSignal,
 };
@@ -117,7 +121,7 @@ pub enum GroupCallFrame {
         /// Key epoch (host rotates on join / leave).
         epoch: u32,
         /// 32-byte call secret, hex.
-        secret_hex: String,
+        secret_hex: SecretString,
     },
     /// SFrame authorship key announcement, member -> member:
     /// the sender's per-call ephemeral Ed25519 public key,
@@ -293,6 +297,14 @@ pub struct GroupCallManager {
     /// Verified invite copies cross-checked for host roster
     /// equivocation (see `roster_gossip_app`).
     roster_gossip: RosterGossipBook,
+    /// Invite-fork / identity-binding book for the live
+    /// call (see `group_fork_app`): the host seeds it with
+    /// every device rung per invitee identity; a joiner
+    /// records identity -> joined-device bindings from Join
+    /// signals. The roster itself stays identity-level, so
+    /// one identity can never occupy two slots however many
+    /// of its devices ring or try to join.
+    group_fork: Option<GroupForkBook>,
     /// Latched equivocation warning for the global banner,
     /// set when a proof lands; cleared only by the user's
     /// dismiss (proofs themselves stay in the gossip book,
@@ -588,6 +600,67 @@ impl GroupCallManager {
                 .is_some_and(|s| !s.is_ended() && s.id() == call_id && s.host_id() == host_id)
     }
 
+    /// Seed the host-side fork book for a call we are about
+    /// to ring (every device per invitee identity).
+    pub fn note_host_fork(&mut self, book: GroupForkBook) {
+        self.group_fork = Some(book);
+    }
+
+    /// Where frames addressed to a roster identity go: its
+    /// joined device, or the identity (primary) itself.
+    #[must_use]
+    pub fn fork_resolve(&self, identity_id: &str) -> String {
+        self.group_fork
+            .as_ref()
+            .map_or_else(|| identity_id.to_string(), |book| book.resolve(identity_id))
+    }
+
+    /// The joined device for an identity, if one won.
+    #[must_use]
+    pub fn fork_winner(&self, identity_id: &str) -> Option<String> {
+        self.group_fork
+            .as_ref()
+            .and_then(|book| book.winner(identity_id).map(str::to_string))
+    }
+
+    /// Claim an identity's slot for a joining device.
+    /// `invited` is roster membership of the identity.
+    pub fn fork_on_join(
+        &mut self,
+        call_id: Uuid,
+        identity_id: &str,
+        device_id: &str,
+        invited: bool,
+    ) -> JoinDecision {
+        if self
+            .group_fork
+            .as_ref()
+            .is_none_or(|book| book.call_id() != call_id)
+        {
+            self.group_fork = Some(GroupForkBook::binding_only(call_id));
+        }
+        match self.group_fork.as_mut() {
+            Some(book) => book.on_join(identity_id, device_id, invited),
+            None => JoinDecision::NotInvited,
+        }
+    }
+
+    /// Record a device decline against its identity.
+    pub fn fork_on_decline(&mut self, identity_id: &str, device_id: &str) -> DeclineDecision {
+        self.group_fork
+            .as_mut()
+            .map_or(DeclineDecision::Ignore, |book| {
+                book.on_decline(identity_id, device_id)
+            })
+    }
+
+    /// Release an identity's binding when it leaves.
+    pub fn fork_on_leave(&mut self, identity_id: &str) {
+        if let Some(book) = self.group_fork.as_mut() {
+            book.on_leave(identity_id);
+        }
+    }
+
     /// Plan an outgoing group call: return the invitee peer
     /// ids (everyone except local, deduplicated, sorted for
     /// deterministic fan-out). No fixed people limit: any
@@ -874,6 +947,9 @@ impl GroupCallManager {
         self.legs.clear();
         self.sync_legs_to_tree();
         self.reset_budget_state();
+        // Participant-side binding book: Join signals bind
+        // each roster identity to the device that joined.
+        self.group_fork = Some(GroupForkBook::binding_only(invite.call_id));
         // Fresh ephemeral authorship keypair for this call;
         // distributed hybrid-signed to the whole roster with
         // the Join fan-out. Pins collected while ringing stay.
@@ -981,7 +1057,7 @@ impl GroupCallManager {
             .map(|key| GroupCallFrame::MediaKey {
                 call_id: key.call_id,
                 epoch: key.epoch,
-                secret_hex: to_hex(&key.secret),
+                secret_hex: to_hex(&key.secret).into(),
             })
     }
 
@@ -1302,6 +1378,49 @@ impl GroupCallManager {
         }
     }
 
+    /// Whether join/leave repair should re-offer on the
+    /// leg to `peer_id`: we are the offering side, the
+    /// leg exists but is unconnected and unanswered, and
+    /// the diagnostics record says the outstanding offer
+    /// cannot land (peer just joined past it, leg failed,
+    /// or no offer ever went out). Connected / left /
+    /// answering legs never re-offer.
+    #[must_use]
+    pub fn leg_needs_reoffer(
+        &self,
+        peer_id: &str,
+        peer_just_joined: bool,
+        now_millis: u64,
+    ) -> bool {
+        if !self.local_peer_id_is_offerer(peer_id) {
+            return false;
+        }
+        let Some(session) = self.session.as_ref() else {
+            return false;
+        };
+        let leg_ok = session.participant(peer_id).is_some_and(|p| {
+            matches!(
+                p.leg,
+                LegState::Invited | LegState::Connecting | LegState::Failed
+            )
+        });
+        leg_ok
+            && self
+                .leg_connected_flag(peer_id)
+                .is_none_or(|flag| !flag.load(std::sync::atomic::Ordering::SeqCst))
+            && self
+                .leg_diag
+                .leg_needs_reoffer(peer_id, peer_just_joined, now_millis)
+    }
+
+    /// Glare-free offering rule for a leg: the
+    /// lexicographically smaller peer id offers.
+    fn local_peer_id_is_offerer(&self, peer_id: &str) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.local_id() < peer_id)
+    }
+
     /// Retire one leg's diagnostics record (peer left).
     pub fn diag_retire_leg(&mut self, peer_id: &str) {
         self.leg_diag.retire_leg(peer_id);
@@ -1400,13 +1519,31 @@ impl GroupCallManager {
     /// whole roster, not only tree neighbours — everyone
     /// must hear we left, or their tree keeps a dead node).
     pub fn end(&mut self) -> Vec<String> {
-        let peers: Vec<String> = self.session.as_ref().map_or_else(Vec::new, |session| {
-            session
-                .remote_peers()
-                .iter()
-                .map(|p| p.peer_id.clone())
-                .collect()
-        });
+        // Leave goes to devices, not identities: each
+        // identity's joined device, plus (host side) every
+        // still-ringing device so no forked tablet keeps
+        // ringing after the call ends. Identities with no
+        // fork entry resolve to their primary.
+        let peers: Vec<String> = match (&self.session, &self.group_fork) {
+            (Some(session), Some(book)) if book.call_id() == session.id() => {
+                let mut targets = book.cancel_targets();
+                for peer in session.remote_peers() {
+                    let resolved = book.resolve(&peer.peer_id);
+                    if !targets.contains(&resolved) {
+                        targets.push(resolved);
+                    }
+                }
+                targets
+            }
+            _ => self.session.as_ref().map_or_else(Vec::new, |session| {
+                session
+                    .remote_peers()
+                    .iter()
+                    .map(|p| p.peer_id.clone())
+                    .collect()
+            }),
+        };
+        self.group_fork = None;
         if let Some(session) = self.session.as_mut() {
             session.end();
             self.media_keys.remove(&session.id());
@@ -2239,7 +2376,7 @@ use std::sync::atomic::Ordering;
 
 use aether_media::webrtc::{
     add_audio_track, add_video_track, collect_counter_snapshot, create_answer, create_offer,
-    create_peer_connection_configured, handle_answer, handle_ice_candidate,
+    create_peer_connection_configured, handle_answer, handle_ice_candidate, rollback_local_offer,
 };
 use aether_media::{MediaKind, RemoteTrackSink};
 use tracing::{info, warn};
@@ -2270,6 +2407,56 @@ fn secret_from_hex(text: &str) -> Option<zeroize::Zeroizing<[u8; 32]>> {
     Some(out)
 }
 
+/// Our canonical identity id (primary device), the id
+/// rosters name us by on every device.
+fn own_identity(state: &AppState) -> String {
+    crate::linked_devices_app::own_identity_id(state)
+}
+
+/// Canonical identity a device endpoint belongs to, from
+/// the signed device lists we hold (itself when unknown).
+fn canonical(state: &AppState, device_id: &str) -> String {
+    state.session.canonical_identity(device_id)
+}
+
+/// Every known device of an identity (primary + linked,
+/// unlimited), blocked devices excluded, never ourselves.
+fn identity_devices(state: &AppState, identity_id: &str) -> Vec<String> {
+    crate::linked_devices_app::peer_device_ids(state, identity_id)
+        .into_iter()
+        .filter(|device| device != &state.local_peer_id && !crate::is_blocked(state, device))
+        .collect()
+}
+
+/// Send one frame to every known device of an identity
+/// (invite / Join / Decline fan-out). Returns how many
+/// devices it reached.
+async fn send_frame_expanded(state: &AppState, identity_id: &str, frame: &GroupCallFrame) -> usize {
+    let mut reached = 0;
+    for device in identity_devices(state, identity_id) {
+        if send_frame(state, &device, frame).await {
+            reached += 1;
+        }
+    }
+    reached
+}
+
+/// Send one frame to a roster identity's joined device
+/// (or its primary before anyone joined): roster signals,
+/// media keys and authorship announcements must land on
+/// the device in the call, never a ringing sibling.
+async fn send_frame_to_identity(
+    state: &AppState,
+    identity_id: &str,
+    frame: &GroupCallFrame,
+) -> bool {
+    let device = state
+        .group_call
+        .lock()
+        .map_or_else(|_| identity_id.to_string(), |m| m.fork_resolve(identity_id));
+    send_frame(state, &device, frame).await
+}
+
 /// Sign one invite / roster-signal frame for exactly this
 /// recipient. Leg frames already carry their hybrid-signed
 /// envelope and pass through. `None` — and nothing is sent —
@@ -2286,12 +2473,18 @@ fn sign_frame_for(
         GroupCallFrame::Invite { invite } => {
             // The signer is the host: refuse to sign an invite
             // claiming anyone else, even our own template bug.
-            if invite.host_id != state.local_peer_id {
-                warn!("group invite not sent: host is not the local peer");
+            if invite.host_id != own_identity(state) {
+                warn!("group invite not sent: host is not the local identity");
                 return None;
             }
             let identity = state.identity.identity().ok()?;
-            if let Err(e) = invite.sign_for(&identity, peer_id, now_millis()) {
+            // Forked copy: bound to this device endpoint,
+            // roster identity named once (see
+            // `SignedGroupInvite::sign_for_device`).
+            let recipient_identity = canonical(state, peer_id);
+            if let Err(e) =
+                invite.sign_for_device(&identity, peer_id, &recipient_identity, now_millis())
+            {
                 warn!("group invite to {peer_id} not sent: {e}");
                 return None;
             }
@@ -2356,14 +2549,20 @@ fn group_invite_may_ring(state: &AppState, peer_id: &str, invite: &SignedGroupIn
     // exemption by naming its host. (`verify` enforces the
     // same binding, but only after the signature check this
     // gate exists to precede.)
-    if invite.host_id != peer_id {
+    // The claimed host identity must be the identity the
+    // authenticated sender device belongs to (a host
+    // ringing from their tablet names their identity, not
+    // the tablet endpoint; the alias map only contains
+    // devices from signed lists we hold, so this cannot be
+    // spoofed by claiming someone else's identity).
+    if invite.host_id != canonical(state, peer_id) {
         return false;
     }
     crate::peer_may_call(state, peer_id)
         || state
             .group_call
             .lock()
-            .is_ok_and(|manager| manager.invite_already_engaged(peer_id, invite.call_id))
+            .is_ok_and(|manager| manager.invite_already_engaged(&invite.host_id, invite.call_id))
 }
 
 /// Verify one incoming invite / roster-signal frame against
@@ -2389,7 +2588,13 @@ fn verify_frame_from(state: &AppState, peer_id: &str, frame: &GroupCallFrame) ->
                 warn!("rejected group invite from {peer_id}: no session signing key");
                 return false;
             };
-            if let Err(e) = invite.verify(&public, peer_id, &state.local_peer_id, now_millis()) {
+            if let Err(e) = invite.verify_for_device(
+                &public,
+                &invite.host_id,
+                &state.local_peer_id,
+                &own_identity(state),
+                now_millis(),
+            ) {
                 warn!("rejected group invite from {peer_id}: {e}");
                 return false;
             }
@@ -2410,7 +2615,7 @@ fn verify_frame_from(state: &AppState, peer_id: &str, frame: &GroupCallFrame) ->
             // Evidence, not a claim by the forwarder: the
             // copy must be the forwarder's own (recipient =
             // sender) and verify against the *host* key.
-            if invite.recipient_id != peer_id || invite.host_id == peer_id {
+            if invite.recipient_id != peer_id || invite.host_id == canonical(state, peer_id) {
                 warn!("rejected roster gossip from {peer_id}: not their own copy");
                 return false;
             }
@@ -2474,8 +2679,17 @@ fn verify_frame_from(state: &AppState, peer_id: &str, frame: &GroupCallFrame) ->
             warn!("rejected malformed authorship key from {peer_id}");
             return false;
         };
+        // Pin under the author's identity, whichever of
+        // their devices announced it: media authorship is
+        // per identity in the roster.
+        let author_identity = canonical(state, peer_id);
         let pinned = state.group_call.lock().is_ok_and(|mut manager| {
-            manager.pin_authorship_key(peer_id, announcement.call_id, key, &state.local_peer_id)
+            manager.pin_authorship_key(
+                &author_identity,
+                announcement.call_id,
+                key,
+                &own_identity(state),
+            )
         });
         if !pinned {
             warn!(
@@ -2567,11 +2781,18 @@ async fn send_leg_signal(
     call_id: Uuid,
     signal: CallSignaling,
 ) -> bool {
-    let Some(envelope) = crate::seal_group_leg_envelope(state, peer_id, call_id, &signal) else {
+    // Legs are addressed by roster identity; the wire goes
+    // to the device that joined for that identity, sealed
+    // under that device's session.
+    let device = state
+        .group_call
+        .lock()
+        .map_or_else(|_| peer_id.to_string(), |m| m.fork_resolve(peer_id));
+    let Some(envelope) = crate::seal_group_leg_envelope(state, &device, call_id, &signal) else {
         warn!("group leg signal to {peer_id} not sent: could not seal hybrid-signed envelope");
         return false;
     };
-    send_frame(state, peer_id, &GroupCallFrame::Leg { call_id, envelope }).await
+    send_frame(state, &device, &GroupCallFrame::Leg { call_id, envelope }).await
 }
 
 /// Forward one leg's gathered ICE candidates as group leg
@@ -2780,7 +3001,7 @@ fn arm_relay_tree(state: &Arc<AppState>) {
         .ok()
         .and_then(|guard| guard.clone())
     {
-        pipeline.set_relay_neighbors(&state.local_peer_id, &neighbors);
+        pipeline.set_relay_neighbors(&own_identity(state), &neighbors);
         pipeline.set_relay_roster(&roster);
         // SFrame: seal local media and refuse unsealed
         // remote media once the host secret is held. Until
@@ -2803,15 +3024,72 @@ fn arm_relay_tree(state: &Arc<AppState>) {
     }
 }
 
+/// Re-offer on an existing leg peer connection (join
+/// repair). The previous local offer — dropped before
+/// the peer joined, undeliverable, or expired unanswered
+/// — is rolled back first so the new offer negotiates
+/// from stable; a rollback refusal (already stable) is
+/// not fatal. On delivery the leg is Connecting again
+/// and its failure record clears; on failure the leg is
+/// classified exactly like a first-offer failure, and
+/// the next join/leave repair may try again (rate-spaced
+/// in the diagnostics record, never count-capped).
+async fn reoffer_leg(
+    state: &Arc<AppState>,
+    peer_id: &str,
+    call_id: Uuid,
+    pc: &Arc<dyn PeerConnection>,
+) {
+    let _ = rollback_local_offer(pc).await;
+    let offer = match create_offer(pc).await {
+        Ok(offer) => offer,
+        Err(e) => {
+            warn!("group leg re-offer setup failed for {peer_id}: {e}");
+            diag_fail_leg(
+                state,
+                peer_id,
+                crate::call_diagnostics_app::LegFailureStage::SetupFailed,
+                Some(e.to_string()),
+            );
+            return;
+        }
+    };
+    if send_leg_signal(state, peer_id, call_id, CallSignaling::Offer(offer)).await {
+        diag_with_leg(state, peer_id, |leg| leg.note_reoffer(now_millis()));
+        if let Ok(mut manager) = state.group_call.lock() {
+            if let Some(session) = manager.session_mut() {
+                let _ = session.set_leg(peer_id, LegState::Connecting);
+            }
+        }
+        info!("group leg to {peer_id} re-offered by join repair");
+    } else {
+        diag_fail_leg(
+            state,
+            peer_id,
+            crate::call_diagnostics_app::LegFailureStage::OfferUndeliverable,
+            None,
+        );
+    }
+}
+
 /// Reconcile actual peer connections with the tree
 /// neighbour set after join / leave repair: create legs
-/// for new neighbours that have none, close and detach
-/// legs that are no longer neighbours. The primary
-/// (pipeline) leg is never closed here — if repair ever
-/// reparents it away, its media keeps flowing and the
-/// tree simply has one extra edge until the call ends;
-/// closing it would kill capture for everyone.
-async fn reconcile_legs(state: &Arc<AppState>, call_id: Uuid, kind: GroupCallKind) {
+/// for new neighbours that have none, re-offer on legs
+/// whose outstanding offer cannot land (it predates the
+/// neighbour joining, the leg failed, or no offer ever
+/// went out), close and detach legs that are no longer
+/// neighbours. The primary (pipeline) leg is never
+/// closed here — if repair ever reparents it away, its
+/// media keeps flowing and the tree simply has one extra
+/// edge until the call ends; closing it would kill
+/// capture for everyone. `joined_peer` is the member
+/// whose Join triggered this repair, when there is one.
+async fn reconcile_legs(
+    state: &Arc<AppState>,
+    call_id: Uuid,
+    kind: GroupCallKind,
+    joined_peer: Option<&str>,
+) {
     let (neighbors, existing) = state.group_call.lock().map_or_else(
         |_| (Vec::new(), Vec::new()),
         |manager| {
@@ -2856,16 +3134,30 @@ async fn reconcile_legs(state: &Arc<AppState>, call_id: Uuid, kind: GroupCallKin
         }
         info!("group leg to {peer} closed by relay-tree repair");
     }
-    // Create legs for neighbours that have none yet.
+    // Create legs for neighbours that have none yet;
+    // re-offer on existing legs whose offer cannot land.
+    // The host creates legs (and offers) at invite time,
+    // before invitees join — that offer reaches a ringing
+    // phone with no session and is dropped, so without
+    // this re-offer on Join the leg sits unanswered until
+    // its deadline classifies it failed.
     for neighbor in &neighbors {
-        let has_pc = state
+        let existing_pc = state
             .group_call
             .lock()
-            .is_ok_and(|manager| manager.leg_pc(neighbor).is_some());
-        if has_pc {
+            .ok()
+            .and_then(|manager| manager.leg_pc(neighbor));
+        if let Some(pc) = existing_pc {
+            let just_joined = joined_peer == Some(neighbor.as_str());
+            let needs = state.group_call.lock().is_ok_and(|manager| {
+                manager.leg_needs_reoffer(neighbor, just_joined, now_millis())
+            });
+            if needs {
+                reoffer_leg(state, neighbor, call_id, &pc).await;
+            }
             continue;
         }
-        let we_offer = state.local_peer_id.as_str() < neighbor.as_str();
+        let we_offer = own_identity(state).as_str() < neighbor.as_str();
         // Extra leg once the pipeline exists; if the first
         // leg never got created (setup failure), this
         // neighbour becomes the pipeline leg instead of
@@ -2917,7 +3209,13 @@ pub fn start_group_call(state: &Arc<AppState>, video: bool) -> Result<(), String
     } else {
         GroupCallKind::Audio
     };
-    let invitees = GroupCallManager::plan_invite(&state.local_peer_id, &members, kind)?;
+    // Roster is identity-level: member device ids collapse
+    // to their identity, so one person is one slot however
+    // many of their devices the group record names.
+    let local_identity = own_identity(state);
+    let member_identities =
+        dedupe_roster_identities(&members, &local_identity, |id| canonical(state, id));
+    let invitees = GroupCallManager::plan_invite(&local_identity, &member_identities, kind)?;
     // Group readiness gate (local facts, no probe): a
     // blocked verdict — permission off, always-relay with
     // no TURN, another call live, or zero reachable
@@ -2944,7 +3242,7 @@ pub fn start_group_call(state: &Arc<AppState>, video: bool) -> Result<(), String
         .group_call
         .lock()
         .map_err(|_| "group call state unavailable".to_string())?
-        .start_hosting(call_id, kind, &state.local_peer_id, &invitees, now_millis())?;
+        .start_hosting(call_id, kind, &local_identity, &invitees, now_millis())?;
     diag_begin_call(state, call_id, video, invitees.len() + 1);
     // Call history: track the group call from hosting;
     // end / failure paths finish it.
@@ -2958,15 +3256,26 @@ pub fn start_group_call(state: &Arc<AppState>, video: bool) -> Result<(), String
         aether_messaging::call_history::HistoryDirection::Outgoing,
         crate::calls_app::history_media_group(kind),
     );
-    let mut roster = vec![state.local_peer_id.clone()];
+    let mut roster = vec![local_identity.clone()];
     roster.extend(invitees.iter().cloned());
     let invite = GroupCallFrame::invite(
         call_id,
         Some(conversation_id),
         kind,
-        state.local_peer_id.clone(),
+        local_identity.clone(),
         roster,
     );
+    // Invite forking: ring every known device of every
+    // invitee identity; first Join per identity wins its
+    // roster slot, siblings are cancelled (see
+    // `group_fork_app`).
+    let fork_seed: Vec<(String, Vec<String>)> = invitees
+        .iter()
+        .map(|invitee| (invitee.clone(), identity_devices(state, invitee)))
+        .collect();
+    if let Ok(mut manager) = state.group_call.lock() {
+        manager.note_host_fork(GroupForkBook::new(call_id, &fork_seed));
+    }
     // Foreground call service, same as a 1:1 call: without
     // it a group call backgrounded mid-call loses mic/camera
     // access and has no ongoing-call notification. Started
@@ -2995,19 +3304,28 @@ pub fn start_group_call(state: &Arc<AppState>, video: bool) -> Result<(), String
             .lock()
             .ok()
             .and_then(|manager| manager.authorship_frame());
-        for invitee in &invitees {
-            if send_frame(&state_for_work, invitee, &invite).await {
+        for (_invitee, devices) in &fork_seed {
+            // Every device of the identity rings; the
+            // identity counts as reached when any device
+            // got the invite. Media key + authorship go to
+            // each rung device over its own sealed channel,
+            // so whichever device joins can already decrypt
+            // and pin; cancelled siblings keep only the old
+            // epoch, which rotates on join.
+            let mut identity_reached = false;
+            for device in devices {
+                if send_frame(&state_for_work, device, &invite).await {
+                    identity_reached = true;
+                    if let Some(frame) = &media_key {
+                        send_frame(&state_for_work, device, frame).await;
+                    }
+                    if let Some(frame) = &authorship {
+                        send_frame(&state_for_work, device, frame).await;
+                    }
+                }
+            }
+            if identity_reached {
                 reached += 1;
-                if let Some(frame) = &media_key {
-                    send_frame(&state_for_work, invitee, frame).await;
-                }
-                // Authorship public key, hybrid-signed per
-                // invitee, before any leg/media: receivers pin
-                // it while ringing, so our signed media
-                // verifies from the first packet.
-                if let Some(frame) = &authorship {
-                    send_frame(&state_for_work, invitee, frame).await;
-                }
             }
         }
         if let Ok(mut manager) = state_for_work.group_call.lock() {
@@ -3089,7 +3407,7 @@ pub fn expire_group_invite(state: &Arc<AppState>) -> bool {
     let frame = GroupCallFrame::signal(invite.call_id, GroupCallSignal::Decline);
     let state_for_work = state.clone();
     state.runtime.spawn(async move {
-        send_frame(&state_for_work, &invite.host_id, &frame).await;
+        send_frame_expanded(&state_for_work, &invite.host_id, &frame).await;
     });
     true
 }
@@ -3128,7 +3446,7 @@ pub fn accept_group_invite(state: &Arc<AppState>) -> Result<bool, String> {
                 invite
                     .members
                     .iter()
-                    .filter(|m| m.as_str() != state.local_peer_id)
+                    .filter(|m| m.as_str() != own_identity(state))
                     .cloned()
                     .collect::<Vec<_>>(),
                 invite.call_kind == GroupCallKind::Video,
@@ -3155,7 +3473,7 @@ pub fn accept_group_invite(state: &Arc<AppState>) -> Result<bool, String> {
         .group_call
         .lock()
         .map_err(|_| "group call state unavailable".to_string())?
-        .accept_invite(&state.local_peer_id, now_millis())
+        .accept_invite(&own_identity(state), now_millis())
     {
         Ok(pair) => pair,
         Err(e) => {
@@ -3192,15 +3510,17 @@ pub fn accept_group_invite(state: &Arc<AppState>) -> Result<bool, String> {
             .lock()
             .ok()
             .and_then(|manager| manager.authorship_frame());
+        // Join + authorship to every device of every roster
+        // identity: whichever device joined for an identity
+        // learns our binding and pins our key, and a still-
+        // ringing sibling that later wins already holds
+        // both. Duplicate joins are deduped per identity by
+        // each receiver's fork book.
         for member in &invite.members {
-            if member != &state_for_work.local_peer_id {
-                send_frame(&state_for_work, member, &join).await;
-                // Our authorship key to the whole roster
-                // (including members who have not accepted
-                // yet — they pin it against the ringing
-                // invite), before legs/media.
+            if member != &own_identity(&state_for_work) {
+                send_frame_expanded(&state_for_work, member, &join).await;
                 if let Some(frame) = &authorship {
-                    send_frame(&state_for_work, member, frame).await;
+                    send_frame_expanded(&state_for_work, member, frame).await;
                 }
             }
         }
@@ -3215,7 +3535,7 @@ pub fn accept_group_invite(state: &Arc<AppState>) -> Result<bool, String> {
         let mut offers: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
         offers.insert(
             invite.host_id.clone(),
-            state_for_work.local_peer_id < invite.host_id,
+            own_identity(&state_for_work) < invite.host_id,
         );
         for event in events {
             if let GroupCallEvent::PeerJoined { peer_id, we_offer } = event {
@@ -3227,7 +3547,7 @@ pub fn accept_group_invite(state: &Arc<AppState>) -> Result<bool, String> {
             let we_offer = offers
                 .get(neighbor)
                 .copied()
-                .unwrap_or_else(|| state_for_work.local_peer_id.as_str() < neighbor.as_str());
+                .unwrap_or_else(|| own_identity(&state_for_work).as_str() < neighbor.as_str());
             if let Err(e) = create_leg(
                 &state_for_work,
                 neighbor,
@@ -3271,7 +3591,7 @@ pub fn decline_group_invite(state: &Arc<AppState>) -> bool {
     let frame = GroupCallFrame::signal(invite.call_id, GroupCallSignal::Decline);
     let state_for_work = state.clone();
     state.runtime.spawn(async move {
-        send_frame(&state_for_work, &invite.host_id, &frame).await;
+        send_frame_expanded(&state_for_work, &invite.host_id, &frame).await;
     });
     true
 }
@@ -3302,7 +3622,7 @@ pub fn expire_waiting_group_invite(state: &Arc<AppState>) -> bool {
     let frame = GroupCallFrame::signal(invite.call_id, GroupCallSignal::Decline);
     let state_for_work = state.clone();
     state.runtime.spawn(async move {
-        send_frame(&state_for_work, &invite.host_id, &frame).await;
+        send_frame_expanded(&state_for_work, &invite.host_id, &frame).await;
     });
     true
 }
@@ -3330,7 +3650,7 @@ pub fn decline_waiting_group_invite(state: &Arc<AppState>) -> bool {
     let frame = GroupCallFrame::signal(invite.call_id, GroupCallSignal::Decline);
     let state_for_work = state.clone();
     state.runtime.spawn(async move {
-        send_frame(&state_for_work, &invite.host_id, &frame).await;
+        send_frame_expanded(&state_for_work, &invite.host_id, &frame).await;
     });
     info!("declined waiting group call invite from {}", invite.host_id);
     true
@@ -3459,7 +3779,7 @@ pub async fn handle_group_call_frame(
                             invite.clone(),
                             &public,
                             now_millis(),
-                            &state.local_peer_id,
+                            &own_identity(state),
                         )
                     });
                 if matches!(
@@ -3477,11 +3797,14 @@ pub async fn handle_group_call_frame(
                 let gossip = GroupCallFrame::RosterGossip {
                     invite: invite.clone(),
                 };
+                // Gossip to every device of every other
+                // roster identity, so the device that joins
+                // for an identity can cross-check too.
                 let targets: Vec<String> = invite
                     .members
                     .iter()
-                    .filter(|m| *m != peer_id && *m != &state.local_peer_id)
-                    .cloned()
+                    .filter(|m| *m != &invite.host_id && *m != &own_identity(state))
+                    .flat_map(|m| identity_devices(state, m))
                     .collect();
                 let state_for_gossip = state.clone();
                 state.runtime.spawn(async move {
@@ -3500,7 +3823,9 @@ pub async fn handle_group_call_frame(
             } = invite;
             // The frame sender must be the claimed host, and
             // we must actually be on the roster.
-            if host_id != peer_id || !members.iter().any(|m| m == &state.local_peer_id) {
+            if host_id != canonical(state, peer_id)
+                || !members.iter().any(|m| m == &own_identity(state))
+            {
                 warn!("rejected group invite from {peer_id}: host/roster mismatch");
                 return false;
             }
@@ -3523,7 +3848,7 @@ pub async fn handle_group_call_frame(
             let same_waiting = state.group_call.lock().is_ok_and(|manager| {
                 manager
                     .waiting_invite()
-                    .is_some_and(|invite| invite.call_id == call_id && invite.host_id == peer_id)
+                    .is_some_and(|invite| invite.call_id == call_id && invite.host_id == host_id)
             });
             let waiting_occupied = state
                 .waiting_call_offer
@@ -3722,7 +4047,8 @@ pub async fn handle_group_call_frame(
                     .map(|invite| invite.host_id.clone())
             });
             if let Some(host_id) = pending_host {
-                if host_id == peer_id && matches!(signal, GroupCallSignal::Leave) {
+                if host_id == canonical(state, peer_id) && matches!(signal, GroupCallSignal::Leave)
+                {
                     if let Ok(mut manager) = state.group_call.lock() {
                         let _ = manager.decline_invite();
                     }
@@ -3746,7 +4072,8 @@ pub async fn handle_group_call_frame(
                     .map(|invite| invite.host_id.clone())
             });
             if let Some(host_id) = waiting_host {
-                if host_id == peer_id && matches!(signal, GroupCallSignal::Leave) {
+                if host_id == canonical(state, peer_id) && matches!(signal, GroupCallSignal::Leave)
+                {
                     if let Ok(mut manager) = state.group_call.lock() {
                         let _ = manager.decline_waiting_invite();
                     }
@@ -3758,9 +4085,102 @@ pub async fn handle_group_call_frame(
                     return true;
                 }
             }
+            // Identity-level dedupe (invite forking): the
+            // roster slot belongs to the sender's identity,
+            // whichever device signals. First Join wins and
+            // the host cancels the identity's other ringing
+            // devices; a duplicate Join is told to leave and
+            // never applied; one device declining keeps the
+            // identity ringing on its other devices; signals
+            // from a non-joined sibling of a joined identity
+            // can never tear the slot down.
+            let sender_identity = canonical(state, peer_id);
+            let winner = state
+                .group_call
+                .lock()
+                .ok()
+                .and_then(|m| m.fork_winner(&sender_identity));
+            if let Some(winner_device) = &winner {
+                if winner_device != peer_id && !matches!(signal, GroupCallSignal::Join) {
+                    info!(
+                        "group signal from {peer_id} ignored: {sender_identity} joined on another device"
+                    );
+                    return false;
+                }
+            }
+            match &signal {
+                GroupCallSignal::Join => {
+                    let invited = state.group_call.lock().is_ok_and(|m| {
+                        m.session().is_some_and(|session| {
+                            session.id() == call_id
+                                && session.participant(&sender_identity).is_some()
+                        })
+                    });
+                    let decision = state
+                        .group_call
+                        .lock()
+                        .map_or(JoinDecision::NotInvited, |mut m| {
+                            m.fork_on_join(call_id, &sender_identity, peer_id, invited)
+                        });
+                    match decision {
+                        JoinDecision::Winner { cancel } => {
+                            let we_host = state.group_call.lock().is_ok_and(|m| {
+                                m.session()
+                                    .is_some_and(|session| session.host_id() == own_identity(state))
+                            });
+                            if we_host {
+                                let cancel_frame =
+                                    GroupCallFrame::signal(call_id, GroupCallSignal::Leave);
+                                for device in &cancel {
+                                    send_frame(state, device, &cancel_frame).await;
+                                }
+                            }
+                            let already_joined = state.group_call.lock().is_ok_and(|m| {
+                                m.session().is_some_and(|session| {
+                                    session.participant(&sender_identity).is_some_and(|p| {
+                                        matches!(p.leg, LegState::Connecting | LegState::Connected)
+                                    })
+                                })
+                            });
+                            if already_joined && cancel.is_empty() {
+                                return false;
+                            }
+                        }
+                        JoinDecision::Duplicate => {
+                            info!(
+                                "duplicate group join from {peer_id}: {sender_identity} already joined on another device"
+                            );
+                            let leave = GroupCallFrame::signal(call_id, GroupCallSignal::Leave);
+                            send_frame(state, peer_id, &leave).await;
+                            return true;
+                        }
+                        JoinDecision::NotInvited => return false,
+                    }
+                }
+                GroupCallSignal::Decline => {
+                    let decision = state
+                        .group_call
+                        .lock()
+                        .map_or(DeclineDecision::Ignore, |mut m| {
+                            m.fork_on_decline(&sender_identity, peer_id)
+                        });
+                    if matches!(decision, DeclineDecision::LegDeclined { .. }) {
+                        info!(
+                            "group decline from {peer_id}: {sender_identity} still ringing on other devices"
+                        );
+                        return true;
+                    }
+                }
+                GroupCallSignal::Leave => {
+                    if let Ok(mut manager) = state.group_call.lock() {
+                        manager.fork_on_leave(&sender_identity);
+                    }
+                }
+                _ => {}
+            }
             let event = state.group_call.lock().ok().and_then(|mut manager| {
                 manager
-                    .apply_signal(peer_id, &signal, now_millis())
+                    .apply_signal(&sender_identity, &signal, now_millis())
                     .map_err(|e| warn!("group signal from {peer_id} rejected: {e}"))
                     .ok()
                     .flatten()
@@ -3791,7 +4211,15 @@ pub async fn handle_group_call_frame(
                     },
                 );
                 if call_id != Uuid::nil() {
-                    reconcile_legs(state, call_id, kind).await;
+                    // The joiner is named so repair re-offers
+                    // on their leg: our invite-time offer
+                    // reached them while ringing, with no
+                    // session to answer on, and was dropped.
+                    let joined = match &event {
+                        Some(GroupCallEvent::PeerJoined { peer_id, .. }) => Some(peer_id.as_str()),
+                        _ => None,
+                    };
+                    reconcile_legs(state, call_id, kind, joined).await;
                 }
                 // SFrame epoch rotation: a joiner must not
                 // read pre-join media and a leaver/decliner
@@ -3802,7 +4230,7 @@ pub async fn handle_group_call_frame(
                     .group_call
                     .lock()
                     .ok()
-                    .and_then(|mut manager| manager.rotate_media_key(&state.local_peer_id));
+                    .and_then(|mut manager| manager.rotate_media_key(&own_identity(state)));
                 if let Some((frame, recipients)) = rotated {
                     // Re-announce our authorship key with the
                     // rotation: a joiner who missed earlier
@@ -3815,9 +4243,12 @@ pub async fn handle_group_call_frame(
                         .ok()
                         .and_then(|manager| manager.authorship_frame());
                     for recipient in &recipients {
-                        send_frame(state, recipient, &frame).await;
+                        // Rotated secret only to each identity's
+                        // joined device: cancelled siblings keep
+                        // the old epoch and cannot read on.
+                        send_frame_to_identity(state, recipient, &frame).await;
                         if let Some(frame) = &authorship {
-                            send_frame(state, recipient, frame).await;
+                            send_frame_to_identity(state, recipient, frame).await;
                         }
                     }
                     arm_relay_tree(state);
@@ -3835,7 +4266,7 @@ pub async fn handle_group_call_frame(
                 return false;
             };
             let installed = state.group_call.lock().is_ok_and(|mut manager| {
-                manager.install_media_key(peer_id, call_id, epoch, secret)
+                manager.install_media_key(&canonical(state, peer_id), call_id, epoch, secret)
             });
             if !installed {
                 warn!(
@@ -3859,7 +4290,7 @@ pub async fn handle_group_call_frame(
                 .group_call
                 .lock()
                 .map_or(GossipVerdict::Consistent, |mut m| {
-                    m.observe_roster(invite, &public, now_millis(), &state.local_peer_id)
+                    m.observe_roster(invite, &public, now_millis(), &own_identity(state))
                 });
             match verdict {
                 GossipVerdict::Equivocation(_) | GossipVerdict::AlreadyEquivocated => {
@@ -3917,7 +4348,23 @@ pub async fn handle_group_call_frame(
             // unsigned / wrongly-signed / replayed leg frame
             // is dropped here.
             match crate::open_group_leg_envelope(state, peer_id, call_id, &envelope) {
-                Some(signal) => handle_leg_signal(state, peer_id, call_id, signal).await,
+                Some(signal) => {
+                    let identity = canonical(state, peer_id);
+                    let winner = state
+                        .group_call
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.fork_winner(&identity));
+                    if let Some(winner_device) = winner {
+                        if winner_device != peer_id {
+                            warn!(
+                                "group leg signal from {peer_id} dropped: {identity} joined on another device"
+                            );
+                            return false;
+                        }
+                    }
+                    handle_leg_signal(state, &identity, call_id, signal).await
+                }
                 None => false,
             }
         }
@@ -4135,8 +4582,10 @@ async fn handle_leg_signal(
             if let Ok(mut manager) = state.group_call.lock() {
                 let _ = manager.apply_signal(peer_id, &GroupCallSignal::Leave, now_millis());
             }
-            // Their departure reshapes the tree: repair legs.
-            reconcile_legs(state, call_id, kind).await;
+            // Their departure reshapes the tree: repair legs
+            // (failed / never-offered neighbour legs also
+            // re-offer here; nobody just joined).
+            reconcile_legs(state, call_id, kind, None).await;
             true
         }
         CallSignaling::ScreenShare(sharing) => {

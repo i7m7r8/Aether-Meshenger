@@ -117,6 +117,22 @@ struct ChatItem {
     mute-label: string,
 }
 
+// One per-message search result (Signal "Messages" section
+// under the chat rows): chat + sender + snippet with the
+// matched term split out for highlighting. Tap opens the
+// chat and jumps to the message (Rust anchors + highlights).
+struct SearchResultItem {
+    message-id: string,
+    chat-name: string,
+    sender: string,
+    snippet-before: string,
+    snippet-match: string,
+    snippet-after: string,
+    time: string,
+    initial: string,
+    avatar-index: int,
+}
+
 // One notification profile row (Settings). Rust fills status
 // / schedule text from the real book; `manual` is the
 // turned-on-now activation, `active` includes schedules.
@@ -852,6 +868,19 @@ export component AppWindow inherits Window {
     // row, exactly like Signal, instead of offering Send.
     in-out property <bool> composer-sendable: false;
     in-out property <string> search-text: "";
+    // Signal-style search filter chips: sender ("" | "me" |
+    // "others"), date ("" | "today" | "week" | "month" |
+    // "year"), kind ("" | "text" | "media" | "voice" |
+    // "files" | "polls" | "location"). Empty = filter off.
+    in-out property <string> search-sender-filter: "";
+    in-out property <string> search-date-filter: "";
+    in-out property <string> search-kind-filter: "";
+    // Per-message snippet results (empty unless searching);
+    // Rust fills from the same resolver as the chat rows.
+    in-out property <[SearchResultItem]> search-results: [];
+    // Message jumped to from a search result: accent border
+    // until another chat/message is opened.
+    in-out property <string> highlighted-message-id: "";
     // --- Telegram round: folders, pins, schedule, search, location ---
     in-out property <string> folder-filter: "";
     in-out property <[FolderItem]> folders: [];
@@ -1357,6 +1386,8 @@ export component AppWindow inherits Window {
     // (privacy, default on). Wired by Rust
     // (`rename_attachments`).
     in-out property <bool> rename-attachments: true;
+    // Media send quality (Signal): standard | high | original.
+    in-out property <string> media-send-quality: "standard";
     in-out property <bool> app-lock-enabled: false;
     in-out property <bool> app-lock-has-pin: false;
     in-out property <int> app-lock-timeout-secs: 60;
@@ -1471,6 +1502,8 @@ export component AppWindow inherits Window {
     in-out property <string> storage-exports-text: "";
     in-out property <string> storage-orphan-text: "";
     in-out property <string> storage-armed: "";
+    // Auto-delete old media after N days (0 = never).
+    in-out property <int> auto-delete-media-days: 0;
     in-out property <[string]> active-reaction-emoji: ["❤", "👍", "😂", "😮", "😢", "🙏"];
     // New-set form fields (Settings): the name and the emoji
     // list (emoji separated by spaces).
@@ -1525,6 +1558,8 @@ export component AppWindow inherits Window {
     callback notify-sticker-picker(bool);
     callback add-contact(string, string);
     callback select-chat(string);
+    // Search result tap: open the chat, jump to the message.
+    callback open-search-result(string, string);
     callback load-older-messages();
     callback open-contact-chat(string);
     callback rename-contact(string, string);
@@ -1551,6 +1586,7 @@ export component AppWindow inherits Window {
     // ("cache" | "exports" | "orphans" | "chat-media:<id>").
     callback refresh-storage-usage();
     callback storage-cleanup(string);
+    callback auto-delete-media-changed(int);
     // Full emoji sheet: open (true = reaction mode), search,
     // category tab, skin-tone selector, pick bookkeeping
     // (recents), and the composer backspace key.
@@ -1701,6 +1737,7 @@ export component AppWindow inherits Window {
     callback keep-chats-archived-changed(bool);
     callback strip-media-metadata-changed(bool);
     callback rename-attachments-changed(bool);
+    callback media-send-quality-changed(string);
     callback app-lock-enabled-changed(bool);
     callback app-lock-set-pin(string, string, string);
     callback app-lock-timeout-changed(int);
@@ -2102,6 +2139,57 @@ export component AppWindow inherits Window {
                             edited => { root.search-chats(); }
                         }
                     } }
+                    // Signal-style search filter chips: sender /
+                    // date / kind. One scrollable row; a chip tap
+                    // sets its code ("" = off) and re-runs search.
+                    // Filters apply to messages, so they also work
+                    // with an empty search box (browse voice notes
+                    // this week, media from others, …).
+                    Flickable {
+                        height: 36px;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            padding-left: 16px; padding-right: 16px;
+                            Text { text: S.search-filter-from; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-muted; vertical-alignment: center; }
+                            for chip in [{ code: "", label: S.all }, { code: "me", label: S.search-filter-me }, { code: "others", label: S.search-filter-others }]: Rectangle {
+                                height: 36px; background: search-sender-filter == chip.code ? col-accent : col-btn; border-radius: 18px;
+                                accessible-role: tab; accessible-label: chip.label;
+                                accessible-item-selected: search-sender-filter == chip.code;
+                                accessible-action-default => { search-sender-filter = chip.code; root.search-chats(); }
+                                HorizontalLayout { padding-left: 12px; padding-right: 12px;
+                                    Text { text: chip.label; font-size: 12px * Theme.font-scale; font-weight: 600; color: search-sender-filter == chip.code ? col-on-accent : col-on-chip; vertical-alignment: center; } }
+                                TouchArea { clicked => { search-sender-filter = chip.code; root.search-chats(); } }
+                            }
+                            Text { text: S.search-filter-date; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-muted; vertical-alignment: center; }
+                            for chip in [{ code: "", label: S.search-filter-any-date }, { code: "today", label: S.search-filter-today }, { code: "week", label: S.search-filter-week }, { code: "month", label: S.search-filter-month }, { code: "year", label: S.search-filter-year }]: Rectangle {
+                                height: 36px; background: search-date-filter == chip.code ? col-accent : col-btn; border-radius: 18px;
+                                accessible-role: tab; accessible-label: chip.label;
+                                accessible-item-selected: search-date-filter == chip.code;
+                                accessible-action-default => { search-date-filter = chip.code; root.search-chats(); }
+                                HorizontalLayout { padding-left: 12px; padding-right: 12px;
+                                    Text { text: chip.label; font-size: 12px * Theme.font-scale; font-weight: 600; color: search-date-filter == chip.code ? col-on-accent : col-on-chip; vertical-alignment: center; } }
+                                TouchArea { clicked => { search-date-filter = chip.code; root.search-chats(); } }
+                            }
+                            Text { text: S.search-filter-type; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-muted; vertical-alignment: center; }
+                            for chip in [{ code: "", label: S.all }, { code: "text", label: S.search-filter-text }, { code: "media", label: S.search-filter-media }, { code: "voice", label: S.search-filter-voice }, { code: "files", label: S.search-filter-files }, { code: "polls", label: S.search-filter-polls }, { code: "location", label: S.search-filter-location }]: Rectangle {
+                                height: 36px; background: search-kind-filter == chip.code ? col-accent : col-btn; border-radius: 18px;
+                                accessible-role: tab; accessible-label: chip.label;
+                                accessible-item-selected: search-kind-filter == chip.code;
+                                accessible-action-default => { search-kind-filter = chip.code; root.search-chats(); }
+                                HorizontalLayout { padding-left: 12px; padding-right: 12px;
+                                    Text { text: chip.label; font-size: 12px * Theme.font-scale; font-weight: 600; color: search-kind-filter == chip.code ? col-on-accent : col-on-chip; vertical-alignment: center; } }
+                                TouchArea { clicked => { search-kind-filter = chip.code; root.search-chats(); } }
+                            }
+                            if search-sender-filter != "" || search-date-filter != "" || search-kind-filter != "": Rectangle {
+                                height: 36px; background: col-btn; border-radius: 18px;
+                                accessible-role: button; accessible-label: S.search-filter-clear;
+                                accessible-action-default => { search-sender-filter = ""; search-date-filter = ""; search-kind-filter = ""; root.search-chats(); }
+                                HorizontalLayout { padding-left: 12px; padding-right: 12px;
+                                    Text { text: S.search-filter-clear; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-danger; vertical-alignment: center; } }
+                                TouchArea { clicked => { search-sender-filter = ""; search-date-filter = ""; search-kind-filter = ""; root.search-chats(); } }
+                            }
+                        }
+                    }
                     // Folder tabs: All / smart folders (Unread,
                     // Personal, Groups, Channels) / custom folders
                     // with unread badges / Archived (only when it
@@ -2354,20 +2442,20 @@ export component AppWindow inherits Window {
                             }
                         }
                         Text {
-                            text: search-text != "" ? S.no-match : S.no-chats;
+                            text: (search-text != "" || search-sender-filter != "" || search-date-filter != "" || search-kind-filter != "") ? S.no-match : S.no-chats;
                             font-size: 16px * Theme.font-scale;
                             font-weight: 700;
                             color: col-text;
                             horizontal-alignment: center;
                         }
                         Text {
-                            text: search-text != "" ? S.search-no-match-hint : S.add-contact-hint;
+                            text: (search-text != "" || search-sender-filter != "" || search-date-filter != "" || search-kind-filter != "") ? S.search-no-match-hint : S.add-contact-hint;
                             font-size: 13px * Theme.font-scale;
                             color: col-text2;
                             wrap: word-wrap;
                             horizontal-alignment: center;
                         }
-                        if search-text != "": HorizontalLayout {
+                        if (search-text != "" || search-sender-filter != "" || search-date-filter != "" || search-kind-filter != ""): HorizontalLayout {
                             alignment: center;
                             Rectangle {
                                 width: 180px; height: 48px;
@@ -2383,10 +2471,10 @@ export component AppWindow inherits Window {
                                 TouchArea {
                                     accessible-role: button;
                                     accessible-label: S.clear-search;
-                                    accessible-action-default => { search-text = ""; root.search-chats(); } clicked => { search-text = ""; root.search-chats(); } }
+                                    accessible-action-default => { search-text = ""; search-sender-filter = ""; search-date-filter = ""; search-kind-filter = ""; root.search-chats(); } clicked => { search-text = ""; search-sender-filter = ""; search-date-filter = ""; search-kind-filter = ""; root.search-chats(); } }
                             }
                         }
-                        if search-text == "": HorizontalLayout {
+                        if !(search-text != "" || search-sender-filter != "" || search-date-filter != "" || search-kind-filter != ""): HorizontalLayout {
                             alignment: center;
                             Rectangle {
                                 width: 180px; height: 48px;
@@ -2570,6 +2658,92 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
+                    }
+                    // Per-message snippet results (Signal
+                    // "Messages" section): every matching
+                    // message, newest first, matched term
+                    // highlighted. Virtualized like the chat
+                    // list; tap opens the chat at the message.
+                    if search-results.length > 0: HorizontalLayout {
+                        padding-left: 16px; padding-right: 16px;
+                        padding-top: 10px; padding-bottom: 4px;
+                        spacing: 8px;
+                        Text { text: S.search-messages; font-size: 13px * Theme.font-scale; font-weight: 700; color: col-text; vertical-alignment: center; }
+                        Text { text: search-results.length; font-size: 12px * Theme.font-scale; color: col-muted; vertical-alignment: center; }
+                    }
+                    if search-results.length > 0: ListView {
+                        vertical-stretch: 1;
+                        for result in search-results: Rectangle {
+                            height: 72px;
+                            clip: true;
+                            background: col-bg;
+                            HorizontalLayout {
+                                spacing: 12px;
+                                padding-left: 16px; padding-right: 16px;
+                                cross-axis-alignment: center;
+                                Avatar {
+                                    initial: result.initial;
+                                    color-index: result.avatar-index;
+                                    size: 44px;
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    spacing: 2px;
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        Text {
+                                            text: result.chat-name;
+                                            font-size: 15px * Theme.font-scale;
+                                            font-weight: 600;
+                                            color: col-text;
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            overflow: elide;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            text: result.time;
+                                            font-size: 12px * Theme.font-scale;
+                                            color: col-muted;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 0px;
+                                        Text {
+                                            text: result.sender + ": " + result.snippet-before;
+                                            font-size: 13px * Theme.font-scale;
+                                            color: col-text2;
+                                            overflow: elide;
+                                            min-width: 0px;
+                                        }
+                                        if result.snippet-match != "": Text {
+                                            text: result.snippet-match;
+                                            font-size: 13px * Theme.font-scale;
+                                            font-weight: 700;
+                                            color: col-accent-text;
+                                        }
+                                        if result.snippet-after != "": Text {
+                                            text: result.snippet-after;
+                                            font-size: 13px * Theme.font-scale;
+                                            color: col-text2;
+                                            overflow: elide;
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                        }
+                                    }
+                                }
+                            }
+                            Rectangle { x: 72px; y: parent.height - 1px; width: parent.width - 72px; height: 1px; background: col-hairline; }
+                            TouchArea {
+                                accessible-role: button;
+                                accessible-label: result.chat-name + ", " + result.sender + ": "
+                                    + result.snippet-before + result.snippet-match + result.snippet-after;
+                                accessible-action-default => { current-chat = result.chat-name; current-page = "chats"; chats-error = ""; root.open-search-result(result.chat-name, result.message-id); }
+                                clicked => { current-chat = result.chat-name; current-page = "chats"; chats-error = ""; root.open-search-result(result.chat-name, result.message-id); }
+                            }
+                        }
                     }
                     // Nearby on LAN: compact strip — heading with a
                     // Refresh action, status line, then a horizontal
@@ -3344,7 +3518,9 @@ export component AppWindow inherits Window {
                                 // of the width on phones.
                                 background: msg.is-mine ? Theme.own-bubble : col-raised;
                                 border-radius: 18px;
-                                border-width: msg.selected ? 2px : 0px;
+                                // Accent border: multi-select, or
+                                // the message jumped to from search.
+                                border-width: msg.selected || msg.id == highlighted-message-id ? 3px : 0px;
                                 border-color: col-accent;
                                 max-width: is-narrow ? root.width * 0.78 : 560px;
                                 // Long-press opens the action sheet;
@@ -8587,6 +8763,22 @@ export component AppWindow inherits Window {
                         Text { text: S.storage-heading; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-text2; }
                         Rectangle { height: 1px; background: col-hairline; }
                         Text { text: S.storage-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        Text { text: S.media-quality; font-size: 14px * Theme.font-scale; font-weight: 600; color: col-text; }
+                        Text { text: S.media-quality-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            for option in [{ value: "standard", label: S.media-quality-standard }, { value: "high", label: S.media-quality-high }, { value: "original", label: S.media-quality-original }]: Rectangle {
+                                horizontal-stretch: 1; min-width: 0px; height: 48px;
+                                background: media-send-quality == option.value ? col-accent-strong : col-btn; border-radius: 8px;
+                                Text { text: option.label; font-size: 13px * Theme.font-scale; font-weight: 600; color: media-send-quality == option.value ? white : col-on-chip; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                                TouchArea {
+                                    accessible-role: button;
+                                    accessible-label: S.media-quality + ": " + option.label;
+                                    accessible-item-selected: media-send-quality == option.value;
+                                    accessible-action-default => { media-send-quality = option.value; root.media-send-quality-changed(option.value); }
+                                    clicked => { media-send-quality = option.value; root.media-send-quality-changed(option.value); } }
+                            }
+                        }
                         if storage-total-text != "": Text { text: storage-total-text; font-size: 18px * Theme.font-scale; font-weight: 600; color: col-text; wrap: word-wrap; }
                         if storage-free-text != "": Text { text: storage-free-text; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         for cat in storage-categories: VerticalLayout {
@@ -8616,6 +8808,23 @@ export component AppWindow inherits Window {
                                 clicked => { storage-armed = ""; root.refresh-storage-usage(); } }
                         }
                         if storage-status != "": Text { text: storage-status; accessible-role: text; accessible-live-region: polite; font-size: 12px * Theme.font-scale; color: col-success; wrap: word-wrap; }
+                        // Auto-delete old media (Signal style):
+                        // Never / 30 / 90 / 180 days / 1 year.
+                        Text { text: S.storage-auto-delete; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; }
+                        Text { text: S.storage-auto-delete-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            for opt in [{v: 0, label: S.storage-auto-never}, {v: 30, label: S.storage-auto-30}, {v: 90, label: S.storage-auto-90}, {v: 180, label: S.storage-auto-180}, {v: 365, label: S.storage-auto-365}]: Rectangle {
+                                horizontal-stretch: 1; height: 36px; border-radius: 18px;
+                                background: auto-delete-media-days == opt.v ? col-accent : col-bg;
+                                accessible-role: button;
+                                accessible-label: S.storage-auto-delete + " — " + opt.label;
+                                accessible-item-selected: auto-delete-media-days == opt.v;
+                                accessible-action-default => { auto-delete-media-days = opt.v; root.auto-delete-media-changed(opt.v); }
+                                Text { text: opt.label; font-size: 12px * Theme.font-scale; color: auto-delete-media-days == opt.v ? white : col-text2; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+                                TouchArea { y: -6px; height: 48px; clicked => { auto-delete-media-days = opt.v; root.auto-delete-media-changed(opt.v); } }
+                            }
+                        }
                         // Cleanup actions: first tap arms, second
                         // tap runs (Rust reports measured freed
                         // bytes). Sizes are Rust-measured.

@@ -1220,6 +1220,182 @@ fn request_gps_fix_via_vm(
     }
 }
 
+/// Probe a picked video file for the media send-quality
+/// decision (`media_quality_app::plan_video_transcode`):
+/// coded dimensions, rotation, duration, bitrate, frame
+/// rate, audio shape and HDR flag, measured by
+/// `MediaExtractor` in the Java `org.aether.VideoTranscoder`
+/// helper. `None` on desktop (no file transcoder there, so
+/// videos go as picked), when the file has no video track,
+/// or when the JNI call fails — every `None` means the
+/// original file is sent exactly as picked.
+#[must_use]
+pub fn probe_video_file(path: &Path) -> Option<crate::media_quality_app::VideoProbe> {
+    #[cfg(target_os = "android")]
+    {
+        let app = android_app()?;
+        let vm = java_vm(&app)?;
+        probe_video_file_via_vm(&vm, path)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// The JNI half of [`probe_video_file`]: call the static
+/// `VideoTranscoder.probe(String)` and decode its
+/// `long[] {width, height, rotation, durationUs,
+/// bitrateBps, fpsMilli, hasAudio, audioChannels,
+/// audioSampleRate, audioBitrateBps, hdr}`. Split out like
+/// [`request_gps_fix_via_vm`] so the call shapes can be
+/// type-checked without an activity.
+#[cfg(target_os = "android")]
+fn probe_video_file_via_vm(
+    vm: &jni::JavaVM,
+    path: &Path,
+) -> Option<crate::media_quality_app::VideoProbe> {
+    let path_text = path.to_string_lossy().into_owned();
+    let outcome = vm.attach_current_thread(
+        |env| -> jni::errors::Result<Option<crate::media_quality_app::VideoProbe>> {
+            let helper_class = env.find_class(jni::jni_str!("org/aether/VideoTranscoder"))?;
+            let path_arg = env.new_string(&path_text)?;
+            let result = env.call_static_method(
+                helper_class,
+                jni::jni_str!("probe"),
+                jni::jni_sig!("(Ljava/lang/String;)[J"),
+                &[jni::objects::JValue::Object(path_arg.as_ref())],
+            )?;
+            if result.is_null() {
+                return Ok(None);
+            }
+            let raw = result.l()?;
+            let array = env.cast_local::<jni::objects::JLongArray>(raw)?;
+            if array.len(env)? != 11 {
+                return Ok(None);
+            }
+            let mut values = [0i64; 11];
+            array.get_region(env, 0, &mut values)?;
+            let to_u32 = |value: i64| u32::try_from(value).unwrap_or(0);
+            let to_u64 = |value: i64| u64::try_from(value).unwrap_or(0);
+            Ok(Some(crate::media_quality_app::VideoProbe {
+                width: to_u32(values[0]),
+                height: to_u32(values[1]),
+                rotation: to_u32(values[2]),
+                duration_us: to_u64(values[3]),
+                bitrate_bps: to_u64(values[4]),
+                fps_milli: to_u32(values[5]),
+                has_audio: values[6] != 0,
+                audio_channels: to_u32(values[7]),
+                audio_sample_rate: to_u32(values[8]),
+                audio_bitrate_bps: to_u64(values[9]),
+                hdr: values[10] != 0,
+            }))
+        },
+    );
+    match outcome {
+        Ok(probe) => probe,
+        Err(error) => {
+            eprintln!("aether: video probe failed: {error}");
+            None
+        }
+    }
+}
+
+/// Transcode a picked video to H.264/AAC MP4 at the planned
+/// display dimensions through the Java
+/// `org.aether.VideoTranscoder` helper (hardware
+/// `MediaCodec` decode -> GLES scale/rotate -> hardware
+/// encode -> `MediaMuxer`). Blocking: callers run it on a
+/// worker thread, never the UI thread. Returns
+/// `(frames_rendered, frames_dropped)` on success; `None`
+/// on desktop, on any codec failure (the helper deletes
+/// its partial output), or when the JNI call fails — the
+/// caller then sends the original exactly as picked, and
+/// keeps the output only when it is smaller.
+#[must_use]
+pub fn transcode_video_file(
+    input: &Path,
+    output: &Path,
+    plan: &crate::media_quality_app::VideoTranscodePlan,
+) -> Option<(u64, u64)> {
+    #[cfg(target_os = "android")]
+    {
+        let app = android_app()?;
+        let vm = java_vm(&app)?;
+        transcode_video_file_via_vm(&vm, input, output, plan)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (input, output, plan);
+        None
+    }
+}
+
+/// The JNI half of [`transcode_video_file`]: call the
+/// static `VideoTranscoder.transcode(String, String, int,
+/// int, int, int, int)` and decode its
+/// `long[] {outWidth, outHeight, durationUs,
+/// framesRendered, framesDropped}`.
+#[cfg(target_os = "android")]
+fn transcode_video_file_via_vm(
+    vm: &jni::JavaVM,
+    input: &Path,
+    output: &Path,
+    plan: &crate::media_quality_app::VideoTranscodePlan,
+) -> Option<(u64, u64)> {
+    let input_text = input.to_string_lossy().into_owned();
+    let output_text = output.to_string_lossy().into_owned();
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<Option<(u64, u64)>> {
+        let helper_class = env.find_class(jni::jni_str!("org/aether/VideoTranscoder"))?;
+        let input_arg = env.new_string(&input_text)?;
+        let output_arg = env.new_string(&output_text)?;
+        let int_arg = |value: u32| jni::objects::JValue::Int(i32::try_from(value).unwrap_or(0));
+        let result = env.call_static_method(
+            helper_class,
+            jni::jni_str!("transcode"),
+            jni::jni_sig!("(Ljava/lang/String;Ljava/lang/String;IIIII)[J"),
+            &[
+                jni::objects::JValue::Object(input_arg.as_ref()),
+                jni::objects::JValue::Object(output_arg.as_ref()),
+                int_arg(plan.width),
+                int_arg(plan.height),
+                int_arg(plan.fps),
+                int_arg(plan.video_bitrate_bps),
+                int_arg(plan.audio_bitrate_bps),
+            ],
+        )?;
+        if result.is_null() {
+            return Ok(None);
+        }
+        let raw = result.l()?;
+        let array = env.cast_local::<jni::objects::JLongArray>(raw)?;
+        if array.len(env)? != 5 {
+            return Ok(None);
+        }
+        let mut values = [0i64; 5];
+        array.get_region(env, 0, &mut values)?;
+        // The helper must have produced exactly the planned
+        // display dimensions; anything else is not the file
+        // the send path thinks it is sending.
+        if values[0] != i64::from(plan.width) || values[1] != i64::from(plan.height) {
+            return Ok(None);
+        }
+        Ok(Some((
+            u64::try_from(values[3]).unwrap_or(0),
+            u64::try_from(values[4]).unwrap_or(0),
+        )))
+    });
+    match outcome {
+        Ok(frames) => frames,
+        Err(error) => {
+            eprintln!("aether: video transcode failed: {error}");
+            None
+        }
+    }
+}
+
 /// `ClipDescription.EXTRA_IS_SENSITIVE` (API 33+): hides the
 /// clipboard preview UI for sensitive copies. It does not stop
 /// clipboard history, keyboards, or the paste target keeping
