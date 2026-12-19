@@ -256,8 +256,7 @@ impl PairKeys {
     #[must_use]
     pub fn open_ack(&self, slot: u32, sealed: &[u8]) -> Option<Uuid> {
         let plain =
-            aether_crypto::aead::decrypt(&self.aead_key, sealed, &self.aad("ack", slot, 0))
-                .ok()?;
+            aether_crypto::aead::decrypt(&self.aead_key, sealed, &self.aad("ack", slot, 0)).ok()?;
         Uuid::from_slice(&plain).ok()
     }
 
@@ -390,7 +389,10 @@ mod tests {
         assert!(sealed_chunk.len() <= 1000);
         assert_eq!(keys.open_chunk(5, 2, &sealed_chunk), Some(chunk));
         assert!(keys.open_chunk(5, 1, &sealed_chunk).is_none());
-        assert!(keys.seal_chunk(5, 0, &vec![0u8; CHUNK_PLAIN_BYTES + 1]).is_none());
+        assert!(
+            keys.seal_chunk(5, 0, &vec![0u8; CHUNK_PLAIN_BYTES + 1])
+                .is_none()
+        );
 
         let ack = keys.seal_ack(5, m.transfer_id).unwrap();
         assert_eq!(keys.open_ack(5, &ack), Some(m.transfer_id));
