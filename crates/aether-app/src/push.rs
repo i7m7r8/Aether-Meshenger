@@ -629,6 +629,19 @@ pub fn missed_call_suppressed(
     !notifications_enabled || blocked || muted_or_profile
 }
 
+/// Whether a missed-call notification may offer Call-back /
+/// Message actions: never while the screen lock is engaged
+/// (or due past the relock timeout) — the same rule that
+/// withholds Reply / Mark-as-read on message notifications.
+/// The notification still posts action-less and tapping it
+/// opens the app onto the PIN pad. Pure, so it is
+/// unit-tested; the tap handler re-checks, because the lock
+/// can engage after posting.
+#[must_use]
+pub fn missed_call_actions_allowed(app_lock_blocked: bool) -> bool {
+    !app_lock_blocked
+}
+
 /// Notify for one missed call, Signal-style: one notification
 /// per caller / group (replaced as more are missed, `count`
 /// unseen), Call back + Message actions, tap opens the Calls
@@ -691,6 +704,15 @@ pub fn notify_missed_call(
         group_id: group_id.map_or_else(String::new, |id| id.to_string()),
         video,
         count: count.max(1),
+        // Screen lock engaged (or due): post action-less,
+        // like a message notification without Reply. Before
+        // this, Call back / Message showed while locked and
+        // tapping one silently did nothing — the handler
+        // refused it and the shade entry vanished.
+        allow_actions: missed_call_actions_allowed(
+            crate::app_lock_app::notification_action_blocked(state),
+        ),
+        silent_update: false,
         labels: MissedCallLabels {
             call_back: crate::tr(state, "Call back", "ফিরতি কল করুন").to_string(),
             message: crate::tr(state, "Message", "বার্তা পাঠান").to_string(),
@@ -1055,7 +1077,7 @@ pub fn show_missed_call_notification(request: &MissedCallRequest) -> bool {
             env.call_static_method(
                 class,
                 jni::jni_str!("showMissedCallNotification"),
-                jni::jni_sig!("(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZIjava/lang/String;Ljava/lang/String;)Z"),
+                jni::jni_sig!("(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZIZZLjava/lang/String;Ljava/lang/String;)Z"),
                 &[
                     jni::objects::JValue::Object(activity.as_ref()),
                     jni::objects::JValue::Object(title.as_ref()),
@@ -1066,6 +1088,8 @@ pub fn show_missed_call_notification(request: &MissedCallRequest) -> bool {
                     jni::objects::JValue::Int(
                         i32::try_from(request.count).unwrap_or(i32::MAX),
                     ),
+                    jni::objects::JValue::Bool(request.allow_actions),
+                    jni::objects::JValue::Bool(request.silent_update),
                     jni::objects::JValue::Object(call_back.as_ref()),
                     jni::objects::JValue::Object(message.as_ref()),
                 ],
@@ -1529,7 +1553,7 @@ fn repost_locked_conversation_notice(state: &Arc<AppState>, conversation_id: Uui
         title: record.title.clone(),
         body: crate::tr(state, "Unlock AetherMesh first", "আগে AetherMesh আনলক করুন").to_string(),
         conversation_id: conversation_id.to_string(),
-        sender_name: record.title.clone(),
+        sender_name: record.title,
         is_group: matches!(record.kind.as_str(), "group" | "channel"),
         unread_count: record.unread_count.max(1),
         allow_reply: false,
@@ -1539,6 +1563,47 @@ fn repost_locked_conversation_notice(state: &Arc<AppState>, conversation_id: Uui
             reply_hint: crate::tr(state, "Reply…", "উত্তর লিখুন…").to_string(),
             mark_read: crate::tr(state, "Mark as read", "পঠিত হিসেবে চিহ্নিত করুন").to_string(),
             summary: crate::tr(state, "New messages", "নতুন বার্তা").to_string(),
+        },
+    });
+}
+
+/// Repost a missed-call notification without actions after
+/// a shade Call-back / Message was refused by the screen
+/// lock — the missed-call twin of
+/// [`repost_locked_conversation_notice`]. The Java receiver
+/// no longer cancels the original (Rust cancels it on the
+/// success paths), so this replaces it in place with the
+/// "unlock first" body; if the caller can no longer be
+/// named, the original simply stays. Silent update — no
+/// second alert for a refusal the user just caused. The
+/// missed record stays unseen: after unlocking, tapping
+/// the notice opens the Calls tab, where call-back dials
+/// with the recorded media kind.
+#[cfg(target_os = "android")]
+fn repost_locked_missed_call_notice(
+    state: &Arc<AppState>,
+    peer_id: &str,
+    group_id: &str,
+    video: bool,
+) {
+    let group = group_id.parse::<Uuid>().ok();
+    let title = match group.and_then(|id| crate::conversation_record(state, id)) {
+        Some(record) if !record.title.trim().is_empty() => record.title,
+        _ if !peer_id.is_empty() => crate::display_name_for(state, peer_id),
+        _ => return,
+    };
+    state.push.notify_missed_call(MissedCallRequest {
+        title,
+        body: crate::tr(state, "Unlock AetherMesh first", "আগে AetherMesh আনলক করুন").to_string(),
+        peer_id: peer_id.to_string(),
+        group_id: group_id.to_string(),
+        video,
+        count: crate::calls_app::unseen_missed_for(state, peer_id, group).max(1),
+        allow_actions: false,
+        silent_update: true,
+        labels: MissedCallLabels {
+            call_back: crate::tr(state, "Call back", "ফিরতি কল করুন").to_string(),
+            message: crate::tr(state, "Message", "বার্তা পাঠান").to_string(),
         },
     });
 }
@@ -1556,8 +1621,12 @@ fn repost_locked_conversation_notice(state: &Arc<AppState>, conversation_id: Uui
 /// behind the PIN pad. Dropped, never deferred: running an
 /// unauthenticated shade action after a later unlock would
 /// still act as the user without their review. Reply /
-/// Mark-as-read refusals repost an action-less "unlock
-/// first" notice so the refusal is visible, not silent.
+/// Mark-as-read and Call-back / Message refusals repost an
+/// action-less "unlock first" notice so the refusal is
+/// visible, not silent; a refused tap-to-open (chat or
+/// Calls tab) leaves its notification in the shade — the
+/// Java side no longer cancels it — while the tap itself
+/// brings the app forward onto the PIN pad.
 #[cfg(target_os = "android")]
 fn handle_notification_action(state: &Arc<AppState>, action: NotificationAction) {
     if crate::app_lock_app::notification_action_blocked(state) {
@@ -1570,7 +1639,25 @@ fn handle_notification_action(state: &Arc<AppState>, action: NotificationAction)
                     repost_locked_conversation_notice(state, conversation_id);
                 }
             }
-            _ => {}
+            NotificationAction::CallBack {
+                peer_id,
+                group_id,
+                video,
+            } => {
+                repost_locked_missed_call_notice(state, peer_id, group_id, *video);
+            }
+            NotificationAction::Message { peer_id, group_id } => {
+                // No media kind rides this action; the repost
+                // body is the unlock notice either way, and
+                // call-back after unlock uses the recorded
+                // kind from the Calls tab.
+                repost_locked_missed_call_notice(state, peer_id, group_id, false);
+            }
+            // Tap-to-open: the app is already coming forward
+            // onto the PIN pad and the notification stays in
+            // the shade (Java no longer cancels it), so there
+            // is nothing to repost.
+            NotificationAction::Open { .. } | NotificationAction::OpenCalls => {}
         }
         info!("push: notification action refused while screen lock is on");
         return;
@@ -1868,6 +1955,15 @@ mod tests {
         assert!(missed_call_suppressed(false, false, false));
         assert!(missed_call_suppressed(true, true, false));
         assert!(missed_call_suppressed(true, false, true));
+    }
+
+    #[test]
+    fn missed_call_actions_withheld_while_locked() {
+        // Unlocked: Call back / Message offered.
+        assert!(missed_call_actions_allowed(false));
+        // Screen lock engaged or due: action-less post, tap
+        // opens the app onto the PIN pad instead.
+        assert!(!missed_call_actions_allowed(true));
     }
 
     #[test]

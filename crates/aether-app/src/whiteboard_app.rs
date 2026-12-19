@@ -27,8 +27,9 @@ use uuid::Uuid;
 
 use aether_messaging::envelope::{CustomFrame, Envelope};
 use aether_messaging::whiteboard::{
-    CanvasBook, CanvasOp, CanvasOutcome, CanvasPoint, canvas_text_char_ok, clamp_point,
-    segment_ops, simplify_points, text_ops,
+    CANVAS_TEXT_SIZE_MAX, CANVAS_TEXT_SIZE_MIN, CanvasBook, CanvasOp, CanvasOutcome, CanvasPoint,
+    CanvasShapeKind, canvas_shape_geometry_ok, canvas_text_char_ok, clamp_point, segment_ops,
+    shape_op, shape_path_commands, simplify_points, text_ops, text_transform_op,
 };
 
 use crate::{
@@ -46,6 +47,26 @@ static BOOK_LOCK: Mutex<()> = Mutex::new(());
 static OPEN_BOARD: Mutex<Option<Uuid>> = Mutex::new(None);
 /// Stroke currently being drawn locally (raw points).
 static CURRENT_STROKE: Mutex<Vec<CanvasPoint>> = Mutex::new(Vec::new());
+/// Label selected with the move tool, if any.
+static SELECTED_LABEL: Mutex<Option<Uuid>> = Mutex::new(None);
+/// In-progress shape drag: start corner only until
+/// pointer-up places the shape (preview is local; a killed
+/// app mid-drag places nothing anywhere).
+static SHAPE_DRAG: Mutex<Option<CanvasPoint>> = Mutex::new(None);
+/// In-progress label drag: preview geometry only until
+/// pointer-up fans one transform op out (no frame spam,
+/// and a killed app mid-drag changes nothing anywhere).
+static LABEL_DRAG: Mutex<Option<LabelDrag>> = Mutex::new(None);
+
+#[derive(Clone, Copy)]
+struct LabelDrag {
+    id: Uuid,
+    /// Tap offset from the label origin, normalised.
+    grab: CanvasPoint,
+    /// Current preview origin, normalised.
+    position: CanvasPoint,
+    moved: bool,
+}
 /// Palette shared with the Slint colour chips, by index.
 const PALETTE: [u32; 6] = [
     0x11_1822, 0x2C_6BED, 0x00_D0_9C, 0xE5_39_35, 0xFB_8C_00, 0x8E_24_AA,
@@ -96,49 +117,89 @@ fn paint(app: &AppWindow, state: &AppState, conversation_id: Uuid) {
         Some(board) => {
             let strokes = board.ordered_strokes();
             let texts = board.ordered_texts();
+            let shapes = board.ordered_shapes();
             let authors: std::collections::BTreeSet<&str> = strokes
                 .iter()
                 .map(|stroke| stroke.author.as_str())
                 .chain(texts.iter().map(|text| text.author.as_str()))
+                .chain(shapes.iter().map(|shape| shape.author.as_str()))
                 .collect();
-            let items: Vec<CanvasStrokeItem> = strokes
+            // Strokes and shapes share the Path item (shape
+            // outline is path commands too); `filled` paints
+            // a closed shape's area. Render order interleaves
+            // by placement time across both.
+            let mut timed: Vec<(u64, CanvasStrokeItem)> = strokes
                 .iter()
-                .map(|stroke| CanvasStrokeItem {
-                    commands: SharedString::from(stroke.path_commands()),
-                    color: slint::Color::from_rgb_u8(
-                        u8::try_from((stroke.color >> 16) & 0xFF).unwrap_or(0),
-                        u8::try_from((stroke.color >> 8) & 0xFF).unwrap_or(0),
-                        u8::try_from(stroke.color & 0xFF).unwrap_or(0),
-                    ),
-                    width: f32::from(u16::try_from(stroke.width).unwrap_or(u16::MAX)),
+                .map(|stroke| {
+                    (
+                        stroke.started_millis,
+                        CanvasStrokeItem {
+                            commands: SharedString::from(stroke.path_commands()),
+                            color: slint::Color::from_rgb_u8(
+                                u8::try_from((stroke.color >> 16) & 0xFF).unwrap_or(0),
+                                u8::try_from((stroke.color >> 8) & 0xFF).unwrap_or(0),
+                                u8::try_from(stroke.color & 0xFF).unwrap_or(0),
+                            ),
+                            width: f32::from(u16::try_from(stroke.width).unwrap_or(u16::MAX)),
+                            filled: false,
+                        },
+                    )
                 })
+                .chain(shapes.iter().map(|shape| {
+                    (
+                        shape.started_millis,
+                        CanvasStrokeItem {
+                            commands: SharedString::from(shape.path_commands()),
+                            color: slint::Color::from_rgb_u8(
+                                u8::try_from((shape.color >> 16) & 0xFF).unwrap_or(0),
+                                u8::try_from((shape.color >> 8) & 0xFF).unwrap_or(0),
+                                u8::try_from(shape.color & 0xFF).unwrap_or(0),
+                            ),
+                            width: f32::from(u16::try_from(shape.width).unwrap_or(u16::MAX)),
+                            filled: shape.filled && shape.kind.is_closed(),
+                        },
+                    )
+                }))
                 .collect();
+            timed.sort_by_key(|(started, _)| *started);
+            let items: Vec<CanvasStrokeItem> = timed.into_iter().map(|(_, item)| item).collect();
+            let selected = SELECTED_LABEL.lock().ok().and_then(|guard| *guard);
+            let drag = LABEL_DRAG.lock().ok().and_then(|guard| *guard);
             let text_items: Vec<CanvasTextItem> = texts
                 .iter()
-                .map(|text| CanvasTextItem {
-                    text: SharedString::from(text.text()),
-                    color: slint::Color::from_rgb_u8(
-                        u8::try_from((text.color >> 16) & 0xFF).unwrap_or(0),
-                        u8::try_from((text.color >> 8) & 0xFF).unwrap_or(0),
-                        u8::try_from(text.color & 0xFF).unwrap_or(0),
-                    ),
-                    x: f32::from(u16::try_from(text.position[0]).unwrap_or(0)),
-                    y: f32::from(u16::try_from(text.position[1]).unwrap_or(0)),
-                    size: f32::from(u16::try_from(text.size).unwrap_or(u16::MAX)),
+                .map(|text| {
+                    let position = match drag {
+                        Some(drag) if drag.id == text.id => drag.position,
+                        _ => text.position,
+                    };
+                    CanvasTextItem {
+                        text: SharedString::from(text.text()),
+                        color: slint::Color::from_rgb_u8(
+                            u8::try_from((text.color >> 16) & 0xFF).unwrap_or(0),
+                            u8::try_from((text.color >> 8) & 0xFF).unwrap_or(0),
+                            u8::try_from(text.color & 0xFF).unwrap_or(0),
+                        ),
+                        x: f32::from(u16::try_from(position[0]).unwrap_or(0)),
+                        y: f32::from(u16::try_from(position[1]).unwrap_or(0)),
+                        size: f32::from(u16::try_from(text.size).unwrap_or(u16::MAX)),
+                        selected: selected == Some(text.id),
+                    }
                 })
                 .collect();
             let status = if bn {
                 format!(
-                    "{}টি স্ট্রোক · {}টি লেখা · {} জন এঁকেছেন",
+                    "{}টি স্ট্রোক · {}টি লেখা · {}টি আকৃতি · {} জন এঁকেছেন",
                     strokes.len(),
                     texts.len(),
+                    shapes.len(),
                     authors.len()
                 )
             } else {
                 format!(
-                    "{} strokes · {} texts · {} people drew",
+                    "{} strokes · {} texts · {} shapes · {} people drew",
                     strokes.len(),
                     texts.len(),
+                    shapes.len(),
                     authors.len()
                 )
             };
@@ -209,6 +270,8 @@ pub(crate) fn handle_frame(
             outcome,
             CanvasOutcome::SegmentApplied
                 | CanvasOutcome::TextApplied
+                | CanvasOutcome::TextTransformed
+                | CanvasOutcome::ShapeApplied
                 | CanvasOutcome::Erased
                 | CanvasOutcome::Cleared
                 | CanvasOutcome::SnapshotMerged
@@ -245,6 +308,8 @@ pub(crate) fn handle_frame(
         }
         CanvasOutcome::SegmentApplied
         | CanvasOutcome::TextApplied
+        | CanvasOutcome::TextTransformed
+        | CanvasOutcome::ShapeApplied
         | CanvasOutcome::Erased
         | CanvasOutcome::Cleared
         | CanvasOutcome::SnapshotMerged => {
@@ -266,6 +331,15 @@ fn open_board(app: &AppWindow, state: &Arc<AppState>) {
     }
     if let Ok(mut current) = CURRENT_STROKE.lock() {
         current.clear();
+    }
+    if let Ok(mut selected) = SELECTED_LABEL.lock() {
+        *selected = None;
+    }
+    if let Ok(mut drag) = LABEL_DRAG.lock() {
+        *drag = None;
+    }
+    if let Ok(mut drag) = SHAPE_DRAG.lock() {
+        *drag = None;
     }
     paint(app, state, conversation_id);
     app.set_canvas_visible(true);
@@ -377,9 +451,13 @@ fn place_text(
     let epoch = load_book(state)
         .board(conversation_id)
         .map_or(0, |board| board.epoch);
+    let text_id = Uuid::new_v4();
+    if let Ok(mut selected) = SELECTED_LABEL.lock() {
+        *selected = Some(text_id);
+    }
     let ops = text_ops(
         conversation_id,
-        Uuid::new_v4(),
+        text_id,
         &state.local_peer_id,
         epoch,
         color,
@@ -400,6 +478,312 @@ fn place_text(
         fan_out_op(state, op);
     }
     paint(app, state, conversation_id);
+}
+
+/// Normalised tap point from board pixels.
+fn board_point(x: f32, y: f32, board_width: f32, board_height: f32) -> Option<CanvasPoint> {
+    if board_width <= 0.0 || board_height <= 0.0 {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    Some(clamp_point(
+        (x / board_width * 10_000.0) as i32,
+        (y / board_height * 10_000.0) as i32,
+    ))
+}
+
+/// Apply + fan out one move/resize for our own label.
+/// Transform time is forced past the label's current
+/// version so a fast second drag in the same millisecond
+/// still wins last-writer-wins on every member.
+fn send_transform(
+    app: &AppWindow,
+    state: &Arc<AppState>,
+    conversation_id: Uuid,
+    text_id: Uuid,
+    position: CanvasPoint,
+    size: u32,
+) {
+    let (epoch, version) = load_book(state)
+        .board(conversation_id)
+        .map_or((0, 0), |board| {
+            (
+                board.epoch,
+                board
+                    .texts
+                    .get(&text_id)
+                    .map_or(0, |text| text.transform_millis),
+            )
+        });
+    let op = text_transform_op(
+        conversation_id,
+        text_id,
+        &state.local_peer_id,
+        epoch,
+        position,
+        size.clamp(CANVAS_TEXT_SIZE_MIN, CANVAS_TEXT_SIZE_MAX),
+        now_millis().max(version + 1),
+    );
+    {
+        let _guard = BOOK_LOCK.lock();
+        let mut book = load_book(state);
+        book.apply(&state.local_peer_id, &op);
+        save_book(state, &book);
+    }
+    fan_out_op(state, &op);
+    paint(app, state, conversation_id);
+}
+
+/// Move tool pointer phases (0 down, 1 move, 2 up/cancel).
+/// Down selects our nearest label (only the author moves a
+/// label — same rule as erase); move previews locally;
+/// up fans exactly one transform op out.
+#[allow(clippy::too_many_arguments)]
+fn label_drag(
+    app: &AppWindow,
+    state: &Arc<AppState>,
+    phase: i32,
+    x: f32,
+    y: f32,
+    board_width: f32,
+    board_height: f32,
+) {
+    let Some(conversation_id) = open_conversation_id(state) else {
+        return;
+    };
+    let Some(tap) = board_point(x, y, board_width, board_height) else {
+        return;
+    };
+    let bn = is_bn(state);
+    match phase {
+        0 => {
+            let book = load_book(state);
+            let hit = book.board(conversation_id).and_then(|board| {
+                board
+                    .ordered_texts()
+                    .into_iter()
+                    .filter(|text| text.author == state.local_peer_id)
+                    .map(|text| {
+                        // Approximate label box: ~0.6em per
+                        // char on the longest line, 1.2em
+                        // per line. Hit-testing only.
+                        let label = text.text();
+                        let lines = label.lines().count().max(1);
+                        let chars = label
+                            .lines()
+                            .map(|line| line.chars().count())
+                            .max()
+                            .unwrap_or(1);
+                        let width =
+                            i64::from(text.size) * 3 * i64::try_from(chars).unwrap_or(1) / 5;
+                        let height =
+                            i64::from(text.size) * 6 * i64::try_from(lines).unwrap_or(1) / 5;
+                        let dx = (i64::from(text.position[0]) - i64::from(tap[0]))
+                            .max(i64::from(tap[0]) - i64::from(text.position[0]) - width)
+                            .max(0);
+                        let dy = (i64::from(text.position[1]) - i64::from(tap[1]))
+                            .max(i64::from(tap[1]) - i64::from(text.position[1]) - height)
+                            .max(0);
+                        (dx * dx + dy * dy, text.id, text.position)
+                    })
+                    .min_by_key(|(distance, _, _)| *distance)
+                    .filter(|(distance, _, _)| *distance <= 1500 * 1500)
+            });
+            match hit {
+                Some((_, id, position)) => {
+                    if let Ok(mut selected) = SELECTED_LABEL.lock() {
+                        *selected = Some(id);
+                    }
+                    if let Ok(mut drag) = LABEL_DRAG.lock() {
+                        *drag = Some(LabelDrag {
+                            id,
+                            grab: [tap[0] - position[0], tap[1] - position[1]],
+                            position,
+                            moved: false,
+                        });
+                    }
+                    paint(app, state, conversation_id);
+                }
+                None => {
+                    app.set_canvas_status(SharedString::from(if bn {
+                        "নিজের লেখায় চাপ দিয়ে টেনে সরান।"
+                    } else {
+                        "Tap your own text label and drag to move it."
+                    }));
+                }
+            }
+        }
+        1 => {
+            let changed = LABEL_DRAG.lock().ok().and_then(|mut guard| {
+                let drag = guard.as_mut()?;
+                let position = clamp_point(tap[0] - drag.grab[0], tap[1] - drag.grab[1]);
+                if position != drag.position {
+                    drag.position = position;
+                    drag.moved = true;
+                    Some(())
+                } else {
+                    None
+                }
+            });
+            if changed.is_some() {
+                paint(app, state, conversation_id);
+            }
+        }
+        _ => {
+            let drag = LABEL_DRAG.lock().ok().and_then(|mut guard| guard.take());
+            if let Some(drag) = drag.filter(|drag| drag.moved) {
+                let size = load_book(state)
+                    .board(conversation_id)
+                    .and_then(|board| board.texts.get(&drag.id).map(|text| text.size));
+                if let Some(size) = size {
+                    send_transform(app, state, conversation_id, drag.id, drag.position, size);
+                    return;
+                }
+            }
+            paint(app, state, conversation_id);
+        }
+    }
+}
+
+/// Resize the selected (or our most recent) label by a
+/// 5/4 step up or 4/5 step down, clamped to the board's
+/// physical size bounds; one transform op per tap.
+fn label_resize(app: &AppWindow, state: &Arc<AppState>, direction: i32) {
+    let Some(conversation_id) = open_conversation_id(state) else {
+        return;
+    };
+    let bn = is_bn(state);
+    let book = load_book(state);
+    let selected = SELECTED_LABEL.lock().ok().and_then(|guard| *guard);
+    let target = book.board(conversation_id).and_then(|board| {
+        selected
+            .and_then(|id| board.texts.get(&id))
+            .filter(|text| text.author == state.local_peer_id)
+            .or_else(|| {
+                board
+                    .ordered_texts()
+                    .into_iter()
+                    .rev()
+                    .find(|text| text.author == state.local_peer_id)
+            })
+            .map(|text| (text.id, text.position, text.size))
+    });
+    let Some((id, position, size)) = target else {
+        app.set_canvas_status(SharedString::from(if bn {
+            "আগে নিজের একটি লেখা বসান, তারপর আকার বদলান।"
+        } else {
+            "Place your own text label first, then resize it."
+        }));
+        return;
+    };
+    if let Ok(mut selected) = SELECTED_LABEL.lock() {
+        *selected = Some(id);
+    }
+    let resized = if direction >= 0 {
+        size.saturating_mul(5) / 4
+    } else {
+        size.saturating_mul(4) / 5
+    }
+    .clamp(CANVAS_TEXT_SIZE_MIN, CANVAS_TEXT_SIZE_MAX);
+    if resized == size {
+        paint(app, state, conversation_id);
+        return;
+    }
+    send_transform(app, state, conversation_id, id, position, resized);
+}
+
+/// Shapes tool pointer phases (0 down, 1 move, 2 up/cancel).
+/// Down records the start corner, move previews the exact
+/// outline the core will store, up places the shape: apply
+/// locally, fan one op out. A tap with no drag (degenerate
+/// geometry) places nothing and says so EN+BN.
+#[allow(clippy::too_many_arguments)]
+fn shape_drag(
+    app: &AppWindow,
+    state: &Arc<AppState>,
+    phase: i32,
+    kind_index: i32,
+    filled: bool,
+    color_index: i32,
+    width_index: i32,
+    x: f32,
+    y: f32,
+    board_width: f32,
+    board_height: f32,
+) {
+    let Some(conversation_id) = open_conversation_id(state) else {
+        return;
+    };
+    let Some(point) = board_point(x, y, board_width, board_height) else {
+        return;
+    };
+    let kind = CanvasShapeKind::from_index(kind_index);
+    match phase {
+        0 => {
+            if let Ok(mut drag) = SHAPE_DRAG.lock() {
+                *drag = Some(point);
+            }
+            app.set_canvas_preview(SharedString::from(shape_path_commands(kind, point, point)));
+        }
+        1 => {
+            let start = SHAPE_DRAG.lock().ok().and_then(|guard| *guard);
+            if let Some(start) = start {
+                app.set_canvas_preview(SharedString::from(shape_path_commands(kind, start, point)));
+            }
+        }
+        _ => {
+            let start = SHAPE_DRAG.lock().ok().and_then(|mut guard| guard.take());
+            let Some(start) = start else {
+                paint(app, state, conversation_id);
+                return;
+            };
+            let color = PALETTE
+                .get(usize::try_from(color_index).unwrap_or(usize::MAX))
+                .copied()
+                .unwrap_or(PALETTE[1]);
+            let width = WIDTHS
+                .get(usize::try_from(width_index).unwrap_or(usize::MAX))
+                .copied()
+                .unwrap_or(WIDTHS[1]);
+            if phase != 2 || !canvas_shape_geometry_ok(kind, width, start, point) {
+                // Cancel, or a tap with no drag: nothing is
+                // placed or sent; the status explains.
+                paint(app, state, conversation_id);
+                if phase == 2 {
+                    app.set_canvas_status(SharedString::from(if is_bn(state) {
+                        "আকৃতি বসাতে বোর্ডে টেনে ছাড়ুন।"
+                    } else {
+                        "Drag on the board and release to place the shape."
+                    }));
+                }
+                return;
+            }
+            let epoch = load_book(state)
+                .board(conversation_id)
+                .map_or(0, |board| board.epoch);
+            let op = shape_op(
+                conversation_id,
+                Uuid::new_v4(),
+                &state.local_peer_id,
+                epoch,
+                kind,
+                color,
+                width,
+                filled && kind.is_closed(),
+                start,
+                point,
+                now_millis(),
+            );
+            {
+                let _guard = BOOK_LOCK.lock();
+                let mut book = load_book(state);
+                book.apply(&state.local_peer_id, &op);
+                save_book(state, &book);
+            }
+            fan_out_op(state, &op);
+            paint(app, state, conversation_id);
+        }
+    }
 }
 
 /// Export the open board as an image file (`save-png`,
@@ -424,9 +808,11 @@ fn export_board(state: &Arc<AppState>, weak: &Weak<AppWindow>, kind: &str) {
         return;
     };
     let board = load_book(state).board(conversation_id).cloned();
-    let Some(board) = board
-        .filter(|board| !board.ordered_strokes().is_empty() || !board.ordered_texts().is_empty())
-    else {
+    let Some(board) = board.filter(|board| {
+        !board.ordered_strokes().is_empty()
+            || !board.ordered_texts().is_empty()
+            || !board.ordered_shapes().is_empty()
+    }) else {
         set_status(
             weak,
             "Nothing drawn yet — draw something before exporting.",
@@ -661,6 +1047,15 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
         if let Ok(mut current) = CURRENT_STROKE.lock() {
             current.clear();
         }
+        if let Ok(mut selected) = SELECTED_LABEL.lock() {
+            *selected = None;
+        }
+        if let Ok(mut drag) = LABEL_DRAG.lock() {
+            *drag = None;
+        }
+        if let Ok(mut drag) = SHAPE_DRAG.lock() {
+            *drag = None;
+        }
         if let Some(app) = weak.upgrade() {
             app.set_canvas_visible(false);
             app.set_canvas_preview(SharedString::default());
@@ -737,7 +1132,46 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
         },
     );
 
-    // Undo: erase our own most recent stroke or text.
+    // Move tool: drag our own label; resize buttons step it.
+    let weak: Weak<AppWindow> = app.as_weak();
+    let state_clone = state.clone();
+    app.on_canvas_label_drag(move |phase, x, y, board_width, board_height| {
+        if let Some(app) = weak.upgrade() {
+            label_drag(&app, &state_clone, phase, x, y, board_width, board_height);
+        }
+    });
+    let weak: Weak<AppWindow> = app.as_weak();
+    let state_clone = state.clone();
+    app.on_canvas_label_resize(move |direction| {
+        if let Some(app) = weak.upgrade() {
+            label_resize(&app, &state_clone, direction);
+        }
+    });
+
+    // Shapes tool: drag places line/rect/ellipse/arrow/triangle.
+    let weak: Weak<AppWindow> = app.as_weak();
+    let state_clone = state.clone();
+    app.on_canvas_shape_drag(
+        move |phase, kind, filled, color, width, x, y, board_width, board_height| {
+            if let Some(app) = weak.upgrade() {
+                shape_drag(
+                    &app,
+                    &state_clone,
+                    phase,
+                    kind,
+                    filled,
+                    color,
+                    width,
+                    x,
+                    y,
+                    board_width,
+                    board_height,
+                );
+            }
+        },
+    );
+
+    // Undo: erase our own most recent stroke, text or shape.
     let weak: Weak<AppWindow> = app.as_weak();
     let state_clone = state.clone();
     app.on_canvas_undo(move || {

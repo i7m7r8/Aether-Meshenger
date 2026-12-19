@@ -76,6 +76,25 @@ pub fn render_svg(board: &CanvasBoard) -> String {
             stroke.width
         );
     }
+    for shape in board.ordered_shapes() {
+        let commands = shape.path_commands();
+        if commands.is_empty() {
+            continue;
+        }
+        let fill = if shape.filled && shape.kind.is_closed() {
+            format!("#{:06x}", shape.color & 0xFF_FFFF)
+        } else {
+            "none".to_string()
+        };
+        let _ = writeln!(
+            out,
+            "<path d=\"{commands}\" fill=\"{fill}\" stroke=\"#{:06x}\" \
+             stroke-width=\"{}\" stroke-linecap=\"round\" \
+             stroke-linejoin=\"round\"/>",
+            shape.color & 0xFF_FFFF,
+            shape.width
+        );
+    }
     for text in board.ordered_texts() {
         let content = text.text();
         if content.trim().is_empty() {
@@ -173,6 +192,32 @@ pub fn render_png(board: &CanvasBoard, dimension: u32) -> Option<Vec<u8>> {
             }
         }
     }
+    for shape in board.ordered_shapes() {
+        let color = [
+            u8::try_from((shape.color >> 16) & 0xFF).unwrap_or(0),
+            u8::try_from((shape.color >> 8) & 0xFF).unwrap_or(0),
+            u8::try_from(shape.color & 0xFF).unwrap_or(0),
+        ];
+        let radius = (f64::from(shape.width) * scale / 2.0).max(0.5);
+        for line in shape.outline_polylines() {
+            if shape.filled && shape.kind.is_closed() {
+                fill_polygon(&mut rgb, side, &line, scale, color);
+            }
+            for pair in line.windows(2) {
+                let from = to_px(pair[0], scale);
+                let to = to_px(pair[1], scale);
+                let length = (to.0 - from.0).hypot(to.1 - from.1);
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let steps = ((length / (radius / 2.0).max(0.5)).ceil() as usize).max(1);
+                for step in 0..=steps {
+                    #[allow(clippy::cast_precision_loss)]
+                    let t = step as f64 / steps as f64;
+                    let centre = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
+                    stamp(&mut rgb, side, centre, radius, color);
+                }
+            }
+        }
+    }
     let mut out = Vec::new();
     let mut encoder = png::Encoder::new(&mut out, dimension, dimension);
     encoder.set_color(png::ColorType::Rgb);
@@ -185,6 +230,45 @@ pub fn render_png(board: &CanvasBoard, dimension: u32) -> Option<Vec<u8>> {
 
 fn to_px(point: [i32; 2], scale: f64) -> (f64, f64) {
     (f64::from(point[0]) * scale, f64::from(point[1]) * scale)
+}
+
+/// Scanline-fill one closed polygon (normalised points,
+/// first repeated at the end) with a solid colour. The
+/// outline stamps drawn after it soften the edge.
+fn fill_polygon(rgb: &mut [u8], side: usize, points: &[[i32; 2]], scale: f64, color: [u8; 3]) {
+    if points.len() < 3 {
+        return;
+    }
+    let px: Vec<(f64, f64)> = points.iter().map(|point| to_px(*point, scale)).collect();
+    let min_y = px.iter().map(|p| p.1).fold(f64::MAX, f64::min);
+    let max_y = px.iter().map(|p| p.1).fold(f64::MIN, f64::max);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let y_start = (min_y.floor().max(0.0) as usize).min(side - 1);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let y_end = (max_y.ceil().max(0.0) as usize).min(side - 1);
+    for y in y_start..=y_end {
+        #[allow(clippy::cast_precision_loss)]
+        let scan = y as f64 + 0.5;
+        let mut crossings: Vec<f64> = Vec::new();
+        for pair in px.windows(2) {
+            let (x0, y0) = pair[0];
+            let (x1, y1) = pair[1];
+            if (y0 <= scan && scan < y1) || (y1 <= scan && scan < y0) {
+                crossings.push(x0 + (scan - y0) * (x1 - x0) / (y1 - y0));
+            }
+        }
+        crossings.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        for span in crossings.chunks_exact(2) {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let x_start = (span[0].ceil().max(0.0) as usize).min(side - 1);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let x_end = (span[1].floor().max(0.0) as usize).min(side - 1);
+            for x in x_start..=x_end {
+                let offset = (y * side + x) * 3;
+                rgb[offset..offset + 3].copy_from_slice(&color);
+            }
+        }
+    }
 }
 
 /// Blend one anti-aliased disc of `color` centred at
@@ -350,6 +434,34 @@ mod tests {
         assert!(svg.contains("<tspan x=\"1000\" dy=\"420\">দ্বিতীয় লাইন</tspan>"));
         assert!(!svg.contains("<script>"));
         assert!(!svg.contains("alice"));
+    }
+
+    #[test]
+    fn shapes_export_svg_fill_and_png_interior() {
+        let mut board = CanvasBoard::default();
+        let op = aether_messaging::whiteboard::shape_op(
+            Uuid::nil(),
+            Uuid::new_v4(),
+            "alice",
+            0,
+            aether_messaging::whiteboard::CanvasShapeKind::Rectangle,
+            0x00_D0_9C,
+            60,
+            true,
+            [1000, 1000],
+            [9000, 9000],
+            5,
+        );
+        board.apply("alice", &op);
+        let svg = render_svg(&board);
+        assert!(svg.contains("fill=\"#00d09c\""));
+        assert!(svg.contains("M 1000 1000 L 9000 1000 L 9000 9000 L 1000 9000 L 1000 1000 Z"));
+        assert!(!svg.contains("alice"));
+        let (_, _, rgb) = decode_rgb(&render_png(&board, 256).unwrap());
+        let centre = &rgb[(128 * 256 + 128) * 3..(128 * 256 + 128) * 3 + 3];
+        assert_eq!(centre, [0x00, 0xD0, 0x9C]);
+        let corner = &rgb[0..3];
+        assert_eq!(corner, [255, 255, 255]);
     }
 
     #[test]

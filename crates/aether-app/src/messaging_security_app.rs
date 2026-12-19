@@ -112,10 +112,9 @@ impl GroupVerifiedCountCache {
         channel: bool,
         contacts_generation: u64,
         members: &[String],
-        other_members: usize,
-        verified: usize,
-        member_names: String,
+        facts: (usize, usize, String),
     ) {
+        let (other_members, verified, member_names) = facts;
         self.entry = Some(GroupVerifiedCountEntry {
             conversation_id: conversation_id.to_string(),
             channel,
@@ -361,7 +360,13 @@ mod tests {
         let mut cache = GroupVerifiedCountCache::default();
         // Empty cache misses.
         assert!(cache.get("group-1", false, 7, &members).is_none());
-        cache.store("group-1", false, 7, &members, 2, 1, "Me, A, B".to_string());
+        cache.store(
+            "group-1",
+            false,
+            7,
+            &members,
+            (2, 1, "Me, A, B".to_string()),
+        );
         assert_eq!(
             cache.get("group-1", false, 7, &members),
             Some((2, 1, "Me, A, B".to_string()))
@@ -386,7 +391,7 @@ mod tests {
         assert!(cache.get("group-1", false, 7, &reordered).is_none());
         // Storing replaces the single entry; the previous
         // conversation no longer hits.
-        cache.store("group-2", true, 8, &grown, 3, 3, String::new());
+        cache.store("group-2", true, 8, &grown, (3, 3, String::new()));
         assert!(cache.get("group-1", false, 7, &members).is_none());
         assert_eq!(
             cache.get("group-2", true, 8, &grown),

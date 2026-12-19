@@ -270,18 +270,18 @@ pub fn load_or_create_prekey_store(
         .get_app_state::<String>(APP_STATE_PREKEY_STORE)
         .ok()
         .flatten()
-        .and_then(|hex| hex_decode(&hex).ok())
-        .and_then(|bytes| PrekeyStore::from_bytes(&bytes).ok())
+        .and_then(|hex| hex_decode(&zeroize::Zeroizing::new(hex)).ok())
+        .and_then(|bytes| PrekeyStore::from_bytes(&zeroize::Zeroizing::new(bytes)).ok())
         .filter(|prekeys| prekeys.owner_fingerprint() == identity.fingerprint());
     match loaded {
         Some(mut prekeys) => {
             prekeys.maintain(now);
-            persist_prekey_snapshot(store, &prekeys.to_bytes());
+            persist_prekey_snapshot(store, &zeroize::Zeroizing::new(prekeys.to_bytes()));
             prekeys
         }
         None => {
             let prekeys = PrekeyStore::new(identity, now);
-            persist_prekey_snapshot(store, &prekeys.to_bytes());
+            persist_prekey_snapshot(store, &zeroize::Zeroizing::new(prekeys.to_bytes()));
             prekeys
         }
     }
@@ -289,7 +289,10 @@ pub fn load_or_create_prekey_store(
 
 /// Persist a prekey-store snapshot into the encrypted store.
 pub fn persist_prekey_snapshot(store: &aether_store::Store, snapshot: &[u8]) {
-    if let Err(e) = store.put_app_state(APP_STATE_PREKEY_STORE, &hex_encode(snapshot)) {
+    if let Err(e) = store.put_app_state(
+        APP_STATE_PREKEY_STORE,
+        &zeroize::Zeroizing::new(hex_encode(snapshot)),
+    ) {
         warn!("could not persist prekey store: {e}");
     }
 }
@@ -324,6 +327,21 @@ fn announce_due(last_millis: u64, now: u64, battery_announce: Duration) -> bool 
 /// for known peers we have no live address for. No prekey
 /// advertisement is published: bundles move only over the
 /// live direct connection.
+/// Shared BEP 44 DHT client for mailbox deposits (group
+/// media): the rendezvous tick's client when it exists, else
+/// created on demand when DHT is enabled. `None` with DHT
+/// off — deposits then stay queued, never fake-published.
+pub(crate) fn dht_client(state: &AppState) -> Option<RendezvousDht> {
+    if !state.dht_enabled() {
+        return None;
+    }
+    let mut guard = state.rendezvous.lock().ok()?;
+    if guard.dht.is_none() {
+        guard.dht = RendezvousDht::new().ok();
+    }
+    guard.dht.clone()
+}
+
 pub async fn tick(state: &Arc<AppState>, node: &Node, battery_announce: Duration) {
     let now = now_millis();
     // Prekey upkeep is local and cheap; run it on the announce
