@@ -369,11 +369,9 @@ impl NetworkChangeDetector {
             self.local_addr = local_addr.map(str::to_string);
         }
         if self.pending && kind != NetworkKind::Offline {
-            // `map_or(true, …)`, not `is_none_or`: the latter
-            // is Rust 1.82 and the workspace MSRV is 1.80.
-            let cooldown_ok = self.last_restart_ms.map_or(true, |last| {
-                now_ms < last || now_ms - last >= self.restart_cooldown_ms
-            });
+            let cooldown_ok = self
+                .last_restart_ms
+                .is_none_or(|last| now_ms < last || now_ms - last >= self.restart_cooldown_ms);
             if cooldown_ok {
                 self.pending = false;
                 self.last_restart_ms = Some(now_ms);
@@ -677,11 +675,11 @@ fn user_rung_cap(context: &CallContext, budget_bps: u64) -> Option<usize> {
             break;
         }
     }
-    if let Some(user_max) = context.user_max_bitrate_bps {
-        if user_max < budget_bps {
-            let by_bitrate = rung_for_budget(user_max);
-            cap = Some(cap.map_or(by_bitrate, |c| c.min(by_bitrate)));
-        }
+    if let Some(user_max) = context.user_max_bitrate_bps
+        && user_max < budget_bps
+    {
+        let by_bitrate = rung_for_budget(user_max);
+        cap = Some(cap.map_or(by_bitrate, |c| c.min(by_bitrate)));
     }
     cap
 }
@@ -737,25 +735,23 @@ pub fn quality_ceiling(
 
     let mut rung_index = rung_for_budget(budget);
 
-    // Nested `if`s, not let-chains: let-chains need edition
-    // 2024 and this workspace is edition 2021.
-    if let Some(cap) = battery_rung_cap(context.battery) {
-        if cap < rung_index {
-            rung_index = cap;
-            reason = AdaptationReason::BatterySaver;
-        }
+    if let Some(cap) = battery_rung_cap(context.battery)
+        && cap < rung_index
+    {
+        rung_index = cap;
+        reason = AdaptationReason::BatterySaver;
     }
-    if let Some(cap) = user_rung_cap(context, budget) {
-        if cap < rung_index {
-            rung_index = cap;
-            reason = AdaptationReason::UserLimit;
-        }
+    if let Some(cap) = user_rung_cap(context, budget)
+        && cap < rung_index
+    {
+        rung_index = cap;
+        reason = AdaptationReason::UserLimit;
     }
-    if let Some(cap) = severe_rung_cap(sample) {
-        if cap < rung_index {
-            rung_index = cap;
-            reason = AdaptationReason::SevereDegradation;
-        }
+    if let Some(cap) = severe_rung_cap(sample)
+        && cap < rung_index
+    {
+        rung_index = cap;
+        reason = AdaptationReason::SevereDegradation;
     }
 
     QualityCeiling {
@@ -900,11 +896,9 @@ impl AdaptiveController {
             (true, ceiling.reason)
         } else if ceiling.rung_index > self.current_rung {
             self.stable_good_samples = self.stable_good_samples.saturating_add(1);
-            // `map_or(true, …)`, not `is_none_or`: the latter
-            // is Rust 1.82 and the workspace MSRV is 1.80.
-            let dwell_ok = self.last_change_ms.map_or(true, |last| {
-                now < last || now - last >= self.policy.min_dwell_ms
-            });
+            let dwell_ok = self
+                .last_change_ms
+                .is_none_or(|last| now < last || now - last >= self.policy.min_dwell_ms);
             if self.stable_good_samples >= self.policy.upgrade_stable_samples.max(1) && dwell_ok {
                 // One rung at a time, however good it looks.
                 self.current_rung += 1;

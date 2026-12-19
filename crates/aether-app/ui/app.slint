@@ -558,11 +558,16 @@ export component AppWindow inherits Window {
     // stage clean); the pill above the control bar expands it.
     // Reset on end-call so the next call starts collapsed too.
     property <bool> call-volume-open: false;
-    // Group call roster (tile order, leg states) + honest cap
-    // notice, set by Rust `sync_call_ui`; empty outside a
+    // Group call roster (tile order, leg states) + dynamic
+    // capacity line, set by Rust `sync_call_ui`; empty outside a
     // group call / invite.
     in-out property <string> group-call-roster: "";
-    in-out property <string> group-call-limit: "";
+    in-out property <string> group-call-capacity: "";
+    // Equivocation banner body (Rust-built, localised);
+    // empty = no latched warning. Global overlay below,
+    // not call-header text: dropping the invite / leaving
+    // the call must not hide the warning.
+    in-out property <string> equivocation-warning: "";
     in-out property <[GroupTileItem]> group-call-tiles: [];
     // Machine-readable call state ("idle"|"ringing"|"incoming"|
     // "connecting"|"connected"|"ended"|"failed"). Logic must use
@@ -989,6 +994,9 @@ export component AppWindow inherits Window {
     // Keep chats archived (Signal): new message does not
     // un-archive. Wired by Rust (`keep_chats_archived`).
     in-out property <bool> keep-chats-archived: false;
+    // Strip media metadata on send/share (privacy, default
+    // on). Wired by Rust (`strip_media_metadata`).
+    in-out property <bool> strip-media-metadata: true;
     in-out property <bool> app-lock-enabled: false;
     in-out property <bool> app-lock-has-pin: false;
     in-out property <int> app-lock-timeout-secs: 60;
@@ -1192,6 +1200,7 @@ export component AppWindow inherits Window {
     callback unregister-push();
     callback copy-push-endpoint();
     callback dismiss-dht-notice();
+    callback dismiss-equivocation-warning();
     callback set-identity-passphrase(string, string);
     callback unlock(string);
     callback export-backup();
@@ -1247,6 +1256,7 @@ export component AppWindow inherits Window {
     callback cover-traffic-changed(int);
     callback incognito-keyboard-changed(bool);
     callback keep-chats-archived-changed(bool);
+    callback strip-media-metadata-changed(bool);
     callback app-lock-enabled-changed(bool);
     callback app-lock-set-pin(string, string, string);
     callback app-lock-timeout-changed(int);
@@ -5096,8 +5106,8 @@ export component AppWindow inherits Window {
                                     color: white;
                                     wrap: word-wrap;
                                 }
-                                if group-call-limit != "": Text {
-                                    text: group-call-limit;
+                                if group-call-capacity != "": Text {
+                                    text: group-call-capacity;
                                     font-size: 11px * Theme.font-scale;
                                     color: col-on-dark-2;
                                     wrap: word-wrap;
@@ -6236,7 +6246,7 @@ export component AppWindow inherits Window {
                                     Rectangle {
                                         horizontal-stretch: 1; min-width: 0px; height: 44px; background: col-bg; border-radius: 8px;
                                         TextInput {
-                                            width: parent.width; height: parent.height; min-width: 0px;
+                                            width: parent.width; height: parent.height;
                                             text <=> profile-editor-start;
                                             font-size: 14px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-alignment: center;
                                             selection-background-color: col-accent; selection-foreground-color: col-on-accent;
@@ -6246,7 +6256,7 @@ export component AppWindow inherits Window {
                                     Rectangle {
                                         horizontal-stretch: 1; min-width: 0px; height: 44px; background: col-bg; border-radius: 8px;
                                         TextInput {
-                                            width: parent.width; height: parent.height; min-width: 0px;
+                                            width: parent.width; height: parent.height;
                                             text <=> profile-editor-end;
                                             font-size: 14px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-alignment: center;
                                             selection-background-color: col-accent; selection-foreground-color: col-on-accent;
@@ -6601,6 +6611,28 @@ export component AppWindow inherits Window {
                                 }
                             }
                         }
+                        // Strip media metadata (privacy): EXIF
+                        // GPS/time/device and video tags removed
+                        // on send/story/share/export. Default on,
+                        // persists immediately.
+                        Rectangle {
+                            height: 56px; background: col-raised; border-radius: 12px;
+                            HorizontalLayout {
+                                padding-left: 12px; padding-right: 12px; spacing: 12px;
+                                Icon { name: "shield"; size: 20px; tint: col-text2; }
+                                Text { text: S.strip-media-metadata; font-size: 15px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
+                                Rectangle {
+                                    width: 52px; height: 32px; background: strip-media-metadata ? col-accent : col-raised; border-radius: 16px;
+                                    accessible-role: switch;
+                                    accessible-label: S.strip-media-metadata;
+                                    accessible-checked: strip-media-metadata;
+                                    accessible-action-default => { strip-media-metadata = !strip-media-metadata; root.strip-media-metadata-changed(strip-media-metadata); }
+                                    Rectangle { x: strip-media-metadata ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
+                                    TouchArea { y: -8px; height: 48px; clicked => { strip-media-metadata = !strip-media-metadata; root.strip-media-metadata-changed(strip-media-metadata); } }
+                                }
+                            }
+                        }
+                        Text { text: S.strip-media-metadata-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         // Cover traffic (innovation beyond Signal):
                         // decoy frames fill silence gaps so network
                         // observers see steadier timing. Off default.
@@ -8585,6 +8617,53 @@ export component AppWindow inherits Window {
                         accessible-role: button;
                         accessible-label: S.reg-lock-reminder-later;
                         accessible-action-default => { root.reg-lock-reminder-snooze(); } clicked => { root.reg-lock-reminder-snooze(); } }
+                }
+            }
+        }
+    }
+    // ---- Equivocation warning banner ----
+    // Global top card (any page, above call UI, below the
+    // screen-lock overlay): a host who signed two different
+    // rosters for one call. Dismiss is explicit; the proof
+    // stays latched in Rust so the call stays refused.
+    if equivocation-warning != "": Rectangle {
+        x: 12px; y: 12px;
+        width: root.width - 24px;
+        height: equivocation-layout.preferred-height;
+        background: col-danger-bg;
+        border-radius: 14px;
+        border-width: 1px; border-color: col-danger;
+        equivocation-layout := VerticalLayout {
+            width: parent.width;
+            padding: 14px; spacing: 8px;
+            HorizontalLayout {
+                spacing: 8px; cross-axis-alignment: center;
+                Icon { name: "alert"; size: 20px; tint: col-danger; }
+                Text {
+                    text: S.equivocation-title;
+                    font-size: 15px * Theme.font-scale; font-weight: 700;
+                    color: col-danger; wrap: word-wrap; horizontal-stretch: 1;
+                }
+            }
+            Text {
+                text: equivocation-warning;
+                font-size: 13px * Theme.font-scale; color: col-text; wrap: word-wrap;
+                accessible-label: equivocation-warning;
+            }
+            HorizontalLayout {
+                alignment: end;
+                Rectangle {
+                    width: 120px; height: 44px; background: col-danger; border-radius: 10px;
+                    Text {
+                        text: S.equivocation-dismiss; color: white; font-weight: 700;
+                        horizontal-alignment: center; vertical-alignment: center;
+                    }
+                    TouchArea {
+                        accessible-role: button;
+                        accessible-label: S.equivocation-dismiss;
+                        accessible-action-default => { root.dismiss-equivocation-warning(); }
+                        clicked => { root.dismiss-equivocation-warning(); }
+                    }
                 }
             }
         }

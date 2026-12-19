@@ -27,7 +27,7 @@ use uuid::Uuid;
 use crate::{
     AppState, AppWindow, NodeRequest, StoryItem, avatar_index, display_name_for, format_time,
     load_image_bytes, local_file_from_picked, localise_ui, now_millis, presence_for,
-    run_in_background, run_picker_blocking, save_extra_settings, tr,
+    run_in_background, run_picker_blocking, save_extra_settings, strip_outgoing_media, tr,
 };
 
 /// App-state key in the encrypted store.
@@ -244,7 +244,18 @@ pub fn post_media_story(state: &AppState, path: &Path, caption: &str) -> anyhow:
             "ছবি (jpg/png/webp/gif) বা ভিডিও (mp4/webm/mov) বেছে নিন।",
         ))
     })?;
-    let bytes = std::fs::read(path)?;
+    let raw_bytes = std::fs::read(path)?;
+    // Privacy: a story goes to every contact — strip
+    // EXIF/GPS/tags first (same setting as sending).
+    let stripped = strip_outgoing_media(
+        state,
+        match kind {
+            StoryMediaKind::Photo => "image",
+            StoryMediaKind::Video => "video",
+        },
+        &raw_bytes,
+    )?;
+    let bytes: &[u8] = stripped.as_ref();
     let cap = match kind {
         StoryMediaKind::Photo => MAX_STORY_PHOTO_BYTES,
         StoryMediaKind::Video => MAX_STORY_VIDEO_BYTES,

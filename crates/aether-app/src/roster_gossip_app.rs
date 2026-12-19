@@ -92,15 +92,56 @@ impl EquivocationProof {
             && windows_overlap(&self.first, &self.second)
     }
 
-    /// Short bilingual warning for the call screen. Names
-    /// the host claim, never a roster we cannot trust.
+    /// Members present in exactly one of the two rosters,
+    /// `(only_first, only_second)`, sorted. This is the
+    /// human-readable core of the proof: who was shown to
+    /// one side and hidden from the other. Empty on both
+    /// sides means the rosters differ only in order/kind
+    /// fields covered by the commitment.
+    #[must_use]
+    pub fn differing_members(&self) -> (Vec<String>, Vec<String>) {
+        let mut only_first: Vec<String> = self
+            .first
+            .members
+            .iter()
+            .filter(|m| !self.second.members.contains(m))
+            .cloned()
+            .collect();
+        let mut only_second: Vec<String> = self
+            .second
+            .members
+            .iter()
+            .filter(|m| !self.first.members.contains(m))
+            .cloned()
+            .collect();
+        only_first.sort();
+        only_first.dedup();
+        only_second.sort();
+        only_second.dedup();
+        (only_first, only_second)
+    }
+
+    /// Short proof fingerprint pair for the warning banner:
+    /// first 8 hex chars of each roster commitment. Two
+    /// different fingerprints are the whole point — showing
+    /// only one (the old text) proved nothing to the user.
+    #[must_use]
+    pub fn commitment_pair(&self) -> (String, String) {
+        (
+            self.first.roster_commitment()[..8].to_string(),
+            self.second.roster_commitment()[..8].to_string(),
+        )
+    }
+
+    /// Short warning for logs. The user-facing banner is
+    /// built localised in `group_call_app` from
+    /// [`Self::differing_members`] + [`Self::commitment_pair`];
+    /// this stays one line, no emoji (icons are drawn, not
+    /// typed, in this UI).
     #[must_use]
     pub fn warning_text(&self) -> String {
-        format!(
-            "⚠ Host sent different rosters for this call — invite dropped. / \
-             হোস্ট এই কলের জন্য ভিন্ন ভিন্ন রোস্টার পাঠিয়েছে — ইনভাইট বাতিল। ({})",
-            &self.first.roster_commitment()[..8]
-        )
+        let (a, b) = self.commitment_pair();
+        format!("host sent different rosters for this call ({a} vs {b})")
     }
 }
 
@@ -314,6 +355,12 @@ mod tests {
         assert!(book.is_equivocated(call, "host"));
         assert!(book.proof_for(call, "host").is_some());
         assert!(proof.warning_text().contains("different rosters"));
+        let (only_first, only_second) = proof.differing_members();
+        assert_eq!(only_first, vec!["alice".to_string()]);
+        assert_eq!(only_second, vec!["mallory".to_string()]);
+        let (a, b) = proof.commitment_pair();
+        assert_ne!(a, b);
+        assert_eq!(a.len(), 8);
     }
 
     #[test]

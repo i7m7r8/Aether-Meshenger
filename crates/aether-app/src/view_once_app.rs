@@ -62,6 +62,18 @@ pub fn set_view_once_next(on: bool) {
     VIEW_ONCE_NEXT.store(on, Ordering::Relaxed);
 }
 
+/// Whether the toggle is currently armed (UI sync).
+pub fn armed() -> bool {
+    VIEW_ONCE_NEXT.load(Ordering::Relaxed)
+}
+
+/// Peek: would a send of `kind` be view-once? Does not
+/// consume — the send path consumes only once the send is
+/// known-valid, so a rejected file keeps the intent armed.
+pub fn armed_for(kind: &str) -> bool {
+    view_once_eligible(kind) && armed()
+}
+
 /// Consume the toggle for one media send. Only photo/video
 /// consume it; other kinds leave it armed and send normally.
 pub fn take_view_once_for(kind: &str) -> bool {
