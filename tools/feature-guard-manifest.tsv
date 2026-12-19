@@ -32,6 +32,7 @@ crates/aether-app/src/android.rs	1850
 crates/aether-app/src/app_lock.rs	275
 crates/aether-app/src/app_lock_app.rs	335
 crates/aether-app/src/attachment_privacy_app.rs	96
+crates/aether-app/src/auto_backup_app.rs	227
 crates/aether-app/src/backup_drill_app.rs	171
 crates/aether-app/src/backup_reminder_app.rs	143
 crates/aether-app/src/backup_save_app.rs	94
@@ -79,7 +80,7 @@ crates/aether-app/src/lib.rs	17130
 crates/aether-app/src/libcxx_hash_memory.rs	209
 crates/aether-app/src/linked_devices_app.rs	979
 crates/aether-app/src/location_trail_app.rs	1264
-crates/aether-app/src/media_album_app.rs	42
+crates/aether-app/src/media_album_app.rs	81
 crates/aether-app/src/media_caption_app.rs	414
 crates/aether-app/src/media_gallery_app.rs	360
 crates/aether-app/src/media_quality_app.rs	317

@@ -234,6 +234,15 @@ elif ! python3 tools/bump_version.py --check; then
     note_fail "version guard failed (see above; bump with tools/bump_version.py)"
 fi
 
+# 10. WCAG contrast (tools/check_contrast.py): theme text
+# pairs AA 4.5 / non-text 3.0 on every surface, light+dark,
+# avatar palette, accent-text + selection invariants.
+if ! command -v python3 >/dev/null 2>&1; then
+    note_fail "python3 unavailable; contrast unchecked"
+elif ! python3 tools/check_contrast.py; then
+    note_fail "contrast guard failed (see above; docs/audit/accessibility.md)"
+fi
+
 if [ "$fail" -ne 0 ]; then
     echo "FEATURE GUARD FAILED — a feature was stubbed, gutted,"
     echo "unwired or de-advertised. Restore it (bundles listed in"

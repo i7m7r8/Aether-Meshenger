@@ -61,6 +61,15 @@ got ten ungrouped messages.
   (`media_album_app`), on send and on header arrival
   (live, DHT mailbox and group manifest paths all funnel
   through the download placeholder). Rows label
+  consecutive image/gif items from one sender collapse
+  into one Signal-style photo-grid bubble (2 columns up
+  to four cells, 3 after, position pill per cell, tap
+  opens that item's viewer, captions numbered under the
+  grid, TalkBack grid position per cell; items still in
+  flight show as "Album 3/5 arrived", never invented
+  cells). Video/file/voice album items, forwarded or
+  deleted items, live multi-select and channels (view
+  counts are per post) keep per-item rows labelled
   "Album 2/5" / "অ্যালবাম 2/5"; queued resends, relay
   forwards and DHT/group deposits rebuild the same
   reference from the book, so grouping survives retry.
@@ -102,14 +111,16 @@ got ten ungrouped messages.
   pickers ignore `EXTRA_ALLOW_MULTIPLE` and return one
   file — that still works, it just stages a one-item
   album, and Add more remains.
-- Album items render as consecutive bubbles with an
-  "Album n/m" label, not a Signal-style photo grid;
-  grouping, order and captions are real, the grid is
-  presentation work not done here.
+- The grid groups only consecutive image/gif items in
+  the loaded history window; an album split by the
+  page boundary or interleaved with other messages
+  renders as a smaller grid plus labelled rows until
+  the rest loads. Cell thumbnails are cover-cropped;
+  the viewer shows the full frame.
 - Scheduled media and story picks remain single-file.
 - Two-phone proof: desktop multi-pick 5 photos with
   captions on items 1 and 3 → receiver sees order,
-  captions and Album n/5 labels; Android one-visit
+  captions and one 5-cell grid bubble (tap cell 3 opens it); Android one-visit
   multi-pick ×5 and Add more ×3 → same; cancel in the
   Android picker stages nothing; a pick with two files
   sharing a display name keeps both, in order; remove/replace before send; mid-album failure

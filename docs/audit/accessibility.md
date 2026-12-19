@@ -184,3 +184,51 @@ device pass still owed (see Still owed above).
   `talkback-bridge.md`. Device TalkBack run still owed; the
   honest claim is now "bridge implemented, operability
   unproven", not "labels inert".
+
+## Contrast slice (2026-12-19, all-surfaces re-audit)
+
+The first pass checked pairs on white/black only. Recomputing
+every text token on every surface it is painted on
+(window/surface/raised/btn/cobalt-soft/teal-soft/amber-bg,
+light+dark) found real AA failures, all fixed at token level:
+
+| Pair | Was | Now |
+|---|---|---|
+| accent/success text (`col-accent-text`, `col-success` = plain cobalt) on raised/btn, light | 4.16 / 3.91 | 6.44 / 6.05 (`Theme.cobalt-text`) |
+| same, dark (surface/raised/btn) | 3.64 / 2.95 / 2.40 | 8.56 / 6.94 / 5.65 |
+| danger text on raised/btn, light | 4.24 / 3.98 | 5.03 / 4.73 (#C81E1E) |
+| danger text on btn, dark | 4.48 | 4.98 (#FF8A80) |
+| white on danger-bg (buttons, SOS banner) | 3.91 | 5.74 (#C81E1E) |
+| amber text on btn, light | 4.48 | 5.19 (#A63F06) |
+| muted on btn, light / dark | 4.40 / 4.25 | 4.74 / 4.78 (#666666 / #A8A8A8) |
+| avatar initials + story text, 4 of 8 palette entries | 3.08–4.31 | 4.74–5.23 (darkened, hue kept) |
+| white on accept-green / end-red call circles | 3.19 / 3.91 | 5.45 / 5.74 (teal-deep / #C81E1E) |
+| presence + node dots on cobalt-soft, light | 2.73 | 4.67 (teal-deep in light) |
+| volume fill on its track (call screen) | 2.48 | 4.81 (#7AA7F0) |
+| muted speaker icon on worst-case player bar | 2.38 | 4.50 (#BDBDBD) |
+| whiteboard clear-confirm label | 4.23 | 5.74 |
+| bottom-sheet grab handle (0.55 opacity) | 2.32 | 5.74 (full muted) |
+
+Non-text boundaries: switch track+thumb (27 switches) gained a
+`text2` border — off-state track was raised-on-white 1.14,
+invisible in light mode; whiteboard colour chips unselected
+border hairline (~1.2) → muted; reaction-chip border → muted;
+quote/pin bars cobalt-on-raised dark 2.95 → cobalt-text.
+
+Verified already-correct (no change): selection foreground
+paired on all 55 inputs (next line, not same line), white
+GIF/not-downloaded labels on 60% scrim over a white photo
+5.74, player `#cccccc` on the 70% bar 5.26, folder badge
+cobalt-on-white 4.74, failed tick 3.36, focus border
+cobalt-on-surface 4.74/3.64.
+
+Regression guard: `tools/check_contrast.py` (11/11 tests in
+`tools/test_check_contrast.py`) parses theme.slint and asserts
+all pairs above plus the accent-text/selection invariants;
+wired as check 10 in `tools/check-feature-guard.sh`, so CI
+fails before compile if a token regresses. Canvas stroke
+colours remain user content (chip boundary now identifies
+them); hairline/border dividers stay decorative — no
+information is carried by them alone. Device proof owed:
+light-mode switch off-state, avatar initials at 36px, SOS
+banner, BN 360px.

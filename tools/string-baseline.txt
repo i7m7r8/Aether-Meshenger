@@ -49,6 +49,7 @@ add-contact-hint
 add-contact-note
 add-story
 add-to-folder
+album-photos
 all
 all-media
 app-lock
@@ -87,6 +88,14 @@ attach-poll
 attach-scheduled
 attach-timer
 audio-call
+auto-backup
+auto-backup-clear-passphrase
+auto-backup-daily
+auto-backup-keep
+auto-backup-note
+auto-backup-now
+auto-backup-passphrase-label
+auto-backup-set-passphrase
 back
 backup-confirm-label
 backup-imported-reopen
