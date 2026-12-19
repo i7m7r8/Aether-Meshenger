@@ -384,10 +384,13 @@ pub fn broadcast_device_list(state: &AppState, list: &SignedDeviceList) {
         return;
     };
     let mut targets = own_other_devices(state);
-    if let Ok(peers) = state.known_peers.lock() {
-        for peer_id in peers.keys() {
-            if peer_id != &state.local_peer_id && !targets.contains(peer_id) {
-                targets.push(peer_id.clone());
+    // Accepted contacts only (external-handoffs audit): every
+    // known peer used to learn our device inventory and
+    // last-active times, including pending requesters.
+    if let Ok(book) = state.contact_book.lock() {
+        for peer_id in book.accepted_peers() {
+            if peer_id != state.local_peer_id && !targets.contains(&peer_id) {
+                targets.push(peer_id);
             }
         }
     }
@@ -534,14 +537,11 @@ pub(crate) fn delete_message_for_me_local(state: &AppState, message_id: Uuid) ->
         crate::save_seen_book(state);
     }
     if let Some(media_id) = media_id {
-        let still_referenced = state
-            .store
-            .list_messages()
-            .is_ok_and(|messages| {
-                messages
-                    .iter()
-                    .any(|message| message.media_id.as_deref() == Some(media_id.as_str()))
-            });
+        let still_referenced = state.store.list_messages().is_ok_and(|messages| {
+            messages
+                .iter()
+                .any(|message| message.media_id.as_deref() == Some(media_id.as_str()))
+        });
         if !still_referenced
             && let Ok(Some(media)) = state.store.get_media(&media_id)
             && let Some(path) = media.local_path
@@ -966,13 +966,7 @@ pub fn handle_frame(
                 warn!("sync delete-for-me from non-own device {peer}; dropped");
                 return true;
             }
-            apply_sync_delete_for_me(
-                state,
-                weak,
-                &conversation_id,
-                &message_id,
-                deleted_millis,
-            );
+            apply_sync_delete_for_me(state, weak, &conversation_id, &message_id, deleted_millis);
         }
         LinkedDeviceFrame::SyncRead {
             conversation_id,

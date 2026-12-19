@@ -166,17 +166,6 @@ mod cover_traffic_app;
 /// learned per-peer route health + adaptive retry gate for
 /// queued flushes, persisted in the encrypted store.
 mod delivery_planner_app;
-/// DHT mailbox wiring (`src/dht_mailbox_app.rs`): instant
-/// send via public-DHT BEP 44 deposits, fetched when the
-/// recipient next comes online; storage keeper tick keeps
-/// copies seeded until ack/expiry. No server, no custody.
-mod dht_mailbox_app;
-/// DHT storage health surface (`src/dht_storage_health_app.rs`):
-/// constellation replication line + keeper due-action ranking.
-mod dht_storage_health_app;
-/// Queued-media chunk resend (`src/queued_media_app.rs`):
-/// small queued media resends header + chunks on flush,
-/// not envelope-only; bare bytes persist at send time.
 mod ephemeral_room_app;
 /// Equivocation proof import / verify (`src/equivocation_import_app.rs`):
 /// paste a proof bundle in Settings; three-way trust verdict
@@ -253,8 +242,8 @@ mod relay_forward_app;
 /// "All media" per chat — Media / Files / Links tabs.
 /// Online relay map + nearby relay discovery
 /// (`src/relay_map_app.rs`): encounter live-relay consent
-/// sightings + carried/waiting mail, shown in the
-/// constellation overlay. Unlimited helpers, honest ages.
+/// sightings, shown in the constellation overlay. Unlimited
+/// helpers, honest ages. No carried or waiting mail.
 mod relay_map_app;
 /// Rendezvous + signed-prekey lifecycle (`src/rendezvous_app.rs`).
 mod rendezvous_app;
@@ -281,10 +270,10 @@ mod route_hops_app;
 /// hop-by-hop relay through overlapping circles, ack/cancel.
 mod sos_app;
 mod stories_app;
-/// Story DHT mailbox wiring (`src/story_dht_app.rs`):
-/// stories as encrypted BEP 44 chunks on the public DHT,
-/// fetched by audience members when they next come online.
-mod story_dht_app;
+/// Story DHT health UI (`src/story_dht_health_app.rs`):
+/// measured story-deposit state from the encrypted outbox,
+/// shown in the constellation overlay.
+mod story_dht_health_app;
 /// On-device BN <-> EN dictionary helper
 /// (`src/translate_app.rs`): bundled word/phrase/Banglish
 /// tables, word-by-word gloss with honest coverage; no
@@ -306,6 +295,11 @@ mod whiteboard_app;
 /// on-device PNG/SVG rendering of the shared board for
 /// explicit save/share, no identifiers in the file.
 mod whiteboard_export_app;
+/// Whiteboard SVG import (`src/whiteboard_import_app.rs`):
+/// safe-subset SVG parser turning a picked file into board
+/// strokes; script/image/use/text never execute or fetch,
+/// entities refused, unsupported elements counted honestly.
+mod whiteboard_import_app;
 
 slint::include_modules!();
 
@@ -1620,7 +1614,7 @@ fn localise_ui_text(message: &str) -> String {
         "enter the backup passphrase first" => Some("ব্যাকআপ পাসফ্রেজ দিন"),
         "no invite text to copy yet" => Some("কপি করার মতো invite এখনো নেই"),
         "Backup exported." => Some("ব্যাকআপ রপ্তানি হয়েছে।"),
-        "backup passphrase must be at least 8 characters" => {
+        "backup passphrase must be at least 12 characters" => {
             Some("ব্যাকআপ পাসফ্রেজ কমপক্ষে ৮ অক্ষরের হতে হবে")
         }
         "backup passphrases do not match" => Some("ব্যাকআপ পাসফ্রেজ দুটি মিলছে না"),
@@ -2797,7 +2791,7 @@ impl BackupPayload {
 
 /// Minimum backup passphrase length (export only; import accepts
 /// whatever the file was created with).
-pub const BACKUP_PASSPHRASE_MIN: usize = 8;
+pub const BACKUP_PASSPHRASE_MIN: usize = 12;
 
 /// Collect media file bytes for a v3 backup: every media record
 /// whose file is present on this device and still hashes to the
@@ -6606,10 +6600,17 @@ pub fn validate_relay_url(url: &str) -> anyhow::Result<()> {
     if url.contains(char::is_whitespace) {
         anyhow::bail!("relay URL must not contain spaces");
     }
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-        .ok_or_else(|| anyhow::anyhow!("relay URL must start with https:// or http://"))?;
+    // https only (external-handoffs audit): a cleartext relay
+    // URL exposes endpoint id/IP/timing to network observers.
+    // Loopback http stays allowed for a relay on this device.
+    let (rest, cleartext) = match url.strip_prefix("https://") {
+        Some(rest) => (rest, false),
+        None => (
+            url.strip_prefix("http://")
+                .ok_or_else(|| anyhow::anyhow!("relay URL must start with https://"))?,
+            true,
+        ),
+    };
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
     let host = host.split('@').next_back().unwrap_or("");
     let host = host.split(':').next().unwrap_or("");
@@ -6618,6 +6619,11 @@ pub fn validate_relay_url(url: &str) -> anyhow::Result<()> {
     }
     if !host.contains('.') && host != "localhost" {
         anyhow::bail!("relay URL host looks incomplete: {host}");
+    }
+    if cleartext && host != "localhost" && host != "127.0.0.1" && host != "[::1]" {
+        anyhow::bail!(
+            "relay URL must use https:// (cleartext http would expose your endpoint id and IP to network observers)"
+        );
     }
     Ok(())
 }
@@ -7107,13 +7113,7 @@ fn refresh_node_pill(app: &AppWindow, state: &AppState) {
     )));
     relay_map_app::refresh(app, state);
     quic_diagnostics_app::refresh(app, state);
-    // DHT storage health: real aggregate from the encrypted
-    // seed + health books (measured counts only).
-    dht_storage_health_app::refresh_summary(
-        app,
-        UI_BN.load(Ordering::Relaxed),
-        &dht_mailbox_app::storage_summary(state),
-    );
+    story_dht_health_app::refresh(app, state);
 }
 
 /// Refresh the chat list from the store. The folder filter
@@ -9377,6 +9377,11 @@ fn touch_conversation(state: &AppState, conversation_id: Uuid) {
 /// Returns an error when there is no current conversation, the
 /// peer is unknown, or persistence fails. Text size is unlimited.
 pub fn send_text_message(state: &AppState, text: &str) -> anyhow::Result<()> {
+    // Signal parity: a whitespace-only composer never sends
+    // (the UI keeps the mic row; this guards every other path).
+    if text.trim().is_empty() {
+        anyhow::bail!("write a message first");
+    }
     let Some(conversation_id) = state
         .current_conversation
         .lock()
@@ -9634,6 +9639,7 @@ fn send_message_delete(
         .session
         .prepare_delete(id)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let deleted_millis = frame.deleted_millis;
     let envelope = aether_messaging::envelope::Envelope::for_delete(
         state.local_peer_id.clone(),
         conversation_id,
@@ -9646,7 +9652,49 @@ fn send_message_delete(
         message_id,
         aether_messaging::route_hops::HopScope::Delete,
     );
+    // Own linked devices too: the peer fan-out alone left
+    // them showing the deleted content.
+    linked_devices_app::sync_delete_to_own_devices(
+        state,
+        conversation_id,
+        message_id,
+        deleted_millis,
+    );
     Ok(())
+}
+
+/// Delete a message for me only and sync that to own linked
+/// devices. Anyone's message, tombstones included; the peer
+/// is never told and keeps their copy. `open_conversation`
+/// is only a fallback for the sync frame when the row is
+/// already gone here (an own device may still hold it, so
+/// the sync goes out regardless — receivers are idempotent
+/// and park it if the message has not landed there yet).
+fn delete_message_for_me(
+    state: &AppState,
+    open_conversation: Option<Uuid>,
+    message_id: &str,
+) -> anyhow::Result<bool> {
+    let Ok(id) = Uuid::parse_str(message_id) else {
+        anyhow::bail!("invalid message id for delete");
+    };
+    let conversation_id = state
+        .store
+        .get_message(message_id)
+        .ok()
+        .flatten()
+        .and_then(|record| Uuid::parse_str(&record.conversation_id).ok())
+        .or(open_conversation);
+    let deleted = linked_devices_app::delete_message_for_me_local(state, id);
+    if let Some(conversation_id) = conversation_id {
+        linked_devices_app::sync_delete_for_me_to_own_devices(
+            state,
+            conversation_id,
+            message_id,
+            now_millis(),
+        );
+    }
+    Ok(deleted)
 }
 
 /// Encrypt an envelope for the peer(s) of a conversation and hand
@@ -12131,7 +12179,6 @@ async fn flush_queued_messages_forced(
             force_conversation.is_some_and(|id| id.to_string() == record.conversation_id);
         if !forced_early
             && now_millis().saturating_sub(record.sent_millis) > ONLINE_RETRY_WINDOW_MILLIS
-            && !Uuid::parse_str(&record.id).is_ok_and(|id| dht_mailbox_app::is_published(state, id))
         {
             // Online retry window spent and no DHT mailbox
             // deposit is live: fail honestly. A published
@@ -12164,7 +12211,6 @@ async fn flush_queued_messages_forced(
             // No live address: publish to the public DHT
             // mailbox (instant send, seen on next online;
             // keeper keeps copies seeded until ack/expiry).
-            dht_mailbox_app::publish_queued(state, &message, &peer_id).await;
             continue;
         };
         let forced = force_conversation == Some(message.conversation_id);
@@ -12332,7 +12378,6 @@ async fn flush_queued_messages_forced(
             }
             Ok(Err(e)) => {
                 warn!("queued message {} could not be flushed: {e}", message.id);
-                dht_mailbox_app::publish_queued(state, &message, &peer_id).await;
                 // Direct path failed: publish to the public
                 // DHT mailbox (kept seeded by the storage
                 // keeper until ack/expiry) and try the live
@@ -12349,7 +12394,6 @@ async fn flush_queued_messages_forced(
             }
             Err(_) => {
                 warn!("queued message {} flush timed out", message.id);
-                dht_mailbox_app::publish_queued(state, &message, &peer_id).await;
                 for route in delivery_planner_app::planned_fallback_routes(state, &peer_id) {
                     match route {
                         aether_messaging::delivery_planner::RouteKind::Relay => {
@@ -13667,19 +13711,30 @@ async fn handle_ratchet_frame(
             };
             let peer = message.sender_id.clone();
             let conversation_id = message.conversation_id;
+            // A delete-for-me from an own device may have
+            // beaten this message here: the row is removed
+            // again immediately, with no unread bump or
+            // notification. The delivered receipt below
+            // still goes out — the frame did arrive.
+            let deleted_for_me =
+                linked_devices_app::apply_parked_delete_for_me(state, &message.id.to_string());
             // Their message landed: they are not still typing,
             // even if the stopped frame was lost.
             clear_peer_typing(state, conversation_id, &peer);
             ensure_conversation(state, &conversation_id.to_string(), &peer);
-            bump_unread(state, conversation_id);
-            touch_conversation(state, conversation_id);
-            unarchive_on_message(state, conversation_id);
+            if !deleted_for_me {
+                bump_unread(state, conversation_id);
+                touch_conversation(state, conversation_id);
+                unarchive_on_message(state, conversation_id);
+            }
             // A real message arrived: show the notification
             // unless the user is looking at this conversation
             // (or has notifications / this conversation muted,
             // or the sender blocked). The body never carries
             // message content — only "New message".
-            crate::push::notify_for_incoming_message(state, conversation_id, &peer, None);
+            if !deleted_for_me {
+                crate::push::notify_for_incoming_message(state, conversation_id, &peer, None);
+            }
             // Signal receipt semantics: arrival is *delivered*,
             // always receipted (the delivered tick is not gated
             // by the read-receipts toggle). It is only *read*
@@ -13688,7 +13743,8 @@ async fn handle_ratchet_frame(
             // receipt waits until the chat is opened / marked
             // read (`clear_unread`), never leaking that a
             // message was read before it was.
-            let read_on_arrival = read_receipts_app::enabled(state)
+            let read_on_arrival = !deleted_for_me
+                && read_receipts_app::enabled(state)
                 && crate::android::app_in_foreground()
                 && state
                     .current_conversation
@@ -15323,14 +15379,15 @@ async fn poll_call_and_mdns(state: &Arc<AppState>, node: &Node) -> (bool, bool) 
     // Battery policy first: it sets this tick's cadences.
     let schedule = refresh_battery_node_schedule(state, node);
     rendezvous_app::tick(state, node, schedule.announce_interval).await;
-    // Story DHT mailbox: publish queued story deposits and
-    // poll contacts' story manifest slots (throttled inside;
-    // no-op with DHT discovery off).
-    story_dht_app::poll(state).await;
     // DHT mailbox: retire acked/expired, storage keeper
     // tick (verify + instant re-seed, encrypted persist),
     // fetch incoming (throttled inside).
-    dht_mailbox_app::poll(state).await;
+    // Story DHT mailbox: publish queued story deposits and
+    // poll contacts' story manifest slots (throttled inside;
+    // no-op with DHT discovery off).
+    // DHT mailbox: retire acked/expired, storage keeper
+    // tick (verify + instant re-seed, encrypted persist),
+    // fetch incoming (throttled inside).
     // Story DHT mailbox: publish queued story deposits and
     // poll contacts' story manifest slots (throttled inside;
     // no-op with DHT discovery off).
@@ -16192,6 +16249,7 @@ fn wire_send_message(app: &AppWindow, state: &Arc<AppState>) {
                         refresh_chats(app, &state_for_done);
                         refresh_messages(app, &state_for_done);
                         app.set_message_input(SharedString::from(""));
+                        app.set_composer_sendable(false);
                         app.set_editing_message(false);
                         // The text went out, so the draft for this
                         // chat is gone too.
@@ -16283,6 +16341,7 @@ fn wire_chat(app: &AppWindow, state: &Arc<AppState>) {
                     .ok()
                     .flatten()
                     .unwrap_or_default();
+                app.set_composer_sendable(!draft.trim().is_empty());
                 app.set_message_input(SharedString::from(draft));
             }
         }
@@ -16614,9 +16673,10 @@ fn start_qr_scan(weak: &Weak<AppWindow>, state: &Arc<AppState>) {
             })
             .unwrap_or(false);
         if !granted {
+            crate::android::request_camera_permission();
             set_qr_scan_status(
                 weak,
-                "Camera permission is off — allow Camera for aether in Android Settings, then tap Scan QR again.",
+                "Camera permission is off — allow Camera in the system prompt (or Android Settings), then tap Scan QR again.",
             );
             return;
         }
@@ -18269,6 +18329,7 @@ fn wire_telegram_message_edit(app: &AppWindow, state: &Arc<AppState>) {
         }
         if let Some(app) = weak.upgrade() {
             app.set_editing_message(true);
+            app.set_composer_sendable(!record.body.trim().is_empty());
             app.set_message_input(SharedString::from(record.body));
         }
     });
@@ -18319,6 +18380,31 @@ fn wire_telegram_message_delete(app: &AppWindow, state: &Arc<AppState>) {
                 clear_error(&weak);
                 if let Some(app) = weak.upgrade() {
                     refresh_messages(&app, &state_clone);
+                    refresh_chat_list_only(&app, &state_clone);
+                }
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
+
+    // -- message delete-for-me (any sender, own devices sync) --
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_delete_message_for_me(move |id| {
+        if Uuid::parse_str(id.as_str()).is_err() {
+            show_error(&weak, "invalid message id for delete");
+            return;
+        }
+        match delete_message_for_me(
+            &state_clone,
+            open_conversation_id(&state_clone),
+            id.as_str(),
+        ) {
+            Ok(_) => {
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    refresh_messages(&app, &state_clone);
+                    refresh_chat_list_only(&app, &state_clone);
                 }
             }
             Err(e) => show_error(&weak, &e.to_string()),
@@ -18588,6 +18674,7 @@ fn wire_telegram_schedule(app: &AppWindow, state: &Arc<AppState>) {
                 }
                 if let Some(app) = weak.upgrade() {
                     app.set_message_input(SharedString::from(""));
+                    app.set_composer_sendable(false);
                     app.set_reply_context(SharedString::from(localise_ui("")));
                     app.set_scheduled_edit_id(SharedString::from(""));
                     app.set_show_schedule_panel(false);
@@ -18621,6 +18708,7 @@ fn wire_telegram_schedule(app: &AppWindow, state: &Arc<AppState>) {
             Ok(Some(record)) => {
                 clear_error(&weak);
                 if let Some(app) = weak.upgrade() {
+                    app.set_composer_sendable(!record.body.trim().is_empty());
                     app.set_message_input(SharedString::from(record.body));
                     app.set_scheduled_edit_id(SharedString::from(record.id));
                     app.set_show_schedule_panel(true);
@@ -20098,6 +20186,8 @@ pub fn toggle_voice_record(weak: &Weak<AppWindow>, state: &Arc<AppState>) {
         show_error(weak, "select a chat first, then record a voice note");
         return;
     };
+    #[cfg(target_os = "android")]
+    crate::android::request_mic_permission();
     let device = match AudioDevice::new() {
         Ok(device) => device,
         Err(e) => {
@@ -23937,7 +24027,7 @@ fn wire_backup(app: &AppWindow, state: &Arc<AppState>) {
         };
         let passphrase = app.get_backup_passphrase().to_string();
         if passphrase.chars().count() < BACKUP_PASSPHRASE_MIN {
-            show_error(&weak, "backup passphrase must be at least 8 characters");
+            show_error(&weak, "backup passphrase must be at least 12 characters");
             return;
         }
         if passphrase != app.get_backup_confirm_passphrase().as_str() {
@@ -28790,6 +28880,138 @@ mod tests {
                 .iter()
                 .all(|c| c.id != conversation_id.to_string())
         );
+    }
+
+    #[test]
+    fn delete_for_me_local_sync_and_parked_arrival() {
+        use aether_messaging::linked_devices::{
+            DeviceRecord, LinkedDeviceBook, LinkedDeviceFrame, SignedDeviceList,
+        };
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        let conversation_id = Uuid::now_v7();
+        let put = |id: Uuid, sender: &str, kind: &str| {
+            state
+                .store
+                .put_message(&MessageRecord {
+                    id: id.to_string(),
+                    conversation_id: conversation_id.to_string(),
+                    sender_id: sender.to_string(),
+                    kind: kind.to_string(),
+                    body: "hello".to_string(),
+                    reply_to: None,
+                    media_id: None,
+                    sent_millis: 1000,
+                    status: "sent".to_string(),
+                    edited_millis: None,
+                    forwarded_from: None,
+                    expires_at_millis: None,
+                })
+                .unwrap();
+        };
+        // Anyone's message, tombstones included; idempotent.
+        let theirs = Uuid::now_v7();
+        put(theirs, "peer-a", "text");
+        assert!(delete_message_for_me(&state, Some(conversation_id), &theirs.to_string()).unwrap());
+        assert!(
+            state
+                .store
+                .get_message(&theirs.to_string())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !delete_message_for_me(&state, Some(conversation_id), &theirs.to_string()).unwrap()
+        );
+        let tombstone = Uuid::now_v7();
+        put(tombstone, "local-peer", "deleted");
+        assert!(
+            delete_message_for_me(&state, Some(conversation_id), &tombstone.to_string()).unwrap()
+        );
+        assert!(delete_message_for_me(&state, None, "not-a-uuid").is_err());
+
+        // Own-device sync applies; a peer forging the same
+        // frame is dropped and the row stays.
+        let identity = state.identity.identity().unwrap();
+        let device = |id: &str, primary: bool| DeviceRecord {
+            device_id: id.to_string(),
+            name: id.to_string(),
+            platform: "android".to_string(),
+            linked_at_millis: 0,
+            last_active_millis: 0,
+            primary,
+        };
+        let book = LinkedDeviceBook {
+            list: SignedDeviceList::sign(
+                &identity,
+                2,
+                vec![device("local-peer", true), device("tablet", false)],
+            ),
+            pending: None,
+        };
+        state.store.put_app_state("linked_devices", &book).unwrap();
+        let weak = slint::Weak::<AppWindow>::default();
+        let synced = Uuid::now_v7();
+        put(synced, "peer-a", "text");
+        let frame = LinkedDeviceFrame::SyncDeleteForMe {
+            conversation_id: conversation_id.to_string(),
+            message_id: synced.to_string(),
+            deleted_millis: 2000,
+        }
+        .to_custom_frame()
+        .unwrap();
+        assert!(linked_devices_app::handle_frame(
+            &state, &weak, "peer-a", &frame
+        ));
+        assert!(
+            state
+                .store
+                .get_message(&synced.to_string())
+                .unwrap()
+                .is_some(),
+            "peer forgery must not delete"
+        );
+        assert!(linked_devices_app::handle_frame(
+            &state, &weak, "tablet", &frame
+        ));
+        assert!(
+            state
+                .store
+                .get_message(&synced.to_string())
+                .unwrap()
+                .is_none(),
+            "own-device sync deletes"
+        );
+
+        // Sync beating the message here parks; arrival then
+        // removes it instead of resurrecting it.
+        let late = Uuid::now_v7();
+        let frame = LinkedDeviceFrame::SyncDeleteForMe {
+            conversation_id: conversation_id.to_string(),
+            message_id: late.to_string(),
+            deleted_millis: 3000,
+        }
+        .to_custom_frame()
+        .unwrap();
+        assert!(linked_devices_app::handle_frame(
+            &state, &weak, "tablet", &frame
+        ));
+        put(late, "peer-a", "text");
+        assert!(linked_devices_app::apply_parked_delete_for_me(
+            &state,
+            &late.to_string()
+        ));
+        assert!(
+            state
+                .store
+                .get_message(&late.to_string())
+                .unwrap()
+                .is_none()
+        );
+        assert!(!linked_devices_app::apply_parked_delete_for_me(
+            &state,
+            &late.to_string()
+        ));
     }
 
     #[test]

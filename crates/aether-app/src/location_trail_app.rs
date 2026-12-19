@@ -12,7 +12,10 @@
 //! so an arrival alert around your home does not disclose
 //! your home.
 //! Sender-side precision snapping happens in the share handler
-//! before encryption.
+//! before encryption. GPX export is the one explicit way a
+//! trail becomes a plaintext file: private defaults (area
+//! snap, no times, trimmed ends), a generic file name, and
+//! no identifiers/geofences/accuracy in the file.
 //!
 //! This module owns the EN/BN text, the arrival-alert panel
 //! wiring, the alert notification, and the periodic GPS update
@@ -25,8 +28,9 @@ use std::time::Duration;
 
 use aether_messaging::location::{LiveLocationShare, LocationSource};
 use aether_messaging::location_trail::{
-    Geofence, GeofenceAlert, GeofenceSide, GeofenceTrigger, LocationTrail, TrailMapProjection,
-    TrailPoint, compass_label, trail_map_projection,
+    Geofence, GeofenceAlert, GeofenceSide, GeofenceTrigger, GpxExportError, GpxExportOptions,
+    LocationTrail, SharePrecision, TrailMapProjection, TrailPoint, compass_label,
+    trail_map_projection, write_gpx,
 };
 use serde::{Deserialize, Serialize};
 use slint::{
@@ -439,13 +443,6 @@ fn save_trail_book(state: &AppState, book: &TrailBook) -> bool {
             false
         }
     }
-}
-
-/// Whether the user opted in to encrypted trail
-/// persistence. Default off; read fresh so a toggle takes
-/// effect on the very next point.
-pub(crate) fn trail_persistence_enabled(state: &AppState) -> bool {
-    load_trail_book(state).enabled
 }
 
 /// Snapshot a share's current trail into the encrypted
@@ -1085,6 +1082,272 @@ pub(crate) fn refresh_geofence_items(app: &AppWindow, state: &AppState) {
     app.set_geofence_items(ModelRc::new(VecModel::from(items)));
 }
 
+/// Parse the GPX panel choices honestly: unknown precision
+/// or trim codes are refused, never silently exact/untrimmed.
+/// Defaults in the panel are the private ones (area, no
+/// times, 250 m trim — see `GpxExportOptions::default`).
+pub(crate) fn parse_gpx_options(
+    precision_code: i32,
+    include_timestamps: bool,
+    trim_m: i32,
+    bn: bool,
+) -> Result<GpxExportOptions, String> {
+    let precision = SharePrecision::from_code(precision_code).ok_or_else(|| {
+        if bn {
+            "GPX নির্ভুলতা বেছে নিন: সঠিক, এলাকা, বা শহর".to_string()
+        } else {
+            "choose GPX precision: exact, area, or city".to_string()
+        }
+    })?;
+    let trim_ends_m = match trim_m {
+        0 => 0.0,
+        250 => 250.0,
+        1_000 => 1_000.0,
+        _ => {
+            return Err(if bn {
+                "GPX প্রান্ত ছাঁটাই বেছে নিন: নেই, ২৫০মি, বা ১কিমি".to_string()
+            } else {
+                "choose GPX end trim: none, 250 m, or 1 km".to_string()
+            });
+        }
+    };
+    Ok(GpxExportOptions {
+        precision,
+        include_timestamps,
+        trim_ends_m,
+    })
+}
+
+/// One-line privacy summary of an export, for the status
+/// line — the user sees exactly what left the encrypted
+/// store, in their language.
+pub(crate) fn gpx_privacy_summary(options: GpxExportOptions, bn: bool) -> String {
+    let precision = match (options.precision, bn) {
+        (SharePrecision::Exact, false) => "exact coordinates",
+        (SharePrecision::Exact, true) => "সঠিক স্থানাঙ্ক",
+        (SharePrecision::Neighbourhood, false) => "area ~500 m",
+        (SharePrecision::Neighbourhood, true) => "এলাকা ~৫০০মি",
+        (SharePrecision::City, false) => "city ~5 km",
+        (SharePrecision::City, true) => "শহর ~৫কিমি",
+    };
+    let times = match (options.include_timestamps, bn) {
+        (true, false) => "with times",
+        (true, true) => "সময়সহ",
+        (false, false) => "no times",
+        (false, true) => "সময় ছাড়া",
+    };
+    let trim = if options.trim_ends_m <= 0.0 {
+        if bn {
+            "প্রান্ত ছাঁটা নেই"
+        } else {
+            "ends kept"
+        }
+        .to_string()
+    } else if bn {
+        format!("প্রান্ত {} ছাঁটা", radius_text(options.trim_ends_m, true))
+    } else {
+        format!("ends trimmed {}", radius_text(options.trim_ends_m, false))
+    };
+    format!("{precision} · {times} · {trim}")
+}
+
+/// Generic GPX file name: no peer, place, conversation, or
+/// date — a shared file must not name whose trail it is.
+const GPX_FILE_NAME: &str = "aether-location-trail.gpx";
+const GPX_MIME: &str = "application/gpx+xml";
+
+/// Delete previous plaintext GPX scratch exports (each in
+/// its own subdir of `trail-exports/`), keeping `keep`.
+/// A shared file must survive until the receiving app reads
+/// it, so the newest scratch is pruned at the *next*
+/// export instead of accumulating plaintext trails forever.
+fn prune_trail_exports(state: &AppState, keep: &std::path::Path) {
+    let dir = state.data_dir.join("trail-exports");
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            if entry.path() != keep {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+}
+
+/// Write one trail to a GPX scratch file on a background
+/// thread, then Save (shared storage) or Share (system
+/// sheet) it. The trail clone and options are captured at
+/// tap time. Refusals (empty/trimmed-away) write no file
+/// and say so; success reports points written/omitted and
+/// the privacy summary. Nothing is sent to the sharer.
+fn export_trail_gpx(
+    state: &Arc<AppState>,
+    weak: &slint::Weak<AppWindow>,
+    trail: LocationTrail,
+    options: GpxExportOptions,
+    share: bool,
+) {
+    let state = state.clone();
+    let weak = weak.clone();
+    std::thread::spawn(move || {
+        let scratch_dir = state
+            .data_dir
+            .join("trail-exports")
+            .join(Uuid::now_v7().to_string());
+        prune_trail_exports(&state, &scratch_dir);
+        let path = scratch_dir.join(GPX_FILE_NAME);
+        let written =
+            (|| -> Result<aether_messaging::location_trail::GpxExportStats, GpxExportError> {
+                std::fs::create_dir_all(&scratch_dir)?;
+                let file = std::fs::File::create(&path)?;
+                let mut writer = std::io::BufWriter::new(file);
+                let stats = write_gpx(&trail, options, &mut writer)?;
+                std::io::Write::flush(&mut writer)?;
+                Ok(stats)
+            })();
+        if written.is_err() {
+            // A refused/failed export leaves no plaintext
+            // scratch behind.
+            let _ = std::fs::remove_dir_all(&scratch_dir);
+        }
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(app) = weak.upgrade() else {
+                return;
+            };
+            let bn = is_bn(&state);
+            let status = match written {
+                Err(GpxExportError::Empty) => {
+                    if bn {
+                        "এখনো কোনো ট্রেইল পয়েন্ট নেই — GPX তৈরি হয়নি।".to_string()
+                    } else {
+                        "No trail points yet — no GPX was created.".to_string()
+                    }
+                }
+                Err(GpxExportError::TrimmedAway) => {
+                    if bn {
+                        "প্রান্ত ছাঁটাইয়ে পুরো ট্রেইল বাদ গেছে — কম ছাঁটাই বেছে নিন। GPX তৈরি হয়নি।".to_string()
+                    } else {
+                        "End trimming removed the whole trail — choose a smaller trim. No GPX was created."
+                            .to_string()
+                    }
+                }
+                Err(error) => {
+                    warn!("GPX export failed: {error}");
+                    if bn {
+                        "GPX তৈরি করা যায়নি।".to_string()
+                    } else {
+                        "The GPX file could not be created.".to_string()
+                    }
+                }
+                Ok(stats) => {
+                    let summary = gpx_privacy_summary(options, bn);
+                    let counts = if bn {
+                        format!(
+                            "{}টি পয়েন্ট, {}টি বাদ",
+                            stats.points_written, stats.points_omitted
+                        )
+                    } else {
+                        format!(
+                            "{} points, {} omitted",
+                            stats.points_written, stats.points_omitted
+                        )
+                    };
+                    if share {
+                        #[cfg(target_os = "android")]
+                        {
+                            match crate::android::share_received_file(
+                                &state.data_dir,
+                                &path,
+                                GPX_MIME,
+                            ) {
+                                Ok(()) => {
+                                    if bn {
+                                        format!(
+                                            "GPX শেয়ারের জন্য তৈরি ({counts} · {summary})। ফাইলটি এনক্রিপ্ট করা নয়।"
+                                        )
+                                    } else {
+                                        format!(
+                                            "GPX ready to share ({counts} · {summary}). The file is not encrypted."
+                                        )
+                                    }
+                                }
+                                Err(e) => {
+                                    warn!("GPX share failed: {e}");
+                                    let _ = std::fs::remove_dir_all(&scratch_dir);
+                                    if bn {
+                                        "GPX শেয়ার করা যায়নি।".to_string()
+                                    } else {
+                                        "Sharing the GPX failed.".to_string()
+                                    }
+                                }
+                            }
+                        }
+                        #[cfg(not(target_os = "android"))]
+                        {
+                            let _ = GPX_MIME;
+                            if bn {
+                                format!(
+                                    "GPX সেভ হয়েছে: {} ({counts} · {summary})। ফাইলটি এনক্রিপ্ট করা নয়।",
+                                    path.display()
+                                )
+                            } else {
+                                format!(
+                                    "GPX saved: {} ({counts} · {summary}). The file is not encrypted.",
+                                    path.display()
+                                )
+                            }
+                        }
+                    } else {
+                        #[cfg(target_os = "android")]
+                        {
+                            match crate::android::export_received_file(&path, GPX_MIME) {
+                                Ok(location) => {
+                                    // Shared-storage copy made;
+                                    // the plaintext scratch goes.
+                                    let _ = std::fs::remove_dir_all(&scratch_dir);
+                                    if bn {
+                                        format!(
+                                            "GPX সেভ হয়েছে: {location} ({counts} · {summary})। ফাইলটি এনক্রিপ্ট করা নয়।"
+                                        )
+                                    } else {
+                                        format!(
+                                            "GPX saved: {location} ({counts} · {summary}). The file is not encrypted."
+                                        )
+                                    }
+                                }
+                                Err(e) => {
+                                    warn!("GPX save failed: {e}");
+                                    let _ = std::fs::remove_dir_all(&scratch_dir);
+                                    if bn {
+                                        "GPX সেভ করা যায়নি।".to_string()
+                                    } else {
+                                        "The GPX file could not be saved.".to_string()
+                                    }
+                                }
+                            }
+                        }
+                        #[cfg(not(target_os = "android"))]
+                        {
+                            let _ = GPX_MIME;
+                            if bn {
+                                format!(
+                                    "GPX সেভ হয়েছে: {} ({counts} · {summary})। ফাইলটি এনক্রিপ্ট করা নয়।",
+                                    path.display()
+                                )
+                            } else {
+                                format!(
+                                    "GPX saved: {} ({counts} · {summary}). The file is not encrypted.",
+                                    path.display()
+                                )
+                            }
+                        }
+                    }
+                }
+            };
+            app.set_location_status(SharedString::from(status.clone()));
+            app.set_status_text(SharedString::from(status));
+        });
+    });
+}
+
 /// Wire the arrival-alert panel callbacks: add a fence centred
 /// on the coordinates in the location fields (the user's own
 /// place, typed or GPS-filled) to every incoming share in the
@@ -1374,6 +1637,72 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
             save_trail_book(&state_clone, &book);
         }
         crate::refresh_messages(&app, &state_clone);
+    });
+
+    // Explicit GPX export of a live or saved trail, under
+    // the panel's privacy choices. The trail must belong
+    // to the open chat; identifiers/geofences never enter
+    // the file (core `write_gpx`), and nothing is sent to
+    // the sharer.
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_export_trail_gpx(move |share_id, saved, share| {
+        let Some(app) = weak.upgrade() else {
+            return;
+        };
+        let bn = is_bn(&state_clone);
+        let options = match parse_gpx_options(
+            app.get_gpx_precision(),
+            app.get_gpx_include_timestamps(),
+            app.get_gpx_trim_m(),
+            bn,
+        ) {
+            Ok(options) => options,
+            Err(message) => {
+                app.set_location_status(SharedString::from(message));
+                return;
+            }
+        };
+        let Ok(share_id) = share_id.trim().parse::<Uuid>() else {
+            return;
+        };
+        let Some(conversation_id) = open_conversation_id(&state_clone) else {
+            return;
+        };
+        let trail = if saved {
+            load_trail_book(&state_clone)
+                .trails
+                .iter()
+                .find(|trail| {
+                    trail.share_id == share_id && trail.conversation_id == conversation_id
+                })
+                .and_then(SavedTrail::to_trail)
+        } else {
+            state_clone
+                .location_tracker
+                .lock()
+                .ok()
+                .and_then(|tracker| {
+                    let belongs = tracker
+                        .get(share_id)
+                        .is_some_and(|share| share.conversation_id == conversation_id);
+                    if belongs {
+                        tracker.trail(share_id).cloned()
+                    } else {
+                        None
+                    }
+                })
+        };
+        match trail {
+            Some(trail) => export_trail_gpx(&state_clone, &weak, trail, options, share),
+            None => {
+                app.set_location_status(SharedString::from(if bn {
+                    "এই ট্রেইলটি আর নেই — GPX তৈরি হয়নি।"
+                } else {
+                    "That trail is no longer here — no GPX was created."
+                }));
+            }
+        }
     });
 }
 
@@ -1699,5 +2028,23 @@ mod tests {
         assert!(book.upsert(saved(vec![point(23.8103, 0)])));
         assert_eq!(book.disable_and_clear(), 1);
         assert!(!book.enabled && book.trails.is_empty());
+    }
+    #[test]
+    fn gpx_options_default_private_and_refuse_unknown_codes() {
+        // Panel defaults: area, no times, 250 m trim.
+        let options = parse_gpx_options(1, false, 250, false).unwrap();
+        assert_eq!(options, GpxExportOptions::default());
+        assert!(gpx_privacy_summary(options, false).contains("area ~500 m"));
+        assert!(gpx_privacy_summary(options, false).contains("no times"));
+        assert!(gpx_privacy_summary(options, true).contains("সময় ছাড়া"));
+        // Exact + times + keep ends only when chosen.
+        let exact = parse_gpx_options(0, true, 0, false).unwrap();
+        assert_eq!(exact.precision, SharePrecision::Exact);
+        assert!(exact.include_timestamps);
+        assert_eq!(exact.trim_ends_m, 0.0);
+        // Unknown codes never fall back to exact/untrimmed.
+        assert!(parse_gpx_options(9, false, 250, false).is_err());
+        assert!(parse_gpx_options(1, false, 500, true).is_err());
+        assert_eq!(GPX_FILE_NAME, "aether-location-trail.gpx");
     }
 }
