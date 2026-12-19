@@ -11,11 +11,14 @@
 //!   viewBox), strokes and text labels, for lossless
 //!   scaling / editing elsewhere.
 //!
+//! Both formats paint in the board's unified z-order
+//! (back to front), exactly as on screen.
+//!
 //! Honest limit: the PNG rasteriser has no font engine
 //! (no bundled font in the APK), so text labels appear in
 //! the SVG export and on the board, but not in the PNG.
 //! The audit doc states this; nothing is silently faked.
-//! Inserted images are the backdrop layer in both
+//! Inserted images paint at their z-order layer in both
 //! formats (SVG embeds the verified bytes as a data URI,
 //! PNG composites the decoded first frame); an image
 //! whose pieces have not all arrived is omitted, and
@@ -33,7 +36,7 @@
 use std::fmt::Write as _;
 
 use aether_messaging::whiteboard::{
-    CANVAS_COORD_MAX, CanvasBoard, CanvasImage, canvas_base64_encode,
+    CANVAS_COORD_MAX, CanvasBoard, CanvasImage, CanvasItemKind, canvas_base64_encode,
 };
 
 /// Side of the exported PNG, pixels. The board is square in
@@ -71,91 +74,107 @@ pub fn render_svg(board: &CanvasBoard) -> String {
         out,
         "<rect width=\"{max}\" height=\"{max}\" fill=\"#ffffff\"/>"
     );
-    for image in board.ordered_images() {
-        let Some(bytes) = export_image_bytes(image) else {
-            continue;
-        };
-        let (x0, x1) = (
-            image.start[0].min(image.end[0]),
-            image.start[0].max(image.end[0]),
-        );
-        let (y0, y1) = (
-            image.start[1].min(image.end[1]),
-            image.start[1].max(image.end[1]),
-        );
-        let _ = writeln!(
-            out,
-            "<image x=\"{x0}\" y=\"{y0}\" width=\"{}\" height=\"{}\" \
-             preserveAspectRatio=\"none\" href=\"data:{};base64,{}\"/>",
-            x1 - x0,
-            y1 - y0,
-            image.format.mime(),
-            canvas_base64_encode(&bytes)
-        );
-    }
-    for stroke in board.ordered_strokes() {
-        let commands = stroke.path_commands();
-        if commands.is_empty() {
-            continue;
-        }
-        let _ = writeln!(
-            out,
-            "<path d=\"{commands}\" fill=\"none\" stroke=\"#{:06x}\" \
-             stroke-width=\"{}\" stroke-linecap=\"round\" \
-             stroke-linejoin=\"round\"/>",
-            stroke.color & 0xFF_FFFF,
-            stroke.width
-        );
-    }
-    for shape in board.ordered_shapes() {
-        let commands = shape.path_commands();
-        if commands.is_empty() {
-            continue;
-        }
-        let fill = if shape.filled && shape.kind.is_closed() {
-            format!("#{:06x}", shape.color & 0xFF_FFFF)
-        } else {
-            "none".to_string()
-        };
-        let _ = writeln!(
-            out,
-            "<path d=\"{commands}\" fill=\"{fill}\" stroke=\"#{:06x}\" \
-             stroke-width=\"{}\" stroke-linecap=\"round\" \
-             stroke-linejoin=\"round\"/>",
-            shape.color & 0xFF_FFFF,
-            shape.width
-        );
-    }
-    for text in board.ordered_texts() {
-        let content = text.text();
-        if content.trim().is_empty() {
-            continue;
-        }
-        // Multi-line labels: one tspan per line, baseline
-        // offset by the font size so the top-left matches
-        // the on-screen label position.
-        let _ = write!(
-            out,
-            "<text x=\"{}\" y=\"{}\" font-size=\"{}\" fill=\"#{:06x}\">",
-            text.position[0],
-            text.position[1].saturating_add(i32::try_from(text.size).unwrap_or(0)),
-            text.size,
-            text.color & 0xFF_FFFF
-        );
-        for (index, line) in content.lines().enumerate() {
-            if index == 0 {
-                let _ = write!(out, "{}", escape_xml(line));
-            } else {
-                let _ = write!(
+    for item in board.ordered_items() {
+        match item.kind {
+            CanvasItemKind::Image => 'item: {
+                let Some(image) = board.images.get(&item.id) else {
+                    break 'item;
+                };
+                let Some(bytes) = export_image_bytes(image) else {
+                    break 'item;
+                };
+                let (x0, x1) = (
+                    image.start[0].min(image.end[0]),
+                    image.start[0].max(image.end[0]),
+                );
+                let (y0, y1) = (
+                    image.start[1].min(image.end[1]),
+                    image.start[1].max(image.end[1]),
+                );
+                let _ = writeln!(
                     out,
-                    "<tspan x=\"{}\" dy=\"{}\">{}</tspan>",
-                    text.position[0],
-                    text.size,
-                    escape_xml(line)
+                    "<image x=\"{x0}\" y=\"{y0}\" width=\"{}\" height=\"{}\" \
+                 preserveAspectRatio=\"none\" href=\"data:{};base64,{}\"/>",
+                    x1 - x0,
+                    y1 - y0,
+                    image.format.mime(),
+                    canvas_base64_encode(&bytes)
                 );
             }
+            CanvasItemKind::Stroke => 'item: {
+                let Some(stroke) = board.strokes.get(&item.id) else {
+                    break 'item;
+                };
+                let commands = stroke.path_commands();
+                if commands.is_empty() {
+                    break 'item;
+                }
+                let _ = writeln!(
+                    out,
+                    "<path d=\"{commands}\" fill=\"none\" stroke=\"#{:06x}\" \
+                 stroke-width=\"{}\" stroke-linecap=\"round\" \
+                 stroke-linejoin=\"round\"/>",
+                    stroke.color & 0xFF_FFFF,
+                    stroke.width
+                );
+            }
+            CanvasItemKind::Shape => 'item: {
+                let Some(shape) = board.shapes.get(&item.id) else {
+                    break 'item;
+                };
+                let commands = shape.path_commands();
+                if commands.is_empty() {
+                    break 'item;
+                }
+                let fill = if shape.filled && shape.kind.is_closed() {
+                    format!("#{:06x}", shape.color & 0xFF_FFFF)
+                } else {
+                    "none".to_string()
+                };
+                let _ = writeln!(
+                    out,
+                    "<path d=\"{commands}\" fill=\"{fill}\" stroke=\"#{:06x}\" \
+                 stroke-width=\"{}\" stroke-linecap=\"round\" \
+                 stroke-linejoin=\"round\"/>",
+                    shape.color & 0xFF_FFFF,
+                    shape.width
+                );
+            }
+            CanvasItemKind::Text => 'item: {
+                let Some(text) = board.texts.get(&item.id) else {
+                    break 'item;
+                };
+                let content = text.text();
+                if content.trim().is_empty() {
+                    break 'item;
+                }
+                // Multi-line labels: one tspan per line, baseline
+                // offset by the font size so the top-left matches
+                // the on-screen label position.
+                let _ = write!(
+                    out,
+                    "<text x=\"{}\" y=\"{}\" font-size=\"{}\" fill=\"#{:06x}\">",
+                    text.position[0],
+                    text.position[1].saturating_add(i32::try_from(text.size).unwrap_or(0)),
+                    text.size,
+                    text.color & 0xFF_FFFF
+                );
+                for (index, line) in content.lines().enumerate() {
+                    if index == 0 {
+                        let _ = write!(out, "{}", escape_xml(line));
+                    } else {
+                        let _ = write!(
+                            out,
+                            "<tspan x=\"{}\" dy=\"{}\">{}</tspan>",
+                            text.position[0],
+                            text.size,
+                            escape_xml(line)
+                        );
+                    }
+                }
+                out.push_str("</text>\n");
+            }
         }
-        out.push_str("</text>\n");
     }
     out.push_str("</svg>\n");
     out
@@ -207,61 +226,77 @@ pub fn render_png(board: &CanvasBoard, dimension: u32) -> Option<Vec<u8>> {
     // Paper background is white in every channel.
     let mut rgb = vec![255u8; side.checked_mul(side)?.checked_mul(3)?];
     let scale = f64::from(dimension) / f64::from(CANVAS_COORD_MAX);
-    // Backdrop images first, drawing over them.
-    for image in board.ordered_images() {
-        composite_image(&mut rgb, side, scale, image);
-    }
-    for stroke in board.ordered_strokes() {
-        let color = [
-            u8::try_from((stroke.color >> 16) & 0xFF).unwrap_or(0),
-            u8::try_from((stroke.color >> 8) & 0xFF).unwrap_or(0),
-            u8::try_from(stroke.color & 0xFF).unwrap_or(0),
-        ];
-        // Width is normalised units; radius in export pixels,
-        // never below half a pixel so hairlines still show.
-        let radius = (f64::from(stroke.width) * scale / 2.0).max(0.5);
-        let points = stroke.points();
-        if points.len() == 1 {
-            stamp(&mut rgb, side, to_px(points[0], scale), radius, color);
-        }
-        for pair in points.windows(2) {
-            let from = to_px(pair[0], scale);
-            let to = to_px(pair[1], scale);
-            let length = (to.0 - from.0).hypot(to.1 - from.1);
-            #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let steps = ((length / (radius / 2.0).max(0.5)).ceil() as usize).max(1);
-            for step in 0..=steps {
-                #[expect(clippy::cast_precision_loss)]
-                let t = step as f64 / steps as f64;
-                let centre = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
-                stamp(&mut rgb, side, centre, radius, color);
+    // Unified z-order, back to front (texts have no
+    // PNG rendering — see module honesty note).
+    for item in board.ordered_items() {
+        match item.kind {
+            CanvasItemKind::Image => 'item: {
+                let Some(image) = board.images.get(&item.id) else {
+                    break 'item;
+                };
+                composite_image(&mut rgb, side, scale, image);
             }
-        }
-    }
-    for shape in board.ordered_shapes() {
-        let color = [
-            u8::try_from((shape.color >> 16) & 0xFF).unwrap_or(0),
-            u8::try_from((shape.color >> 8) & 0xFF).unwrap_or(0),
-            u8::try_from(shape.color & 0xFF).unwrap_or(0),
-        ];
-        let radius = (f64::from(shape.width) * scale / 2.0).max(0.5);
-        for line in shape.outline_polylines() {
-            if shape.filled && shape.kind.is_closed() {
-                fill_polygon(&mut rgb, side, &line, scale, color);
-            }
-            for pair in line.windows(2) {
-                let from = to_px(pair[0], scale);
-                let to = to_px(pair[1], scale);
-                let length = (to.0 - from.0).hypot(to.1 - from.1);
-                #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let steps = ((length / (radius / 2.0).max(0.5)).ceil() as usize).max(1);
-                for step in 0..=steps {
-                    #[expect(clippy::cast_precision_loss)]
-                    let t = step as f64 / steps as f64;
-                    let centre = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
-                    stamp(&mut rgb, side, centre, radius, color);
+            CanvasItemKind::Stroke => 'item: {
+                let Some(stroke) = board.strokes.get(&item.id) else {
+                    break 'item;
+                };
+                let color = [
+                    u8::try_from((stroke.color >> 16) & 0xFF).unwrap_or(0),
+                    u8::try_from((stroke.color >> 8) & 0xFF).unwrap_or(0),
+                    u8::try_from(stroke.color & 0xFF).unwrap_or(0),
+                ];
+                // Width is normalised units; radius in export pixels,
+                // never below half a pixel so hairlines still show.
+                let radius = (f64::from(stroke.width) * scale / 2.0).max(0.5);
+                let points = stroke.points();
+                if points.len() == 1 {
+                    stamp(&mut rgb, side, to_px(points[0], scale), radius, color);
+                }
+                for pair in points.windows(2) {
+                    let from = to_px(pair[0], scale);
+                    let to = to_px(pair[1], scale);
+                    let length = (to.0 - from.0).hypot(to.1 - from.1);
+                    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let steps = ((length / (radius / 2.0).max(0.5)).ceil() as usize).max(1);
+                    for step in 0..=steps {
+                        #[expect(clippy::cast_precision_loss)]
+                        let t = step as f64 / steps as f64;
+                        let centre = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
+                        stamp(&mut rgb, side, centre, radius, color);
+                    }
                 }
             }
+            CanvasItemKind::Shape => 'item: {
+                let Some(shape) = board.shapes.get(&item.id) else {
+                    break 'item;
+                };
+                let color = [
+                    u8::try_from((shape.color >> 16) & 0xFF).unwrap_or(0),
+                    u8::try_from((shape.color >> 8) & 0xFF).unwrap_or(0),
+                    u8::try_from(shape.color & 0xFF).unwrap_or(0),
+                ];
+                let radius = (f64::from(shape.width) * scale / 2.0).max(0.5);
+                for line in shape.outline_polylines() {
+                    if shape.filled && shape.kind.is_closed() {
+                        fill_polygon(&mut rgb, side, &line, scale, color);
+                    }
+                    for pair in line.windows(2) {
+                        let from = to_px(pair[0], scale);
+                        let to = to_px(pair[1], scale);
+                        let length = (to.0 - from.0).hypot(to.1 - from.1);
+                        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        let steps = ((length / (radius / 2.0).max(0.5)).ceil() as usize).max(1);
+                        for step in 0..=steps {
+                            #[expect(clippy::cast_precision_loss)]
+                            let t = step as f64 / steps as f64;
+                            let centre =
+                                (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
+                            stamp(&mut rgb, side, centre, radius, color);
+                        }
+                    }
+                }
+            }
+            CanvasItemKind::Text => {}
         }
     }
     let mut out = Vec::new();

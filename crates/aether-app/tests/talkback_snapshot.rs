@@ -6,7 +6,9 @@
 //! is device-proof only; see `docs/audit/talkback-bridge.md`.
 
 use aether::AppWindow;
-use aether::talkback_bridge_app::{collect_snapshot, snapshot_json};
+use aether::talkback_bridge_app::{
+    ACTION_EXPAND, ACTION_LONG_PRESS, collect_snapshot, snapshot_json,
+};
 use slint::ComponentHandle;
 
 #[test]
@@ -56,6 +58,24 @@ fn snapshot_contains_labelled_bounded_nodes() {
         assert!(node.l >= 0 && node.t >= 0, "node on window: {node:?}");
         if node.password {
             assert!(node.value.is_empty(), "password value leaked: {node:?}");
+        }
+        // Long-press custom action contract: the bit and its
+        // localised label always travel together, and the
+        // expand bit (the internal dispatch) is never also
+        // offered. Chat/message rows only exist with content,
+        // so presence is asserted by the unit tests and the
+        // device checklist, not here.
+        assert_eq!(
+            node.actions & ACTION_LONG_PRESS != 0,
+            !node.long_press_label.is_empty(),
+            "long-press bit/label mismatch: {node:?}"
+        );
+        if node.actions & ACTION_LONG_PRESS != 0 {
+            assert_eq!(
+                node.actions & ACTION_EXPAND,
+                0,
+                "duplicate expand: {node:?}"
+            );
         }
     }
     // Bottom navigation tabs are activatable stops with labels.

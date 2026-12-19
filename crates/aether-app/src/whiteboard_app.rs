@@ -27,17 +27,18 @@ use uuid::Uuid;
 
 use aether_messaging::envelope::{CustomFrame, Envelope};
 use aether_messaging::whiteboard::{
-    CANVAS_TEXT_SIZE_MAX, CANVAS_TEXT_SIZE_MIN, CanvasBook, CanvasImageFormat, CanvasOp,
-    CanvasOutcome, CanvasPoint, CanvasShapeKind, canvas_shape_geometry_ok, canvas_text_char_ok,
-    clamp_point, image_hit_distance_sq, image_ops, image_transform_op, moved_shape_geometry,
-    resized_shape_geometry, segment_ops, shape_hit_distance_sq, shape_op, shape_path_commands,
-    shape_transform_op, simplify_points, text_ops, text_transform_op,
+    CANVAS_TEXT_SIZE_MAX, CANVAS_TEXT_SIZE_MIN, CanvasBook, CanvasImageFormat, CanvasItemKind,
+    CanvasOp, CanvasOutcome, CanvasPoint, CanvasShapeKind, CanvasZDirection,
+    canvas_shape_geometry_ok, canvas_text_char_ok, clamp_point, image_hit_distance_sq, image_ops,
+    image_transform_op, moved_shape_geometry, resized_shape_geometry, segment_ops,
+    shape_hit_distance_sq, shape_op, shape_path_commands, shape_transform_op, simplify_points,
+    stroke_hit_distance_sq, text_ops, text_transform_op,
 };
 
 use crate::{
-    AppState, AppWindow, CanvasImageItem, CanvasStrokeItem, CanvasTextItem, conversation_members,
-    fan_out_envelope_with_own_devices, is_bn, load_image_bytes, local_file_from_picked, now_millis,
-    open_conversation_id, run_picker_blocking, send_envelope_to_peer,
+    AppState, AppWindow, CanvasItem, conversation_members, fan_out_envelope_with_own_devices,
+    is_bn, load_image_bytes, local_file_from_picked, now_millis, open_conversation_id,
+    run_picker_blocking, send_envelope_to_peer,
 };
 
 /// Encrypted-store key for the canvas book.
@@ -57,6 +58,36 @@ static SELECTED_LABEL: Mutex<Option<Uuid>> = Mutex::new(None);
 static SELECTED_SHAPE: Mutex<Option<Uuid>> = Mutex::new(None);
 /// Image selected with the move tool, if any.
 static SELECTED_IMAGE: Mutex<Option<Uuid>> = Mutex::new(None);
+/// Stroke selected with the move tool, if any. A stroke
+/// has no transform op (its points are the drawing), so
+/// selection exists for the layer buttons: tap your own
+/// stroke, then bring it to front / send it to back over
+/// shapes, labels and images. Mutually exclusive with the
+/// label/shape/image selections.
+static SELECTED_STROKE: Mutex<Option<Uuid>> = Mutex::new(None);
+
+/// Select exactly one item kind (or none), clearing the
+/// other three selections so the layer/resize buttons can
+/// never act on a stale pick.
+fn select_only(
+    label: Option<Uuid>,
+    shape: Option<Uuid>,
+    image: Option<Uuid>,
+    stroke: Option<Uuid>,
+) {
+    if let Ok(mut selected) = SELECTED_LABEL.lock() {
+        *selected = label;
+    }
+    if let Ok(mut selected) = SELECTED_SHAPE.lock() {
+        *selected = shape;
+    }
+    if let Ok(mut selected) = SELECTED_IMAGE.lock() {
+        *selected = image;
+    }
+    if let Ok(mut selected) = SELECTED_STROKE.lock() {
+        *selected = stroke;
+    }
+}
 /// In-progress image move: preview geometry only until
 /// pointer-up fans one transform op out (same rule as a
 /// shape drag).
@@ -147,41 +178,125 @@ fn fan_out_op(state: &AppState, op: &CanvasOp) {
 }
 
 /// Paint the board for `conversation_id` into the overlay.
+/// One unified model in CRDT z-order (back to front):
+/// Slint has no z-index, so declaration order is paint
+/// order and layers need a single list.
 fn paint(app: &AppWindow, state: &AppState, conversation_id: Uuid) {
     let book = load_book(state);
     let bn = is_bn(state);
-    let (items, text_items, image_items, status) = match book.board(conversation_id) {
+    let (items, status) = match book.board(conversation_id) {
         Some(board) => {
-            let strokes = board.ordered_strokes();
-            let texts = board.ordered_texts();
-            let shapes = board.ordered_shapes();
-            let images = board.ordered_images();
-            let authors: std::collections::BTreeSet<&str> = strokes
-                .iter()
-                .map(|stroke| stroke.author.as_str())
-                .chain(texts.iter().map(|text| text.author.as_str()))
-                .chain(shapes.iter().map(|shape| shape.author.as_str()))
-                .chain(images.iter().map(|image| image.author.as_str()))
-                .collect();
-            // Images are the backdrop layer: strokes, shapes
-            // and labels draw over them (annotate the photo).
-            // A partial image is a labelled placeholder with
-            // received progress, never a broken picture.
-            let image_items: Vec<CanvasImageItem> = {
-                let mut cache = IMAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-                cache.retain(|(id, _, _)| {
-                    images
-                        .iter()
-                        .any(|image| image.id == *id && image.is_complete())
-                });
-                images
-                    .iter()
-                    .map(|image| {
-                        let (start, end) =
-                            match IMAGE_MOVE_DRAG.lock().ok().and_then(|guard| *guard) {
-                                Some(drag) if drag.id == image.id => (drag.start, drag.end),
-                                _ => (image.start, image.end),
-                            };
+            let ordered = board.ordered_items();
+            let authors: std::collections::BTreeSet<&str> =
+                ordered.iter().map(|item| item.author.as_str()).collect();
+            let counts = (
+                board.strokes.len(),
+                board.texts.len(),
+                board.shapes.len(),
+                board.images.len(),
+            );
+            let selected_label = SELECTED_LABEL.lock().ok().and_then(|guard| *guard);
+            let selected_shape = SELECTED_SHAPE.lock().ok().and_then(|guard| *guard);
+            let selected_image = SELECTED_IMAGE.lock().ok().and_then(|guard| *guard);
+            let selected_stroke = SELECTED_STROKE.lock().ok().and_then(|guard| *guard);
+            let label_drag = LABEL_DRAG.lock().ok().and_then(|guard| *guard);
+            let shape_drag = SHAPE_MOVE_DRAG.lock().ok().and_then(|guard| *guard);
+            let image_drag = IMAGE_MOVE_DRAG.lock().ok().and_then(|guard| *guard);
+            let colour = |rgb: u32| {
+                slint::Color::from_rgb_u8(
+                    u8::try_from((rgb >> 16) & 0xFF).unwrap_or(0),
+                    u8::try_from((rgb >> 8) & 0xFF).unwrap_or(0),
+                    u8::try_from(rgb & 0xFF).unwrap_or(0),
+                )
+            };
+            let blank = || CanvasItem {
+                kind: 0,
+                commands: SharedString::default(),
+                color: colour(0),
+                width: 0.0,
+                filled: false,
+                selected: false,
+                text: SharedString::default(),
+                x: 0.0,
+                y: 0.0,
+                size: 0.0,
+                image: slint::Image::default(),
+                has_image: false,
+                img_width: 0.0,
+                img_height: 0.0,
+                label: SharedString::default(),
+            };
+            let mut cache = IMAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            cache.retain(|(id, _, _)| {
+                board
+                    .images
+                    .get(id)
+                    .is_some_and(|image| image.is_complete())
+            });
+            let mut items: Vec<CanvasItem> = Vec::with_capacity(ordered.len());
+            for item in &ordered {
+                match item.kind {
+                    CanvasItemKind::Stroke => {
+                        let Some(stroke) = board.strokes.get(&item.id) else {
+                            continue;
+                        };
+                        items.push(CanvasItem {
+                            commands: SharedString::from(stroke.path_commands()),
+                            color: colour(stroke.color),
+                            width: f32::from(u16::try_from(stroke.width).unwrap_or(u16::MAX)),
+                            selected: selected_stroke == Some(stroke.id),
+                            ..blank()
+                        });
+                    }
+                    CanvasItemKind::Shape => {
+                        let Some(shape) = board.shapes.get(&item.id) else {
+                            continue;
+                        };
+                        let (start, end) = match shape_drag {
+                            Some(drag) if drag.id == shape.id => (drag.start, drag.end),
+                            _ => (shape.start, shape.end),
+                        };
+                        items.push(CanvasItem {
+                            commands: SharedString::from(shape_path_commands(
+                                shape.kind, start, end,
+                            )),
+                            color: colour(shape.color),
+                            width: f32::from(u16::try_from(shape.width).unwrap_or(u16::MAX)),
+                            filled: shape.filled && shape.kind.is_closed(),
+                            selected: selected_shape == Some(shape.id),
+                            ..blank()
+                        });
+                    }
+                    CanvasItemKind::Text => {
+                        let Some(text) = board.texts.get(&item.id) else {
+                            continue;
+                        };
+                        let position = match label_drag {
+                            Some(drag) if drag.id == text.id => drag.position,
+                            _ => text.position,
+                        };
+                        items.push(CanvasItem {
+                            kind: 1,
+                            color: colour(text.color),
+                            text: SharedString::from(text.text()),
+                            x: f32::from(u16::try_from(position[0]).unwrap_or(0)),
+                            y: f32::from(u16::try_from(position[1]).unwrap_or(0)),
+                            size: f32::from(u16::try_from(text.size).unwrap_or(u16::MAX)),
+                            selected: selected_label == Some(text.id),
+                            ..blank()
+                        });
+                    }
+                    CanvasItemKind::Image => {
+                        let Some(image) = board.images.get(&item.id) else {
+                            continue;
+                        };
+                        let (start, end) = match image_drag {
+                            Some(drag) if drag.id == image.id => (drag.start, drag.end),
+                            _ => (image.start, image.end),
+                        };
+                        // A partial image is a labelled
+                        // placeholder with received progress,
+                        // never a broken picture.
                         let decoded = if image.is_complete() {
                             match cache
                                 .iter()
@@ -218,17 +333,19 @@ fn paint(app: &AppWindow, state: &AppState, conversation_id: Uuid) {
                         } else {
                             0
                         };
-                        CanvasImageItem {
+                        items.push(CanvasItem {
+                            kind: 2,
                             image: decoded.clone().unwrap_or_default(),
                             has_image: decoded.is_some(),
                             x: f32::from(u16::try_from(start[0].min(end[0])).unwrap_or(0)),
                             y: f32::from(u16::try_from(start[1].min(end[1])).unwrap_or(0)),
-                            width: f32::from(u16::try_from((start[0] - end[0]).abs()).unwrap_or(0)),
-                            height: f32::from(
+                            img_width: f32::from(
+                                u16::try_from((start[0] - end[0]).abs()).unwrap_or(0),
+                            ),
+                            img_height: f32::from(
                                 u16::try_from((start[1] - end[1]).abs()).unwrap_or(0),
                             ),
-                            selected: SELECTED_IMAGE.lock().ok().and_then(|guard| *guard)
-                                == Some(image.id),
+                            selected: selected_image == Some(image.id),
                             label: SharedString::from(if decoded.is_some() {
                                 String::new()
                             } else if image.is_complete() {
@@ -242,105 +359,34 @@ fn paint(app: &AppWindow, state: &AppState, conversation_id: Uuid) {
                             } else {
                                 format!("Receiving image… {percent}%")
                             }),
-                        }
-                    })
-                    .collect()
-            };
-            // Strokes and shapes share the Path item (shape
-            // outline is path commands too); `filled` paints
-            // a closed shape's area. Render order interleaves
-            // by placement time across both.
-            let mut timed: Vec<(u64, CanvasStrokeItem)> = strokes
-                .iter()
-                .map(|stroke| {
-                    (
-                        stroke.started_millis,
-                        CanvasStrokeItem {
-                            commands: SharedString::from(stroke.path_commands()),
-                            color: slint::Color::from_rgb_u8(
-                                u8::try_from((stroke.color >> 16) & 0xFF).unwrap_or(0),
-                                u8::try_from((stroke.color >> 8) & 0xFF).unwrap_or(0),
-                                u8::try_from(stroke.color & 0xFF).unwrap_or(0),
-                            ),
-                            width: f32::from(u16::try_from(stroke.width).unwrap_or(u16::MAX)),
-                            filled: false,
-                            selected: false,
-                        },
-                    )
-                })
-                .chain(shapes.iter().map(|shape| {
-                    let (start, end) = match SHAPE_MOVE_DRAG.lock().ok().and_then(|guard| *guard) {
-                        Some(drag) if drag.id == shape.id => (drag.start, drag.end),
-                        _ => (shape.start, shape.end),
-                    };
-                    (
-                        shape.started_millis,
-                        CanvasStrokeItem {
-                            commands: SharedString::from(shape_path_commands(
-                                shape.kind, start, end,
-                            )),
-                            color: slint::Color::from_rgb_u8(
-                                u8::try_from((shape.color >> 16) & 0xFF).unwrap_or(0),
-                                u8::try_from((shape.color >> 8) & 0xFF).unwrap_or(0),
-                                u8::try_from(shape.color & 0xFF).unwrap_or(0),
-                            ),
-                            width: f32::from(u16::try_from(shape.width).unwrap_or(u16::MAX)),
-                            filled: shape.filled && shape.kind.is_closed(),
-                            selected: SELECTED_SHAPE.lock().ok().and_then(|guard| *guard)
-                                == Some(shape.id),
-                        },
-                    )
-                }))
-                .collect();
-            timed.sort_by_key(|(started, _)| *started);
-            let items: Vec<CanvasStrokeItem> = timed.into_iter().map(|(_, item)| item).collect();
-            let selected = SELECTED_LABEL.lock().ok().and_then(|guard| *guard);
-            let drag = LABEL_DRAG.lock().ok().and_then(|guard| *guard);
-            let text_items: Vec<CanvasTextItem> = texts
-                .iter()
-                .map(|text| {
-                    let position = match drag {
-                        Some(drag) if drag.id == text.id => drag.position,
-                        _ => text.position,
-                    };
-                    CanvasTextItem {
-                        text: SharedString::from(text.text()),
-                        color: slint::Color::from_rgb_u8(
-                            u8::try_from((text.color >> 16) & 0xFF).unwrap_or(0),
-                            u8::try_from((text.color >> 8) & 0xFF).unwrap_or(0),
-                            u8::try_from(text.color & 0xFF).unwrap_or(0),
-                        ),
-                        x: f32::from(u16::try_from(position[0]).unwrap_or(0)),
-                        y: f32::from(u16::try_from(position[1]).unwrap_or(0)),
-                        size: f32::from(u16::try_from(text.size).unwrap_or(u16::MAX)),
-                        selected: selected == Some(text.id),
+                            ..blank()
+                        });
                     }
-                })
-                .collect();
+                }
+            }
+            drop(cache);
             let status = if bn {
                 format!(
                     "{}টি স্ট্রোক · {}টি লেখা · {}টি আকৃতি · {}টি ছবি · {} জন এঁকেছেন",
-                    strokes.len(),
-                    texts.len(),
-                    shapes.len(),
-                    images.len(),
+                    counts.0,
+                    counts.1,
+                    counts.2,
+                    counts.3,
                     authors.len()
                 )
             } else {
                 format!(
                     "{} strokes · {} texts · {} shapes · {} images · {} people drew",
-                    strokes.len(),
-                    texts.len(),
-                    shapes.len(),
-                    images.len(),
+                    counts.0,
+                    counts.1,
+                    counts.2,
+                    counts.3,
                     authors.len()
                 )
             };
-            (items, text_items, image_items, status)
+            (items, status)
         }
         None => (
-            Vec::new(),
-            Vec::new(),
             Vec::new(),
             if bn {
                 "এখনো কিছু আঁকা হয়নি — আঁকা শুরু করুন".to_string()
@@ -349,9 +395,7 @@ fn paint(app: &AppWindow, state: &AppState, conversation_id: Uuid) {
             },
         ),
     };
-    app.set_canvas_strokes(ModelRc::new(VecModel::from(items)));
-    app.set_canvas_texts(ModelRc::new(VecModel::from(text_items)));
-    app.set_canvas_images(ModelRc::new(VecModel::from(image_items)));
+    app.set_canvas_items(ModelRc::new(VecModel::from(items)));
     app.set_canvas_status(SharedString::from(status));
     app.set_canvas_preview(SharedString::default());
 }
@@ -410,6 +454,7 @@ pub(crate) fn handle_frame(
                 | CanvasOutcome::ShapeTransformed
                 | CanvasOutcome::ImageApplied
                 | CanvasOutcome::ImageTransformed
+                | CanvasOutcome::ZOrdered
                 | CanvasOutcome::Erased
                 | CanvasOutcome::Cleared
                 | CanvasOutcome::SnapshotMerged
@@ -473,17 +518,9 @@ fn open_board(app: &AppWindow, state: &Arc<AppState>) {
     if let Ok(mut current) = CURRENT_STROKE.lock() {
         current.clear();
     }
-    if let Ok(mut selected) = SELECTED_LABEL.lock() {
-        *selected = None;
-    }
-    if let Ok(mut selected) = SELECTED_SHAPE.lock() {
-        *selected = None;
-    }
+    select_only(None, None, None, None);
     if let Ok(mut drag) = SHAPE_MOVE_DRAG.lock() {
         *drag = None;
-    }
-    if let Ok(mut selected) = SELECTED_IMAGE.lock() {
-        *selected = None;
     }
     if let Ok(mut drag) = IMAGE_MOVE_DRAG.lock() {
         *drag = None;
@@ -605,12 +642,7 @@ fn place_text(
         .board(conversation_id)
         .map_or(0, |board| board.epoch);
     let text_id = Uuid::new_v4();
-    if let Ok(mut selected) = SELECTED_LABEL.lock() {
-        *selected = Some(text_id);
-    }
-    if let Ok(mut selected) = SELECTED_SHAPE.lock() {
-        *selected = None;
-    }
+    select_only(Some(text_id), None, None, None);
     let ops = text_ops(
         conversation_id,
         text_id,
@@ -772,13 +804,108 @@ fn send_image_transform(
     paint(app, state, conversation_id);
 }
 
+/// Layer buttons (0 front, 1 back, 2 forward,
+/// 3 backward) act on the selected own
+/// stroke/label/shape/image.
+/// One z-order op fans out; members converge on the same
+/// paint order. Already at the edge / nothing selected
+/// says so instead of sending a no-op frame.
+fn z_order(app: &AppWindow, state: &Arc<AppState>, direction: i32) {
+    let Some(conversation_id) = open_conversation_id(state) else {
+        return;
+    };
+    let bn = is_bn(state);
+    let selected = SELECTED_LABEL
+        .lock()
+        .ok()
+        .and_then(|guard| *guard)
+        .or_else(|| SELECTED_SHAPE.lock().ok().and_then(|guard| *guard))
+        .or_else(|| SELECTED_IMAGE.lock().ok().and_then(|guard| *guard))
+        .or_else(|| SELECTED_STROKE.lock().ok().and_then(|guard| *guard));
+    let Some(item_id) = selected else {
+        app.set_canvas_status(SharedString::from(if bn {
+            "আগে নিজের স্ট্রোক, লেখা, আকৃতি বা ছবি বেছে নিন।"
+        } else {
+            "Select your own stroke, label, shape or image first."
+        }));
+        return;
+    };
+    // The selected item may have been erased/cleared
+    // (locally or by a member) since it was picked: drop
+    // the stale selection instead of reporting a layer
+    // edge that does not exist.
+    let still_ours = load_book(state)
+        .board(conversation_id)
+        .is_some_and(|board| {
+            board
+                .ordered_items()
+                .iter()
+                .any(|item| item.id == item_id && item.author == state.local_peer_id)
+        });
+    if !still_ours {
+        select_only(None, None, None, None);
+        paint(app, state, conversation_id);
+        app.set_canvas_status(SharedString::from(if bn {
+            "আগে নিজের স্ট্রোক, লেখা, আকৃতি বা ছবি বেছে নিন।"
+        } else {
+            "Select your own stroke, label, shape or image first."
+        }));
+        return;
+    }
+    let direction = match direction {
+        0 => CanvasZDirection::Front,
+        1 => CanvasZDirection::Back,
+        2 => CanvasZDirection::Forward,
+        _ => CanvasZDirection::Backward,
+    };
+    let op = {
+        let _guard = BOOK_LOCK.lock();
+        let mut book = load_book(state);
+        let op = book.board(conversation_id).and_then(|board| {
+            // Newer than any layer this item already has,
+            // so rapid taps in one millisecond still order.
+            let floor = board
+                .z_orders
+                .get(&item_id)
+                .map_or(0, |entry| entry.z_millis + 1);
+            board.reorder_op(
+                conversation_id,
+                item_id,
+                &state.local_peer_id,
+                direction,
+                now_millis().max(floor),
+            )
+        });
+        if let Some(op) = &op {
+            book.apply(&state.local_peer_id, op);
+            save_book(state, &book);
+        }
+        op
+    };
+    match op {
+        Some(op) => {
+            fan_out_op(state, &op);
+            paint(app, state, conversation_id);
+        }
+        None => {
+            app.set_canvas_status(SharedString::from(if bn {
+                "ইতিমধ্যে সেই স্তরেই আছে।"
+            } else {
+                "Already at that layer."
+            }));
+        }
+    }
+}
+
 /// Move tool pointer phases (0 down, 1 move, 2 up/cancel).
-/// Down selects our nearest label or shape (only the
-/// author moves an item — same rule as erase; a filled
-/// shape is grabbed by its interior, an unfilled one by
-/// its outline, and a label on top of a shape wins a
-/// tie); move previews locally; up fans exactly one
-/// transform op out.
+/// Down selects our nearest stroke, label, shape or image
+/// (only the author moves/re-layers an item — same rule
+/// as erase; a filled shape is grabbed by its interior, an
+/// unfilled one by its outline, a stroke by its ink, and
+/// at equal distance the topmost layer wins whatever kind
+/// it is); move previews locally; up fans exactly one
+/// transform op out. A stroke has no transform: selecting
+/// it arms the layer buttons, dragging it moves nothing.
 #[expect(clippy::too_many_arguments)]
 fn label_drag(
     app: &AppWindow,
@@ -800,6 +927,18 @@ fn label_drag(
         0 => {
             let book = load_book(state);
             let board = book.board(conversation_id);
+            // Paint position per item: at equal tap
+            // distance the topmost layer is grabbed.
+            let zpos: std::collections::HashMap<Uuid, usize> = board
+                .map(|board| {
+                    board
+                        .ordered_items()
+                        .iter()
+                        .enumerate()
+                        .map(|(index, item)| (item.id, index))
+                        .collect()
+                })
+                .unwrap_or_default();
             let label_hit = board.and_then(|board| {
                 board
                     .ordered_texts()
@@ -826,13 +965,18 @@ fn label_drag(
                         let dy = (i64::from(text.position[1]) - i64::from(tap[1]))
                             .max(i64::from(tap[1]) - i64::from(text.position[1]) - height)
                             .max(0);
-                        (dx * dx + dy * dy, text.id, text.position)
+                        (
+                            dx * dx + dy * dy,
+                            text.id,
+                            text.position,
+                            zpos.get(&text.id).copied().unwrap_or(0),
+                        )
                     })
-                    .min_by_key(|(distance, _, _)| *distance)
-                    .filter(|(distance, _, _)| *distance <= 1500 * 1500)
+                    .min_by_key(|(distance, _, _, z)| (*distance, std::cmp::Reverse(*z)))
+                    .filter(|(distance, _, _, _)| *distance <= 1500 * 1500)
             });
-            // Topmost (most recently placed) own shape wins
-            // among shapes at the same distance.
+            // Topmost own shape wins among shapes at the
+            // same distance.
             let shape_hit = board.and_then(|board| {
                 board
                     .ordered_shapes()
@@ -851,14 +995,14 @@ fn label_drag(
                             shape.id,
                             shape.start,
                             shape.end,
+                            zpos.get(&shape.id).copied().unwrap_or(0),
                         )
                     })
-                    .min_by_key(|(distance, _, _, _)| *distance)
-                    .filter(|(distance, _, _, _)| *distance <= 700 * 700)
+                    .min_by_key(|(distance, _, _, _, z)| (*distance, std::cmp::Reverse(*z)))
+                    .filter(|(distance, _, _, _, _)| *distance <= 700 * 700)
             });
-            // Images are the backdrop: an image is grabbed
-            // only when no label/shape is nearer (ties go
-            // to the item drawn on top of it).
+            // Nearest wins; ties go to the topmost layer,
+            // whatever kind it is now.
             let image_hit = board.and_then(|board| {
                 board
                     .ordered_images()
@@ -871,44 +1015,50 @@ fn label_drag(
                             image.id,
                             image.start,
                             image.end,
+                            zpos.get(&image.id).copied().unwrap_or(0),
                         )
                     })
-                    .min_by_key(|(distance, _, _, _)| *distance)
-                    .filter(|(distance, _, _, _)| *distance <= 700 * 700)
+                    .min_by_key(|(distance, _, _, _, z)| (*distance, std::cmp::Reverse(*z)))
+                    .filter(|(distance, _, _, _, _)| *distance <= 700 * 700)
             });
-            let shape_wins = match (label_hit, shape_hit) {
-                (Some((label_distance, _, _)), Some((shape_distance, _, _, _))) => {
-                    shape_distance < label_distance
-                }
-                (None, Some(_)) => true,
-                _ => false,
-            };
-            let image_wins = match (label_hit, shape_hit, image_hit) {
-                (_, _, None) => false,
-                (None, None, Some(_)) => true,
-                (Some((label_distance, _, _)), None, Some((image_distance, _, _, _))) => {
-                    image_distance < label_distance
-                }
-                (None, Some((shape_distance, _, _, _)), Some((image_distance, _, _, _))) => {
-                    image_distance < shape_distance
-                }
-                (
-                    Some((label_distance, _, _)),
-                    Some((shape_distance, _, _, _)),
-                    Some((image_distance, _, _, _)),
-                ) => image_distance < label_distance && image_distance < shape_distance,
-            };
+            // Own strokes compete on the same terms: ink
+            // distance (0 on the stroke), topmost wins a
+            // tie. Only the author re-layers a stroke.
+            let stroke_hit = board.and_then(|board| {
+                board
+                    .ordered_strokes()
+                    .into_iter()
+                    .rev()
+                    .filter(|stroke| stroke.author == state.local_peer_id)
+                    .map(|stroke| {
+                        (
+                            stroke_hit_distance_sq(stroke, tap),
+                            stroke.id,
+                            zpos.get(&stroke.id).copied().unwrap_or(0),
+                        )
+                    })
+                    .min_by_key(|(distance, _, z)| (*distance, std::cmp::Reverse(*z)))
+                    .filter(|(distance, _, _)| *distance <= 700 * 700)
+            });
+            // One winner across all four kinds: nearest,
+            // then topmost layer. (Kind tags: 0 label,
+            // 1 shape, 2 image, 3 stroke.)
+            let winner = [
+                label_hit.map(|(distance, _, _, z)| (distance, z, 0_u8)),
+                shape_hit.map(|(distance, _, _, _, z)| (distance, z, 1_u8)),
+                image_hit.map(|(distance, _, _, _, z)| (distance, z, 2_u8)),
+                stroke_hit.map(|(distance, _, z)| (distance, z, 3_u8)),
+            ]
+            .into_iter()
+            .flatten()
+            .min_by_key(|(distance, z, _)| (*distance, std::cmp::Reverse(*z)))
+            .map(|(_, _, kind)| kind);
+            let image_wins = winner == Some(2);
+            let shape_wins = winner == Some(1);
+            let stroke_wins = winner == Some(3);
             if image_wins {
-                let (_, id, start, end) = image_hit.expect("image hit checked above");
-                if let Ok(mut selected) = SELECTED_IMAGE.lock() {
-                    *selected = Some(id);
-                }
-                if let Ok(mut selected) = SELECTED_SHAPE.lock() {
-                    *selected = None;
-                }
-                if let Ok(mut selected) = SELECTED_LABEL.lock() {
-                    *selected = None;
-                }
+                let (_, id, start, end, _) = image_hit.expect("image hit checked above");
+                select_only(None, None, Some(id), None);
                 if let Ok(mut drag) = IMAGE_MOVE_DRAG.lock() {
                     *drag = Some(ShapeMoveDrag {
                         id,
@@ -922,16 +1072,8 @@ fn label_drag(
                 }
                 paint(app, state, conversation_id);
             } else if shape_wins {
-                let (_, id, start, end) = shape_hit.expect("shape hit checked above");
-                if let Ok(mut selected) = SELECTED_SHAPE.lock() {
-                    *selected = Some(id);
-                }
-                if let Ok(mut selected) = SELECTED_LABEL.lock() {
-                    *selected = None;
-                }
-                if let Ok(mut selected) = SELECTED_IMAGE.lock() {
-                    *selected = None;
-                }
+                let (_, id, start, end, _) = shape_hit.expect("shape hit checked above");
+                select_only(None, Some(id), None, None);
                 if let Ok(mut drag) = SHAPE_MOVE_DRAG.lock() {
                     *drag = Some(ShapeMoveDrag {
                         id,
@@ -944,16 +1086,17 @@ fn label_drag(
                     });
                 }
                 paint(app, state, conversation_id);
-            } else if let Some((_, id, position)) = label_hit {
-                if let Ok(mut selected) = SELECTED_LABEL.lock() {
-                    *selected = Some(id);
-                }
-                if let Ok(mut selected) = SELECTED_SHAPE.lock() {
-                    *selected = None;
-                }
-                if let Ok(mut selected) = SELECTED_IMAGE.lock() {
-                    *selected = None;
-                }
+            } else if stroke_wins {
+                let (_, id, _) = stroke_hit.expect("stroke hit checked above");
+                select_only(None, None, None, Some(id));
+                paint(app, state, conversation_id);
+                app.set_canvas_status(SharedString::from(if bn {
+                    "স্ট্রোক বেছে নেওয়া হয়েছে — স্তরের বোতামে সামনে/পেছনে নিন।"
+                } else {
+                    "Stroke selected — use the layer buttons to bring it forward or send it back."
+                }));
+            } else if let Some((_, id, position, _)) = label_hit {
+                select_only(Some(id), None, None, None);
                 if let Ok(mut drag) = LABEL_DRAG.lock() {
                     *drag = Some(LabelDrag {
                         id,
@@ -965,9 +1108,9 @@ fn label_drag(
                 paint(app, state, conversation_id);
             } else {
                 app.set_canvas_status(SharedString::from(if bn {
-                    "নিজের লেখা, আকৃতি বা ছবিতে চাপ দিয়ে টেনে সরান।"
+                    "নিজের লেখা, আকৃতি বা ছবি টেনে সরান; নিজের স্ট্রোকে চাপ দিলে স্তর বদলানো যাবে।"
                 } else {
-                    "Tap your own text label, shape or image and drag to move it."
+                    "Drag your own label, shape or image; tap your own stroke to re-layer it."
                 }));
             }
         }
@@ -1064,6 +1207,22 @@ fn label_resize(app: &AppWindow, state: &Arc<AppState>, direction: i32) {
         return;
     };
     let bn = is_bn(state);
+    if SELECTED_STROKE
+        .lock()
+        .ok()
+        .and_then(|guard| *guard)
+        .is_some()
+    {
+        // A stroke's points are the drawing; there is no
+        // resize op for it. Say so instead of silently
+        // resizing the most recent label underneath.
+        app.set_canvas_status(SharedString::from(if bn {
+            "স্ট্রোকের আকার বদলানো যায় না — স্তরের বোতাম ব্যবহার করুন।"
+        } else {
+            "A stroke cannot be resized — use the layer buttons."
+        }));
+        return;
+    }
     let book = load_book(state);
     let (numerator, denominator) = if direction >= 0 { (5, 4) } else { (4, 5) };
     let selected_image = SELECTED_IMAGE.lock().ok().and_then(|guard| *guard);
@@ -1125,9 +1284,7 @@ fn label_resize(app: &AppWindow, state: &Arc<AppState>, direction: i32) {
         }));
         return;
     };
-    if let Ok(mut selected) = SELECTED_LABEL.lock() {
-        *selected = Some(id);
-    }
+    select_only(Some(id), None, None, None);
     let resized = if direction >= 0 {
         size.saturating_mul(5) / 4
     } else {
@@ -1211,12 +1368,7 @@ fn shape_drag(
                 .board(conversation_id)
                 .map_or(0, |board| board.epoch);
             let shape_id = Uuid::new_v4();
-            if let Ok(mut selected) = SELECTED_SHAPE.lock() {
-                *selected = Some(shape_id);
-            }
-            if let Ok(mut selected) = SELECTED_LABEL.lock() {
-                *selected = None;
-            }
+            select_only(None, Some(shape_id), None, None);
             let op = shape_op(
                 conversation_id,
                 shape_id,
@@ -1615,15 +1767,7 @@ fn insert_image(state: &Arc<AppState>, weak: &Weak<AppWindow>) {
                 save_book(&state, &book);
                 ops
             };
-            if let Ok(mut selected) = SELECTED_IMAGE.lock() {
-                *selected = Some(image_id);
-            }
-            if let Ok(mut selected) = SELECTED_SHAPE.lock() {
-                *selected = None;
-            }
-            if let Ok(mut selected) = SELECTED_LABEL.lock() {
-                *selected = None;
-            }
+            select_only(None, None, Some(image_id), None);
             let piece_count = ops.len();
             for op in &ops {
                 fan_out_op(&state, op);
@@ -1676,17 +1820,9 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
         if let Ok(mut current) = CURRENT_STROKE.lock() {
             current.clear();
         }
-        if let Ok(mut selected) = SELECTED_LABEL.lock() {
-            *selected = None;
-        }
-        if let Ok(mut selected) = SELECTED_SHAPE.lock() {
-            *selected = None;
-        }
+        select_only(None, None, None, None);
         if let Ok(mut drag) = SHAPE_MOVE_DRAG.lock() {
             *drag = None;
-        }
-        if let Ok(mut selected) = SELECTED_IMAGE.lock() {
-            *selected = None;
         }
         if let Ok(mut drag) = IMAGE_MOVE_DRAG.lock() {
             *drag = None;
@@ -1788,6 +1924,13 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
             label_resize(&app, &state_clone, direction);
         }
     });
+    let weak: Weak<AppWindow> = app.as_weak();
+    let state_clone = state.clone();
+    app.on_canvas_z_order(move |direction| {
+        if let Some(app) = weak.upgrade() {
+            z_order(&app, &state_clone, direction);
+        }
+    });
 
     // Shapes tool: drag places line/rect/ellipse/arrow/triangle.
     let weak: Weak<AppWindow> = app.as_weak();
@@ -1837,6 +1980,17 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
             save_book(&state_clone, &book);
         }
         fan_out_op(&state_clone, &op);
+        // Undo may have erased the selected item.
+        let selected = SELECTED_LABEL
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+            .or_else(|| SELECTED_SHAPE.lock().ok().and_then(|guard| *guard))
+            .or_else(|| SELECTED_IMAGE.lock().ok().and_then(|guard| *guard))
+            .or_else(|| SELECTED_STROKE.lock().ok().and_then(|guard| *guard));
+        if selected == Some(stroke_id) {
+            select_only(None, None, None, None);
+        }
         if let Some(app) = weak.upgrade() {
             paint(&app, &state_clone, conversation_id);
         }
@@ -1865,6 +2019,7 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
             save_book(&state_clone, &book);
         }
         fan_out_op(&state_clone, &op);
+        select_only(None, None, None, None);
         if let Some(app) = weak.upgrade() {
             paint(&app, &state_clone, conversation_id);
         }
