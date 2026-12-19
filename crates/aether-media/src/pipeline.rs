@@ -14,7 +14,7 @@
 //!   -> [`SpeakerSink::play_pcm`]. The same task reassembles the
 //!   sink's `"video"` payloads into VP8 frames, but the frames
 //!   are decoded on a separate video decode task (see
-//!   [`remote_video_decode_loop`]) — a slow video decode must
+//!   `remote_video_decode_loop`) — a slow video decode must
 //!   never stall the 20 ms audio frames this task is draining,
 //!   or a video call's audio starves behind its own video.
 //! - Camera thread: [`VideoCapture`] (or [`ScreenCapture`] while

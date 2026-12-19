@@ -91,7 +91,7 @@ impl std::error::Error for Vp8DecodeError {}
 /// Chroma is the average of each 2x2 block, with edge pixels
 /// repeated for odd dimensions. Returns `None` when a dimension
 /// is zero or the input is too short. The conversion itself lives
-/// in [`crate::video::rgba_to_i420_planes`]; this only packs the
+/// in `crate::video::rgba_to_i420_planes`; this only packs the
 /// three planes, so the desktop and Android paths can never
 /// drift apart.
 #[must_use]

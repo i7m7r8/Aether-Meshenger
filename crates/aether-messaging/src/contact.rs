@@ -461,6 +461,22 @@ impl ContactBook {
         true
     }
 
+    /// Apply a contact entry synced from an own linked
+    /// device (accept on the phone unlocks the tablet;
+    /// block on either blocks everywhere). Last writer
+    /// wins by `updated_millis`; an equal-or-older entry
+    /// changes nothing, so sync echoes terminate. Returns
+    /// true when the entry was applied.
+    pub fn apply_synced_entry(&mut self, entry: ContactEntry) -> bool {
+        if let Some(existing) = self.entries.get(&entry.peer_id)
+            && existing.updated_millis >= entry.updated_millis
+        {
+            return false;
+        }
+        self.entries.insert(entry.peer_id.clone(), entry);
+        true
+    }
+
     /// Unblock: forget the relationship entirely, so a fresh
     /// request (either direction) starts clean.
     pub fn unblock(&mut self, peer_id: &str) -> bool {
@@ -651,6 +667,28 @@ impl ContactBook {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn synced_entry_is_last_writer_wins() {
+        let entry = |state, updated_millis| ContactEntry {
+            peer_id: "bob".into(),
+            state,
+            request_id: Uuid::now_v7(),
+            conversation_id: Uuid::now_v7(),
+            display_name: None,
+            greeting: None,
+            updated_millis,
+        };
+        let mut book = ContactBook::new();
+        assert!(book.apply_synced_entry(entry(ContactState::PendingIncoming, 10)));
+        assert!(book.apply_synced_entry(entry(ContactState::Accepted, 20)));
+        assert!(book.can_message("bob"));
+        // Stale echo cannot resurrect the pending state.
+        assert!(!book.apply_synced_entry(entry(ContactState::PendingIncoming, 10)));
+        assert!(book.can_message("bob"));
+        assert!(book.apply_synced_entry(entry(ContactState::Blocked, 30)));
+        assert!(!book.can_message("bob"));
+    }
 
     #[test]
     fn request_accept_unlocks_both_sides_no_second_verify() {

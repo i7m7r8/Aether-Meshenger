@@ -1,7 +1,7 @@
 //! Disappearing messages (Telegram round, 2026-12-02).
 //!
 //! Each conversation may carry a timer
-//! ([`ConversationRecord::disappearing_timer_secs`]): new messages
+//! ([`ConversationRecord::disappearing_timer_secs`](aether_store::records::ConversationRecord::disappearing_timer_secs)): new messages
 //! sent in that conversation expire that long after they are sent
 //! ([`Message::expires_at_millis`] /
 //! [`MessageRecord::expires_at_millis`]). The sender assigns the
@@ -93,7 +93,6 @@ pub const DISAPPEARING_TIMER_PRESETS_SECS: &[u64] = &[5, 60, 3_600, 86_400, 604_
 
 /// Disappearing timers have no fixed maximum; the presets
 /// above are picker choices, not a ceiling.
-
 /// Set (or clear, with `None`) the disappearing timer for a
 /// conversation. New messages sent afterwards expire
 /// `timer_secs` after they are sent; messages already sent keep

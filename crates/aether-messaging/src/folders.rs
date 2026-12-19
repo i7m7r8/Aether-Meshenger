@@ -45,7 +45,6 @@ pub const FOLDER_NAME_MAX_LEN: usize = usize::MAX;
 
 /// Custom folders have no fixed count limit (Jami-style);
 /// the tab strip scrolls, storage is the only bound.
-
 /// App-state key the folder table persists under (encrypted
 /// store, like every other app-state blob).
 pub const FOLDER_TABLE_KEY: &str = "folder_table";
