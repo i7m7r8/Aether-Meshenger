@@ -14,7 +14,7 @@ fanned out live — an audience member offline for the whole
   story domain over the generic segmented mailbox
   (`dht_mailbox`, `MailboxPayloadKind::StoryFrame`).
   Direction ids are domain-separated (`story:<peer>`), so
-  story manifest slots (8 per author→recipient direction)
+  story manifest slots (MANIFEST_SLOTS per author→recipient direction)
   never collide with message/SOS deposits. Chained segment
   manifests cover arbitrarily large media — no artificial
   story size cap (Jami-style), bounded only by the `u32`
@@ -51,7 +51,7 @@ fanned out live — an audience member offline for the whole
   not a storage promise.
 - Large media = thousands of BEP 44 records; publish/fetch
   time grows linearly, one missing chunk retries next poll
-  instead of showing a partial story. 8 unacked deposits
+  instead of showing a partial story. MANIFEST_SLOTS unacked deposits
   per direction in
   flight; more queue locally.
 - Requires an established session (pairwise secret) and DHT

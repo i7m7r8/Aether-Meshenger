@@ -39,7 +39,7 @@ pub use smart_search::{
     SmartSearchOptions, Snippet, make_snippet, parse_query, rank_documents, rank_messages,
     search_tokens,
 };
-pub use store::Store;
+pub use store::{BackupRowWriter, BackupStreamError, Store};
 
 /// Errors returned by this crate.
 #[derive(Debug, thiserror::Error)]

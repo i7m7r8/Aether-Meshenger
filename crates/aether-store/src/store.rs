@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use aether_crypto::aead::{decrypt, derive_key, encrypt};
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -260,6 +261,9 @@ pub struct Store {
     key: std::sync::Mutex<[u8; 32]>,
     #[allow(dead_code)]
     path: PathBuf,
+    /// Bumped after every successful contact write/delete
+    /// and backup restore (see [`Store::contacts_generation`]).
+    contacts_generation: AtomicU64,
 }
 
 impl Store {
@@ -313,6 +317,7 @@ impl Store {
             db,
             key: std::sync::Mutex::new(key),
             path,
+            contacts_generation: AtomicU64::new(0),
         };
         store.init_tables()?;
         Ok(store)
@@ -778,7 +783,30 @@ impl Store {
     ///
     /// Returns an error if the operation fails.
     pub fn put_contact(&self, contact: &ContactRecord) -> Result<()> {
-        self.put(CONTACTS, &contact.peer_id, contact)
+        self.put(CONTACTS, &contact.peer_id, contact)?;
+        self.bump_contacts_generation();
+        Ok(())
+    }
+
+    /// Monotonic counter of contact-table mutations through
+    /// this store instance: every successful
+    /// [`Store::put_contact`], [`Store::delete_contact`],
+    /// [`Store::import_all_tables`] and
+    /// [`Store::import_backup_rows`] bumps it. UI caches
+    /// keyed on contact facts (verified counts, display
+    /// names) capture it before reading contacts and only
+    /// reuse an entry while it is unchanged, so a
+    /// verified-flag flip, rename, delete or restore can
+    /// never leave stale facts on screen. It is
+    /// process-local by design: the app holds one store,
+    /// and a fresh process starts with empty caches anyway.
+    #[must_use]
+    pub fn contacts_generation(&self) -> u64 {
+        self.contacts_generation.load(Ordering::Acquire)
+    }
+
+    fn bump_contacts_generation(&self) {
+        self.contacts_generation.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Get a contact by peer id.
@@ -807,7 +835,9 @@ impl Store {
     ///
     /// Returns an error if the operation fails.
     pub fn delete_contact(&self, peer_id: &str) -> Result<()> {
-        self.remove(CONTACTS, peer_id)
+        self.remove(CONTACTS, peer_id)?;
+        self.bump_contacts_generation();
+        Ok(())
     }
 
     /// Delete one value from a table.
@@ -1899,7 +1929,170 @@ impl Store {
             }
         }
         txn.commit()?;
+        // A restore can replace every contact (verified
+        // flags and names included) without going through
+        // `put_contact`: bump so contact-keyed caches drop.
+        self.bump_contacts_generation();
         Ok(written)
+    }
+
+    /// Stream every value-table row to `visit` one at a time —
+    /// `(table, key, decrypted JSON)` — without materialising the
+    /// snapshot. This is the backup-export path: peak memory is
+    /// one record, however large the history. Index tables are
+    /// derived and excluded, exactly as in
+    /// [`Store::export_all_tables`]. The caller must encrypt rows
+    /// before they leave the device: they are plaintext.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackupStreamError::Store`] if a value cannot be
+    /// decrypted, or [`BackupStreamError::Callback`] with the
+    /// visitor's own error (for example a backup write failure).
+    pub fn for_each_backup_row<E>(
+        &self,
+        mut visit: impl FnMut(&str, &str, &[u8]) -> std::result::Result<(), E>,
+    ) -> std::result::Result<usize, BackupStreamError<E>> {
+        let guard = self.lock_key();
+        let txn = self.db.begin_read().map_err(crate::StoreError::from)?;
+        let mut visited = 0usize;
+        for table in VALUE_TABLES {
+            let t = txn.open_table(table).map_err(crate::StoreError::from)?;
+            for item in t.iter().map_err(crate::StoreError::from)? {
+                let (key, ciphertext) = item.map_err(crate::StoreError::from)?;
+                let key = key.value();
+                let mut aad = table.name().as_bytes().to_vec();
+                aad.push(b':');
+                aad.extend_from_slice(key.as_bytes());
+                let json = decrypt(&guard, ciphertext.value(), &aad)
+                    .map_err(crate::StoreError::from)?;
+                visit(table.name(), key, &json).map_err(BackupStreamError::Callback)?;
+                visited += 1;
+            }
+        }
+        Ok(visited)
+    }
+
+    /// Restore rows produced one at a time by `produce` — the
+    /// streaming counterpart of [`Store::import_all_tables`] for
+    /// backup import, so restoring a multi-gigabyte history never
+    /// holds the snapshot in RAM. With `replace`, every value and
+    /// index table is cleared first (Signal restore semantics) in
+    /// the same single write transaction: if `produce` fails, the
+    /// transaction is dropped uncommitted and the store is
+    /// untouched. Message indexes are rebuilt per message row as
+    /// it is written. Returns the number of records written.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackupStreamError::Store`] on an unknown table
+    /// or a write failure, or [`BackupStreamError::Callback`]
+    /// with the producer's own error (for example a corrupt
+    /// backup stream).
+    pub fn import_backup_rows<E>(
+        &self,
+        replace: bool,
+        produce: impl FnOnce(&mut BackupRowWriter<'_>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<usize, BackupStreamError<E>> {
+        let guard = self.lock_key();
+        let txn = self.db.begin_write().map_err(crate::StoreError::from)?;
+        if replace {
+            for table in VALUE_TABLES
+                .iter()
+                .chain([MSG_BY_CONV, WORD_INDEX, MEDIA_BY_CONV].iter())
+            {
+                let mut t = txn.open_table(*table).map_err(crate::StoreError::from)?;
+                t.retain(|_, _| false).map_err(crate::StoreError::from)?;
+            }
+        }
+        let mut writer = BackupRowWriter {
+            txn: &txn,
+            store_key: *guard,
+            written: 0,
+        };
+        produce(&mut writer).map_err(BackupStreamError::Callback)?;
+        let written = writer.written;
+        txn.commit().map_err(crate::StoreError::from)?;
+        // Streaming restore, same rule as
+        // `import_all_tables`: contacts may have been
+        // replaced wholesale, so contact-keyed caches drop.
+        self.bump_contacts_generation();
+        Ok(written)
+    }
+}
+
+/// Failure of a streaming backup row transfer
+/// ([`Store::for_each_backup_row`] / [`Store::import_backup_rows`]):
+/// either the store itself, or the caller's visitor/producer.
+#[derive(Debug)]
+pub enum BackupStreamError<E> {
+    /// The store could not read or write a row.
+    Store(crate::StoreError),
+    /// The caller's callback failed.
+    Callback(E),
+}
+
+impl<E: std::fmt::Display> std::fmt::Display for BackupStreamError<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Store(e) => write!(f, "{e}"),
+            Self::Callback(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl<E: std::fmt::Debug + std::fmt::Display> std::error::Error for BackupStreamError<E> {}
+
+impl<E> From<crate::StoreError> for BackupStreamError<E> {
+    fn from(error: crate::StoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
+/// Row sink handed to the producer of
+/// [`Store::import_backup_rows`]. Rows are encrypted and written
+/// as they arrive; nothing is buffered beyond one record.
+pub struct BackupRowWriter<'a> {
+    txn: &'a WriteTransaction,
+    store_key: [u8; 32],
+    written: usize,
+}
+
+impl BackupRowWriter<'_> {
+    /// Write one decrypted-JSON row into `table` under `key`,
+    /// rebuilding message indexes for message rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on an unknown table name, malformed
+    /// message JSON, or a write failure.
+    pub fn write_row(&mut self, table: &str, key: &str, json: &[u8]) -> Result<()> {
+        let definition = VALUE_TABLES
+            .iter()
+            .find(|t| t.name() == table)
+            .ok_or_else(|| {
+                crate::StoreError::Invalid(format!("unknown backup table {table}"))
+            })?;
+        // Validate message rows before writing anything, so a
+        // malformed row cannot leave a value without indexes.
+        let message = if table == MESSAGES.name() {
+            Some(serde_json::from_slice::<MessageRecord>(json)?)
+        } else {
+            None
+        };
+        let mut aad = table.as_bytes().to_vec();
+        aad.push(b':');
+        aad.extend_from_slice(key.as_bytes());
+        let ciphertext = encrypt(&self.store_key, json, &aad)?;
+        {
+            let mut t = self.txn.open_table(*definition)?;
+            t.insert(key, ciphertext.as_slice())?;
+        }
+        if let Some(message) = &message {
+            Store::insert_message_indexes(self.txn, message)?;
+        }
+        self.written += 1;
+        Ok(())
     }
 }
 
@@ -1967,6 +2160,45 @@ mod tests {
         drop(store);
         let raw = std::fs::read(&path).unwrap();
         assert!(!raw.windows(5).any(|w| w == b"Alice"));
+    }
+
+    #[test]
+    fn contacts_generation_bumps_on_contact_mutation_and_restore() {
+        let (_dir, path) = temp_db("contacts-generation");
+        let store = Store::open(&path, [42u8; 32]).unwrap();
+        let start = store.contacts_generation();
+        let mut contact = ContactRecord {
+            peer_id: "peer-1".into(),
+            display_name: "Alice".into(),
+            safety_number: None,
+            verified: false,
+            blocked: false,
+            push_endpoint: None,
+            created_millis: 1,
+        };
+        store.put_contact(&contact).unwrap();
+        assert_eq!(store.contacts_generation(), start + 1);
+        // The verified-flag flip path is a plain put: it
+        // must invalidate contact-keyed caches too.
+        contact.verified = true;
+        store.put_contact(&contact).unwrap();
+        assert_eq!(store.contacts_generation(), start + 2);
+        // Unrelated writes do not invalidate.
+        store
+            .put_message(&message("m1", "c1", "hello", 10))
+            .unwrap();
+        assert_eq!(store.contacts_generation(), start + 2);
+        store.delete_contact("peer-1").unwrap();
+        assert_eq!(store.contacts_generation(), start + 3);
+        // Backup restore replaces contacts without
+        // `put_contact`: both import paths bump.
+        let snapshot = store.export_all_tables().unwrap();
+        store.import_all_tables(&snapshot, true).unwrap();
+        assert_eq!(store.contacts_generation(), start + 4);
+        store
+            .import_backup_rows::<()>(true, |_writer| Ok(()))
+            .unwrap();
+        assert_eq!(store.contacts_generation(), start + 5);
     }
 
     #[test]

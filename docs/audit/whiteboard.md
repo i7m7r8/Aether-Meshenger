@@ -132,3 +132,22 @@ no shared canvas; Jami has no group whiteboard.
   undo (stroke and text), text placement in BN + EN, 360px layout, PNG save to Downloads + share sheet +
   SVG open in another app, SVG import (own export round-trip
   and a foreign editor's file) reaching the other phone.
+- Label move/resize: third overlay tool (Pen/Text/Move).
+  Dragging your own label previews locally and fans one
+  `TextTransform` op out on pointer-up (no frame spam);
+  Smaller/Bigger buttons step the selected (or most
+  recent own) label by 5/4 / 4/5 within the physical
+  size bounds. Author-only, same rule as erase. Core is
+  last-writer-wins by `transform_millis` with a
+  deterministic (position, size) tie-break, so concurrent
+  transforms converge in any delivery order; a transform
+  arriving before its label's pieces is held in
+  `pending_transforms` (author re-checked on landing)
+  and snapshot merge carries geometry without rewinding
+  a newer transform. Capability `whiteboard_text_transform`
+  advertised; old boards/snapshots without
+  `transform_millis`/`pending_transforms` still load
+  (`#[serde(default)]`), and older builds ignore the new
+  op kind as an unknown whiteboard op variant only if
+  their parser tolerates it — in practice they drop the
+  frame and converge via snapshot on next open.
