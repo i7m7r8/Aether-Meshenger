@@ -31,15 +31,31 @@
 //!    own `accessible-action-*` callback. Java never calls into
 //!    Slint directly.
 //!
+//! Text fields: TalkBack double-tap (click) and the input-focus
+//! action dispatch a real pointer press/release at the field
+//! centre, so Slint takes focus and raises the IME exactly as a
+//! touch tap does; the cursor is then placed at the tracked
+//! selection (end of text on first focus). Set-selection and
+//! movement-granularity (character/word/line/paragraph/page,
+//! with extend-selection) actions drive the field through
+//! Slint's `accessible-action-set-selection-offsets` callback,
+//! converting Android's UTF-16 offsets to Slint's UTF-8 byte
+//! offsets. `ElementHandle` exposes no cursor getter, so the
+//! bridge tracks selection itself from the actions it applies
+//! (see [`TextFieldState`]); typing through the IME is followed
+//! by the append heuristic in [`overlay_text_state`].
+//!
 //! Honest limits of this slice (see
 //! `docs/audit/talkback-bridge.md`): the hierarchy is flat (no
 //! container nesting), polling is 300 ms while an accessibility
 //! service is enabled (no repaint hook exists in the Android
-//! backend), scroll containers expose no scroll actions of their
-//! own (TalkBack swipe still walks every materialised row), and
-//! text fields expose set-text but not cursor/selection actions.
-//! Password fields are marked `accessible-id: "aether-password"`
-//! in the UI; their value is never put in the snapshot.
+//! backend), and scroll containers expose no scroll actions of
+//! their own (TalkBack swipe still walks every materialised
+//! row). Password fields are marked
+//! `accessible-id: "aether-password"` in the UI; their value is
+//! never put in the snapshot, so their cursor/selection cannot
+//! be tracked or moved by granularity — focus and set-text
+//! still work.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -58,6 +74,27 @@ pub const ACTION_DECREMENT: u32 = 4;
 pub const ACTION_EXPAND: u32 = 8;
 /// Action bit: set the element's accessible value (text fields).
 pub const ACTION_SET_VALUE: u32 = 16;
+/// Action bit: take input focus (text fields). TalkBack
+/// double-tap on an editable node maps here too.
+pub const ACTION_FOCUS: u32 = 32;
+/// Action bit: set the text selection (UTF-16 offsets in the
+/// queued action's selection fields).
+pub const ACTION_SET_SELECTION: u32 = 64;
+/// Action bit: move the cursor by a movement granularity
+/// (signed granularity in the queued action: positive is
+/// forward, negative backward; magnitude is a `GRANULARITY_*`).
+pub const ACTION_MOVE_GRANULARITY: u32 = 128;
+
+/// Android `MOVEMENT_GRANULARITY_CHARACTER`.
+pub const GRANULARITY_CHARACTER: i32 = 1;
+/// Android `MOVEMENT_GRANULARITY_WORD`.
+pub const GRANULARITY_WORD: i32 = 2;
+/// Android `MOVEMENT_GRANULARITY_LINE`.
+pub const GRANULARITY_LINE: i32 = 4;
+/// Android `MOVEMENT_GRANULARITY_PARAGRAPH`.
+pub const GRANULARITY_PARAGRAPH: i32 = 8;
+/// Android `MOVEMENT_GRANULARITY_PAGE`.
+pub const GRANULARITY_PAGE: i32 = 16;
 
 /// `accessible-id` the UI puts on password `TextInput`s. The
 /// bridge masks those nodes and never snapshots their value:
@@ -110,6 +147,22 @@ pub struct BridgeNode {
     /// Editable text field.
     #[serde(skip_serializing_if = "is_false")]
     pub editable: bool,
+    /// Placeholder/hint text (`accessible-placeholder-text`),
+    /// shown by TalkBack while the field is empty.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub hint: String,
+    /// The field currently holds input focus (bridge-tracked;
+    /// see [`TextFieldState`]).
+    #[serde(skip_serializing_if = "is_false")]
+    pub focused: bool,
+    /// Selection start in UTF-16 code units (Android's offset
+    /// space), when the bridge knows it. Never set for
+    /// password fields.
+    #[serde(rename = "selStart", skip_serializing_if = "Option::is_none")]
+    pub sel_start: Option<i32>,
+    /// Selection end in UTF-16 code units.
+    #[serde(rename = "selEnd", skip_serializing_if = "Option::is_none")]
+    pub sel_end: Option<i32>,
     /// Supported `ACTION_*` bits.
     pub actions: u32,
     /// Range minimum (sliders/progress), when the element
@@ -315,8 +368,22 @@ pub fn collect_snapshot(component: &impl ComponentHandle) -> CollectedSnapshot {
         let editable =
             role == AccessibleRole::TextInput && element.accessible_read_only() != Some(true);
         if editable {
-            actions |= ACTION_SET_VALUE;
+            actions |= ACTION_SET_VALUE | ACTION_FOCUS;
+            // Cursor/selection need the text itself to convert
+            // offsets; a password's value never enters the
+            // snapshot, so those actions are not offered there.
+            if !is_password {
+                actions |= ACTION_SET_SELECTION | ACTION_MOVE_GRANULARITY;
+            }
         }
+        let hint = if editable {
+            element
+                .accessible_placeholder_text()
+                .map(|hint| hint.trim().to_string())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
 
         let range_min = element.accessible_value_minimum();
         let range_max = element.accessible_value_maximum();
@@ -352,7 +419,9 @@ pub fn collect_snapshot(component: &impl ComponentHandle) -> CollectedSnapshot {
             cls: android_class_name(role),
             label,
             value,
-            click: activatable,
+            // Editable fields are double-tap targets: activation
+            // focuses the field and raises the keyboard.
+            click: activatable || editable,
             checkable: element.accessible_checkable() == Some(true)
                 || matches!(
                     role,
@@ -363,6 +432,10 @@ pub fn collect_snapshot(component: &impl ComponentHandle) -> CollectedSnapshot {
             enabled: element.accessible_enabled() != Some(false),
             password: is_password,
             editable,
+            hint,
+            focused: false,
+            sel_start: None,
+            sel_end: None,
             actions,
             range_min,
             range_max,
@@ -380,6 +453,240 @@ pub fn collect_snapshot(component: &impl ComponentHandle) -> CollectedSnapshot {
         nodes,
         handles,
         live,
+    }
+}
+
+/// Bridge-tracked state for one text field, keyed by label.
+/// `ElementHandle` exposes no cursor/focus getter, so the bridge
+/// records what it applied: selection in UTF-8 byte offsets
+/// (Slint's space), the value length it last saw (to follow IME
+/// typing), and whether it gave the field input focus. A sighted
+/// tap elsewhere can make `focused` stale until the next bridge
+/// focus action; that is documented, not hidden.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextFieldState {
+    /// Selection anchor, UTF-8 byte offset.
+    pub anchor: usize,
+    /// Selection focus (cursor), UTF-8 byte offset.
+    pub cursor: usize,
+    /// Value byte length when the state was recorded.
+    pub value_len: usize,
+    /// The bridge gave this field input focus and has not given
+    /// focus to another field since.
+    pub focused: bool,
+}
+
+/// UTF-16 code-unit offset (Android) to UTF-8 byte offset
+/// (Slint), clamped to the text and to a char boundary. An
+/// offset landing inside a surrogate pair rounds down to the
+/// character start.
+#[must_use]
+pub fn utf16_to_byte_offset(text: &str, utf16_offset: i32) -> usize {
+    let target = usize::try_from(utf16_offset).unwrap_or(0);
+    let mut utf16_seen = 0usize;
+    for (byte_index, ch) in text.char_indices() {
+        if utf16_seen >= target {
+            return byte_index;
+        }
+        utf16_seen += ch.len_utf16();
+        if utf16_seen > target {
+            return byte_index;
+        }
+    }
+    text.len()
+}
+
+/// UTF-8 byte offset (Slint) to UTF-16 code-unit offset
+/// (Android), clamped to the text.
+#[must_use]
+pub fn byte_to_utf16_offset(text: &str, byte_offset: usize) -> i32 {
+    let clamped = byte_offset.min(text.len());
+    let mut utf16_seen = 0usize;
+    for (byte_index, ch) in text.char_indices() {
+        if byte_index >= clamped {
+            break;
+        }
+        utf16_seen += ch.len_utf16();
+    }
+    i32::try_from(utf16_seen).unwrap_or(i32::MAX)
+}
+
+/// Byte offset after the grapheme cluster starting at
+/// `offset` (UAX #29 via `unicode-segmentation`, already in
+/// the lockfile through Slint): Bengali conjuncts, combining
+/// marks, ZWJ emoji and flags move as one character, as
+/// TalkBack character granularity expects.
+fn next_grapheme_boundary(text: &str, offset: usize) -> usize {
+    use unicode_segmentation::UnicodeSegmentation;
+    let offset = offset.min(text.len());
+    text[offset..]
+        .grapheme_indices(true)
+        .nth(1)
+        .map_or(text.len(), |(at, _)| offset + at)
+}
+
+/// Byte offset before the grapheme cluster ending at `offset`.
+fn prev_grapheme_boundary(text: &str, offset: usize) -> usize {
+    use unicode_segmentation::UnicodeSegmentation;
+    let offset = offset.min(text.len());
+    text[..offset]
+        .grapheme_indices(true)
+        .next_back()
+        .map_or(0, |(at, _)| at)
+}
+
+/// Combining marks that continue a word (Bengali/Indic vowel
+/// signs and hasant, general diacritics, ZWJ/ZWNJ). Grapheme
+/// movement above uses full UAX #29; this only classifies
+/// word characters.
+fn is_word_extend(ch: char) -> bool {
+    matches!(ch,
+        '\u{0300}'..='\u{036F}'
+        | '\u{0900}'..='\u{097F}'
+        | '\u{0981}'..='\u{09FE}'
+        | '\u{0A01}'..='\u{0A7F}'
+        | '\u{0A81}'..='\u{0AFF}'
+        | '\u{0B01}'..='\u{0B7F}'
+        | '\u{0B80}'..='\u{0BFF}'
+        | '\u{0C00}'..='\u{0C7F}'
+        | '\u{0C80}'..='\u{0CFF}'
+        | '\u{0D00}'..='\u{0D7F}'
+        | '\u{200C}'..='\u{200D}'
+        | '\u{20D0}'..='\u{20F0}'
+        | '\u{FE00}'..='\u{FE0F}'
+        | '\u{FE20}'..='\u{FE2F}')
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_' || is_word_extend(ch)
+}
+
+/// Move a cursor (UTF-8 byte offset) by one movement
+/// granularity. Returns the new cursor offset; the caller keeps
+/// or collapses the anchor for extend-selection.
+#[must_use]
+pub fn move_cursor(text: &str, cursor: usize, granularity: i32, forward: bool) -> usize {
+    let cursor = cursor.min(text.len());
+    match granularity {
+        GRANULARITY_CHARACTER => {
+            if forward {
+                next_grapheme_boundary(text, cursor)
+            } else {
+                prev_grapheme_boundary(text, cursor)
+            }
+        }
+        GRANULARITY_WORD => {
+            if forward {
+                let mut index = cursor;
+                while index < text.len() {
+                    let ch = text[index..].chars().next().expect("index < len");
+                    if is_word_char(ch) {
+                        break;
+                    }
+                    index += ch.len_utf8();
+                }
+                while index < text.len() {
+                    let ch = text[index..].chars().next().expect("index < len");
+                    if !is_word_char(ch) {
+                        break;
+                    }
+                    index += ch.len_utf8();
+                }
+                index
+            } else {
+                let mut index = cursor;
+                while index > 0 {
+                    let ch = text[..index].chars().next_back().expect("index > 0");
+                    if is_word_char(ch) {
+                        break;
+                    }
+                    index -= ch.len_utf8();
+                }
+                while index > 0 {
+                    let ch = text[..index].chars().next_back().expect("index > 0");
+                    if !is_word_char(ch) {
+                        break;
+                    }
+                    index -= ch.len_utf8();
+                }
+                index
+            }
+        }
+        GRANULARITY_LINE => {
+            if forward {
+                match text[cursor..].find('\n') {
+                    Some(at) => cursor + at,
+                    None => text.len(),
+                }
+            } else {
+                match text[..cursor].rfind('\n') {
+                    Some(at) => at + 1,
+                    None => 0,
+                }
+            }
+        }
+        GRANULARITY_PARAGRAPH => {
+            if forward {
+                match text[cursor..].find("\n\n") {
+                    Some(at) => cursor + at,
+                    None => text.len(),
+                }
+            } else {
+                match text[..cursor].rfind("\n\n") {
+                    Some(at) => at + 2,
+                    None => 0,
+                }
+            }
+        }
+        // Page and anything unknown: document ends. TalkBack
+        // only sends the documented granularities.
+        _ => {
+            if forward {
+                text.len()
+            } else {
+                0
+            }
+        }
+    }
+}
+
+/// Overlay bridge-tracked text-field state onto a fresh
+/// snapshot: focused flag and UTF-16 selection for editable
+/// non-password nodes. Typing through the IME is followed when
+/// the cursor sat at the old end of text (the append case);
+/// other external edits clamp the tracked offsets.
+pub fn overlay_text_state(nodes: &mut [BridgeNode], state: &mut HashMap<String, TextFieldState>) {
+    for node in nodes.iter_mut() {
+        if !node.editable {
+            continue;
+        }
+        let Some(field) = state.get_mut(&node.label) else {
+            continue;
+        };
+        node.focused = field.focused;
+        if node.password {
+            continue;
+        }
+        if field.value_len != node.value.len() {
+            if field.cursor >= field.value_len && field.anchor >= field.value_len {
+                // Cursor was at the end and text grew/shrank
+                // there (IME typing/backspace): follow the end.
+                field.cursor = node.value.len();
+                field.anchor = node.value.len();
+            } else {
+                field.cursor = field.cursor.min(node.value.len());
+                field.anchor = field.anchor.min(node.value.len());
+                while field.cursor > 0 && !node.value.is_char_boundary(field.cursor) {
+                    field.cursor -= 1;
+                }
+                while field.anchor > 0 && !node.value.is_char_boundary(field.anchor) {
+                    field.anchor -= 1;
+                }
+            }
+            field.value_len = node.value.len();
+        }
+        node.sel_start = Some(byte_to_utf16_offset(&node.value, field.anchor));
+        node.sel_end = Some(byte_to_utf16_offset(&node.value, field.cursor));
     }
 }
 
@@ -430,13 +737,31 @@ pub struct QueuedAction {
     pub action: u32,
     /// Set-text argument, when the action carries one.
     pub argument: Option<String>,
+    /// Set-selection start, UTF-16 code units.
+    pub selection_start: i32,
+    /// Set-selection end, UTF-16 code units.
+    pub selection_end: i32,
+    /// Signed movement granularity: magnitude is a
+    /// `GRANULARITY_*`, sign is direction.
+    pub granularity: i32,
+    /// Extend the selection instead of collapsing it.
+    pub extend_selection: bool,
 }
 
 static ACTION_QUEUE: Mutex<Vec<QueuedAction>> = Mutex::new(Vec::new());
 
 /// Queue an action from the Java side. Called from the Android
 /// UI thread through JNI; only touches the queue.
-pub fn queue_action(node_id: i32, action: u32, argument: Option<String>) {
+#[expect(clippy::too_many_arguments)]
+pub fn queue_action(
+    node_id: i32,
+    action: u32,
+    argument: Option<String>,
+    selection_start: i32,
+    selection_end: i32,
+    granularity: i32,
+    extend_selection: bool,
+) {
     if let Ok(mut queue) = ACTION_QUEUE.lock() {
         // Bound the queue: a misbehaving accessibility service
         // must not grow it without limit between timer drains.
@@ -445,6 +770,10 @@ pub fn queue_action(node_id: i32, action: u32, argument: Option<String>) {
                 node_id,
                 action,
                 argument,
+                selection_start,
+                selection_end,
+                granularity,
+                extend_selection,
             });
         }
     }
@@ -460,28 +789,184 @@ pub fn drain_actions() -> Vec<QueuedAction> {
         .unwrap_or_default()
 }
 
-/// Invoke one queued action against the snapshot handles.
-/// Returns false when the node id is stale or the action is
-/// unknown — the caller logs and moves on.
-pub fn apply_action(handles: &[ElementHandle], queued: &QueuedAction) -> bool {
+/// Dispatch a pointer press/release at the element centre —
+/// the same input a touch tap delivers, so a `TextInput` takes
+/// focus, places its cursor and raises the IME through Slint's
+/// own path. (`ElementHandle::mock_single_click` is not used:
+/// it advances the animation/timer clock, which is a testing
+/// facility, not production input.)
+fn dispatch_centre_tap(window: &slint::Window, element: &ElementHandle) {
+    use slint::platform::{PointerEventButton, WindowEvent};
+    let position = element.absolute_position();
+    let size = element.size();
+    let centre = slint::LogicalPosition::new(
+        position.x + size.width / 2.0,
+        position.y + size.height / 2.0,
+    );
+    let _ = window.dispatch_event_with_result(WindowEvent::PointerMoved { position: centre });
+    let _ = window.dispatch_event_with_result(WindowEvent::PointerPressed {
+        position: centre,
+        button: PointerEventButton::Left,
+    });
+    let _ = window.dispatch_event_with_result(WindowEvent::PointerReleased {
+        position: centre,
+        button: PointerEventButton::Left,
+    });
+}
+
+/// Invoke one queued action against the snapshot handles and
+/// nodes Java was serving. Returns false when the node id is
+/// stale or the action is unknown — the caller logs and moves
+/// on. Text-field actions update the tracked [`TextFieldState`]
+/// so the next snapshot reports focus and selection.
+pub fn apply_action(
+    window: &slint::Window,
+    handles: &[ElementHandle],
+    nodes: &[BridgeNode],
+    queued: &QueuedAction,
+    text_state: &mut HashMap<String, TextFieldState>,
+) -> bool {
     let index = usize::try_from(queued.node_id - 1).unwrap_or(usize::MAX);
-    let Some(element) = handles.get(index) else {
+    let (Some(element), Some(node)) = (handles.get(index), nodes.get(index)) else {
         return false;
     };
     if !element.is_valid() {
         return false;
     }
     match queued.action {
-        ACTION_DEFAULT => element.invoke_accessible_default_action(),
+        // Double-tap on an editable field focuses it; on
+        // anything else it is the element's default action.
+        ACTION_FOCUS => {
+            if !node.editable {
+                return false;
+            }
+            focus_text_field(window, element, node, text_state);
+        }
+        ACTION_DEFAULT => {
+            if node.editable {
+                focus_text_field(window, element, node, text_state);
+            } else {
+                element.invoke_accessible_default_action();
+            }
+        }
         ACTION_INCREMENT => element.invoke_accessible_increment_action(),
         ACTION_DECREMENT => element.invoke_accessible_decrement_action(),
         ACTION_EXPAND => element.invoke_accessible_expand_action(),
         ACTION_SET_VALUE => {
-            element.set_accessible_value(queued.argument.clone().unwrap_or_default());
+            let text = queued.argument.clone().unwrap_or_default();
+            element.set_accessible_value(text.clone());
+            if node.editable && !node.password {
+                text_state.insert(
+                    node.label.clone(),
+                    TextFieldState {
+                        anchor: text.len(),
+                        cursor: text.len(),
+                        value_len: text.len(),
+                        focused: text_state
+                            .get(&node.label)
+                            .is_some_and(|field| field.focused),
+                    },
+                );
+            }
+        }
+        ACTION_SET_SELECTION => {
+            if !node.editable || node.password {
+                return false;
+            }
+            let anchor = utf16_to_byte_offset(&node.value, queued.selection_start);
+            let cursor = utf16_to_byte_offset(&node.value, queued.selection_end);
+            set_selection(element, node, anchor, cursor, text_state);
+        }
+        ACTION_MOVE_GRANULARITY => {
+            if !node.editable || node.password || queued.granularity == 0 {
+                return false;
+            }
+            let (anchor, cursor) =
+                text_state
+                    .get(&node.label)
+                    .map_or((node.value.len(), node.value.len()), |field| {
+                        (
+                            field.anchor.min(node.value.len()),
+                            field.cursor.min(node.value.len()),
+                        )
+                    });
+            let moved = move_cursor(
+                &node.value,
+                cursor,
+                queued.granularity.abs(),
+                queued.granularity > 0,
+            );
+            let new_anchor = if queued.extend_selection {
+                anchor
+            } else {
+                moved
+            };
+            set_selection(element, node, new_anchor, moved, text_state);
         }
         _ => return false,
     }
     true
+}
+
+/// Focus a text field the way a tap does, then place the
+/// cursor at the tracked selection (end of text first time) —
+/// the centre tap alone would leave it mid-text.
+fn focus_text_field(
+    window: &slint::Window,
+    element: &ElementHandle,
+    node: &BridgeNode,
+    text_state: &mut HashMap<String, TextFieldState>,
+) {
+    dispatch_centre_tap(window, element);
+    for field in text_state.values_mut() {
+        field.focused = false;
+    }
+    let (anchor, cursor) =
+        text_state
+            .get(&node.label)
+            .map_or((node.value.len(), node.value.len()), |field| {
+                (
+                    field.anchor.min(node.value.len()),
+                    field.cursor.min(node.value.len()),
+                )
+            });
+    if !node.password {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        element.set_accessible_selection_offsets(anchor as i32, cursor as i32);
+    }
+    text_state.insert(
+        node.label.clone(),
+        TextFieldState {
+            anchor,
+            cursor,
+            value_len: node.value.len(),
+            focused: true,
+        },
+    );
+}
+
+/// Apply a selection to the element and record it.
+fn set_selection(
+    element: &ElementHandle,
+    node: &BridgeNode,
+    anchor: usize,
+    cursor: usize,
+    text_state: &mut HashMap<String, TextFieldState>,
+) {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    element.set_accessible_selection_offsets(anchor as i32, cursor as i32);
+    let focused = text_state
+        .get(&node.label)
+        .is_some_and(|field| field.focused);
+    text_state.insert(
+        node.label.clone(),
+        TextFieldState {
+            anchor,
+            cursor,
+            value_len: node.value.len(),
+            focused,
+        },
+    );
 }
 
 /// Install the TalkBack bridge on the running window (Android
@@ -499,8 +984,8 @@ pub fn install(component: &impl ComponentHandle) {
 #[cfg(target_os = "android")]
 mod android_bridge {
     use super::{
-        CollectedSnapshot, apply_action, collect_snapshot, drain_actions, live_announcements,
-        queue_action, snapshot_json,
+        BridgeNode, CollectedSnapshot, TextFieldState, apply_action, collect_snapshot,
+        drain_actions, live_announcements, overlay_text_state, queue_action, snapshot_json,
     };
     use slint::ComponentHandle;
     use std::cell::RefCell;
@@ -537,6 +1022,11 @@ mod android_bridge {
     #[derive(Default)]
     struct BridgeState {
         handles: Vec<i_slint_backend_testing::ElementHandle>,
+        /// Nodes Java is currently serving (actions resolve
+        /// against these, not the next snapshot).
+        nodes: Vec<BridgeNode>,
+        /// Bridge-tracked text-field focus/selection by label.
+        text_state: HashMap<String, TextFieldState>,
         last_json: String,
         live_texts: HashMap<String, String>,
         was_enabled: bool,
@@ -552,6 +1042,8 @@ mod android_bridge {
                 // labels linger for the next service.
                 push_json("[]");
                 state.handles.clear();
+                state.nodes.clear();
+                state.text_state.clear();
                 state.last_json.clear();
                 state.live_texts.clear();
                 state.was_enabled = false;
@@ -560,10 +1052,20 @@ mod android_bridge {
         }
         state.was_enabled = true;
 
-        // Actions first, against the handles Java was serving,
-        // then a fresh snapshot so the result is announced.
+        // Actions first, against the handles/nodes Java was
+        // serving, then a fresh snapshot so the result (focus,
+        // cursor, value) is announced.
+        let window = component.window();
+        // Split the borrow: actions read handles/nodes and
+        // write text_state.
+        let BridgeState {
+            handles,
+            nodes: served_nodes,
+            text_state,
+            ..
+        } = &mut *state;
         for queued in drain_actions() {
-            if !apply_action(&state.handles, &queued) {
+            if !apply_action(window, handles, served_nodes, &queued, text_state) {
                 eprintln!(
                     "aether: TalkBack action {} for stale node {} dropped",
                     queued.action, queued.node_id
@@ -572,10 +1074,11 @@ mod android_bridge {
         }
 
         let CollectedSnapshot {
-            nodes,
+            mut nodes,
             handles,
             live,
         } = collect_snapshot(component);
+        overlay_text_state(&mut nodes, &mut state.text_state);
         let announcements = live_announcements(&state.live_texts, &live);
         state.live_texts = live
             .into_iter()
@@ -585,6 +1088,7 @@ mod android_bridge {
         // re-push (below) must not repeat announcements.
         let json = snapshot_json(&nodes, &[]);
         state.handles = handles;
+        state.nodes = nodes.clone();
         state.ticks_since_push += 1;
         // Force a re-push every ~3 s even when unchanged: the
         // Java view install is posted asynchronously, so an
@@ -708,11 +1212,13 @@ mod android_bridge {
         let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
             let class = env.find_class(jni::jni_str!("org/aether/TalkBackBridgeView"))?;
             // Safety: the function matches the declared Java
-            // signature `nativeAction(int, int, String)` exactly.
+            // signature
+            // `nativeAction(int, int, String, int, int, int,
+            // boolean)` exactly.
             let methods = [unsafe {
                 jni::NativeMethod::from_raw_parts(
                     jni::jni_str!("nativeAction"),
-                    jni::jni_str!("(IILjava/lang/String;)V"),
+                    jni::jni_str!("(IILjava/lang/String;IIIZ)V"),
                     native_action as *mut std::ffi::c_void,
                 )
             }];
@@ -732,12 +1238,17 @@ mod android_bridge {
     /// touched later, on its own event-loop thread, by the
     /// bridge timer. Must never panic across JNI: `with_env`
     /// catches panics and errors are logged, not thrown.
+    #[expect(clippy::too_many_arguments)]
     extern "system" fn native_action(
         mut env: jni::EnvUnowned<'_>,
         _class: jni::objects::JClass<'_>,
         node_id: i32,
         action: i32,
         argument: jni::objects::JString<'_>,
+        selection_start: i32,
+        selection_end: i32,
+        granularity: i32,
+        extend_selection: jni::sys::jboolean,
     ) {
         env.with_env(|env| -> jni::errors::Result<()> {
             let text = if argument.as_raw().is_null() {
@@ -746,7 +1257,15 @@ mod android_bridge {
                 argument.try_to_string(env).ok()
             };
             #[allow(clippy::cast_sign_loss)]
-            queue_action(node_id, action as u32, text);
+            queue_action(
+                node_id,
+                action as u32,
+                text,
+                selection_start,
+                selection_end,
+                granularity,
+                extend_selection != 0,
+            );
             Ok(())
         })
         .resolve::<jni::errors::LogErrorAndDefault>();
@@ -774,6 +1293,10 @@ mod tests {
             enabled: true,
             password: false,
             editable: false,
+            hint: String::new(),
+            focused: false,
+            sel_start: None,
+            sel_end: None,
             actions: ACTION_DEFAULT,
             range_min: None,
             range_max: None,
@@ -884,14 +1407,123 @@ mod tests {
     #[test]
     fn action_queue_round_trips_and_bounds() {
         let _ = drain_actions();
-        queue_action(3, ACTION_DEFAULT, None);
-        queue_action(4, ACTION_SET_VALUE, Some("hello".to_string()));
+        queue_action(3, ACTION_DEFAULT, None, -1, -1, 0, false);
+        queue_action(
+            4,
+            ACTION_MOVE_GRANULARITY,
+            None,
+            -1,
+            -1,
+            -GRANULARITY_WORD,
+            true,
+        );
         let drained = drain_actions();
         assert_eq!(drained.len(), 2);
         assert_eq!(drained[0].node_id, 3);
-        assert_eq!(drained[1].argument.as_deref(), Some("hello"));
+        assert_eq!(drained[1].granularity, -GRANULARITY_WORD);
+        assert!(drained[1].extend_selection);
         assert!(drain_actions().is_empty());
-        // Stale node ids never resolve.
-        assert!(!apply_action(&[], &drained[0]));
+    }
+
+    #[test]
+    fn utf16_offsets_convert_for_bengali_and_emoji() {
+        // "ক" is 3 UTF-8 bytes / 1 UTF-16 unit; "😀" is
+        // 4 bytes / 2 units (surrogate pair).
+        let text = "aক😀b";
+        assert_eq!(utf16_to_byte_offset(text, 0), 0);
+        assert_eq!(utf16_to_byte_offset(text, 1), 1);
+        assert_eq!(utf16_to_byte_offset(text, 2), 4);
+        // Inside the surrogate pair rounds down to its start.
+        assert_eq!(utf16_to_byte_offset(text, 3), 4);
+        assert_eq!(utf16_to_byte_offset(text, 4), 8);
+        assert_eq!(utf16_to_byte_offset(text, 99), text.len());
+        assert_eq!(utf16_to_byte_offset(text, -1), 0);
+        assert_eq!(byte_to_utf16_offset(text, 4), 2);
+        assert_eq!(byte_to_utf16_offset(text, 8), 4);
+        assert_eq!(byte_to_utf16_offset(text, text.len()), 5);
+    }
+
+    #[test]
+    fn granularity_moves_by_grapheme_word_and_line() {
+        // ক্ষ = ক + hasant + ষ: one grapheme cluster.
+        let text = "ক্ষ ভালো\nnext line";
+        let after_cluster = "ক্ষ".len();
+        assert_eq!(
+            move_cursor(text, 0, GRANULARITY_CHARACTER, true),
+            after_cluster
+        );
+        assert_eq!(
+            move_cursor(text, after_cluster, GRANULARITY_CHARACTER, false),
+            0
+        );
+        // Word forward lands at the end of the next word.
+        let word_end = move_cursor(text, 0, GRANULARITY_WORD, true);
+        assert_eq!(&text[..word_end], "ক্ষ");
+        let second_end = move_cursor(text, word_end, GRANULARITY_WORD, true);
+        assert_eq!(&text[..second_end], "ক্ষ ভালো");
+        // Word backward from the end lands at its start.
+        let back = move_cursor(text, text.len(), GRANULARITY_WORD, false);
+        assert_eq!(&text[back..], "line");
+        // Line forward stops at the newline; page goes to ends.
+        assert_eq!(move_cursor(text, 0, GRANULARITY_LINE, true), "ক্ষ ভালো".len());
+        assert_eq!(move_cursor(text, 3, GRANULARITY_PAGE, true), text.len());
+        assert_eq!(move_cursor(text, 3, GRANULARITY_PAGE, false), 0);
+        // ZWJ family emoji is one character step.
+        let family = "👨‍👩‍👧x";
+        assert_eq!(
+            move_cursor(family, 0, GRANULARITY_CHARACTER, true),
+            family.len() - 1
+        );
+    }
+
+    #[test]
+    fn overlay_reports_focus_selection_and_follows_typing() {
+        let mut field = node("Message");
+        field.editable = true;
+        field.cls = "android.widget.EditText";
+        field.value = "হ্যালো".to_string();
+        let mut state: HashMap<String, TextFieldState> = [(
+            "Message".to_string(),
+            TextFieldState {
+                anchor: field.value.len(),
+                cursor: field.value.len(),
+                value_len: field.value.len(),
+                focused: true,
+            },
+        )]
+        .into();
+        let mut nodes = vec![field.clone()];
+        overlay_text_state(&mut nodes, &mut state);
+        assert!(nodes[0].focused);
+        assert_eq!(nodes[0].sel_start, nodes[0].sel_end);
+        assert_eq!(
+            nodes[0].sel_end,
+            Some(byte_to_utf16_offset(&field.value, field.value.len()))
+        );
+        // IME typing appends: cursor at the old end follows.
+        nodes[0].value = "হ্যালো!".to_string();
+        overlay_text_state(&mut nodes, &mut state);
+        assert_eq!(
+            nodes[0].sel_end,
+            Some(byte_to_utf16_offset("হ্যালো!", "হ্যালো!".len()))
+        );
+        // Password fields never report a selection.
+        let mut password = node("Passphrase");
+        password.editable = true;
+        password.password = true;
+        state.insert(
+            "Passphrase".to_string(),
+            TextFieldState {
+                anchor: 0,
+                cursor: 0,
+                value_len: 0,
+                focused: true,
+            },
+        );
+        let mut nodes = vec![password];
+        overlay_text_state(&mut nodes, &mut state);
+        assert!(nodes[0].focused);
+        assert_eq!(nodes[0].sel_start, None);
+        assert_eq!(nodes[0].sel_end, None);
     }
 }

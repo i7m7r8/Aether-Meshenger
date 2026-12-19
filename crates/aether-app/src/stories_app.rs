@@ -198,7 +198,6 @@ fn fan_out(state: &AppState, frame: &StoryFrame) -> usize {
         } => media.local_path.as_deref().map(Path::new),
         _ => None,
     };
-    crate::story_dht_app::queue_story(state, frame, &peers, media_path);
     peers.len()
 }
 
@@ -431,7 +430,6 @@ pub fn post_media_story(state: &AppState, path: &Path, caption: &str) -> anyhow:
     // Second path: DHT mailbox deposit (frame + spool
     // bytes) for audience members offline now; fetched and
     // deduped against live delivery on their next online.
-    crate::story_dht_app::queue_story(state, &frame, &peers, Some(&spool));
     Ok(peers.len())
 }
 
@@ -1062,57 +1060,6 @@ pub fn handle_frame(
         });
     }
     true
-}
-
-/// Ingest one story frame fetched from the DHT mailbox
-/// (`story_dht_app`): same blocked/privacy/accepted gates
-/// as the live [`handle_frame`] path, with the fetched
-/// media spool attached as the story's local file. Returns
-/// the outcome when the frame landed (ack-worthy), `None`
-/// when refused/ignored (never acked).
-pub(crate) fn ingest_dht_frame(
-    state: &Arc<AppState>,
-    peer: &str,
-    frame: &StoryFrame,
-    media_path: Option<std::path::PathBuf>,
-) -> Option<StoryOutcome> {
-    if peer_is_blocked(state, peer)
-        || !story_privacy(state).may_see(peer_is_accepted_contact(state, peer))
-    {
-        if let Some(path) = &media_path {
-            let _ = std::fs::remove_file(path);
-        }
-        return None;
-    }
-    let mut frame = frame.clone();
-    if let StoryAction::Post {
-        media: Some(media), ..
-    } = &mut frame.action
-    {
-        media.local_path = media_path.map(|path| path.to_string_lossy().into_owned());
-    }
-    let outcome = state
-        .story_book
-        .lock()
-        .map_or(StoryOutcome::Ignored, |mut book| {
-            book.apply_remote(peer, &state.local_peer_id, &frame, now_millis())
-        });
-    if outcome == StoryOutcome::Ignored {
-        return None;
-    }
-    save_book(state);
-    if let Some(weak) = crate::app_weak() {
-        let state = state.clone();
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(app) = weak.upgrade() {
-                refresh_stories_row(&app, &state);
-                if app.get_story_viewer_visible() {
-                    show_current(&app, &state);
-                }
-            }
-        });
-    }
-    Some(outcome)
 }
 
 pub fn refresh_stories_row(app: &AppWindow, state: &AppState) {

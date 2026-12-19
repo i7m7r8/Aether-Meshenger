@@ -325,6 +325,22 @@ fn announce_due(last_millis: u64, now: u64, battery_announce: Duration) -> bool 
     now.saturating_sub(last_millis) >= delay
 }
 
+/// Shared BEP 44 client for the DHT mailbox modules (generic,
+/// story, group media): the rendezvous state's client, started
+/// lazily exactly as the announce tick starts it. `None` when
+/// DHT discovery is off or the client cannot start — callers
+/// stay queued, never fake a publish.
+pub(crate) fn dht_client(state: &AppState) -> Option<RendezvousDht> {
+    if !state.dht_enabled() {
+        return None;
+    }
+    let mut guard = state.rendezvous.lock().ok()?;
+    if guard.dht.is_none() {
+        guard.dht = RendezvousDht::new().ok();
+    }
+    guard.dht.clone()
+}
+
 /// One lifecycle tick from the node task: maintain the prekey
 /// store, and when due (and DHT is on) announce rendezvous
 /// presence/prekey infohashes. Also refreshes dial candidates

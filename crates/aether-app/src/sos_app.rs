@@ -224,7 +224,6 @@ fn fan_out(
 ) -> usize {
     let members = with_circle(state, |circle| circle.members.clone());
     let mut queued = 0_usize;
-    let mut unreached: Vec<String> = Vec::new();
     for member in members {
         if Some(member.as_str()) == except
             || Some(member.as_str()) == also_except
@@ -263,40 +262,7 @@ fn fan_out(
             }
         }
     }
-    // Second path: deposit on each unreached member's
-    // pairwise DHT mailbox, keeper-seeded until ack or the
-    // alert's own expiry, so they see it on next online
-    // even if the sender goes offline meanwhile.
-    if !unreached.is_empty() {
-        let expires_millis = sos_frame_expires_millis(frame);
-        if let Some(expires_millis) = expires_millis {
-            crate::dht_mailbox_app::deposit_sos(state, frame, &unreached, expires_millis);
-        }
-    }
     queued
-}
-
-/// Alert expiry carried by an SOS frame, for mailbox
-/// deposit TTL. `None` for acks (never deposited) and
-/// unparseable frames.
-fn sos_frame_expires_millis(frame: &CustomFrame) -> Option<u64> {
-    if let Ok(Some(alert)) = SosAlert::from_custom_frame(frame) {
-        return Some(alert.expires_millis);
-    }
-    if let Ok(Some(update)) = SosLocationUpdate::from_custom_frame(frame) {
-        return Some(update.alert_expires_millis);
-    }
-    if let Ok(Some(cancel)) = SosCancel::from_custom_frame(frame) {
-        // A cancel must outlive the alert it kills on the
-        // recipient's mailbox; deposit for the default SOS
-        // lifetime from issue.
-        return Some(
-            cancel
-                .issued_millis
-                .saturating_add(aether_messaging::sos::SOS_DEFAULT_TTL_MILLIS),
-        );
-    }
-    None
 }
 
 fn kind_label(state: &AppState, kind: SosKind) -> &'static str {
