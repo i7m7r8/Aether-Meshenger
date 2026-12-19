@@ -162,7 +162,6 @@ impl PeerCallSignaling {
     /// # Errors
     ///
     /// Same as [`Self::outgoing`].
-    #[expect(clippy::too_many_arguments)]
     pub fn outgoing_with_call_id(
         call_id: Uuid,
         session_secret: &[u8],
@@ -217,13 +216,13 @@ impl PeerCallSignaling {
         let call_id = envelope.call_id;
         let mut receiver = SignalingReceiver::new(session_secret, call_id, peer_id, local_id)
             .map_err(|e| e.to_string())?;
-        let verified = receiver
+        let authenticated = receiver
             .verify_signed(envelope, now_millis, verifier, true)
             .map_err(|e| e.to_string())?;
         let mut sender = SignalingSender::new(session_secret, call_id, local_id, peer_id)
             .map_err(|e| e.to_string())?;
         sender
-            .note_remote_offer(&verified)
+            .note_remote_offer(&authenticated)
             .map_err(|e| e.to_string())?;
         Ok((
             Self {
@@ -231,7 +230,7 @@ impl PeerCallSignaling {
                 sender,
                 receiver,
             },
-            verified,
+            authenticated,
         ))
     }
 
@@ -263,6 +262,14 @@ impl PeerCallSignaling {
         now_millis: u64,
         signer: &dyn SignalingSigner,
     ) -> Result<AuthenticatedSignaling, String> {
+        // Terminated means terminated in both directions:
+        // the sender half alone only knows about a hangup
+        // *we* sealed, so without this check a hangup
+        // received from the peer still left our sender able
+        // to seal ICE / answers onto the dead call.
+        if self.is_terminated() {
+            return Err("call signalling already terminated by hangup".to_string());
+        }
         self.sender
             .seal_signed(signal, now_millis, signer)
             .map_err(|e| e.to_string())
@@ -280,6 +287,14 @@ impl PeerCallSignaling {
         now_millis: u64,
         verifier: &dyn SignalingVerifier,
     ) -> Result<VerifiedSignaling, String> {
+        // Symmetric to `seal`: once we sealed a hangup the
+        // call is over, so late ICE / answers from the peer
+        // are dropped instead of acted on. (A fresh offer
+        // never reaches here — the books start new state
+        // for a new call id before verifying it.)
+        if self.sender.is_terminated() {
+            return Err("call signalling already terminated by hangup".to_string());
+        }
         self.receiver
             .verify_signed(envelope, now_millis, verifier, true)
             .map_err(|e| e.to_string())
@@ -420,11 +435,11 @@ impl CallSignalingBook {
                     // Duplicate / renegotiation on the same
                     // call id: the existing receiver rejects
                     // it; state is never reset by a replay.
-                    let verified = entry.current.verify(envelope, now_millis, verifier)?;
-                    return Ok(verified.into_payload());
+                    let authenticated = entry.current.verify(envelope, now_millis, verifier)?;
+                    return Ok(authenticated.into_payload());
                 }
             }
-            let (next, verified) = PeerCallSignaling::incoming(
+            let (next, authenticated) = PeerCallSignaling::incoming(
                 session_secret,
                 local_id,
                 peer_id,
@@ -444,7 +459,7 @@ impl CallSignalingBook {
                     );
                 }
             }
-            return Ok(verified.into_payload());
+            return Ok(authenticated.into_payload());
         }
         let entry = self
             .peers
@@ -453,8 +468,8 @@ impl CallSignalingBook {
         if entry.retired_call_ids.contains(&envelope.call_id) {
             return Err("signalling for a retired call id (replay)".to_string());
         }
-        let verified = entry.current.verify(envelope, now_millis, verifier)?;
-        Ok(verified.into_payload())
+        let authenticated = entry.current.verify(envelope, now_millis, verifier)?;
+        Ok(authenticated.into_payload())
     }
 }
 
@@ -503,7 +518,6 @@ impl GroupLegSignalingBook {
     /// Returns the reason when there is no leg state for a
     /// non-offer message, the leg already offered, or
     /// sealing fails.
-    #[expect(clippy::too_many_arguments)]
     pub fn seal(
         &mut self,
         session_secret: &[u8],
@@ -541,7 +555,7 @@ impl GroupLegSignalingBook {
 
     /// Verify one incoming leg envelope from `peer_id` for
     /// group call `call_id`, hybrid signature required, and
-    /// return the verified payload. The envelope call id
+    /// return the authenticated payload. The envelope call id
     /// must be exactly this group call; an offer starts the
     /// leg, anything else must belong to a known leg.
     ///
@@ -550,7 +564,6 @@ impl GroupLegSignalingBook {
     /// Returns the reason on any failed check (MAC,
     /// signature, replay, expiry, offer binding) or a
     /// non-offer frame with no leg state.
-    #[expect(clippy::too_many_arguments)]
     pub fn open(
         &mut self,
         session_secret: &[u8],
@@ -566,15 +579,15 @@ impl GroupLegSignalingBook {
         }
         let key = (peer_id.to_string(), call_id);
         if let Some(leg) = self.legs.get_mut(&key) {
-            let verified = leg.verify(envelope, now_millis, verifier)?;
-            return Ok(verified.into_payload());
+            let authenticated = leg.verify(envelope, now_millis, verifier)?;
+            return Ok(authenticated.into_payload());
         }
         if !matches!(envelope.payload, CallSignaling::Offer(_)) {
             return Err(format!(
                 "no group leg signalling state for peer {peer_id} in this call"
             ));
         }
-        let (leg, verified) = PeerCallSignaling::incoming(
+        let (leg, authenticated) = PeerCallSignaling::incoming(
             session_secret,
             local_id,
             peer_id,
@@ -583,7 +596,7 @@ impl GroupLegSignalingBook {
             verifier,
         )?;
         self.insert(peer_id, call_id, leg);
-        Ok(verified.into_payload())
+        Ok(authenticated.into_payload())
     }
 }
 
@@ -673,7 +686,7 @@ mod tests {
             alice.open(&answer).unwrap(),
             CallSignaling::Answer(_)
         ));
-        let ice = alice.seal(CallSignaling::IceCandidate("{\"candidate\":\"x\"}".into()));
+        let ice = alice.seal(CallSignaling::IceCandidate("{\"candidate\":\"candidate:1 1 udp 2130706431 192.168.1.2 54321 typ host\",\"sdpMid\":\"0\",\"sdpMLineIndex\":0}".into()));
         assert!(matches!(
             bob.open(&ice).unwrap(),
             CallSignaling::IceCandidate(_)
@@ -683,7 +696,9 @@ mod tests {
             alice.open(&hangup).unwrap(),
             CallSignaling::Hangup
         ));
-        // Nothing after hangup, either direction.
+        // Nothing after hangup, either direction: Bob sealed
+        // it, and Alice received it — her sender must refuse
+        // too, not just his.
         assert!(
             bob.book
                 .seal(
@@ -693,6 +708,19 @@ mod tests {
                     CallSignaling::Hangup,
                     NOW,
                     &bob.signer
+                )
+                .is_err()
+        );
+        assert!(
+            alice
+                .book
+                .seal(
+                    SECRET,
+                    alice.local_id,
+                    alice.peer_id,
+                    CallSignaling::IceCandidate("{}".into()),
+                    NOW,
+                    &alice.signer
                 )
                 .is_err()
         );
@@ -881,6 +909,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
     fn group_leg_hybrid_signed_round_trip_and_rejections() {
         let (alice, bob) = sides();
         let call_id = Uuid::now_v7();
@@ -979,7 +1008,7 @@ mod tests {
             &mut alice_legs,
             &alice,
             call_id,
-            CallSignaling::IceCandidate("{\"candidate\":\"x\"}".into()),
+            CallSignaling::IceCandidate("{\"candidate\":\"candidate:1 1 udp 2130706431 192.168.1.2 54321 typ host\",\"sdpMid\":\"0\",\"sdpMLineIndex\":0}".into()),
         )
         .unwrap();
         assert!(matches!(

@@ -230,18 +230,17 @@ pub fn sample_shared(input: Option<&CoachInput>) -> (CoachAdvice, f32) {
             0.0,
         );
     };
-    match input {
-        Some(input) => guard.get_or_insert_with(CallCoach::default).sample(input),
-        None => {
-            *guard = None;
-            (
-                CoachAdvice {
-                    grade: CoachGrade::Measuring,
-                    tip: CoachTip::Measuring,
-                },
-                0.0,
-            )
-        }
+    if let Some(input) = input {
+        guard.get_or_insert_with(CallCoach::default).sample(input)
+    } else {
+        *guard = None;
+        (
+            CoachAdvice {
+                grade: CoachGrade::Measuring,
+                tip: CoachTip::Measuring,
+            },
+            0.0,
+        )
     }
 }
 

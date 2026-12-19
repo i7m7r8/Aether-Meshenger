@@ -49,6 +49,15 @@ pub struct ReadinessInput {
     pub has_known_addr: bool,
     /// DHT discovery enabled (dial-by-ID lookup possible).
     pub dht_enabled: bool,
+    /// The DHT lookup already ran and found nothing (the
+    /// dial path, after `call_peer_addr`). False on the
+    /// pre-lookup pill, where "no address yet + DHT on" is
+    /// honestly a lookup warning; true once the lookup is
+    /// exhausted, when there is no route at all and the
+    /// route — not a downstream check like the missing
+    /// session the unreachable peer also lacks — is the
+    /// blocker the user must hear about.
+    pub route_lookup_exhausted: bool,
     pub presence: PeerPresence,
     /// Android mic (+camera for video) permission.
     /// `None` = platform has no runtime permission model.
@@ -76,6 +85,7 @@ impl Default for ReadinessInput {
             has_session: true,
             has_known_addr: true,
             dht_enabled: true,
+            route_lookup_exhausted: false,
             presence: PeerPresence::Unknown,
             permissions_granted: None,
             always_relay: false,
@@ -221,7 +231,7 @@ pub fn assess(input: &ReadinessInput) -> ReadinessReport {
         ExpectedRoute::RelayOnly
     } else if input.has_known_addr {
         ExpectedRoute::DirectKnownAddr
-    } else if input.dht_enabled {
+    } else if input.dht_enabled && !input.route_lookup_exhausted {
         ExpectedRoute::DhtLookupThenDirect
     } else {
         ExpectedRoute::NoRoute
@@ -283,10 +293,11 @@ pub fn assess(input: &ReadinessInput) -> ReadinessReport {
         Check::Presence,
         match input.presence {
             PeerPresence::Online => CheckStatus::Pass,
-            PeerPresence::Away => CheckStatus::Warn,
-            // Last-seen / unknown is not "offline": the peer
-            // may simply hide presence. Warn, never block.
-            PeerPresence::LastSeen | PeerPresence::Unknown => CheckStatus::Warn,
+            // Away / last-seen / unknown is not "offline":
+            // the peer may simply hide presence. Warn, never block.
+            PeerPresence::Away | PeerPresence::LastSeen | PeerPresence::Unknown => {
+                CheckStatus::Warn
+            }
         },
     ));
 
@@ -559,6 +570,17 @@ mod tests {
         let report = assess(&input);
         assert_eq!(report.route, ExpectedRoute::NoRoute);
         assert_eq!(report.blocker, Some(Check::Route));
+        // Dial path: the DHT lookup already ran and found
+        // nothing. No route at all — and the route, not the
+        // session the unreachable peer also lacks, is the
+        // blocker reported.
+        input.dht_enabled = true;
+        input.route_lookup_exhausted = true;
+        input.has_session = false;
+        let report = assess(&input);
+        assert_eq!(report.route, ExpectedRoute::NoRoute);
+        assert_eq!(report.verdict, Verdict::Blocked);
+        assert_eq!(report.blocker, Some(Check::Route));
     }
 
     #[test]
@@ -620,7 +642,7 @@ mod tests {
         }
     }
 
-    fn group<'a>(members: &'a [GroupMemberInput]) -> GroupReadinessInput<'a> {
+    fn group(members: &[GroupMemberInput]) -> GroupReadinessInput<'_> {
         GroupReadinessInput {
             video: false,
             already_in_call: false,

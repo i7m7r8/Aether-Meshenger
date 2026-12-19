@@ -424,7 +424,7 @@ pub(crate) fn export_streaming<W: Write>(
         let mut remaining = size_bytes;
         let mut buffer = vec![0u8; COPY_BYTES];
         while remaining > 0 {
-            let want = remaining.min(COPY_BYTES as u64) as usize;
+            let want = usize::try_from(remaining.min(COPY_BYTES as u64)).unwrap_or(COPY_BYTES);
             let read = file.read(&mut buffer[..want])?;
             if read == 0 {
                 anyhow::bail!("media file changed during backup export: {path}");
@@ -488,11 +488,11 @@ pub(crate) fn export_streaming<W: Write>(
     Ok(BackupSummary {
         identity: PersistedIdentity::from_hex(&meta.identity)?,
         created_at_millis,
-        contacts: contacts as usize,
-        conversations: conversations as usize,
-        messages: messages as usize,
-        records: records as usize,
-        media_files: media_files as usize,
+        contacts: usize::try_from(contacts).unwrap_or(usize::MAX),
+        conversations: usize::try_from(conversations).unwrap_or(usize::MAX),
+        messages: usize::try_from(messages).unwrap_or(usize::MAX),
+        records: usize::try_from(records).unwrap_or(usize::MAX),
+        media_files: usize::try_from(media_files).unwrap_or(usize::MAX),
         media_bytes,
     })
 }
@@ -699,10 +699,11 @@ fn available_space_bytes_existing(path: &Path) -> Option<u64> {
     // f_bavail: blocks available to unprivileged users (the
     // reserved-block-adjusted figure). Field widths vary by
     // libc (Android/Linux/macOS), hence the u128 funnel.
-    let blocks = u128::try_from(stat.f_bavail).ok()?;
-    let block_size = u128::try_from(stat.f_frsize)
-        .ok()
-        .filter(|size| *size > 0)?;
+    let blocks = u128::from(stat.f_bavail);
+    let block_size = u128::from(stat.f_frsize);
+    if block_size == 0 {
+        return None;
+    }
     u64::try_from(blocks.saturating_mul(block_size))
         .ok()
         .or(Some(u64::MAX))
@@ -813,7 +814,7 @@ fn read_payload<R: Read>(reader: &mut R, len: u64) -> anyhow::Result<zeroize::Ze
     let mut buffer = vec![0u8; COPY_BYTES];
     let mut remaining = len;
     while remaining > 0 {
-        let want = remaining.min(COPY_BYTES as u64) as usize;
+        let want = usize::try_from(remaining.min(COPY_BYTES as u64)).unwrap_or(COPY_BYTES);
         match reader.read(&mut buffer[..want]) {
             Ok(0) => {
                 anyhow::bail!("backup decryption failed: wrong passphrase or corrupt file")
@@ -888,7 +889,7 @@ fn consume_media<R: Read>(
     let mut buffer = vec![0u8; COPY_BYTES];
     let mut copy_result: anyhow::Result<()> = Ok(());
     while remaining > 0 {
-        let want = remaining.min(COPY_BYTES as u64) as usize;
+        let want = usize::try_from(remaining.min(COPY_BYTES as u64)).unwrap_or(COPY_BYTES);
         match reader.read(&mut buffer[..want]) {
             Ok(0) => {
                 copy_result = Err(anyhow::anyhow!(
@@ -898,11 +899,11 @@ fn consume_media<R: Read>(
             }
             Ok(read) => {
                 hasher.update(&buffer[..read]);
-                if let Some(file) = file.as_mut() {
-                    if let Err(e) = file.write_all(&buffer[..read]) {
-                        copy_result = Err(e.into());
-                        break;
-                    }
+                if let Some(file) = file.as_mut()
+                    && let Err(e) = file.write_all(&buffer[..read])
+                {
+                    copy_result = Err(e.into());
+                    break;
                 }
                 remaining -= read as u64;
             }
@@ -988,7 +989,7 @@ fn scan<R: Read>(
                 }
                 let mut header_len = [0u8; 4];
                 reader.read_exact(&mut header_len)?;
-                let header_len = u32::from_be_bytes(header_len) as u64;
+                let header_len = u64::from(u32::from_be_bytes(header_len));
                 if 4 + header_len > payload_len {
                     anyhow::bail!("backup decryption failed: wrong passphrase or corrupt file");
                 }
@@ -1079,11 +1080,9 @@ fn scan<R: Read>(
                                 );
                             } else if let Some(old) =
                                 object.get("local_path").and_then(serde_json::Value::as_str)
+                                && !Path::new(old).exists()
                             {
-                                if !Path::new(old).exists() {
-                                    object
-                                        .insert("local_path".to_string(), serde_json::Value::Null);
-                                }
+                                object.insert("local_path".to_string(), serde_json::Value::Null);
                             }
                         }
                         writer.write_row(table, key, &serde_json::to_vec(&value)?)?;
@@ -1129,11 +1128,11 @@ fn scan<R: Read>(
         summary: BackupSummary {
             identity: PersistedIdentity::from_hex(&meta.identity)?,
             created_at_millis: meta.created_at_millis,
-            contacts: contacts as usize,
-            conversations: conversations as usize,
-            messages: messages as usize,
-            records: records as usize,
-            media_files: media_files as usize,
+            contacts: usize::try_from(contacts).unwrap_or(usize::MAX),
+            conversations: usize::try_from(conversations).unwrap_or(usize::MAX),
+            messages: usize::try_from(messages).unwrap_or(usize::MAX),
+            records: usize::try_from(records).unwrap_or(usize::MAX),
+            media_files: usize::try_from(media_files).unwrap_or(usize::MAX),
             media_bytes,
         },
         extra: meta.extra,
@@ -1278,7 +1277,7 @@ mod tests {
         let store = test_store(dir.path());
         // Media bigger than one AEAD chunk, deterministic bytes.
         let media_bytes: Vec<u8> = (0..(CHUNK_BYTES * 2 + 12345))
-            .map(|i| (i % 251) as u8)
+            .map(|i| u8::try_from(i % 251).unwrap_or(0))
             .collect();
         let media_path = dir.path().join("video.mp4");
         std::fs::write(&media_path, &media_bytes).unwrap();

@@ -291,29 +291,24 @@ fn capture(
     // may still exist on a sibling).
     for record in &conversations {
         let key = key_for(state, record);
-        match book.archives.iter_mut().find(|entry| entry.key == key) {
-            Some(entry) => {
-                if entry.archived != record.archived {
-                    entry.archived = record.archived;
-                    entry.updated_millis = next_stamp(changed_at, entry.updated_millis);
-                } else if changed_at.is_some()
-                    && hint_key_matches(state, hint, &key, &conversations)
-                {
-                    entry.updated_millis = next_stamp(changed_at, entry.updated_millis);
-                }
+        if let Some(entry) = book.archives.iter_mut().find(|entry| entry.key == key) {
+            if entry.archived != record.archived {
+                entry.archived = record.archived;
+                entry.updated_millis = next_stamp(changed_at, entry.updated_millis);
+            } else if changed_at.is_some() && hint_key_matches(state, hint, &key, &conversations) {
+                entry.updated_millis = next_stamp(changed_at, entry.updated_millis);
             }
-            None => {
-                // Only archived rows and hinted rows need an
-                // entry; an unarchived row with no entry is
-                // the default everywhere.
-                let hinted = hint_key_matches(state, hint, &key, &conversations);
-                if record.archived || hinted {
-                    book.archives.push(SyncedArchive {
-                        key,
-                        archived: record.archived,
-                        updated_millis: next_stamp(changed_at, 0),
-                    });
-                }
+        } else {
+            // Only archived rows and hinted rows need an
+            // entry; an unarchived row with no entry is
+            // the default everywhere.
+            let hinted = hint_key_matches(state, hint, &key, &conversations);
+            if record.archived || hinted {
+                book.archives.push(SyncedArchive {
+                    key,
+                    archived: record.archived,
+                    updated_millis: next_stamp(changed_at, 0),
+                });
             }
         }
     }
@@ -325,9 +320,8 @@ fn hint_key_matches(
     key: &str,
     conversations: &[ConversationRecord],
 ) -> bool {
-    let id = match hint {
-        Some(OrgHint::Mute(id, _) | OrgHint::Archive(id, _)) => id,
-        _ => return false,
+    let Some(OrgHint::Mute(id, _) | OrgHint::Archive(id, _)) = hint else {
+        return false;
     };
     key_for_id(state, &id.to_string(), conversations) == key
 }
@@ -344,9 +338,9 @@ pub(crate) fn baseline_capture(state: &AppState) {
 
 /// A local organisation change happened: capture it with a
 /// fresh stamp and fan the book out to own devices.
-pub(crate) fn note_local_change(state: &AppState, hint: Option<OrgHint>) {
+pub(crate) fn note_local_change(state: &AppState, hint: Option<&OrgHint>) {
     let mut book = load_book(state);
-    capture(state, &mut book, Some(now_millis()), hint.as_ref());
+    capture(state, &mut book, Some(now_millis()), hint);
     save_book(state, &book);
     crate::linked_devices_app::sync_chat_organization_to_own_devices(state, &book);
 }
@@ -393,11 +387,11 @@ fn apply_book(state: &AppState, book: &ChatOrganizationBook) {
     let conversations = state.store.list_conversations().unwrap_or_default();
     let mut unresolved: Vec<String> = Vec::new();
     let mut resolve = |key: &str| -> Option<String> {
-        let resolved = resolve_key(state, key, &conversations);
-        if resolved.is_none() && !unresolved.iter().any(|existing| existing == key) {
+        let found = resolve_key(state, key, &conversations);
+        if found.is_none() && !unresolved.iter().any(|existing| existing == key) {
             unresolved.push(key.to_string());
         }
-        resolved
+        found
     };
 
     let table = FolderTable {

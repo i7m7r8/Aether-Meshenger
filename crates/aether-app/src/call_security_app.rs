@@ -23,7 +23,7 @@
 //!   identity claim still depends on the safety-number
 //!   comparison, so verified and unverified read
 //!   differently.
-//! - A group call claims end-to-end (SFrame) media
+//! - A group call claims end-to-end (`SFrame`) media
 //!   encryption only while a media key is held for the
 //!   live session; before that it names the per-leg
 //!   window instead of borrowing the E2E label. Per-author
@@ -51,7 +51,7 @@ pub enum CallSecurityKind {
     /// comparison flag for this peer.
     Direct { verified: bool },
     /// Group call; `sframe_armed` is whether a media key
-    /// is held for the live session (SFrame sealing on).
+    /// is held for the live session (`SFrame` sealing on).
     Group { sframe_armed: bool },
 }
 
@@ -151,7 +151,7 @@ mod tests {
                 CallSecurityKind::Direct { verified: true },
             );
             assert_eq!(code, "");
-            assert!(text.is_empty());
+            assert_eq!(text.len(), 0);
         }
     }
 

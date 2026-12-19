@@ -136,8 +136,7 @@ fn serve_one_page(
         .get_conversation(&channel_id.to_string())
         .ok()
         .flatten()
-        .map(|record| record.pinned_message_ids)
-        .unwrap_or_default();
+        .map_or_default(|record| record.pinned_message_ids);
     // Aggregate counts only: the viewer sets behind them
     // stay on this (admin) device.
     let view_counts: Vec<HistoryViewCount> = messages

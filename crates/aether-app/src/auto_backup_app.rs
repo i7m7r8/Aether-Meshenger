@@ -407,7 +407,7 @@ mod tests {
             files_to_prune(&names, 2),
             vec!["aether-auto-1000.aetherbak".to_string()]
         );
-        assert!(files_to_prune(&names, 10).is_empty());
+        assert_eq!(files_to_prune(&names, 10).len(), 0);
         assert_eq!(files_to_prune(&names, 1).len(), 2);
     }
 

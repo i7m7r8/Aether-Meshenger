@@ -45,6 +45,17 @@ use zeroize::Zeroizing;
 
 use crate::{AppState, AppWindow, derive_store_key, is_bn, now_millis, tr, view_once_app};
 
+/// One bundle-media candidate: (media id, transcript
+/// ordinal, kind, local path, MIME type, file name).
+type MediaCandidate = (
+    String,
+    usize,
+    String,
+    PathBuf,
+    Option<String>,
+    Option<String>,
+);
+
 /// Generic file name: no chat title, participant or date.
 const CHAT_EXPORT_FILE_NAME: &str = "aether-chat.txt";
 const CHAT_EXPORT_MIME: &str = "text/plain";
@@ -335,14 +346,14 @@ fn omission_for(state: &AppState, record: &MessageRecord) -> Option<ChatExportOm
 
 fn prepare_message(
     state: &AppState,
-    record: MessageRecord,
+    record: &MessageRecord,
     ordinals: &HashMap<String, usize>,
     reactions: &HashMap<String, Vec<(String, String)>>,
     pinned: &HashSet<String>,
     names: &mut HashMap<String, String>,
     bundle_names: &HashMap<String, (String, u64)>,
 ) -> ChatExportMessage {
-    let omission = omission_for(state, &record);
+    let omission = omission_for(state, record);
     let sender = export_name(state, &record.sender_id, names);
     let reply_to_ordinal = record
         .reply_to
@@ -370,7 +381,7 @@ fn prepare_message(
 
     match record.kind.as_str() {
         "text" | "reply" | "system" => {
-            prepared.body = record.body.clone();
+            prepared.body.clone_from(&record.body);
         }
         "poll" => {
             if let Ok(Some(poll)) = state.store.get_poll(&record.id) {
@@ -455,7 +466,7 @@ impl Iterator for ExportMessages {
             if let Some(record) = self.buffer.pop_front() {
                 return Some(prepare_message(
                     &self.state,
-                    record,
+                    &record,
                     &self.ordinals,
                     &self.reactions,
                     &self.pinned,
@@ -623,14 +634,7 @@ fn write_export(
     let mut ordinals = HashMap::new();
     let mut offset = 0_usize;
     // media_id -> (ordinal, kind, local path, mime, name)
-    let mut candidates: Vec<(
-        String,
-        usize,
-        String,
-        PathBuf,
-        Option<String>,
-        Option<String>,
-    )> = Vec::new();
+    let mut candidates: Vec<MediaCandidate> = Vec::new();
     let mut seen_media: HashSet<String> = HashSet::new();
     let mut media_missing = 0_usize;
     loop {
@@ -771,7 +775,7 @@ fn write_export(
     };
     let file = std::fs::File::create(&transcript_path).map_err(|error| error.to_string())?;
     let mut writer = std::io::BufWriter::new(file);
-    let stats = write_chat_export(&header, &mut messages, &mut writer)
+    let export_stats = write_chat_export(&header, &mut messages, &mut writer)
         .map_err(|error| error.to_string())?;
     writer.flush().map_err(|error| error.to_string())?;
     drop(writer);
@@ -800,7 +804,7 @@ fn write_export(
         let _ = std::fs::remove_dir_all(scratch_dir.join("staging"));
     }
     Ok(ExportOutcome {
-        stats,
+        stats: export_stats,
         media_included,
         media_missing,
     })
@@ -907,7 +911,7 @@ fn export_chat(
                     }
                 }
                 Ok(outcome) if share => {
-                    let stats = outcome.stats;
+                    let export_stats = outcome.stats;
                     #[cfg(target_os = "android")]
                     {
                         match crate::android::share_received_file(&state.data_dir, &path, mime) {
@@ -915,16 +919,16 @@ fn export_chat(
                                 if bn {
                                     format!(
                                         "{}টি বার্তা শেয়ারের জন্য তৈরি ({}টি বাদ)।{}{}",
-                                        stats.messages,
-                                        stats.omitted,
+                                        export_stats.messages,
+                                        export_stats.omitted,
                                         encryption_note,
                                         media_suffix(&outcome)
                                     )
                                 } else {
                                     format!(
                                         "{} messages ready to share ({} omitted).{}{}",
-                                        stats.messages,
-                                        stats.omitted,
+                                        export_stats.messages,
+                                        export_stats.omitted,
                                         encryption_note,
                                         media_suffix(&outcome)
                                     )
@@ -947,18 +951,18 @@ fn export_chat(
                         if bn {
                             format!(
                                 "{}টি বার্তা সেভ হয়েছে: {} ({}টি বাদ)।{}{}",
-                                stats.messages,
+                                export_stats.messages,
                                 path.display(),
-                                stats.omitted,
+                                export_stats.omitted,
                                 encryption_note,
                                 media_suffix(&outcome)
                             )
                         } else {
                             format!(
                                 "{} messages saved: {} ({} omitted).{}{}",
-                                stats.messages,
+                                export_stats.messages,
                                 path.display(),
-                                stats.omitted,
+                                export_stats.omitted,
                                 encryption_note,
                                 media_suffix(&outcome)
                             )
@@ -966,7 +970,7 @@ fn export_chat(
                     }
                 }
                 Ok(outcome) => {
-                    let stats = outcome.stats;
+                    let export_stats = outcome.stats;
                     #[cfg(target_os = "android")]
                     {
                         match crate::android::export_received_file(&path, mime) {
@@ -975,16 +979,16 @@ fn export_chat(
                                 if bn {
                                     format!(
                                         "{}টি বার্তা সেভ হয়েছে: {location} ({}টি বাদ)।{}{}",
-                                        stats.messages,
-                                        stats.omitted,
+                                        export_stats.messages,
+                                        export_stats.omitted,
                                         encryption_note,
                                         media_suffix(&outcome)
                                     )
                                 } else {
                                     format!(
                                         "{} messages saved: {location} ({} omitted).{}{}",
-                                        stats.messages,
-                                        stats.omitted,
+                                        export_stats.messages,
+                                        export_stats.omitted,
                                         encryption_note,
                                         media_suffix(&outcome)
                                     )
@@ -1007,18 +1011,18 @@ fn export_chat(
                         if bn {
                             format!(
                                 "{}টি বার্তা সেভ হয়েছে: {} ({}টি বাদ)।{}{}",
-                                stats.messages,
+                                export_stats.messages,
                                 path.display(),
-                                stats.omitted,
+                                export_stats.omitted,
                                 encryption_note,
                                 media_suffix(&outcome)
                             )
                         } else {
                             format!(
                                 "{} messages saved: {} ({} omitted).{}{}",
-                                stats.messages,
+                                export_stats.messages,
                                 path.display(),
-                                stats.omitted,
+                                export_stats.omitted,
                                 encryption_note,
                                 media_suffix(&outcome)
                             )

@@ -165,7 +165,7 @@ pub const GPS_FIX_TIMEOUT_MILLIS: u64 = 20_000;
 /// Android 17 (API 37) local-network runtime permission. Apps
 /// targeting 37+ are blocked from LAN traffic (mDNS, UDP/TCP
 /// to local addresses) until granted; it lives in the
-/// NEARBY_DEVICES group, so a prior nearby-devices grant
+/// `NEARBY_DEVICES` group, so a prior nearby-devices grant
 /// pre-grants it. Only requested on API 37+ devices (see
 /// [`runtime_permissions_for_sdk`]): older Android grants LAN
 /// access implicitly via `INTERNET`, and Google says not to
@@ -501,6 +501,7 @@ pub struct CallPlatformFacts {
 /// `PowerManager`, `ConnectivityManager`).
 #[cfg(target_os = "android")]
 #[must_use]
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub fn call_platform_facts() -> CallPlatformFacts {
     let Some(app) = android_app() else {
         return CallPlatformFacts::default();
@@ -594,29 +595,28 @@ pub fn call_platform_facts() -> CallPlatformFacts {
                             &[jni::objects::JValue::Object(&network)],
                         )
                         .and_then(|value| value.l())
+                        && !capabilities.is_null()
                     {
-                        if !capabilities.is_null() {
-                            // TRANSPORT_CELLULAR=0, WIFI=1, ETHERNET=3.
-                            let has_transport = |env: &mut jni::Env<'_>, transport: i32| {
-                                env.call_method(
-                                    &capabilities,
-                                    jni::jni_str!("hasTransport"),
-                                    jni::jni_sig!("(I)Z"),
-                                    &[jni::objects::JValue::Int(transport)],
-                                )
-                                .and_then(|value| value.z())
-                                .unwrap_or(false)
-                            };
-                            facts.network_kind_code = if has_transport(env, 1) {
-                                1
-                            } else if has_transport(env, 0) {
-                                2
-                            } else if has_transport(env, 3) {
-                                3
-                            } else {
-                                0
-                            };
-                        }
+                        // TRANSPORT_CELLULAR=0, WIFI=1, ETHERNET=3.
+                        let has_transport = |env: &mut jni::Env<'_>, transport: i32| {
+                            env.call_method(
+                                &capabilities,
+                                jni::jni_str!("hasTransport"),
+                                jni::jni_sig!("(I)Z"),
+                                &[jni::objects::JValue::Int(transport)],
+                            )
+                            .and_then(|value| value.z())
+                            .unwrap_or(false)
+                        };
+                        facts.network_kind_code = if has_transport(env, 1) {
+                            1
+                        } else if has_transport(env, 0) {
+                            2
+                        } else if has_transport(env, 3) {
+                            3
+                        } else {
+                            0
+                        };
                     }
                 }
                 _ => facts.network_kind_code = 4,
@@ -1306,10 +1306,12 @@ fn request_gps_fix_via_vm(
         // measurement time rides along the same way: absent
         // or non-finite is unknown, never "now".
         .map(|fix| {
-            fix.with_elevation(Some(altitude)).with_fix_millis(
-                (fix_time_millis.is_finite() && fix_time_millis > 0.0)
-                    .then_some(fix_time_millis as u64),
-            )
+            #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            // finite and positive checked; saturating float cast
+            let fix_millis = (fix_time_millis.is_finite() && fix_time_millis > 0.0)
+                .then_some(fix_time_millis as u64);
+            fix.with_elevation(Some(altitude))
+                .with_fix_millis(fix_millis)
         });
         // An invalid fix (out-of-range coordinates, unknown
         // accuracy) is no fix, never a shareable position.
@@ -1447,7 +1449,6 @@ pub fn transcode_video_file(
 /// `[trim_start_us, trim_end_us)` of the source (0 end =
 /// to the end); output timestamps restart at zero.
 #[must_use]
-#[expect(clippy::too_many_arguments)]
 pub fn transcode_video_file_trim(
     input: &Path,
     output: &Path,
@@ -2319,6 +2320,7 @@ pub fn share_received_file(data_dir: &Path, path: &Path, mime: &str) -> Result<(
 /// `Intent` constant values, used as literals so no static
 /// field read is needed.
 #[cfg(target_os = "android")]
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn open_file_intent_via_vm(
     vm: &jni::JavaVM,
     activity_raw: jni::sys::jobject,
@@ -2656,11 +2658,11 @@ pub fn multicast_lock_held() -> bool {
 #[cfg(target_os = "android")]
 #[must_use]
 pub fn acquire_multicast_lock() -> bool {
-    if let Ok(guard) = MULTICAST_LOCK.lock() {
-        if guard.is_some() {
-            MULTICAST_LOCK_WANTED.store(true, Ordering::SeqCst);
-            return true;
-        }
+    if let Ok(guard) = MULTICAST_LOCK.lock()
+        && guard.is_some()
+    {
+        MULTICAST_LOCK_WANTED.store(true, Ordering::SeqCst);
+        return true;
     }
     let Some(app) = android_app() else {
         eprintln!(
@@ -3159,7 +3161,7 @@ const COMMUNICATION_DEVICE_MIN_SDK: i32 = 31;
 /// (`AudioManager.setMode(MODE_IN_COMMUNICATION)`) when a call
 /// starts. Call mode routes the mic through the voice-call
 /// path (echo cancellation, voice-call stream) instead of the
-/// AAudio default (Media usage, loudspeaker, no echo
+/// `AAudio` default (Media usage, loudspeaker, no echo
 /// cancellation); the loudspeaker itself is set separately by
 /// [`set_speakerphone`], because call mode alone routes output
 /// to the earpiece. Needs `MODIFY_AUDIO_SETTINGS` (manifest).
@@ -3604,10 +3606,10 @@ extern "system" fn screen_frame_native(
             format: "RGBA".to_string(),
             data: rgba,
         };
-        if let Ok(guard) = SCREEN_TX.lock() {
-            if let Some(tx) = guard.as_ref() {
-                let _ = tx.try_send(frame);
-            }
+        if let Ok(guard) = SCREEN_TX.lock()
+            && let Some(tx) = guard.as_ref()
+        {
+            let _ = tx.try_send(frame);
         }
         Ok(())
     })
@@ -3966,8 +3968,9 @@ mod tests {
         // permission and no local-network permission: asking
         // for either would read as denied forever.
         for sdk in [26, 30, 32] {
-            assert!(
-                runtime_permissions_for_sdk(sdk).is_empty(),
+            assert_eq!(
+                runtime_permissions_for_sdk(sdk).len(),
+                0,
                 "SDK {sdk} must request no startup runtime permission"
             );
         }

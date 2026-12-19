@@ -50,7 +50,7 @@ static WAS_FOREGROUND: Mutex<bool> = Mutex::new(true);
 /// it would double-count failures against the lockout and
 /// keep a second copy of the PIN alive.
 static VERIFY_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-/// Last FLAG_SECURE value this module applied, so the
+/// Last `FLAG_SECURE` value this module applied, so the
 /// locked-overlay forcing below only touches JNI on change.
 static SECURE_APPLIED: Mutex<Option<bool>> = Mutex::new(None);
 
@@ -86,7 +86,7 @@ fn clear_all_pin_fields(app: &AppWindow) {
     app.set_identity_current_passphrase(empty);
 }
 
-/// While the lock overlay is up, force Android FLAG_SECURE
+/// While the lock overlay is up, force Android `FLAG_SECURE`
 /// even when the user's screenshot-block toggle is off:
 /// the pad dots reveal the entered length, and a recents
 /// thumbnail of the lock screen (or a screen recording
@@ -166,12 +166,11 @@ fn call_active(state: &AppState) -> bool {
 pub(crate) fn notification_action_blocked(state: &AppState) -> bool {
     let timeout = LockTimeout::from_seconds(extra(state).app_lock_timeout_secs);
     let call_active = call_active(state);
-    match LOCK.lock() {
-        Ok(mut guard) => guard.notification_action_blocked(now_millis(), timeout, call_active),
-        Err(_) => {
-            warn!("app-lock state poisoned; refusing notification action");
-            true
-        }
+    if let Ok(mut guard) = LOCK.lock() {
+        guard.notification_action_blocked(now_millis(), timeout, call_active)
+    } else {
+        warn!("app-lock state poisoned; refusing notification action");
+        true
     }
 }
 

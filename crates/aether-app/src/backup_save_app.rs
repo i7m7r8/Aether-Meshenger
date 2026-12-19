@@ -53,10 +53,10 @@ pub(crate) fn default_backup_file_name() -> String {
 /// overwrite a same-named file sitting next to the chosen
 /// destination. Callers create it with `create_new`.
 pub(crate) fn partial_sibling(path: &Path) -> PathBuf {
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "aether-backup.yzbak".to_string());
+    let name = path.file_name().map_or_else(
+        || "aether-backup.yzbak".to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
     let partial_name = format!(".{name}.partial-{}", uuid::Uuid::new_v4());
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(partial_name),
@@ -144,7 +144,7 @@ mod tests {
     fn default_name_is_dated_yzbak() {
         let name = default_backup_file_name();
         assert!(name.starts_with("aether-backup-"), "{name}");
-        assert!(name.ends_with(".yzbak"), "{name}");
+        assert!(name.to_ascii_lowercase().ends_with(".yzbak"), "{name}");
         // aether-backup- + YYYY-MM-DD + .yzbak
         assert_eq!(name.len(), "aether-backup-".len() + 10 + ".yzbak".len());
         let date = &name["aether-backup-".len()..name.len() - ".yzbak".len()];

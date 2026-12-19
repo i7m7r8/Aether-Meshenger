@@ -404,7 +404,7 @@ mod tests {
         let mut pin = String::from("2580");
         let capacity = pin.capacity();
         wipe_pin_string(&mut pin);
-        assert!(pin.is_empty());
+        assert_eq!(pin.len(), 0);
         // Capacity is kept (no realloc copy of the digits);
         // the bytes behind it were overwritten with zeroes.
         assert_eq!(pin.capacity(), capacity);

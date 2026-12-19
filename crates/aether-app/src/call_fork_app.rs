@@ -244,7 +244,7 @@ mod tests {
             }
         );
         assert_eq!(fork.winner(), Some("tablet"));
-        assert!(fork.ringing_devices().is_empty());
+        assert_eq!(fork.ringing_devices().len(), 0);
         assert_eq!(fork.hangup_targets(), vec!["tablet".to_string()]);
     }
 
@@ -316,6 +316,6 @@ mod tests {
         assert_eq!(fork.ringing_devices().len(), 2);
         assert_eq!(fork.on_leg_failed("phone"), vec!["tablet".to_string()]);
         assert_eq!(fork.on_leg_failed("tablet"), Vec::<String>::new());
-        assert!(fork.hangup_targets().is_empty());
+        assert_eq!(fork.hangup_targets().len(), 0);
     }
 }

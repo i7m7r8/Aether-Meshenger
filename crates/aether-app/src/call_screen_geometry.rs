@@ -11,8 +11,6 @@
 //! edges are unsafe; positioning clamps the tile inside the
 //! safe area at its stable size.
 
-#![allow(dead_code)]
-
 /// Narrow-phone breakpoint, matching the Slint `is-narrow`
 /// property (`self.width < 700px`).
 pub const NARROW_BREAKPOINT: u32 = 700;

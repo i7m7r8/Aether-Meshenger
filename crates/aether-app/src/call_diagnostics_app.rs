@@ -216,13 +216,10 @@ impl CallDiag {
         self.failure.is_some()
     }
 
-    fn secs(from: u64, to: Option<u64>) -> Option<u64> {
-        to.map(|to| to.saturating_sub(from) / 1000)
-    }
-
     /// Likely cause + next step, EN or BN, from measured
     /// facts only. Returns `(cause, next_step)`.
     #[must_use]
+    #[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
     pub fn cause_and_next(&self, bn: bool) -> (&'static str, &'static str) {
         let Some(stage) = self.failure else {
             return ("", "");
@@ -376,9 +373,9 @@ impl CallDiag {
             "AetherMesh call diagnostics (no peer id / IP included)\n",
             "AetherMesh কল ডায়াগনস্টিকস (পিয়ার আইডি / IP নেই)\n",
         ));
-        let _ = write!(
+        let _ = writeln!(
             out,
-            "direction={} media={} stage={}\n",
+            "direction={} media={} stage={}",
             if self.outgoing {
                 "outgoing"
             } else {
@@ -387,17 +384,29 @@ impl CallDiag {
             if self.video { "video" } else { "audio" },
             self.failure.map_or("none", FailureStage::code),
         );
-        let _ = write!(
+        let _ = writeln!(
             out,
-            "offer_at={} answer_at={} connected_at={} ended_at={} (seconds from start)\n",
-            fmt_secs(Self::secs(self.started_millis, self.offer_millis)),
-            fmt_secs(Self::secs(self.started_millis, self.answer_millis)),
-            fmt_secs(Self::secs(self.started_millis, self.connected_millis)),
-            fmt_secs(Self::secs(self.started_millis, self.ended_millis)),
+            "offer_at={} answer_at={} connected_at={} ended_at={} (seconds from start)",
+            fmt_secs(
+                self.offer_millis
+                    .map(|millis| millis.saturating_sub(self.started_millis) / 1000),
+            ),
+            fmt_secs(
+                self.answer_millis
+                    .map(|millis| millis.saturating_sub(self.started_millis) / 1000),
+            ),
+            fmt_secs(
+                self.connected_millis
+                    .map(|millis| millis.saturating_sub(self.started_millis) / 1000),
+            ),
+            fmt_secs(
+                self.ended_millis
+                    .map(|millis| millis.saturating_sub(self.started_millis) / 1000),
+            ),
         );
-        let _ = write!(
+        let _ = writeln!(
             out,
-            "local_candidates host={} srflx={} prflx={} relay={} unknown={} send_failed={}\n",
+            "local_candidates host={} srflx={} prflx={} relay={} unknown={} send_failed={}",
             self.local_candidates.host,
             self.local_candidates.srflx,
             self.local_candidates.prflx,
@@ -405,9 +414,9 @@ impl CallDiag {
             self.local_candidates.unknown,
             self.local_send_failed,
         );
-        let _ = write!(
+        let _ = writeln!(
             out,
-            "remote_candidates host={} srflx={} prflx={} relay={} unknown={} held_early={}\n",
+            "remote_candidates host={} srflx={} prflx={} relay={} unknown={} held_early={}",
             self.remote_candidates.host,
             self.remote_candidates.srflx,
             self.remote_candidates.prflx,
@@ -415,23 +424,23 @@ impl CallDiag {
             self.remote_candidates.unknown,
             self.remote_held,
         );
-        let _ = write!(
+        let _ = writeln!(
             out,
-            "readiness verdict={} blocker={} warning={} route={}\n",
+            "readiness verdict={} blocker={} warning={} route={}",
             self.readiness_verdict.unwrap_or("-"),
             self.readiness_blocker.unwrap_or("-"),
             self.readiness_warning.unwrap_or("-"),
             self.route.unwrap_or("-"),
         );
-        let _ = write!(
+        let _ = writeln!(
             out,
-            "stun={} turn_configured={} always_relay={}\n",
+            "stun={} turn_configured={} always_relay={}",
             self.use_stun, self.turn_configured, self.always_relay,
         );
         if let Some(error) = &self.error {
-            let _ = write!(out, "error={error}\n");
+            let _ = writeln!(out, "error={error}");
         }
-        let _ = write!(out, "likely_cause={cause}\nnext_step={next}\n");
+        let _ = writeln!(out, "likely_cause={cause}\nnext_step={next}");
         out
     }
 }
@@ -707,6 +716,7 @@ impl GroupLegDiag {
     /// Likely cause + next step, EN or BN, measured facts
     /// only — the group-leg twin of `CallDiag::cause_and_next`.
     #[must_use]
+    #[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
     pub fn cause_and_next(&self, bn: bool) -> (&'static str, &'static str) {
         let Some(stage) = self.failure else {
             return ("", "");
@@ -959,10 +969,10 @@ impl GroupLegDiagBook {
     /// left, tree repair, call end). Failed legs keep
     /// their failure for the panel.
     pub fn retire_leg(&mut self, peer_id: &str) {
-        if let Some(leg) = self.legs.get_mut(peer_id) {
-            if leg.failure.is_none() {
-                leg.retired = true;
-            }
+        if let Some(leg) = self.legs.get_mut(peer_id)
+            && leg.failure.is_none()
+        {
+            leg.retired = true;
         }
     }
 
@@ -996,10 +1006,10 @@ impl GroupLegDiagBook {
     pub fn expire(&mut self, now_millis: u64) -> Vec<String> {
         let mut newly = Vec::new();
         for peer_id in &self.order {
-            if let Some(leg) = self.legs.get_mut(peer_id) {
-                if leg.expire(peer_id, now_millis) {
-                    newly.push(peer_id.clone());
-                }
+            if let Some(leg) = self.legs.get_mut(peer_id)
+                && leg.expire(peer_id, now_millis)
+            {
+                newly.push(peer_id.clone());
             }
         }
         newly
@@ -1087,9 +1097,9 @@ impl GroupLegDiagBook {
             "AetherMesh group-call leg diagnostics (no peer id / name / IP included)\n",
             "AetherMesh গ্রুপ-কল সংযোগ ডায়াগনস্টিকস (পিয়ার আইডি / নাম / IP নেই)\n",
         ));
-        let _ = write!(
+        let _ = writeln!(
             out,
-            "media={} roster={} invite_reached={} legs={} failed={}\n",
+            "media={} roster={} invite_reached={} legs={} failed={}",
             if self.video { "video" } else { "audio" },
             self.roster_size
                 .map_or_else(|| "-".to_string(), |n| n.to_string()),
@@ -1098,9 +1108,9 @@ impl GroupLegDiagBook {
             self.legs.len(),
             self.failed_count(),
         );
-        let _ = write!(
+        let _ = writeln!(
             out,
-            "stun={} turn_configured={} always_relay={}\n",
+            "stun={} turn_configured={} always_relay={}",
             self.use_stun, self.turn_configured, self.always_relay,
         );
         for (index, peer_id) in self.order.iter().enumerate() {
@@ -1110,9 +1120,9 @@ impl GroupLegDiagBook {
             let secs = |to: Option<u64>| {
                 fmt_secs(to.map(|to| to.saturating_sub(leg.started_millis) / 1000))
             };
-            let _ = write!(
+            let _ = writeln!(
                 out,
-                "leg-{} role={} first={} stage={} reoffers={} offer_at={} answer_at={} connected_at={} failed_at={} (seconds from leg start)\n",
+                "leg-{} role={} first={} stage={} reoffers={} offer_at={} answer_at={} connected_at={} failed_at={} (seconds from leg start)",
                 index + 1,
                 if leg.we_offer { "offer" } else { "answer" },
                 leg.first_leg,
@@ -1123,9 +1133,9 @@ impl GroupLegDiagBook {
                 secs(leg.connected_millis),
                 secs(leg.failed_millis),
             );
-            let _ = write!(
+            let _ = writeln!(
                 out,
-                "leg-{} local_candidates host={} srflx={} prflx={} relay={} unknown={} send_failed={}\n",
+                "leg-{} local_candidates host={} srflx={} prflx={} relay={} unknown={} send_failed={}",
                 index + 1,
                 leg.local_candidates.host,
                 leg.local_candidates.srflx,
@@ -1134,9 +1144,9 @@ impl GroupLegDiagBook {
                 leg.local_candidates.unknown,
                 leg.local_send_failed,
             );
-            let _ = write!(
+            let _ = writeln!(
                 out,
-                "leg-{} remote_candidates host={} srflx={} prflx={} relay={} unknown={} held_early={} apply_failed={} dropped={}\n",
+                "leg-{} remote_candidates host={} srflx={} prflx={} relay={} unknown={} held_early={} apply_failed={} dropped={}",
                 index + 1,
                 leg.remote_candidates.host,
                 leg.remote_candidates.srflx,
@@ -1148,16 +1158,16 @@ impl GroupLegDiagBook {
                 leg.remote_dropped,
             );
             if leg.degraded_audio_only || leg.media_unwired {
-                let _ = write!(
+                let _ = writeln!(
                     out,
-                    "leg-{} degraded_audio_only={} media_unwired={}\n",
+                    "leg-{} degraded_audio_only={} media_unwired={}",
                     index + 1,
                     leg.degraded_audio_only,
                     leg.media_unwired,
                 );
             }
             if let Some(error) = &leg.error {
-                let _ = write!(out, "leg-{} error={error}\n", index + 1);
+                let _ = writeln!(out, "leg-{} error={error}", index + 1);
             }
             if leg.failure.is_some() {
                 let (cause, next) = leg.cause_and_next(bn);
@@ -1279,7 +1289,7 @@ mod tests {
         book.note_leg("erin-peer", true, false, 0);
         book.retire_leg("erin-peer");
         // Nothing is past deadline yet.
-        assert!(book.expire(40_000).is_empty());
+        assert_eq!(book.expire(40_000).len(), 0);
         let newly = book.expire(61_000);
         assert_eq!(newly, vec!["alice-peer", "bob-peer", "carol-peer"]);
         assert_eq!(book.failed_count(), 3);
@@ -1289,7 +1299,7 @@ mod tests {
         assert!(summary.contains("leg-ice-never-connected"), "{summary}");
         assert!(summary.contains("leg-offer-never-arrived"), "{summary}");
         // Expiring again is a no-op (first failure wins).
-        assert!(book.expire(999_000).is_empty());
+        assert_eq!(book.expire(999_000).len(), 0);
     }
 
     #[test]

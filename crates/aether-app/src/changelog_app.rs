@@ -94,8 +94,8 @@ mod tests {
     fn current_version_has_bilingual_notes() {
         let en = current_notes(false);
         let bn = current_notes(true);
-        assert!(!en.is_empty(), "no EN notes for this version");
-        assert!(!bn.is_empty(), "no BN notes for this version");
+        assert_ne!(en, "", "no EN notes for this version");
+        assert_ne!(bn, "", "no BN notes for this version");
         assert_ne!(en, bn);
         assert!(has_bengali(&bn), "BN notes contain no Bengali script");
         assert!(!has_bengali(&en), "EN notes contain Bengali script");

@@ -82,13 +82,12 @@ pub fn load_call_history(store: &aether_store::Store) -> CallHistoryState {
 }
 
 fn save_book(state: &AppState) {
-    if let Ok(history) = state.call_history.lock() {
-        if let Err(e) = state
+    if let Ok(history) = state.call_history.lock()
+        && let Err(e) = state
             .store
             .put_app_state(APP_STATE_CALL_HISTORY, &history.book)
-        {
-            warn!("could not save call history: {e}");
-        }
+    {
+        warn!("could not save call history: {e}");
     }
 }
 
@@ -141,23 +140,19 @@ pub fn begin(
 /// first (a newer offer supersedes the pending one in the
 /// app, so the older caller really was never answered).
 pub fn begin_incoming(state: &AppState, peer_id: &str, media: HistoryMedia) {
-    let superseded: Vec<Uuid> = state
-        .call_history
-        .lock()
-        .map(|history| {
-            history
-                .live
-                .iter()
-                .filter(|(_, live)| {
-                    live.direction == HistoryDirection::Incoming
-                        && live.group_id.is_none()
-                        && live.peer_id != peer_id
-                        && !live.answered
-                })
-                .map(|(id, _)| *id)
-                .collect()
-        })
-        .unwrap_or_default();
+    let superseded: Vec<Uuid> = state.call_history.lock().map_or_default(|history| {
+        history
+            .live
+            .iter()
+            .filter(|(_, live)| {
+                live.direction == HistoryDirection::Incoming
+                    && live.group_id.is_none()
+                    && live.peer_id != peer_id
+                    && !live.answered
+            })
+            .map(|(id, _)| *id)
+            .collect()
+    });
     for id in superseded {
         finish(state, id, CallEndReason::PeerHangup);
     }
@@ -226,10 +221,10 @@ pub fn note_group_connected(state: &AppState) {
 
 /// The group invite was accepted by us.
 pub fn note_group_answered(state: &AppState, call_id: Uuid) {
-    if let Ok(mut history) = state.call_history.lock() {
-        if let Some(live) = history.live.get_mut(&call_id) {
-            live.answered = true;
-        }
+    if let Ok(mut history) = state.call_history.lock()
+        && let Some(live) = history.live.get_mut(&call_id)
+    {
+        live.answered = true;
     }
 }
 
@@ -370,19 +365,15 @@ pub fn apply_synced_outgoing(state: &AppState, record: &CallRecord) -> bool {
 /// the rows is harmless.
 #[must_use]
 pub fn outgoing_records(state: &AppState) -> Vec<CallRecord> {
-    state
-        .call_history
-        .lock()
-        .map(|history| {
-            history
-                .book
-                .entries(false)
-                .into_iter()
-                .filter(|record| record.direction == HistoryDirection::Outgoing)
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default()
+    state.call_history.lock().map_or_default(|history| {
+        history
+            .book
+            .entries(false)
+            .into_iter()
+            .filter(|record| record.direction == HistoryDirection::Outgoing)
+            .cloned()
+            .collect()
+    })
 }
 
 /// Apply a sibling device's finished incoming call to
@@ -459,19 +450,15 @@ pub fn apply_synced_call_clear(state: &AppState, cleared_millis: u64) -> bool {
 /// to devices that already hold the rows is harmless.
 #[must_use]
 pub fn incoming_records(state: &AppState) -> Vec<CallRecord> {
-    state
-        .call_history
-        .lock()
-        .map(|history| {
-            history
-                .book
-                .entries(false)
-                .into_iter()
-                .filter(|record| record.direction == HistoryDirection::Incoming)
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default()
+    state.call_history.lock().map_or_default(|history| {
+        history
+            .book
+            .entries(false)
+            .into_iter()
+            .filter(|record| record.direction == HistoryDirection::Incoming)
+            .cloned()
+            .collect()
+    })
 }
 
 /// Deleted-row tombstones + clear watermark, for the
@@ -479,16 +466,12 @@ pub fn incoming_records(state: &AppState) -> Vec<CallRecord> {
 /// must stay deleted before it receives any records.
 #[must_use]
 pub fn call_history_deletions(state: &AppState) -> (Vec<CallHistoryTombstone>, u64) {
-    state
-        .call_history
-        .lock()
-        .map(|history| {
-            (
-                history.book.tombstones().to_vec(),
-                history.book.cleared_before_millis(),
-            )
-        })
-        .unwrap_or_default()
+    state.call_history.lock().map_or_default(|history| {
+        (
+            history.book.tombstones().to_vec(),
+            history.book.cleared_before_millis(),
+        )
+    })
 }
 
 /// Finish one live call into the book. No-op when the id is
@@ -587,18 +570,14 @@ pub fn finish(state: &AppState, id: Uuid, reason: CallEndReason) {
 
 /// Finish the live 1:1 call with this peer, if any.
 pub fn finish_peer(state: &AppState, peer_id: &str, reason: CallEndReason) {
-    let ids: Vec<Uuid> = state
-        .call_history
-        .lock()
-        .map(|history| {
-            history
-                .live
-                .iter()
-                .filter(|(_, live)| live.group_id.is_none() && live.peer_id == peer_id)
-                .map(|(id, _)| *id)
-                .collect()
-        })
-        .unwrap_or_default();
+    let ids: Vec<Uuid> = state.call_history.lock().map_or_default(|history| {
+        history
+            .live
+            .iter()
+            .filter(|(_, live)| live.group_id.is_none() && live.peer_id == peer_id)
+            .map(|(id, _)| *id)
+            .collect()
+    });
     for id in ids {
         finish(state, id, reason);
     }
@@ -606,18 +585,14 @@ pub fn finish_peer(state: &AppState, peer_id: &str, reason: CallEndReason) {
 
 /// Finish the live group call, if any.
 pub fn finish_group(state: &AppState, reason: CallEndReason) {
-    let ids: Vec<Uuid> = state
-        .call_history
-        .lock()
-        .map(|history| {
-            history
-                .live
-                .iter()
-                .filter(|(_, live)| live.group_id.is_some())
-                .map(|(id, _)| *id)
-                .collect()
-        })
-        .unwrap_or_default();
+    let ids: Vec<Uuid> = state.call_history.lock().map_or_default(|history| {
+        history
+            .live
+            .iter()
+            .filter(|(_, live)| live.group_id.is_some())
+            .map(|(id, _)| *id)
+            .collect()
+    });
     for id in ids {
         finish(state, id, reason);
     }
@@ -837,26 +812,22 @@ pub fn cancel_missed_notification(state: &AppState, peer_id: &str, group_id: Opt
 pub fn mark_missed_seen(state: &AppState, peer_id: &str, group_id: Option<Uuid>) -> usize {
     // The book only exposes mark-all; per-caller marking goes
     // through remove + re-record so the core API stays small.
-    let changed: Vec<CallRecord> = state
-        .call_history
-        .lock()
-        .map(|history| {
-            history
-                .book
-                .entries(true)
-                .into_iter()
-                .filter(|record| {
-                    !record.seen
-                        && (peer_id.is_empty() && group_id.is_none()
-                            || match group_id {
-                                Some(group) => record.group_id == Some(group),
-                                None => record.group_id.is_none() && record.peer_id == peer_id,
-                            })
-                })
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
+    let changed: Vec<CallRecord> = state.call_history.lock().map_or_default(|history| {
+        history
+            .book
+            .entries(true)
+            .into_iter()
+            .filter(|record| {
+                !record.seen
+                    && (peer_id.is_empty() && group_id.is_none()
+                        || match group_id {
+                            Some(group) => record.group_id == Some(group),
+                            None => record.group_id.is_none() && record.peer_id == peer_id,
+                        })
+            })
+            .cloned()
+            .collect()
+    });
     if changed.is_empty() {
         return 0;
     }
@@ -881,12 +852,11 @@ pub fn mark_missed_seen(state: &AppState, peer_id: &str, group_id: Option<Uuid>)
 /// Display name for a record: current contact / group name
 /// when it still exists, else the snapshot from call time.
 fn record_name(state: &AppState, record: &CallRecord) -> String {
-    if let Some(group_id) = record.group_id {
-        if let Some(group) = conversation_record(state, group_id) {
-            if !group.title.trim().is_empty() {
-                return group.title;
-            }
-        }
+    if let Some(group_id) = record.group_id
+        && let Some(group) = conversation_record(state, group_id)
+        && !group.title.trim().is_empty()
+    {
+        return group.title;
     }
     let contact_exists = state
         .store
@@ -952,10 +922,8 @@ fn time_label(state: &AppState, started_millis: u64) -> String {
 fn visible_records(app: &AppWindow, state: &AppState) -> (Vec<(CallRecord, String)>, usize) {
     let missed_only = app.get_call_filter() == "missed";
     let query = app.get_call_search_query().to_string();
-    let (records, total): (Vec<CallRecord>, usize) = state
-        .call_history
-        .lock()
-        .map(|history| {
+    let (records, total): (Vec<CallRecord>, usize) =
+        state.call_history.lock().map_or_default(|history| {
             (
                 history
                     .book
@@ -965,8 +933,7 @@ fn visible_records(app: &AppWindow, state: &AppState) -> (Vec<(CallRecord, Strin
                     .collect(),
                 history.book.len(),
             )
-        })
-        .unwrap_or_default();
+        });
     let visible = records
         .into_iter()
         .filter_map(|record| {
@@ -1081,7 +1048,7 @@ fn export_call_history(
             std::fs::create_dir_all(&scratch_dir)?;
             let file = std::fs::File::create(&path)?;
             let mut writer = std::io::BufWriter::new(file);
-            let stats = write_call_history_csv(
+            let csv_stats = write_call_history_csv(
                 rows.iter().map(|(record, name)| CallHistoryExportRow {
                     record,
                     display_name: name,
@@ -1089,7 +1056,7 @@ fn export_call_history(
                 &mut writer,
             )?;
             std::io::Write::flush(&mut writer)?;
-            Ok(stats.rows)
+            Ok(csv_stats.rows)
         })();
         if written.is_err() {
             let _ = std::fs::remove_dir_all(&scratch_dir);
@@ -1233,19 +1200,15 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
         // Opening the tab here clears the missed badge on
         // every own device: collect the unseen missed
         // rows, mark seen, then re-sync them seen.
-        let unseen: Vec<CallRecord> = state_clone
-            .call_history
-            .lock()
-            .map(|history| {
-                history
-                    .book
-                    .entries(true)
-                    .into_iter()
-                    .filter(|record| !record.seen)
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
+        let unseen: Vec<CallRecord> = state_clone.call_history.lock().map_or_default(|history| {
+            history
+                .book
+                .entries(true)
+                .into_iter()
+                .filter(|record| !record.seen)
+                .cloned()
+                .collect()
+        });
         if let Ok(mut history) = state_clone.call_history.lock() {
             history.book.mark_all_seen();
         }
@@ -1342,12 +1305,11 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
                     &tombstone,
                 );
             }
-            if let Some(record) = removed {
-                if record.outcome.is_missed()
-                    && unseen_missed_for(&state_clone, &record.peer_id, record.group_id) == 0
-                {
-                    cancel_missed_notification(&state_clone, &record.peer_id, record.group_id);
-                }
+            if let Some(record) = removed
+                && record.outcome.is_missed()
+                && unseen_missed_for(&state_clone, &record.peer_id, record.group_id) == 0
+            {
+                cancel_missed_notification(&state_clone, &record.peer_id, record.group_id);
             }
         }
         if let Some(app) = weak.upgrade() {
@@ -1468,7 +1430,7 @@ mod tests {
     #[test]
     fn third_caller_reoffers_land_once_in_history() {
         let group = Uuid::from_u128(42);
-        let records = vec![
+        let records = [
             missed(1, "dave", None, 100_000),
             missed(2, "erin", Some(group), 100_000),
         ];
@@ -1532,7 +1494,7 @@ mod tests {
         let mut outgoing = missed(2, "dave", None, 100_000);
         outgoing.direction = HistoryDirection::Outgoing;
         outgoing.outcome = CallOutcome::NoAnswer;
-        let records = vec![completed, outgoing];
+        let records = [completed, outgoing];
         let refs: Vec<&CallRecord> = records.iter().collect();
         // Talking to Dave a moment ago, or calling him,
         // never swallows a busy-missed record for his
@@ -1553,7 +1515,7 @@ mod tests {
         first.seen = false;
         let mut group_first = missed(2, "erin", Some(group), 100_000);
         group_first.seen = false;
-        let records = vec![first, group_first];
+        let records = [first, group_first];
         let refs: Vec<&CallRecord> = records.iter().collect();
         // Offer/hangup loop, supersede loop, group
         // invite/cancel loop: same caller / group, same
@@ -1590,7 +1552,7 @@ mod tests {
         // a new attempt inside the window is news again
         // (records + notifies), only the unseen entry
         // absorbs a loop.
-        let records = vec![missed(1, "dave", None, 100_000)];
+        let records = [missed(1, "dave", None, 100_000)];
         let refs: Vec<&CallRecord> = records.iter().collect();
         assert!(!missed_coalesces(&refs, &missed(99, "dave", None, 100_500)));
         // But the same call id replayed never re-records,

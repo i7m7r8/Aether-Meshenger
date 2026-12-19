@@ -8,6 +8,7 @@
 //! devices and networks); view counts self-reported.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 use aether_crypto::SecretString;
 use aether_messaging::channels_v2::{
@@ -259,11 +260,11 @@ pub fn summary_line(state: &ChannelState, local_peer: &str, bn: bool) -> String 
         line.push_str(role);
     }
     if state.pending_count() > 0 {
-        line.push_str(&if bn {
-            format!(" · {}টি যোগদানের অনুরোধ অপেক্ষমাণ", state.pending_count())
+        if bn {
+            let _ = write!(line, " · {}টি যোগদানের অনুরোধ অপেক্ষমাণ", state.pending_count());
         } else {
-            format!(" · {} join requests pending", state.pending_count())
-        });
+            let _ = write!(line, " · {} join requests pending", state.pending_count());
+        }
     }
     if meta.comments_enabled {
         line.push_str(if bn {
