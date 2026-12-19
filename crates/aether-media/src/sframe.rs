@@ -1,4 +1,4 @@
-//! SFrame-style end-to-end media encryption for group calls.
+//! `SFrame`-style end-to-end media encryption for group calls.
 //!
 //! Relay-tree forwarding (see `relay_tree`) spreads the SFU
 //! job over the participants: every hop is DTLS-SRTP, but a
@@ -15,7 +15,7 @@
 //!
 //! # Design (RFC 9605 shape, Aether suite)
 //!
-//! The header follows the SFrame idea — a small clear header
+//! The header follows the `SFrame` idea — a small clear header
 //! carrying key epoch + per-sender counter, ciphertext, tag —
 //! but this is not wire-compatible with RFC 9605: the suite
 //! is ChaCha20-Poly1305 with BLAKE3 key derivation, chosen
@@ -55,7 +55,7 @@
 //!
 //! - Every roster member holds the call secret, so a member
 //!   can derive another member's sender key and forge their
-//!   stream. This matches SFrame/MLS sender-key semantics:
+//!   stream. This matches `SFrame`/MLS sender-key semantics:
 //!   it authenticates *membership and origin against
 //!   non-members and relays*, not individual authorship
 //!   against a malicious participant. The optional
@@ -83,7 +83,7 @@
 //!   a future non-participant relay (or a recorded leg)
 //!   sees only ciphertext.
 //! - Packet sizes and timing stay visible to relays, as in
-//!   SFrame. Padding is the cover-traffic layer's job.
+//!   `SFrame`. Padding is the cover-traffic layer's job.
 
 use std::collections::BTreeMap;
 
@@ -92,7 +92,7 @@ use chacha20poly1305::{ChaCha20Poly1305, Key, KeyInit, Nonce};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use zeroize::{Zeroize, Zeroizing};
 
-/// Magic prefix of a sealed SFrame payload. Inside the
+/// Magic prefix of a sealed `SFrame` payload. Inside the
 /// relay source tag this distinguishes sealed codec bytes
 /// from a legacy plaintext payload, which an armed receiver
 /// must reject rather than decode (downgrade protection).
@@ -197,12 +197,11 @@ impl ReplayState {
         if counter == 0 {
             return Err(SframeError::Malformed);
         }
-        if let Some(highest) = self.highest {
-            if counter <= highest.saturating_sub(SFRAME_REPLAY_WINDOW)
-                || self.seen.contains(&counter)
-            {
-                return Err(SframeError::Replay);
-            }
+        if let Some(highest) = self.highest
+            && (counter <= highest.saturating_sub(SFRAME_REPLAY_WINDOW)
+                || self.seen.contains(&counter))
+        {
+            return Err(SframeError::Replay);
         }
         Ok(())
     }
@@ -331,6 +330,7 @@ impl SframeContext {
     /// bound to this call, the claimed source and the media
     /// kind. Only enable once receivers have pinned the
     /// matching public key (see module docs).
+    #[expect(clippy::needless_pass_by_value)]
     pub fn set_authorship_signer(&mut self, secret: Zeroizing<[u8; 32]>) {
         self.authorship_signer = Some(SigningKey::from_bytes(&secret));
     }
@@ -501,7 +501,7 @@ impl SframeContext {
         header.extend_from_slice(&counter.to_be_bytes());
         let (key, salt) = self.sender_key_salt(&self.current, source_id);
         let nonce = nonce_for(&salt, counter);
-        let cipher = ChaCha20Poly1305::new(&Key::from(**key));
+        let cipher = ChaCha20Poly1305::new(&Key::from(*key));
         let ciphertext = cipher
             .encrypt(
                 &Nonce::from(nonce),
@@ -529,6 +529,11 @@ impl SframeContext {
     /// # Errors
     ///
     /// The [`SframeError`] naming the refusal.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if an internal epoch invariant is
+    /// broken (a checked previous epoch disappears).
     pub fn open(
         &mut self,
         source_id: &str,
@@ -597,7 +602,7 @@ impl SframeContext {
         };
         let (key, salt) = self.sender_key_salt(epoch_secret, source_id);
         let nonce = nonce_for(&salt, counter);
-        let cipher = ChaCha20Poly1305::new(&Key::from(**key));
+        let cipher = ChaCha20Poly1305::new(&Key::from(*key));
         let plaintext = cipher
             .decrypt(
                 &Nonce::from(nonce),

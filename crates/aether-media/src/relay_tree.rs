@@ -213,6 +213,7 @@ impl RelayTree {
         Self::assemble(root, &order, stream_bps, seed)
     }
 
+    #[expect(clippy::too_many_lines)]
     fn assemble(root: &str, order: &[&RelayCapacity], stream_bps: u64, seed: &[u8]) -> Self {
         // Consistent-hash slot claim, deterministic from
         // the roster alone (a late joiner computes the
@@ -711,7 +712,7 @@ mod tests {
         assert_eq!(repaired.len(), 99);
         assert_eq!(repaired.edge_count(), 98);
         let (added, removed) = a.repair_diff(&repaired);
-        assert!(!removed.is_empty());
+        assert_ne!(removed, Vec::new());
         assert!(
             removed
                 .iter()

@@ -89,22 +89,19 @@ const MAX_VPN_PEERS: usize = 1024;
 /// benchmarking / reserved space.
 fn is_global_ipv4(ip: Ipv4Addr) -> bool {
     let [a, b, c, _] = ip.octets();
-    !matches!(
+    !(matches!(
         (a, b, c),
-        (0, _, _)
-            | (10, _, _)
-            | (127, _, _)
+        (0 | 10 | 127, _, _)
             | (169, 254, _)
             | (192, 168, _)
-            | (192, 0, 0)
-            | (192, 0, 2)
+            | (192, 0, 0 | 2)
             | (192, 88, 99)
             | (198, 51, 100)
             | (203, 0, 113)
-    ) && !(a == 100 && (64..=127).contains(&b))
-        && !(a == 172 && (16..=31).contains(&b))
-        && !(a == 198 && (18..=19).contains(&b))
-        && a < 224
+    ) || (a == 100 && (64..=127).contains(&b))
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 198 && (18..=19).contains(&b))
+        || a >= 224)
 }
 
 /// Deterministic virtual IP for a peer id, in 100.64.0.0/10.
@@ -837,9 +834,9 @@ fn header_checksum_valid(header: &[u8]) -> bool {
     sum == 0xffff
 }
 
-/// Build a minimal valid IPv4 packet (tests, app diagnostics).
-/// Payloads longer than an IPv4 packet can carry are truncated
-/// to 65_515 bytes instead of overflowing the length field /
+/// Build a minimal valid `IPv4` packet (tests, app diagnostics).
+/// Payloads longer than an `IPv4` packet can carry are truncated
+/// to `65_515` bytes instead of overflowing the length field /
 /// allocating without bound.
 #[must_use]
 pub fn build_ipv4_packet(src: Ipv4Addr, dst: Ipv4Addr, protocol: u8, payload: &[u8]) -> Vec<u8> {
@@ -1189,7 +1186,7 @@ mod tests {
         alice.set_exit_peer(Some("bob")).unwrap();
         for dst in [
             Ipv4Addr::new(192, 168, 1, 1),
-            Ipv4Addr::new(127, 0, 0, 1),
+            Ipv4Addr::LOCALHOST,
             Ipv4Addr::new(169, 254, 169, 254),
             Ipv4Addr::new(10, 0, 0, 5),
         ] {

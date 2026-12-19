@@ -604,6 +604,7 @@ impl PeerConnectionEventHandler for CallEventHandler {
     }
 
     async fn on_track(&self, track: Arc<dyn TrackRemote>) {
+        const MAX_TRACK_PUMPS: usize = 16;
         let Some(sink) = self.track_sink.clone() else {
             return;
         };
@@ -611,7 +612,6 @@ impl PeerConnectionEventHandler for CallEventHandler {
         // video track per leg, with headroom for
         // renegotiation): extra remote tracks are refused
         // rather than spawning a task each.
-        const MAX_TRACK_PUMPS: usize = 16;
         if self.active_track_pumps.fetch_add(1, Ordering::AcqRel) >= MAX_TRACK_PUMPS {
             self.active_track_pumps.fetch_sub(1, Ordering::AcqRel);
             return;
@@ -1266,9 +1266,9 @@ fn ip_may_be_probed(address: std::net::IpAddr) -> bool {
             // well-known prefix is how 169.254.169.254
             // would be reached from an IPv6-only path),
             // and 6to4 2002::/16 (embedded in bits 16-48).
-            let embedded_v4 = if segments[..6] == [0, 0, 0, 0, 0, 0] {
-                Some([segments[6], segments[7]])
-            } else if segments[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+            let embedded_v4 = if segments[..6] == [0, 0, 0, 0, 0, 0]
+                || segments[..6] == [0x0064, 0xff9b, 0, 0, 0, 0]
+            {
                 Some([segments[6], segments[7]])
             } else if segments[0] == 0x2002 {
                 Some([segments[1], segments[2]])

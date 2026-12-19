@@ -366,9 +366,10 @@ mod tests {
             for i in 0..speech * 10 {
                 peaks.push(120 + u8::try_from(i % 40).unwrap_or(0));
             }
-            for _ in 0..pause * 10 {
-                peaks.push(4);
-            }
+            peaks.extend(std::iter::repeat_n(
+                4u8,
+                usize::try_from(pause * 10).unwrap_or(0),
+            ));
         }
         peaks
     }
@@ -399,10 +400,10 @@ mod tests {
 
     #[test]
     fn silence_and_hiss_have_no_chapters() {
-        assert!(analyse_waveform(&vec![0u8; 600], 100).is_empty());
-        assert!(analyse_waveform(&vec![6u8; 600], 100).is_empty());
-        assert!(analyse_waveform(&[200u8; 5], 100).is_empty());
-        assert!(analyse_waveform(&[], 100).is_empty());
+        assert_eq!(analyse_waveform(&vec![0u8; 600], 100), Vec::new());
+        assert_eq!(analyse_waveform(&vec![6u8; 600], 100), Vec::new());
+        assert_eq!(analyse_waveform(&[200u8; 5], 100), Vec::new());
+        assert_eq!(analyse_waveform(&[], 100), Vec::new());
     }
 
     #[test]
@@ -410,13 +411,9 @@ mod tests {
         // Speech peaks ~40 over a floor of 2: adaptive
         // threshold must find the pause.
         let mut peaks = Vec::new();
-        for _ in 0..100 {
-            peaks.push(40);
-        }
+        peaks.extend(std::iter::repeat_n(40u8, 100));
         peaks.extend(std::iter::repeat_n(2u8, 20));
-        for _ in 0..100 {
-            peaks.push(38);
-        }
+        peaks.extend(std::iter::repeat_n(38u8, 100));
         let chapters = analyse_waveform(&peaks, 100);
         assert_eq!(chapters.len(), 2, "{chapters:?}");
         assert_eq!(chapters[1].start_millis, 12_000);
@@ -469,8 +466,8 @@ mod tests {
         assert_eq!(bars.len(), 50);
         assert!(bars.iter().any(|bar| *bar > 0.99));
         assert_eq!(display_bars(&[0, 255], 50), vec![0.0, 1.0]);
-        assert!(display_bars(&peaks, 0).is_empty());
-        assert!(display_bars(&[], 50).is_empty());
+        assert_eq!(display_bars(&peaks, 0), Vec::<f32>::new());
+        assert_eq!(display_bars(&[], 50), Vec::<f32>::new());
     }
 
     #[test]

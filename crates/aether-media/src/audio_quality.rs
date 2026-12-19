@@ -409,7 +409,7 @@ impl JitterBuffer {
             self.next_sequence = Some(next.saturating_add(1));
             self.consecutive_conceal = 0;
             self.stats.played = self.stats.played.saturating_add(1);
-            let sequence = (next & 0xFFFF) as u16;
+            let sequence = u16::try_from(next & 0xFFFF).unwrap_or_default();
             return Playout::Frame { sequence, payload };
         }
         // Expected packet missing at its deadline.
@@ -426,7 +426,7 @@ impl JitterBuffer {
         self.consecutive_conceal = self.consecutive_conceal.saturating_add(1);
         self.stats.concealed = self.stats.concealed.saturating_add(1);
         self.next_sequence = Some(next.saturating_add(1));
-        let sequence = (next & 0xFFFF) as u16;
+        let sequence = u16::try_from(next & 0xFFFF).unwrap_or_default();
         let next_payload = self.packets.get(&next.saturating_add(1)).cloned();
         Playout::Conceal {
             sequence,

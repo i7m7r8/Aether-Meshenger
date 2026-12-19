@@ -1419,10 +1419,10 @@ mod tests {
         assert_equivalent(&gif);
     }
 
-    fn bx(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    fn bx(kind: [u8; 4], payload: &[u8]) -> Vec<u8> {
         let mut v = Vec::new();
         v.extend_from_slice(&u32::try_from(payload.len() + 8).unwrap().to_be_bytes());
-        v.extend_from_slice(kind);
+        v.extend_from_slice(&kind);
         v.extend_from_slice(payload);
         v
     }
@@ -1434,15 +1434,15 @@ mod tests {
         mvhd.extend_from_slice(&1_700_000_100u32.to_be_bytes());
         mvhd.extend_from_slice(&[0; 80]);
         let moov = bx(
-            b"moov",
+            *b"moov",
             &[
-                bx(b"mvhd", &mvhd),
-                bx(b"udta", &bx(b"\xa9xyz", b"+23.8103+090.4125/")),
+                bx(*b"mvhd", &mvhd),
+                bx(*b"udta", &bx(*b"\xa9xyz", b"+23.8103+090.4125/")),
             ]
             .concat(),
         );
-        let mut mp4 = bx(b"ftyp", b"isom\0\0\0\0isom");
-        mp4.extend(bx(b"mdat", &vec![7u8; STREAM_STRIP_BUFFER_BYTES * 2 + 5]));
+        let mut mp4 = bx(*b"ftyp", b"isom\0\0\0\0isom");
+        mp4.extend(bx(*b"mdat", &vec![7u8; STREAM_STRIP_BUFFER_BYTES * 2 + 5]));
         mp4.extend(moov);
         assert_equivalent(&mp4);
 
@@ -1474,7 +1474,7 @@ mod tests {
             body.extend_from_slice(item_type);
             body.extend_from_slice(name);
             body.push(0);
-            bx(b"infe", &body)
+            bx(*b"infe", &body)
         };
         let mut iinf_body = vec![0u8; 4];
         iinf_body.extend_from_slice(&2u16.to_be_bytes());
@@ -1490,20 +1490,20 @@ mod tests {
                 body.extend_from_slice(&at.to_be_bytes());
                 body.extend_from_slice(&len.to_be_bytes());
             }
-            bx(b"iloc", &body)
+            bx(*b"iloc", &body)
         };
         let meta = |image_at: u32, exif_at: u32| {
             let mut body = vec![0u8; 4];
-            body.extend(bx(b"hdlr", &[0; 20]));
-            body.extend(bx(b"iinf", &iinf_body));
+            body.extend(bx(*b"hdlr", &[0; 20]));
+            body.extend(bx(*b"iinf", &iinf_body));
             body.extend(iloc(image_at, exif_at));
-            bx(b"meta", &body)
+            bx(*b"meta", &body)
         };
         let mut ftyp_payload = b"heic".to_vec();
         ftyp_payload.extend_from_slice(&0u32.to_be_bytes());
         ftyp_payload.extend_from_slice(b"heic");
         ftyp_payload.extend_from_slice(b"mif1");
-        let ftyp = bx(b"ftyp", &ftyp_payload);
+        let ftyp = bx(*b"ftyp", &ftyp_payload);
         let mdat_at = ftyp.len() + meta(0, 0).len() + 8;
         let mut v = ftyp;
         v.extend(meta(
@@ -1514,7 +1514,7 @@ mod tests {
         mdat_payload.extend_from_slice(b"GPS-LAT-LON-SECRET");
         // Pad mdat past the copy buffer after the items.
         mdat_payload.extend(vec![9u8; STREAM_STRIP_BUFFER_BYTES]);
-        v.extend(bx(b"mdat", &mdat_payload));
+        v.extend(bx(*b"mdat", &mdat_payload));
         assert_equivalent(&v);
     }
 

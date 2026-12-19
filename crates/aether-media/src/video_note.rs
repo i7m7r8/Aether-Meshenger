@@ -1173,8 +1173,8 @@ mod tests {
         // Legacy sentinels are effectively unreachable, and a
         // note far past the old 60 s / 1800-frame cap builds,
         // frames, and parses back whole.
-        assert!(VIDEO_NOTE_MAX_SECONDS > 60);
-        assert!(VIDEO_NOTE_MAX_FRAMES > 1800);
+        const _: () = assert!(VIDEO_NOTE_MAX_SECONDS > 60);
+        const _: () = assert!(VIDEO_NOTE_MAX_FRAMES > 1800);
         let frames: Vec<VideoNoteFrame> = (0..100_000)
             .map(|i| VideoNoteFrame {
                 data: vec![0x9d, 0x01, 0x2a, 1],

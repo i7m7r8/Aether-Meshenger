@@ -803,14 +803,12 @@ fn validate_payload(payload: &CallSignaling) -> Result<()> {
             // the ICE agent as the second layer. Unparseable
             // JSON is left for the stack to reject — it can
             // never become a probe.
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(json) {
-                if let Some(candidate) = value.get("candidate").and_then(|c| c.as_str()) {
-                    if !candidate.is_empty()
-                        && !crate::webrtc::remote_ice_candidate_allowed(candidate)
-                    {
-                        return Err(invalid("ICE candidate address not allowed"));
-                    }
-                }
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(json)
+                && let Some(candidate) = value.get("candidate").and_then(|c| c.as_str())
+                && !candidate.is_empty()
+                && !crate::webrtc::remote_ice_candidate_allowed(candidate)
+            {
+                return Err(invalid("ICE candidate address not allowed"));
             }
             Ok(())
         }
@@ -863,8 +861,8 @@ fn validate_sdp(offer: &SdpOffer, expected_type: &str) -> Result<()> {
             let proto = rest.split_whitespace().nth(2).unwrap_or_default();
             let dtls_srtp =
                 proto.contains("SAVP") && (proto.contains("DTLS") || proto.contains("TLS"));
-            let dtls_sctp = proto.contains("DTLS") && proto.contains("SCTP");
-            if !dtls_srtp && !dtls_sctp {
+            let sctp_over_dtls = proto.contains("DTLS") && proto.contains("SCTP");
+            if !dtls_srtp && !sctp_over_dtls {
                 return Err(invalid("SDP media section is not DTLS-SRTP"));
             }
         }

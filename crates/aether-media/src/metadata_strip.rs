@@ -1246,7 +1246,7 @@ mod tests {
         assert!(out.bytes.ends_with(&[0xFF, 0xF8]));
     }
 
-    fn heif_with_exif(brand: &[u8; 4]) -> Vec<u8> {
+    fn heif_with_exif(brand: [u8; 4]) -> Vec<u8> {
         let bx = |kind: &[u8; 4], payload: &[u8]| {
             let mut v = Vec::new();
             v.extend_from_slice(&u32::try_from(payload.len() + 8).unwrap().to_be_bytes());
@@ -1291,7 +1291,7 @@ mod tests {
         };
         let mut ftyp_payload = brand.to_vec();
         ftyp_payload.extend_from_slice(&0u32.to_be_bytes());
-        ftyp_payload.extend_from_slice(brand);
+        ftyp_payload.extend_from_slice(&brand);
         ftyp_payload.extend_from_slice(b"mif1");
         let ftyp = bx(b"ftyp", &ftyp_payload);
         let mdat_at = ftyp.len() + meta(0, 0).len() + 8; // mdat header
@@ -1309,7 +1309,7 @@ mod tests {
     #[test]
     fn heic_and_avif_zero_exif_item_keep_meta_and_image() {
         for (brand, format) in [(b"heic", "heic"), (b"avif", "avif")] {
-            let input = heif_with_exif(brand);
+            let input = heif_with_exif(*brand);
             let out = strip_media_metadata(&input).unwrap();
             assert_eq!(out.format, Some(format));
             assert_eq!(out.removed_blocks, 1);

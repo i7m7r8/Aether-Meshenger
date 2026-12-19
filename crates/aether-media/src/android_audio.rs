@@ -223,11 +223,6 @@ impl MicSource for AndroidMic {
                     std::thread::sleep(Duration::from_millis(1));
                     continue;
                 }
-                Ok(frames) if frames < 0 => {
-                    return Err(MediaError::AudioUnavailable(
-                        "audio input read returned a negative frame count".to_string(),
-                    ));
-                }
                 Ok(frames) => {
                     // Never trust the HAL to stay inside the
                     // buffer it was given.
@@ -388,11 +383,6 @@ impl SpeakerSink for AndroidSpeaker {
                 Ok(0) => {
                     return Err(MediaError::AudioUnavailable(
                         "audio output write timed out".to_string(),
-                    ));
-                }
-                Ok(frames) if frames < 0 => {
-                    return Err(MediaError::AudioUnavailable(
-                        "audio output write returned a negative frame count".to_string(),
                     ));
                 }
                 Ok(frames) => {

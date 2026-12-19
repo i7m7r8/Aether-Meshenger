@@ -1327,10 +1327,6 @@ fn strip_zip_document(bytes: &[u8]) -> Option<Result<StripOutcome<'_>, String>> 
     Some(strip_office_zip(bytes))
 }
 
-#[expect(
-    clippy::too_many_lines,
-    clippy::case_sensitive_file_extension_comparisons
-)]
 fn strip_office_zip(bytes: &[u8]) -> Result<StripOutcome<'_>, String> {
     let entries = read_zip(bytes)?;
     let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
@@ -1384,8 +1380,11 @@ fn strip_office_zip(bytes: &[u8]) -> Result<StripOutcome<'_>, String> {
                 data = outcome.bytes.into_owned();
             }
         }
-        if lower.ends_with(".xml") || lower.ends_with(".rels") {
-            if lower.ends_with(".rels") {
+        // `lower` is already ASCII-lowercased, so an exact
+        // extension match here is case-insensitive in effect.
+        let extension = lower.rsplit_once('.').map(|(_, ext)| ext);
+        if matches!(extension, Some("xml" | "rels")) {
+            if extension == Some("rels") {
                 let (scrubbed, changed) = remove_xml_elements_mentioning(
                     &data,
                     "Relationship",

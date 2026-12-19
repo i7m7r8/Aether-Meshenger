@@ -556,7 +556,7 @@ mod tests {
     fn status_line_tolerates_out_of_range_rung_cap() {
         let mut budget = allocate_mesh_budget(Some(8_000_000), &legs(1));
         budget.rung_cap = usize::MAX;
-        assert!(!budget.status_line().is_empty());
+        assert_ne!(budget.status_line(), "");
     }
 
     #[test]

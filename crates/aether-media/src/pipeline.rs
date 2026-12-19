@@ -96,10 +96,10 @@ pub const OPUS_PAYLOAD_TYPE: u8 = 111;
 /// RTP timestamp step per 20 ms Opus frame at 48 kHz.
 pub const OPUS_RTP_TIMESTAMP_STEP: u32 = 960;
 
-/// SFrame kind byte for Opus audio payloads (bound into
+/// `SFrame` kind byte for Opus audio payloads (bound into
 /// the AEAD AAD, so audio cannot be spliced onto video).
 pub const SFRAME_KIND_AUDIO: u8 = 1;
-/// SFrame kind byte for VP8 video payloads.
+/// `SFrame` kind byte for VP8 video payloads.
 pub const SFRAME_KIND_VIDEO: u8 = 2;
 
 /// Factory that builds a screen capturer (Android's
@@ -219,11 +219,11 @@ pub struct PipelineStats {
     /// Mic frames where residual echo suppression
     /// engaged (gain below unity).
     pub echo_suppressed_frames: u64,
-    /// Local payloads sealed with SFrame before the relay tag.
+    /// Local payloads sealed with `SFrame` before the relay tag.
     pub sframe_sealed_packets: u64,
-    /// Remote payloads opened with SFrame at this receiver.
+    /// Remote payloads opened with `SFrame` at this receiver.
     pub sframe_opened_packets: u64,
-    /// Remote payloads dropped by SFrame (plaintext downgrade,
+    /// Remote payloads dropped by `SFrame` (plaintext downgrade,
     /// tamper, re-attribution, replay, unknown epoch).
     pub sframe_dropped_packets: u64,
     /// Remote payloads whose per-frame Ed25519 authorship
@@ -395,7 +395,7 @@ struct RelayState {
     /// forwarded around the tree.
     roster: std::collections::BTreeSet<String>,
     sequences: std::collections::BTreeMap<(String, String, String), u16>,
-    /// SFrame E2E context for this group call, when the
+    /// `SFrame` E2E context for this group call, when the
     /// host-distributed call secret has arrived. `None`
     /// before that (and in 1:1 calls): payloads travel
     /// tagged but unsealed inside per-leg DTLS-SRTP only.
@@ -404,7 +404,7 @@ struct RelayState {
     /// unsealed remote payloads are refused, not decoded.
     sframe: Option<SframeContext>,
     /// Authorship configuration handed over before (or
-    /// after) the SFrame context exists: applied when the
+    /// after) the `SFrame` context exists: applied when the
     /// context is created and immediately when already
     /// armed, so key-distribution order cannot silently
     /// leave authorship off.
@@ -864,7 +864,7 @@ impl MediaPipeline {
             .is_ok_and(|relay| !relay.local_id.is_empty())
     }
 
-    /// Arm SFrame E2E sealing for this group call with the
+    /// Arm `SFrame` E2E sealing for this group call with the
     /// host-distributed call secret. Call after
     /// `set_relay_neighbors`; re-arming with a newer epoch
     /// rotates (previous epoch stays openable for in-flight
@@ -899,7 +899,7 @@ impl MediaPipeline {
         }
     }
 
-    /// Whether SFrame sealing is armed for this call.
+    /// Whether `SFrame` sealing is armed for this call.
     #[must_use]
     pub fn sframe_armed(&self) -> bool {
         self.relay.lock().is_ok_and(|relay| relay.sframe.is_some())
@@ -936,7 +936,7 @@ impl MediaPipeline {
     }
 
     /// Tag a locally captured payload with our own id in
-    /// relay mode, sealing it with SFrame first when armed;
+    /// relay mode, sealing it with `SFrame` first when armed;
     /// unchanged bytes otherwise (1:1 calls stay plain
     /// Opus / VP8 inside DTLS-SRTP). `None` means drop the
     /// packet: sealing/tagging failed and sending it
@@ -951,16 +951,15 @@ impl MediaPipeline {
         }
         let local_id = relay.local_id.clone();
         let sealed = match relay.sframe.as_mut() {
-            Some(context) => match context.seal(&local_id, kind, payload) {
-                Ok(sealed) => {
+            Some(context) => {
+                if let Ok(sealed) = context.seal(&local_id, kind, payload) {
                     self.sframe_sealed_packets.fetch_add(1, Ordering::Release);
                     sealed
-                }
-                Err(_) => {
+                } else {
                     self.sframe_dropped_packets.fetch_add(1, Ordering::Release);
                     return None;
                 }
-            },
+            }
             None => payload.to_vec(),
         };
         tag_payload(&local_id, &sealed).map(Bytes::from)
@@ -968,7 +967,7 @@ impl MediaPipeline {
 
     /// Open one demuxed remote codec payload. Unarmed
     /// (1:1 / secret not yet arrived): bytes pass through.
-    /// Armed: only a valid SFrame payload from `source`
+    /// Armed: only a valid `SFrame` payload from `source`
     /// opens — plaintext, tampered, re-attributed and
     /// replayed packets return `None` and are counted,
     /// never decoded. Forwarding is unaffected: it already
@@ -1003,20 +1002,19 @@ impl MediaPipeline {
         }
         match relay.sframe.as_mut() {
             None => Some(std::borrow::Cow::Borrowed(codec)),
-            Some(context) => match context.open(source, kind, codec) {
-                Ok(plaintext) => {
+            Some(context) => {
+                if let Ok(plaintext) = context.open(source, kind, codec) {
                     self.sframe_opened_packets.fetch_add(1, Ordering::Release);
                     if context.authorship_pinned(source) {
                         self.sframe_authorship_verified_packets
                             .fetch_add(1, Ordering::Release);
                     }
                     Some(std::borrow::Cow::Owned(plaintext))
-                }
-                Err(_) => {
+                } else {
                     self.sframe_dropped_packets.fetch_add(1, Ordering::Release);
                     None
                 }
-            },
+            }
         }
     }
 
@@ -2049,7 +2047,7 @@ fn play_pcm_to_speaker(
     }
 }
 
-#[expect(clippy::needless_pass_by_value)]
+#[expect(clippy::too_many_lines)]
 pub(crate) async fn remote_media_loop(
     pipeline: Arc<MediaPipeline>,
     sink: RemoteTrackSink,

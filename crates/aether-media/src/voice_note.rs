@@ -881,8 +881,8 @@ mod tests {
         // Legacy sentinels are effectively unreachable, and a
         // note far past the old 10-minute / 30_000-frame cap
         // builds and frames whole.
-        assert!(MAX_VOICE_NOTE_SECONDS > 600);
-        assert!(MAX_VOICE_NOTE_FRAMES > 30_000);
+        const _: () = assert!(MAX_VOICE_NOTE_SECONDS > 600);
+        const _: () = assert!(MAX_VOICE_NOTE_FRAMES > 30_000);
         let packets = vec![vec![0xf8, 0xff, 0xfe]; 200_000];
         let note = VoiceNote::from_packets(packets, 2, Vec::new()).unwrap();
         assert_eq!(note.frame_count(), 200_000);

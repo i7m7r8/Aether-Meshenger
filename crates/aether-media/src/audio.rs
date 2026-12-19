@@ -137,6 +137,11 @@ impl OpusAudio {
         }
     }
 
+    /// Encode PCM samples into an Opus packet.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
     pub fn encode_pcm(&mut self, pcm: &[i16]) -> std::result::Result<Vec<u8>, opus::Error> {
         if pcm.len() > MAX_FRAME_SAMPLES {
             return Err(self.bad_arg());

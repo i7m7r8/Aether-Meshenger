@@ -304,16 +304,13 @@ impl TileStore {
     pub fn set(&mut self, peer_id: &str, frame: VideoFrame) -> u64 {
         // No clone of the incoming frame on first insert:
         // a decoded tile can be megabytes at 4K.
-        match self.tiles.get_mut(peer_id) {
-            Some(entry) => {
-                entry.0 = frame;
-                entry.1 = entry.1.saturating_add(1);
-                entry.1
-            }
-            None => {
-                self.tiles.insert(peer_id.to_string(), (frame, 1));
-                1
-            }
+        if let Some(entry) = self.tiles.get_mut(peer_id) {
+            entry.0 = frame;
+            entry.1 = entry.1.saturating_add(1);
+            entry.1
+        } else {
+            self.tiles.insert(peer_id.to_string(), (frame, 1));
+            1
         }
     }
 

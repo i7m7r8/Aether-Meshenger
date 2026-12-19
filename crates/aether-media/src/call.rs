@@ -101,6 +101,7 @@ pub enum GlareDecision {
 
 /// A call session.
 #[derive(Clone, Debug)]
+#[expect(clippy::struct_excessive_bools)]
 pub struct CallSession {
     /// Call id.
     pub id: CallId,
