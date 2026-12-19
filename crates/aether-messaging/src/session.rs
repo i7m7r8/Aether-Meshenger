@@ -345,7 +345,7 @@ impl MessagingSession {
         if let Ok(Some(record)) = self.store.get_message(&message_id.to_string())
             && self.canonical_identity(&record.sender_id) == self.canonical_identity(peer_id)
         {
-            return record.sender_id;
+            return record.sender_id.clone();
         }
         peer_id.to_string()
     }

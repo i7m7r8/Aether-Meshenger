@@ -58,6 +58,7 @@ pub mod linked_devices;
 pub mod location;
 pub mod location_trail;
 pub mod media;
+pub mod media_album;
 pub mod media_mailbox;
 // Mesh VPN lives in `aether_media::vpn` (AEAD-sealed core);
 // the unauthenticated encapsulation duplicate that used to be

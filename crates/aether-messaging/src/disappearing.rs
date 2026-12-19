@@ -138,6 +138,7 @@ pub fn timer_for(store: &Store, conversation_id: &str) -> Result<Option<u64>> {
 /// `sent + timer` (saturating, so a far-future send time never
 /// wraps). `None` (timer off) means the message never expires.
 #[must_use]
+#[expect(clippy::single_option_map)]
 pub fn expiry_for(sent_millis: u64, timer_secs: Option<u64>) -> Option<u64> {
     timer_secs.map(|secs| sent_millis.saturating_add(secs.saturating_mul(1000)))
 }
@@ -180,7 +181,10 @@ pub fn expired_message_ids(store: &Store, now_millis: u64) -> Result<Vec<String>
             .cmp(&b.expires_at_millis)
             .then_with(|| a.id.cmp(&b.id))
     });
-    Ok(expired.into_iter().map(|record| record.id).collect())
+    Ok(expired
+        .into_iter()
+        .map(|record| record.id.clone())
+        .collect())
 }
 
 /// Sweep expired messages at `now_millis`: delete every due

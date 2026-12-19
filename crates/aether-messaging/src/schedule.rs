@@ -299,14 +299,14 @@ pub fn send_due_with(
         match send(&record) {
             Ok(()) => {
                 store.remove_scheduled_message(&record.id)?;
-                report.sent.push(record.id);
+                report.sent.push(record.id.clone());
             }
             Err(error) => {
                 let message = error.to_string();
                 record.status = "failed".to_string();
                 record.last_error = Some(message.clone());
                 store.put_scheduled_message(&record)?;
-                report.failed.push((record.id, message));
+                report.failed.push((record.id.clone(), message));
             }
         }
     }

@@ -102,6 +102,11 @@ pub struct GroupMediaManifest {
     pub sent_millis: u64,
     /// Deposit expiry (keeper stops re-seeding after this).
     pub deposit_expires_millis: u64,
+    /// Album position, when this item was sent as part of
+    /// a multi-pick album (see `media_album`). Older
+    /// builds ignore the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album: Option<crate::media_album::AlbumRef>,
 }
 
 impl GroupMediaManifest {
@@ -126,6 +131,7 @@ impl GroupMediaManifest {
             && !self.sender_id.is_empty()
             && !self.file_name.is_empty()
             && self.deposit_expires_millis > now_millis
+            && self.album.as_ref().is_none_or(|album| album.is_valid())
     }
 }
 
@@ -160,8 +166,8 @@ impl PairKeys {
             .verifying_key()
             .to_bytes();
         Self {
-            aead_key,
-            signing_seed,
+            aead_key: *aead_key,
+            signing_seed: *signing_seed,
             public_key,
         }
     }
@@ -362,6 +368,7 @@ mod tests {
             reply_to: Some(Uuid::now_v7().to_string()),
             sent_millis: 1_000,
             deposit_expires_millis: 9_999_999,
+            album: None,
         }
     }
 

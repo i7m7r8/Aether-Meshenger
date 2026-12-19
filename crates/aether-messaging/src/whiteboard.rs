@@ -674,6 +674,50 @@ pub fn stepped_image_crop(crop: CanvasImageCrop, direction: i32) -> Option<Canva
     (next != crop && canvas_image_crop_ok(next)).then_some(next)
 }
 
+/// Drag one freeform crop handle: `handle` 0..=7 runs
+/// clockwise from the top-left corner (0 NW, 1 N, 2 NE,
+/// 3 E, 4 SE, 5 S, 6 SW, 7 W); `dx_permille` /
+/// `dy_permille` are the pointer movement expressed in
+/// source permille (the app converts board movement
+/// through the placement box and the current window, so
+/// the grabbed edge tracks the finger). Only the edges
+/// the handle owns move; each clamps to the source and
+/// to the minimum visible window, so a drag can neither
+/// invert the window nor shrink it to a sliver. `None`
+/// for an unknown handle, an invalid window, or a drag
+/// that changes nothing — the app sends no no-op frame.
+#[must_use]
+pub fn dragged_image_crop(
+    crop: CanvasImageCrop,
+    handle: u8,
+    dx_permille: i32,
+    dy_permille: i32,
+) -> Option<CanvasImageCrop> {
+    if !canvas_image_crop_ok(crop) || handle > 7 {
+        return None;
+    }
+    let min = CANVAS_IMAGE_CROP_MIN_PERMILLE;
+    let shift = |edge: u32, delta: i32| -> u32 {
+        u32::try_from((i64::from(edge) + i64::from(delta)).clamp(0, 1000)).unwrap_or(0)
+    };
+    let mut next = crop;
+    // West handles (NW, SW, W) move the left edge, east
+    // handles (NE, E, SE) the right; north/south alike.
+    if matches!(handle, 0 | 6 | 7) {
+        next.left = shift(crop.left, dx_permille).min(crop.right - min);
+    }
+    if matches!(handle, 2 | 3 | 4) {
+        next.right = shift(crop.right, dx_permille).max(crop.left + min);
+    }
+    if matches!(handle, 0 | 1 | 2) {
+        next.top = shift(crop.top, dy_permille).min(crop.bottom - min);
+    }
+    if matches!(handle, 4 | 5 | 6) {
+        next.bottom = shift(crop.bottom, dy_permille).max(crop.top + min);
+    }
+    (next != crop && canvas_image_crop_ok(next)).then_some(next)
+}
+
 /// One image's crop register: the window plus its
 /// last-writer-wins stamp. Held on the board when it
 /// arrives before its image's pieces (author must match
@@ -2878,6 +2922,34 @@ impl CanvasBoard {
             return None;
         }
         let crop = stepped_image_crop(image.crop, direction)?;
+        Some(image_crop_op(
+            conversation_id,
+            image_id,
+            author,
+            self.epoch,
+            crop,
+            crop_millis.max(image.crop_millis + 1),
+        ))
+    }
+
+    /// Build the op that sets our own image's crop to an
+    /// arbitrary freeform window (a handle drag's final
+    /// window), or `None` when the image is not ours, the
+    /// window is invalid, or it already equals the current
+    /// crop. Same stamp rule as the stepped buttons.
+    #[must_use]
+    pub fn crop_window_op_for(
+        &self,
+        conversation_id: Uuid,
+        image_id: Uuid,
+        author: &str,
+        crop: CanvasImageCrop,
+        crop_millis: u64,
+    ) -> Option<CanvasOp> {
+        let image = self.images.get(&image_id)?;
+        if image.author != author || !canvas_image_crop_ok(crop) || crop == image.crop {
+            return None;
+        }
         Some(image_crop_op(
             conversation_id,
             image_id,
@@ -7407,5 +7479,70 @@ mod tests {
             0
         );
         assert!(image_hit_distance_sq([1000, 4000], [9000, 6000], 90_000, [1000, 5000]) > 0);
+    }
+
+    #[test]
+    fn freeform_crop_handles_move_only_owned_edges() {
+        let crop = CanvasImageCrop {
+            left: 100,
+            top: 200,
+            right: 900,
+            bottom: 800,
+        };
+        // SE corner: right+bottom only.
+        assert_eq!(
+            dragged_image_crop(crop, 4, 50, -100),
+            Some(CanvasImageCrop {
+                left: 100,
+                top: 200,
+                right: 950,
+                bottom: 700
+            })
+        );
+        // W edge: left only, dy ignored.
+        assert_eq!(
+            dragged_image_crop(crop, 7, 300, 999),
+            Some(CanvasImageCrop {
+                left: 400,
+                top: 200,
+                right: 900,
+                bottom: 800
+            })
+        );
+        // Dragging past the opposite edge clamps at the
+        // minimum window instead of inverting.
+        let clamped = dragged_image_crop(crop, 7, 5000, 0).expect("clamped");
+        assert_eq!(clamped.width_permille(), CANVAS_IMAGE_CROP_MIN_PERMILLE);
+        assert_eq!(clamped.right, 900);
+        // Outward drag clamps at the source edge; a full
+        // window dragged outward changes nothing.
+        assert_eq!(
+            dragged_image_crop(crop, 0, -500, -500),
+            Some(CanvasImageCrop {
+                left: 0,
+                top: 0,
+                right: 900,
+                bottom: 800
+            })
+        );
+        assert_eq!(dragged_image_crop(CanvasImageCrop::FULL, 0, -10, -10), None);
+        // Unknown handle / invalid window refuse.
+        assert_eq!(dragged_image_crop(crop, 8, 10, 10), None);
+        assert_eq!(
+            dragged_image_crop(
+                CanvasImageCrop {
+                    left: 900,
+                    top: 0,
+                    right: 100,
+                    bottom: 1000
+                },
+                3,
+                10,
+                0
+            ),
+            None
+        );
+        // Zero movement is a no-op.
+        assert_eq!(dragged_image_crop(crop, 4, 0, 0), None);
     }
 }

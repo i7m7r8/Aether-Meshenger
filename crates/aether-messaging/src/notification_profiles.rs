@@ -348,14 +348,15 @@ impl NotificationProfileBook {
     ) -> Self {
         let manual_active_id =
             manual_active_id.filter(|id| profiles.iter().any(|profile| &profile.id == id));
+        let manual_until_millis = if manual_active_id.is_some() {
+            manual_until_millis
+        } else {
+            None
+        };
         Self {
             profiles,
             manual_active_id,
-            manual_until_millis: if manual_active_id.is_some() {
-                manual_until_millis
-            } else {
-                None
-            },
+            manual_until_millis,
         }
     }
 

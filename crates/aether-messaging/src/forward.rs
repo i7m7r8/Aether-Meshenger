@@ -202,7 +202,10 @@ pub fn display_name_for(store: &Store, peer_id: &str) -> String {
         .ok()
         .flatten()
         .filter(|contact| !contact.display_name.trim().is_empty())
-        .map_or_else(|| peer_id.to_string(), |contact| contact.display_name)
+        .map_or_else(
+            || peer_id.to_string(),
+            |contact| contact.display_name.clone(),
+        )
 }
 
 /// Forward a message into another conversation: load the original

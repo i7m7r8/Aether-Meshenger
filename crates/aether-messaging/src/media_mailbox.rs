@@ -73,6 +73,12 @@ pub struct MediaMailboxHeader {
     /// Sender sent time, Unix millis (0 = arrival time).
     #[serde(default)]
     pub sent_millis: u64,
+    /// Album position, when this item was sent as part of
+    /// a multi-pick album (see `media_album`). Older
+    /// builds ignore the field and receive the items as
+    /// separate media messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album: Option<crate::media_album::AlbumRef>,
 }
 
 impl MediaMailboxHeader {
@@ -93,6 +99,9 @@ impl MediaMailboxHeader {
         }
         if self.blake3_hex.len() != 64 || !self.blake3_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("blake3 hash out of shape".into());
+        }
+        if let Some(album) = &self.album {
+            album.validate()?;
         }
         Ok(())
     }
@@ -226,6 +235,7 @@ mod tests {
             reply_to: None,
             forwarded_from: None,
             sent_millis: 123,
+            album: None,
         }
     }
 
