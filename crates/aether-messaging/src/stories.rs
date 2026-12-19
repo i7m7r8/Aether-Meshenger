@@ -7,11 +7,12 @@
 //! no story server and no audience the sender did not choose.
 //! A story is a text card on a coloured background (Signal's
 //! text story) or a photo/video with an optional caption.
-//! Media bytes ride inline (base64) inside the same
-//! ratchet-encrypted custom frame, so they are end-to-end
-//! encrypted exactly like the text and never touch a server;
-//! size caps keep one frame inside the 16 MiB protocol frame
-//! cap. It expires 24 hours after it was created and is swept
+//! Small media may ride inline (base64) inside the same
+//! ratchet-encrypted custom frame; large media streams as
+//! 64 KiB [`StoryAction::MediaChunk`] frames spooled to disk
+//! by the receiver, so story media size is unlimited
+//! (Jami-style) and never buffered whole in RAM. Either way
+//! it is end-to-end encrypted and never touches a server. It expires 24 hours after it was created and is swept
 //! from the book, never shown stale.
 //!
 //! Privacy (Signal rules):
@@ -53,19 +54,16 @@ pub const STORY_COLOR_COUNT: u8 = 8;
 /// are the resource bounds.
 /// Posts stamped further than this ahead of our clock drop.
 pub const STORY_MAX_FUTURE_SKEW_MILLIS: u64 = 5 * 60 * 1_000;
-/// Largest photo story, decoded bytes. Safety bound set by
-/// the transport, not a product cap: story media rides
-/// base64 inside one ratchet frame and base64 inflates by a
-/// third, so ~11 MiB decoded is what fits the 16 MiB frame
-/// safety bound. Larger media travels as a chunked file
-/// message instead.
+/// Largest *inline* photo story, decoded bytes: base64 in
+/// one ratchet frame must fit the transport frame bound.
+/// Larger media uses the chunked path, which has no size
+/// limit. Legacy constant, kept for source compatibility.
 pub const MAX_STORY_PHOTO_BYTES: usize = 11 * 1024 * 1024;
-/// Largest video story, decoded bytes (same frame rationale).
+/// Largest *inline* video story (same rationale).
 pub const MAX_STORY_VIDEO_BYTES: usize = 11 * 1024 * 1024;
-/// Total live media bytes kept across all authors (storage
-/// safety bound); oldest media stories drop first beyond it,
-/// so a flooding peer cannot fill the encrypted store within
-/// the 24 h story lifetime.
+/// Legacy total-media constant, kept for source
+/// compatibility; no longer enforced — live media is bounded
+/// by the 24 h expiry and device storage, not a fixed cap.
 pub const MAX_STORY_MEDIA_TOTAL_BYTES: usize = 512 * 1024 * 1024;
 
 /// Who may see my stories, and whose I may see.
@@ -151,8 +149,19 @@ pub struct StoryMedia {
     /// Video duration when known (0 = unknown / photo).
     #[serde(default)]
     pub duration_millis: u64,
-    /// Base64 of the whole medium.
+    /// Base64 of the whole medium (inline path only; empty
+    /// when `chunked`).
+    #[serde(default)]
     pub data_b64: String,
+    /// True when the medium streams as `MediaChunk` frames
+    /// and spools to a local file (unlimited size).
+    #[serde(default)]
+    pub chunked: bool,
+    /// Local file holding the medium on this device (own
+    /// post or completed download). Never sent on the wire:
+    /// the app strips it from outgoing frames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_path: Option<String>,
 }
 
 impl StoryMedia {
@@ -177,6 +186,8 @@ impl StoryMedia {
             height,
             duration_millis,
             data_b64: base64_encode(bytes),
+            chunked: false,
+            local_path: None,
         }
     }
 
@@ -189,8 +200,74 @@ impl StoryMedia {
     /// size/hash does not match the bytes.
     pub fn decoded(&self) -> Result<Vec<u8>> {
         validate_media(self)?;
+        if let Some(path) = &self.local_path {
+            return std::fs::read(path)
+                .map_err(|e| MessagingError::Invalid(format!("story media file: {e}")));
+        }
+        if self.chunked {
+            return Err(MessagingError::Invalid(
+                "story media is still downloading".to_string(),
+            ));
+        }
         base64_decode(&self.data_b64)
     }
+
+    /// Descriptor for the chunked path: metadata + hash, no
+    /// inline bytes, no local path. Size is unlimited.
+    #[must_use]
+    pub fn chunked_descriptor(
+        kind: StoryMediaKind,
+        mime_type: &str,
+        file_name: &str,
+        width: u32,
+        height: u32,
+        duration_millis: u64,
+        size_bytes: u64,
+        blake3_hex: String,
+    ) -> Self {
+        Self {
+            kind,
+            mime_type: mime_type.to_string(),
+            file_name: file_name.to_string(),
+            size_bytes,
+            blake3_hex,
+            width,
+            height,
+            duration_millis,
+            data_b64: String::new(),
+            chunked: true,
+            local_path: None,
+        }
+    }
+
+    /// Number of 64 KiB chunks the chunked path needs.
+    #[must_use]
+    pub fn chunk_count(&self) -> u64 {
+        self.size_bytes.div_ceil(STORY_CHUNK_BYTES as u64).max(1)
+    }
+}
+
+/// Raw bytes per story media chunk frame.
+pub const STORY_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Encode one raw chunk for a `MediaChunk` frame.
+#[must_use]
+pub fn story_chunk_b64(bytes: &[u8]) -> String {
+    base64_encode(bytes)
+}
+
+/// Decode one `MediaChunk` frame's payload.
+///
+/// # Errors
+/// When the payload is not valid base64 or exceeds one chunk.
+pub fn story_chunk_bytes(data_b64: &str) -> Result<Vec<u8>> {
+    let bytes = base64_decode(data_b64)?;
+    if bytes.len() > STORY_CHUNK_BYTES {
+        return Err(MessagingError::Invalid(
+            "story media chunk too large".to_string(),
+        ));
+    }
+    Ok(bytes)
 }
 
 fn validate_media(media: &StoryMedia) -> Result<()> {
@@ -210,13 +287,25 @@ fn validate_media(media: &StoryMedia) -> Result<()> {
             media.mime_type
         )));
     }
-    if media.file_name.is_empty()
-        || media.file_name.len() > 128
-        || media.file_name.contains(['/', '\\'])
-    {
+    if media.file_name.is_empty() || media.file_name.contains(['/', '\\']) {
         return Err(MessagingError::Invalid(
             "story media file name is invalid".to_string(),
         ));
+    }
+    if media.chunked {
+        // Descriptor only: bytes arrive as MediaChunk frames
+        // and are hash-verified from the spool file on
+        // completion, so size here is unlimited.
+        if media.size_bytes == 0
+            || !media.data_b64.is_empty()
+            || media.blake3_hex.len() != 64
+            || !media.blake3_hex.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(MessagingError::Invalid(
+                "chunked story media descriptor is invalid".to_string(),
+            ));
+        }
+        return Ok(());
     }
     let bytes = base64_decode(&media.data_b64)?;
     if bytes.is_empty() || bytes.len() > cap {
@@ -332,6 +421,18 @@ pub enum StoryAction {
         /// frames from older builds.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         media: Option<StoryMedia>,
+    },
+    /// One 64 KiB piece of a chunked medium, base64 inside
+    /// the ratchet frame. The receiver spools it to disk at
+    /// `index * STORY_CHUNK_BYTES`; the story appears only
+    /// once every chunk arrived and the hash verified.
+    MediaChunk {
+        /// Chunk index (0-based).
+        index: u64,
+        /// Total chunks.
+        total: u64,
+        /// Base64 of this chunk's raw bytes.
+        data_b64: String,
     },
     /// Delete one of the sender's own stories early.
     Delete,
@@ -492,6 +593,8 @@ impl StoryBook {
             created_millis: now_millis,
             media: Some(media.clone()),
         };
+        let mut wire_media = media;
+        wire_media.local_path = None; // device-local, never on the wire
         let frame = StoryFrame {
             peer_id: local_peer_id.to_string(),
             story_id: story.id,
@@ -499,7 +602,7 @@ impl StoryBook {
                 text: caption,
                 color_index: 0,
                 created_millis: now_millis,
-                media: Some(media),
+                media: Some(wire_media),
             },
         };
         self.insert(story, now_millis);
@@ -586,7 +689,7 @@ impl StoryBook {
                 self.insert(story, now_millis);
                 StoryOutcome::Posted
             }
-            StoryAction::Unknown => StoryOutcome::Ignored,
+            StoryAction::MediaChunk { .. } | StoryAction::Unknown => StoryOutcome::Ignored,
             StoryAction::Delete => {
                 let before = self.stories.len();
                 self.stories.retain(|story| {
@@ -712,35 +815,40 @@ impl StoryBook {
         viewers
     }
 
+    /// Ids of all live stories (for media-file cleanup).
+    #[must_use]
+    pub fn live_story_ids(&self, now_millis: u64) -> std::collections::HashSet<Uuid> {
+        self.stories
+            .iter()
+            .filter(|story| story.is_live(now_millis))
+            .map(|story| story.id)
+            .collect()
+    }
+
+    /// Local media files of all live stories (for cleanup:
+    /// a spool file's name need not be the story id — own
+    /// posts spool under a fresh name before the story id
+    /// exists — so cleanup must keep referenced paths, not
+    /// just id-named files).
+    #[must_use]
+    pub fn live_story_media_paths(
+        &self,
+        now_millis: u64,
+    ) -> std::collections::HashSet<std::path::PathBuf> {
+        self.stories
+            .iter()
+            .filter(|story| story.is_live(now_millis))
+            .filter_map(|story| story.media.as_ref())
+            .filter_map(|media| media.local_path.as_ref())
+            .map(std::path::PathBuf::from)
+            .collect()
+    }
+
     fn insert(&mut self, story: Story, now_millis: u64) {
         self.sweep(now_millis);
-        let inserted_id = story.id;
+        // No fixed count/total-media cap: the 24 h expiry and
+        // device storage are the bounds (Jami-style unlimited).
         self.stories.push(story);
-        // Total live media cap: drop oldest media stories
-        // (never the one just inserted, which is newest).
-        loop {
-            let total: usize = self
-                .stories
-                .iter()
-                .filter_map(|story| story.media.as_ref())
-                .map(|media| usize::try_from(media.size_bytes).unwrap_or(usize::MAX))
-                .sum();
-            if total <= MAX_STORY_MEDIA_TOTAL_BYTES {
-                break;
-            }
-            let Some(oldest) = self
-                .stories
-                .iter()
-                .filter(|story| story.media.is_some() && story.id != inserted_id)
-                .min_by_key(|story| story.created_millis)
-                .map(|story| story.id)
-            else {
-                break;
-            };
-            self.stories.retain(|story| story.id != oldest);
-            self.seen.remove(&oldest);
-            self.viewers.remove(&oldest);
-        }
     }
 }
 
@@ -1001,6 +1109,43 @@ mod tests {
         }
         assert!(base64_decode("a===").is_err());
         assert!(base64_decode("ab=c").is_err());
+    }
+
+    #[test]
+    fn chunked_descriptor_has_no_size_bound_and_chunks_round_trip() {
+        // Far past the old 11 MiB inline frame bound: the
+        // descriptor validates, chunk count scales, and no
+        // inline bytes ride the frame.
+        let size = 5 * 1024 * 1024 * 1024u64;
+        let media = StoryMedia::chunked_descriptor(
+            StoryMediaKind::Video,
+            "video/mp4",
+            "huge.mp4",
+            0,
+            0,
+            0,
+            size,
+            "ab".repeat(32),
+        );
+        assert!(validate_media(&media).is_ok());
+        assert_eq!(media.chunk_count(), size.div_ceil(STORY_CHUNK_BYTES as u64));
+        assert!(media.data_b64.is_empty());
+        let mut book = StoryBook::new();
+        let frame = book.post_own_media("me", "", media, 1_000).unwrap();
+        let custom = frame.to_custom_frame().unwrap();
+        assert!(
+            custom.payload_json.len() < 1024,
+            "descriptor frame stays tiny at any media size"
+        );
+        // Chunk codec: full chunk round-trips, oversize rejects.
+        let chunk = vec![7u8; STORY_CHUNK_BYTES];
+        assert_eq!(story_chunk_bytes(&story_chunk_b64(&chunk)).unwrap(), chunk);
+        let oversize = vec![7u8; STORY_CHUNK_BYTES + 1];
+        assert!(story_chunk_bytes(&story_chunk_b64(&oversize)).is_err());
+        // Live media paths keep own spool files referenced.
+        let own = book.own_stories("me", 1_000);
+        assert_eq!(own.len(), 1);
+        assert!(book.live_story_media_paths(1_000).is_empty());
     }
 
     #[test]

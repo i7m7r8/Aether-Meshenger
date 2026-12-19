@@ -14,6 +14,11 @@ serde = { workspace = true }
 tokio = { workspace = true }
 iroh = "1.7"
 iroh-dns = "1.7"
+# Already in the tree as iroh's own QUIC transport; named
+# directly only to select the BBR3 congestion controller,
+# which iroh exposes no re-export for (see src/transport.rs).
+# Version must track iroh's noq stack.
+noq-proto = "1.7"
 # DHT backend: pkarr (signed packets) over mainline (BitTorrent
 # mainline DHT). Default features off + "dht" only: no pkarr relay
 # servers, no HTTP at all — the DHT is the only network.

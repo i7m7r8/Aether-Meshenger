@@ -40,8 +40,10 @@ use serde::{Deserialize, Serialize};
 
 /// Minimum username name length (Signal rule).
 pub const USERNAME_MIN_LEN: usize = 3;
-/// Maximum username name length (Signal rule).
-pub const USERNAME_MAX_LEN: usize = 32;
+/// Maximum username name length: the DHT claim carries the
+/// full `name.discriminator` in a `u8` length field, so
+/// 245 + '.' + a 9-digit discriminator = 255 is the wire max.
+pub const USERNAME_MAX_LEN: usize = 245;
 /// Link prefix; the link string is what QR codes encode.
 pub const USERNAME_LINK_PREFIX: &str = "aether://u/";
 
@@ -68,7 +70,7 @@ impl UsernameError {
     pub const fn message(self) -> &'static str {
         match self {
             Self::TooShort => "Username must be at least 3 characters.",
-            Self::TooLong => "Username must be at most 32 characters.",
+            Self::TooLong => "Username must be at most 245 characters.",
             Self::BadCharacters => {
                 "Username can only use lowercase letters, numbers and underscores."
             }
@@ -84,7 +86,7 @@ impl UsernameError {
 /// A validated Signal-style username: `name.discriminator`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Username {
-    /// Lowercase name part, 3–32 chars of `[a-z0-9_]`.
+    /// Lowercase name part, 3–245 chars of `[a-z0-9_]`.
     pub name: String,
     /// Numeric discriminator, at least two digits (`42`, `07`).
     pub discriminator: String,

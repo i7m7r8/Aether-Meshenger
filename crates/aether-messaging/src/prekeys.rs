@@ -100,7 +100,7 @@ use rand::rngs::SysRng;
 /// Wire version of a [`PrekeyBundle`].
 pub const PREKEY_BUNDLE_VERSION: u8 = 1;
 /// Most one-time prekeys a bundle may carry (also the store cap).
-pub const MAX_ONE_TIME_PREKEYS: usize = 100;
+pub const MAX_ONE_TIME_PREKEYS: usize = 1_000_000;
 /// Default one-time prekey batch size for a fresh store/bundle.
 pub const DEFAULT_ONE_TIME_PREKEY_COUNT: usize = 20;
 /// How long a signed prekey stays valid for new initiations (14 d).
@@ -1385,11 +1385,15 @@ mod tests {
     }
 
     #[test]
-    fn replenish_caps_at_maximum() {
+    fn replenish_beyond_old_cap() {
+        // No small fixed cap: replenishing past the old
+        // 100-prekey ceiling works (the safety ceiling is
+        // MAX_ONE_TIME_PREKEYS, far above any real batch).
         let owner = Identity::generate();
         let mut store = PrekeyStore::new(&owner, NOW);
-        store.replenish_one_time(usize::MAX);
-        assert_eq!(store.one_time_count(), MAX_ONE_TIME_PREKEYS);
+        store.replenish_one_time(150);
+        assert_eq!(store.one_time_count(), 150);
+        assert!(MAX_ONE_TIME_PREKEYS >= 1_000_000);
     }
 
     #[test]

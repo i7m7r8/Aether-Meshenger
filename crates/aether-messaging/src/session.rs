@@ -1,4 +1,4 @@
-//! A messaging session: identity + store + offline queue + ratchets.
+//! A messaging session: identity + store + online retry queue + ratchets.
 //!
 //! v1 session responsibilities:
 //! - Create conversations and messages, persist them in the store.
@@ -48,7 +48,7 @@ use crate::envelope::{
 };
 use crate::group::GroupSession;
 use crate::polls::PollOutcome;
-use crate::queue::OfflineQueue;
+use crate::queue::OnlineRetryQueue;
 use crate::types::{
     Conversation, ConversationKind, DeliveryStatus, Message, MessageKind, Receipt, TypingIndicator,
 };
@@ -164,7 +164,7 @@ pub struct MessagingSession {
     /// Local peer id (fingerprint hex).
     pub local_peer_id: String,
     store: Arc<Store>,
-    queue: Mutex<OfflineQueue>,
+    queue: Mutex<OnlineRetryQueue>,
     /// One Double Ratchet per peer id.
     ratchets: Mutex<HashMap<String, Ratchet>>,
     /// One group session per group id.
@@ -283,7 +283,7 @@ impl MessagingSession {
         Self {
             local_peer_id,
             store,
-            queue: Mutex::new(OfflineQueue::new()),
+            queue: Mutex::new(OnlineRetryQueue::new()),
             ratchets: Mutex::new(HashMap::new()),
             groups: Mutex::new(HashMap::new()),
             local_keys: Mutex::new(None),
@@ -1248,6 +1248,18 @@ impl MessagingSession {
         let peer_id = frame.peer.to_string();
         let plaintext = self.decrypt_for_peer(&peer_id, &frame.payload)?;
         let envelope: Envelope = serde_json::from_slice(&plaintext)?;
+        self.handle_envelope(&peer_id, envelope)
+    }
+
+    /// Ingest an already-authenticated envelope from `peer_id`.
+    /// The live path decrypts the ratchet frame first; the DHT
+    /// Either way the envelope
+    /// sender must be the authenticated peer.
+    ///
+    /// # Errors
+    /// On sender mismatch or store failure.
+    pub fn handle_envelope(&self, peer_id: &str, envelope: Envelope) -> Result<HandledFrame> {
+        let peer_id = peer_id.to_string();
         if envelope.sender != peer_id {
             return Err(crate::MessagingError::Invalid(
                 "envelope sender does not match the sending peer".into(),
@@ -1285,7 +1297,7 @@ impl MessagingSession {
             let outcome = crate::delete::apply_remote_delete(&self.store, &peer_id, &delete)?;
             if matches!(outcome, DeleteOutcome::Applied { .. }) {
                 // The message was tombstoned: drop it from the
-                // offline queue too, so a message deleted before
+                // online retry queue too, so a message deleted before
                 // it was ever sent never goes out afterwards.
                 self.drop_queued(delete.message_id);
             }
@@ -1599,7 +1611,7 @@ impl MessagingSession {
     /// [`MessagingSession::send_delete_frame_via_node`], or use
     /// the one-call [`MessagingSession::send_delete_via_node`].
     /// A message deleted before it was ever sent is also dropped
-    /// from the in-memory offline queue, so it never goes out.
+    /// from the in-memory online retry queue, so it never goes out.
     ///
     /// # Errors
     ///
@@ -1614,7 +1626,7 @@ impl MessagingSession {
 
     /// Delete a message for me only: local row removed, no
     /// frame sent, peer keeps their copy. Also drops it from
-    /// the offline queue so a queued own message never goes
+    /// the online retry queue so a queued own message never goes
     /// out after being deleted locally. Returns `false` when
     /// already gone.
     ///
@@ -1876,7 +1888,7 @@ impl MessagingSession {
     }
 
     /// Enqueue an already-persisted message for delivery when the
-    /// peer is reachable (the offline path for forwarded messages,
+    /// peer is reachable (the online-retry path for forwarded messages,
     /// which are persisted by `forward_message` instead of by
     /// `send_text`). The app's flush sends it with
     /// [`MessagingSession::send_existing_via_node`] and drops it
@@ -1896,12 +1908,12 @@ impl MessagingSession {
         Ok(self.store.get_reactions_for(&message_id.to_string())?)
     }
 
-    /// Number of messages waiting in the offline queue.
+    /// Number of messages waiting in the online retry queue.
     pub fn queued_count(&self) -> usize {
         self.queue.lock().map_or(0, |q| q.len())
     }
 
-    /// Snapshot of the messages waiting in the offline queue, in
+    /// Snapshot of the messages waiting in the online retry queue, in
     /// send order, without removing them. The app's flush sends
     /// each one (see [`MessagingSession::send_existing_via_node`])
     /// and drops it from the queue on success.
@@ -1911,7 +1923,7 @@ impl MessagingSession {
             .map_or_else(|_| Vec::new(), |q| q.snapshot())
     }
 
-    /// Drop one message from the in-memory offline queue by id
+    /// Drop one message from the in-memory online retry queue by id
     /// (after a store-based flush re-sent it). Returns `true`
     /// when a message was removed.
     pub fn drop_queued(&self, message_id: Uuid) -> bool {

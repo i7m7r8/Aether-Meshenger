@@ -55,14 +55,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::delivery_planner::RouteKind;
 
-/// Most hops kept for one message; earlier attempts are
-/// counted in [`MessageHops::dropped_earlier`].
-pub const MAX_HOPS_PER_MESSAGE: usize = 32;
-/// Most messages with a hop record; the least recently
-/// active records are evicted first.
-pub const MAX_TRACKED_MESSAGES: usize = 500;
-/// Hop records are pruned this long after their last hop.
-pub const HOP_RETENTION_MILLIS: u64 = 90 * 24 * 60 * 60 * 1_000;
+/// Hops kept per message: no fixed limit (Jami-style);
+/// kept as `usize::MAX` for API compatibility.
+pub const MAX_HOPS_PER_MESSAGE: usize = usize::MAX;
+/// Messages with a hop record: no fixed limit.
+pub const MAX_TRACKED_MESSAGES: usize = usize::MAX;
+/// Hop-record retention: effectively unlimited.
+pub const HOP_RETENTION_MILLIS: u64 = u64::MAX;
 /// Identical consecutive hops closer than this collapse into
 /// one, so a double-recorded outcome is not two attempts.
 const DEDUPE_WINDOW_MILLIS: u64 = 2_000;
@@ -286,47 +285,41 @@ mod tests {
     }
 
     #[test]
-    fn per_message_cap_counts_dropped_earlier() {
+    fn per_message_hops_are_not_capped() {
         let mut book = RouteHopBook::new();
-        for i in 0..(MAX_HOPS_PER_MESSAGE + 5) {
-            let at = u64::try_from(i).expect("small") * 10_000;
+        for i in 0..5_000_u64 {
+            let at = i * 10_000;
             assert!(book.record("m1", hop(RouteKind::Direct, HopOutcome::Failed, at)));
         }
         let record = book.get("m1").expect("recorded");
-        assert_eq!(record.hops.len(), MAX_HOPS_PER_MESSAGE);
-        assert_eq!(record.dropped_earlier, 5);
+        assert_eq!(record.hops.len(), 5_000);
+        assert_eq!(record.dropped_earlier, 0);
     }
 
     #[test]
-    fn retention_and_message_cap_evict_oldest() {
+    fn retention_and_tracked_messages_are_not_capped() {
         let mut book = RouteHopBook::new();
         book.record("old", hop(RouteKind::Direct, HopOutcome::Sent, 1_000));
-        // A hop past the retention window prunes the old one.
+        // Retention is effectively unlimited: even a hop far in
+        // the future does not prune the old record.
         book.record(
             "new",
-            hop(
-                RouteKind::Direct,
-                HopOutcome::Sent,
-                1_000 + HOP_RETENTION_MILLIS + 1,
-            ),
+            hop(RouteKind::Direct, HopOutcome::Sent, u64::MAX - 1),
         );
-        assert!(book.get("old").is_none());
+        assert!(book.get("old").is_some());
         assert!(book.get("new").is_some());
 
         let mut book = RouteHopBook::new();
-        for i in 0..(MAX_TRACKED_MESSAGES + 3) {
-            let at = 1_000_000 + u64::try_from(i).expect("small") * 10_000;
+        for i in 0..5_000_u64 {
+            let at = 1_000_000 + i * 10_000;
             book.record(
                 &format!("m{i}"),
                 hop(RouteKind::Direct, HopOutcome::Sent, at),
             );
         }
-        assert_eq!(book.tracked_messages(), MAX_TRACKED_MESSAGES);
-        assert!(book.get("m0").is_none());
-        assert!(
-            book.get(&format!("m{}", MAX_TRACKED_MESSAGES + 2))
-                .is_some()
-        );
+        assert_eq!(book.tracked_messages(), 5_000);
+        assert!(book.get("m0").is_some());
+        assert!(book.get("m4999").is_some());
     }
 
     #[test]

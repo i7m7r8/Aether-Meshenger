@@ -35,10 +35,8 @@ const SCHEDULED_KINDS: [&str; 8] = [
 /// horizon have no fixed limits (Jami-style); local storage
 /// is the only bound.
 
-/// Largest scheduled body: the 1 MiB text safety bound the
-/// composer enforces for an immediate send, so a scheduled
-/// send can never produce a message the receiver drops.
-pub const MAX_SCHEDULED_BODY_BYTES: usize = 1024 * 1024;
+/// Scheduled body has no fixed size limit, like an
+/// immediate text send.
 
 /// What one run of the due-message driver did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -106,12 +104,6 @@ pub fn schedule_message(
         return Err(MessagingError::Invalid(
             "scheduled text must not be empty".to_string(),
         ));
-    }
-    if body.len() > MAX_SCHEDULED_BODY_BYTES {
-        return Err(MessagingError::Invalid(format!(
-            "scheduled message is {} bytes, over the 1 MiB safety bound",
-            body.len()
-        )));
     }
     // A media kind without stored media can never send; fail
     // now, while the user is looking, not at the due time.
@@ -243,7 +235,7 @@ pub fn reschedule_scheduled(store: &Store, id: &str, send_at_millis: u64) -> Res
 /// # Errors
 ///
 /// Returns an error when the row is not text, the new body is
-/// empty or over the 1 MiB safety bound, or the store itself fails.
+/// empty, or the store itself fails.
 pub fn edit_scheduled_text(store: &Store, id: &str, body: &str) -> Result<bool> {
     let Some(mut record) = store.get_scheduled_message(id)? else {
         return Ok(false);
@@ -257,12 +249,6 @@ pub fn edit_scheduled_text(store: &Store, id: &str, body: &str) -> Result<bool> 
         return Err(MessagingError::Invalid(
             "scheduled text must not be empty".to_string(),
         ));
-    }
-    if body.len() > MAX_SCHEDULED_BODY_BYTES {
-        return Err(MessagingError::Invalid(format!(
-            "scheduled message is {} bytes, over the 1 MiB safety bound",
-            body.len()
-        )));
     }
     record.body = body.to_string();
     store.put_scheduled_message(&record)?;
@@ -404,9 +390,9 @@ mod tests {
         // No fixed scheduling horizon.
         let far = now_millis() + 10 * 366 * 24 * 60 * 60 * 1000;
         assert!(schedule_message(&store, conv, "text", "hi", None, None, far).is_ok());
-        // Over the 1 MiB body safety bound.
-        let big = "x".repeat(MAX_SCHEDULED_BODY_BYTES + 1);
-        assert!(schedule_message(&store, conv, "text", &big, None, None, 100).is_err());
+        // No fixed body size limit.
+        let big = "x".repeat(2 * 1024 * 1024);
+        assert!(schedule_message(&store, conv, "text", &big, None, None, 100).is_ok());
         assert!(
             schedule_message(&store, conv, "text", "hi", None, Some(Uuid::now_v7()), 100).is_err()
         );

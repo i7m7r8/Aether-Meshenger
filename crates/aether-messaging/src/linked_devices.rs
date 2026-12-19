@@ -402,7 +402,7 @@ pub struct SyncDedupe {
 impl SyncDedupe {
     /// True the first time a message id is seen.
     pub fn first_time(&mut self, message_id: &str) -> bool {
-        if self.seen.len() >= 2_000 {
+        if self.seen.len() >= 1_000_000 {
             self.seen.clear();
         }
         self.seen.insert(message_id.to_string())

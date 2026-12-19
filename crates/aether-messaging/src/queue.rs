@@ -1,97 +1,103 @@
-//! Offline queue: messages waiting for a peer to become reachable.
+//! Online retry queue: in-memory only, short-lived.
 //!
-//! The queue is persisted in `aether-store` as message records with
-//! status `Queued`. `OfflineQueue` is the in-memory view used by the
-//! session: it tracks which messages are pending per conversation
-//! and hands them out in send order for retry.
-
-use std::collections::VecDeque;
-
-use uuid::Uuid;
+//! Aether is an online P2P messenger. A message whose live
+//! send has not landed yet may retry briefly while both peers
+//! and the app are running; after
+//! [`ONLINE_RETRY_WINDOW_MILLIS`] it expires and the caller
+//! marks it failed. Nothing here is persisted as an offline
+//! queue, deposited with a carrier, or delivered when a peer
+//! returns later.
 
 use crate::types::Message;
+use uuid::Uuid;
 
-/// In-memory offline queue, backed by the store.
-#[derive(Default, Debug)]
-pub struct OfflineQueue {
-    pending: VecDeque<Message>,
+/// How long an outgoing message may stay in online retry.
+pub const ONLINE_RETRY_WINDOW_MILLIS: u64 = 120_000;
+
+use crate::now_millis;
+
+/// In-memory FIFO of messages awaiting a live send attempt.
+#[derive(Debug, Default)]
+pub struct OnlineRetryQueue {
+    messages: Vec<Message>,
 }
 
-impl OfflineQueue {
-    /// Create an empty queue.
+impl OnlineRetryQueue {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Enqueue a message for later delivery.
-    pub fn enqueue(&mut self, message: Message) {
-        self.pending.push_back(message);
+    fn prune_expired(&mut self, now: u64) {
+        self.messages
+            .retain(|m| now.saturating_sub(m.sent_millis) <= ONLINE_RETRY_WINDOW_MILLIS);
     }
 
-    /// Number of pending messages.
+    /// Queue (or replace, by id) a message for online retry.
+    /// Already-expired messages are not queued.
+    pub fn enqueue(&mut self, message: Message) {
+        let now = now_millis();
+        self.prune_expired(now);
+        if now.saturating_sub(message.sent_millis) > ONLINE_RETRY_WINDOW_MILLIS {
+            return;
+        }
+        if let Some(slot) = self.messages.iter_mut().find(|m| m.id == message.id) {
+            *slot = message;
+        } else {
+            self.messages.push(message);
+        }
+    }
+
     #[must_use]
     pub fn len(&self) -> usize {
-        self.pending.len()
+        let now = now_millis();
+        self.messages
+            .iter()
+            .filter(|m| now.saturating_sub(m.sent_millis) <= ONLINE_RETRY_WINDOW_MILLIS)
+            .count()
     }
 
-    /// Whether the queue is empty.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.pending.is_empty()
+        self.len() == 0
     }
 
-    /// Take the next message to send, if any.
-    pub fn pop_next(&mut self) -> Option<Message> {
-        self.pending.pop_front()
-    }
-
-    /// Remove a queued message by id (used after a store-based
-    /// flush re-sent it, so the in-memory queue does not send it
-    /// twice). Returns `true` when a message was removed.
-    pub fn remove(&mut self, message_id: Uuid) -> bool {
-        let before = self.pending.len();
-        self.pending.retain(|message| message.id != message_id);
-        self.pending.len() != before
-    }
-
-    /// All pending messages, in send order, without removing them.
+    /// Unexpired queued messages in send order.
     #[must_use]
     pub fn snapshot(&self) -> Vec<Message> {
-        self.pending.iter().cloned().collect()
+        let now = now_millis();
+        self.messages
+            .iter()
+            .filter(|m| now.saturating_sub(m.sent_millis) <= ONLINE_RETRY_WINDOW_MILLIS)
+            .cloned()
+            .collect()
+    }
+
+    pub fn remove(&mut self, message_id: Uuid) -> bool {
+        let before = self.messages.len();
+        self.messages.retain(|m| m.id != message_id);
+        self.messages.len() != before
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{ConversationId, MessageKind};
 
-    fn text_message(conversation: ConversationId, text: &str) -> Message {
-        Message {
-            id: Uuid::now_v7(),
-            conversation_id: conversation,
-            sender_id: "me".into(),
-            kind: MessageKind::Text { text: text.into() },
-            reply_to: None,
-            reactions: Vec::new(),
-            sent_millis: 0,
-            status: crate::types::DeliveryStatus::Queued,
-            edited_millis: None,
-            forwarded_from: None,
-            expires_at_millis: None,
-        }
+    fn msg(sent_millis: u64) -> Message {
+        let mut m = Message::text(Uuid::new_v4(), "me".to_string(), "hi".to_string());
+        m.sent_millis = sent_millis;
+        m
     }
 
     #[test]
-    fn queue_is_fifo() {
-        let mut q = OfflineQueue::new();
-        let conv = ConversationId::now_v7();
-        q.enqueue(text_message(conv, "first"));
-        q.enqueue(text_message(conv, "second"));
-        assert_eq!(q.len(), 2);
-        assert_eq!(q.pop_next().unwrap().text_body(), Some("first"));
-        assert_eq!(q.pop_next().unwrap().text_body(), Some("second"));
-        assert!(q.pop_next().is_none());
+    fn expired_messages_are_never_queued() {
+        let mut q = OnlineRetryQueue::new();
+        q.enqueue(msg(
+            now_millis().saturating_sub(ONLINE_RETRY_WINDOW_MILLIS + 1)
+        ));
+        assert!(q.is_empty());
+        q.enqueue(msg(now_millis()));
+        assert_eq!(q.len(), 1);
     }
 }

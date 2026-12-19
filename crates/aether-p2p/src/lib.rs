@@ -47,6 +47,7 @@ pub mod rendezvous;
 pub mod search;
 mod strict_verify;
 pub mod stun;
+pub mod transport;
 
 pub use dht::{
     DEFAULT_DHT_LOOKUP_TIMEOUT, DHT_BOOTSTRAP_NODES, DHT_RECORD_TTL_SECS, DhtDiagnostics,
@@ -105,5 +106,10 @@ pub enum P2pError {
 /// Result type for this crate.
 pub type Result<T> = std::result::Result<T, P2pError>;
 
-/// Maximum frame payload: 16 MiB (large media is chunked by the caller).
-pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum frame payload: 64 MiB. A memory-safety bound only
+/// (frames are read incrementally, never pre-allocated from
+/// the claimed length): large text/media envelopes pass
+/// whole, and anything bigger travels fragmented
+/// (`fragment::MAX_MESSAGE_BYTES`, ~2 GiB) or chunked by the
+/// caller.
+pub const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;

@@ -43,6 +43,9 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::location_trail::{
+    Geofence, GeofenceAlert, GeofenceWatch, LocationTrail, SharePrecision, TrailPoint,
+};
 use crate::{MessagingError, Result};
 
 /// Frame kind for live-location frames, carried by the
@@ -346,10 +349,10 @@ impl LiveLocationShare {
         now_millis: u64,
     ) -> Result<Self> {
         Self::validate_position(lat, lon, accuracy_meters)?;
-        if !LIVE_LOCATION_DURATIONS_SECS.contains(&duration_secs) {
-            return Err(MessagingError::Invalid(format!(
-                "live location duration must be one of {LIVE_LOCATION_DURATIONS_SECS:?} seconds"
-            )));
+        if duration_secs == 0 {
+            return Err(MessagingError::Invalid(
+                "live location duration must be positive".to_string(),
+            ));
         }
         Ok(Self {
             share_id: Uuid::now_v7(),
@@ -388,10 +391,10 @@ impl LiveLocationShare {
     ) -> Result<Self> {
         Self::validate_position(lat, lon, accuracy_meters)?;
         validate_source_accuracy(source, accuracy_meters)?;
-        if !LIVE_LOCATION_DURATIONS_SECS.contains(&duration_secs) {
-            return Err(MessagingError::Invalid(format!(
-                "live location duration must be one of {LIVE_LOCATION_DURATIONS_SECS:?} seconds"
-            )));
+        if duration_secs == 0 {
+            return Err(MessagingError::Invalid(
+                "live location duration must be positive".to_string(),
+            ));
         }
         Ok(Self {
             share_id: Uuid::now_v7(),
@@ -576,6 +579,16 @@ impl LiveLocationShare {
 #[derive(Clone, Debug, Default)]
 pub struct LiveLocationTracker {
     shares: HashMap<Uuid, LiveLocationShare>,
+    /// Receiver-local ephemeral trails, one per share. Built
+    /// only from points this device received; destroyed with
+    /// the share (stop/expiry), never persisted.
+    trails: HashMap<Uuid, LocationTrail>,
+    /// Receiver-local geofence watches per share. Never sent
+    /// anywhere; the sharer does not learn they exist.
+    fences: HashMap<Uuid, Vec<GeofenceWatch>>,
+    /// Sender-side precision chosen for our own shares, so
+    /// periodic updates snap the same way the first point did.
+    precisions: HashMap<Uuid, SharePrecision>,
 }
 
 impl LiveLocationTracker {
@@ -606,6 +619,81 @@ impl LiveLocationTracker {
         share_id
     }
 
+    /// Observe one share state (first point or an update):
+    /// track it, append the point to its ephemeral trail, and
+    /// evaluate this device's geofences for it. Returns any
+    /// confirmed arrival/leave alerts with their fence label.
+    /// Expired shares are dropped (trail and fences with them)
+    /// and never alert.
+    pub fn observe(
+        &mut self,
+        share: LiveLocationShare,
+        now_millis: u64,
+    ) -> Vec<(GeofenceAlert, String)> {
+        let share_id = share.share_id;
+        if share.is_expired(now_millis) {
+            self.stop(share_id);
+            return Vec::new();
+        }
+        let point = TrailPoint {
+            lat: share.lat,
+            lon: share.lon,
+            accuracy_meters: share.accuracy_meters,
+            source: share.source,
+            at_millis: now_millis,
+        };
+        self.shares.insert(share_id, share);
+        self.trails.entry(share_id).or_default().record(point);
+        let mut alerts = Vec::new();
+        if let Some(watches) = self.fences.get_mut(&share_id) {
+            for watch in watches.iter_mut() {
+                if let Some(alert) = watch.evaluate(&point) {
+                    alerts.push((alert, watch.fence.label.clone()));
+                }
+            }
+        }
+        alerts
+    }
+
+    /// The ephemeral trail for a share, if any points arrived.
+    #[must_use]
+    pub fn trail(&self, share_id: Uuid) -> Option<&LocationTrail> {
+        self.trails.get(&share_id)
+    }
+
+    /// Add a receiver-local geofence watch to a share. The
+    /// fence is evaluated against future points only; it is
+    /// never transmitted to the sharer.
+    pub fn add_geofence(&mut self, share_id: Uuid, fence: Geofence) {
+        self.fences
+            .entry(share_id)
+            .or_default()
+            .push(GeofenceWatch::new(fence));
+    }
+
+    /// Geofence watches on a share (for status display).
+    #[must_use]
+    pub fn geofences(&self, share_id: Uuid) -> &[GeofenceWatch] {
+        self.fences.get(&share_id).map_or(&[], Vec::as_slice)
+    }
+
+    /// Remove every geofence watch on a share. Returns how
+    /// many were removed.
+    pub fn clear_geofences(&mut self, share_id: Uuid) -> usize {
+        self.fences.remove(&share_id).map_or(0, |w| w.len())
+    }
+
+    /// Remember the sender-side precision of our own share.
+    pub fn set_precision(&mut self, share_id: Uuid, precision: SharePrecision) {
+        self.precisions.insert(share_id, precision);
+    }
+
+    /// Sender-side precision of a share (exact unless set).
+    #[must_use]
+    pub fn precision(&self, share_id: Uuid) -> SharePrecision {
+        self.precisions.get(&share_id).copied().unwrap_or_default()
+    }
+
     /// The share with `share_id`, if tracked.
     #[must_use]
     pub fn get(&self, share_id: Uuid) -> Option<&LiveLocationShare> {
@@ -633,7 +721,7 @@ impl LiveLocationTracker {
         };
         if let Err(e) = share.update_location(lat, lon, accuracy_meters, now_millis) {
             if share.is_expired(now_millis) {
-                self.shares.remove(&share_id);
+                self.stop(share_id);
             }
             return Err(e);
         }
@@ -662,16 +750,20 @@ impl LiveLocationTracker {
         };
         if let Err(e) = share.update_location_from_fix(fix, now_millis) {
             if share.is_expired(now_millis) {
-                self.shares.remove(&share_id);
+                self.stop(share_id);
             }
             return Err(e);
         }
         Ok(())
     }
 
-    /// Stop (remove) a share. Returns `true` when a share was
-    /// tracked under the id.
+    /// Stop (remove) a share, its trail, its geofences, and
+    /// its precision record: location history dies with the
+    /// share. Returns `true` when a share was tracked.
     pub fn stop(&mut self, share_id: Uuid) -> bool {
+        self.trails.remove(&share_id);
+        self.fences.remove(&share_id);
+        self.precisions.remove(&share_id);
         self.shares.remove(&share_id).is_some()
     }
 
@@ -700,7 +792,7 @@ impl LiveLocationTracker {
             .map(|share| share.share_id)
             .collect();
         for share_id in &expired {
-            self.shares.remove(share_id);
+            self.stop(*share_id);
         }
         expired
     }
@@ -779,8 +871,13 @@ mod tests {
             )
             .is_err()
         );
-        // Only the picker durations are accepted.
-        assert!(LiveLocationShare::start_share(conv, "p".into(), 0.0, 0.0, 10.0, 60, now).is_err());
+        // Any positive duration is accepted (picker presets
+        // are suggestions, not a cap); zero is not.
+        assert!(LiveLocationShare::start_share(conv, "p".into(), 0.0, 0.0, 10.0, 60, now).is_ok());
+        assert!(
+            LiveLocationShare::start_share(conv, "p".into(), 0.0, 0.0, 10.0, u64::MAX, now).is_ok()
+        );
+        assert!(LiveLocationShare::start_share(conv, "p".into(), 0.0, 0.0, 10.0, 0, now).is_err());
         for duration in LIVE_LOCATION_DURATIONS_SECS {
             assert!(
                 LiveLocationShare::start_share(conv, "p".into(), 0.0, 0.0, 10.0, *duration, now)
@@ -1037,6 +1134,54 @@ mod tests {
         };
         assert!(tracker.update_from_fix(id, bad, now + 2000).is_err());
         assert_eq!(tracker.get(id).unwrap().accuracy_meters, 8.0);
+    }
+
+    #[test]
+    fn observe_builds_trail_alerts_and_stop_purges_everything() {
+        use crate::location_trail::GeofenceTrigger;
+        let now = 1_000_000;
+        let mut tracker = LiveLocationTracker::new();
+        let mut share = share(now);
+        let id = share.share_id;
+        // Fence at the share's starting point; the peer starts
+        // ~1.1 km north, then arrives.
+        tracker.add_geofence(
+            id,
+            crate::location_trail::Geofence::new(
+                "Home".into(),
+                23.8103,
+                90.4125,
+                250.0,
+                GeofenceTrigger::Arrive,
+            )
+            .unwrap(),
+        );
+        share.lat = 23.8203;
+        assert!(tracker.observe(share.clone(), now).is_empty());
+        assert!(tracker.observe(share.clone(), now + 30_000).is_empty());
+        share.lat = 23.8103;
+        assert!(tracker.observe(share.clone(), now + 60_000).is_empty());
+        let alerts = tracker.observe(share.clone(), now + 90_000);
+        assert_eq!(
+            alerts,
+            vec![(
+                crate::location_trail::GeofenceAlert::Arrived,
+                "Home".to_string()
+            )]
+        );
+        let trail = tracker.trail(id).unwrap();
+        assert_eq!(trail.received(), 4);
+        assert!(trail.distance_m() > 1_000.0);
+        // Stop destroys share, trail, and fences together.
+        assert!(tracker.stop(id));
+        assert!(tracker.trail(id).is_none());
+        assert!(tracker.geofences(id).is_empty());
+        // An expired share never alerts and leaves nothing.
+        let mut dead = share.clone();
+        dead.expires_at_millis = now;
+        assert!(tracker.observe(dead, now).is_empty());
+        assert!(tracker.get(id).is_none());
+        assert!(tracker.trail(id).is_none());
     }
 
     #[test]

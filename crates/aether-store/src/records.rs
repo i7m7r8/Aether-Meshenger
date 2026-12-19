@@ -19,17 +19,18 @@ pub struct ReactionRecord {
     pub created_millis: u64,
 }
 
-/// A reaction we applied locally but have not yet confirmed the
-/// peer received: the retry queue for reaction delivery. One row
-/// per (message, emoji) — toggling the same reaction again
-/// supersedes the pending row (the `added` flag flips) instead of
-/// queueing a second delivery. `attempts` counts failed sends;
-/// `next_retry_millis` is when the retry driver may try again
-/// (0 = due now); `last_error` is the most recent failure, for
-/// honest surfacing. A row whose `attempts` reached the app's
-/// retry budget is failed, never retried again, and surfaced in
-/// the UI as "reaction not delivered" instead of silently
-/// pretending the peer saw it.
+/// A reaction we applied locally but have not yet confirmed one
+/// recipient received: the retry queue for reaction delivery.
+/// One row per (message, peer, emoji) — a group reaction fans
+/// out to every member, each with an independent row, however
+/// large the group; toggling the same reaction again supersedes
+/// each member's own row (the `added` flag flips) instead of
+/// queueing a second delivery to that member. `attempts` counts
+/// failed sends; `next_retry_millis` is when the retry driver
+/// may try again (0 = due now); `last_error` is the most recent
+/// failure, for honest surfacing. Online-only: retries expire
+/// after the short online window and the row is dropped; until
+/// then the UI marks it not delivered.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PendingReactionRecord {
     /// Message id (UUID string) the reaction is on.

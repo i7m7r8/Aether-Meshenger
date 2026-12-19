@@ -2,7 +2,7 @@
 //!
 //! One ALPN, one frame format:
 //! ```text
-//! frame = length_u32_be (payload length, max 16 MiB) || payload
+//! frame = length_u32_be (payload length, max 64 MiB) || payload
 //! payload = JSON envelope (see aether-messaging) or raw media bytes,
 //!           already end-to-end encrypted by the crypto layer
 //! ```
@@ -34,38 +34,45 @@ use tracing::warn;
 use crate::fragment::{Fragment, ReassemblyPool};
 use crate::{MAX_FRAME_BYTES, P2pError, Result};
 
-/// Max concurrent bidirectional streams accepted per connection.
-pub const MAX_STREAMS_PER_CONNECTION: usize = 32;
+/// Max concurrent bidirectional streams accepted per
+/// connection. Anti-DoS task bound only, far above any
+/// legitimate fan-out (group relay legs, parallel media
+/// chunks and message streams share connections).
+pub const MAX_STREAMS_PER_CONNECTION: usize = 1024;
 /// Max simultaneous inbound connections across all peers.
-/// Endpoint ids are free to mint, so without a global cap any
-/// stranger who learns our endpoint id (it is published in the
-/// DHT by design) could pin unbounded accept tasks, stream
-/// tasks and frame buffers. 64 is far above a phone's real
-/// contact concurrency (each send is a short-lived connection)
-/// while bounding worst-case task/memory use.
-pub const MAX_INBOUND_CONNECTIONS: usize = 64;
-/// Max simultaneous inbound connections from one endpoint id.
-/// Legitimate overlap is simultaneous dial + a reconnect or
-/// two; 4 leaves headroom without letting one peer fill the
-/// global budget.
-pub const MAX_INBOUND_CONNECTIONS_PER_PEER: usize = 4;
-/// Max concurrent inbound stream tasks across all connections
-/// (per-connection cap alone multiplies by connection count).
-pub const MAX_INBOUND_STREAMS: usize = 128;
-/// Peers kept in the observed-address map. The map is keyed by
-/// unauthenticated-at-admission endpoint id, so it must evict
-/// (least recently observed first) instead of growing forever.
-pub const MAX_OBSERVED_PEERS: usize = 512;
+/// Endpoint ids are free to mint, so without a global bound
+/// any stranger who learns our endpoint id (it is published
+/// in the DHT by design) could pin unbounded accept tasks.
+/// 1024 is far above real concurrency — a large group call,
+/// a busy group backlog sync and many simultaneous senders
+/// included — while bounding worst-case task/memory use.
+pub const MAX_INBOUND_CONNECTIONS: usize = 1024;
+/// Max simultaneous inbound connections from one endpoint
+/// id: simultaneous dials, reconnects, relay legs and
+/// parallel transfers from one busy peer fit easily, without
+/// letting one peer fill the global budget.
+pub const MAX_INBOUND_CONNECTIONS_PER_PEER: usize = 64;
+/// Max concurrent inbound stream tasks across all
+/// connections (per-connection bound alone multiplies by
+/// connection count). Anti-DoS bound only.
+pub const MAX_INBOUND_STREAMS: usize = 8192;
+/// Peers kept in the observed-address map. The map is keyed
+/// by unauthenticated-at-admission endpoint id, so it must
+/// evict (least recently observed first) instead of growing
+/// forever; 8192 entries is a few hundred KiB.
+pub const MAX_OBSERVED_PEERS: usize = 8192;
 /// An admitted connection that opens no stream for this long
 /// (and has none active) is closed, freeing its admission
 /// slot. Every legitimate sender opens a stream immediately;
 /// a connection held open streamless is a slow-loris slot pin.
 pub const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
-/// A frame that does not fully arrive within this window is a
-/// slow-loris; the stream is dropped.
-pub const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Idle window between frame bytes: a stream that delivers
+/// nothing for this long is a slow-loris and is dropped.
+/// Per-read, not per-frame — a large frame arriving steadily
+/// over a slow link is never cut for its total duration.
+pub const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(120);
 /// Observed peer addresses kept per peer (freshest first).
-const MAX_OBSERVED_PER_PEER: usize = 4;
+const MAX_OBSERVED_PER_PEER: usize = 32;
 
 /// ALPN identifying the aether protocol.
 pub const ALPN: &[u8] = b"aether/1";
@@ -444,14 +451,20 @@ impl ProtocolHandler for AetherProtocol {
 ///
 /// Returns an error if the operation fails.
 pub async fn read_frame(recv: &mut iroh::endpoint::RecvStream) -> Result<Option<Vec<u8>>> {
-    tokio::time::timeout(FRAME_READ_TIMEOUT, read_frame_inner(recv))
-        .await
-        .map_err(|_| P2pError::Frame("frame read timed out (slow-loris?)".into()))?
+    read_frame_inner(recv).await
 }
 
 async fn read_frame_inner(recv: &mut iroh::endpoint::RecvStream) -> Result<Option<Vec<u8>>> {
     let mut len_buf = [0u8; 4];
-    match tokio::io::AsyncReadExt::read_exact(&mut *recv, &mut len_buf).await {
+    // Idle timeout per read (see FRAME_READ_TIMEOUT): total
+    // frame duration is unbounded while bytes keep arriving.
+    let header = tokio::time::timeout(
+        FRAME_READ_TIMEOUT,
+        tokio::io::AsyncReadExt::read_exact(&mut *recv, &mut len_buf),
+    )
+    .await
+    .map_err(|_| P2pError::Frame("frame read timed out (slow-loris?)".into()))?;
+    match header {
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(e) => return Err(P2pError::Frame(e.to_string())),
@@ -463,15 +476,19 @@ async fn read_frame_inner(recv: &mut iroh::endpoint::RecvStream) -> Result<Optio
         )));
     }
     // Incremental read: never pre-allocate the claimed length, so
-    // a header claiming 16 MiB costs only what actually arrives.
+    // a header claiming 64 MiB costs only what actually arrives.
     let mut payload = Vec::with_capacity(len.min(64 * 1024));
     let mut remaining = len;
-    let mut chunk = [0u8; 8192];
+    let mut chunk = [0u8; 64 * 1024];
     while remaining > 0 {
         let want = remaining.min(chunk.len());
-        let n = tokio::io::AsyncReadExt::read(&mut *recv, &mut chunk[..want])
-            .await
-            .map_err(|e| P2pError::Frame(e.to_string()))?;
+        let n = tokio::time::timeout(
+            FRAME_READ_TIMEOUT,
+            tokio::io::AsyncReadExt::read(&mut *recv, &mut chunk[..want]),
+        )
+        .await
+        .map_err(|_| P2pError::Frame("frame read timed out (slow-loris?)".into()))?
+        .map_err(|e| P2pError::Frame(e.to_string()))?;
         if n == 0 {
             return Err(P2pError::Frame("frame truncated by peer".into()));
         }
@@ -576,12 +593,11 @@ mod tests {
         let mut permits = Vec::new();
         // Fill the global budget with distinct peers, each under
         // the per-peer cap: minting fresh ids must not help.
-        for byte in 0..u8::try_from(MAX_INBOUND_CONNECTIONS).unwrap() {
-            permits.push(
-                admission
-                    .try_admit(peer_id(byte.wrapping_add(1)))
-                    .expect("within global cap"),
-            );
+        for i in 0..MAX_INBOUND_CONNECTIONS {
+            let mut seed = [0u8; 32];
+            seed[..8].copy_from_slice(&u64::try_from(i + 1).unwrap().to_be_bytes());
+            let peer = iroh::SecretKey::from_bytes(&seed).public();
+            permits.push(admission.try_admit(peer).expect("within global cap"));
         }
         assert!(
             admission.try_admit(peer_id(200)).is_none(),

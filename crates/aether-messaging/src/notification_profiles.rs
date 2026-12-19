@@ -30,8 +30,9 @@ use serde::{Deserialize, Serialize};
 use crate::{MessagingError, Result};
 
 /// Notification profiles have no fixed count limit.
-/// Longest profile name, in characters.
-pub const MAX_PROFILE_NAME_CHARS: usize = 40;
+/// Profile name length has no fixed limit (Jami-style);
+/// kept as `usize::MAX` for API compatibility.
+pub const MAX_PROFILE_NAME_CHARS: usize = usize::MAX;
 /// Day bits: Monday is bit 0 … Sunday is bit 6.
 pub const DAYS_ALL: u8 = 0x7f;
 /// Monday–Friday.

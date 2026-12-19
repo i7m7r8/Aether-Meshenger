@@ -26,16 +26,20 @@ use iroh::{EndpointAddr, TransportAddr};
 /// and DHT both miss. Fall back to ephemeral only if taken.
 pub const CANONICAL_PORT: u16 = 42420;
 
-/// Max IP addresses published in one pkarr record. BEP44 mutable-item
-/// value cap is 1000 bytes of DNS packet (iroh-dns `MAX_DNS_PACKET_SIZE`);
-/// with push user-data (<=245 B) + relay URL, ~8 addrs is the safe
-/// ceiling. Publish MUST shrink below this until the packet builds
-/// (see dht.rs patch) instead of failing silently.
-pub const MAX_PUBLISHED_ADDRS: usize = 8;
+/// Max IP addresses considered for one pkarr record / invite.
+/// The real ceiling is the BEP44 1000-byte DNS packet
+/// (iroh-dns `MAX_DNS_PACKET_SIZE`): publishing shrink-to-fits
+/// by dropping lowest-ranked addresses until the packet
+/// builds (see `dht.rs`), so a multi-homed device publishes
+/// as many of its addresses as physically fit instead of an
+/// arbitrary 8. This bound only stops pathological inputs.
+pub const MAX_PUBLISHED_ADDRS: usize = 64;
 
-/// Max IP addresses kept in a dial set / known-peer entry. Union-forever
-/// growth (discovery.rs `merge_mdns_peer`) is the port-churn amplifier.
-pub const MAX_DIAL_ADDRS: usize = 12;
+/// Max IP addresses kept in a dial set / known-peer entry.
+/// Ranked best-first, so stale ports fall off the end instead
+/// of accumulating forever (the port-churn amplifier), while
+/// a genuinely multi-homed peer keeps every useful route.
+pub const MAX_DIAL_ADDRS: usize = 128;
 
 /// Where an address set came from; decides which scopes are dialable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -285,8 +289,8 @@ mod tests {
     fn publish_cap_and_no_loopback() {
         let id = iroh::SecretKey::generate().public();
         let mut addr = EndpointAddr::new(id);
-        for i in 0..20u8 {
-            addr = addr.with_ip_addr(sa(&format!("203.0.113.{i}:42420")));
+        for i in 0..100u16 {
+            addr = addr.with_ip_addr(sa(&format!("203.0.{}.{}:42420", i / 250, i % 250)));
         }
         addr = addr.with_ip_addr(sa("127.0.0.1:42420"));
         let published = publishable_addrs(&addr);
@@ -324,8 +328,8 @@ mod tests {
     #[test]
     fn merge_caps_and_canonical_variants() {
         let fresh = [sa("192.168.0.111:42420")];
-        let known: Vec<SocketAddr> = (0..30u8)
-            .map(|i| sa(&format!("192.168.0.{}:55555", 10 + i)))
+        let known: Vec<SocketAddr> = (0..200u16)
+            .map(|i| sa(&format!("192.168.{}.{}:55555", i / 250, 10 + i % 240)))
             .collect();
         let merged = merge_ranked(fresh, known, AddrSource::Lan, &[]);
         assert_eq!(merged.len(), MAX_DIAL_ADDRS);

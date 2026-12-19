@@ -142,21 +142,25 @@ pub const MAX_POLICY_BYTES_PER_SEC: u32 = 65_535 * 1024;
 /// Ceiling for concurrent relay sessions on one volunteer
 /// (state-table safety bound; the volunteer's policy
 /// default is far below it).
-pub const MAX_POLICY_SESSIONS: usize = 1_024;
+pub const MAX_POLICY_SESSIONS: usize = 4_096;
 
 /// Ceiling for one relay session's total forwarded bytes:
 /// the largest value the capability wire format can
 /// advertise (u16 MiB).
 pub const MAX_POLICY_SESSION_BYTES: u64 = 65_535 * 1024 * 1024;
 
-/// Ceiling for one relay session's lifetime (7 days; the
-/// volunteer's policy default is 30 minutes).
-pub const MAX_POLICY_SESSION_DURATION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// Ceiling for one relay session's lifetime (365 days; the
+/// volunteer's own policy default is far below it, and
+/// consent expiry / idle timeout still end sessions sooner).
+pub const MAX_POLICY_SESSION_DURATION: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
 /// Largest sealed datagram the relay will forward (header +
-/// ciphertext). Messaging frames fragment above this in the
-/// caller (see `crate::fragment`); calls fit comfortably.
-pub const MAX_RELAY_DATAGRAM_BYTES: usize = 64 * 1024;
+/// ciphertext): 1 MiB, a per-datagram memory bound only.
+/// Messaging frames fragment above this in the caller (see
+/// `crate::fragment`); whole media envelopes and call frames
+/// fit comfortably, and the volunteer's rate buckets bound
+/// aggregate bandwidth regardless.
+pub const MAX_RELAY_DATAGRAM_BYTES: usize = 1024 * 1024;
 
 /// Sealed-datagram header length: magic(5) + kind(1) +
 /// session id(16) + seq(8) + direction(1) + ciphertext len(4).
@@ -603,26 +607,29 @@ pub struct RelayPolicy {
 }
 
 impl Default for RelayPolicy {
-    /// Conservative phone-friendly defaults: 8 sessions, 256
-    /// KiB/s each, 1 MiB/s aggregate, 128 MiB and 30 min per
-    /// session. Opting in with defaults cannot drain a data plan
-    /// overnight; raising them is a deliberate act.
+    /// Generous consent-based defaults: relaying is opt-in,
+    /// revocable, audience-scoped and off on metered links by
+    /// default, so the defaults no longer strangle legitimate
+    /// use — 64 sessions, 4 MiB/s each, 16 MiB/s aggregate,
+    /// 8 GiB and 24 h per session. A volunteer who wants
+    /// tighter limits sets them deliberately; the ceilings
+    /// (`MAX_POLICY_*`) allow far more.
     fn default() -> Self {
         Self {
-            max_sessions: 8,
-            max_sessions_per_peer: 2,
-            max_pending_invites_per_peer: 2,
-            max_presence: 256,
-            bytes_per_sec_per_session: 256 * 1024,
-            burst_bytes: 512 * 1024,
-            global_bytes_per_sec: 1024 * 1024,
-            max_session_bytes: 128 * 1024 * 1024,
-            max_session_duration: Duration::from_secs(30 * 60),
-            idle_timeout: Duration::from_secs(120),
+            max_sessions: 64,
+            max_sessions_per_peer: 16,
+            max_pending_invites_per_peer: 16,
+            max_presence: 8192,
+            bytes_per_sec_per_session: 4 * 1024 * 1024,
+            burst_bytes: 8 * 1024 * 1024,
+            global_bytes_per_sec: 16 * 1024 * 1024,
+            max_session_bytes: 8 * 1024 * 1024 * 1024,
+            max_session_duration: Duration::from_secs(24 * 60 * 60),
+            idle_timeout: Duration::from_secs(600),
             max_datagram_bytes: MAX_RELAY_DATAGRAM_BYTES,
-            invite_cooldown: Duration::from_secs(30),
-            presence_ttl: Duration::from_secs(120),
-            pending_ttl: Duration::from_secs(30),
+            invite_cooldown: Duration::from_secs(2),
+            presence_ttl: Duration::from_secs(600),
+            pending_ttl: Duration::from_secs(120),
         }
     }
 }
@@ -2115,7 +2122,7 @@ impl RelayService {
         // ids cannot grow it without bound (oldest entries are
         // simply forgotten, resetting their allowance — the
         // session/presence caps still bound real work).
-        if self.control_buckets.len() > 4096 && !self.control_buckets.contains_key(&peer) {
+        if self.control_buckets.len() > 65_536 && !self.control_buckets.contains_key(&peer) {
             self.control_buckets.clear();
         }
         self.control_buckets
@@ -2288,7 +2295,7 @@ impl RelayService {
         };
         self.last_invite.insert((initiator, target), now);
         // Bound the cooldown table like the control buckets.
-        if self.last_invite.len() > 4096 {
+        if self.last_invite.len() > 65_536 {
             self.last_invite
                 .retain(|_, at| now.saturating_duration_since(*at) < policy.invite_cooldown);
         }

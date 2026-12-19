@@ -191,6 +191,78 @@ impl FileTransfer {
     }
 }
 
+/// Streaming chunk source over any [`std::io::Read`]: yields one
+/// 64 KiB [`Chunk`] at a time, so sending a multi-gigabyte file
+/// holds one chunk in RAM, never the whole file (Jami-style
+/// unlimited size; disk/bandwidth are the only bounds). The
+/// caller supplies the total size (file metadata) so every chunk
+/// carries the correct `total` before the first byte is read.
+pub struct ChunkReader<R: std::io::Read> {
+    reader: R,
+    transfer_id: Uuid,
+    total: u32,
+    index: u32,
+    done: bool,
+}
+
+impl<R: std::io::Read> ChunkReader<R> {
+    /// Wrap `reader` for a payload of `size_bytes` bytes.
+    ///
+    /// # Errors
+    /// When the chunk count overflows the `u32` wire field.
+    pub fn new(reader: R, transfer_id: Uuid, size_bytes: u64) -> Result<Self> {
+        Ok(Self {
+            reader,
+            transfer_id,
+            total: total_chunks_for(size_bytes)?,
+            index: 0,
+            done: false,
+        })
+    }
+
+    /// Total chunks this reader will yield.
+    #[must_use]
+    pub fn total(&self) -> u32 {
+        self.total
+    }
+}
+
+impl<R: std::io::Read> Iterator for ChunkReader<R> {
+    type Item = Result<Chunk>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done || self.index >= self.total {
+            return None;
+        }
+        let mut buf = vec![0u8; CHUNK_SIZE];
+        let mut filled = 0usize;
+        while filled < CHUNK_SIZE {
+            match self.reader.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) => {
+                    self.done = true;
+                    return Some(Err(MessagingError::Invalid(format!(
+                        "failed reading file chunk: {e}"
+                    ))));
+                }
+            }
+        }
+        buf.truncate(filled);
+        let chunk = Chunk {
+            transfer_id: self.transfer_id,
+            index: self.index,
+            total: self.total,
+            data: buf,
+        };
+        self.index += 1;
+        if self.index >= self.total {
+            self.done = true;
+        }
+        Some(Ok(chunk))
+    }
+}
+
 /// Split media bytes into encrypted chunks.
 ///
 /// Each 64 KiB piece of `data` becomes one [`MediaFrame`]
@@ -314,6 +386,67 @@ pub fn reassemble_media(
         out.extend_from_slice(&piece);
     }
     Ok(out)
+}
+
+/// Streaming twin of [`reassemble_media`]: decrypts each chunk
+/// in index order and writes the plaintext straight to `writer`,
+/// so a large media transfer never buffers whole in RAM.
+/// Returns bytes written.
+///
+/// # Errors
+/// Same validation as [`reassemble_media`], plus write failures.
+pub fn reassemble_media_to_writer(
+    media_key: &[u8; 32],
+    chunks: &[Chunk],
+    receiver: &mut MediaReceiver,
+    writer: &mut impl std::io::Write,
+) -> Result<u64> {
+    let Some(first) = chunks.first() else {
+        return Err(MessagingError::Invalid(
+            "cannot reassemble media with no chunks".into(),
+        ));
+    };
+    if chunks.iter().any(|c| c.transfer_id != first.transfer_id) {
+        return Err(MessagingError::Invalid(
+            "media chunks belong to different transfers".into(),
+        ));
+    }
+    if chunks.iter().any(|c| c.total != first.total) {
+        return Err(MessagingError::Invalid(
+            "media chunks disagree about the total chunk count".into(),
+        ));
+    }
+    let total = first.total;
+    let mut by_index: HashMap<u32, &Chunk> = HashMap::new();
+    for chunk in chunks {
+        if chunk.index >= total {
+            return Err(MessagingError::Invalid(format!(
+                "media chunk index {} out of range for total {}",
+                chunk.index, total
+            )));
+        }
+        by_index.entry(chunk.index).or_insert(chunk);
+    }
+    if by_index.len() != usize::try_from(total).unwrap_or(usize::MAX) {
+        return Err(MessagingError::Invalid("media transfer incomplete".into()));
+    }
+    let mut written: u64 = 0;
+    for index in 0..total {
+        let chunk = by_index[&index];
+        let frame = MediaFrame::from_bytes(&chunk.data)?;
+        if frame.seq != u64::from(index) {
+            return Err(MessagingError::Invalid(format!(
+                "media frame seq {} does not match chunk index {index}",
+                frame.seq
+            )));
+        }
+        let piece = decrypt_media_frame(media_key, &frame, receiver)?;
+        writer
+            .write_all(&piece)
+            .map_err(|e| MessagingError::Invalid(format!("failed writing media: {e}")))?;
+        written += piece.len() as u64;
+    }
+    Ok(written)
 }
 
 /// Reassembles chunks into the original bytes.
@@ -1211,5 +1344,30 @@ mod tests {
         let mut out: Vec<u8> = Vec::new();
         assert!(reasm.reassemble_to_writer(&mut out).is_err());
         assert_eq!(out.len(), 0);
+    }
+
+    #[test]
+    fn chunk_reader_streams_without_buffering_whole_file() {
+        let original = data(CHUNK_SIZE * 3 + 7);
+        let id = Uuid::now_v7();
+        let reader = ChunkReader::new(
+            std::io::Cursor::new(original.clone()),
+            id,
+            original.len() as u64,
+        )
+        .unwrap();
+        assert_eq!(reader.total(), 4);
+        let chunks: Vec<Chunk> = reader.map(|c| c.unwrap()).collect();
+        assert_eq!(chunks.len(), 4);
+        assert!(chunks.iter().all(|c| c.transfer_id == id && c.total == 4));
+        let joined: Vec<u8> = chunks.iter().flat_map(|c| c.data.iter().copied()).collect();
+        assert_eq!(joined, original);
+        // Empty payload still yields one empty chunk.
+        let empty: Vec<Chunk> = ChunkReader::new(std::io::Cursor::new(Vec::new()), id, 0)
+            .unwrap()
+            .map(|c| c.unwrap())
+            .collect();
+        assert_eq!(empty.len(), 1);
+        assert!(empty[0].data.is_empty());
     }
 }

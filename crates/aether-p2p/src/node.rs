@@ -1,5 +1,6 @@
 //! An iroh endpoint bound to the aether protocol.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -81,8 +82,10 @@ pub const SEND_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Default simultaneous outbound dials before the app's
 /// battery policy sets a tighter limit (see
-/// [`Node::set_max_concurrent_dials`]).
-pub const DEFAULT_MAX_CONCURRENT_DIALS: usize = 8;
+/// [`Node::set_max_concurrent_dials`]). Generous so a large
+/// group/backlog sync is never dial-starved by default; the
+/// battery policy tightens it on metered/low-battery.
+pub const DEFAULT_MAX_CONCURRENT_DIALS: usize = 64;
 
 /// Gate on simultaneous outbound dials. Every P2P dial in
 /// this crate funnels through `Node::connect_from`, so
@@ -210,7 +213,26 @@ pub struct Node {
     dht_error: Option<String>,
     /// Simultaneous outbound dial cap (battery policy).
     dial_gate: Arc<DialGate>,
+    /// Warm outbound connections by peer, reused across
+    /// sends. Before this pool every `send_to` paid a
+    /// fresh QUIC handshake + slow-start from a 14 KiB
+    /// initial window, so a chat burst or a chunked file
+    /// re-proved the path for every frame. The protocol
+    /// handler already accepts many streams per
+    /// connection; reuse keeps the congestion window,
+    /// RTT estimate and NAT path warm. Entries are
+    /// validated on checkout (`close_reason`) and evicted
+    /// on stream-open failure, with one honest redial.
+    connections: Mutex<HashMap<EndpointId, Connection>>,
 }
+
+/// Warm-connection pool bound. Memory-safety only: each
+/// entry is one QUIC connection's state, and 512 peers is
+/// far beyond a phone's active conversations. Over the
+/// bound, closed entries are pruned first, then arbitrary
+/// live ones — an evicted peer simply redials on its
+/// next send, so this never caps legitimate use.
+pub const MAX_POOLED_CONNECTIONS: usize = 512;
 
 impl Node {
     #[allow(clippy::too_many_lines)] // one linear bind sequence: STUN, canonical, fallback, DHT attach
@@ -244,7 +266,9 @@ impl Node {
                 NodeMode::WithN0Relay => Endpoint::builder(presets::N0),
                 _ => Endpoint::builder(presets::Minimal),
             };
-            builder = builder.alpns(vec![ALPN.to_vec()]);
+            builder = builder
+                .alpns(vec![ALPN.to_vec()])
+                .transport_config(crate::transport::aether_transport_config());
             if let Some(key) = secret {
                 builder = builder.secret_key(key.clone());
             }
@@ -366,6 +390,7 @@ impl Node {
             nat_kind,
             dht_error,
             dial_gate: Arc::new(DialGate::new(DEFAULT_MAX_CONCURRENT_DIALS)),
+            connections: Mutex::new(HashMap::new()),
         })
     }
 
@@ -748,6 +773,79 @@ impl Node {
             .map_err(|e| P2pError::Transport(e.to_string()))
     }
 
+    /// Warm pooled connections currently held (diagnostics).
+    #[must_use]
+    pub fn pooled_connections(&self) -> usize {
+        self.connections.lock().map_or(0, |pool| pool.len())
+    }
+
+    /// A live connection to `addr`'s peer: the pooled warm
+    /// one when it is still open, otherwise a fresh dial
+    /// that replaces it in the pool.
+    async fn pooled_connection(
+        &self,
+        addr: EndpointAddr,
+        source: crate::endpoints::AddrSource,
+    ) -> Result<Connection> {
+        if let Ok(mut pool) = self.connections.lock() {
+            match pool.get(&addr.id) {
+                Some(conn) if conn.close_reason().is_none() => return Ok(conn.clone()),
+                Some(_) => {
+                    pool.remove(&addr.id);
+                }
+                None => {}
+            }
+        }
+        let conn = self.connect_from(addr, source).await?;
+        if let Ok(mut pool) = self.connections.lock() {
+            pool.retain(|_, held| held.close_reason().is_none());
+            while pool.len() >= MAX_POOLED_CONNECTIONS {
+                let Some(victim) = pool.keys().next().copied() else {
+                    break;
+                };
+                pool.remove(&victim);
+            }
+            pool.insert(conn.remote_id(), conn.clone());
+        }
+        Ok(conn)
+    }
+
+    fn evict_connection(&self, peer: EndpointId) {
+        if let Ok(mut pool) = self.connections.lock() {
+            pool.remove(&peer);
+        }
+    }
+
+    /// Open a bidirectional stream to `addr`'s peer,
+    /// reusing the warm connection. If the pooled
+    /// connection turns out stale at stream-open (peer
+    /// restarted, path died silently), evict it and redial
+    /// exactly once. Retry is safe here because nothing
+    /// has been written yet; failures after writing are
+    /// never retried by this layer.
+    async fn open_stream(
+        &self,
+        addr: EndpointAddr,
+    ) -> Result<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream)> {
+        let peer = addr.id;
+        let conn = self
+            .pooled_connection(addr.clone(), crate::endpoints::AddrSource::Invite)
+            .await?;
+        match conn.open_bi().await {
+            Ok(streams) => Ok(streams),
+            Err(first) => {
+                self.evict_connection(peer);
+                let conn = self
+                    .pooled_connection(addr, crate::endpoints::AddrSource::Invite)
+                    .await
+                    .map_err(|_| P2pError::Transport(first.to_string()))?;
+                conn.open_bi()
+                    .await
+                    .map_err(|e| P2pError::Transport(e.to_string()))
+            }
+        }
+    }
+
     /// Actual bound UDP port: canonical 42420 normally, the
     /// ephemeral fallback port when 42420 was taken. Advertise
     /// this port, never an assumed one.
@@ -793,11 +891,7 @@ impl Node {
         match crate::fragment::split(payload, id)? {
             None => self.send_to(addr, payload).await,
             Some(fragments) => {
-                let conn = self.connect(addr).await?;
-                let (mut send, mut recv) = conn
-                    .open_bi()
-                    .await
-                    .map_err(|e| P2pError::Transport(e.to_string()))?;
+                let (mut send, mut recv) = self.open_stream(addr).await?;
                 for fragment in &fragments {
                     write_frame(&mut send, &fragment.to_bytes()).await?;
                 }
@@ -815,11 +909,7 @@ impl Node {
     ///
     /// Returns an error if the operation fails.
     pub async fn send_to(&self, addr: EndpointAddr, payload: &[u8]) -> Result<()> {
-        let conn = self.connect(addr).await?;
-        let (mut send, mut recv) = conn
-            .open_bi()
-            .await
-            .map_err(|e| P2pError::Transport(e.to_string()))?;
+        let (mut send, mut recv) = self.open_stream(addr).await?;
         write_frame(&mut send, payload).await?;
         send.finish()
             .map_err(|e| P2pError::Transport(e.to_string()))?;
@@ -880,6 +970,9 @@ impl Node {
     ///
     /// Returns an error if the operation fails.
     pub async fn shutdown(self) -> Result<()> {
+        if let Ok(mut pool) = self.connections.lock() {
+            pool.clear();
+        }
         self.router
             .shutdown()
             .await
@@ -1037,6 +1130,37 @@ mod tests {
             .expect("node closed");
         assert_eq!(frame.peer, node_a.id());
         assert_eq!(frame.payload, b"hello frame");
+        node_a.shutdown().await.unwrap();
+        node_b.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn sends_reuse_one_pooled_connection() {
+        // Two sends to the same peer ride one warm pooled
+        // connection (one stream each), not two dials.
+        // Same UDP-blocked skip pattern as the frame test.
+        let node_a = Node::bind_local().await.unwrap();
+        let mut node_b = Node::bind_local().await.unwrap();
+        for payload in [b"first".as_slice(), b"second".as_slice()] {
+            let sent = tokio::time::timeout(
+                std::time::Duration::from_secs(8),
+                node_a.send_to(node_b.addr(), payload),
+            )
+            .await;
+            let Ok(Ok(())) = sent else {
+                eprintln!("skipping pooled-connection test: transport unavailable");
+                node_a.shutdown().await.unwrap();
+                node_b.shutdown().await.unwrap();
+                return;
+            };
+            let frame =
+                tokio::time::timeout(std::time::Duration::from_secs(5), node_b.next_frame())
+                    .await
+                    .expect("frame receive timed out")
+                    .expect("node closed");
+            assert_eq!(frame.payload, payload);
+        }
+        assert_eq!(node_a.pooled_connections(), 1);
         node_a.shutdown().await.unwrap();
         node_b.shutdown().await.unwrap();
     }

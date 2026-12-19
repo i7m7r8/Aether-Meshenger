@@ -14,7 +14,7 @@
 //! - [`RendezvousDht::lookup_peers`] /
 //!   [`RendezvousDht::lookup_peers_many`] — `get_peers` for one or
 //!   several epoch infohashes (previous/current/next, absorbing
-//!   clock skew), returning deduplicated, capped *candidates*.
+//!   clock skew), returning deduplicated, bounded *candidates*.
 //! - [`RendezvousDht::publish_record`] /
 //!   [`RendezvousDht::lookup_record`] — a BEP 44 mutable item
 //!   (≤ 1000-byte value) signed by an Ed25519 key, under a
@@ -63,13 +63,14 @@ use futures::StreamExt as _;
 use mainline::async_dht::AsyncDht;
 use mainline::{Id, MutableItem, SigningKey};
 
-/// Most peer candidates one lookup returns. `get_peers` answers are
-/// unauthenticated and a poisoned infohash can return hundreds of
-/// foreign addresses; the caller dials candidates in order and
-/// verifies identity per dial, so a small cap bounds the wasted
-/// dials without hiding the real peer in normal conditions (a real
-/// rendezvous has a handful of announcers, usually one).
-pub const MAX_RENDEZVOUS_PEERS: usize = 64;
+/// Most peer candidates one lookup returns. `get_peers`
+/// answers are unauthenticated and a poisoned infohash can
+/// return thousands of foreign addresses; the caller dials
+/// candidates in order (dial concurrency is gated in
+/// `node.rs`) and verifies identity per dial. 1024 bounds
+/// the candidate list's memory without ever hiding a real
+/// announcer behind poisoned answers in normal conditions.
+pub const MAX_RENDEZVOUS_PEERS: usize = 1024;
 
 /// Largest BEP 44 mutable-item value the DHT stores (1000 bytes).
 /// Records larger than this are refused locally instead of being
@@ -429,7 +430,7 @@ mod tests {
 
     #[test]
     fn filter_candidates_caps_poisoned_answers() {
-        let poisoned: Vec<SocketAddrV4> = (0..500u16)
+        let poisoned: Vec<SocketAddrV4> = (0..5000u16)
             .map(|i| SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 7), 10_000 + i))
             .collect();
         let filtered = filter_candidates(poisoned);

@@ -269,19 +269,13 @@ impl<K: Eq + std::hash::Hash + Clone> ReassemblyPool<K> {
     /// bound: a flood of one-chunk partials is sacrificed
     /// before any message that is genuinely arriving, and a
     /// newcomer is admitted by eviction instead of rejected.
-    fn evict_least_progressed(
-        &mut self,
-        exclude: &(K, u64),
-        only_peer: Option<&K>,
-    ) -> bool {
+    fn evict_least_progressed(&mut self, exclude: &(K, u64), only_peer: Option<&K>) -> bool {
         let candidate = self
             .partials
             .iter()
             .filter(|(key, _)| *key != exclude)
             .filter(|((peer, _), _)| only_peer.is_none_or(|only| peer == only))
-            .min_by_key(|(_, part)| {
-                (part.progress_permille(), part.buffered, part.last_seen)
-            })
+            .min_by_key(|(_, part)| (part.progress_permille(), part.buffered, part.last_seen))
             .map(|(key, _)| key.clone());
         let Some(candidate) = candidate else {
             return false;
@@ -561,8 +555,14 @@ mod tests {
         pool.partials.insert((1, 1), near);
         pool.partials.insert((2, 2), flood);
         assert!(pool.evict_least_progressed(&(9, 9), None));
-        assert!(pool.partials.contains_key(&(1, 1)), "near-complete survives");
-        assert!(!pool.partials.contains_key(&(2, 2)), "flood partial evicted");
+        assert!(
+            pool.partials.contains_key(&(1, 1)),
+            "near-complete survives"
+        );
+        assert!(
+            !pool.partials.contains_key(&(2, 2)),
+            "flood partial evicted"
+        );
         assert_eq!(pool.buffered_bytes, 3 * 32 * 1024);
     }
 

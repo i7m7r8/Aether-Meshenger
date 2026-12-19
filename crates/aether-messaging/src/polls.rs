@@ -42,10 +42,12 @@ use crate::{MessagingError, Result, now_millis};
 pub const MIN_POLL_OPTIONS: usize = 2;
 /// Poll options have no fixed count limit; the frame-size
 /// bound is the only ceiling.
-/// Maximum question length, in characters.
-pub const MAX_POLL_QUESTION_CHARS: usize = 300;
-/// Maximum option length, in characters.
-pub const MAX_POLL_OPTION_CHARS: usize = 100;
+/// Poll question length has no fixed limit (Jami-style);
+/// kept as `usize::MAX` for API compatibility.
+pub const MAX_POLL_QUESTION_CHARS: usize = usize::MAX;
+/// Poll option length has no fixed limit (Jami-style);
+/// kept as `usize::MAX` for API compatibility.
+pub const MAX_POLL_OPTION_CHARS: usize = usize::MAX;
 
 /// What applying a remote poll frame did. Anything but the
 /// `Created` / `VoteApplied` / `Closed` variants leaves the
