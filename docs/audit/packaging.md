@@ -24,11 +24,13 @@ the ready workflow is that pipeline adapted, not a new design:
   bin is the separate `aether-desktop` crate). Java helpers in
   `android/java/org/aether/` compile to DEX via `java_sources`.
   `build.rs` only compiles the Slint UI — no packaging role.
-- **NDK pinned** `27.2.12479018` via direct `sdkmanager` (not
-  setup-android), build-tools 35.0.0, platform android-34,
+- **NDK pinned** `30.0.16248370` (r30 LTS, latest stable
+  Dec 2026) via direct `sdkmanager` (not setup-android),
+  build-tools 37.0.0, platform android-37.2,
   `cargo ndk --platform 26` (cpal/AAudio needs API 26 = minSdk).
 - **libc++ trap already handled**: prebuilt Skia references
-  `std::__ndk1::__hash_memory`, absent from NDK 27.2 libc++; the app
+  `std::__ndk1::__hash_memory`, absent from NDK 27.2 libc++ (shim retained
+  under r30 until CI proves otherwise); the app
   defines it (`src/libcxx_hash_memory.rs`), CI stages
   `libc++_shared.so` into `android/runtime-libs/arm64-v8a/` and
   verifies the shim + `DT_NEEDED libcamera2ndk/libmediandk` +
@@ -209,7 +211,10 @@ into the Rust app**:
 
 ## 6. What the ready workflow does / doesn't do
 
-Does: fmt check; clippy `-D warnings`; workspace tests (ubuntu —
+Does: fmt check; clippy `-D warnings` plus global
+`SLINT_COMPILER_DENY_WARNINGS=1` (Slint diagnostics fail every job
+that compiles the UI, not just print `cargo:warning` — see
+`slint-compile-zero-warnings.md`); workspace tests (ubuntu —
 macOS/Windows matrix dropped for speed; re-add if desktop becomes
 a release target); arm64 Android cross-check; signed arm64 release
 APK with symbol/DT_NEEDED/libc++ checks, badging identity guard,

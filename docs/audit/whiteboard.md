@@ -78,6 +78,28 @@ no shared canvas; Jami has no group whiteboard.
   conversation/member identifiers leave with the image.
   An empty board exports nothing and says so (EN+BN).
 
+- Shapes tool: fourth overlay tool (Pen/Text/Move/Shapes).
+  Line, rectangle, ellipse, arrow and triangle, dragged
+  corner-to-corner with a live outline preview (nothing is
+  sent until pointer-up; cancel/tap-with-no-drag places
+  nothing and says so EN+BN), colour/width chips shared
+  with the pen, and a Filled toggle painting closed
+  shapes. A shape is a first-class CRDT item
+  (`CanvasShape` + one-frame `Shape` op): author-bound,
+  epoch-tagged, degenerate/off-board geometry refused,
+  erased by the same tombstone op (undo covers strokes,
+  texts and shapes as one stack, author-only), dropped by
+  clear/epoch, and carried in snapshot chunks (256 shapes
+  per chunk) so offline members converge with shapes too;
+  shape count is unlimited. Ellipse renders as a 48-gon
+  from the same outline points on screen, PNG (scanline
+  fill + outline stamps) and SVG (`fill` on the path), so
+  every member and export shows the identical shape.
+  Capability `whiteboard_shapes` advertised; old saved
+  boards and old snapshot frames without a `shapes` field
+  still load/merge (`#[serde(default)]`), while older
+  builds drop the unknown `Shape` op and ignore shapes in
+  snapshot chunks (they converge on strokes/texts only).
 - SVG import (`crates/aether-app/src/whiteboard_import_app.rs`):
   Import SVG button in the overlay opens the native picker
   (`.svg` filter); the picked drawing's strokes join the board
@@ -117,8 +139,8 @@ no shared canvas; Jami has no group whiteboard.
   set, and index/total are progress diagnostics only.
 - Erase tombstones are kept until the next clear; a board that
   is never cleared keeps one UUID per erased stroke.
-- No shape tool and no per-item colour/size change or move
-  after placement (erase + re-place instead). Text labels
+- No per-item colour/size change or move after placement
+  (erase + re-place instead). Text labels
   render with the device font, so exact glyph shapes vary
   by phone; position/size/colour/content converge exactly.
   PNG export omits text labels (no font rasteriser); SVG
@@ -129,7 +151,8 @@ no shared canvas; Jami has no group whiteboard.
   overlay itself).
 - Device proof owed: two/three-phone live drawing, offline
   member catch-up on open, clear while a stroke is in flight,
-  undo (stroke and text), text placement in BN + EN, 360px layout, PNG save to Downloads + share sheet +
+  undo (stroke, text and shape), text placement and
+  shape drag (each kind, filled on/off) in BN + EN, 360px layout, PNG save to Downloads + share sheet +
   SVG open in another app, SVG import (own export round-trip
   and a foreign editor's file) reaching the other phone.
 - Label move/resize: third overlay tool (Pen/Text/Move).

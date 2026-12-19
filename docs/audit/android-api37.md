@@ -106,17 +106,16 @@ targeting Android 17 or higher" + "all apps" (crawled
   `cargo test -p aether-app android::` (permission tests),
   Android cross-check. `local_network_access_granted` is
   cfg-split Android/desktop like `location_permission_granted`.
-- **CI platform still android-34** (`.github/workflows/rust-ci.yml`
-  + `docs/rust-ci-workflow.yml`: `platforms;android-34`,
-  build-tools/NDK pins from latest-2026 report). The permission
-  is a manifest string + runtime `requestPermissions` by name,
-  so no compileSdk 37 API surface is used and the APK builds
-  against platform 34 — but for a true API 37 build, integrator
-  should bump platform to android-37.0 + build-tools 37.0.0 via
-  browser workflow edit (snapshot push cannot do workflows),
-  then verify aapt2 accepts `ACCESS_LOCAL_NETWORK` and the
-  packaged manifest shows targetSdk 37 + the permission
-  (`aapt2 dump permissions`).
+- **CI platform bumped in tree 2026-12-19** to
+  `platforms;android-37.2` + build-tools 37.0.0 + NDK
+  30.0.16248370 (`.github/workflows/rust-ci.yml` +
+  `docs/rust-ci-workflow.yml`; see
+  `docs/audit/android-sdk-ndk-dec2026.md`). Workflow files still
+  need the browser/signed-in route to land on the branch
+  (snapshot push cannot do workflows). On the first run, verify
+  aapt2 accepts `ACCESS_LOCAL_NETWORK` and the packaged manifest
+  shows targetSdk 37 + the permission (`aapt2 dump permissions`);
+  badging targetSdk/minSdk is now a CI grep guard.
 - **Device test owed (Android 17, target 37)**: fresh install →
   permission dialog includes Nearby devices/local network →
   grant → same-WiFi mDNS finds peer, message/call over LAN;

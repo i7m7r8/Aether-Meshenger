@@ -5,7 +5,8 @@
 #   - applicationId com.aethermesh.p2p.qzkxvm (installs over Kotlin)
 #   - signed with the carried-over committed debug.keystore.base64
 #     (same cert as Kotlin releases; NOT the yzchat keystore)
-#   - zero warnings: RUSTFLAGS=-D warnings + clippy -D warnings
+#   - zero warnings: RUSTFLAGS=-D warnings + clippy -D warnings +
+#     SLINT_COMPILER_DENY_WARNINGS=1 (Slint diagnostics fail too)
 #   - arm64-v8a only; tag v2.* publishes a GitHub Release with
 #     .aedelta + aether-update.json (same format the Kotlin
 #     in-app updater already understands)
@@ -33,19 +34,29 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
+  # Zero warnings extends to the Slint compiler: slint-build turns
+  # any non-info Slint diagnostic into a compile error when this
+  # variable is present (any value; "1" by convention). Without it
+  # Slint warnings only surface as cargo:warning lines and pass.
+  # Global on purpose: every job that compiles ui/app.slint via
+  # crates/aether-app/build.rs (clippy, test, android-check,
+  # android-apk) is covered; fmt/release never invoke it.
+  # See docs/audit/slint-compile-zero-warnings.md.
+  SLINT_COMPILER_DENY_WARNINGS: "1"
   # Single source of truth checked against the APK badging below.
   APP_ID: com.aethermesh.p2p.qzkxvm
-  NDK_VERSION: 27.2.12479018
-  BUILD_TOOLS: 35.0.0
+  NDK_VERSION: 30.0.16248370 # r30 LTS, latest stable Dec 2026 (r31 is beta)
+  BUILD_TOOLS: 37.0.0
+  ANDROID_PLATFORM_PACKAGE: android-37.2 # latest API 37 minor, Dec 2026; no android-37 package
 
 jobs:
   fmt:
     name: Format
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - run: sh tools/decode-assets.sh
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: rustfmt
       - run: cargo fmt --all -- --check
@@ -54,9 +65,9 @@ jobs:
     name: Clippy (zero warnings)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - run: sh tools/decode-assets.sh
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
@@ -70,9 +81,9 @@ jobs:
     name: Test (ubuntu)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - run: sh tools/decode-assets.sh
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
       - uses: Swatinem/rust-cache@v2
       - name: Install Linux system dependencies (Slint / audio / screen capture)
         run: |
@@ -84,9 +95,9 @@ jobs:
     name: Android cross-check (arm64, no Gradle / Kotlin)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - run: sh tools/decode-assets.sh
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: aarch64-linux-android
       - uses: Swatinem/rust-cache@v2
@@ -97,14 +108,14 @@ jobs:
             SDKMANAGER=$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | head -n 1)
           fi
           yes | "$SDKMANAGER" --licenses >/dev/null || true
-          "$SDKMANAGER" "ndk;$NDK_VERSION" "platforms;android-34"
+          "$SDKMANAGER" "ndk;$NDK_VERSION" "platforms;$ANDROID_PLATFORM_PACKAGE"
       - name: Point cc-rs at the NDK toolchain
         run: |
           NDK="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          echo "CC_aarch64_linux_android=$NDK/aarch64-linux-android33-clang" >> "$GITHUB_ENV"
-          echo "CXX_aarch64_linux_android=$NDK/aarch64-linux-android33-clang++" >> "$GITHUB_ENV"
+          echo "CC_aarch64_linux_android=$NDK/aarch64-linux-android26-clang" >> "$GITHUB_ENV"
+          echo "CXX_aarch64_linux_android=$NDK/aarch64-linux-android26-clang++" >> "$GITHUB_ENV"
           echo "AR_aarch64_linux_android=$NDK/llvm-ar" >> "$GITHUB_ENV"
-          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$NDK/aarch64-linux-android33-clang" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$NDK/aarch64-linux-android26-clang" >> "$GITHUB_ENV"
       - run: cargo check --workspace --exclude aether-desktop --target aarch64-linux-android
 
   android-apk:
@@ -116,11 +127,11 @@ jobs:
       version_code: ${{ steps.version.outputs.version_code }}
       apk_name: ${{ steps.stage.outputs.apk_name }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - run: sh tools/decode-assets.sh
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: aarch64-linux-android
       - uses: Swatinem/rust-cache@v2
@@ -133,22 +144,31 @@ jobs:
             SDKMANAGER=$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | head -n 1)
           fi
           yes | "$SDKMANAGER" --licenses >/dev/null || true
-          "$SDKMANAGER" "ndk;$NDK_VERSION" "build-tools;$BUILD_TOOLS" "platforms;android-34"
+          "$SDKMANAGER" "ndk;$NDK_VERSION" "build-tools;$BUILD_TOOLS" "platforms;$ANDROID_PLATFORM_PACKAGE"
           echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
-          echo "ANDROID_JAR=$ANDROID_HOME/platforms/android-34/android.jar" >> "$GITHUB_ENV"
-          echo "ANDROID_PLATFORM=android-34" >> "$GITHUB_ENV"
-          test -f "$ANDROID_HOME/platforms/android-34/android.jar"
+          echo "ANDROID_JAR=$ANDROID_HOME/platforms/$ANDROID_PLATFORM_PACKAGE/android.jar" >> "$GITHUB_ENV"
+          echo "ANDROID_PLATFORM=android-37" >> "$GITHUB_ENV"
+          test -f "$ANDROID_HOME/platforms/$ANDROID_PLATFORM_PACKAGE/android.jar"
+          # cargo-apk2/ndk-build2 may derive platforms/android-37/
+          # from integer targetSdkVersion 37; bridge the minor-version
+          # package dir so that lookup cannot fail.
+          if [ ! -e "$ANDROID_HOME/platforms/android-37" ]; then
+            ln -s "$ANDROID_PLATFORM_PACKAGE" "$ANDROID_HOME/platforms/android-37"
+          fi
+          test -f "$ANDROID_HOME/platforms/android-37/android.jar"
       - name: Point cc-rs at the NDK toolchain
         run: |
           NDK="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          echo "CC_aarch64_linux_android=$NDK/aarch64-linux-android33-clang" >> "$GITHUB_ENV"
-          echo "CXX_aarch64_linux_android=$NDK/aarch64-linux-android33-clang++" >> "$GITHUB_ENV"
+          echo "CC_aarch64_linux_android=$NDK/aarch64-linux-android26-clang" >> "$GITHUB_ENV"
+          echo "CXX_aarch64_linux_android=$NDK/aarch64-linux-android26-clang++" >> "$GITHUB_ENV"
           echo "AR_aarch64_linux_android=$NDK/llvm-ar" >> "$GITHUB_ENV"
-          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$NDK/aarch64-linux-android33-clang" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$NDK/aarch64-linux-android26-clang" >> "$GITHUB_ENV"
       - name: Install cargo-ndk and cargo-apk2
-        run: cargo install cargo-ndk cargo-apk2 --locked
+        run: |
+          cargo install cargo-ndk --version 4.1.2 --locked
+          cargo install cargo-apk2 --version 1.6.0 --locked
       - name: Resolve version from manifest and guard tag
         id: version
         run: |
@@ -183,7 +203,9 @@ jobs:
         run: cargo ndk --platform 26 -t aarch64-linux-android build --release -p aether-app --lib
       # Skia is C++: libc++_shared.so must ship in the APK, and
       # libaether.so must define __hash_memory itself (the shim in
-      # src/libcxx_hash_memory.rs; NDK 27.2 libc++ lacks the symbol
+      # src/libcxx_hash_memory.rs; NDK 27.2 libc++ lacked the symbol.
+      # Shim retained under r30 until CI llvm-nm proves r30 libc++
+      # exports it AND Skia no longer references it undefined.
       # the prebuilt Skia references — yzchat run #132/#136).
       - name: Stage NDK libc++_shared.so for the APK
         run: |
@@ -225,6 +247,8 @@ jobs:
           "$AAPT2" dump badging "$APK" | tee /tmp/badging.txt
           grep -q "package: name='$APP_ID' versionCode='$VERSION_CODE' versionName='$VERSION_NAME'" /tmp/badging.txt || { echo "FATAL: badging does not match $APP_ID / $VERSION_CODE / $VERSION_NAME"; exit 1; }
           grep -q "application-debuggable" /tmp/badging.txt && { echo "FATAL: release APK is debuggable"; exit 1; }
+          grep -q "targetSdkVersion:'37'" /tmp/badging.txt || { echo "FATAL: targetSdkVersion is not 37"; exit 1; }
+          grep -q "sdkVersion:'26'" /tmp/badging.txt || { echo "FATAL: minSdkVersion is not 26"; exit 1; }
           grep -q "native-code: 'arm64-v8a'" /tmp/badging.txt
           APKSIGNER="$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner"
           "$APKSIGNER" verify --print-certs "$APK" | tee /tmp/apksigner-verify.txt
@@ -242,7 +266,7 @@ jobs:
           cp target/release/apk/aether.apk "dist/$NAME"
           echo "apk_name=$NAME" >> "$GITHUB_OUTPUT"
           sha256sum "dist/$NAME"
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         with:
           name: AetherMesh-rust-arm64-apk
           path: dist/
@@ -254,11 +278,11 @@ jobs:
     needs: android-apk
     if: startsWith(github.ref, 'refs/tags/v2.')
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - run: sh tools/decode-assets.sh
-      - uses: actions/download-artifact@v6
+      - uses: actions/download-artifact@v8
         with:
           name: AetherMesh-rust-arm64-apk
           path: dist

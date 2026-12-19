@@ -11,6 +11,7 @@ use redb::{
     Database, ReadableDatabase, ReadableTable, TableDefinition, TableHandle, WriteTransaction,
 };
 use serde::{Serialize, de::DeserializeOwned};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::Result;
 use crate::records::{
@@ -266,6 +267,18 @@ pub struct Store {
     contacts_generation: AtomicU64,
 }
 
+impl Drop for Store {
+    /// Wipe the store key when the store closes (logout / app
+    /// shutdown / replacement after rekey-restore).
+    fn drop(&mut self) {
+        if let Ok(mut key) = self.key.lock() {
+            key.zeroize();
+        } else if let Ok(mut key) = self.key.try_lock() {
+            key.zeroize();
+        }
+    }
+}
+
 impl Store {
     /// Lock the store key for the duration of one operation,
     /// recovering the value if a previous holder panicked.
@@ -436,12 +449,17 @@ impl Store {
                     "store is sealed with an explicit key, not a passphrase".into(),
                 ));
             }
-            let key =
-                derive_passphrase_key(passphrase, &header.salt, header.m_kib, header.t, header.p)?;
+            let key = Zeroizing::new(derive_passphrase_key(
+                passphrase,
+                &header.salt,
+                header.m_kib,
+                header.t,
+                header.p,
+            )?);
             if !header.verify_key(&key) {
                 return Err(crate::StoreError::Invalid("wrong passphrase".into()));
             }
-            *store.lock_key() = key;
+            *store.lock_key() = *key;
             store.migrate_pending_reaction_keys()?;
             return Ok(store);
         }
@@ -450,7 +468,8 @@ impl Store {
         rand::rngs::SysRng
             .try_fill_bytes(&mut salt)
             .expect("OS random source unavailable");
-        let new_key = derive_passphrase_key(passphrase, &salt, ARGON2_M_KIB, ARGON2_T, ARGON2_P)?;
+        let new_key =
+            Zeroizing::new(derive_passphrase_key(passphrase, &salt, ARGON2_M_KIB, ARGON2_T, ARGON2_P)?);
         let header = StoreHeader::sealed(
             HEADER_MODE_PASSPHRASE,
             salt,
@@ -461,21 +480,21 @@ impl Store {
         )?;
         if !store.has_any_record()? {
             store.write_header(&header)?;
-            *store.lock_key() = new_key;
+            *store.lock_key() = *new_key;
             return Ok(store);
         }
         // Legacy migration: verify the passphrase against the old
         // fixed-salt HKDF key, then rekey + seal header atomically.
-        let legacy_key = derive_key(
+        let legacy_key = Zeroizing::new(derive_key(
             passphrase.as_bytes(),
             b"aether store",
             b"aether store key v1",
-        );
+        ));
         if !store.key_decrypts_a_record(&legacy_key)? {
             return Err(crate::StoreError::Invalid("wrong passphrase".into()));
         }
-        *store.lock_key() = legacy_key;
-        store.rekey_with_header(new_key, &header)?;
+        *store.lock_key() = *legacy_key;
+        store.rekey_with_header(*new_key, &header)?;
         store.migrate_pending_reaction_keys()?;
         Ok(store)
     }
@@ -658,14 +677,21 @@ impl Store {
     /// transaction as the record rewrite, so a crash cannot leave
     /// records and header sealed under different keys.
     fn rekey_with_header(&self, new_key: [u8; 32], header: &StoreHeader) -> Result<()> {
+        let new_key = Zeroizing::new(new_key);
         let mut guard = self.lock_key();
-        let old_key = *guard;
-        if old_key == new_key {
+        let old_key = Zeroizing::new(*guard);
+        if *old_key == *new_key {
             return Ok(());
         }
+        // Whole-store plaintext lives here during rekey: every
+        // record buffer is wiped on drop, success or failure.
         let mut plaintext = Vec::with_capacity(VALUE_TABLES.len());
         for table in VALUE_TABLES {
-            let entries = self.list_raw(table, &old_key)?;
+            let entries: Vec<(String, Zeroizing<Vec<u8>>)> = self
+                .list_raw(table, &old_key)?
+                .into_iter()
+                .map(|(key, json)| (key, Zeroizing::new(json)))
+                .collect();
             plaintext.push((table, entries));
         }
         let txn = self.db.begin_write()?;
@@ -686,7 +712,8 @@ impl Store {
             }
         }
         txn.commit()?;
-        *guard = new_key;
+        guard.zeroize();
+        *guard = *new_key;
         Ok(())
     }
 
@@ -862,6 +889,20 @@ impl Store {
     /// Returns an error if the operation fails.
     pub fn put_conversation(&self, conversation: &ConversationRecord) -> Result<()> {
         self.put(CONVERSATIONS, &conversation.id, conversation)
+    }
+
+    /// The conversation with `id`, if any. Decrypts that one
+    /// record only — a group/channel record carries its whole
+    /// roster, so finding one conversation through
+    /// [`Store::list_conversations`] decrypts every roster in
+    /// the store on every lookup (header refresh, pin state,
+    /// disappearing timer, touch-on-send, …).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn get_conversation(&self, id: &str) -> Result<Option<ConversationRecord>> {
+        self.get(CONVERSATIONS, id)
     }
 
     /// List all conversations.
@@ -1500,6 +1541,43 @@ impl Store {
         Ok(pending)
     }
 
+    /// Which of `message_ids` have a pending reaction delivery
+    /// with at least one failed attempt — the message list's
+    /// "reaction not delivered" marker. Prefix-scans the
+    /// pending table per displayed message (keys are
+    /// `message:peer:emoji`, legacy `message:emoji` included)
+    /// and decrypts only those rows: listing every pending
+    /// row per history refresh decrypts one row per group
+    /// member per undelivered reaction, however large the
+    /// roster, to mark a single page of messages.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn undelivered_reaction_message_ids<'a>(
+        &self,
+        message_ids: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Vec<String>> {
+        let mut out: Vec<String> = Vec::new();
+        for message_id in message_ids {
+            if out.iter().any(|id| id == message_id) {
+                continue;
+            }
+            let prefix = format!("{message_id}:");
+            for key in self.index_keys_with_prefix(PENDING_REACTIONS, &prefix)? {
+                if let Some(record) =
+                    self.get::<PendingReactionRecord>(PENDING_REACTIONS, &key)?
+                    && record.message_id == message_id
+                    && record.attempts >= 1
+                {
+                    out.push(message_id.to_string());
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Remove one key from a value table.
     fn remove_key(&self, table: TableDefinition<&str, &[u8]>, key: &str) -> Result<()> {
         let txn = self.db.begin_write()?;
@@ -1964,8 +2042,8 @@ impl Store {
                 let mut aad = table.name().as_bytes().to_vec();
                 aad.push(b':');
                 aad.extend_from_slice(key.as_bytes());
-                let json = decrypt(&guard, ciphertext.value(), &aad)
-                    .map_err(crate::StoreError::from)?;
+                let json =
+                    decrypt(&guard, ciphertext.value(), &aad).map_err(crate::StoreError::from)?;
                 visit(table.name(), key, &json).map_err(BackupStreamError::Callback)?;
                 visited += 1;
             }
@@ -2007,7 +2085,7 @@ impl Store {
         }
         let mut writer = BackupRowWriter {
             txn: &txn,
-            store_key: *guard,
+            store_key: Zeroizing::new(*guard),
             written: 0,
         };
         produce(&mut writer).map_err(BackupStreamError::Callback)?;
@@ -2054,7 +2132,7 @@ impl<E> From<crate::StoreError> for BackupStreamError<E> {
 /// as they arrive; nothing is buffered beyond one record.
 pub struct BackupRowWriter<'a> {
     txn: &'a WriteTransaction,
-    store_key: [u8; 32],
+    store_key: Zeroizing<[u8; 32]>,
     written: usize,
 }
 
@@ -2070,9 +2148,7 @@ impl BackupRowWriter<'_> {
         let definition = VALUE_TABLES
             .iter()
             .find(|t| t.name() == table)
-            .ok_or_else(|| {
-                crate::StoreError::Invalid(format!("unknown backup table {table}"))
-            })?;
+            .ok_or_else(|| crate::StoreError::Invalid(format!("unknown backup table {table}")))?;
         // Validate message rows before writing anything, so a
         // malformed row cannot leave a value without indexes.
         let message = if table == MESSAGES.name() {
@@ -2233,6 +2309,59 @@ mod tests {
         let mut bad = snapshot.clone();
         bad.insert("nope".into(), Vec::new());
         assert!(store.import_all_tables(&bad, true).is_err());
+        assert_eq!(store.list_messages().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn streaming_backup_rows_round_trip_and_rollback() {
+        let (_dir, path) = temp_db("backup-streaming");
+        let store = Store::open(&path, [7u8; 32]).unwrap();
+        store
+            .put_message(&message("m1", "c1", "hello streaming", 10))
+            .unwrap();
+        store.put_app_state("known_peers", &"peer-blob").unwrap();
+        // Export one row at a time.
+        let mut rows: Vec<(String, String, Vec<u8>)> = Vec::new();
+        let visited = store
+            .for_each_backup_row(|table, key, json| -> std::result::Result<(), String> {
+                rows.push((table.to_string(), key.to_string(), json.to_vec()));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(visited, rows.len());
+        assert!(rows.iter().any(|(t, _, _)| t == "messages"));
+        // Stale record must not survive a streaming replace.
+        store
+            .put_message(&message("m2", "c1", "stale", 20))
+            .unwrap();
+        let written = store
+            .import_backup_rows(true, |writer| -> std::result::Result<(), String> {
+                for (table, key, json) in &rows {
+                    writer
+                        .write_row(table, key, json)
+                        .map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(written, rows.len());
+        assert_eq!(store.list_messages().unwrap().len(), 1);
+        assert_eq!(store.list_messages_for("c1").unwrap().len(), 1);
+        // Producer failure rolls the whole restore back.
+        let result = store.import_backup_rows(true, |writer| -> std::result::Result<(), String> {
+            writer
+                .write_row("app_state", "known_peers", b"\"replaced\"")
+                .map_err(|e| e.to_string())?;
+            Err("corrupt stream".to_string())
+        });
+        assert!(result.is_err());
+        assert_eq!(
+            store
+                .get_app_state::<String>("known_peers")
+                .unwrap()
+                .as_deref(),
+            Some("peer-blob")
+        );
         assert_eq!(store.list_messages().unwrap().len(), 1);
     }
 
@@ -2429,6 +2558,48 @@ mod tests {
         assert_eq!(store.last_message_for("conv-a").unwrap().unwrap().id, "m1");
         assert_eq!(store.last_message_for("conv-b").unwrap().unwrap().id, "m2");
         assert!(store.last_message_for("conv-empty").unwrap().is_none());
+    }
+
+    #[test]
+    fn get_conversation_reads_one_record_among_large_rosters() {
+        let (_dir, path) = temp_db("get-conversation");
+        let store = Store::open(&path, [4u8; 32]).unwrap();
+        let conversation = |id: &str, members: Vec<String>| ConversationRecord {
+            id: id.to_string(),
+            kind: "group".to_string(),
+            title: id.to_string(),
+            members,
+            last_message_millis: 0,
+            unread_count: 0,
+            muted: false,
+            folder: None,
+            archived: false,
+            disappearing_timer_secs: None,
+            is_saved_messages: false,
+            pinned_message_ids: Vec::new(),
+        };
+        // A 10k-member roster beside the target: the lookup
+        // must return exactly the target record (and `None`
+        // for an unknown id), never a neighbour's roster.
+        let big: Vec<String> = (0..10_000).map(|i| format!("member-{i}")).collect();
+        store
+            .put_conversation(&conversation("conv-big", big))
+            .unwrap();
+        store
+            .put_conversation(&conversation("conv-small", vec!["peer-a".to_string()]))
+            .unwrap();
+        let found = store.get_conversation("conv-small").unwrap().unwrap();
+        assert_eq!(found.members, vec!["peer-a".to_string()]);
+        assert_eq!(
+            store
+                .get_conversation("conv-big")
+                .unwrap()
+                .unwrap()
+                .members
+                .len(),
+            10_000
+        );
+        assert!(store.get_conversation("conv-missing").unwrap().is_none());
     }
 
     #[test]
@@ -2677,6 +2848,36 @@ mod tests {
             created_millis: 10,
             last_error: None,
         }
+    }
+
+    #[test]
+    fn undelivered_reaction_ids_are_page_scoped() {
+        let (_dir, path) = temp_db("undelivered-reactions");
+        let store = Store::open(&path, [7u8; 32]).unwrap();
+        // m1: one failed attempt (marked). m2: queued only,
+        // no attempt yet (not marked). m3: failed but not on
+        // the displayed page (not returned).
+        let mut failed = pending_reaction("m1", "❤️", true);
+        failed.attempts = 1;
+        store.put_pending_reaction(&failed).unwrap();
+        store
+            .put_pending_reaction(&pending_reaction("m2", "👍", true))
+            .unwrap();
+        let mut off_page = pending_reaction("m3", "👍", true);
+        off_page.attempts = 3;
+        store.put_pending_reaction(&off_page).unwrap();
+        assert_eq!(
+            store
+                .undelivered_reaction_message_ids(["m1", "m2", "m1"])
+                .unwrap(),
+            vec!["m1".to_string()]
+        );
+        assert!(
+            store
+                .undelivered_reaction_message_ids(["m2"])
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

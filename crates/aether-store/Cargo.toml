@@ -7,6 +7,7 @@ license.workspace = true
 description = "Local-first encrypted storage for aether (redb): contacts, conversations, messages, groups, settings, media index"
 
 [dependencies]
+zeroize = { workspace = true }
 aether-crypto = { path = "../aether-crypto" }
 thiserror = { workspace = true }
 serde = { workspace = true }

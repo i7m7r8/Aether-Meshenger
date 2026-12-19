@@ -385,3 +385,116 @@ Follow-up slice, 2026-12-19. No solo push.
   proof owed: pick a real GPX from a mapping app, map
   renders in the saved list EN/BN at 360 px, re-export
   round-trips, cancel is silent.
+
+## Elevation profile
+
+Follow-up slice, 2026-12-19. No solo push. Supersedes the
+"elevation reported but not drawn" limit above.
+
+- Source of height, end to end: `GpsFixHelper.java` returns
+  `Location.getAltitude()` as a fifth double (NaN when
+  `hasAltitude()` is false); `android.rs` decodes 4- or
+  5-element arrays and attaches it via
+  `LocationFix::with_elevation` (manual fixes and
+  NaN/implausible readings drop to unknown, never 0 m).
+  `LiveLocationShare.elevation_m` rides the existing
+  ratchet-encrypted frame as an optional field — omitted
+  when unknown, absent in old payloads (decodes unknown),
+  implausible or manual-claimed values dropped on decode,
+  so old peers interoperate both ways. Snapped precision
+  (neighbourhood/city) drops elevation sender-side, and
+  GPX export writes `<ele>` only at exact precision:
+  height can name a floor even when the horizontal
+  position is a neighbourhood. GPX import now keeps the
+  file's `<ele>` on the kept points (implausible dropped).
+- Core (`location_trail.rs::elevation_profile`): samples
+  are (cumulative kept-trail distance, elevation) from
+  points that carried a height only — no interpolation,
+  no DEM/tile lookup (that would send the position to a
+  server). Gain/loss uses a 3 m hysteresis so standing
+  GPS vertical jitter does not accumulate; steepest
+  grade needs a ≥20 m run. Fewer than two heights returns
+  `None`: nothing renders rather than a flat sea-level
+  line. Coverage counts (points with height / total) are
+  part of the profile and the caption.
+- App: profile strip (640×160 raster, soft fill, amber
+  highest / grey lowest / cobalt current) under the map
+  on live rows and saved/imported rows, caption EN+BN
+  with gain/loss, range, current height, steepest grade,
+  coverage, and "GPS/GPX height, approximate" honesty.
+  Saved-trail DTO carries elevation (`serde(default)`, old
+  books decode unknown).
+- Tests: core hysteresis/coverage/grade + no-height and
+  one-height refusals, GPX ele round-trip exact-only,
+  snapped-precision drop; wire round-trip, old-payload
+  decode, forged-height drop, manual/NaN refusal; app
+  render refusal + EN/BN captions. Integrated
+  compile/test is the integrator's fmt/clippy/test +
+  manual CI (parallel cargo lock contention).
+- Honest limits: phone GPS altitude is approximate
+  (ellipsoid vs sea level varies by device, vertical
+  error is metres); network-provider fixes rarely carry
+  altitude; imported profile rests on kept (thinned)
+  points, so a thinned-out summit can understate the
+  max. Device proof owed: two-phone share walking a
+  slope (profile grows, gain sane), GPX with ele imported
+  shows profile, neighbourhood-precision share shows no
+  profile on the receiver, BN at 360 px.
+
+## Location accuracy audit
+
+Follow-up slice, 2026-12-19. No solo push. Every place a
+stated accuracy could understate the real error was audited
+end to end (Java helper → JNI → core → UI → geofence):
+
+- **Snap accuracy is a sum, not a max**
+  (`SharePrecision::apply`): the snapped point can be half a
+  grid diagonal from the measured point and the true
+  position a full accuracy radius beyond that, so the stated
+  radius is now fix accuracy + half diagonal. The old
+  `max()` understated it by up to the fix accuracy.
+- **Geofence proof radius is 2x stated accuracy**
+  (`GeofenceWatch::evaluate`): Android accuracy is a
+  68%-confidence radius, so treating it as a hard bound
+  "proved" arrival about one time in three while the sharer
+  was still outside. 2x is ~99% for a 2-D Gaussian fix; the
+  two-reading confirm and hysteresis are unchanged.
+- **Stated accuracy rounds up everywhere**: share label
+  (`source_accuracy_text`), the "Use my location" status,
+  and the SOS integer on the wire all ceil instead of
+  round/format-truncate (12.4 m no longer prints ±12 m,
+  0.4 m never prints ±0 m). SOS also refuses a zero
+  accuracy (a perfect position does not exist).
+- **Speed/heading need movement beyond combined accuracy**
+  (`current_speed_mps`, `heading_deg`): a segment inside
+  the two fixes' accuracy radii is jitter, not motion, and
+  no longer invents a speed or a heading tick.
+- **Java helper picks the best fix, not the first**
+  (`GpsFixHelper`): live fixes keep the most accurate per
+  provider and the wait ends early only on GPS ≤ 20 m (the
+  first GPS fix is often hundreds of metres while the
+  receiver converges); at timeout the more accurate
+  provider wins, GPS preferred unless network is over twice
+  as accurate. Unusable live fixes (no accuracy, mock,
+  out-of-range) no longer end the wait or poison a good
+  network fix beside them — Rust previously rejected the
+  whole result. Mock locations are refused outright.
+- **Staleness is bounded on a monotonic clock**: last-known
+  fixes age via `elapsedRealtimeNanos` (wall-clock changes
+  or future timestamps previously made an ancient fix look
+  fresh) and the limit drops 120 s → 30 s, matching the
+  30 s share-update cadence. In the app, a fetched fix
+  waiting in the panel expires after 120 s: sharing then
+  refuses with "that GPS fix is stale" instead of sending
+  an old position under its original accuracy, or silently
+  downgrading it to manual.
+- Tests: snap sum asserted, centre point at 1x-but-not-2x
+  proof radius proves nothing, speed/heading jitter
+  refusal, label ceil. Java has no unit harness here;
+  integrated compile/test + manual CI is the verdict
+  (parallel build contention), especially
+  `isFromMockProvider` against the SDK 37 compile target.
+  Two-phone proof owed: indoor first fix no longer shares
+  at hundreds of metres when a better fix follows, stale
+  panel fix refuses, arrival alert still fires on a real
+  approach, mock-location app cannot fake a GPS share.

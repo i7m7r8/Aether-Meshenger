@@ -70,10 +70,24 @@ Claims, kept to what the code enforces:
   `-D warnings`/workspace test + manual CI; parallel-agent
   build-lock contention prevented a local integrated proof
   in this slice.
-- Group/channel verified count reads each other member's
-  contact record on every header refresh; very large
-  rosters pay that lookup per refresh (correctness first;
-  cache if profiling shows it).
+- Group/channel verified count + member names are cached
+  (`GroupVerifiedCountCache`, single entry for the open
+  conversation): a hit — same conversation, kind, exact
+  roster and store contacts generation — reads no contact
+  records. The generation bumps on every contact
+  put/delete and on both backup-restore paths, so a
+  verified flip, rename, delete or restore never leaves a
+  stale count/name. A miss reads each unique non-local
+  member once (the old name path decrypted the whole
+  contacts table per member: O(members × contacts) per
+  refresh); duplicate roster entries still count/display
+  per occurrence, and a contact read error falls back to
+  short-id/unverified without being cached. Cache memory
+  is O(open roster), no roster cap. Tests: cache
+  exact-match/invalidation unit test, store generation
+  bump test (put/flip/delete/restore ×2, unrelated write
+  does not bump), app `group_header_facts` test
+  (duplicates, unknown member, flip + rename freshness).
 - Two-phone proof owed: unverified direct shows alert +
   compare prompt and flips to shield after marking
   verified, group shows `x/y members verified`, channel

@@ -67,3 +67,35 @@ subtle 2.6.1 (2024) — no newer release exists; not backdated pins.
 - Two misplaced `with: fetch-depth` blocks still in local copy
   (android-apk + release jobs) — branch copy already fixed via browser;
   sync local docs/rust-ci-workflow.yml when workflow is next touched.
+
+## Re-audit 2026-12-19 16:41 +06 (same day, fresh crates.io query)
+- All 64 direct crates (workspace + per-crate + target + dev/build):
+  requirement line admits crates.io max_stable_version AND Cargo.lock
+  already pins that exact max stable. No manifest bump needed.
+  Spot latest: tokio 1.54.2, iroh/iroh-dns/noq-proto 1.7.0,
+  slint 1.19.1, webrtc/rtc 0.21.4, redb 5.0.1 (shipped),
+  rand 0.10.5, xcap 0.10.2 (published 2026-12-19), mdns-sd 0.23.1,
+  android-activity 0.6.2, jni 0.22.5, ml-kem 0.3.8, ml-dsa 0.1.3.
+  ndk 0.9.0 / ndk-sys 0.6.0 remain upstream-latest (2024).
+- `cargo update --dry-run --verbose` (isolated manifest+lock copy,
+  Rust 1.100.1): exactly one update available in the whole
+  981-package lock — smallvec 1.16.6 -> 1.16.7. Applied to
+  Cargo.lock (version+checksum only).
+- 3 unchanged behind latest, all upstream-constrained transitive:
+  generic-array 0.14.7 (avail 0.14.9, via rtc-crypto old crypto
+  stack), target-lexicon 0.13.5 (avail 0.13.6, via cfg-expr/
+  system-deps under xcap), redb 2.6.4 (avail 5.0.1 — intentional
+  dev-only legacy-format test fixture; shipped redb is 5.0.1).
+  None can move without an upstream release or dropping the fixture.
+- Rust 1.100.1 is current stable; edition 2024 / resolver 3 /
+  rust-version 1.100 already in tree. No solo push; coordinator
+  integrates Cargo.lock + this doc and runs fmt/clippy/test/CI.
+
+## Android SDK/NDK applied 2026-12-19 (see android-sdk-ndk-dec2026.md)
+- Workflow report above is now APPLIED in tree: NDK 30.0.16248370,
+  build-tools 37.0.0, platform android-37.2 (latest API 37 minor),
+  checkout v7 / upload v7 / download v8, rust-toolchain @1.100.1,
+  cargo-ndk 4.1.2 + cargo-apk2 1.6.0 pinned, cc-rs clang wrapper
+  aligned API 33 -> 26 (= minSdk), misplaced fetch-depth fixed,
+  android-37 -> android-37.2 symlink guard for cargo-apk2.
+  Workflow landing on branch still needs the browser route.
