@@ -1,21 +1,22 @@
 //! An iroh endpoint bound to the aether protocol.
 
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use std::net::SocketAddr;
 
 use iroh::{
-    endpoint::{presets, BindOpts, Connection, Endpoint},
-    protocol::Router,
     EndpointAddr, EndpointId, RelayMap, RelayMode, SecretKey,
+    endpoint::{BindOpts, Connection, Endpoint, presets},
+    protocol::Router,
 };
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 use crate::{
-    dht::{endpoint_data_for, DhtDiagnostics, DhtDiscovery, DhtLookup, DhtStatus},
-    protocol::{read_frame, write_frame, AetherProtocol, HandshakeFrame, IncomingFrame, ALPN},
     P2pError, Result,
+    dht::{DhtDiagnostics, DhtDiscovery, DhtLookup, DhtStatus, endpoint_data_for},
+    protocol::{ALPN, AetherProtocol, HandshakeFrame, IncomingFrame, read_frame, write_frame},
 };
 
 /// How a node reaches the network.
@@ -78,6 +79,111 @@ fn relay_map_for(relay_url: &str) -> Result<RelayMap> {
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const SEND_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Default simultaneous outbound dials before the app's
+/// battery policy sets a tighter limit (see
+/// [`Node::set_max_concurrent_dials`]).
+pub const DEFAULT_MAX_CONCURRENT_DIALS: usize = 8;
+
+/// Gate on simultaneous outbound dials. Every P2P dial in
+/// this crate funnels through `Node::connect_from`, so
+/// acquiring a permit there caps radio wakeups from parallel
+/// dead-endpoint dials (each can burn the full
+/// [`CONNECT_TIMEOUT`]) without touching established
+/// connections or inbound traffic.
+///
+/// The limit is dynamic: the battery policy tightens it on
+/// low battery / metered data and relaxes it when charging.
+/// A limit of zero (policy: offline) still allows one probe
+/// dial — a user-initiated send must fail honestly or
+/// succeed, never deadlock behind a stale offline verdict.
+#[derive(Debug)]
+struct DialGate {
+    state: Mutex<DialGateState>,
+    freed: tokio::sync::Notify,
+}
+
+#[derive(Debug)]
+struct DialGateState {
+    limit: usize,
+    in_flight: usize,
+}
+
+/// RAII dial permit: releasing it wakes queued dials.
+#[derive(Debug)]
+struct DialPermit {
+    gate: Arc<DialGate>,
+}
+
+impl DialGate {
+    fn new(limit: usize) -> Self {
+        Self {
+            state: Mutex::new(DialGateState {
+                limit,
+                in_flight: 0,
+            }),
+            freed: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn set_limit(&self, limit: usize) {
+        if let Ok(mut state) = self.state.lock() {
+            state.limit = limit;
+        }
+        // A raised limit may admit queued dials at once.
+        self.freed.notify_waiters();
+    }
+
+    fn limit(&self) -> usize {
+        self.state.lock().map_or(0, |state| state.limit)
+    }
+
+    fn in_flight(&self) -> usize {
+        self.state.lock().map_or(0, |state| state.in_flight)
+    }
+
+    /// Wait for a dial slot, at most [`CONNECT_TIMEOUT`]:
+    /// queueing longer than one dead dial's lifetime only
+    /// delays the honest failure the caller's queue retry
+    /// already handles.
+    async fn acquire(self: &Arc<Self>) -> Result<DialPermit> {
+        let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
+        loop {
+            // Register for wakeup before checking, so a permit
+            // freed between the check and the wait is not lost.
+            let notified = self.freed.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            {
+                let mut state = self
+                    .state
+                    .lock()
+                    .map_err(|_| P2pError::Transport("dial gate poisoned".to_string()))?;
+                if state.in_flight < state.limit.max(1) {
+                    state.in_flight += 1;
+                    return Ok(DialPermit {
+                        gate: Arc::clone(self),
+                    });
+                }
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return Err(P2pError::Transport(format!(
+                    "dial deferred: {} concurrent dial(s) already in flight (battery/network limit); queued send will retry",
+                    self.in_flight()
+                )));
+            }
+        }
+    }
+}
+
+impl Drop for DialPermit {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.gate.state.lock() {
+            state.in_flight = state.in_flight.saturating_sub(1);
+        }
+        self.gate.freed.notify_waiters();
+    }
+}
+
 pub struct Node {
     endpoint: Endpoint,
     router: Router,
@@ -94,10 +200,16 @@ pub struct Node {
     /// STUN reflexive address for the canonical socket, when
     /// discovered and published as an external address.
     reflexive_addr: Option<SocketAddr>,
+    /// NAT mapping behaviour from STUN classification; symmetric
+    /// (CGNAT) means the reflexive port likely will not
+    /// hole-punch and peer-relay/LAN is the honest fallback.
+    nat_kind: crate::stun::NatMapping,
     /// Why DHT discovery is unavailable in `WithDht` mode when
     /// `dht` is `None`: the DHT node itself failed to start (e.g.
     /// no UDP socket could be bound). `None` in any other mode.
     dht_error: Option<String>,
+    /// Simultaneous outbound dial cap (battery policy).
+    dial_gate: Arc<DialGate>,
 }
 
 impl Node {
@@ -107,13 +219,21 @@ impl Node {
         // STUN before bind (DHT mode only): probe from the
         // canonical port so the NAT mapping matches the socket
         // iroh is about to bind. Local mode contacts nobody.
-        let reflexive = if mode == NodeMode::WithDht {
-            crate::stun::discover_reflexive_canonical(Duration::from_millis(1500)).await
+        let probed = if mode == NodeMode::WithDht {
+            crate::stun::discover_reflexive_canonical_classified(Duration::from_millis(1500)).await
         } else {
             None
         };
+        let nat_kind = probed.map_or(crate::stun::NatMapping::Unknown, |r| r.nat);
+        let reflexive = probed.map(|r| r.addr);
         if let Some(addr) = reflexive {
-            info!("STUN reflexive address {addr} (canonical port mapping)");
+            info!("STUN reflexive address {addr} (canonical port mapping, NAT {nat_kind:?})");
+            if nat_kind == crate::stun::NatMapping::Symmetric {
+                warn!(
+                    "symmetric NAT (CGNAT): reflexive port changes per destination; \
+                     direct hole-punch may fail, peer-relay/LAN fallback needed"
+                );
+            }
         }
         let relay_url = match &mode {
             NodeMode::CustomRelay { url } => Some(relay_map_for(url)?),
@@ -243,7 +363,9 @@ impl Node {
             dht,
             bound_port,
             reflexive_addr,
+            nat_kind,
             dht_error,
+            dial_gate: Arc::new(DialGate::new(DEFAULT_MAX_CONCURRENT_DIALS)),
         })
     }
 
@@ -415,11 +537,42 @@ impl Node {
         peer: EndpointId,
         timeout: Duration,
     ) -> Option<(EndpointAddr, Option<aether_push::PushEndpoint>)> {
+        let (addr, push, _relay) = self
+            .find_peer_relay_info_with_timeout(peer, timeout)
+            .await?;
+        Some((addr, push))
+    }
+
+    /// Like [`Node::find_peer_info_with_timeout`], plus the peer's
+    /// relay capability when it advertises one in the same signed
+    /// DHT record (see `crate::relay`): the user data may carry a
+    /// push segment and a relay segment together, split here so
+    /// each parser sees only its own segment. `None` capability
+    /// means the peer does not volunteer as a relay (the default)
+    /// or its advertisement is malformed/expired — expiry is the
+    /// caller's check via `RelayCapability::is_fresh`, since only
+    /// the caller knows its clock trust.
+    pub async fn find_peer_relay_info_with_timeout(
+        &self,
+        peer: EndpointId,
+        timeout: Duration,
+    ) -> Option<(
+        EndpointAddr,
+        Option<aether_push::PushEndpoint>,
+        Option<crate::relay::RelayCapability>,
+    )> {
         let dht = self.dht.as_ref()?;
         let info = dht.lookup_info_with_timeout(peer, timeout).await?;
-        let push = info.user_data().and_then(|user_data| {
-            aether_push::PushEndpoint::from_user_data_str(user_data.as_ref())
-        });
+        let user_data = info.user_data().map(|data| data.as_ref().to_string());
+        let (push_segment, _relay_segment) = user_data
+            .as_deref()
+            .map_or((None, None), crate::relay::split_user_data);
+        let push = push_segment
+            .as_deref()
+            .and_then(aether_push::PushEndpoint::from_user_data_str);
+        let relay = user_data
+            .as_deref()
+            .and_then(|data| crate::relay::capability_from_user_data(data, peer));
         Some((
             crate::endpoints::rank_endpoint_addr(
                 &info.to_endpoint_addr(),
@@ -427,6 +580,7 @@ impl Node {
                 &crate::discovery::local_ipv4_addrs(),
             ),
             push,
+            relay,
         ))
     }
 
@@ -441,11 +595,30 @@ impl Node {
     /// over-long URL is dropped, never truncated into an
     /// unusable value).
     pub fn publish_push_endpoint(&self, push: Option<&aether_push::PushEndpoint>) {
+        self.publish_dht_user_data(push, None);
+    }
+
+    /// Publish (or clear) our push endpoint and relay capability
+    /// together in the signed DHT record's user data (see
+    /// `crate::relay::combine_user_data`). This is the only way a
+    /// capability is advertised: the caller passes one only when
+    /// the user opted in to relaying, and passes `None` to stop
+    /// advertising. When both segments together would exceed the
+    /// record limit, nothing is published rather than a truncated
+    /// value. Note [`Node::publish_push_endpoint`] republishes
+    /// without a capability, so a relaying node must use this
+    /// method for both.
+    pub fn publish_dht_user_data(
+        &self,
+        push: Option<&aether_push::PushEndpoint>,
+        relay: Option<&crate::relay::RelayCapability>,
+    ) {
         use std::str::FromStr as _;
 
-        let user_data = push
-            .and_then(aether_push::PushEndpoint::to_user_data_string)
-            .and_then(|encoded| iroh::endpoint_info::UserData::from_str(&encoded).ok());
+        let push_segment = push.and_then(aether_push::PushEndpoint::to_user_data_string);
+        let combined = crate::relay::combine_user_data(push_segment.as_deref(), relay);
+        let user_data =
+            combined.and_then(|encoded| iroh::endpoint_info::UserData::from_str(&encoded).ok());
         self.endpoint
             .set_user_data_for_address_lookup(user_data.clone());
         if let Some(dht) = &self.dht {
@@ -506,11 +679,38 @@ impl Node {
             .await
     }
 
+    /// Set the simultaneous outbound dial cap from the app's
+    /// battery/network policy. Raising it admits queued dials
+    /// immediately; lowering it never cancels dials already
+    /// in flight. Zero still allows one probe dial (see
+    /// `DialGate`).
+    pub fn set_max_concurrent_dials(&self, limit: usize) {
+        self.dial_gate.set_limit(limit);
+    }
+
+    /// Current simultaneous outbound dial cap.
+    #[must_use]
+    pub fn max_concurrent_dials(&self) -> usize {
+        self.dial_gate.limit()
+    }
+
+    /// Outbound dials in flight right now (diagnostics).
+    #[must_use]
+    pub fn dials_in_flight(&self) -> usize {
+        self.dial_gate.in_flight()
+    }
+
     async fn connect_from(
         &self,
         addr: EndpointAddr,
         source: crate::endpoints::AddrSource,
     ) -> Result<Connection> {
+        // Battery/network dial gate: every outbound dial
+        // (send, handshake, call signalling, relay) funnels
+        // through here, so the cap holds for all of them.
+        // The permit covers the dial only, not the transfer
+        // over the established connection.
+        let _dial_permit = self.dial_gate.acquire().await?;
         // Observed (peer-connected-to-us) addresses are the
         // freshest route and win; then ranked candidates, then
         // canonical-port variants of stale ephemeral ports.
@@ -554,6 +754,14 @@ impl Node {
     #[must_use]
     pub fn reflexive_addr(&self) -> Option<SocketAddr> {
         self.reflexive_addr
+    }
+
+    /// NAT mapping behaviour (STUN-classified). Symmetric means
+    /// CGNAT-style per-destination ports: surface it in
+    /// diagnostics instead of silent queue-forever.
+    #[must_use]
+    pub fn nat_kind(&self) -> crate::stun::NatMapping {
+        self.nat_kind
     }
 
     /// Remote addresses observed on incoming connections from
@@ -676,6 +884,60 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dial_gate_caps_concurrency_and_releases() {
+        let gate = Arc::new(DialGate::new(1));
+        let first = gate.acquire().await.unwrap();
+        assert_eq!(gate.in_flight(), 1);
+        // Second dial queues while the slot is held…
+        let queued = {
+            let gate = Arc::clone(&gate);
+            tokio::spawn(async move { gate.acquire().await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!queued.is_finished(), "second dial must wait for a slot");
+        // …and proceeds as soon as the permit drops.
+        drop(first);
+        let second = tokio::time::timeout(Duration::from_secs(2), queued)
+            .await
+            .expect("queued dial must wake on release")
+            .unwrap()
+            .unwrap();
+        assert_eq!(gate.in_flight(), 1);
+        drop(second);
+        assert_eq!(gate.in_flight(), 0);
+    }
+
+    #[tokio::test]
+    async fn dial_gate_zero_limit_still_allows_one_probe() {
+        // Policy "offline" (limit 0) must not deadlock a
+        // user-initiated send behind a stale verdict.
+        let gate = Arc::new(DialGate::new(0));
+        let probe = gate.acquire().await.unwrap();
+        assert_eq!(gate.in_flight(), 1);
+        drop(probe);
+    }
+
+    #[tokio::test]
+    async fn dial_gate_raising_limit_admits_queued_dials() {
+        let gate = Arc::new(DialGate::new(1));
+        let _first = gate.acquire().await.unwrap();
+        let queued = {
+            let gate = Arc::clone(&gate);
+            tokio::spawn(async move { gate.acquire().await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!queued.is_finished());
+        gate.set_limit(4);
+        let _second = tokio::time::timeout(Duration::from_secs(2), queued)
+            .await
+            .expect("raising the limit must wake queued dials")
+            .unwrap()
+            .unwrap();
+        assert_eq!(gate.limit(), 4);
+        assert_eq!(gate.in_flight(), 2);
+    }
 
     #[test]
     fn relay_url_validation_rejects_bad_urls() {

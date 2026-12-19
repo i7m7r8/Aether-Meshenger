@@ -1553,15 +1553,19 @@ mod tests {
         let mut full_offer = make_offer(&base);
         full_offer.use_delta = false;
         let dest4 = dir.path().join("update4.apk");
-        assert!(client
-            .download_and_verify(&full_offer, &old, &[sha256_hex(b"CERT-B")], &dest4)
-            .await
-            .is_err());
+        assert!(
+            client
+                .download_and_verify(&full_offer, &old, &[sha256_hex(b"CERT-B")], &dest4)
+                .await
+                .is_err()
+        );
         assert!(!dest4.exists());
-        assert!(client
-            .download_and_verify(&full_offer, &old, &[], &dest4)
-            .await
-            .is_err());
+        assert!(
+            client
+                .download_and_verify(&full_offer, &old, &[], &dest4)
+                .await
+                .is_err()
+        );
         assert!(!dest4.exists());
         assert_eq!(hits.lock().unwrap().len(), 1);
     }

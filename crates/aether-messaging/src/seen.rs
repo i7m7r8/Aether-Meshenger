@@ -34,9 +34,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::Result;
 use crate::envelope::CustomFrame;
 use crate::types::{DeliveryStatus, Receipt};
-use crate::Result;
 
 /// `CustomFrame.kind` for seen-event frames.
 pub const SEEN_EVENT_KIND: &str = "seen_event";

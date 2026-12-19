@@ -31,12 +31,12 @@
 //! - A create for a poll the receiver already knows is a
 //!   duplicate and is ignored.
 
-use aether_store::records::{MessageRecord, PollRecord, PollVoteRecord};
 use aether_store::Store;
+use aether_store::records::{MessageRecord, PollRecord, PollVoteRecord};
 use uuid::Uuid;
 
 use crate::envelope::{PollCloseFrame, PollCreateFrame, PollVoteFrame};
-use crate::{now_millis, MessagingError, Result};
+use crate::{MessagingError, Result, now_millis};
 
 /// Minimum number of options in a poll.
 pub const MIN_POLL_OPTIONS: usize = 2;
@@ -1001,7 +1001,7 @@ mod tests {
 
     #[test]
     fn poll_frames_round_trip_through_encrypt_decrypt() {
-        use crate::envelope::{decrypt_envelope, encrypt_envelope, Envelope};
+        use crate::envelope::{Envelope, decrypt_envelope, encrypt_envelope};
         let key = [9u8; 32];
         let conversation_id = Uuid::now_v7();
         let poll_id = Uuid::now_v7();

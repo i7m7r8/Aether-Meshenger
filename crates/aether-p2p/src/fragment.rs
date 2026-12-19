@@ -29,8 +29,10 @@ pub const FRAGMENT_MAGIC: &[u8; 6] = b"YZFRv1";
 pub const MAX_UNFRAGMENTED_BYTES: usize = 16 * 1024;
 /// Bytes of payload per fragment.
 pub const FRAGMENT_CHUNK_BYTES: usize = 32 * 1024;
-/// Max fragments per message: 2048 * 32 KiB = 64 MiB ceiling.
-pub const MAX_FRAGMENTS: u16 = 2048;
+/// Max fragments per message: 512 * 32 KiB = 16 MiB ceiling,
+/// aligned with the protocol frame cap (`MAX_FRAME_BYTES`) so no
+/// legitimate sender is ever cap-rejected.
+pub const MAX_FRAGMENTS: u16 = 512;
 /// Max reassembled message size.
 pub const MAX_MESSAGE_BYTES: usize = MAX_FRAGMENTS as usize * FRAGMENT_CHUNK_BYTES;
 /// Concurrent incomplete reassemblies per peer.
@@ -39,6 +41,11 @@ pub const MAX_REASSEMBLIES_PER_PEER: usize = 8;
 pub const MAX_REASSEMBLIES_GLOBAL: usize = 32;
 /// Total buffered fragment bytes across all peers.
 pub const MAX_BUFFERED_BYTES: usize = 64 * 1024 * 1024;
+/// Buffered fragment bytes for one peer: half the global budget
+/// and twice the max message size, so one flooding peer can
+/// never starve everyone else, while two legitimate max-size
+/// (16 MiB) messages from a single peer still complete.
+pub const MAX_BUFFERED_BYTES_PER_PEER: usize = 32 * 1024 * 1024;
 /// Incomplete reassemblies older than this are dropped.
 pub const REASSEMBLY_TTL: Duration = Duration::from_secs(60);
 /// Header: magic(6) + id(8) + index(2) + total(2).
@@ -284,6 +291,14 @@ impl<K: Eq + std::hash::Hash + Clone> ReassemblyPool<K> {
                 },
             );
         }
+        // Computed before the mutable borrow below (borrow checker:
+        // peer budget reads all partials, then one is mutated).
+        let peer_buffered: usize = self
+            .partials
+            .iter()
+            .filter(|((p, _), _)| p == peer)
+            .map(|(_, part)| part.buffered)
+            .sum();
         let Some(partial) = self.partials.get_mut(&key) else {
             return Ok(None);
         };
@@ -297,6 +312,11 @@ impl<K: Eq + std::hash::Hash + Clone> ReassemblyPool<K> {
         }
         if self.buffered_bytes + fragment.data.len() > MAX_BUFFERED_BYTES {
             return Err(P2pError::Frame("reassembly byte budget exhausted".into()));
+        }
+        if peer_buffered + fragment.data.len() > MAX_BUFFERED_BYTES_PER_PEER {
+            return Err(P2pError::Frame(
+                "per-peer reassembly byte budget exhausted".into(),
+            ));
         }
         self.buffered_bytes += fragment.data.len();
         partial.buffered += fragment.data.len();
@@ -335,9 +355,11 @@ mod tests {
         for len in [0, 2696, 2697, 4592, MAX_UNFRAGMENTED_BYTES] {
             assert!(split(&payload(len), 1).unwrap().is_none(), "len {len}");
         }
-        assert!(split(&payload(MAX_UNFRAGMENTED_BYTES + 1), 1)
-            .unwrap()
-            .is_some());
+        assert!(
+            split(&payload(MAX_UNFRAGMENTED_BYTES + 1), 1)
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]

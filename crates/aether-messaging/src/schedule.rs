@@ -12,11 +12,11 @@
 //! confirmed) or `failed` (row kept, with `last_error`, for the
 //! user to retry or discard with [`cancel_scheduled`]).
 
-use aether_store::records::ScheduledMessageRecord;
 use aether_store::Store;
+use aether_store::records::ScheduledMessageRecord;
 use uuid::Uuid;
 
-use crate::{now_millis, MessagingError, Result};
+use crate::{MessagingError, Result, now_millis};
 
 /// Message kinds a scheduled message may carry. Keep in sync
 /// with the kinds in `MessageKind`.

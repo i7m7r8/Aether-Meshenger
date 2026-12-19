@@ -134,12 +134,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::StreamExt as _;
 use iroh::{
+    EndpointAddr, EndpointId, SecretKey,
     address_lookup::{
         AddrFilter, AddressLookup, EndpointData, Error as AddressLookupError,
         Item as AddressLookupItem,
     },
     endpoint_info::EndpointInfo,
-    EndpointAddr, EndpointId, SecretKey,
 };
 use n0_future::boxed::BoxStream;
 use tracing::{debug, warn};
@@ -179,10 +179,24 @@ pub const DEFAULT_DHT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(20);
 /// and therefore unresolvable.
 pub const DHT_RECORD_TTL_SECS: u32 = 3600;
 
-/// How often the background publish task re-publishes our record
-/// (matches [`DHT_RECORD_TTL_SECS`], so the record never expires
-/// while we are online).
+/// Default republish cadence: a quarter of the record TTL, so
+/// three consecutive failed publishes still leave a live record.
 const REPUBLISH_DELAY: Duration = Duration::from_secs(900);
+
+/// Longest republish interval the battery policy may select:
+/// half the record TTL, so one failed publish cannot expire the
+/// record. Longer requests are clamped, never honoured.
+pub const MAX_REPUBLISH_DELAY: Duration = Duration::from_secs(1800);
+
+/// Shortest republish interval: republishing more often only
+/// wakes the radio; address changes publish immediately anyway.
+pub const MIN_REPUBLISH_DELAY: Duration = Duration::from_secs(60);
+
+/// Clamp a requested republish interval into the safe range.
+#[must_use]
+pub fn clamp_republish_delay(requested: Duration) -> Duration {
+    requested.clamp(MIN_REPUBLISH_DELAY, MAX_REPUBLISH_DELAY)
+}
 
 /// Debounce before the first publish in the background task, so a
 /// burst of endpoint-data updates only publishes the latest state.
@@ -444,6 +458,9 @@ struct Inner {
     /// flight (the old abort/replace starved publishing).
     pending_publish: Mutex<Option<EndpointData>>,
     publish_notify: tokio::sync::Notify,
+    /// Battery-policy republish cadence in millis (see
+    /// [`DhtDiscovery::set_republish_interval`]).
+    republish_interval_millis: std::sync::atomic::AtomicU64,
 }
 
 impl Drop for Inner {
@@ -472,6 +489,9 @@ impl DhtDiscovery {
                 publish_task: Mutex::new(None),
                 pending_publish: Mutex::new(None),
                 publish_notify: tokio::sync::Notify::new(),
+                republish_interval_millis: std::sync::atomic::AtomicU64::new(
+                    u64::try_from(REPUBLISH_DELAY.as_millis()).unwrap_or(900_000),
+                ),
             }),
         }
     }
@@ -640,6 +660,29 @@ impl DhtDiscovery {
     /// an unsigned record.
     pub fn publish(&self, data: &EndpointData) {
         <Self as AddressLookup>::publish(self, data);
+    }
+
+    /// Set the background republish cadence (battery policy).
+    /// Clamped to [`MIN_REPUBLISH_DELAY`]..=[`MAX_REPUBLISH_DELAY`]
+    /// so no battery state can let the record expire. Takes
+    /// effect from the next republish tick; an address change
+    /// still publishes immediately.
+    pub fn set_republish_interval(&self, interval: Duration) {
+        let clamped = clamp_republish_delay(interval);
+        self.inner.republish_interval_millis.store(
+            u64::try_from(clamped.as_millis()).unwrap_or(1_800_000),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+    }
+
+    /// Current republish cadence.
+    #[must_use]
+    pub fn republish_interval(&self) -> Duration {
+        Duration::from_millis(
+            self.inner
+                .republish_interval_millis
+                .load(std::sync::atomic::Ordering::SeqCst),
+        )
     }
 
     /// Find a peer by endpoint id, with the default timeout
@@ -848,7 +891,7 @@ impl AddressLookup for DhtDiscovery {
         }
         // Coalesce into the pending slot; the single publish task
         // (spawned once) debounces, builds shrink-to-fit, PUTs,
-        // and republishes every REPUBLISH_DELAY with a fresh
+        // and republishes at the battery-policy cadence with a fresh
         // packet timestamp. Bursts never abort an in-flight PUT.
         if let Ok(mut pending) = self.inner.pending_publish.lock() {
             *pending = Some(data);
@@ -866,7 +909,7 @@ impl AddressLookup for DhtDiscovery {
                         () = this.inner.publish_notify.notified() => {
                             tokio::time::sleep(PUBLISH_DEBOUNCE_DELAY).await;
                         }
-                        () = tokio::time::sleep(REPUBLISH_DELAY) => {}
+                        () = tokio::time::sleep(this.republish_interval()) => {}
                     }
                     let Some(data) = this
                         .inner
@@ -1118,9 +1161,11 @@ mod tests {
 
     #[test]
     fn dht_status_messages_are_honest() {
-        assert!(DhtStatus::Disabled
-            .message()
-            .contains("DHT discovery is off"));
+        assert!(
+            DhtStatus::Disabled
+                .message()
+                .contains("DHT discovery is off")
+        );
         assert!(DhtStatus::NotStarted.message().contains("starting"));
         assert_eq!(DhtStatus::Ready.message(), "DHT discovery is working");
         let unavailable = DhtStatus::Unavailable {
@@ -1130,10 +1175,12 @@ mod tests {
         assert!(unavailable.message().contains("no DHT peers yet"));
         assert!(!DhtStatus::Disabled.is_usable());
         assert!(DhtStatus::Ready.is_usable());
-        assert!(!DhtStatus::Unavailable {
-            reason: "x".to_string()
-        }
-        .is_usable());
+        assert!(
+            !DhtStatus::Unavailable {
+                reason: "x".to_string()
+            }
+            .is_usable()
+        );
     }
 
     #[test]
@@ -1313,7 +1360,9 @@ mod tests {
         let found =
             found.expect("DHT round-trip timed out after 30s: published record never resolved");
         let Some(found) = found else {
-            panic!("DHT round-trip: lookup ended Unavailable — the DHT never answered (the UDP probe passed, so this is a real failure, not a blocked sandbox)");
+            panic!(
+                "DHT round-trip: lookup ended Unavailable — the DHT never answered (the UDP probe passed, so this is a real failure, not a blocked sandbox)"
+            );
         };
         assert_eq!(found.id, peer_id);
         assert!(
@@ -1418,5 +1467,21 @@ mod tests {
         let info = EndpointInfo::from_pkarr_signed_packet(&parsed).unwrap();
         assert!(info.ip_addrs().count() >= 1);
         assert!(info.ip_addrs().count() <= crate::endpoints::MAX_PUBLISHED_ADDRS);
+    }
+
+    #[test]
+    fn republish_interval_is_clamped_to_ttl_safe_range() {
+        assert_eq!(
+            clamp_republish_delay(Duration::from_secs(3600)),
+            MAX_REPUBLISH_DELAY
+        );
+        assert_eq!(
+            clamp_republish_delay(Duration::from_secs(1)),
+            MIN_REPUBLISH_DELAY
+        );
+        assert_eq!(
+            clamp_republish_delay(Duration::from_secs(900)),
+            Duration::from_secs(900)
+        );
     }
 }

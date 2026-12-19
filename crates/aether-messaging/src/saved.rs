@@ -9,8 +9,8 @@
 //! nothing leaves the device.
 
 use aether_store::{
-    records::{ConversationRecord, MessageRecord},
     Store,
+    records::{ConversationRecord, MessageRecord},
 };
 use uuid::Uuid;
 

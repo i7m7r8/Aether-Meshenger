@@ -29,7 +29,7 @@
 use aether_store::GroupRecord;
 use serde::{Deserialize, Serialize};
 
-use crate::{types::Group, MessagingError, Result};
+use crate::{MessagingError, Result, types::Group};
 
 /// A member's role inside a group or channel.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

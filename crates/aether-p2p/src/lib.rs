@@ -24,6 +24,13 @@
 //!   bootstrap nodes (`dht::DHT_BOOTSTRAP_NODES`), ordinary DHT
 //!   peers used solely to join the network. DHT discovery is
 //!   opt-in; the default `Local` mode publishes nothing anywhere.
+//! - **Peer relay for hard CGNAT.** `relay` lets a consenting
+//!   peer (opt-in, capped, revocable — never a server) forward
+//!   sealed datagrams between two peers that direct dial and
+//!   hole-punching cannot connect. Volunteers advertise a
+//!   capability segment in their signed DHT record; the relay
+//!   forwards ciphertext it cannot read. Fallback order is
+//!   direct, then hole-punch, then relay.
 //! - **Identity = public key.** `PeerId` is the iroh endpoint id hex.
 //!   Safety numbers come from `aether-crypto`.
 
@@ -34,28 +41,43 @@ pub mod fragment;
 pub mod identity;
 pub mod node;
 pub mod protocol;
+pub mod relay;
+pub mod relay_router;
+pub mod rendezvous;
 pub mod search;
 pub mod stun;
 
 pub use dht::{
-    endpoint_data_for, DhtDiagnostics, DhtDiscovery, DhtLookup, DhtStatus,
-    DEFAULT_DHT_LOOKUP_TIMEOUT, DHT_BOOTSTRAP_NODES, DHT_RECORD_TTL_SECS,
+    DEFAULT_DHT_LOOKUP_TIMEOUT, DHT_BOOTSTRAP_NODES, DHT_RECORD_TTL_SECS, DhtDiagnostics,
+    DhtDiscovery, DhtLookup, DhtStatus, endpoint_data_for,
 };
 pub use discovery::{
-    advertise_port, Discovery, KnownPeerCache, MdnsDiscovery, MdnsEvent, MdnsStatus, PeerInfo,
-    MDNS_SERVICE_TYPE,
+    Discovery, KnownPeerCache, MDNS_SERVICE_TYPE, MdnsDiscovery, MdnsEvent, MdnsStatus, PeerInfo,
+    advertise_port,
 };
 pub use identity::{
-    fingerprint_of, safety_number_for, safety_number_for_invite, safety_number_from_fingerprints,
-    safety_number_from_public_identity, PeerId,
+    PeerId, fingerprint_of, safety_number_for, safety_number_for_invite,
+    safety_number_from_fingerprints, safety_number_from_public_identity,
 };
 pub use iroh::{EndpointAddr, EndpointId};
 pub use node::{Node, NodeMode};
-pub use protocol::{AetherProtocol, HandshakeFrame, IncomingFrame, ALPN, HANDSHAKE_FRAME_MAGIC};
+pub use protocol::{ALPN, AetherProtocol, HANDSHAKE_FRAME_MAGIC, HandshakeFrame, IncomingFrame};
+pub use relay::{
+    FallbackPlanner, MAX_RELAY_DATAGRAM_BYTES, MAX_RELAY_PLAINTEXT_BYTES, NatKind,
+    RELAY_PROTOCOL_VERSION, RelayAction, RelayAudience, RelayCandidate, RelayCapability,
+    RelayCloseReason, RelayConsent, RelayControl, RelayDropReason, RelayError, RelayFeatures,
+    RelayForward, RelayFrame, RelayPayloadKind, RelayPeerSession, RelayPolicy, RelayRejectReason,
+    RelayRole, RelayService, RelaySessionId, RelaySessionKeys, RelayStats, RouteAttempt, RouteKind,
+    RoutePlanInput, SealedDatagram, capability_from_user_data, combine_user_data,
+    rank_relay_candidates, split_user_data,
+};
+pub use rendezvous::{
+    DhtRecord, MAX_RECORD_SALT_BYTES, MAX_RECORD_VALUE_BYTES, MAX_RENDEZVOUS_PEERS, RecordLookup,
+    RecordReceipt, RendezvousDht, RendezvousLookup, filter_candidates,
+};
 pub use search::{
-    parse_endpoint_id, search_by_endpoint_id, search_by_endpoint_id_text,
-    search_by_endpoint_id_with_timeout, search_with_resolver, EndpointIdResolver,
-    EndpointSearchResult,
+    EndpointIdResolver, EndpointSearchResult, parse_endpoint_id, search_by_endpoint_id,
+    search_by_endpoint_id_text, search_by_endpoint_id_with_timeout, search_with_resolver,
 };
 
 /// Errors returned by this crate.

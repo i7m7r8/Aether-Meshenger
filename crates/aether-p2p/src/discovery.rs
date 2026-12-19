@@ -769,7 +769,7 @@ fn peer_info_from_resolved(resolved: &mdns_sd::ResolvedService) -> Option<PeerIn
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::time::{timeout, Duration};
+    use tokio::time::{Duration, timeout};
 
     #[test]
     fn cache_round_trip() {
@@ -1128,7 +1128,9 @@ mod tests {
                 return;
             }
             Err(_) => {
-                eprintln!("skipping mDNS test: service not discovered within 10s (multicast may be blocked)");
+                eprintln!(
+                    "skipping mDNS test: service not discovered within 10s (multicast may be blocked)"
+                );
                 return;
             }
         };
@@ -1162,30 +1164,38 @@ mod tests {
             daemon_shutdown: false,
         };
         assert!(base.usable_for_lan());
-        assert!(!MdnsStatus {
-            joined_lan_ipv4_interfaces: Vec::new(),
-            ..base.clone()
-        }
-        .usable_for_lan());
-        assert!(!MdnsStatus {
-            ipv4_bound: false,
-            ipv4_bind_error: Some("socket bind to 0.0.0.0:5353 failed".to_string()),
-            ..base.clone()
-        }
-        .usable_for_lan());
-        assert!(!MdnsStatus {
-            daemon_shutdown: true,
-            ..base.clone()
-        }
-        .usable_for_lan());
+        assert!(
+            !MdnsStatus {
+                joined_lan_ipv4_interfaces: Vec::new(),
+                ..base.clone()
+            }
+            .usable_for_lan()
+        );
+        assert!(
+            !MdnsStatus {
+                ipv4_bound: false,
+                ipv4_bind_error: Some("socket bind to 0.0.0.0:5353 failed".to_string()),
+                ..base.clone()
+            }
+            .usable_for_lan()
+        );
+        assert!(
+            !MdnsStatus {
+                daemon_shutdown: true,
+                ..base.clone()
+            }
+            .usable_for_lan()
+        );
         // IPv6 alone never makes LAN discovery usable: peer
         // addresses are IPv4.
-        assert!(!MdnsStatus {
-            ipv4_bound: false,
-            ipv6_bound: true,
-            ..base.clone()
-        }
-        .usable_for_lan());
+        assert!(
+            !MdnsStatus {
+                ipv4_bound: false,
+                ipv6_bound: true,
+                ..base.clone()
+            }
+            .usable_for_lan()
+        );
     }
 
     #[test]

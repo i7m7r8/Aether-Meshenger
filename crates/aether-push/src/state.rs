@@ -1,13 +1,11 @@
-//! Our own push state, persisted in the data directory.
+//! Our own push state.
 //!
-//! `push-state.json` sits next to `app-settings.json` and follows
-//! the same pattern (plain JSON in the app-private data dir — the
-//! values here are a registration token and a capability URL, not
-//! message keys: the token only identifies the registration to
-//! the distributor, and the endpoint URL only ever triggers a
-//! wake, never a message read; both are already shared with
-//! contacts by design). The encrypted store is for message keys
-//! and contacts, not for this.
+//! The app persists it in the encrypted store (audit C5: the
+//! registration token and capability URL do not sit in a
+//! plaintext side file). [`load_push_state`] /
+//! [`save_push_state`] remain only to read (and, in tests,
+//! write) the legacy `push-state.json` so first load can
+//! migrate it into the store and delete it.
 
 use std::path::{Path, PathBuf};
 

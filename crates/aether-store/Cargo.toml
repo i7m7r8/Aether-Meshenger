@@ -11,12 +11,19 @@ aether-crypto = { path = "../aether-crypto" }
 thiserror = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-redb = "2"
+redb = "5.0.1"
 argon2 = "0.6"
 rand = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"
+# Test-only: generates a redb file-format-v2 database (as written by
+# redb 2.6, the version this crate used before the 5.0.1 migration)
+# so the on-disk compatibility test can prove that a v2 file is
+# rejected cleanly and that the same file, after the one-time
+# `Database::upgrade()` to format v3, opens and reads back through
+# `Store`. Never linked into the shipped app.
+redb-legacy = { package = "redb", version = "2.6.4" }
 
 [lints]
 workspace = true

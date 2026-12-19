@@ -241,3 +241,25 @@ arm64, but don't promise a number).
    phone offers and completes the update.
 7. Later, deliberately: private release key (option 2) + updater
    client in Rust + targetSdk bump, each its own tested change.
+
+## 8. Delta client glue landed (slice 10, 2026-12-19)
+
+- Client core `aether_push::update` (already present): GitHub latest-release
+  check, manifest validation (appId/tag/ABI/URL pinning, no downgrade),
+  AEDLT001 apply with full-download fallback, fail-closed size+SHA-256+
+  signing-cert-set verification, atomic `.part` write. Rate limit = stop.
+- App glue `crates/aether-app/src/update.rs` (this slice): `UpdateService`
+  with 6h auto-check throttle + manual force, UI state machine
+  (Idle/Checking/UpToDate/Available/ReadyToInstall/Failed), download into
+  `data_dir/updates/` (file-provider root), `install_verified_apk`
+  ACTION_VIEW hand-off with APK MIME type. `REQUEST_INSTALL_PACKAGES`
+  added to manifest + Cargo metadata (kept in sync).
+- Remaining gaps, honestly: settings UI does not yet render
+  `UpdateService` state or trigger check/download/install (needs the
+  InstalledApp facts from PackageManager: versionCode, sourceDir APK
+  bytes+hash, cert fingerprints, ABI); local `.github/workflows/rust-ci.yml`
+  copy still has the misplaced `with: fetch-depth` blocks the browser
+  fix corrected on the branch — do not snapshot-push the local workflow;
+  cert SHA-256 pin in CI still a placeholder comment; `docs/releases/`
+  absent (release job falls back to generated notes); arm64-only update
+  asset (armeabi-v7a/x86_64 users get no offer, by design).

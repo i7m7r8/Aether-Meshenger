@@ -134,7 +134,15 @@ pub fn rank_addrs(
             _ => true,
         })
         .collect();
-    kept.sort_by_key(|(freshness, a)| (scope(a), a.port() != CANONICAL_PORT, *freshness));
+    // Same-/24 private = same WiFi: fastest, no NAT hairpin, dial
+    // it before any global address. Foreign private (Invite/Lan
+    // source only) keeps its low scope rank.
+    let rank = |a: &SocketAddr| -> u8 {
+        let same_lan = matches!(a.ip(), IpAddr::V4(v4) if v4.is_private()
+            && local_ipv4.iter().any(|l| l.octets()[..3] == v4.octets()[..3]));
+        if same_lan { 0 } else { scope(a) as u8 + 1 }
+    };
+    kept.sort_by_key(|(freshness, a)| (rank(a), a.port() != CANONICAL_PORT, *freshness));
     kept.truncate(cap);
     kept.into_iter().map(|(_, a)| a).collect()
 }
@@ -258,7 +266,7 @@ mod tests {
                 sa("169.254.1.2:42420"),
                 sa("10.9.9.9:42420"),       // foreign LAN
                 sa("192.168.0.111:42420"),  // same /24: keep
-                sa("188.89.110.121:42420"), // global: keep, first
+                sa("188.89.110.121:42420"), // global: keep, after LAN
                 sa("188.89.110.121:42420"), // dup
                 sa("192.168.0.111:0"),      // port 0: drop
             ],
@@ -266,9 +274,10 @@ mod tests {
             &local,
             MAX_DIAL_ADDRS,
         );
+        // Same-WiFi LAN first (no hairpin), global second.
         assert_eq!(
             ranked,
-            vec![sa("188.89.110.121:42420"), sa("192.168.0.111:42420")]
+            vec![sa("192.168.0.111:42420"), sa("188.89.110.121:42420")]
         );
     }
 

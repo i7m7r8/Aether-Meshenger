@@ -26,9 +26,9 @@ use std::str::FromStr as _;
 use std::time::Duration;
 
 use aether_push::PushEndpoint;
-use iroh::{endpoint_info::EndpointInfo, EndpointAddr, EndpointId};
+use iroh::{EndpointAddr, EndpointId, endpoint_info::EndpointInfo};
 
-use crate::dht::{DhtDiscovery, DEFAULT_DHT_LOOKUP_TIMEOUT};
+use crate::dht::{DEFAULT_DHT_LOOKUP_TIMEOUT, DhtDiscovery};
 
 /// What a global search found: the peer's verified dialable
 /// address, plus their push endpoint when they published one in

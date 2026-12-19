@@ -25,8 +25,8 @@
 //! the `discovery` module; the version is unchanged (v2 already
 //! carries the fingerprint), so no format bump was needed.
 
-use aether_crypto::hash::safety_number;
 use aether_crypto::PublicIdentity;
+use aether_crypto::hash::safety_number;
 use iroh::EndpointId;
 
 /// A peer, identified by its endpoint id.

@@ -62,22 +62,23 @@ mod unifiedpush;
 pub mod update;
 
 pub use endpoint::{
-    PushEndpoint, MAX_PUSH_USER_DATA_BYTES, PUSH_USER_DATA_PREFIX, UP_ENDPOINT_MAX_BYTES,
+    MAX_PUSH_USER_DATA_BYTES, PUSH_USER_DATA_PREFIX, PushEndpoint, UP_ENDPOINT_MAX_BYTES,
 };
 pub use fcm::{
-    AccessToken, FcmSender, FcmServiceAccount, FcmToken, FCM_GAP, FCM_V1_BASE_URL,
+    AccessToken, FCM_GAP, FCM_V1_BASE_URL, FcmSender, FcmServiceAccount, FcmToken,
     GOOGLE_OAUTH2_TOKEN_URL,
 };
 pub use notifier::{CommandNotifier, LocalNotifier, NoopNotifier};
 pub use ringtone::{NoopRingtone, RingtoneController, RingtonePlayer};
 pub use sender::{
-    decide_notification, should_notify, NotificationContext, NotificationDecision, PushManager,
-    WakeOutcome, WAKE_PING_MIN_INTERVAL, WAKE_PING_RETRY_INTERVAL,
+    NotificationContext, NotificationDecision, PushManager, PushStatePersister,
+    WAKE_PING_MIN_INTERVAL, WAKE_PING_RETRY_INTERVAL, WakeOutcome, decide_notification,
+    should_notify,
 };
-pub use state::{load_push_state, save_push_state, PushState, PUSH_STATE_FILE_NAME};
+pub use state::{PUSH_STATE_FILE_NAME, PushState, load_push_state, save_push_state};
 pub use unifiedpush::{
-    RegistrationFailureReason, UnifiedPushSender, WakePing, PUSH_MESSAGE_MAX_BYTES,
-    WAKE_PING_TTL_SECS, WAKE_PING_URGENCY,
+    PUSH_MESSAGE_MAX_BYTES, RegistrationFailureReason, UnifiedPushSender, WAKE_PING_TTL_SECS,
+    WAKE_PING_URGENCY, WakePing,
 };
 pub use unifiedpush::{
     UP_ACTION_MESSAGE, UP_ACTION_MESSAGE_ACK, UP_ACTION_NEW_ENDPOINT,
@@ -86,9 +87,9 @@ pub use unifiedpush::{
     UP_REGISTRATION_DESCRIPTION,
 };
 pub use update::{
-    apk_cert_sha256_fingerprints, apply_delta, sha256_hex, verify_apk, DeltaAsset, InstalledApp,
-    UpdateAsset, UpdateClient, UpdateError, UpdateManifest, UpdateOffer, DELTA_MAGIC,
-    GITHUB_API_BASE, MAX_APK_BYTES, MAX_MANIFEST_BYTES, UPDATE_MANIFEST_NAME,
+    DELTA_MAGIC, DeltaAsset, GITHUB_API_BASE, InstalledApp, MAX_APK_BYTES, MAX_MANIFEST_BYTES,
+    UPDATE_MANIFEST_NAME, UpdateAsset, UpdateClient, UpdateError, UpdateManifest, UpdateOffer,
+    apk_cert_sha256_fingerprints, apply_delta, sha256_hex, verify_apk,
 };
 
 /// Errors from the push layer.

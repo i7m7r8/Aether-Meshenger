@@ -31,7 +31,7 @@
 //! record carries the best available one (`UnifiedPush` first: it
 //! needs no credential on the sender side).
 
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 
 use crate::PushError;
 

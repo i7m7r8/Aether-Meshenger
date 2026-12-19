@@ -1,0 +1,69 @@
+# Latest-everything audit — late Dec 2026 (2026-12-19)
+
+Owner rule: most latest Rust/deps/libs, no backdated piece, no 2021 format.
+Sources: crates.io max_stable_version per direct dep (queried 2026-12-19),
+local rustc 1.100.1, web check for Rust/Android/Actions latest.
+
+## Applied in tree (manifests only, no solo push)
+- Edition 2021 -> 2024, resolver 2 -> 3, rust-version 1.80 -> 1.100,
+  rustfmt edition 2024, new rust-toolchain.toml pinning 1.100.1
+  (+rustfmt/clippy, aarch64+armv7 android targets).
+- targetSdk 34 -> 37 (Cargo.toml metadata + AndroidManifest).
+  WARNING: API 37 LAN/mDNS needs ACCESS_LOCAL_NETWORK runtime
+  permission audit before release; behaviour-change test owed.
+- Requirement bumps to latest stable lines:
+  rand 0.8->0.10, sha2 0.10->0.11, hkdf 0.12->0.13,
+  chacha20poly1305 0.10->0.11, x25519-dalek 2->3, ed25519-dalek 2->3,
+  blake3 1.5->1.8, zeroize 1.7->1.9, subtle 2.5->2.6,
+  tokio 1->1.54, uuid 1.8->1.29, iroh/iroh-dns 1.5->1.7,
+  mdns-sd 0.22->0.23, if-addrs 0.15->0.16, webrtc/rtc 0.21->0.21.4,
+  xcap 0.9->0.10, rqrr 0.10->0.11, base64 0.22->0.23,
+  android-native-keyring-store 1->2, slint/slint-build/testing 1.19->1.19.1.
+- Cargo.lock NOT regenerated here (parallel slices thrash target/lock);
+  coordinator must run `cargo update` then fmt/clippy/test/android-check.
+  Patch-level lock updates then available: android-activity 0.6.2,
+  blake3 1.8.9, jni 0.22.5, ml-kem 0.3.8, serde 1.0.230,
+  serde_json 1.0.157, tokio 1.54.2, tracing 0.1.45,
+  tracing-subscriber 0.3.24, sha2 0.11.3, rand 0.10.5, xcap 0.10.2,
+  mdns-sd 0.23.1.
+
+## Already latest (locked == crates.io max stable)
+anyhow 1.0.105, arboard 3.7.0, argon2 0.6.0, async-trait 0.1.92,
+bytes 1.12.2, cpal 0.18.2, dirs 7.0.0, flate2 1.1.11, futures 0.3.34,
+image 0.25.10, keyring 4.2.0, keyring-core 1.1.0, mainline 8.0.1,
+ml-dsa 0.1.3, n0-future 0.3.2, nokhwa 0.10.11, opus 0.4.0,
+pkarr 9.0.0, png 0.18.1, qrcode 0.15.0, reqwest 0.13.5,
+robius-file-picker 0.3.1, rsa 0.10.0, slint 1.19.1, tempfile 3.27.0,
+thiserror 2.0.21, url 2.5.9, uuid 1.29.3, vp8-encoder/decoder 0.1.3,
+zeroize 1.9.2. Slint 1.19.1 IS latest (2026-11-24).
+Old-looking but latest upstream: ndk 0.9.0 / ndk-sys 0.6.0 (2024),
+subtle 2.6.1 (2024) — no newer release exists; not backdated pins.
+
+## NOT upgraded — needs dedicated migration slice
+- redb 2.6.4 -> 5.0.1 (latest): three majors. Store format/API risk;
+  must audit on-disk compatibility + migration test before bump.
+  This is the single biggest backdated piece remaining.
+- rand 0.10 / dalek 3 / chacha 0.11 / hkdf 0.13 / sha2 0.11 /
+  iroh 1.7 / xcap 0.10 / rqrr 0.11 / keyring-store 2: reqs bumped,
+  compile fixes may be needed (rand API, dalek rand_core, iroh API).
+
+## Workflow report only (not edited, per instructions)
+.github/workflows/rust-ci.yml + docs/rust-ci-workflow.yml:
+- actions/checkout v5 -> v7 (v7.0.1)
+- actions/upload-artifact v6 -> v7 (v7.0.2)
+- actions/download-artifact v6 -> v8 (v8.0.2, digest mismatch = fail)
+- Swatinem/rust-cache v2: current major, keep. dtolnay/rust-toolchain@stable:
+  pin 1.100.1 to match rust-toolchain.toml. ubuntu-latest: keep.
+- NDK_VERSION 27.2.12479018 -> 30.0.16248370 (r30 LTS latest stable;
+  r31 is beta). NOTE libc++ __hash_memory shim + staged libc++_shared
+  must be re-verified against r30; clang wrappers currently
+  aarch64-linux-android33-clang while minSdk=26 — align deliberately.
+- BUILD_TOOLS 35.0.0 -> 37.0.0; platforms;android-34 ->
+  platforms;android-37.0 (API 37 packages carry minor version);
+  ANDROID_JAR/ANDROID_PLATFORM paths follow.
+- cargo install cargo-ndk cargo-apk2 unpinned: pin
+  cargo-ndk 4.1.2 + cargo-apk2 1.6.0 (crates.io latest) or accept
+  floating-latest deliberately.
+- Two misplaced `with: fetch-depth` blocks still in local copy
+  (android-apk + release jobs) — branch copy already fixed via browser;
+  sync local docs/rust-ci-workflow.yml when workflow is next touched.

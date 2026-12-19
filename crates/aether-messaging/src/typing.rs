@@ -21,9 +21,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::Result;
 use crate::envelope::CustomFrame;
 use crate::types::TypingIndicator;
-use crate::Result;
 
 /// `CustomFrame.kind` for typing-action frames.
 pub const TYPING_ACTION_KIND: &str = "typing_action";

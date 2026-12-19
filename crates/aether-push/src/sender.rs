@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 use crate::notifier::LocalNotifier;
 use crate::ringtone::{RingtoneController, RingtonePlayer};
-use crate::state::{load_push_state, save_push_state, PushState};
+use crate::state::{PushState, load_push_state, save_push_state};
 use crate::unifiedpush::{UnifiedPushSender, WakePing};
 use crate::{PushEndpoint, PushError};
 
@@ -124,19 +124,28 @@ pub enum WakeOutcome {
     Failed(String),
 }
 
+/// How a [`PushManager`] persists its [`PushState`] after every
+/// mutation. The app supplies a persister backed by the
+/// encrypted store (audit C5: the registration token and
+/// capability URL must not sit in a plaintext side file);
+/// [`PushManager::new`] keeps the legacy `push-state.json`
+/// file persister for tests and migration.
+pub type PushStatePersister = Arc<dyn Fn(&PushState) -> Result<(), PushError> + Send + Sync>;
+
 /// The push manager: our registration, peers' endpoints, the
 /// local notifier, the ringtone controller, and the throttled
 /// wake sender. Everything is internally synchronised; the app
 /// holds it behind an `Arc` and calls it from the node task, the
 /// UI thread, and the push-event forwarder alike.
 ///
-/// The manager never touches the store or the node: the app feeds
-/// it peer endpoints (`set_peer_endpoint`) and our endpoint id
-/// (`wake_peer` takes the local id as an argument), and reads our
-/// registration out of it (`our_endpoint`) to publish in invites
-/// and the DHT record.
+/// The manager never touches the store or the node directly:
+/// the app feeds it peer endpoints (`set_peer_endpoint`), our
+/// endpoint id (`wake_peer` takes the local id as an
+/// argument), and a [`PushStatePersister`] for the encrypted
+/// store, and reads our registration out of it
+/// (`our_endpoint`) to publish in invites and the DHT record.
 pub struct PushManager {
-    data_dir: std::path::PathBuf,
+    persist: PushStatePersister,
     state: Mutex<PushState>,
     peers: Mutex<HashMap<String, PushEndpoint>>,
     /// Last wake attempt per peer: (when, succeeded). The
@@ -159,6 +168,25 @@ impl PushManager {
         ringtone_player: Arc<dyn RingtonePlayer>,
     ) -> Self {
         let state = load_push_state(data_dir).unwrap_or_default();
+        let data_dir = data_dir.to_path_buf();
+        Self::new_with_state(
+            state,
+            Arc::new(move |state| save_push_state(&data_dir, state)),
+            notifier,
+            ringtone_player,
+        )
+    }
+
+    /// Build a manager from an already-loaded `state`, persisting
+    /// every mutation through `persist` (the app's encrypted
+    /// store — no plaintext `push-state.json` is written).
+    #[must_use]
+    pub fn new_with_state(
+        state: PushState,
+        persist: PushStatePersister,
+        notifier: Arc<dyn LocalNotifier>,
+        ringtone_player: Arc<dyn RingtonePlayer>,
+    ) -> Self {
         // The wake-ping client gets a hard 10 s timeout: a hung
         // distributor must never stall the queue-flush loop (or
         // the FCM sender) indefinitely. A request that times out
@@ -169,7 +197,7 @@ impl PushManager {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
-            data_dir: data_dir.to_path_buf(),
+            persist,
             state: Mutex::new(state),
             peers: Mutex::new(HashMap::new()),
             last_ping: Mutex::new(HashMap::new()),
@@ -255,7 +283,7 @@ impl PushManager {
         guard.set_unifiedpush(token, distributor, endpoint_url(&endpoint));
         let state = guard.clone();
         drop(guard);
-        save_push_state(&self.data_dir, &state)?;
+        (self.persist)(&state)?;
         Ok(endpoint)
     }
 
@@ -279,7 +307,7 @@ impl PushManager {
         guard.set_unifiedpush_pending(token, distributor);
         let state = guard.clone();
         drop(guard);
-        save_push_state(&self.data_dir, &state)?;
+        (self.persist)(&state)?;
         Ok(())
     }
 
@@ -318,7 +346,7 @@ impl PushManager {
         guard.clear_unifiedpush_token();
         let state = guard.clone();
         drop(guard);
-        save_push_state(&self.data_dir, &state)?;
+        (self.persist)(&state)?;
         Ok(())
     }
 
@@ -336,7 +364,7 @@ impl PushManager {
         guard.clear_unifiedpush();
         let state = guard.clone();
         drop(guard);
-        save_push_state(&self.data_dir, &state)?;
+        (self.persist)(&state)?;
         Ok(())
     }
 

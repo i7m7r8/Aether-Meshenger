@@ -5,7 +5,11 @@
 //! wraps `redb::TransactionError`, which is inherently ~160 bytes,
 //! and boxing it would churn every store API for no benefit.
 //!
-//! Storage is a `redb` database on the local device. Values are
+//! Storage is a `redb` 5 database (file format v3) on the local
+//! device. A format-v2 file written by redb 2.6 is rejected with
+//! an explicit migration error; the one-time
+//! `Database::upgrade()` under redb 2.6 converts it in place.
+//! Values are
 //! ChaCha20-Poly1305 encrypted with a 32-byte database key *before*
 //! they are written to redb, so the file on disk is not plaintext.
 //! Keys (ids) are not secret and are stored in clear.
@@ -22,12 +26,18 @@
 
 pub mod emoji_sets;
 pub mod records;
+pub mod smart_search;
 pub mod store;
 
 pub use records::{
     ContactRecord, ConversationRecord, GroupRecord, MediaRecord, MessageRecord,
     PendingGroupDeliveryRecord, PendingReactionRecord, PollRecord, PollVoteRecord, ReactionRecord,
     SettingsRecord,
+};
+pub use smart_search::{
+    OwnedScoredMessage, ParsedQuery, ScoreBreakdown, ScoredDocument, ScoredMessage, SearchDocument,
+    SmartSearchOptions, Snippet, make_snippet, parse_query, rank_documents, rank_messages,
+    search_tokens,
 };
 pub use store::Store;
 

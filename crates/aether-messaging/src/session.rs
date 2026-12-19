@@ -36,8 +36,8 @@ use aether_crypto::{
     HybridKemKeypair, HybridKemPublicKey, HybridSigningKeypair, HybridVerifyingKey, Identity,
 };
 use aether_p2p::{EndpointAddr, HandshakeFrame, IncomingFrame, Node};
-use aether_store::records::{ConversationRecord, MessageRecord, PollRecord, ReactionRecord};
 use aether_store::Store;
+use aether_store::records::{ConversationRecord, MessageRecord, PollRecord, ReactionRecord};
 use uuid::Uuid;
 
 use crate::delete::DeleteOutcome;
@@ -52,7 +52,7 @@ use crate::queue::OfflineQueue;
 use crate::types::{
     Conversation, ConversationKind, DeliveryStatus, Message, MessageKind, Receipt, TypingIndicator,
 };
-use crate::{now_millis, Result};
+use crate::{Result, now_millis};
 
 /// AAD bound into every ratchet-encrypted 1:1 message envelope.
 const RATCHET_MESSAGE_AAD: &[u8] = b"aether ratchet message v1";
@@ -2143,14 +2143,16 @@ mod tests {
             .unwrap();
         // The responder verifies message 1 against the wrong signing
         // key: the handshake must not complete.
-        assert!(session_b
-            .accept_session(
-                "alice",
-                &identity_a.kem_public(),
-                &third.signing_public(),
-                &frame1
-            )
-            .is_err());
+        assert!(
+            session_b
+                .accept_session(
+                    "alice",
+                    &identity_a.kem_public(),
+                    &third.signing_public(),
+                    &frame1
+                )
+                .is_err()
+        );
         assert!(!session_b.has_session("alice"));
         // A respond frame offered to accept_session is rejected.
         let frame2 = session_b
@@ -2161,20 +2163,24 @@ mod tests {
                 &frame1,
             )
             .unwrap();
-        assert!(session_b
-            .accept_session(
-                "alice",
-                &identity_a.kem_public(),
-                &identity_a.signing_public(),
-                &frame2
-            )
-            .is_err());
+        assert!(
+            session_b
+                .accept_session(
+                    "alice",
+                    &identity_a.kem_public(),
+                    &identity_a.signing_public(),
+                    &frame2
+                )
+                .is_err()
+        );
         // Completing with the wrong responder signing key is rejected,
         // and the pending handshake is consumed, so a retry needs a
         // fresh establish.
-        assert!(session_a
-            .complete_session("bob", &third.signing_public(), &frame2)
-            .is_err());
+        assert!(
+            session_a
+                .complete_session("bob", &third.signing_public(), &frame2)
+                .is_err()
+        );
         assert!(!session_a.has_session("bob"));
         cleanup(&path_a);
         cleanup(&path_b);
@@ -2224,14 +2230,16 @@ mod tests {
             peer: bob_endpoint,
             payload: reply.to_bytes(),
         };
-        assert!(session_a
-            .handle_handshake_frame(
-                incoming2,
-                &identity_b.kem_public(),
-                &identity_b.signing_public(),
-            )
-            .unwrap()
-            .is_none());
+        assert!(
+            session_a
+                .handle_handshake_frame(
+                    incoming2,
+                    &identity_b.kem_public(),
+                    &identity_b.signing_public(),
+                )
+                .unwrap()
+                .is_none()
+        );
         assert!(session_a.has_session(&bob_id));
         cleanup(&path_a);
         cleanup(&path_b);
@@ -2244,10 +2252,12 @@ mod tests {
         let (session_a, identity_a, session_b, identity_b) = two_sessions(&store_a, &store_b);
         handshake_pair(&session_a, &identity_a, &session_b, &identity_b);
         let group = session_a.create_group("Team", vec!["bob".into()]).unwrap();
-        assert!(session_a
-            .group_members(group.id)
-            .unwrap()
-            .contains(&"bob".to_string()));
+        assert!(
+            session_a
+                .group_members(group.id)
+                .unwrap()
+                .contains(&"bob".to_string())
+        );
         // Distribute the key to Bob over his ratchet; Bob can then
         // decrypt group messages sent by Alice.
         let (epoch, key_bytes) = session_a.distribute_group_key(group.id, "bob").unwrap();
@@ -2271,9 +2281,11 @@ mod tests {
             .encrypt_group_message(group.id, b"after removal")
             .unwrap();
         assert_eq!(epoch2, new_epoch);
-        assert!(session_b
-            .decrypt_group_message(group.id, epoch2, &ciphertext2)
-            .is_err());
+        assert!(
+            session_b
+                .decrypt_group_message(group.id, epoch2, &ciphertext2)
+                .is_err()
+        );
         cleanup(&path_a);
         cleanup(&path_b);
     }
@@ -2355,9 +2367,11 @@ mod tests {
             .unwrap();
         assert_eq!(session.list_reactions_for(message_id).unwrap().len(), 0);
         // Unknown messages are rejected, never stored.
-        assert!(session
-            .apply_remote_reaction("remote-peer", Uuid::now_v7(), "👍", true)
-            .is_err());
+        assert!(
+            session
+                .apply_remote_reaction("remote-peer", Uuid::now_v7(), "👍", true)
+                .is_err()
+        );
         cleanup(&path);
     }
 
@@ -2511,14 +2525,16 @@ mod tests {
             peer: node_b.id(),
             payload: frame2.to_bytes(),
         };
-        assert!(session_a
-            .handle_handshake_frame(
-                incoming2,
-                &identity_b.kem_public(),
-                &identity_b.signing_public(),
-            )
-            .unwrap()
-            .is_none());
+        assert!(
+            session_a
+                .handle_handshake_frame(
+                    incoming2,
+                    &identity_b.kem_public(),
+                    &identity_b.signing_public(),
+                )
+                .unwrap()
+                .is_none()
+        );
         assert!(session_a.has_session(&b_id));
         assert!(session_b.has_session(&a_id));
         let conv = session_a
@@ -2853,7 +2869,7 @@ mod tests {
 
     #[test]
     fn delete_frame_flows_over_handle_frame() {
-        use crate::delete::{DeleteOutcome, DELETED_KIND};
+        use crate::delete::{DELETED_KIND, DeleteOutcome};
         let (store_a, path_a) = temp_store("delete-flow-a");
         let (store_b, path_b) = temp_store("delete-flow-b");
         let (session_a, _id_a, session_b, _id_b, alice_endpoint, bob_endpoint) =
@@ -3186,10 +3202,11 @@ mod tests {
             option_indexes: vec![0],
             voted_millis: 2,
         };
-        assert!(pair
-            .session_b
-            .prepare_poll_vote(pair.poll_id, &[0])
-            .is_err());
+        assert!(
+            pair.session_b
+                .prepare_poll_vote(pair.poll_id, &[0])
+                .is_err()
+        );
         let envelope = Envelope::for_poll_vote(pair.bob_id.clone(), pair.conv, vote_frame);
         let bytes = pair
             .session_b

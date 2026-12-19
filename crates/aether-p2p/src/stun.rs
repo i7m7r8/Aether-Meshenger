@@ -131,6 +131,30 @@ fn parse_address_attr(value: &[u8], xor: bool, txid: &[u8; 12]) -> Option<Socket
     }
 }
 
+/// NAT mapping behaviour inferred from STUN answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NatMapping {
+    /// Same reflexive port seen by two servers: hole-punching
+    /// with the published reflexive address can work.
+    Cone,
+    /// Different reflexive port per destination (symmetric NAT,
+    /// common on CGNAT): the published port will not match the
+    /// mapping a peer dials; direct dial likely needs peer-relay
+    /// or same-LAN. Reported honestly, never hidden.
+    Symmetric,
+    /// Only one server answered; cannot classify.
+    Unknown,
+}
+
+/// Reflexive address plus NAT classification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reflexive {
+    /// Server-observed `ip:port` of the canonical socket.
+    pub addr: SocketAddr,
+    /// Mapping behaviour across destinations.
+    pub nat: NatMapping,
+}
+
 /// Probe STUN servers from a socket bound to `local_port`
 /// (the canonical port in production) and return the reflexive
 /// address. Servers are resolved and probed in parallel; the
@@ -142,6 +166,21 @@ pub async fn discover_reflexive(
     local_port: u16,
     timeout: Duration,
 ) -> Option<SocketAddr> {
+    discover_reflexive_classified(servers, local_port, timeout)
+        .await
+        .map(|r| r.addr)
+}
+
+/// [`discover_reflexive`] plus NAT classification: answers from
+/// two distinct servers are compared — same reflexive port means
+/// cone NAT, different port means symmetric (CGNAT) and the
+/// published port likely will not hole-punch. Waits at most a
+/// short grace period after the first answer for the second.
+pub async fn discover_reflexive_classified(
+    servers: &[&str],
+    local_port: u16,
+    timeout: Duration,
+) -> Option<Reflexive> {
     let socket = tokio::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, local_port))
         .await
         .ok()?;
@@ -168,32 +207,64 @@ pub async fn discover_reflexive(
     if !sent {
         return None;
     }
-    let deadline = tokio::time::Instant::now() + timeout;
+    let mut deadline = tokio::time::Instant::now() + timeout;
     let mut buf = [0u8; 512];
+    let mut first: Option<(SocketAddr, SocketAddr)> = None; // (reflexive, server)
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            return None;
+            break;
         }
         match tokio::time::timeout(remaining, socket.recv_from(&mut buf)).await {
-            Ok(Ok((n, _from))) => {
+            Ok(Ok((n, from))) => {
                 if let Some(addr) = parse_binding_response(&buf[..n], &txid) {
                     // A reflexive loopback/unspecified answer is a
                     // broken or spoofed server, not a dialable addr.
-                    if !addr.ip().is_loopback() && !addr.ip().is_unspecified() && addr.port() != 0 {
-                        return Some(addr);
+                    if addr.ip().is_loopback() || addr.ip().is_unspecified() || addr.port() == 0 {
+                        continue;
+                    }
+                    match first {
+                        None => {
+                            first = Some((addr, from));
+                            // Short grace for a second server's
+                            // answer to classify the NAT; never
+                            // hold bind hostage for it.
+                            deadline = deadline
+                                .min(tokio::time::Instant::now() + Duration::from_millis(300));
+                        }
+                        Some((first_addr, first_from)) if from.ip() != first_from.ip() => {
+                            let nat = if addr.port() == first_addr.port() {
+                                NatMapping::Cone
+                            } else {
+                                NatMapping::Symmetric
+                            };
+                            return Some(Reflexive {
+                                addr: first_addr,
+                                nat,
+                            });
+                        }
+                        Some(_) => {}
                     }
                 }
             }
-            _ => return None,
+            _ => break,
         }
     }
+    first.map(|(addr, _)| Reflexive {
+        addr,
+        nat: NatMapping::Unknown,
+    })
 }
 
 /// Probe with the default servers from the canonical port.
 /// See [`discover_reflexive`].
 pub async fn discover_reflexive_canonical(timeout: Duration) -> Option<SocketAddr> {
     discover_reflexive(&DEFAULT_STUN_SERVERS, CANONICAL_PORT, timeout).await
+}
+
+/// [`discover_reflexive_canonical`] with NAT classification.
+pub async fn discover_reflexive_canonical_classified(timeout: Duration) -> Option<Reflexive> {
+    discover_reflexive_classified(&DEFAULT_STUN_SERVERS, CANONICAL_PORT, timeout).await
 }
 
 #[cfg(test)]

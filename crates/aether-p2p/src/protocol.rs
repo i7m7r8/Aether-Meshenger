@@ -24,15 +24,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use iroh::{
+    EndpointId, TransportAddr,
     endpoint::Connection,
     protocol::{AcceptError, ProtocolHandler},
-    EndpointId, TransportAddr,
 };
 use tokio::sync::mpsc;
 use tracing::warn;
 
 use crate::fragment::{Fragment, ReassemblyPool};
-use crate::{P2pError, Result, MAX_FRAME_BYTES};
+use crate::{MAX_FRAME_BYTES, P2pError, Result};
 
 /// Max concurrent bidirectional streams accepted per connection.
 pub const MAX_STREAMS_PER_CONNECTION: usize = 32;

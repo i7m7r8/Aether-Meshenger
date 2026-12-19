@@ -1,0 +1,3442 @@
+//! Peer relay for hard CGNAT: a consenting peer forwards sealed
+//! datagrams between two peers that cannot reach each other
+//! directly or by hole-punching. No server: the relay is
+//! an ordinary aether peer that opted in.
+//!
+//! # Why this exists
+//!
+//! Direct dial + STUN hole-punching (see `crate::stun`) fails when
+//! both sides sit behind symmetric NAT / hard CGNAT with
+//! address-and-port-dependent mapping: the reflexive address one
+//! peer observes is not the mapping the other peer's packets
+//! arrive from, so no punch lands. The only remaining path is a
+//! third peer both sides *can* reach, forwarding for them. That
+//! peer must be a volunteer, never infrastructure: relaying is
+//! off by default, explicitly opted into, capped, and revocable
+//! instantly ([`RelayConsent`]).
+//!
+//! # Discovery: DHT capability record
+//!
+//! A volunteer advertises itself in the user-data of its existing
+//! signed pkarr DHT record (see `crate::dht`) as a compact
+//! [`RelayCapability`] segment (`yzrelay1-…`). The record is
+//! already signed by the volunteer's endpoint key and already
+//! carries its dialable addresses, so the capability inherits
+//! both: it cannot be forged for someone else's endpoint id, and
+//! a resolver gets address + capability in one lookup. The
+//! segment coexists with the push-endpoint segment in the same
+//! 245-byte user-data via [`combine_user_data`] /
+//! [`split_user_data`] (push wire form contains no `.`, so `.` is
+//! the separator). Capabilities expire (`valid_until_unix`);
+//! [`rank_relay_candidates`] drops expired / overloaded /
+//! too-slow volunteers and ranks the rest (trusted contacts
+//! first, then load, then rate, then RTT).
+//!
+//! Honest limit: this discovers volunteers among endpoint ids the
+//! caller already resolved (contacts, known peers, ids handed over
+//! in an invite). Enumerating *unknown* volunteers worldwide would
+//! need a rendezvous index on the DHT (many publishers under one
+//! key), which BEP 44 mutable items do not support — one key, one
+//! publisher. That index is future work; nothing here fakes it.
+//!
+//! # Session protocol
+//!
+//! TURN-shaped, over the existing authenticated iroh connection
+//! to the relay (the transport authenticates the peer id; this
+//! module never trusts a claimed sender inside a frame):
+//!
+//! 1. The reachable-by-relay peer registers presence
+//!    ([`RelayControl::RegisterPresence`], short TTL, refreshed).
+//! 2. The initiator asks to bind a session to a target
+//!    ([`RelayControl::Bind`]) with requested caps; the relay
+//!    clamps them to its policy and forwards an
+//!    [`RelayControl::Invite`]. No session exists yet.
+//! 3. The target explicitly accepts or rejects. A relay session
+//!    can never be forced on a peer: pending invites expire,
+//!    are capped per peer, and repeat invites are cooled down.
+//! 4. Both sides get [`RelayControl::Bound`] with the granted
+//!    caps, then exchange [`SealedDatagram`]s. The relay forwards
+//!    the bytes unchanged to the other party and nothing else.
+//!
+//! # Sealing: the relay cannot read
+//!
+//! Datagram payloads are ChaCha20-Poly1305 sealed end-to-end
+//! ([`RelayPeerSession::seal`] / [`RelayPeerSession::open`]) with
+//! directional keys HKDF-derived from the peers' session secret
+//! (the Noise/KEM session secret from `aether-crypto`; the relay
+//! never sees it). The outer header carries only a random-looking
+//! session id (derived from the secret, unlinkable across
+//! sessions), a sequence number and a direction bit, all bound as
+//! AEAD associated data. Payload kind and content are inside the
+//! ciphertext. What the relay *does* learn, stated plainly: the
+//! two endpoint ids of a session it forwards (it must, to route),
+//! packet sizes and timing. It cannot read, forge, reflect
+//! (directional keys) or replay (sequence windows on both the
+//! relay and the receiver) datagrams.
+//!
+//! # Caps and abuse limits
+//!
+//! Every volunteer limit is enforced relay-side in
+//! [`RelayService`], not trusted to clients: per-session and
+//! global token-bucket bandwidth, per-session total bytes,
+//! session duration and idle timeout, datagram size, concurrent
+//! sessions (global and per peer), pending invites per peer,
+//! invite cooldown per pair, presence table size, control-frame
+//! rate per peer, a local blocklist, and an audience setting
+//! (anyone vs contacts only). Policy values have hard ceilings
+//! ([`RelayPolicy::validate`]) so a config typo cannot volunteer
+//! unbounded bandwidth. Revoking consent tears down every
+//! session and presence registration immediately.
+//!
+//! # Fallback ordering
+//!
+//! [`FallbackPlanner`] encodes the connection order as a state
+//! machine: direct first, then hole-punch, then relay — relay is
+//! only attempted after the earlier routes fail, only when the
+//! user consented to relay use, and only with a discovered
+//! candidate. A known symmetric/CGNAT peer shortens the
+//! hole-punch timeout; it never reorders relay ahead of it.
+//!
+//! # Wiring status
+//!
+//! This module is the complete protocol + policy engine and is
+//! transport-agnostic: [`RelayService::handle_control`] and
+//! [`RelayService::handle_datagram`] take the transport-
+//! authenticated peer id and return actions for the caller to
+//! send over its iroh connections. `Node::publish_dht_user_data`
+//! publishes the capability segment and
+//! `Node::find_peer_relay_info_with_timeout` reads it back. What
+//! is *not* yet wired (app-layer work, not faked here): accepting
+//! relay control frames on the node router, dialing a chosen
+//! relay candidate, and the settings UI for consent. Until that
+//! lands, no traffic is relayed by default — consent defaults to
+//! off and nothing publishes a capability unprompted.
+
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+use iroh::{EndpointAddr, EndpointId};
+
+/// Relay protocol version carried in every frame and capability.
+pub const RELAY_PROTOCOL_VERSION: u8 = 1;
+
+/// Frame magic: `YZRL` + version byte.
+pub const RELAY_FRAME_MAGIC: [u8; 5] = *b"YZRL\x01";
+
+/// User-data segment prefix for the capability record. Contains
+/// no `.`, so `.` separates it from the push segment.
+pub const RELAY_USER_DATA_PREFIX: &str = "yzrelay1-";
+
+/// The iroh-dns `UserData` limit for the signed DHT record
+/// (mirrors `aether_push::MAX_PUSH_USER_DATA_BYTES`).
+pub const MAX_DHT_USER_DATA_BYTES: usize = 245;
+
+/// Hard ceiling for a volunteered per-session rate, whatever the
+/// policy says: 4 MiB/s. A relay is a phone, not a CDN.
+pub const MAX_POLICY_BYTES_PER_SEC: u32 = 4 * 1024 * 1024;
+
+/// Hard ceiling for concurrent relay sessions on one volunteer.
+pub const MAX_POLICY_SESSIONS: usize = 64;
+
+/// Hard ceiling for one relay session's total forwarded bytes.
+pub const MAX_POLICY_SESSION_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Hard ceiling for one relay session's lifetime.
+pub const MAX_POLICY_SESSION_DURATION: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// Largest sealed datagram the relay will forward (header +
+/// ciphertext). Messaging frames fragment above this in the
+/// caller (see `crate::fragment`); calls fit comfortably.
+pub const MAX_RELAY_DATAGRAM_BYTES: usize = 64 * 1024;
+
+/// Sealed-datagram header length: magic(5) + kind(1) +
+/// session id(16) + seq(8) + direction(1) + ciphertext len(4).
+const DATAGRAM_HEADER_BYTES: usize = 5 + 1 + 16 + 8 + 1 + 4;
+/// AEAD overhead inside the ciphertext: nonce(12) + tag(16),
+/// plus the inner payload-kind byte.
+const SEAL_OVERHEAD_BYTES: usize = 12 + 16 + 1;
+/// Largest plaintext one sealed datagram can carry.
+pub const MAX_RELAY_PLAINTEXT_BYTES: usize =
+    MAX_RELAY_DATAGRAM_BYTES - DATAGRAM_HEADER_BYTES - SEAL_OVERHEAD_BYTES;
+
+const FRAME_KIND_CONTROL: u8 = 1;
+const FRAME_KIND_DATAGRAM: u8 = 2;
+
+/// Errors returned by relay operations.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RelayError {
+    /// A policy / capability value was zero, over its hard
+    /// ceiling, or otherwise unusable.
+    #[error("invalid relay policy: {0}")]
+    InvalidPolicy(String),
+    /// A frame or record was malformed, truncated, or of an
+    /// unknown version/kind. Never half-parsed.
+    #[error("malformed relay frame: {0}")]
+    Malformed(String),
+    /// Sealing/opening failed: wrong key, tampered bytes, replay,
+    /// wrong session, or an expired local session.
+    #[error("sealed datagram rejected: {0}")]
+    Sealed(String),
+    /// Plaintext / datagram over the size cap.
+    #[error("relay datagram too large: {0}")]
+    TooLarge(String),
+}
+
+impl From<RelayError> for crate::P2pError {
+    fn from(error: RelayError) -> Self {
+        crate::P2pError::Frame(error.to_string())
+    }
+}
+
+/// Result type for relay operations.
+pub type RelayResult<T> = std::result::Result<T, RelayError>;
+
+fn malformed<T>(reason: &str) -> RelayResult<T> {
+    Err(RelayError::Malformed(reason.to_string()))
+}
+
+// ---------------------------------------------------------------------
+// Base64url (unpadded), small self-contained codec: aether-p2p has
+// no base64 dependency and the capability segment must survive the
+// DHT TXT record exactly like the push segment does.
+// ---------------------------------------------------------------------
+
+const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+fn b64url_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        out.push(char::from(B64_ALPHABET[(n >> 18) as usize & 63]));
+        out.push(char::from(B64_ALPHABET[(n >> 12) as usize & 63]));
+        if chunk.len() > 1 {
+            out.push(char::from(B64_ALPHABET[(n >> 6) as usize & 63]));
+        }
+        if chunk.len() > 2 {
+            out.push(char::from(B64_ALPHABET[n as usize & 63]));
+        }
+    }
+    out
+}
+
+fn b64url_decode(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 4 == 1 {
+        return None;
+    }
+    let value = |byte: u8| -> Option<u32> {
+        B64_ALPHABET
+            .iter()
+            .position(|&c| c == byte)
+            .map(|pos| u32::try_from(pos).unwrap_or(0))
+    };
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3 + 3);
+    for chunk in bytes.chunks(4) {
+        let mut n: u32 = 0;
+        for (i, &byte) in chunk.iter().enumerate() {
+            n |= value(byte)? << (18 - 6 * i);
+        }
+        out.push(u8::try_from(n >> 16).unwrap_or(0));
+        if chunk.len() > 2 {
+            out.push(u8::try_from((n >> 8) & 0xff).unwrap_or(0));
+        }
+        if chunk.len() > 3 {
+            out.push(u8::try_from(n & 0xff).unwrap_or(0));
+        }
+    }
+    // Canonical form only: re-encoding must reproduce the input,
+    // so non-zero padding bits cannot smuggle a second encoding
+    // of the same record past a string comparison.
+    if b64url_encode(&out) != text {
+        return None;
+    }
+    Some(out)
+}
+
+// ---------------------------------------------------------------------
+// Capability record (DHT user-data segment)
+// ---------------------------------------------------------------------
+
+/// What a volunteer relay offers to carry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RelayFeatures {
+    /// Sealed messaging datagrams.
+    pub messaging: bool,
+    /// Sealed call media datagrams (higher sustained rate).
+    pub calls: bool,
+}
+
+impl RelayFeatures {
+    /// Messaging + calls.
+    #[must_use]
+    pub const fn all() -> Self {
+        Self {
+            messaging: true,
+            calls: true,
+        }
+    }
+
+    fn to_bits(self) -> u8 {
+        u8::from(self.messaging) | (u8::from(self.calls) << 1)
+    }
+
+    fn from_bits(bits: u8) -> Option<Self> {
+        if bits & !0b11 != 0 {
+            return None;
+        }
+        Some(Self {
+            messaging: bits & 1 != 0,
+            calls: bits & 2 != 0,
+        })
+    }
+}
+
+/// A volunteer's relay capability, as published in its signed DHT
+/// record. The endpoint id is not in the wire bytes: the record
+/// key *is* the endpoint id, and decoding binds the segment to
+/// the id the record was resolved for, so a segment copied into
+/// another peer's record names that peer, never the original.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RelayCapability {
+    /// The volunteer relay's endpoint id (the DHT record key).
+    pub relay: EndpointId,
+    /// What it will carry.
+    pub features: RelayFeatures,
+    /// Advertised per-session rate cap, bytes/sec.
+    pub max_bytes_per_sec: u32,
+    /// Advertised per-session total byte cap.
+    pub max_session_bytes: u64,
+    /// Current load, 0–100 percent of its session cap. Advisory:
+    /// the relay enforces its real caps at bind time regardless.
+    pub load_percent: u8,
+    /// Unix seconds after which this advertisement is stale and
+    /// must be ignored (the volunteer stopped, or moved).
+    pub valid_until_unix: u64,
+}
+
+impl RelayCapability {
+    /// Build a validated capability.
+    ///
+    /// # Errors
+    /// [`RelayError::InvalidPolicy`] when the rate or session cap
+    /// is zero / over its hard ceiling, load is over 100, or no
+    /// feature is offered (a capability that carries nothing is a
+    /// bug, not an advertisement).
+    pub fn new(
+        relay: EndpointId,
+        features: RelayFeatures,
+        max_bytes_per_sec: u32,
+        max_session_bytes: u64,
+        load_percent: u8,
+        valid_until_unix: u64,
+    ) -> RelayResult<Self> {
+        let capability = Self {
+            relay,
+            features,
+            max_bytes_per_sec,
+            max_session_bytes,
+            load_percent,
+            valid_until_unix,
+        };
+        capability.validate()?;
+        Ok(capability)
+    }
+
+    fn validate(&self) -> RelayResult<()> {
+        if self.max_bytes_per_sec == 0 || self.max_bytes_per_sec > MAX_POLICY_BYTES_PER_SEC {
+            return Err(RelayError::InvalidPolicy(format!(
+                "advertised rate {} B/s outside 1..={MAX_POLICY_BYTES_PER_SEC}",
+                self.max_bytes_per_sec
+            )));
+        }
+        if self.max_session_bytes == 0 || self.max_session_bytes > MAX_POLICY_SESSION_BYTES {
+            return Err(RelayError::InvalidPolicy(format!(
+                "advertised session cap {} B outside 1..={MAX_POLICY_SESSION_BYTES}",
+                self.max_session_bytes
+            )));
+        }
+        if self.load_percent > 100 {
+            return Err(RelayError::InvalidPolicy(format!(
+                "load {}% over 100",
+                self.load_percent
+            )));
+        }
+        if !self.features.messaging && !self.features.calls {
+            return Err(RelayError::InvalidPolicy(
+                "capability offers neither messaging nor calls".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether the advertisement is still fresh at `now_unix`.
+    #[must_use]
+    pub fn is_fresh(&self, now_unix: u64) -> bool {
+        now_unix < self.valid_until_unix
+    }
+
+    /// Encode as the DHT user-data segment (`yzrelay1-…`, 32
+    /// chars: 21 binary bytes base64url). Binary layout:
+    /// version(1) features(1) rate_kib_s(2 BE) session_mib(2 BE)
+    /// load(1) valid_until_unix(4 BE) reserved(10, zero) — rate
+    /// and session cap are advertised at KiB/MiB granularity; the
+    /// exact granted caps come back in `Bound`.
+    #[must_use]
+    pub fn to_user_data_segment(&self) -> String {
+        let mut raw = [0u8; 21];
+        raw[0] = RELAY_PROTOCOL_VERSION;
+        raw[1] = self.features.to_bits();
+        let rate_kib = u16::try_from(self.max_bytes_per_sec.div_ceil(1024)).unwrap_or(u16::MAX);
+        raw[2..4].copy_from_slice(&rate_kib.to_be_bytes());
+        let session_mib =
+            u16::try_from(self.max_session_bytes.div_ceil(1024 * 1024)).unwrap_or(u16::MAX);
+        raw[4..6].copy_from_slice(&session_mib.to_be_bytes());
+        raw[6] = self.load_percent;
+        let valid_until = u32::try_from(self.valid_until_unix).unwrap_or(u32::MAX);
+        raw[7..11].copy_from_slice(&valid_until.to_be_bytes());
+        format!("{RELAY_USER_DATA_PREFIX}{}", b64url_encode(&raw))
+    }
+
+    /// Decode a user-data segment, binding it to `relay` (the
+    /// endpoint id whose signed record carried it). `None` for
+    /// anything malformed, of an unknown version, or with
+    /// non-zero reserved bytes — never a half-parsed capability.
+    #[must_use]
+    pub fn from_user_data_segment(segment: &str, relay: EndpointId) -> Option<Self> {
+        let encoded = segment.strip_prefix(RELAY_USER_DATA_PREFIX)?;
+        let raw = b64url_decode(encoded)?;
+        if raw.len() != 21 || raw[0] != RELAY_PROTOCOL_VERSION || raw[11..].iter().any(|&b| b != 0)
+        {
+            return None;
+        }
+        let capability = Self {
+            relay,
+            features: RelayFeatures::from_bits(raw[1])?,
+            max_bytes_per_sec: u32::from(u16::from_be_bytes([raw[2], raw[3]])) * 1024,
+            max_session_bytes: u64::from(u16::from_be_bytes([raw[4], raw[5]])) * 1024 * 1024,
+            load_percent: raw[6],
+            valid_until_unix: u64::from(u32::from_be_bytes([raw[7], raw[8], raw[9], raw[10]])),
+        };
+        capability.validate().ok()?;
+        Some(capability)
+    }
+}
+
+/// Combine the push segment and the relay capability segment
+/// into one DHT user-data value. Either may be absent; both
+/// absent yields `None` (publish no user data). Returns `None`
+/// when the combination would exceed the 245-byte record limit —
+/// the caller must then choose (push wakeability vs relay
+/// discoverability), never publish a truncated value. A push
+/// segment containing `.` is rejected for the same reason: it
+/// could not be split back unambiguously.
+#[must_use]
+pub fn combine_user_data(
+    push_segment: Option<&str>,
+    capability: Option<&RelayCapability>,
+) -> Option<String> {
+    if let Some(push) = push_segment {
+        if push.is_empty() || push.contains('.') {
+            return None;
+        }
+    }
+    let combined = match (push_segment, capability) {
+        (None, None) => return None,
+        (Some(push), None) => push.to_string(),
+        (None, Some(capability)) => capability.to_user_data_segment(),
+        (Some(push), Some(capability)) => {
+            format!("{push}.{}", capability.to_user_data_segment())
+        }
+    };
+    (combined.len() <= MAX_DHT_USER_DATA_BYTES).then_some(combined)
+}
+
+/// Split a DHT user-data value into `(push_segment,
+/// relay_segment)`. A legacy value with no `.` is a push segment
+/// (or a lone relay segment, by prefix). Unknown segments are
+/// dropped, not guessed at.
+#[must_use]
+pub fn split_user_data(value: &str) -> (Option<String>, Option<String>) {
+    let mut push = None;
+    let mut relay = None;
+    for segment in value.split('.') {
+        if segment.starts_with(RELAY_USER_DATA_PREFIX) {
+            relay = Some(segment.to_string());
+        } else if !segment.is_empty() && push.is_none() {
+            push = Some(segment.to_string());
+        }
+    }
+    (push, relay)
+}
+
+/// Read the relay capability out of a DHT user-data value,
+/// binding it to `relay` (see
+/// [`RelayCapability::from_user_data_segment`]).
+#[must_use]
+pub fn capability_from_user_data(value: &str, relay: EndpointId) -> Option<RelayCapability> {
+    let (_, segment) = split_user_data(value);
+    RelayCapability::from_user_data_segment(&segment?, relay)
+}
+
+/// One discovered relay candidate: its capability, its dialable
+/// address (from the same signed record), and caller-side
+/// knowledge used for ranking.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelayCandidate {
+    /// Advertised capability.
+    pub capability: RelayCapability,
+    /// Dialable address of the relay peer.
+    pub addr: EndpointAddr,
+    /// The relay is a known contact (preferred: accountable,
+    /// and its metadata exposure is to someone already trusted).
+    pub trusted_contact: bool,
+    /// Last measured RTT to the relay, when known.
+    pub rtt_ms: Option<u32>,
+}
+
+/// Filter and rank relay candidates for one session need.
+/// Drops: ourselves, stale advertisements, full relays
+/// (load 100), relays not offering the needed feature, and
+/// relays advertising less than `min_bytes_per_sec`. Ranks:
+/// trusted contacts first, then lower load, then higher rate,
+/// then lower RTT (unknown RTT last), then endpoint id for a
+/// deterministic order. Capped at `cap` entries.
+#[must_use]
+pub fn rank_relay_candidates(
+    candidates: impl IntoIterator<Item = RelayCandidate>,
+    now_unix: u64,
+    need: RelayFeatures,
+    min_bytes_per_sec: u32,
+    exclude: Option<EndpointId>,
+    cap: usize,
+) -> Vec<RelayCandidate> {
+    let mut kept: Vec<RelayCandidate> = candidates
+        .into_iter()
+        .filter(|candidate| {
+            let capability = &candidate.capability;
+            capability.is_fresh(now_unix)
+                && capability.load_percent < 100
+                && capability.max_bytes_per_sec >= min_bytes_per_sec
+                && (!need.messaging || capability.features.messaging)
+                && (!need.calls || capability.features.calls)
+                && Some(capability.relay) != exclude
+                && candidate.addr.id == capability.relay
+        })
+        .collect();
+    kept.sort_by(|a, b| {
+        b.trusted_contact
+            .cmp(&a.trusted_contact)
+            .then(a.capability.load_percent.cmp(&b.capability.load_percent))
+            .then(
+                b.capability
+                    .max_bytes_per_sec
+                    .cmp(&a.capability.max_bytes_per_sec),
+            )
+            .then(
+                a.rtt_ms
+                    .unwrap_or(u32::MAX)
+                    .cmp(&b.rtt_ms.unwrap_or(u32::MAX)),
+            )
+            .then(
+                a.capability
+                    .relay
+                    .as_bytes()
+                    .cmp(b.capability.relay.as_bytes()),
+            )
+    });
+    kept.truncate(cap);
+    kept
+}
+
+// ---------------------------------------------------------------------
+// Volunteer policy and consent
+// ---------------------------------------------------------------------
+
+/// Enforced limits for one volunteer relay. Every value is
+/// checked relay-side at bind/forward time; clients requesting
+/// more are clamped, never trusted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RelayPolicy {
+    /// Concurrent active + pending sessions, total.
+    pub max_sessions: usize,
+    /// Concurrent sessions one peer may take part in.
+    pub max_sessions_per_peer: usize,
+    /// Unanswered invites one initiator may have outstanding.
+    pub max_pending_invites_per_peer: usize,
+    /// Presence registrations held at once.
+    pub max_presence: usize,
+    /// Per-session rate cap, bytes/sec, each direction.
+    pub bytes_per_sec_per_session: u32,
+    /// Per-session burst allowance, bytes.
+    pub burst_bytes: u32,
+    /// Aggregate forwarded rate cap across all sessions, B/s.
+    pub global_bytes_per_sec: u32,
+    /// Per-session total forwarded bytes, both directions.
+    pub max_session_bytes: u64,
+    /// Per-session lifetime cap.
+    pub max_session_duration: Duration,
+    /// Session is closed after this long with no datagram.
+    pub idle_timeout: Duration,
+    /// Largest datagram forwarded.
+    pub max_datagram_bytes: usize,
+    /// Minimum gap between invites from one initiator to one
+    /// target, accepted or not (invite-spam brake).
+    pub invite_cooldown: Duration,
+    /// How long a presence registration lasts without refresh.
+    pub presence_ttl: Duration,
+    /// How long an unanswered invite stays pending.
+    pub pending_ttl: Duration,
+}
+
+impl Default for RelayPolicy {
+    /// Conservative phone-friendly defaults: 8 sessions, 256
+    /// KiB/s each, 1 MiB/s aggregate, 128 MiB and 30 min per
+    /// session. Opting in with defaults cannot drain a data plan
+    /// overnight; raising them is a deliberate act.
+    fn default() -> Self {
+        Self {
+            max_sessions: 8,
+            max_sessions_per_peer: 2,
+            max_pending_invites_per_peer: 2,
+            max_presence: 256,
+            bytes_per_sec_per_session: 256 * 1024,
+            burst_bytes: 512 * 1024,
+            global_bytes_per_sec: 1024 * 1024,
+            max_session_bytes: 128 * 1024 * 1024,
+            max_session_duration: Duration::from_secs(30 * 60),
+            idle_timeout: Duration::from_secs(120),
+            max_datagram_bytes: MAX_RELAY_DATAGRAM_BYTES,
+            invite_cooldown: Duration::from_secs(30),
+            presence_ttl: Duration::from_secs(120),
+            pending_ttl: Duration::from_secs(30),
+        }
+    }
+}
+
+impl RelayPolicy {
+    /// Check every limit is non-zero and within its hard ceiling.
+    ///
+    /// # Errors
+    /// [`RelayError::InvalidPolicy`] naming the offending field.
+    pub fn validate(&self) -> RelayResult<()> {
+        let invalid = |field: &str| {
+            Err(RelayError::InvalidPolicy(format!(
+                "{field} is zero or over its hard ceiling"
+            )))
+        };
+        if self.max_sessions == 0 || self.max_sessions > MAX_POLICY_SESSIONS {
+            return invalid("max_sessions");
+        }
+        if self.max_sessions_per_peer == 0 || self.max_sessions_per_peer > self.max_sessions {
+            return invalid("max_sessions_per_peer");
+        }
+        if self.max_pending_invites_per_peer == 0
+            || self.max_pending_invites_per_peer > self.max_sessions
+        {
+            return invalid("max_pending_invites_per_peer");
+        }
+        if self.max_presence == 0 || self.max_presence > 4096 {
+            return invalid("max_presence");
+        }
+        if self.bytes_per_sec_per_session == 0
+            || self.bytes_per_sec_per_session > MAX_POLICY_BYTES_PER_SEC
+        {
+            return invalid("bytes_per_sec_per_session");
+        }
+        if self.burst_bytes == 0 || self.burst_bytes > MAX_POLICY_BYTES_PER_SEC {
+            return invalid("burst_bytes");
+        }
+        if self.global_bytes_per_sec == 0
+            || self.global_bytes_per_sec > MAX_POLICY_BYTES_PER_SEC * 4
+        {
+            return invalid("global_bytes_per_sec");
+        }
+        if self.max_session_bytes == 0 || self.max_session_bytes > MAX_POLICY_SESSION_BYTES {
+            return invalid("max_session_bytes");
+        }
+        if self.max_session_duration.is_zero()
+            || self.max_session_duration > MAX_POLICY_SESSION_DURATION
+        {
+            return invalid("max_session_duration");
+        }
+        if self.idle_timeout.is_zero() || self.idle_timeout > self.max_session_duration {
+            return invalid("idle_timeout");
+        }
+        if self.max_datagram_bytes == 0 || self.max_datagram_bytes > MAX_RELAY_DATAGRAM_BYTES {
+            return invalid("max_datagram_bytes");
+        }
+        if self.presence_ttl.is_zero() || self.pending_ttl.is_zero() {
+            return invalid("presence_ttl/pending_ttl");
+        }
+        Ok(())
+    }
+
+    /// The capability this policy advertises at `load_percent`,
+    /// valid until `valid_until_unix`.
+    ///
+    /// # Errors
+    /// [`RelayError::InvalidPolicy`] when the policy is invalid.
+    pub fn capability(
+        &self,
+        relay: EndpointId,
+        features: RelayFeatures,
+        load_percent: u8,
+        valid_until_unix: u64,
+    ) -> RelayResult<RelayCapability> {
+        self.validate()?;
+        RelayCapability::new(
+            relay,
+            features,
+            self.bytes_per_sec_per_session,
+            self.max_session_bytes,
+            load_percent,
+            valid_until_unix,
+        )
+    }
+}
+
+/// Who may ask this volunteer to relay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RelayAudience {
+    /// Any peer may bind (the target still must accept).
+    Anyone,
+    /// Only the listed contacts may initiate; everyone else is
+    /// refused before an invite is ever sent. An empty set (the
+    /// default) admits nobody.
+    ContactsOnly(HashSet<EndpointId>),
+}
+
+impl Default for RelayAudience {
+    fn default() -> Self {
+        Self::ContactsOnly(HashSet::new())
+    }
+}
+
+/// Explicit, revocable consent to relay for others. Default is
+/// **off**: a node relays nothing and advertises nothing until
+/// the user opts in, and [`RelayConsent::revoke`] (or expiry)
+/// stops it immediately.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelayConsent {
+    /// Master switch. `false` = relay nothing, advertise nothing.
+    pub enabled: bool,
+    /// Enforced limits while enabled.
+    pub policy: RelayPolicy,
+    /// Who may initiate sessions through this volunteer.
+    pub audience: RelayAudience,
+    /// Endpoint ids never relayed for, as initiator or target.
+    pub blocked: HashSet<EndpointId>,
+    /// Relay while on a metered connection. Default `false`:
+    /// volunteering must not silently spend a capped data plan.
+    pub allow_on_metered: bool,
+    /// Consent lapses at this instant when set ("relay for the
+    /// next hour"), after which the volunteer stops on its own.
+    pub expires_at: Option<Instant>,
+}
+
+impl Default for RelayConsent {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            policy: RelayPolicy::default(),
+            audience: RelayAudience::default(),
+            blocked: HashSet::new(),
+            allow_on_metered: false,
+            expires_at: None,
+        }
+    }
+}
+
+impl RelayConsent {
+    /// Opt in with `policy` for `audience`. Metered relaying
+    /// stays off and consent does not expire unless the caller
+    /// sets those fields afterwards.
+    ///
+    /// # Errors
+    /// [`RelayError::InvalidPolicy`] when the policy is invalid —
+    /// consent to an unusable policy is refused, not stored.
+    pub fn opt_in(policy: RelayPolicy, audience: RelayAudience) -> RelayResult<Self> {
+        policy.validate()?;
+        Ok(Self {
+            enabled: true,
+            policy,
+            audience,
+            ..Self::default()
+        })
+    }
+
+    /// Withdraw consent. The service tears down all sessions and
+    /// presence when this is applied via
+    /// [`RelayService::set_consent`].
+    pub fn revoke(&mut self) {
+        self.enabled = false;
+    }
+
+    /// Whether relaying is currently consented at all (switch on,
+    /// not expired, metered rule satisfied).
+    #[must_use]
+    pub fn is_active(&self, now: Instant, metered: bool) -> bool {
+        self.enabled
+            && self.expires_at.map_or(true, |expiry| now < expiry)
+            && (!metered || self.allow_on_metered)
+    }
+
+    /// Whether `initiator` may start a session to `target`
+    /// through this volunteer right now.
+    #[must_use]
+    pub fn permits(
+        &self,
+        initiator: &EndpointId,
+        target: &EndpointId,
+        now: Instant,
+        metered: bool,
+    ) -> bool {
+        if !self.is_active(now, metered)
+            || self.blocked.contains(initiator)
+            || self.blocked.contains(target)
+        {
+            return false;
+        }
+        match &self.audience {
+            RelayAudience::Anyone => true,
+            RelayAudience::ContactsOnly(contacts) => contacts.contains(initiator),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Fallback ordering: direct > hole-punch > relay
+// ---------------------------------------------------------------------
+
+/// One way of reaching a peer, in fallback order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RouteKind {
+    /// Dial a known direct address.
+    Direct,
+    /// STUN reflexive address + simultaneous open (hole-punch).
+    HolePunch,
+    /// Sealed datagrams via a consenting peer relay.
+    Relay,
+}
+
+/// What is known about the peer's NAT, for timeout shaping only.
+/// It never changes the route order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NatKind {
+    /// Publicly reachable.
+    Open,
+    /// Cone NAT: hole-punching usually works.
+    Cone,
+    /// Symmetric NAT / hard CGNAT: hole-punching rarely works;
+    /// its attempt is shortened, not skipped or reordered.
+    SymmetricOrCgnat,
+    /// Not probed yet.
+    #[default]
+    Unknown,
+}
+
+/// Inputs to [`FallbackPlanner::new`].
+#[derive(Clone, Debug)]
+pub struct RoutePlanInput {
+    /// A dialable direct address is known (DHT record, invite,
+    /// LAN discovery, observed address).
+    pub has_direct_addr: bool,
+    /// A reflexive address is known for hole-punching.
+    pub has_reflexive_addr: bool,
+    /// Peer's NAT class, when probed.
+    pub nat: NatKind,
+    /// The user consented to relay *use* (metadata exposure to
+    /// the relay peer). Without it, relay is never attempted.
+    pub relay_use_consented: bool,
+    /// Ranked relay candidates (see [`rank_relay_candidates`]).
+    /// The planner tries them in order, one attempt each.
+    pub relay_candidates: Vec<EndpointId>,
+    /// Total time budget across all attempts.
+    pub total_budget: Duration,
+}
+
+/// One planned connection attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RouteAttempt {
+    /// Which route this attempt uses.
+    pub kind: RouteKind,
+    /// Relay peer for [`RouteKind::Relay`] attempts.
+    pub relay: Option<EndpointId>,
+    /// Give up on this attempt after this long.
+    pub timeout: Duration,
+}
+
+/// Ordered connection attempts: direct, then hole-punch, then
+/// each relay candidate. Relay attempts exist only when relay
+/// use is consented *and* a candidate was discovered; the
+/// planner can only advance forward, so relay can never be
+/// tried before direct and hole-punch have failed.
+#[derive(Clone, Debug)]
+pub struct FallbackPlanner {
+    attempts: Vec<RouteAttempt>,
+    index: usize,
+    succeeded: Option<RouteKind>,
+}
+
+impl FallbackPlanner {
+    /// Build the plan. Timeouts: direct 5 s, hole-punch 8 s
+    /// (2 s against known symmetric/CGNAT), relay 10 s each;
+    /// attempts that would exceed `total_budget` are dropped
+    /// from the end, keeping the order intact.
+    #[must_use]
+    pub fn new(input: &RoutePlanInput) -> Self {
+        let mut attempts = Vec::new();
+        if input.has_direct_addr {
+            attempts.push(RouteAttempt {
+                kind: RouteKind::Direct,
+                relay: None,
+                timeout: Duration::from_secs(5),
+            });
+        }
+        if input.has_reflexive_addr {
+            let timeout = if input.nat == NatKind::SymmetricOrCgnat {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_secs(8)
+            };
+            attempts.push(RouteAttempt {
+                kind: RouteKind::HolePunch,
+                relay: None,
+                timeout,
+            });
+        }
+        if input.relay_use_consented {
+            for relay in &input.relay_candidates {
+                attempts.push(RouteAttempt {
+                    kind: RouteKind::Relay,
+                    relay: Some(*relay),
+                    timeout: Duration::from_secs(10),
+                });
+            }
+        }
+        let mut spent = Duration::ZERO;
+        attempts.retain(|attempt| {
+            spent += attempt.timeout;
+            spent <= input.total_budget
+        });
+        Self {
+            attempts,
+            index: 0,
+            succeeded: None,
+        }
+    }
+
+    /// The attempt to run now, or `None` when exhausted/succeeded.
+    #[must_use]
+    pub fn current(&self) -> Option<RouteAttempt> {
+        if self.succeeded.is_some() {
+            return None;
+        }
+        self.attempts.get(self.index).copied()
+    }
+
+    /// All planned attempts, in order (for UI/diagnostics).
+    #[must_use]
+    pub fn attempts(&self) -> &[RouteAttempt] {
+        &self.attempts
+    }
+
+    /// Record the current attempt failed; advance to the next.
+    /// Returns the next attempt, if any.
+    pub fn record_failure(&mut self) -> Option<RouteAttempt> {
+        if self.succeeded.is_none() && self.index < self.attempts.len() {
+            self.index += 1;
+        }
+        self.current()
+    }
+
+    /// Record the current attempt connected. The plan is done;
+    /// returns the route that worked.
+    pub fn record_success(&mut self) -> Option<RouteKind> {
+        let kind = self.current()?.kind;
+        self.succeeded = Some(kind);
+        Some(kind)
+    }
+
+    /// The route that connected, once one has.
+    #[must_use]
+    pub fn succeeded(&self) -> Option<RouteKind> {
+        self.succeeded
+    }
+
+    /// Whether every planned attempt failed (or none was
+    /// plannable — e.g. no address and no relay consent: an
+    /// honest dead end, not a fake attempt).
+    #[must_use]
+    pub fn is_exhausted(&self) -> bool {
+        self.succeeded.is_none() && self.index >= self.attempts.len()
+    }
+}
+
+// ---------------------------------------------------------------------
+// Sealed datagrams (end-to-end; the relay forwards blind)
+// ---------------------------------------------------------------------
+
+/// Random-looking session identifier, derived from the peers'
+/// session secret so both sides compute it and nobody else can
+/// link it to the peers or to another session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct RelaySessionId(pub [u8; 16]);
+
+/// Which side of a relay session this peer is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelayRole {
+    /// Asked the relay to bind the session.
+    Initiator,
+    /// Accepted the invite.
+    Responder,
+}
+
+impl RelayRole {
+    fn direction_bit(self) -> u8 {
+        match self {
+            Self::Initiator => 0,
+            Self::Responder => 1,
+        }
+    }
+
+    fn other(self) -> Self {
+        match self {
+            Self::Initiator => Self::Responder,
+            Self::Responder => Self::Initiator,
+        }
+    }
+}
+
+/// Inner payload kind, inside the ciphertext: the relay cannot
+/// tell data from keepalive from close.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelayPayloadKind {
+    /// Application bytes (message frame, call media, …).
+    Data,
+    /// Liveness probe; peer answers [`RelayPayloadKind::Pong`].
+    Ping,
+    /// Answer to a ping.
+    Pong,
+    /// Sender is closing the session.
+    Close,
+}
+
+impl RelayPayloadKind {
+    fn to_byte(self) -> u8 {
+        match self {
+            Self::Data => 0,
+            Self::Ping => 1,
+            Self::Pong => 2,
+            Self::Close => 3,
+        }
+    }
+
+    fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::Data),
+            1 => Some(Self::Ping),
+            2 => Some(Self::Pong),
+            3 => Some(Self::Close),
+            _ => None,
+        }
+    }
+}
+
+/// Directional session keys + session id, HKDF-derived from the
+/// peers' shared session secret (Noise/KEM output). Both peers
+/// derive identical material from the same secret and the same
+/// ordered endpoint-id pair; the relay is never given any of it.
+#[derive(Clone)]
+pub struct RelaySessionKeys {
+    session_id: RelaySessionId,
+    initiator_to_responder: [u8; 32],
+    responder_to_initiator: [u8; 32],
+}
+
+impl RelaySessionKeys {
+    /// Derive from `shared_secret` (32 bytes from the session
+    /// handshake) bound to the ordered pair
+    /// (`initiator`, `responder`): swapping the roles derives a
+    /// different session, so a reflected handshake cannot alias.
+    #[must_use]
+    pub fn derive(
+        shared_secret: &[u8; 32],
+        initiator: &EndpointId,
+        responder: &EndpointId,
+    ) -> Self {
+        let mut salt = Vec::with_capacity(64);
+        salt.extend_from_slice(initiator.as_bytes());
+        salt.extend_from_slice(responder.as_bytes());
+        let id_key = aether_crypto::derive_key(shared_secret, &salt, b"aether relay session id v1");
+        let mut session_id = [0u8; 16];
+        session_id.copy_from_slice(&id_key[..16]);
+        Self {
+            session_id: RelaySessionId(session_id),
+            initiator_to_responder: aether_crypto::derive_key(
+                shared_secret,
+                &salt,
+                b"aether relay initiator-to-responder v1",
+            ),
+            responder_to_initiator: aether_crypto::derive_key(
+                shared_secret,
+                &salt,
+                b"aether relay responder-to-initiator v1",
+            ),
+        }
+    }
+
+    /// The derived session id both peers present to the relay.
+    #[must_use]
+    pub fn session_id(&self) -> RelaySessionId {
+        self.session_id
+    }
+
+    fn send_key(&self, role: RelayRole) -> &[u8; 32] {
+        match role {
+            RelayRole::Initiator => &self.initiator_to_responder,
+            RelayRole::Responder => &self.responder_to_initiator,
+        }
+    }
+
+    fn recv_key(&self, role: RelayRole) -> &[u8; 32] {
+        self.send_key(role.other())
+    }
+}
+
+impl std::fmt::Debug for RelaySessionKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Keys are never printed, even in debug logs.
+        f.debug_struct("RelaySessionKeys")
+            .field("session_id", &self.session_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One sealed datagram as the relay sees it: session id, sequence
+/// number, direction bit, ciphertext. Nothing else.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SealedDatagram {
+    /// Session this datagram belongs to.
+    pub session_id: RelaySessionId,
+    /// Sender sequence number, from 0, strictly increasing.
+    pub seq: u64,
+    /// Direction: `false` initiator→responder, `true` reverse.
+    pub from_responder: bool,
+    /// AEAD output (`nonce || ciphertext || tag`); the plaintext
+    /// is `kind byte || payload`.
+    pub ciphertext: Vec<u8>,
+}
+
+impl SealedDatagram {
+    fn header(&self) -> [u8; DATAGRAM_HEADER_BYTES] {
+        let mut header = [0u8; DATAGRAM_HEADER_BYTES];
+        header[..5].copy_from_slice(&RELAY_FRAME_MAGIC);
+        header[5] = FRAME_KIND_DATAGRAM;
+        header[6..22].copy_from_slice(&self.session_id.0);
+        header[22..30].copy_from_slice(&self.seq.to_be_bytes());
+        header[30] = u8::from(self.from_responder);
+        let len = u32::try_from(self.ciphertext.len()).unwrap_or(u32::MAX);
+        header[31..35].copy_from_slice(&len.to_be_bytes());
+        header
+    }
+
+    /// Wire bytes. The header is the AEAD associated data, so any
+    /// relay-side edit to session/seq/direction fails opening.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(DATAGRAM_HEADER_BYTES + self.ciphertext.len());
+        out.extend_from_slice(&self.header());
+        out.extend_from_slice(&self.ciphertext);
+        out
+    }
+
+    /// Parse wire bytes strictly: exact length, known magic/kind,
+    /// direction 0/1, ciphertext within the datagram cap.
+    ///
+    /// # Errors
+    /// [`RelayError::Malformed`] / [`RelayError::TooLarge`].
+    pub fn from_bytes(bytes: &[u8]) -> RelayResult<Self> {
+        if bytes.len() > MAX_RELAY_DATAGRAM_BYTES {
+            return Err(RelayError::TooLarge(format!(
+                "{} bytes over {MAX_RELAY_DATAGRAM_BYTES}",
+                bytes.len()
+            )));
+        }
+        if bytes.len() < DATAGRAM_HEADER_BYTES {
+            return malformed("datagram shorter than header");
+        }
+        if bytes[..5] != RELAY_FRAME_MAGIC || bytes[5] != FRAME_KIND_DATAGRAM {
+            return malformed("bad datagram magic or frame kind");
+        }
+        let mut session_id = [0u8; 16];
+        session_id.copy_from_slice(&bytes[6..22]);
+        let seq = u64::from_be_bytes(bytes[22..30].try_into().unwrap_or([0; 8]));
+        let from_responder = match bytes[30] {
+            0 => false,
+            1 => true,
+            _ => return malformed("direction byte not 0/1"),
+        };
+        let len = usize::try_from(u32::from_be_bytes(
+            bytes[31..35].try_into().unwrap_or([0; 4]),
+        ))
+        .unwrap_or(usize::MAX);
+        if bytes.len() != DATAGRAM_HEADER_BYTES + len || len < SEAL_OVERHEAD_BYTES {
+            return malformed("ciphertext length mismatch or too short");
+        }
+        Ok(Self {
+            session_id: RelaySessionId(session_id),
+            seq,
+            from_responder,
+            ciphertext: bytes[DATAGRAM_HEADER_BYTES..].to_vec(),
+        })
+    }
+}
+
+/// Sliding replay window over sequence numbers (128 wide).
+#[derive(Clone, Copy, Debug, Default)]
+struct ReplayWindow {
+    highest: Option<u64>,
+    bitmap: u128,
+}
+
+impl ReplayWindow {
+    /// Mark `seq` seen; `false` when it is a replay or too old.
+    fn check_and_mark(&mut self, seq: u64) -> bool {
+        match self.highest {
+            None => {
+                self.highest = Some(seq);
+                self.bitmap = 1;
+                true
+            }
+            Some(highest) if seq > highest => {
+                let shift = seq - highest;
+                self.bitmap = if shift >= 128 {
+                    1
+                } else {
+                    (self.bitmap << shift) | 1
+                };
+                self.highest = Some(seq);
+                true
+            }
+            Some(highest) => {
+                let behind = highest - seq;
+                if behind >= 128 {
+                    return false;
+                }
+                let bit = 1u128 << behind;
+                if self.bitmap & bit != 0 {
+                    return false;
+                }
+                self.bitmap |= bit;
+                true
+            }
+        }
+    }
+}
+
+/// One peer's end of a relay session: seals outgoing datagrams,
+/// opens incoming ones, enforces the granted byte cap locally
+/// too (defense in depth — the relay enforces it regardless),
+/// and rejects replays/reflections.
+#[derive(Debug)]
+pub struct RelayPeerSession {
+    keys: RelaySessionKeys,
+    role: RelayRole,
+    next_seq: u64,
+    replay: ReplayWindow,
+    bytes_sent: u64,
+    bytes_received: u64,
+    max_session_bytes: u64,
+    expires_at: Instant,
+}
+
+impl RelayPeerSession {
+    /// Start the local end. `granted_session_bytes` and
+    /// `ttl` come from the relay's `Bound` frame.
+    #[must_use]
+    pub fn new(
+        keys: RelaySessionKeys,
+        role: RelayRole,
+        granted_session_bytes: u64,
+        ttl: Duration,
+        now: Instant,
+    ) -> Self {
+        Self {
+            keys,
+            role,
+            next_seq: 0,
+            replay: ReplayWindow::default(),
+            bytes_sent: 0,
+            bytes_received: 0,
+            max_session_bytes: granted_session_bytes,
+            expires_at: now + ttl,
+        }
+    }
+
+    /// Session id presented to the relay.
+    #[must_use]
+    pub fn session_id(&self) -> RelaySessionId {
+        self.keys.session_id()
+    }
+
+    /// Wire bytes sent / received so far (header + ciphertext).
+    #[must_use]
+    pub fn bytes_sent(&self) -> u64 {
+        self.bytes_sent
+    }
+
+    /// See [`RelayPeerSession::bytes_sent`].
+    #[must_use]
+    pub fn bytes_received(&self) -> u64 {
+        self.bytes_received
+    }
+
+    /// Seal one payload for the other peer.
+    ///
+    /// # Errors
+    /// [`RelayError::TooLarge`] over
+    /// [`MAX_RELAY_PLAINTEXT_BYTES`]; [`RelayError::Sealed`] when
+    /// the session expired or the granted byte cap is reached.
+    pub fn seal(
+        &mut self,
+        kind: RelayPayloadKind,
+        payload: &[u8],
+        now: Instant,
+    ) -> RelayResult<SealedDatagram> {
+        if payload.len() > MAX_RELAY_PLAINTEXT_BYTES {
+            return Err(RelayError::TooLarge(format!(
+                "plaintext {} bytes over {MAX_RELAY_PLAINTEXT_BYTES}",
+                payload.len()
+            )));
+        }
+        if now >= self.expires_at {
+            return Err(RelayError::Sealed("relay session expired".to_string()));
+        }
+        let wire_len = DATAGRAM_HEADER_BYTES + SEAL_OVERHEAD_BYTES + payload.len();
+        if self
+            .bytes_sent
+            .saturating_add(self.bytes_received)
+            .saturating_add(u64::try_from(wire_len).unwrap_or(u64::MAX))
+            > self.max_session_bytes
+        {
+            return Err(RelayError::Sealed(
+                "granted relay session byte cap reached".to_string(),
+            ));
+        }
+        let seq = self.next_seq;
+        let mut datagram = SealedDatagram {
+            session_id: self.keys.session_id(),
+            seq,
+            from_responder: self.role.direction_bit() == 1,
+            ciphertext: Vec::new(),
+        };
+        // AAD needs the final header, whose length field covers
+        // the ciphertext: nonce(12) + kind+payload + tag(16).
+        let ciphertext_len = 12 + 1 + payload.len() + 16;
+        datagram.ciphertext = vec![0u8; ciphertext_len];
+        let aad = datagram.header();
+        let mut plaintext = Vec::with_capacity(1 + payload.len());
+        plaintext.push(kind.to_byte());
+        plaintext.extend_from_slice(payload);
+        datagram.ciphertext =
+            aether_crypto::encrypt(self.keys.send_key(self.role), &plaintext, &aad)
+                .map_err(|e| RelayError::Sealed(e.to_string()))?;
+        self.next_seq = seq.saturating_add(1);
+        self.bytes_sent = self
+            .bytes_sent
+            .saturating_add(u64::try_from(wire_len).unwrap_or(u64::MAX));
+        Ok(datagram)
+    }
+
+    /// Open one datagram from the other peer. Rejects: wrong
+    /// session, own-direction reflection, replay/too-old seq,
+    /// tampered header or ciphertext, unknown inner kind,
+    /// expired session, over-cap totals. A rejected datagram
+    /// does not consume its sequence number, so a forged packet
+    /// cannot burn a legitimate seq and wedge the session.
+    ///
+    /// # Errors
+    /// [`RelayError::Sealed`] with the reason.
+    pub fn open(
+        &mut self,
+        datagram: &SealedDatagram,
+        now: Instant,
+    ) -> RelayResult<(RelayPayloadKind, Vec<u8>)> {
+        if now >= self.expires_at {
+            return Err(RelayError::Sealed("relay session expired".to_string()));
+        }
+        if datagram.session_id != self.keys.session_id() {
+            return Err(RelayError::Sealed(
+                "datagram for another session".to_string(),
+            ));
+        }
+        if datagram.from_responder != (self.role == RelayRole::Initiator) {
+            return Err(RelayError::Sealed(
+                "datagram direction is our own (reflection)".to_string(),
+            ));
+        }
+        // Peek the replay window without marking: only an
+        // authenticated datagram may consume its seq.
+        let mut probe = self.replay;
+        if !probe.check_and_mark(datagram.seq) {
+            return Err(RelayError::Sealed(
+                "replayed or too-old sequence".to_string(),
+            ));
+        }
+        let plaintext = aether_crypto::decrypt(
+            self.keys.recv_key(self.role),
+            &datagram.ciphertext,
+            &datagram.header(),
+        )
+        .map_err(|_| RelayError::Sealed("AEAD authentication failed".to_string()))?;
+        let (kind_byte, payload) = plaintext
+            .split_first()
+            .ok_or_else(|| RelayError::Sealed("empty sealed payload".to_string()))?;
+        let kind = RelayPayloadKind::from_byte(*kind_byte)
+            .ok_or_else(|| RelayError::Sealed("unknown sealed payload kind".to_string()))?;
+        let wire_len = DATAGRAM_HEADER_BYTES + datagram.ciphertext.len();
+        if self
+            .bytes_sent
+            .saturating_add(self.bytes_received)
+            .saturating_add(u64::try_from(wire_len).unwrap_or(u64::MAX))
+            > self.max_session_bytes
+        {
+            return Err(RelayError::Sealed(
+                "granted relay session byte cap reached".to_string(),
+            ));
+        }
+        self.replay = probe;
+        self.bytes_received = self
+            .bytes_received
+            .saturating_add(u64::try_from(wire_len).unwrap_or(u64::MAX));
+        Ok((kind, payload.to_vec()))
+    }
+}
+
+// ---------------------------------------------------------------------
+// Control protocol frames
+// ---------------------------------------------------------------------
+
+/// Why a bind/invite was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelayRejectReason {
+    /// Relay consent is off, expired, or metered-blocked.
+    ConsentOff,
+    /// Initiator is outside the volunteer's audience, or a party
+    /// is on the volunteer's blocklist.
+    NotPermitted,
+    /// Target has no live presence registration at this relay.
+    /// (Presence oracle, stated plainly: anyone the audience
+    /// admits can learn whether a target is registered here.
+    /// Contacts-only audience is the mitigation.)
+    TargetOffline,
+    /// A session/pending/presence cap is full.
+    AtCapacity,
+    /// Target declined the invite.
+    Declined,
+    /// Invite cooldown for this pair has not elapsed.
+    Cooldown,
+    /// Session id already in use, or initiator == target.
+    InvalidSession,
+}
+
+impl RelayRejectReason {
+    fn to_byte(self) -> u8 {
+        match self {
+            Self::ConsentOff => 0,
+            Self::NotPermitted => 1,
+            Self::TargetOffline => 2,
+            Self::AtCapacity => 3,
+            Self::Declined => 4,
+            Self::Cooldown => 5,
+            Self::InvalidSession => 6,
+        }
+    }
+
+    fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::ConsentOff),
+            1 => Some(Self::NotPermitted),
+            2 => Some(Self::TargetOffline),
+            3 => Some(Self::AtCapacity),
+            4 => Some(Self::Declined),
+            5 => Some(Self::Cooldown),
+            6 => Some(Self::InvalidSession),
+            _ => None,
+        }
+    }
+}
+
+/// Why a session was closed by the relay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelayCloseReason {
+    /// A party asked to close.
+    PeerClosed,
+    /// Session lifetime or idle timeout reached.
+    Expired,
+    /// Granted session byte cap reached.
+    ByteCapReached,
+    /// Volunteer revoked consent / went metered / consent lapsed.
+    ConsentRevoked,
+    /// Pending invite was never answered.
+    InviteExpired,
+}
+
+impl RelayCloseReason {
+    fn to_byte(self) -> u8 {
+        match self {
+            Self::PeerClosed => 0,
+            Self::Expired => 1,
+            Self::ByteCapReached => 2,
+            Self::ConsentRevoked => 3,
+            Self::InviteExpired => 4,
+        }
+    }
+
+    fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::PeerClosed),
+            1 => Some(Self::Expired),
+            2 => Some(Self::ByteCapReached),
+            3 => Some(Self::ConsentRevoked),
+            4 => Some(Self::InviteExpired),
+            _ => None,
+        }
+    }
+}
+
+/// Relay control messages. Sent over the authenticated iroh
+/// connection to the relay; the sender's identity is the
+/// connection's, never a field in the frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RelayControl {
+    /// "I can be reached through you; hold my presence."
+    RegisterPresence {
+        /// What the registrant wants relayed to it.
+        features: RelayFeatures,
+    },
+    /// Relay → registrant: presence held for `ttl_secs`.
+    PresenceRegistered {
+        /// Presence lifetime; refresh before it lapses.
+        ttl_secs: u32,
+    },
+    /// Drop my presence registration now.
+    UnregisterPresence,
+    /// Initiator → relay: bind `session_id` to `target`.
+    /// Requested caps are clamped to policy; granted caps come
+    /// back in [`RelayControl::Bound`].
+    Bind {
+        /// Session id derived from the peers' secret.
+        session_id: RelaySessionId,
+        /// Peer to reach through the relay.
+        target: EndpointId,
+        /// Requested rate cap, bytes/sec (0 = policy default).
+        requested_bytes_per_sec: u32,
+        /// Requested total byte cap (0 = policy default).
+        requested_session_bytes: u64,
+    },
+    /// Relay → target: `initiator` wants a session. Nothing is
+    /// forwarded until the target accepts.
+    Invite {
+        /// Session id the initiator derived.
+        session_id: RelaySessionId,
+        /// Who is asking.
+        initiator: EndpointId,
+        /// Rate cap that would be granted, bytes/sec.
+        granted_bytes_per_sec: u32,
+        /// Total byte cap that would be granted.
+        granted_session_bytes: u64,
+    },
+    /// Target → relay: accept the invite.
+    Accept {
+        /// Session being accepted.
+        session_id: RelaySessionId,
+    },
+    /// Refusal, relay → initiator or target → relay (decline).
+    Reject {
+        /// Session refused.
+        session_id: RelaySessionId,
+        /// Why.
+        reason: RelayRejectReason,
+    },
+    /// Relay → both parties: session is live with these caps.
+    Bound {
+        /// Live session.
+        session_id: RelaySessionId,
+        /// Granted rate cap, bytes/sec per direction.
+        granted_bytes_per_sec: u32,
+        /// Granted total byte cap, both directions.
+        granted_session_bytes: u64,
+        /// Session lifetime from now, seconds.
+        ttl_secs: u32,
+    },
+    /// Either party → relay, or relay → both: session over.
+    Closed {
+        /// Session closed.
+        session_id: RelaySessionId,
+        /// Why.
+        reason: RelayCloseReason,
+    },
+    /// Keep presence/session alive without data.
+    Keepalive {
+        /// Session to keep alive; all-zero id = presence only.
+        session_id: RelaySessionId,
+    },
+}
+
+/// One relay wire frame: control or sealed datagram.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RelayFrame {
+    /// Control message.
+    Control(RelayControl),
+    /// Sealed datagram to forward blind.
+    Datagram(SealedDatagram),
+}
+
+struct Writer(Vec<u8>);
+
+impl Writer {
+    fn u8(&mut self, value: u8) {
+        self.0.push(value);
+    }
+    fn u32(&mut self, value: u32) {
+        self.0.extend_from_slice(&value.to_be_bytes());
+    }
+    fn u64(&mut self, value: u64) {
+        self.0.extend_from_slice(&value.to_be_bytes());
+    }
+    fn session(&mut self, id: &RelaySessionId) {
+        self.0.extend_from_slice(&id.0);
+    }
+    fn endpoint(&mut self, id: &EndpointId) {
+        self.0.extend_from_slice(id.as_bytes());
+    }
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, len: usize) -> RelayResult<&'a [u8]> {
+        let slice = self
+            .bytes
+            .get(self.offset..self.offset + len)
+            .ok_or_else(|| RelayError::Malformed("control frame truncated".to_string()))?;
+        self.offset += len;
+        Ok(slice)
+    }
+    fn u8(&mut self) -> RelayResult<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn u32(&mut self) -> RelayResult<u32> {
+        Ok(u32::from_be_bytes(
+            self.take(4)?.try_into().unwrap_or([0; 4]),
+        ))
+    }
+    fn u64(&mut self) -> RelayResult<u64> {
+        Ok(u64::from_be_bytes(
+            self.take(8)?.try_into().unwrap_or([0; 8]),
+        ))
+    }
+    fn session(&mut self) -> RelayResult<RelaySessionId> {
+        let mut id = [0u8; 16];
+        id.copy_from_slice(self.take(16)?);
+        Ok(RelaySessionId(id))
+    }
+    fn endpoint(&mut self) -> RelayResult<EndpointId> {
+        let mut raw = [0u8; 32];
+        raw.copy_from_slice(self.take(32)?);
+        EndpointId::from_bytes(&raw)
+            .map_err(|_| RelayError::Malformed("invalid endpoint id in frame".to_string()))
+    }
+    fn finish(&self) -> RelayResult<()> {
+        if self.offset == self.bytes.len() {
+            Ok(())
+        } else {
+            malformed("trailing bytes in control frame")
+        }
+    }
+}
+
+impl RelayControl {
+    fn tag(&self) -> u8 {
+        match self {
+            Self::RegisterPresence { .. } => 1,
+            Self::PresenceRegistered { .. } => 2,
+            Self::UnregisterPresence => 3,
+            Self::Bind { .. } => 4,
+            Self::Invite { .. } => 5,
+            Self::Accept { .. } => 6,
+            Self::Reject { .. } => 7,
+            Self::Bound { .. } => 8,
+            Self::Closed { .. } => 9,
+            Self::Keepalive { .. } => 10,
+        }
+    }
+
+    fn write_body(&self, writer: &mut Writer) {
+        match self {
+            Self::RegisterPresence { features } => writer.u8(features.to_bits()),
+            Self::PresenceRegistered { ttl_secs } => writer.u32(*ttl_secs),
+            Self::UnregisterPresence => {}
+            Self::Bind {
+                session_id,
+                target,
+                requested_bytes_per_sec,
+                requested_session_bytes,
+            } => {
+                writer.session(session_id);
+                writer.endpoint(target);
+                writer.u32(*requested_bytes_per_sec);
+                writer.u64(*requested_session_bytes);
+            }
+            Self::Invite {
+                session_id,
+                initiator,
+                granted_bytes_per_sec,
+                granted_session_bytes,
+            } => {
+                writer.session(session_id);
+                writer.endpoint(initiator);
+                writer.u32(*granted_bytes_per_sec);
+                writer.u64(*granted_session_bytes);
+            }
+            Self::Accept { session_id } | Self::Keepalive { session_id } => {
+                writer.session(session_id);
+            }
+            Self::Reject { session_id, reason } => {
+                writer.session(session_id);
+                writer.u8(reason.to_byte());
+            }
+            Self::Bound {
+                session_id,
+                granted_bytes_per_sec,
+                granted_session_bytes,
+                ttl_secs,
+            } => {
+                writer.session(session_id);
+                writer.u32(*granted_bytes_per_sec);
+                writer.u64(*granted_session_bytes);
+                writer.u32(*ttl_secs);
+            }
+            Self::Closed { session_id, reason } => {
+                writer.session(session_id);
+                writer.u8(reason.to_byte());
+            }
+        }
+    }
+
+    fn read_body(tag: u8, reader: &mut Reader<'_>) -> RelayResult<Self> {
+        let control = match tag {
+            1 => Self::RegisterPresence {
+                features: RelayFeatures::from_bits(reader.u8()?)
+                    .ok_or_else(|| RelayError::Malformed("bad feature bits".to_string()))?,
+            },
+            2 => Self::PresenceRegistered {
+                ttl_secs: reader.u32()?,
+            },
+            3 => Self::UnregisterPresence,
+            4 => Self::Bind {
+                session_id: reader.session()?,
+                target: reader.endpoint()?,
+                requested_bytes_per_sec: reader.u32()?,
+                requested_session_bytes: reader.u64()?,
+            },
+            5 => Self::Invite {
+                session_id: reader.session()?,
+                initiator: reader.endpoint()?,
+                granted_bytes_per_sec: reader.u32()?,
+                granted_session_bytes: reader.u64()?,
+            },
+            6 => Self::Accept {
+                session_id: reader.session()?,
+            },
+            7 => Self::Reject {
+                session_id: reader.session()?,
+                reason: RelayRejectReason::from_byte(reader.u8()?)
+                    .ok_or_else(|| RelayError::Malformed("bad reject reason".to_string()))?,
+            },
+            8 => Self::Bound {
+                session_id: reader.session()?,
+                granted_bytes_per_sec: reader.u32()?,
+                granted_session_bytes: reader.u64()?,
+                ttl_secs: reader.u32()?,
+            },
+            9 => Self::Closed {
+                session_id: reader.session()?,
+                reason: RelayCloseReason::from_byte(reader.u8()?)
+                    .ok_or_else(|| RelayError::Malformed("bad close reason".to_string()))?,
+            },
+            10 => Self::Keepalive {
+                session_id: reader.session()?,
+            },
+            _ => return malformed("unknown control tag"),
+        };
+        reader.finish()?;
+        Ok(control)
+    }
+}
+
+impl RelayFrame {
+    /// Encode to wire bytes (magic + kind + body).
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        match self {
+            Self::Datagram(datagram) => datagram.to_bytes(),
+            Self::Control(control) => {
+                let mut writer = Writer(Vec::with_capacity(80));
+                writer.0.extend_from_slice(&RELAY_FRAME_MAGIC);
+                writer.u8(FRAME_KIND_CONTROL);
+                writer.u8(control.tag());
+                control.write_body(&mut writer);
+                writer.0
+            }
+        }
+    }
+
+    /// Decode wire bytes strictly (exact lengths, known
+    /// magic/kind/tag, valid endpoint ids).
+    ///
+    /// # Errors
+    /// [`RelayError::Malformed`] / [`RelayError::TooLarge`].
+    pub fn from_bytes(bytes: &[u8]) -> RelayResult<Self> {
+        if bytes.len() > MAX_RELAY_DATAGRAM_BYTES {
+            return Err(RelayError::TooLarge(format!(
+                "{} bytes over {MAX_RELAY_DATAGRAM_BYTES}",
+                bytes.len()
+            )));
+        }
+        if bytes.len() < 7 || bytes[..5] != RELAY_FRAME_MAGIC {
+            return malformed("bad relay frame magic");
+        }
+        match bytes[5] {
+            FRAME_KIND_DATAGRAM => Ok(Self::Datagram(SealedDatagram::from_bytes(bytes)?)),
+            FRAME_KIND_CONTROL => {
+                let mut reader = Reader {
+                    bytes: &bytes[7..],
+                    offset: 0,
+                };
+                Ok(Self::Control(RelayControl::read_body(
+                    bytes[6],
+                    &mut reader,
+                )?))
+            }
+            _ => malformed("unknown relay frame kind"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Relay-side service: consent, presence, sessions, caps, abuse
+// ---------------------------------------------------------------------
+
+/// Token bucket: `rate` units/sec, `burst` capacity. Integer
+/// math only; refill is computed from elapsed time on each use.
+#[derive(Clone, Copy, Debug)]
+struct TokenBucket {
+    rate_per_sec: u64,
+    burst: u64,
+    tokens: u64,
+    last_refill: Instant,
+}
+
+impl TokenBucket {
+    fn new(rate_per_sec: u64, burst: u64, now: Instant) -> Self {
+        Self {
+            rate_per_sec,
+            burst,
+            tokens: burst,
+            last_refill: now,
+        }
+    }
+
+    fn try_consume(&mut self, amount: u64, now: Instant) -> bool {
+        let elapsed_ms = now.saturating_duration_since(self.last_refill).as_millis();
+        if elapsed_ms > 0 {
+            let refill = u128::from(self.rate_per_sec) * elapsed_ms / 1000;
+            let refill = u64::try_from(refill).unwrap_or(u64::MAX);
+            self.tokens = self.tokens.saturating_add(refill).min(self.burst);
+            self.last_refill = now;
+        }
+        if amount > self.tokens {
+            return false;
+        }
+        self.tokens -= amount;
+        true
+    }
+}
+
+/// What the transport should do after a control frame / tick.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RelayAction {
+    /// Send this frame to this peer over its relay connection.
+    SendTo {
+        /// Recipient endpoint id.
+        peer: EndpointId,
+        /// Frame to send.
+        frame: RelayFrame,
+    },
+}
+
+/// Why a datagram was not forwarded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RelayDropReason {
+    /// No such session, or it is still pending acceptance.
+    UnknownOrPendingSession,
+    /// Sender is not a party to the session.
+    NotAParty,
+    /// Direction bit does not match the sender's role.
+    WrongDirection,
+    /// Sequence replay / too old (amplification brake).
+    Replay,
+    /// Over the policy datagram size.
+    TooLarge,
+    /// Per-session or global bandwidth bucket empty.
+    RateLimited,
+    /// Granted session byte cap would be exceeded.
+    ByteCapReached,
+    /// Session expired / idle-timed-out / consent no longer live.
+    Expired,
+}
+
+/// Outcome of [`RelayService::handle_datagram`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RelayForward {
+    /// Forward these exact bytes to `to` (unchanged: the relay
+    /// cannot read or alter them without breaking the AEAD).
+    Forward {
+        /// Recipient endpoint id.
+        to: EndpointId,
+        /// Datagram, byte-identical to what arrived.
+        datagram: SealedDatagram,
+    },
+    /// Dropped, with the reason (also counted in stats).
+    Drop(RelayDropReason),
+}
+
+/// Relay counters, for the volunteer's own diagnostics. Counts
+/// only; no peer ids or content are recorded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RelayStats {
+    /// Sessions that reached `Bound`.
+    pub sessions_bound: u64,
+    /// Binds refused (any reason).
+    pub binds_rejected: u64,
+    /// Invites declined by targets.
+    pub invites_declined: u64,
+    /// Datagrams forwarded.
+    pub datagrams_forwarded: u64,
+    /// Bytes forwarded (wire bytes).
+    pub bytes_forwarded: u64,
+    /// Datagrams dropped (any reason).
+    pub datagrams_dropped: u64,
+    /// Control frames dropped by the per-peer rate limit.
+    pub control_rate_limited: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Presence {
+    features: RelayFeatures,
+    expires_at: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionState {
+    Pending,
+    Active,
+}
+
+#[derive(Debug)]
+struct RelaySession {
+    initiator: EndpointId,
+    target: EndpointId,
+    state: SessionState,
+    granted_bytes_per_sec: u32,
+    granted_session_bytes: u64,
+    bytes_forwarded: u64,
+    buckets: [TokenBucket; 2], // [initiator→target, target→initiator]
+    replay: [ReplayWindow; 2],
+    created_at: Instant,
+    expires_at: Instant,
+    last_activity: Instant,
+}
+
+impl RelaySession {
+    fn other_party(&self, peer: &EndpointId) -> Option<(EndpointId, usize)> {
+        if *peer == self.initiator {
+            Some((self.target, 0))
+        } else if *peer == self.target {
+            Some((self.initiator, 1))
+        } else {
+            None
+        }
+    }
+}
+
+/// The volunteer relay engine. Transport-agnostic: feed it
+/// control frames and datagrams with the transport-authenticated
+/// sender id and a monotonic `now`; send back the returned
+/// actions. All caps are enforced here, relay-side.
+#[derive(Debug)]
+pub struct RelayService {
+    consent: RelayConsent,
+    metered: bool,
+    presence: HashMap<EndpointId, Presence>,
+    sessions: HashMap<RelaySessionId, RelaySession>,
+    last_invite: HashMap<(EndpointId, EndpointId), Instant>,
+    control_buckets: HashMap<EndpointId, TokenBucket>,
+    global_bucket: TokenBucket,
+    stats: RelayStats,
+}
+
+impl RelayService {
+    /// A service with the given consent (default: off, relays
+    /// nothing). `now` seeds the global bandwidth bucket.
+    #[must_use]
+    pub fn new(consent: RelayConsent, now: Instant) -> Self {
+        let global_bucket = TokenBucket::new(
+            u64::from(consent.policy.global_bytes_per_sec),
+            u64::from(consent.policy.global_bytes_per_sec),
+            now,
+        );
+        Self {
+            consent,
+            metered: false,
+            presence: HashMap::new(),
+            sessions: HashMap::new(),
+            last_invite: HashMap::new(),
+            control_buckets: HashMap::new(),
+            global_bucket,
+            stats: RelayStats::default(),
+        }
+    }
+
+    /// Current consent.
+    #[must_use]
+    pub fn consent(&self) -> &RelayConsent {
+        &self.consent
+    }
+
+    /// Counters so far.
+    #[must_use]
+    pub fn stats(&self) -> RelayStats {
+        self.stats
+    }
+
+    /// Live sessions (pending + active).
+    #[must_use]
+    pub fn session_count(&self) -> usize {
+        self.sessions.len()
+    }
+
+    /// Presence registrations held.
+    #[must_use]
+    pub fn presence_count(&self) -> usize {
+        self.presence.len()
+    }
+
+    /// Load percent for the capability advertisement.
+    #[must_use]
+    pub fn load_percent(&self) -> u8 {
+        let cap = self.consent.policy.max_sessions.max(1);
+        u8::try_from((self.sessions.len() * 100 / cap).min(100)).unwrap_or(100)
+    }
+
+    /// Apply new consent. If relaying is no longer active
+    /// (revoked, expired, metered-blocked), every session is
+    /// closed with [`RelayCloseReason::ConsentRevoked`] and
+    /// presence is dropped — immediately, not at next expiry.
+    /// Returns the close notifications to send.
+    pub fn set_consent(&mut self, consent: RelayConsent, now: Instant) -> Vec<RelayAction> {
+        self.consent = consent;
+        self.global_bucket.rate_per_sec = u64::from(self.consent.policy.global_bytes_per_sec);
+        self.global_bucket.burst = u64::from(self.consent.policy.global_bytes_per_sec);
+        self.global_bucket.tokens = self.global_bucket.tokens.min(self.global_bucket.burst);
+        if self.consent.is_active(now, self.metered) {
+            Vec::new()
+        } else {
+            self.teardown_all(RelayCloseReason::ConsentRevoked)
+        }
+    }
+
+    /// Tell the service whether the volunteer's connection is
+    /// metered. Going metered without `allow_on_metered` tears
+    /// everything down, like revoking consent.
+    pub fn set_metered(&mut self, metered: bool, now: Instant) -> Vec<RelayAction> {
+        self.metered = metered;
+        if self.consent.is_active(now, self.metered) {
+            Vec::new()
+        } else {
+            self.teardown_all(RelayCloseReason::ConsentRevoked)
+        }
+    }
+
+    fn teardown_all(&mut self, reason: RelayCloseReason) -> Vec<RelayAction> {
+        let mut actions = Vec::new();
+        let mut ids: Vec<RelaySessionId> = self.sessions.keys().copied().collect();
+        ids.sort();
+        for id in ids {
+            if let Some(session) = self.sessions.remove(&id) {
+                for peer in [session.initiator, session.target] {
+                    actions.push(RelayAction::SendTo {
+                        peer,
+                        frame: RelayFrame::Control(RelayControl::Closed {
+                            session_id: id,
+                            reason,
+                        }),
+                    });
+                }
+            }
+        }
+        self.presence.clear();
+        actions
+    }
+
+    fn control_allowed(&mut self, peer: EndpointId, now: Instant) -> bool {
+        // 10 control frames/sec sustained, burst 20, per peer.
+        // The bucket table itself is capped: a flood of distinct
+        // ids cannot grow it without bound (oldest entries are
+        // simply forgotten, resetting their allowance — the
+        // session/presence caps still bound real work).
+        if self.control_buckets.len() > 4096 && !self.control_buckets.contains_key(&peer) {
+            self.control_buckets.clear();
+        }
+        self.control_buckets
+            .entry(peer)
+            .or_insert_with(|| TokenBucket::new(10, 20, now))
+            .try_consume(1, now)
+    }
+
+    fn sessions_of(&self, peer: &EndpointId) -> usize {
+        self.sessions
+            .values()
+            .filter(|s| s.initiator == *peer || s.target == *peer)
+            .count()
+    }
+
+    fn pending_of(&self, initiator: &EndpointId) -> usize {
+        self.sessions
+            .values()
+            .filter(|s| s.state == SessionState::Pending && s.initiator == *initiator)
+            .count()
+    }
+
+    fn reject(
+        &mut self,
+        initiator: EndpointId,
+        session_id: RelaySessionId,
+        reason: RelayRejectReason,
+    ) -> Vec<RelayAction> {
+        self.stats.binds_rejected = self.stats.binds_rejected.saturating_add(1);
+        vec![RelayAction::SendTo {
+            peer: initiator,
+            frame: RelayFrame::Control(RelayControl::Reject { session_id, reason }),
+        }]
+    }
+
+    /// Handle one control frame from authenticated `peer`.
+    /// Returns frames to send (possibly none, possibly to the
+    /// other party). Frames that are relay→peer only (`Invite`,
+    /// `Bound`, `PresenceRegistered`) arriving from a peer are
+    /// ignored: a peer cannot forge relay statements.
+    pub fn handle_control(
+        &mut self,
+        peer: EndpointId,
+        control: RelayControl,
+        now: Instant,
+    ) -> Vec<RelayAction> {
+        if !self.control_allowed(peer, now) {
+            self.stats.control_rate_limited = self.stats.control_rate_limited.saturating_add(1);
+            return Vec::new();
+        }
+        match control {
+            RelayControl::RegisterPresence { features } => {
+                self.register_presence(peer, features, now)
+            }
+            RelayControl::UnregisterPresence => {
+                self.presence.remove(&peer);
+                Vec::new()
+            }
+            RelayControl::Bind {
+                session_id,
+                target,
+                requested_bytes_per_sec,
+                requested_session_bytes,
+            } => self.bind(
+                peer,
+                session_id,
+                target,
+                requested_bytes_per_sec,
+                requested_session_bytes,
+                now,
+            ),
+            RelayControl::Accept { session_id } => self.accept(peer, session_id, now),
+            RelayControl::Reject { session_id, .. } => self.decline(peer, session_id),
+            RelayControl::Closed { session_id, .. } => self.close(peer, session_id),
+            RelayControl::Keepalive { session_id } => {
+                self.keepalive(peer, session_id, now);
+                Vec::new()
+            }
+            // Relay→peer statements; never accepted from a peer.
+            RelayControl::PresenceRegistered { .. }
+            | RelayControl::Invite { .. }
+            | RelayControl::Bound { .. } => Vec::new(),
+        }
+    }
+
+    fn register_presence(
+        &mut self,
+        peer: EndpointId,
+        features: RelayFeatures,
+        now: Instant,
+    ) -> Vec<RelayAction> {
+        let policy = self.consent.policy;
+        if !self.consent.is_active(now, self.metered)
+            || self.consent.blocked.contains(&peer)
+            || (!features.messaging && !features.calls)
+        {
+            return Vec::new();
+        }
+        if !self.presence.contains_key(&peer) && self.presence.len() >= policy.max_presence {
+            return Vec::new();
+        }
+        self.presence.insert(
+            peer,
+            Presence {
+                features,
+                expires_at: now + policy.presence_ttl,
+            },
+        );
+        vec![RelayAction::SendTo {
+            peer,
+            frame: RelayFrame::Control(RelayControl::PresenceRegistered {
+                ttl_secs: u32::try_from(policy.presence_ttl.as_secs()).unwrap_or(u32::MAX),
+            }),
+        }]
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind(
+        &mut self,
+        initiator: EndpointId,
+        session_id: RelaySessionId,
+        target: EndpointId,
+        requested_bytes_per_sec: u32,
+        requested_session_bytes: u64,
+        now: Instant,
+    ) -> Vec<RelayAction> {
+        let policy = self.consent.policy;
+        if initiator == target || self.sessions.contains_key(&session_id) {
+            return self.reject(initiator, session_id, RelayRejectReason::InvalidSession);
+        }
+        if !self.consent.is_active(now, self.metered) {
+            return self.reject(initiator, session_id, RelayRejectReason::ConsentOff);
+        }
+        if !self.consent.permits(&initiator, &target, now, self.metered) {
+            return self.reject(initiator, session_id, RelayRejectReason::NotPermitted);
+        }
+        if self.sessions.len() >= policy.max_sessions
+            || self.sessions_of(&initiator) >= policy.max_sessions_per_peer
+            || self.sessions_of(&target) >= policy.max_sessions_per_peer
+            || self.pending_of(&initiator) >= policy.max_pending_invites_per_peer
+        {
+            return self.reject(initiator, session_id, RelayRejectReason::AtCapacity);
+        }
+        if let Some(last) = self.last_invite.get(&(initiator, target)) {
+            if now.saturating_duration_since(*last) < policy.invite_cooldown {
+                return self.reject(initiator, session_id, RelayRejectReason::Cooldown);
+            }
+        }
+        // Presence only counts while unexpired and still offering
+        // at least one relayed feature (registration rejects
+        // featureless presence; re-checking here keeps bind honest
+        // if a registration path ever changes).
+        let target_present = self.presence.get(&target).is_some_and(|presence| {
+            now < presence.expires_at && (presence.features.messaging || presence.features.calls)
+        });
+        if !target_present {
+            self.presence.remove(&target);
+            return self.reject(initiator, session_id, RelayRejectReason::TargetOffline);
+        }
+        // Clamp requested caps to policy; 0 means "policy default".
+        let granted_bytes_per_sec = if requested_bytes_per_sec == 0 {
+            policy.bytes_per_sec_per_session
+        } else {
+            requested_bytes_per_sec.min(policy.bytes_per_sec_per_session)
+        };
+        let granted_session_bytes = if requested_session_bytes == 0 {
+            policy.max_session_bytes
+        } else {
+            requested_session_bytes.min(policy.max_session_bytes)
+        };
+        self.last_invite.insert((initiator, target), now);
+        // Bound the cooldown table like the control buckets.
+        if self.last_invite.len() > 4096 {
+            self.last_invite
+                .retain(|_, at| now.saturating_duration_since(*at) < policy.invite_cooldown);
+        }
+        let bucket = TokenBucket::new(
+            u64::from(granted_bytes_per_sec),
+            u64::from(policy.burst_bytes),
+            now,
+        );
+        self.sessions.insert(
+            session_id,
+            RelaySession {
+                initiator,
+                target,
+                state: SessionState::Pending,
+                granted_bytes_per_sec,
+                granted_session_bytes,
+                bytes_forwarded: 0,
+                buckets: [bucket, bucket],
+                replay: [ReplayWindow::default(), ReplayWindow::default()],
+                created_at: now,
+                expires_at: now + policy.pending_ttl,
+                last_activity: now,
+            },
+        );
+        vec![RelayAction::SendTo {
+            peer: target,
+            frame: RelayFrame::Control(RelayControl::Invite {
+                session_id,
+                initiator,
+                granted_bytes_per_sec,
+                granted_session_bytes,
+            }),
+        }]
+    }
+
+    fn accept(
+        &mut self,
+        peer: EndpointId,
+        session_id: RelaySessionId,
+        now: Instant,
+    ) -> Vec<RelayAction> {
+        let policy = self.consent.policy;
+        let Some(session) = self.sessions.get_mut(&session_id) else {
+            return Vec::new();
+        };
+        // Only the invited target can accept, only while pending
+        // and unexpired, only while consent is still live.
+        if session.state != SessionState::Pending
+            || session.target != peer
+            || now >= session.expires_at
+            || !self.consent.is_active(now, self.metered)
+        {
+            return Vec::new();
+        }
+        session.state = SessionState::Active;
+        // Absolute lifetime cap from creation (pending invite time
+        // plus the active duration), so a late accept cannot stretch
+        // a session past what the volunteer's policy granted.
+        session.expires_at = (now + policy.max_session_duration)
+            .min(session.created_at + policy.pending_ttl + policy.max_session_duration);
+        session.last_activity = now;
+        let bound = RelayControl::Bound {
+            session_id,
+            granted_bytes_per_sec: session.granted_bytes_per_sec,
+            granted_session_bytes: session.granted_session_bytes,
+            ttl_secs: u32::try_from(policy.max_session_duration.as_secs()).unwrap_or(u32::MAX),
+        };
+        let (initiator, target) = (session.initiator, session.target);
+        self.stats.sessions_bound = self.stats.sessions_bound.saturating_add(1);
+        vec![
+            RelayAction::SendTo {
+                peer: initiator,
+                frame: RelayFrame::Control(bound.clone()),
+            },
+            RelayAction::SendTo {
+                peer: target,
+                frame: RelayFrame::Control(bound),
+            },
+        ]
+    }
+
+    fn decline(&mut self, peer: EndpointId, session_id: RelaySessionId) -> Vec<RelayAction> {
+        let Some(session) = self.sessions.get(&session_id) else {
+            return Vec::new();
+        };
+        if session.state != SessionState::Pending || session.target != peer {
+            return Vec::new();
+        }
+        let initiator = session.initiator;
+        self.sessions.remove(&session_id);
+        self.stats.invites_declined = self.stats.invites_declined.saturating_add(1);
+        self.reject(initiator, session_id, RelayRejectReason::Declined)
+    }
+
+    fn close(&mut self, peer: EndpointId, session_id: RelaySessionId) -> Vec<RelayAction> {
+        let Some(session) = self.sessions.get(&session_id) else {
+            return Vec::new();
+        };
+        let Some((other, _)) = session.other_party(&peer) else {
+            return Vec::new();
+        };
+        self.sessions.remove(&session_id);
+        vec![RelayAction::SendTo {
+            peer: other,
+            frame: RelayFrame::Control(RelayControl::Closed {
+                session_id,
+                reason: RelayCloseReason::PeerClosed,
+            }),
+        }]
+    }
+
+    fn keepalive(&mut self, peer: EndpointId, session_id: RelaySessionId, now: Instant) {
+        let policy = self.consent.policy;
+        if session_id.0 == [0u8; 16] {
+            if let Some(presence) = self.presence.get_mut(&peer) {
+                if now < presence.expires_at {
+                    presence.expires_at = now + policy.presence_ttl;
+                }
+            }
+            return;
+        }
+        if let Some(session) = self.sessions.get_mut(&session_id) {
+            if session.other_party(&peer).is_some()
+                && session.state == SessionState::Active
+                && now < session.expires_at
+            {
+                session.last_activity = now;
+            }
+        }
+    }
+
+    /// Forward one sealed datagram from authenticated `peer`,
+    /// enforcing session state, party/direction, replay window,
+    /// size, per-session + global rate, total byte cap, expiry
+    /// and idle timeout. The datagram is forwarded byte-identical
+    /// or dropped; the relay never modifies it.
+    pub fn handle_datagram(
+        &mut self,
+        peer: EndpointId,
+        datagram: SealedDatagram,
+        now: Instant,
+    ) -> RelayForward {
+        let drop = |service: &mut Self, reason: RelayDropReason| {
+            service.stats.datagrams_dropped = service.stats.datagrams_dropped.saturating_add(1);
+            RelayForward::Drop(reason)
+        };
+        let wire_len = DATAGRAM_HEADER_BYTES + datagram.ciphertext.len();
+        if wire_len > self.consent.policy.max_datagram_bytes {
+            return drop(self, RelayDropReason::TooLarge);
+        }
+        if !self.consent.is_active(now, self.metered) {
+            return drop(self, RelayDropReason::Expired);
+        }
+        let Some(session) = self.sessions.get_mut(&datagram.session_id) else {
+            return drop(self, RelayDropReason::UnknownOrPendingSession);
+        };
+        if session.state != SessionState::Active {
+            return drop(self, RelayDropReason::UnknownOrPendingSession);
+        }
+        let Some((to, direction)) = session.other_party(&peer) else {
+            return drop(self, RelayDropReason::NotAParty);
+        };
+        if datagram.from_responder != (direction == 1) {
+            return drop(self, RelayDropReason::WrongDirection);
+        }
+        if now >= session.expires_at
+            || now.saturating_duration_since(session.last_activity)
+                > self.consent.policy.idle_timeout
+        {
+            let session_id = datagram.session_id;
+            self.sessions.remove(&session_id);
+            return drop(self, RelayDropReason::Expired);
+        }
+        // Replay peek: a rate-limited datagram must not consume
+        // its seq either — the sender may retry it legitimately.
+        let mut probe = session.replay[direction];
+        if !probe.check_and_mark(datagram.seq) {
+            return drop(self, RelayDropReason::Replay);
+        }
+        let wire_bytes = u64::try_from(wire_len).unwrap_or(u64::MAX);
+        if session.bytes_forwarded.saturating_add(wire_bytes) > session.granted_session_bytes {
+            return drop(self, RelayDropReason::ByteCapReached);
+        }
+        if !session.buckets[direction].try_consume(wire_bytes, now) {
+            return drop(self, RelayDropReason::RateLimited);
+        }
+        if !self.global_bucket.try_consume(wire_bytes, now) {
+            return drop(self, RelayDropReason::RateLimited);
+        }
+        session.replay[direction] = probe;
+        session.bytes_forwarded = session.bytes_forwarded.saturating_add(wire_bytes);
+        session.last_activity = now;
+        self.stats.datagrams_forwarded = self.stats.datagrams_forwarded.saturating_add(1);
+        self.stats.bytes_forwarded = self.stats.bytes_forwarded.saturating_add(wire_bytes);
+        RelayForward::Forward { to, datagram }
+    }
+
+    /// Expire presence, pending invites, and active sessions
+    /// (lifetime or idle). Returns close notifications to send.
+    /// Call periodically (e.g. every few seconds) and before
+    /// advertising load.
+    pub fn tick(&mut self, now: Instant) -> Vec<RelayAction> {
+        self.presence
+            .retain(|_, presence| now < presence.expires_at);
+        if !self.consent.is_active(now, self.metered) && !self.sessions.is_empty() {
+            return self.teardown_all(RelayCloseReason::ConsentRevoked);
+        }
+        let idle_timeout = self.consent.policy.idle_timeout;
+        let mut expired: Vec<(RelaySessionId, RelayCloseReason)> = self
+            .sessions
+            .iter()
+            .filter_map(|(id, session)| {
+                if now >= session.expires_at {
+                    let reason = if session.state == SessionState::Pending {
+                        RelayCloseReason::InviteExpired
+                    } else {
+                        RelayCloseReason::Expired
+                    };
+                    Some((*id, reason))
+                } else if session.state == SessionState::Active
+                    && now.saturating_duration_since(session.last_activity) > idle_timeout
+                {
+                    Some((*id, RelayCloseReason::Expired))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        expired.sort_by_key(|(id, _)| *id);
+        let mut actions = Vec::new();
+        for (id, reason) in expired {
+            if let Some(session) = self.sessions.remove(&id) {
+                // Pending expiry notifies the initiator (the
+                // target never agreed to anything); active expiry
+                // notifies both.
+                let peers: &[EndpointId] = if session.state == SessionState::Pending {
+                    &[session.initiator]
+                } else {
+                    &[session.initiator, session.target]
+                };
+                for peer in peers {
+                    actions.push(RelayAction::SendTo {
+                        peer: *peer,
+                        frame: RelayFrame::Control(RelayControl::Closed {
+                            session_id: id,
+                            reason,
+                        }),
+                    });
+                }
+            }
+        }
+        actions
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iroh::SecretKey;
+
+    fn peer() -> EndpointId {
+        SecretKey::generate().public()
+    }
+
+    fn capability(relay: EndpointId) -> RelayCapability {
+        RelayCapability::new(
+            relay,
+            RelayFeatures::all(),
+            256 * 1024,
+            128 * 1024 * 1024,
+            25,
+            2_000_000_000,
+        )
+        .unwrap()
+    }
+
+    fn anyone_service(now: Instant) -> RelayService {
+        RelayService::new(
+            RelayConsent::opt_in(RelayPolicy::default(), RelayAudience::Anyone).unwrap(),
+            now,
+        )
+    }
+
+    /// Register `target`, bind `initiator`→`target`, accept.
+    /// Returns the session id.
+    fn bound_session(
+        service: &mut RelayService,
+        initiator: EndpointId,
+        target: EndpointId,
+        session_id: RelaySessionId,
+        now: Instant,
+    ) -> RelaySessionId {
+        let actions = service.handle_control(
+            target,
+            RelayControl::RegisterPresence {
+                features: RelayFeatures::all(),
+            },
+            now,
+        );
+        assert_eq!(actions.len(), 1, "presence ack expected: {actions:?}");
+        let actions = service.handle_control(
+            initiator,
+            RelayControl::Bind {
+                session_id,
+                target,
+                requested_bytes_per_sec: 0,
+                requested_session_bytes: 0,
+            },
+            now,
+        );
+        assert!(
+            matches!(
+                &actions[..],
+                [RelayAction::SendTo {
+                    peer,
+                    frame: RelayFrame::Control(RelayControl::Invite { .. })
+                }] if *peer == target
+            ),
+            "invite to target expected: {actions:?}"
+        );
+        let actions = service.handle_control(target, RelayControl::Accept { session_id }, now);
+        assert_eq!(actions.len(), 2, "Bound to both parties: {actions:?}");
+        session_id
+    }
+
+    fn peer_sessions(
+        initiator: EndpointId,
+        target: EndpointId,
+        now: Instant,
+    ) -> (RelayPeerSession, RelayPeerSession, RelaySessionId) {
+        let keys = RelaySessionKeys::derive(&[7u8; 32], &initiator, &target);
+        let session_id = keys.session_id();
+        let ttl = Duration::from_secs(30 * 60);
+        (
+            RelayPeerSession::new(
+                keys.clone(),
+                RelayRole::Initiator,
+                128 * 1024 * 1024,
+                ttl,
+                now,
+            ),
+            RelayPeerSession::new(keys, RelayRole::Responder, 128 * 1024 * 1024, ttl, now),
+            session_id,
+        )
+    }
+
+    #[test]
+    fn relay_capability_user_data_round_trip_and_binding() {
+        let relay = peer();
+        let cap = capability(relay);
+        let segment = cap.to_user_data_segment();
+        assert!(segment.starts_with(RELAY_USER_DATA_PREFIX));
+        assert_eq!(segment.len(), 9 + 28, "compact segment: {segment}");
+        assert_eq!(
+            RelayCapability::from_user_data_segment(&segment, relay),
+            Some(cap)
+        );
+        // Bound to the record key: decoded under another id it
+        // names that id, never the original volunteer.
+        let other = peer();
+        assert_eq!(
+            RelayCapability::from_user_data_segment(&segment, other)
+                .unwrap()
+                .relay,
+            other
+        );
+        // Malformed segments never half-parse.
+        for bad in [
+            "",
+            "yzrelay1-",
+            "yzrelay1-!!!",
+            "yzpush1-AAAA",
+            "yzrelay2-AAAA",
+        ] {
+            assert_eq!(
+                RelayCapability::from_user_data_segment(bad, relay),
+                None,
+                "{bad}"
+            );
+        }
+        // Combined with a push segment and split back losslessly.
+        let push = "eXpwdXNoMTt1cD1odHRwczovL2V4YW1wbGU";
+        let combined = combine_user_data(Some(push), Some(&cap)).unwrap();
+        assert!(combined.len() <= MAX_DHT_USER_DATA_BYTES);
+        assert_eq!(
+            split_user_data(&combined),
+            (Some(push.to_string()), Some(segment.clone()))
+        );
+        assert_eq!(capability_from_user_data(&combined, relay), Some(cap));
+        // Legacy push-only and relay-only values split correctly.
+        assert_eq!(split_user_data(push), (Some(push.to_string()), None));
+        assert_eq!(split_user_data(&segment), (None, Some(segment)));
+        assert_eq!(combine_user_data(None, None), None);
+        // Over-limit combination is refused, not truncated.
+        let long_push = "A".repeat(230);
+        assert_eq!(combine_user_data(Some(&long_push), Some(&cap)), None);
+        // Freshness.
+        assert!(cap.is_fresh(1_999_999_999));
+        assert!(!cap.is_fresh(2_000_000_000));
+    }
+
+    #[test]
+    fn relay_capability_and_policy_validation_ceilings() {
+        let relay = peer();
+        assert!(RelayCapability::new(relay, RelayFeatures::all(), 0, 1024, 0, 100).is_err());
+        assert!(
+            RelayCapability::new(
+                relay,
+                RelayFeatures::all(),
+                MAX_POLICY_BYTES_PER_SEC + 1,
+                1024,
+                0,
+                100
+            )
+            .is_err()
+        );
+        assert!(RelayCapability::new(relay, RelayFeatures::default(), 1024, 1024, 0, 100).is_err());
+        assert!(RelayCapability::new(relay, RelayFeatures::all(), 1024, 1024, 101, 100).is_err());
+        let mut policy = RelayPolicy::default();
+        assert!(policy.validate().is_ok());
+        policy.max_sessions = MAX_POLICY_SESSIONS + 1;
+        assert!(policy.validate().is_err());
+        policy = RelayPolicy::default();
+        policy.bytes_per_sec_per_session = 0;
+        assert!(RelayConsent::opt_in(policy, RelayAudience::Anyone).is_err());
+        // Default consent is off and admits nobody.
+        let consent = RelayConsent::default();
+        assert!(!consent.enabled);
+        assert!(!consent.permits(&peer(), &peer(), Instant::now(), false));
+    }
+
+    #[test]
+    fn relay_candidate_ranking_filters_and_orders() {
+        let now = 1_000_000;
+        let me = peer();
+        let mk = |load: u8, rate: u32, trusted: bool, fresh: bool| {
+            let relay = peer();
+            RelayCandidate {
+                capability: RelayCapability::new(
+                    relay,
+                    RelayFeatures::all(),
+                    rate,
+                    64 * 1024 * 1024,
+                    load,
+                    if fresh { now + 3600 } else { now - 1 },
+                )
+                .unwrap(),
+                addr: EndpointAddr::new(relay),
+                trusted_contact: trusted,
+                rtt_ms: None,
+            }
+        };
+        let stale = mk(0, 1024 * 1024, true, false);
+        let full = mk(100, 1024 * 1024, true, true);
+        let slow = mk(0, 1024, true, true);
+        let stranger_fast = mk(10, 1024 * 1024, false, true);
+        let contact_busy = mk(80, 256 * 1024, true, true);
+        let contact_idle = mk(5, 256 * 1024, true, true);
+        let ranked = rank_relay_candidates(
+            [
+                stale,
+                full,
+                slow,
+                stranger_fast.clone(),
+                contact_busy.clone(),
+                contact_idle.clone(),
+            ],
+            now,
+            RelayFeatures {
+                messaging: true,
+                calls: false,
+            },
+            64 * 1024,
+            Some(me),
+            10,
+        );
+        let ids: Vec<EndpointId> = ranked.iter().map(|c| c.capability.relay).collect();
+        assert_eq!(
+            ids,
+            vec![
+                contact_idle.capability.relay,
+                contact_busy.capability.relay,
+                stranger_fast.capability.relay,
+            ],
+            "trusted first (idle before busy), then strangers; stale/full/slow dropped"
+        );
+    }
+
+    #[test]
+    fn relay_fallback_ordering_direct_holepunch_relay() {
+        let relay_a = peer();
+        let relay_b = peer();
+        let input = RoutePlanInput {
+            has_direct_addr: true,
+            has_reflexive_addr: true,
+            nat: NatKind::SymmetricOrCgnat,
+            relay_use_consented: true,
+            relay_candidates: vec![relay_a, relay_b],
+            total_budget: Duration::from_secs(60),
+        };
+        let mut planner = FallbackPlanner::new(&input);
+        let kinds: Vec<RouteKind> = planner.attempts().iter().map(|a| a.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                RouteKind::Direct,
+                RouteKind::HolePunch,
+                RouteKind::Relay,
+                RouteKind::Relay
+            ]
+        );
+        // Symmetric NAT shortens hole-punch; order is unchanged.
+        assert_eq!(planner.attempts()[1].timeout, Duration::from_secs(2));
+        assert_eq!(planner.current().unwrap().kind, RouteKind::Direct);
+        assert_eq!(planner.record_failure().unwrap().kind, RouteKind::HolePunch);
+        let relay_attempt = planner.record_failure().unwrap();
+        assert_eq!(relay_attempt.kind, RouteKind::Relay);
+        assert_eq!(relay_attempt.relay, Some(relay_a));
+        assert_eq!(planner.record_success(), Some(RouteKind::Relay));
+        assert_eq!(planner.succeeded(), Some(RouteKind::Relay));
+        assert!(planner.current().is_none());
+
+        // No relay consent: relay is never attempted, even with
+        // candidates and both earlier routes failing.
+        let mut planner = FallbackPlanner::new(&RoutePlanInput {
+            relay_use_consented: false,
+            ..input.clone()
+        });
+        assert!(
+            planner
+                .attempts()
+                .iter()
+                .all(|a| a.kind != RouteKind::Relay)
+        );
+        planner.record_failure();
+        planner.record_failure();
+        assert!(planner.is_exhausted());
+
+        // No addresses and no candidates: honest empty plan.
+        let planner = FallbackPlanner::new(&RoutePlanInput {
+            has_direct_addr: false,
+            has_reflexive_addr: false,
+            relay_candidates: Vec::new(),
+            ..input
+        });
+        assert!(planner.attempts().is_empty());
+        assert!(planner.is_exhausted());
+    }
+
+    #[test]
+    fn relay_sealed_datagram_relay_cannot_read_or_forge() {
+        let now = Instant::now();
+        let (initiator, target) = (peer(), peer());
+        let (mut alice, mut bob, session_id) = peer_sessions(initiator, target, now);
+        let mut service = anyone_service(now);
+        bound_session(&mut service, initiator, target, session_id, now);
+
+        let secret_text = b"meet at the usual place, bring the ledger";
+        let datagram = alice
+            .seal(RelayPayloadKind::Data, secret_text, now)
+            .unwrap();
+        // Ciphertext does not contain the plaintext, and the wire
+        // form round-trips through the frame codec.
+        assert!(
+            !datagram
+                .ciphertext
+                .windows(secret_text.len())
+                .any(|w| w == secret_text)
+        );
+        let wire = RelayFrame::Datagram(datagram.clone()).to_bytes();
+        assert_eq!(
+            RelayFrame::from_bytes(&wire).unwrap(),
+            RelayFrame::Datagram(datagram.clone())
+        );
+        // Relay forwards byte-identical; bob opens it.
+        let forwarded = service.handle_datagram(initiator, datagram.clone(), now);
+        let RelayForward::Forward { to, datagram: fwd } = forwarded else {
+            panic!("expected forward, got {forwarded:?}");
+        };
+        assert_eq!(to, target);
+        assert_eq!(fwd, datagram);
+        let (kind, payload) = bob.open(&fwd, now).unwrap();
+        assert_eq!(kind, RelayPayloadKind::Data);
+        assert_eq!(payload, secret_text);
+        // Replay: relay drops it, and bob would too.
+        assert_eq!(
+            service.handle_datagram(initiator, datagram.clone(), now),
+            RelayForward::Drop(RelayDropReason::Replay)
+        );
+        assert!(bob.open(&datagram, now).is_err());
+        // Tamper: flipping a ciphertext or header byte fails AEAD.
+        let mut forged = alice.seal(RelayPayloadKind::Data, b"second", now).unwrap();
+        forged.ciphertext[20] ^= 1;
+        assert!(bob.open(&forged, now).is_err());
+        let mut forged = alice.seal(RelayPayloadKind::Data, b"third", now).unwrap();
+        forged.seq += 100;
+        assert!(bob.open(&forged, now).is_err());
+        // Reflection: alice's own datagram back to alice fails.
+        let own = alice.seal(RelayPayloadKind::Ping, b"", now).unwrap();
+        assert!(alice.open(&own, now).is_err());
+        // Wrong session secret: a third party deriving keys from
+        // another secret cannot open anything.
+        let wrong_keys = RelaySessionKeys::derive(&[9u8; 32], &initiator, &target);
+        let mut eve = RelayPeerSession::new(
+            wrong_keys,
+            RelayRole::Responder,
+            u64::MAX,
+            Duration::from_secs(60),
+            now,
+        );
+        assert!(eve.open(&own, now).is_err());
+        // Reverse direction works with its own key/seq space.
+        let reply = bob.seal(RelayPayloadKind::Pong, b"ok", now).unwrap();
+        assert!(matches!(
+            service.handle_datagram(target, reply.clone(), now),
+            RelayForward::Forward { to, .. } if to == initiator
+        ));
+        assert_eq!(alice.open(&reply, now).unwrap().1, b"ok");
+        assert_eq!(service.stats().datagrams_forwarded, 2);
+    }
+
+    #[test]
+    fn relay_consent_gates_presence_bind_and_revoke_tears_down() {
+        let now = Instant::now();
+        let (initiator, target) = (peer(), peer());
+        let (_, _, session_id) = peer_sessions(initiator, target, now);
+        // Default consent off: no presence ack, bind refused.
+        let mut service = RelayService::new(RelayConsent::default(), now);
+        assert!(
+            service
+                .handle_control(
+                    target,
+                    RelayControl::RegisterPresence {
+                        features: RelayFeatures::all()
+                    },
+                    now
+                )
+                .is_empty()
+        );
+        let actions = service.handle_control(
+            initiator,
+            RelayControl::Bind {
+                session_id,
+                target,
+                requested_bytes_per_sec: 0,
+                requested_session_bytes: 0,
+            },
+            now,
+        );
+        assert!(matches!(
+            &actions[..],
+            [RelayAction::SendTo {
+                frame: RelayFrame::Control(RelayControl::Reject {
+                    reason: RelayRejectReason::ConsentOff,
+                    ..
+                }),
+                ..
+            }]
+        ));
+        // Opt in, bind a live session, then revoke: both parties
+        // are notified and nothing forwards afterwards.
+        let mut service = anyone_service(now);
+        bound_session(&mut service, initiator, target, session_id, now);
+        assert_eq!(service.session_count(), 1);
+        let mut revoked = service.consent().clone();
+        revoked.revoke();
+        let actions = service.set_consent(revoked, now);
+        assert_eq!(actions.len(), 2);
+        assert_eq!(service.session_count(), 0);
+        assert_eq!(service.presence_count(), 0);
+        // Metered without allow_on_metered behaves the same.
+        let mut service = anyone_service(now);
+        bound_session(&mut service, initiator, target, session_id, now);
+        let actions = service.set_metered(true, now);
+        assert_eq!(actions.len(), 2);
+        assert_eq!(service.session_count(), 0);
+    }
+
+    #[test]
+    fn relay_audience_blocklist_and_target_consent() {
+        let now = Instant::now();
+        let (initiator, target, stranger) = (peer(), peer(), peer());
+        let (_, _, session_id) = peer_sessions(initiator, target, now);
+        // Contacts-only: stranger initiator refused before any
+        // invite; listed contact gets through.
+        let mut contacts = HashSet::new();
+        contacts.insert(initiator);
+        let mut service = RelayService::new(
+            RelayConsent::opt_in(
+                RelayPolicy::default(),
+                RelayAudience::ContactsOnly(contacts),
+            )
+            .unwrap(),
+            now,
+        );
+        service.handle_control(
+            target,
+            RelayControl::RegisterPresence {
+                features: RelayFeatures::all(),
+            },
+            now,
+        );
+        let actions = service.handle_control(
+            stranger,
+            RelayControl::Bind {
+                session_id,
+                target,
+                requested_bytes_per_sec: 0,
+                requested_session_bytes: 0,
+            },
+            now,
+        );
+        assert!(matches!(
+            &actions[..],
+            [RelayAction::SendTo {
+                frame: RelayFrame::Control(RelayControl::Reject {
+                    reason: RelayRejectReason::NotPermitted,
+                    ..
+                }),
+                ..
+            }]
+        ));
+        assert_eq!(service.session_count(), 0);
+        // Target declines: initiator is told, session is gone,
+        // and an immediate re-invite hits the cooldown.
+        let actions = service.handle_control(
+            initiator,
+            RelayControl::Bind {
+                session_id,
+                target,
+                requested_bytes_per_sec: 0,
+                requested_session_bytes: 0,
+            },
+            now,
+        );
+        assert_eq!(actions.len(), 1);
+        // A third party cannot accept on the target's behalf.
+        assert!(
+            service
+                .handle_control(stranger, RelayControl::Accept { session_id }, now)
+                .is_empty()
+        );
+        let actions = service.handle_control(
+            target,
+            RelayControl::Reject {
+                session_id,
+                reason: RelayRejectReason::Declined,
+            },
+            now,
+        );
+        assert!(matches!(
+            &actions[..],
+            [RelayAction::SendTo {
+                peer,
+                frame: RelayFrame::Control(RelayControl::Reject {
+                    reason: RelayRejectReason::Declined,
+                    ..
+                })
+            }] if *peer == initiator
+        ));
+        assert_eq!(service.session_count(), 0);
+        let actions = service.handle_control(
+            initiator,
+            RelayControl::Bind {
+                session_id,
+                target,
+                requested_bytes_per_sec: 0,
+                requested_session_bytes: 0,
+            },
+            now,
+        );
+        assert!(matches!(
+            &actions[..],
+            [RelayAction::SendTo {
+                frame: RelayFrame::Control(RelayControl::Reject {
+                    reason: RelayRejectReason::Cooldown,
+                    ..
+                }),
+                ..
+            }]
+        ));
+        // Blocklist: even an Anyone relay refuses a blocked party.
+        let mut consent =
+            RelayConsent::opt_in(RelayPolicy::default(), RelayAudience::Anyone).unwrap();
+        consent.blocked.insert(target);
+        let mut service = RelayService::new(consent, now);
+        service.handle_control(
+            target,
+            RelayControl::RegisterPresence {
+                features: RelayFeatures::all(),
+            },
+            now,
+        );
+        let actions = service.handle_control(
+            initiator,
+            RelayControl::Bind {
+                session_id,
+                target,
+                requested_bytes_per_sec: 0,
+                requested_session_bytes: 0,
+            },
+            now + Duration::from_secs(60),
+        );
+        assert!(matches!(
+            &actions[..],
+            [RelayAction::SendTo {
+                frame: RelayFrame::Control(RelayControl::Reject {
+                    reason: RelayRejectReason::NotPermitted,
+                    ..
+                }),
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn relay_caps_rate_bytes_size_and_clamping() {
+        let now = Instant::now();
+        let (initiator, target) = (peer(), peer());
+        // Tiny policy: 1 KiB/s, 2 KiB burst, 3 KiB session cap.
+        let policy = RelayPolicy {
+            bytes_per_sec_per_session: 1024,
+            burst_bytes: 2048,
+            global_bytes_per_sec: 4096,
+            max_session_bytes: 3072,
+            ..RelayPolicy::default()
+        };
+        let mut service = RelayService::new(
+            RelayConsent::opt_in(policy, RelayAudience::Anyone).unwrap(),
+            now,
+        );
+        let (mut alice, _bob, session_id) = peer_sessions(initiator, target, now);
+        service.handle_control(
+            target,
+            RelayControl::RegisterPresence {
+                features: RelayFeatures::all(),
+            },
+            now,
+        );
+        // Requesting far over policy is clamped in the invite.
+        let actions = service.handle_control(
+            initiator,
+            RelayControl::Bind {
+                session_id,
+                target,
+                requested_bytes_per_sec: u32::MAX,
+                requested_session_bytes: u64::MAX,
+            },
+            now,
+        );
+        assert!(matches!(
+            &actions[..],
+            [RelayAction::SendTo {
+                frame: RelayFrame::Control(RelayControl::Invite {
+                    granted_bytes_per_sec: 1024,
+                    granted_session_bytes: 3072,
+                    ..
+                }),
+                ..
+            }]
+        ));
+        service.handle_control(target, RelayControl::Accept { session_id }, now);
+        // Burst allows ~2 KiB immediately, then rate-limits.
+        let big = vec![0u8; 1500];
+        let d1 = alice.seal(RelayPayloadKind::Data, &big, now).unwrap();
+        assert!(matches!(
+            service.handle_datagram(initiator, d1, now),
+            RelayForward::Forward { .. }
+        ));
+        let d2 = alice.seal(RelayPayloadKind::Data, &big, now).unwrap();
+        assert_eq!(
+            service.handle_datagram(initiator, d2.clone(), now),
+            RelayForward::Drop(RelayDropReason::RateLimited)
+        );
+        // The rate-limited seq was not consumed: after refill the
+        // same datagram forwards (but then the byte cap bites).
+        let later = now + Duration::from_secs(2);
+        assert!(matches!(
+            service.handle_datagram(initiator, d2, later),
+            RelayForward::Forward { .. }
+        ));
+        let d3 = alice.seal(RelayPayloadKind::Data, b"x", later).unwrap();
+        assert_eq!(
+            service.handle_datagram(initiator, d3, later + Duration::from_secs(2)),
+            RelayForward::Drop(RelayDropReason::ByteCapReached)
+        );
+        // Oversize plaintext cannot even be sealed; oversize wire
+        // datagrams are dropped by the relay.
+        assert!(
+            alice
+                .seal(
+                    RelayPayloadKind::Data,
+                    &vec![0u8; MAX_RELAY_PLAINTEXT_BYTES + 1],
+                    now
+                )
+                .is_err()
+        );
+        let oversize = SealedDatagram {
+            session_id,
+            seq: 99,
+            from_responder: false,
+            ciphertext: vec![0u8; MAX_RELAY_DATAGRAM_BYTES],
+        };
+        assert_eq!(
+            service.handle_datagram(initiator, oversize, later),
+            RelayForward::Drop(RelayDropReason::TooLarge)
+        );
+        // Non-party and wrong-direction datagrams are dropped.
+        let stranger = peer();
+        let d4 = alice.seal(RelayPayloadKind::Data, b"hi", now).unwrap();
+        assert_eq!(
+            service.handle_datagram(stranger, d4.clone(), later),
+            RelayForward::Drop(RelayDropReason::NotAParty)
+        );
+        let mut flipped = d4;
+        flipped.from_responder = true;
+        assert_eq!(
+            service.handle_datagram(initiator, flipped, later),
+            RelayForward::Drop(RelayDropReason::WrongDirection)
+        );
+    }
+
+    #[test]
+    fn relay_abuse_caps_pending_sessions_presence_control_rate() {
+        let now = Instant::now();
+        let policy = RelayPolicy {
+            max_sessions: 2,
+            max_sessions_per_peer: 2,
+            max_pending_invites_per_peer: 1,
+            max_presence: 2,
+            invite_cooldown: Duration::ZERO,
+            ..RelayPolicy::default()
+        };
+        let mut service = RelayService::new(
+            RelayConsent::opt_in(policy, RelayAudience::Anyone).unwrap(),
+            now,
+        );
+        let (a, b, c) = (peer(), peer(), peer());
+        // Presence cap: third registration gets no ack.
+        for (index, who) in [a, b, c].into_iter().enumerate() {
+            let actions = service.handle_control(
+                who,
+                RelayControl::RegisterPresence {
+                    features: RelayFeatures::all(),
+                },
+                now,
+            );
+            assert_eq!(actions.len(), usize::from(index < 2));
+        }
+        // Pending cap: a's second outstanding invite is refused.
+        let bind = |target: EndpointId, n: u8| RelayControl::Bind {
+            session_id: RelaySessionId([n; 16]),
+            target,
+            requested_bytes_per_sec: 0,
+            requested_session_bytes: 0,
+        };
+        assert_eq!(service.handle_control(a, bind(b, 1), now).len(), 1);
+        let actions = service.handle_control(a, bind(c, 2), now);
+        assert!(matches!(
+            &actions[..],
+            [RelayAction::SendTo {
+                frame: RelayFrame::Control(RelayControl::Reject {
+                    reason: RelayRejectReason::AtCapacity,
+                    ..
+                }),
+                ..
+            }]
+        ));
+        // Self-bind and duplicate session id are invalid.
+        let actions = service.handle_control(b, bind(b, 3), now);
+        assert!(matches!(
+            &actions[..],
+            [RelayAction::SendTo {
+                frame: RelayFrame::Control(RelayControl::Reject {
+                    reason: RelayRejectReason::InvalidSession,
+                    ..
+                }),
+                ..
+            }]
+        ));
+        // Offline target (never registered, presence cap full):
+        // refused, and no session is created.
+        let offline = peer();
+        let actions = service.handle_control(b, bind(offline, 4), now);
+        assert!(matches!(
+            &actions[..],
+            [RelayAction::SendTo {
+                frame: RelayFrame::Control(RelayControl::Reject {
+                    reason: RelayRejectReason::TargetOffline,
+                    ..
+                }),
+                ..
+            }]
+        ));
+        // Control flood: burst 20 then silent drops, counted.
+        let flooder = peer();
+        let mut acked = 0;
+        for _ in 0..40 {
+            acked += service
+                .handle_control(
+                    flooder,
+                    RelayControl::Keepalive {
+                        session_id: RelaySessionId([0; 16]),
+                    },
+                    now,
+                )
+                .len();
+        }
+        assert_eq!(acked, 0, "keepalive has no ack");
+        assert!(service.stats().control_rate_limited > 0);
+        // Forged relay statements from a peer are ignored.
+        assert!(
+            service
+                .handle_control(
+                    flooder,
+                    RelayControl::Bound {
+                        session_id: RelaySessionId([1; 16]),
+                        granted_bytes_per_sec: u32::MAX,
+                        granted_session_bytes: u64::MAX,
+                        ttl_secs: u32::MAX,
+                    },
+                    now + Duration::from_secs(60),
+                )
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn relay_expiry_pending_presence_session_and_idle() {
+        let now = Instant::now();
+        let policy = RelayPolicy {
+            presence_ttl: Duration::from_secs(10),
+            pending_ttl: Duration::from_secs(5),
+            max_session_duration: Duration::from_secs(60),
+            idle_timeout: Duration::from_secs(20),
+            invite_cooldown: Duration::ZERO,
+            ..RelayPolicy::default()
+        };
+        let mut service = RelayService::new(
+            RelayConsent::opt_in(policy, RelayAudience::Anyone).unwrap(),
+            now,
+        );
+        let (initiator, target) = (peer(), peer());
+        let (mut alice, _bob, session_id) = peer_sessions(initiator, target, now);
+        service.handle_control(
+            target,
+            RelayControl::RegisterPresence {
+                features: RelayFeatures::all(),
+            },
+            now,
+        );
+        service.handle_control(
+            initiator,
+            RelayControl::Bind {
+                session_id,
+                target,
+                requested_bytes_per_sec: 0,
+                requested_session_bytes: 0,
+            },
+            now,
+        );
+        // Datagrams do not forward while pending.
+        let early = alice.seal(RelayPayloadKind::Data, b"early", now).unwrap();
+        assert_eq!(
+            service.handle_datagram(initiator, early, now),
+            RelayForward::Drop(RelayDropReason::UnknownOrPendingSession)
+        );
+        // Pending invite expires: initiator notified, presence
+        // (10 s TTL) also lapses by then.
+        let actions = service.tick(now + Duration::from_secs(11));
+        assert_eq!(service.session_count(), 0);
+        assert_eq!(service.presence_count(), 0);
+        assert!(matches!(
+            &actions[..],
+            [RelayAction::SendTo {
+                peer,
+                frame: RelayFrame::Control(RelayControl::Closed {
+                    reason: RelayCloseReason::InviteExpired,
+                    ..
+                })
+            }] if *peer == initiator
+        ));
+        // Accept after expiry does nothing.
+        assert!(
+            service
+                .handle_control(
+                    target,
+                    RelayControl::Accept { session_id },
+                    now + Duration::from_secs(12),
+                )
+                .is_empty()
+        );
+        // Live session idle-times-out via tick.
+        let later = now + Duration::from_secs(20);
+        bound_session(&mut service, initiator, target, session_id, later);
+        let actions = service.tick(later + Duration::from_secs(21));
+        assert_eq!(service.session_count(), 0);
+        assert_eq!(actions.len(), 2, "both parties notified: {actions:?}");
+    }
+
+    #[test]
+    fn relay_control_frame_codec_round_trip_and_malformed() {
+        let (a, b) = (peer(), peer());
+        let session_id = RelaySessionId([3u8; 16]);
+        let frames = [
+            RelayControl::RegisterPresence {
+                features: RelayFeatures::all(),
+            },
+            RelayControl::PresenceRegistered { ttl_secs: 120 },
+            RelayControl::UnregisterPresence,
+            RelayControl::Bind {
+                session_id,
+                target: b,
+                requested_bytes_per_sec: 1024,
+                requested_session_bytes: 2048,
+            },
+            RelayControl::Invite {
+                session_id,
+                initiator: a,
+                granted_bytes_per_sec: 1024,
+                granted_session_bytes: 2048,
+            },
+            RelayControl::Accept { session_id },
+            RelayControl::Reject {
+                session_id,
+                reason: RelayRejectReason::Cooldown,
+            },
+            RelayControl::Bound {
+                session_id,
+                granted_bytes_per_sec: 1024,
+                granted_session_bytes: 2048,
+                ttl_secs: 1800,
+            },
+            RelayControl::Closed {
+                session_id,
+                reason: RelayCloseReason::ByteCapReached,
+            },
+            RelayControl::Keepalive { session_id },
+        ];
+        for control in frames {
+            let frame = RelayFrame::Control(control);
+            assert_eq!(RelayFrame::from_bytes(&frame.to_bytes()).unwrap(), frame);
+        }
+        // Malformed: bad magic, unknown kind/tag, truncation,
+        // trailing bytes.
+        assert!(RelayFrame::from_bytes(b"nope").is_err());
+        let mut wire = RelayFrame::Control(RelayControl::Accept { session_id }).to_bytes();
+        wire[5] = 99;
+        assert!(RelayFrame::from_bytes(&wire).is_err());
+        let mut wire = RelayFrame::Control(RelayControl::Accept { session_id }).to_bytes();
+        wire[6] = 99;
+        assert!(RelayFrame::from_bytes(&wire).is_err());
+        let wire = RelayFrame::Control(RelayControl::Accept { session_id }).to_bytes();
+        assert!(RelayFrame::from_bytes(&wire[..wire.len() - 1]).is_err());
+        let mut wire = RelayFrame::Control(RelayControl::Accept { session_id }).to_bytes();
+        wire.push(0);
+        assert!(RelayFrame::from_bytes(&wire).is_err());
+        assert!(RelayFrame::from_bytes(&vec![0u8; MAX_RELAY_DATAGRAM_BYTES + 1]).is_err());
+    }
+}

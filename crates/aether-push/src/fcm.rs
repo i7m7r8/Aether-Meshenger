@@ -57,7 +57,7 @@
 //! credential the app does not have, so it is an explicit API,
 //! not a silent background behaviour.
 
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Deserialize;
 
 use crate::PushError;
@@ -340,7 +340,7 @@ impl FcmServiceAccount {
         use rsa::sha2::Sha256;
         use rsa::signature::SignatureEncoding as _;
         use rsa::signature::Signer as _;
-        use rsa::{pkcs8::DecodePrivateKey, PrivateKey};
+        use rsa::{PrivateKey, pkcs8::DecodePrivateKey};
 
         let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256","typ":"JWT"}"#);
         let claims = serde_json::json!({
@@ -636,7 +636,7 @@ ckfDrS5ydmccK35nHTT69g==
         use rsa::sha2::Sha256;
 
         use rsa::signature::Verifier as _;
-        use rsa::{pkcs8::DecodePrivateKey, PrivateKey};
+        use rsa::{PrivateKey, pkcs8::DecodePrivateKey};
 
         let private = PrivateKey::from_pkcs8_pem(TEST_RSA_PRIVATE_KEY_PEM).unwrap();
         let pem = TEST_RSA_PRIVATE_KEY_PEM.to_string();
@@ -669,10 +669,12 @@ ckfDrS5ydmccK35nHTT69g==
             .unwrap();
         // And the parse path rejects a bad key file.
         assert!(FcmServiceAccount::from_json("{}").is_err());
-        assert!(FcmServiceAccount::from_json(
-            r#"{"project_id":"p","client_email":"e","private_key":"not a key"}"#
-        )
-        .is_ok());
+        assert!(
+            FcmServiceAccount::from_json(
+                r#"{"project_id":"p","client_email":"e","private_key":"not a key"}"#
+            )
+            .is_ok()
+        );
         let bad_key = FcmServiceAccount {
             project_id: "p".to_string(),
             client_email: "e".to_string(),

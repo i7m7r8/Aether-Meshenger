@@ -26,7 +26,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::records::{EmojiSetRecord, BUILTIN_EMOJI, BUILTIN_EMOJI_SET_ID, BUILTIN_EMOJI_SET_NAME};
+use crate::records::{BUILTIN_EMOJI, BUILTIN_EMOJI_SET_ID, BUILTIN_EMOJI_SET_NAME, EmojiSetRecord};
 use crate::{Result, Store, StoreError};
 
 /// Most emoji one set may hold.
@@ -346,10 +346,12 @@ mod tests {
         // The built-in set can never be renamed or deleted.
         assert!(rename_emoji_set(&store, BUILTIN_EMOJI_SET_ID, "New").is_err());
         assert!(delete_emoji_set(&store, BUILTIN_EMOJI_SET_ID).is_err());
-        assert!(list_emoji_sets(&store)
-            .unwrap()
-            .iter()
-            .any(|set| set.set_id == BUILTIN_EMOJI_SET_ID));
+        assert!(
+            list_emoji_sets(&store)
+                .unwrap()
+                .iter()
+                .any(|set| set.set_id == BUILTIN_EMOJI_SET_ID)
+        );
         // Renaming a missing set fails; renaming to a duplicate
         // name fails; a good rename sticks.
         assert!(rename_emoji_set(&store, "nope", "New").is_err());

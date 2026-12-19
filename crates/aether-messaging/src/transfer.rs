@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::media::{
-    decrypt_media_frame, encrypt_media_frame, MediaFrame, MediaKind, MediaReceiver,
+    MediaFrame, MediaKind, MediaReceiver, decrypt_media_frame, encrypt_media_frame,
 };
 use crate::{MessagingError, Result};
 
@@ -801,9 +801,11 @@ mod tests {
         assert_eq!(chunks[1].data.len(), CHUNK_SIZE);
         assert_eq!(chunks[2].data.len(), 10);
         assert!(chunks.iter().all(|c| c.total == 3));
-        assert!(chunks
-            .iter()
-            .all(|c| c.transfer_id == chunks[0].transfer_id));
+        assert!(
+            chunks
+                .iter()
+                .all(|c| c.transfer_id == chunks[0].transfer_id)
+        );
         assert_eq!(FileTransfer::chunk(&[]).len(), 1);
         assert_eq!(FileTransfer::chunk(&[])[0].total, 1);
     }
@@ -936,7 +938,7 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     fn receipts_search_and_pagination_end_to_end() {
         use crate::types::Message;
-        use aether_store::{records::MessageRecord, Store};
+        use aether_store::{Store, records::MessageRecord};
         let mut path = std::env::temp_dir();
         path.push(format!(
             "aether-messaging-e2e-{}-{}.redb",
@@ -973,9 +975,11 @@ mod tests {
         );
         // Delivery receipt, then read receipt: each transition is
         // persisted and visible on the next read.
-        assert!(store
-            .update_message_status(&message.id.to_string(), "delivered")
-            .unwrap());
+        assert!(
+            store
+                .update_message_status(&message.id.to_string(), "delivered")
+                .unwrap()
+        );
         assert_eq!(
             store
                 .get_message(&message.id.to_string())
@@ -984,9 +988,11 @@ mod tests {
                 .status,
             "delivered"
         );
-        assert!(store
-            .update_message_status(&message.id.to_string(), "read")
-            .unwrap());
+        assert!(
+            store
+                .update_message_status(&message.id.to_string(), "read")
+                .unwrap()
+        );
         assert_eq!(
             store
                 .get_message(&message.id.to_string())
@@ -997,12 +1003,16 @@ mod tests {
         );
         // Receipts for unknown messages report "not found" instead
         // of inventing a record, and bad statuses are refused.
-        assert!(!store
-            .update_message_status(&Uuid::now_v7().to_string(), "read")
-            .unwrap());
-        assert!(!store
-            .update_message_status(&message.id.to_string(), "smoke-signal")
-            .unwrap());
+        assert!(
+            !store
+                .update_message_status(&Uuid::now_v7().to_string(), "read")
+                .unwrap()
+        );
+        assert!(
+            !store
+                .update_message_status(&message.id.to_string(), "smoke-signal")
+                .unwrap()
+        );
         // Search finds it by substring, case-insensitively, with
         // pagination; a page past the end is empty.
         let hits = store.search_messages_paged("RECEIPT", 0, 10).unwrap();

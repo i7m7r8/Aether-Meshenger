@@ -5,15 +5,17 @@ use std::path::{Path, PathBuf};
 use aether_crypto::aead::{decrypt, derive_key, encrypt};
 use argon2::{Algorithm, Argon2, Params, Version};
 use rand::RngCore;
-use redb::{Database, ReadableTable, TableDefinition, TableHandle, WriteTransaction};
-use serde::{de::DeserializeOwned, Serialize};
+use redb::{
+    Database, ReadableDatabase, ReadableTable, TableDefinition, TableHandle, WriteTransaction,
+};
+use serde::{Serialize, de::DeserializeOwned};
 
+use crate::Result;
 use crate::records::{
     ContactRecord, ConversationRecord, DraftRecord, EmojiSetRecord, GroupRecord, MediaRecord,
     MessageRecord, PendingGroupDeliveryRecord, PendingReactionRecord, PollRecord, ReactionRecord,
     ScheduledMessageRecord, SettingsRecord, StickerPackRecord,
 };
-use crate::Result;
 
 const CONTACTS: TableDefinition<&str, &[u8]> = TableDefinition::new("contacts");
 const CONVERSATIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("conversations");
@@ -43,10 +45,19 @@ const POLLS: TableDefinition<&str, &[u8]> = TableDefinition::new("polls");
 /// Custom reaction emoji sets (see [`EmojiSetRecord`]), keyed by
 /// set id (`"builtin"` for the built-in set).
 const EMOJI_SETS: TableDefinition<&str, &[u8]> = TableDefinition::new("emoji_sets");
+/// App-layer state blobs (extra settings, known-peer invites,
+/// peer public identities, expected fingerprints), keyed by a
+/// fixed name per blob. These used to live in plaintext JSON
+/// side files (`app-settings.json`, `known-peers.json`,
+/// `peer-identities.json`, `peer-fingerprints.json`) next to the
+/// database — unencrypted and unMACed (audit C5). They now live
+/// here, AEAD-encrypted like every other value, and the app
+/// migrates + deletes the legacy files on first load.
+const APP_STATE: TableDefinition<&str, &[u8]> = TableDefinition::new("app_state");
 /// The value tables (AEAD-encrypted records) re-encrypted by
 /// [`Store::rekey`]. Index tables hold only plaintext ids, so they
 /// are not in this list.
-const VALUE_TABLES: [TableDefinition<&str, &[u8]>; 14] = [
+const VALUE_TABLES: [TableDefinition<&str, &[u8]>; 15] = [
     CONTACTS,
     CONVERSATIONS,
     MESSAGES,
@@ -61,6 +72,7 @@ const VALUE_TABLES: [TableDefinition<&str, &[u8]>; 14] = [
     STICKER_PACKS,
     POLLS,
     EMOJI_SETS,
+    APP_STATE,
 ];
 /// Index: `conversation_id:timestamp:message_id` -> message id.
 /// Keys sort by timestamp, so a range scan yields send order.
@@ -279,7 +291,22 @@ impl Store {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let db = Database::create(&path)?;
+        // redb 5 reads/writes file format v3 only. A database
+        // written by redb 2.6 (format v2, the version this crate
+        // used before the 5.0.1 migration) fails here with
+        // `UpgradeRequired` — surface that as an explicit,
+        // actionable error instead of a bare database error, and
+        // never silently recreate over the user's data. The
+        // one-time fix is `Database::upgrade()` under redb 2.6,
+        // after which the file opens here unchanged (proven by
+        // `redb_v2_file_rejected_then_upgraded_file_opens`).
+        let db = Database::create(&path).map_err(|err| match err {
+            redb::DatabaseError::UpgradeRequired(version) => crate::StoreError::Invalid(format!(
+                "store file is redb format v{version}; this build requires format v3 \
+                 (run the one-time redb 2.6 Database::upgrade() migration)"
+            )),
+            other => crate::StoreError::Database(other),
+        })?;
         let store = Self {
             db,
             key: std::sync::Mutex::new(key),
@@ -407,7 +434,7 @@ impl Store {
         }
         // No header: fresh database, or a legacy HKDF-passphrase one.
         let mut salt = [0u8; HEADER_SALT_LEN];
-        rand::rngs::OsRng.fill_bytes(&mut salt);
+        rand::rngs::SysRng.fill_bytes(&mut salt);
         let new_key = derive_passphrase_key(passphrase, &salt, ARGON2_M_KIB, ARGON2_T, ARGON2_P)?;
         let header = StoreHeader::sealed(
             HEADER_MODE_PASSPHRASE,
@@ -1503,6 +1530,30 @@ impl Store {
     pub fn settings(&self) -> Result<SettingsRecord> {
         Ok(self.get(SETTINGS, "settings")?.unwrap_or_default())
     }
+
+    /// Store one app-layer state blob (extra settings, known-peer
+    /// invites, peer identities, expected fingerprints),
+    /// AEAD-encrypted under the store key. Replaces the plaintext
+    /// JSON side files these used to live in (audit C5).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the value cannot be serialised or
+    /// written.
+    pub fn put_app_state<T: Serialize>(&self, key: &str, value: &T) -> Result<()> {
+        self.put(APP_STATE, key, value)
+    }
+
+    /// Load one app-layer state blob stored by
+    /// [`Store::put_app_state`], or `None` if none was stored.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the stored value cannot be decrypted
+    /// or deserialised.
+    pub fn get_app_state<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
+        self.get(APP_STATE, key)
+    }
 }
 
 #[cfg(test)]
@@ -1569,6 +1620,41 @@ mod tests {
         drop(store);
         let raw = std::fs::read(&path).unwrap();
         assert!(!raw.windows(5).any(|w| w == b"Alice"));
+    }
+
+    #[test]
+    fn app_state_round_trip_encrypted_and_rekeyed() {
+        let (_dir, path) = temp_db("app-state");
+        let store = Store::open(&path, [7u8; 32]).unwrap();
+        let peers = std::collections::HashMap::from([(
+            "peer-1".to_string(),
+            "aether2:secret-invite".to_string(),
+        )]);
+        store.put_app_state("known_peers", &peers).unwrap();
+        assert_eq!(
+            store
+                .get_app_state::<std::collections::HashMap<String, String>>("known_peers")
+                .unwrap(),
+            Some(peers)
+        );
+        assert!(
+            store
+                .get_app_state::<String>("never-stored")
+                .unwrap()
+                .is_none()
+        );
+        // Rekey carries app-state blobs too (APP_STATE is a value
+        // table), and the plaintext invite never hits disk.
+        store.rekey([8u8; 32]).unwrap();
+        assert!(
+            store
+                .get_app_state::<std::collections::HashMap<String, String>>("known_peers")
+                .unwrap()
+                .is_some()
+        );
+        drop(store);
+        let raw = std::fs::read(&path).unwrap();
+        assert!(!raw.windows(13).any(|w| w == b"secret-invite"));
     }
 
     #[test]
@@ -2256,5 +2342,78 @@ mod tests {
         assert!(store.get_media("aaaabbbb").unwrap().is_none());
         // An unknown hash finds nothing, never an error.
         assert!(store.get_media_by_hash("no-such-hash").unwrap().is_none());
+    }
+
+    /// On-disk compatibility across the redb 2.6.4 -> 5.0.1
+    /// migration. redb 2.6 writes file format v2; redb 3+ (and
+    /// therefore 5.0.1) reads format v3 only and rejects a v2 file
+    /// with `UpgradeRequired(2)`. This test writes a real v2 store
+    /// file with the legacy crate (dev-dependency only), proves
+    /// `Store::open` rejects it cleanly without touching the data,
+    /// runs the one-time `Database::upgrade()` under redb 2.6, and
+    /// proves the upgraded file then opens through `Store` with the
+    /// record intact. All tables here are `&str -> &[u8]`, so the
+    /// redb 5.0 `Option<T>` encoding change cannot affect them.
+    #[test]
+    fn redb_v2_file_rejected_then_upgraded_file_opens() {
+        let (_dir, path) = temp_db("redb-v2-compat");
+        let key = [42u8; 32];
+        let contact = ContactRecord {
+            peer_id: "peer-fixture-1".into(),
+            display_name: "Fixture Peer".into(),
+            safety_number: Some("12345 67890".into()),
+            verified: true,
+            blocked: false,
+            push_endpoint: None,
+            created_millis: 1_700_000_000_000,
+        };
+
+        // Write the file exactly as the pre-migration build did:
+        // sealed header + AEAD-encrypted contact, via redb 2.6.
+        {
+            const LEGACY_CONTACTS: redb_legacy::TableDefinition<&str, &[u8]> =
+                redb_legacy::TableDefinition::new("contacts");
+            const LEGACY_HEADER: redb_legacy::TableDefinition<&str, &[u8]> =
+                redb_legacy::TableDefinition::new("store_header");
+            let header =
+                StoreHeader::sealed(HEADER_MODE_EXPLICIT, [0u8; HEADER_SALT_LEN], 0, 0, 0, &key)
+                    .unwrap();
+            let json = serde_json::to_vec(&contact).unwrap();
+            let ciphertext = encrypt(&key, &json, b"contacts:peer-fixture-1").unwrap();
+            let db = redb_legacy::Database::create(&path).unwrap();
+            let txn = db.begin_write().unwrap();
+            {
+                let mut t = txn.open_table(LEGACY_HEADER).unwrap();
+                t.insert(HEADER_KEY, header.encode().as_slice()).unwrap();
+                let mut t = txn.open_table(LEGACY_CONTACTS).unwrap();
+                t.insert(contact.peer_id.as_str(), ciphertext.as_slice())
+                    .unwrap();
+            }
+            txn.commit().unwrap();
+        }
+
+        // Format v2 must be rejected with the explicit migration
+        // error — never silently recreated over the data.
+        match Store::open(&path, key) {
+            Err(crate::StoreError::Invalid(message)) => {
+                assert!(
+                    message.contains("format v2"),
+                    "unexpected message: {message}"
+                );
+            }
+            Err(other) => panic!("expected Invalid upgrade error, got {other:?}"),
+            Ok(_) => panic!("v2 store file must not open under redb 5"),
+        }
+
+        // The supported one-time migration, under redb 2.6.
+        {
+            let mut db = redb_legacy::Database::create(&path).unwrap();
+            assert!(db.upgrade().unwrap(), "v2 -> v3 upgrade should apply");
+        }
+
+        // The upgraded (format v3) file opens through `Store` and
+        // the pre-migration record reads back byte-for-byte.
+        let store = Store::open(&path, key).unwrap();
+        assert_eq!(store.get_contact("peer-fixture-1").unwrap(), Some(contact));
     }
 }
