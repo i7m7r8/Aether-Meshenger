@@ -602,7 +602,7 @@ pub(crate) struct RestoreSpaceEstimate {
     pub(crate) media_bytes_to_write: u64,
     /// Estimated store-file growth for the replace
     /// transaction: encrypted rows plus derived indexes
-    /// (word/trigram/conversation), which multiply text.
+    /// (word/trigram/typo/conversation), which multiply text.
     pub(crate) store_bytes: u64,
     /// Total additional free space to require, margin included.
     pub(crate) required_bytes: u64,
@@ -621,7 +621,8 @@ pub(crate) fn estimate_restore_space(
     // Encrypted row values are close to plaintext size; the
     // derived indexes are the multiplier (a trigram entry per
     // distinct 3-char window, word postings, conversation
-    // postings), hence row bytes counted fourfold plus a
+    // postings, typo deletion variants per distinct token),
+    // hence row bytes counted fourfold plus a
     // per-message allowance and a fixed base for table roots
     // and the identity/settings writes after the transaction.
     let store_bytes = row_bytes

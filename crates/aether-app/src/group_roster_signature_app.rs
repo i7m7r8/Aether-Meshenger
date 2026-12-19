@@ -135,8 +135,15 @@ pub struct SignedGroupInvite {
     pub call_kind: GroupCallKind,
     /// Host peer id (the signer).
     pub host_id: String,
-    /// The one peer this copy was signed for.
+    /// The one device endpoint this copy was signed for.
     pub recipient_id: String,
+    /// The roster identity that device belongs to (invite
+    /// forking: every device of an invitee identity gets
+    /// its own signed copy, the roster names the identity
+    /// once). Empty on copies from pre-forking builds,
+    /// where the recipient device *is* the identity.
+    #[serde(default)]
+    pub recipient_identity_id: String,
     /// Full roster peer ids, host included, exact order signed.
     pub members: Vec<String>,
     /// Unix millis when the host signed this copy.
@@ -169,6 +176,7 @@ impl SignedGroupInvite {
             call_kind,
             host_id,
             recipient_id: String::new(),
+            recipient_identity_id: String::new(),
             members,
             issued_millis: 0,
             expires_millis: 0,
@@ -199,6 +207,13 @@ impl SignedGroupInvite {
         );
         write_str(&mut out, &self.host_id);
         write_str(&mut out, &self.recipient_id);
+        // Only forked copies (device != identity) carry the
+        // identity field, so a primary-addressed copy signs
+        // byte-identically to a pre-forking build's copy and
+        // mixed-version rings keep verifying.
+        if !self.recipient_identity_id.is_empty() {
+            write_str(&mut out, &self.recipient_identity_id);
+        }
         write_u64(
             &mut out,
             u64::try_from(self.members.len()).unwrap_or(u64::MAX),
@@ -275,11 +290,26 @@ impl SignedGroupInvite {
         verify_signature(public, &self.signing_bytes(), &self.signature_hex)
     }
 
+    /// The roster identity this copy was signed for: the
+    /// explicit identity on forked copies, the recipient
+    /// device itself on pre-forking copies.
+    #[must_use]
+    pub fn recipient_identity(&self) -> &str {
+        if self.recipient_identity_id.is_empty() {
+            &self.recipient_id
+        } else {
+            &self.recipient_identity_id
+        }
+    }
+
     fn validate_roster(&self) -> Result<(), String> {
-        if !valid_peer_id(&self.host_id) || !valid_peer_id(&self.recipient_id) {
+        if !valid_peer_id(&self.host_id)
+            || !valid_peer_id(&self.recipient_id)
+            || !valid_peer_id(self.recipient_identity())
+        {
             return Err("group invite host/recipient id invalid".to_string());
         }
-        if self.host_id == self.recipient_id {
+        if self.host_id == self.recipient_identity() {
             return Err("group invite addressed to its host".to_string());
         }
         // No participant cap: any roster size signs and
@@ -293,7 +323,7 @@ impl SignedGroupInvite {
                 return Err("group invite roster has an invalid/duplicate member".to_string());
             }
         }
-        if !seen.contains(self.host_id.as_str()) || !seen.contains(self.recipient_id.as_str()) {
+        if !seen.contains(self.host_id.as_str()) || !seen.contains(self.recipient_identity()) {
             return Err("group invite roster misses host or recipient".to_string());
         }
         Ok(())
@@ -313,7 +343,33 @@ impl SignedGroupInvite {
         recipient_id: &str,
         now_millis: u64,
     ) -> Result<(), String> {
-        self.recipient_id = recipient_id.to_string();
+        self.sign_for_device(identity, recipient_id, recipient_id, now_millis)
+    }
+
+    /// Sign this invite for one *device* of a roster
+    /// identity (invite forking). The roster keeps naming
+    /// the identity once; the signed copy binds the exact
+    /// device endpoint it may ring, so it cannot be
+    /// forwarded to the identity's other devices or anyone
+    /// else.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason when the roster itself is invalid;
+    /// the caller must not send anything in that case.
+    pub fn sign_for_device(
+        &mut self,
+        identity: &Identity,
+        recipient_device_id: &str,
+        recipient_identity_id: &str,
+        now_millis: u64,
+    ) -> Result<(), String> {
+        self.recipient_id = recipient_device_id.to_string();
+        self.recipient_identity_id = if recipient_device_id == recipient_identity_id {
+            String::new()
+        } else {
+            recipient_identity_id.to_string()
+        };
         self.issued_millis = now_millis;
         self.expires_millis = now_millis.saturating_add(GROUP_INVITE_SIGNATURE_TTL_MILLIS);
         self.nonce = Uuid::now_v7();
@@ -338,10 +394,42 @@ impl SignedGroupInvite {
         expected_recipient_id: &str,
         now_millis: u64,
     ) -> Result<(), String> {
+        self.verify_for_device(
+            public,
+            expected_host_id,
+            expected_recipient_id,
+            expected_recipient_id,
+            now_millis,
+        )
+    }
+
+    /// Verify a forked copy: `expected_host_id` is the host
+    /// *identity* (the caller has already bound the frame
+    /// sender device to it through the signed device list),
+    /// `expected_recipient_device_id` is this endpoint and
+    /// `expected_recipient_identity_id` is our identity —
+    /// the signed claims must match all three exactly, so a
+    /// copy signed for our phone cannot ring our tablet and
+    /// a copy naming another identity cannot ring us.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason on any failed check; the caller
+    /// drops the invite and does not ring.
+    pub fn verify_for_device(
+        &self,
+        public: &HybridVerifyingKey,
+        expected_host_id: &str,
+        expected_recipient_device_id: &str,
+        expected_recipient_identity_id: &str,
+        now_millis: u64,
+    ) -> Result<(), String> {
         if self.host_id != expected_host_id {
             return Err("group invite host is not the frame sender".to_string());
         }
-        if self.recipient_id != expected_recipient_id {
+        if self.recipient_id != expected_recipient_device_id
+            || self.recipient_identity() != expected_recipient_identity_id
+        {
             return Err("group invite signed for a different recipient".to_string());
         }
         self.validate_roster()?;
@@ -654,6 +742,50 @@ mod tests {
         );
         invite.sign_for(&host, "alice", NOW).unwrap();
         (host, invite)
+    }
+
+    #[test]
+    fn forked_invite_copy_binds_device_and_identity() {
+        let host = Identity::generate();
+        let public = host.signing_public();
+        let mut invite = SignedGroupInvite::unsigned(
+            Uuid::now_v7(),
+            Some(Uuid::now_v7()),
+            GroupCallKind::Audio,
+            "host".to_string(),
+            vec!["host".into(), "alice".into(), "bob".into()],
+        );
+        // Alice's tablet: roster names alice once, the copy
+        // is bound to the tablet endpoint.
+        invite
+            .sign_for_device(&host, "alice-tablet", "alice", NOW)
+            .unwrap();
+        invite
+            .verify_for_device(&public, "host", "alice-tablet", "alice", NOW)
+            .unwrap();
+        // The tablet copy cannot ring alice's phone, and a
+        // copy naming bob's identity cannot ring alice.
+        assert!(
+            invite
+                .verify_for_device(&public, "host", "alice", "alice", NOW)
+                .is_err()
+        );
+        assert!(
+            invite
+                .verify_for_device(&public, "host", "alice-tablet", "bob", NOW)
+                .is_err()
+        );
+        // Evidence verification accepts the forked copy too
+        // (roster gossip / equivocation proof).
+        invite.verify_evidence(&public).unwrap();
+        // A device of an identity not on the roster cannot
+        // be signed for at all.
+        let mut stranger = invite.clone();
+        assert!(
+            stranger
+                .sign_for_device(&host, "mallory-tablet", "mallory", NOW)
+                .is_err()
+        );
     }
 
     #[test]

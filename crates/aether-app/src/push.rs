@@ -31,6 +31,7 @@ use std::sync::Arc;
 #[cfg(target_os = "android")]
 use std::sync::Mutex;
 
+use aether_crypto::SecretString;
 use aether_push::{
     IncomingCallLabels, IncomingCallRequest, LocalNotifier, MissedCallLabels, MissedCallRequest,
     NotificationKind, NotificationLabels, NotificationRequest, PushEndpoint, PushManager,
@@ -48,7 +49,7 @@ pub enum PushEvent {
     /// The distributor issued (or re-issued) our endpoint.
     NewEndpoint {
         /// Connection token, echoed for verification.
-        token: String,
+        token: SecretString,
         /// Endpoint URL.
         endpoint: String,
         /// Message id to ack, if the distributor sent one (the
@@ -60,7 +61,7 @@ pub enum PushEvent {
     /// to our endpoint. For aether this is a [`aether_push::WakePing`].
     Message {
         /// Connection token, echoed for verification.
-        token: String,
+        token: SecretString,
         /// Raw message bytes.
         bytes: Vec<u8>,
         /// Message id to ack, if the distributor sent one (the
@@ -71,7 +72,7 @@ pub enum PushEvent {
     /// The distributor refused the registration.
     RegistrationFailed {
         /// Connection token, echoed for verification.
-        token: String,
+        token: SecretString,
         /// Spec reason (`INTERNAL_ERROR` / `NETWORK` /
         /// `ACTION_REQUIRED` / `VAPID_REQUIRED`), if sent.
         reason: Option<String>,
@@ -79,12 +80,12 @@ pub enum PushEvent {
     /// The distributor unregistered us.
     Unregistered {
         /// Connection token, echoed for verification.
-        token: String,
+        token: SecretString,
     },
     /// The push server is temporarily down.
     TempUnavailable {
         /// Connection token, echoed for verification.
-        token: String,
+        token: SecretString,
         /// Fallback distributor the distributor suggests, if any.
         /// Logged, not auto-followed: switching distributors
         /// changes where wake pings go, so it needs the user's
@@ -372,7 +373,7 @@ pub fn ensure_push_registered(state: &Arc<AppState>) {
         // says the token MUST change before the next attempt).
         let token = match state.push.registration_token() {
             Some(token) if stored_distributor.as_deref() == Some(distributor.as_str()) => token,
-            _ => Uuid::new_v4().to_string(),
+            _ => Uuid::new_v4().to_string().into(),
         };
         if !register_with_distributor(&distributor, &token) {
             warn!("push: REGISTER broadcast to {distributor} could not be sent");
@@ -438,7 +439,7 @@ async fn handle_push_event(state: &Arc<AppState>, event: PushEvent) {
         | PushEvent::Unregistered { token }
         | PushEvent::TempUnavailable { token, .. } => token.clone(),
     };
-    if current_token.as_deref() != Some(event_token.as_str()) {
+    if current_token.as_deref() != Some(event_token.expose_secret()) {
         warn!("push: ignoring distributor event for an unknown token");
         return;
     }
@@ -1869,7 +1870,7 @@ extern "system" fn push_new_endpoint_native(
         };
         let id = nullable_java_string(env, id);
         forward_push_event(PushEvent::NewEndpoint {
-            token,
+            token: token.into(),
             endpoint,
             id,
         });
@@ -1896,7 +1897,11 @@ extern "system" fn push_message_native(
         };
         let bytes = env.convert_byte_array(&bytes)?;
         let id = nullable_java_string(env, id);
-        forward_push_event(PushEvent::Message { token, bytes, id });
+        forward_push_event(PushEvent::Message {
+            token: token.into(),
+            bytes,
+            id,
+        });
         Ok(())
     })
     .resolve::<jni::errors::LogErrorAndDefault>();
@@ -1916,7 +1921,10 @@ extern "system" fn push_registration_failed_native(
             return Ok(());
         };
         let reason = nullable_java_string(env, reason);
-        forward_push_event(PushEvent::RegistrationFailed { token, reason });
+        forward_push_event(PushEvent::RegistrationFailed {
+            token: token.into(),
+            reason,
+        });
         Ok(())
     })
     .resolve::<jni::errors::LogErrorAndDefault>();
@@ -1933,7 +1941,9 @@ extern "system" fn push_unregistered_native(
         let Some(token) = java_string(env, token) else {
             return Ok(());
         };
-        forward_push_event(PushEvent::Unregistered { token });
+        forward_push_event(PushEvent::Unregistered {
+            token: token.into(),
+        });
         Ok(())
     })
     .resolve::<jni::errors::LogErrorAndDefault>();
@@ -1954,7 +1964,7 @@ extern "system" fn push_temp_unavailable_native(
         };
         let use_distributor = nullable_java_string(env, use_distributor);
         forward_push_event(PushEvent::TempUnavailable {
-            token,
+            token: token.into(),
             use_distributor,
         });
         Ok(())

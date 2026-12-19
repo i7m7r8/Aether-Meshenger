@@ -467,6 +467,9 @@ pub const LEG_ICE_DEADLINE_MILLIS: u64 = 45_000;
 /// be ringing when our leg is created, and they get the
 /// full ring window plus slack to accept and answer.
 pub const LEG_ANSWER_DEADLINE_MILLIS: u64 = 60_000;
+/// Minimum spacing between repair re-offers on one leg
+/// (anti-spam under a join storm; not a count cap).
+pub const REOFFER_MIN_INTERVAL_MILLIS: u64 = 5_000;
 
 /// The stage at which one group leg failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -543,6 +546,11 @@ pub struct GroupLegDiag {
     /// The leg ended without failing (peer left, tree
     /// repair moved it, call ended): never classified.
     pub retired: bool,
+    /// Repair re-offers sent on this leg (join repair:
+    /// the first offer may predate the peer joining, so
+    /// it was dropped with no session to answer on).
+    pub reoffer_count: u32,
+    pub last_reoffer_millis: Option<u64>,
 }
 
 impl GroupLegDiag {
@@ -567,7 +575,50 @@ impl GroupLegDiag {
             degraded_audio_only: false,
             media_unwired: false,
             retired: false,
+            reoffer_count: 0,
+            last_reoffer_millis: None,
         }
+    }
+
+    /// Whether join/leave repair should re-offer on this
+    /// leg. Only the offering side can repair, only while
+    /// unanswered and unconnected, and only when there is
+    /// evidence the outstanding offer cannot land: the
+    /// peer has just joined (any earlier offer reached a
+    /// ringing phone with no session and was dropped),
+    /// the leg already failed, or no offer ever went out.
+    /// A leg merely awaiting its answer is left alone —
+    /// re-offering into it would glare with the answer.
+    /// Re-offers are rate-spaced so a join storm cannot
+    /// spam signalling; there is no count cap.
+    #[must_use]
+    pub fn needs_reoffer(&self, peer_just_joined: bool, now_millis: u64) -> bool {
+        if !self.we_offer
+            || self.retired
+            || self.connected_millis.is_some()
+            || self.answer_millis.is_some()
+        {
+            return false;
+        }
+        if !(peer_just_joined || self.failure.is_some() || self.offer_millis.is_none()) {
+            return false;
+        }
+        self.last_reoffer_millis
+            .is_none_or(|last| now_millis.saturating_sub(last) >= REOFFER_MIN_INTERVAL_MILLIS)
+    }
+
+    /// Record a repair re-offer going out: the failure it
+    /// repairs is cleared (the leg is connecting again,
+    /// not failed), the answer clock restarts from the
+    /// new offer, and the count stays for the report.
+    pub fn note_reoffer(&mut self, now_millis: u64) {
+        self.reoffer_count = self.reoffer_count.saturating_add(1);
+        self.last_reoffer_millis = Some(now_millis);
+        self.offer_millis = Some(now_millis);
+        self.answer_millis = None;
+        self.failure = None;
+        self.failed_millis = None;
+        self.error = None;
     }
 
     pub fn note_local_candidate(&mut self, json: &str) {
@@ -913,6 +964,21 @@ impl GroupLegDiagBook {
         }
     }
 
+    /// Whether repair should re-offer on this leg (see
+    /// `GroupLegDiag::needs_reoffer`); no record, no
+    /// re-offer — leg creation owns that case.
+    #[must_use]
+    pub fn leg_needs_reoffer(
+        &self,
+        peer_id: &str,
+        peer_just_joined: bool,
+        now_millis: u64,
+    ) -> bool {
+        self.legs
+            .get(peer_id)
+            .is_some_and(|leg| leg.needs_reoffer(peer_just_joined, now_millis))
+    }
+
     /// Classify every stuck leg past its deadline.
     /// Returns the peer ids newly failed, in noted order.
     pub fn expire(&mut self, now_millis: u64) -> Vec<String> {
@@ -1031,10 +1097,11 @@ impl GroupLegDiagBook {
                 fmt_secs(to.map(|to| to.saturating_sub(leg.started_millis) / 1000))
             };
             out.push_str(&format!(
-                "leg-{} role={} first={} stage={} offer_at={} answer_at={} connected_at={} failed_at={} (seconds from leg start)\n",
+                "leg-{} role={} first={} stage={} reoffers={} offer_at={} answer_at={} connected_at={} failed_at={} (seconds from leg start)\n",
                 index + 1,
                 if leg.we_offer { "offer" } else { "answer" },
                 leg.first_leg,
+                leg.reoffer_count,
                 leg.failure.map_or("none", LegFailureStage::code),
                 secs(leg.offer_millis),
                 secs(leg.answer_millis),
@@ -1273,5 +1340,47 @@ mod tests {
         book.begin_call(2, true, Some(5));
         assert!(!book.should_show());
         assert_eq!(book.first_failure_code(), "");
+    }
+
+    #[test]
+    fn group_leg_reoffer_only_when_offer_cannot_land() {
+        // Offer sent at invite time, peer still ringing:
+        // no repair until they actually join.
+        let mut leg = GroupLegDiag::new(true, true, 0);
+        leg.offer_millis = Some(1_000);
+        assert!(!leg.needs_reoffer(false, 2_000));
+        // They join: the invite-time offer was dropped
+        // with no session to answer on — re-offer.
+        assert!(leg.needs_reoffer(true, 2_000));
+        leg.note_reoffer(2_000);
+        assert_eq!(leg.reoffer_count, 1);
+        assert_eq!(leg.offer_millis, Some(2_000));
+        // Rate-spaced: an immediate second join event
+        // does not spam another offer…
+        assert!(!leg.needs_reoffer(true, 3_000));
+        // …but after the interval a still-unanswered leg
+        // whose peer joins again may re-offer (no cap).
+        assert!(leg.needs_reoffer(true, 7_000));
+        // Answered / connected / answering legs never do.
+        leg.answer_millis = Some(8_000);
+        assert!(!leg.needs_reoffer(true, 20_000));
+        let mut answering = GroupLegDiag::new(false, false, 0);
+        assert!(!answering.needs_reoffer(true, 20_000));
+        answering.failure = Some(LegFailureStage::OfferNeverArrived);
+        assert!(!answering.needs_reoffer(true, 20_000));
+        // Failed or never-offered legs repair on any
+        // join/leave reconcile, joined peer or not.
+        let mut failed = GroupLegDiag::new(true, false, 0);
+        failed.offer_millis = Some(1_000);
+        failed.fail(LegFailureStage::NoAnswer, None, "peer", 61_000);
+        assert!(failed.needs_reoffer(false, 62_000));
+        failed.note_reoffer(62_000);
+        assert!(failed.failure.is_none());
+        let never_offered = GroupLegDiag::new(true, false, 0);
+        assert!(never_offered.needs_reoffer(false, 1_000));
+        // Retired legs are done.
+        let mut retired = GroupLegDiag::new(true, false, 0);
+        retired.retired = true;
+        assert!(!retired.needs_reoffer(true, 1_000));
     }
 }

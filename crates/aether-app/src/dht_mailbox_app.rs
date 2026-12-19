@@ -74,10 +74,11 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::{
-    AppState, FileHeader, Message, app_weak, bump_unread, dht_storage_health_app,
-    ensure_conversation, finalize_partial_inner, inbound_envelope_allowed, is_blocked, now_millis,
-    peer_may_use_mailbox, refresh_messages_from_event_loop, rendezvous_app, sos_app,
-    touch_conversation, unarchive_on_message, view_once_app,
+    AppState, FILE_CHUNK_BYTES, FileHeader, Message, app_weak, bump_unread, dht_storage_health_app,
+    ensure_conversation, ensure_download_placeholder, finalize_partial_inner,
+    inbound_envelope_allowed, is_blocked, now_millis, peer_may_use_mailbox,
+    refresh_messages_from_event_loop, rendezvous_app, sos_app, touch_conversation,
+    unarchive_on_message, view_once_app,
 };
 
 /// Encrypted-store keys. All sender books go through
@@ -423,16 +424,34 @@ enum MediaDeposit {
 /// disappearing/reply/forward/sent-time kept), bytes
 /// verified (size + BLAKE3) before promising the DHT.
 fn media_deposit_source(state: &AppState, message: &Message) -> MediaDeposit {
+    // A media-kind message must never fall back to an
+    // envelope-only pointer the recipient cannot open:
+    // without its stored record/media it deposits nothing.
+    let is_media_kind = !matches!(
+        message.kind,
+        aether_messaging::types::MessageKind::Text { .. }
+            | aether_messaging::types::MessageKind::Unknown
+    );
     let Some(record) = state
         .store
         .get_message(&message.id.to_string())
         .ok()
         .flatten()
     else {
-        return MediaDeposit::NotMedia;
+        return if is_media_kind {
+            warn!("dht mailbox media {}: message record gone", message.id);
+            MediaDeposit::Unavailable
+        } else {
+            MediaDeposit::NotMedia
+        };
     };
     let Some(media_id) = &record.media_id else {
-        return MediaDeposit::NotMedia;
+        return if is_media_kind {
+            warn!("dht mailbox media {}: no media record linked", message.id);
+            MediaDeposit::Unavailable
+        } else {
+            MediaDeposit::NotMedia
+        };
     };
     let Some(media) = state.store.get_media(media_id).ok().flatten() else {
         warn!("dht mailbox media {}: media record gone", message.id);
@@ -799,10 +818,10 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) 
                             now,
                         )
                         .await;
-                    } else if outcome == IngestOutcome::Refused {
-                        inbox.record(manifest.message_id, now);
-                        inbox_changed = true;
                     }
+                    // Refused/Retry: no dedupe record, no
+                    // ack — retry next poll until expiry
+                    // instead of losing mail nobody received.
                     continue;
                 }
                 match fetch_payload(
@@ -820,14 +839,12 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) 
                         let outcome = ingest(state, &peer, manifest.kind, &payload);
                         if outcome == IngestOutcome::Landed {
                             messages_changed = true;
-                        }
-                        if outcome != IngestOutcome::Retry {
-                            // Landed or gate-refused: dedupe
-                            // locally so we never re-fetch it.
+                            // Dedupe + ack only after a
+                            // successful ingest (all kinds):
+                            // a refused deposit retries next
+                            // poll until mailbox expiry.
                             inbox.record(manifest.message_id, now);
                             inbox_changed = true;
-                        }
-                        if outcome == IngestOutcome::Landed {
                             // Ack (= sender marks delivered)
                             // only what actually landed; a
                             // refused deposit confirms nothing.
@@ -871,7 +888,8 @@ enum IngestOutcome {
     /// Applied through the same gates as the live path.
     Landed,
     /// Refused by the accepted-contact/conversation gate
-    /// or malformed: dedupe locally, never ack.
+    /// or malformed: no dedupe record, no ack; retry next
+    /// poll until mailbox expiry.
     Refused,
     /// Transient (no UI handle yet): retry next poll,
     /// no inbox record, no ack.
@@ -1072,7 +1090,8 @@ fn ingest_media_spool(
         media_kind: header.media_kind.clone(),
         conversation_id: header.conversation_id.clone(),
         size_bytes: header.size_bytes,
-        total_chunks: 0,
+        total_chunks: u32::try_from(header.size_bytes.div_ceil(FILE_CHUNK_BYTES as u64).max(1))
+            .unwrap_or(u32::MAX),
         blake3_hex: header.blake3_hex.clone(),
         view_once: header.view_once,
         expires_at_millis: header.expires_at_millis,
@@ -1080,6 +1099,10 @@ fn ingest_media_spool(
         forwarded_from: header.forwarded_from.clone(),
         sent_millis: header.sent_millis,
     };
+    // In-progress row first (id == transfer/message id),
+    // exactly as the live header path, so finalize updates
+    // that row and a failed finalize retries into it.
+    ensure_download_placeholder(state, &endpoint, &file_header);
     if finalize_partial_inner(
         state,
         &endpoint,

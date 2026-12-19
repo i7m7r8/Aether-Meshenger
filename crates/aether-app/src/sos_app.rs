@@ -224,6 +224,7 @@ fn fan_out(
 ) -> usize {
     let members = with_circle(state, |circle| circle.members.clone());
     let mut queued = 0_usize;
+    let mut unreached: Vec<String> = Vec::new();
     for member in members {
         if Some(member.as_str()) == except
             || Some(member.as_str()) == also_except
@@ -252,6 +253,21 @@ fn fan_out(
         if !reached {
             unreached.push(member);
         }
+    }
+    if !unreached.is_empty() {
+        // Expiry travels inside the signed frame payload
+        // (alert / location-update / cancel shapes);
+        // fall back to a short window when unparseable —
+        // deposit_sos itself refuses expired frames.
+        let expires_millis = serde_json::from_str::<serde_json::Value>(&frame.payload_json)
+            .ok()
+            .and_then(|v| {
+                v.get("expires_millis")
+                    .or_else(|| v.get("alert_expires_millis"))
+                    .and_then(serde_json::Value::as_u64)
+            })
+            .unwrap_or_else(|| now_millis().saturating_add(2 * 60 * 60 * 1_000));
+        crate::dht_mailbox_app::deposit_sos(state, frame, &unreached, expires_millis);
     }
     // Own linked devices too: the alert must surface on
     // every device we own, not only the one that sent it.

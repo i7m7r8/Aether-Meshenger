@@ -47,8 +47,8 @@ use std::time::{Duration, SystemTime};
 use slint::{ModelRc, SharedString, VecModel};
 
 use crate::{
-    AppState, AppWindow, StorageCategoryItem, StorageChatItem, format_file_size, is_bn,
-    run_in_background, tr,
+    AppState, AppWindow, ExtraSettings, StorageCategoryItem, StorageChatItem, format_file_size,
+    is_bn, now_millis, run_in_background, save_extra_settings, tr,
 };
 
 /// One measured bucket of the data directory.
@@ -530,6 +530,172 @@ pub(crate) fn delete_chat_media(state: &AppState, conversation_id: &str) -> Clea
     report
 }
 
+/// Auto-delete choices (days); 0 = never (Signal default).
+pub(crate) const AUTO_DELETE_CHOICES: [u32; 5] = [0, 30, 90, 180, 365];
+
+/// Snap any stored/UI value to a real choice; unknown values
+/// mean never, so a corrupt setting can never delete media.
+pub(crate) fn sanitise_auto_delete_days(days: u32) -> u32 {
+    if AUTO_DELETE_CHOICES.contains(&days) {
+        days
+    } else {
+        0
+    }
+}
+
+/// One sweep a day at most, however often the node ticks.
+const AUTO_DELETE_INTERVAL_MILLIS: u64 = 24 * 3600 * 1000;
+const APP_STATE_AUTO_DELETE_LAST_RUN: &str = "auto_delete_media_last_run";
+
+/// Signal-style auto-delete: remove this device's media files
+/// whose newest referencing message AND whose file on disk
+/// are both older than `days`. The message stays; only the
+/// local copy goes (the record then honestly shows no local
+/// file). Never swept: sticker-pack / scheduled-send /
+/// pinned-message media, media no message references (the
+/// orphan cleanup owns those), files outside the data
+/// directory (the user's own gallery originals), and a file
+/// another record still points at. A just re-downloaded old
+/// photo survives until its file is itself old.
+pub(crate) fn auto_delete_old_media(
+    state: &AppState,
+    days: u32,
+    now_millis_value: u64,
+) -> CleanupReport {
+    let mut report = CleanupReport::default();
+    let days = sanitise_auto_delete_days(days);
+    if days == 0 {
+        return report;
+    }
+    let cutoff = now_millis_value.saturating_sub(u64::from(days) * 24 * 3600 * 1000);
+    let messages = state.store.list_messages().unwrap_or_default();
+    let mut newest_ref: HashMap<String, u64> = HashMap::new();
+    let mut pinned_media: HashSet<String> = HashSet::new();
+    let pinned_ids: HashSet<String> = state
+        .store
+        .list_conversations()
+        .unwrap_or_default()
+        .into_iter()
+        .flat_map(|conversation| conversation.pinned_message_ids)
+        .collect();
+    for message in &messages {
+        if let Some(media_id) = &message.media_id {
+            let entry = newest_ref.entry(media_id.clone()).or_default();
+            *entry = (*entry).max(message.sent_millis);
+            if pinned_ids.contains(&message.id) {
+                pinned_media.insert(media_id.clone());
+            }
+        }
+    }
+    let mut protected: HashSet<String> = pinned_media;
+    for scheduled in state.store.list_scheduled_messages().unwrap_or_default() {
+        if let Some(media_id) = scheduled.media_id {
+            protected.insert(media_id);
+        }
+    }
+    for pack in state.store.list_sticker_packs().unwrap_or_default() {
+        protected.extend(pack.sticker_media_ids);
+    }
+    let data_root = normalised(&state.data_dir);
+    let records = state.store.list_media().unwrap_or_default();
+    let mut path_refs: HashMap<PathBuf, u64> = HashMap::new();
+    for record in &records {
+        if let Some(path) = &record.local_path {
+            *path_refs.entry(normalised(Path::new(path))).or_default() += 1;
+        }
+    }
+    for record in &records {
+        let Some(path) = &record.local_path else {
+            continue;
+        };
+        let Some(&newest) = newest_ref.get(&record.id) else {
+            continue;
+        };
+        if newest >= cutoff {
+            continue;
+        }
+        if protected.contains(&record.id) {
+            report.kept += 1;
+            continue;
+        }
+        let path = PathBuf::from(path);
+        let normalised_path = normalised(&path);
+        if !normalised_path.starts_with(&data_root)
+            || path_refs.get(&normalised_path).copied().unwrap_or(0) > 1
+        {
+            report.kept += 1;
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let file_old = meta.modified().is_ok_and(|modified| {
+            modified
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .is_ok_and(|age| age.as_millis() < u128::from(cutoff))
+        });
+        if !file_old {
+            report.kept += 1;
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                report.files += 1;
+                report.bytes += meta.len();
+                let mut cleared = record.clone();
+                cleared.local_path = None;
+                if state.store.put_media(&cleared).is_err() {
+                    report.errors += 1;
+                }
+            }
+            Err(_) => report.errors += 1,
+        }
+    }
+    report
+}
+
+/// Node-tick housekeeping: when the setting is on and a day
+/// has passed since the last sweep, run one on a worker
+/// thread (never the node loop) and stamp the run first, so
+/// a crash mid-sweep cannot loop deletions every tick.
+pub(crate) fn auto_delete_tick(state: &Arc<AppState>) {
+    let days = state.extra_settings.lock().map_or(0, |guard| {
+        sanitise_auto_delete_days(guard.auto_delete_media_days)
+    });
+    if days == 0 {
+        return;
+    }
+    let now = now_millis();
+    let last: u64 = state
+        .store
+        .get_app_state(APP_STATE_AUTO_DELETE_LAST_RUN)
+        .ok()
+        .flatten()
+        .unwrap_or(0);
+    if now.saturating_sub(last) < AUTO_DELETE_INTERVAL_MILLIS {
+        return;
+    }
+    if state
+        .store
+        .put_app_state(APP_STATE_AUTO_DELETE_LAST_RUN, &now)
+        .is_err()
+    {
+        return;
+    }
+    let state = state.clone();
+    std::thread::spawn(move || {
+        let report = auto_delete_old_media(&state, days, now_millis());
+        if report.files > 0 || report.errors > 0 {
+            tracing::info!(
+                files = report.files,
+                bytes = report.bytes,
+                errors = report.errors,
+                "auto-delete old media sweep"
+            );
+        }
+    });
+}
+
 /// Everything the Settings section paints, gathered off the
 /// UI thread.
 struct StorageSnapshot {
@@ -778,6 +944,66 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
             },
         );
     });
+
+    // Auto-delete old media (Signal style): persist at once;
+    // turning it on (or shortening it) sweeps immediately in
+    // the background and reports measured freed bytes, so the
+    // user sees the effect of the choice they just made.
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_auto_delete_media_changed(move |days| {
+        let days = sanitise_auto_delete_days(u32::try_from(days).unwrap_or(0));
+        let mut extra = state_clone
+            .extra_settings
+            .lock()
+            .map_or_else(|_| ExtraSettings::default(), |guard| guard.clone());
+        extra.auto_delete_media_days = days;
+        if let Err(e) = save_extra_settings(&state_clone.store, &state_clone.data_dir, &extra) {
+            tracing::warn!("failed to save auto-delete media: {e}");
+        }
+        if let Ok(mut guard) = state_clone.extra_settings.lock() {
+            *guard = extra;
+        }
+        if days == 0 {
+            return;
+        }
+        let state_for_work = state_clone.clone();
+        let state_for_paint = state_clone.clone();
+        run_in_background(
+            weak.clone(),
+            move || {
+                let report = auto_delete_old_media(&state_for_work, days, now_millis());
+                let _ = state_for_work
+                    .store
+                    .put_app_state(APP_STATE_AUTO_DELETE_LAST_RUN, &now_millis());
+                (report, snapshot(&state_for_work))
+            },
+            move |app, (report, snap)| {
+                paint(app, &state_for_paint, &snap);
+                let bn = is_bn(&state_for_paint);
+                app.set_storage_status(SharedString::from(if report.files == 0 {
+                    if bn {
+                        "স্বয়ংক্রিয় মোছা চালু — এখন মোছার মতো পুরনো মিডিয়া নেই।".to_string()
+                    } else {
+                        "Auto-delete on — no old media to remove right now.".to_string()
+                    }
+                } else if bn {
+                    format!(
+                        "স্বয়ংক্রিয় মোছা: {} খালি হয়েছে · {}টি পুরনো মিডিয়া ফাইল মোছা হয়েছে। বার্তাগুলো আছে।",
+                        format_file_size(report.bytes),
+                        report.files
+                    )
+                } else {
+                    format!(
+                        "Auto-delete freed {} · {} old media files removed. Messages kept.",
+                        format_file_size(report.bytes),
+                        report.files
+                    )
+                }));
+                crate::refresh_messages_targeted(app, &state_for_paint);
+            },
+        );
+    });
 }
 
 #[cfg(test)]
@@ -855,6 +1081,16 @@ mod tests {
         assert_eq!(names, ["fresh.jpg", "orphan.jpg"]);
         // Right now, everything is too fresh to sweep.
         assert!(orphan_files(dir.path(), &referenced, SystemTime::now()).is_empty());
+    }
+
+    #[test]
+    fn auto_delete_choices_sanitise_to_never() {
+        for days in AUTO_DELETE_CHOICES {
+            assert_eq!(sanitise_auto_delete_days(days), days);
+        }
+        // A corrupt/unknown value must never delete media.
+        assert_eq!(sanitise_auto_delete_days(1), 0);
+        assert_eq!(sanitise_auto_delete_days(9999), 0);
     }
 
     #[test]

@@ -179,7 +179,7 @@ impl GeofenceBook {
     /// earlier entry (corrupted/hand-edited book hygiene).
     fn sanitised(mut self) -> Self {
         let mut kept: Vec<SavedGeofence> = Vec::new();
-        for fence in self.fences.drain(..) {
+        for fence in std::mem::take(&mut self.fences) {
             if fence.to_fence().is_some()
                 && !kept
                     .iter()
@@ -437,7 +437,7 @@ impl TrailBook {
             return self;
         }
         let mut kept: Vec<SavedTrail> = Vec::new();
-        for trail in self.trails.drain(..) {
+        for trail in std::mem::take(&mut self.trails) {
             if trail.points.is_empty() || trail.to_trail().is_none() {
                 continue;
             }

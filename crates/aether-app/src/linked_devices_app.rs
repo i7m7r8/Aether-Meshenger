@@ -354,6 +354,25 @@ pub fn refresh_reaction_aliases(state: &AppState) {
     state.session.set_device_identity_aliases(aliases);
 }
 
+/// Our canonical identity id: the primary device in our
+/// signed list, which is the id rosters and contact books
+/// name us by on every device. On the primary itself (or
+/// before any list exists) this is simply our endpoint id;
+/// on a linked tablet it is the phone's id, so an invite
+/// addressed to the identity is recognised as ours here.
+#[must_use]
+pub fn own_identity_id(state: &AppState) -> String {
+    load_book(state)
+        .and_then(|book| {
+            book.list
+                .devices
+                .iter()
+                .find(|d| d.primary)
+                .map(|d| d.device_id.clone())
+        })
+        .unwrap_or_else(|| state.local_peer_id.clone())
+}
+
 /// Own other devices from our signed list.
 #[must_use]
 pub fn own_other_device_ids(state: &AppState) -> Vec<String> {

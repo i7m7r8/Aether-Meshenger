@@ -45,13 +45,26 @@
 //! (see [`TextFieldState`]); typing through the IME is followed
 //! by the append heuristic in [`overlay_text_state`].
 //!
+//! Scroll containers: `Flickable` elements (including the one
+//! inside every std-widgets `ListView`/`ScrollView`) are
+//! detected during the walk, and every node whose centre lies
+//! inside one is marked scrollable and offered scroll
+//! forward/backward actions routed to the innermost such
+//! container. TalkBack's two-finger scroll and its scroll
+//! menu items act on the focused node, so the action must
+//! live on the row, not only on a container sibling in this
+//! flat hierarchy. A scroll action dispatches a wheel event
+//! of 80% of the container's page size at its centre, which
+//! the `Flickable` itself clamps at its limits.
+//!
 //! Honest limits of this slice (see
 //! `docs/audit/talkback-bridge.md`): the hierarchy is flat (no
 //! container nesting), polling is 300 ms while an accessibility
 //! service is enabled (no repaint hook exists in the Android
-//! backend), and scroll containers expose no scroll actions of
-//! their own (TalkBack swipe still walks every materialised
-//! row). Password fields are marked
+//! backend), and scroll actions are always offered in both
+//! directions (`ElementHandle` exposes no content size or
+//! offset, so at a limit the scroll is a no-op rather than the
+//! action disappearing). Password fields are marked
 //! `accessible-id: "aether-password"` in the UI; their value is
 //! never put in the snapshot, so their cursor/selection cannot
 //! be tracked or moved by granularity — focus and set-text
@@ -84,6 +97,14 @@ pub const ACTION_SET_SELECTION: u32 = 64;
 /// (signed granularity in the queued action: positive is
 /// forward, negative backward; magnitude is a `GRANULARITY_*`).
 pub const ACTION_MOVE_GRANULARITY: u32 = 128;
+/// Action bit: scroll the node's enclosing scroll container
+/// one page forward (down, or right for a horizontal strip).
+/// Distinct from [`ACTION_INCREMENT`], which is a slider's
+/// scroll action; a node never carries both.
+pub const ACTION_SCROLL_FORWARD: u32 = 256;
+/// Action bit: scroll the node's enclosing scroll container
+/// one page backward (up, or left for a horizontal strip).
+pub const ACTION_SCROLL_BACKWARD: u32 = 512;
 
 /// Android `MOVEMENT_GRANULARITY_CHARACTER`.
 pub const GRANULARITY_CHARACTER: i32 = 1;
@@ -165,6 +186,15 @@ pub struct BridgeNode {
     pub sel_end: Option<i32>,
     /// Supported `ACTION_*` bits.
     pub actions: u32,
+    /// The node sits inside a scroll container: Java sets
+    /// `setScrollable(true)` so TalkBack's two-finger scroll
+    /// finds the scroll actions on the focused node.
+    #[serde(skip_serializing_if = "is_false")]
+    pub scrollable: bool,
+    /// The enclosing container scrolls horizontally (folder
+    /// tabs, stories row) rather than vertically.
+    #[serde(rename = "scrollHorizontal", skip_serializing_if = "is_false")]
+    pub scroll_horizontal: bool,
     /// Range minimum (sliders/progress), when the element
     /// declares one.
     #[serde(rename = "rangeMin", skip_serializing_if = "Option::is_none")]
@@ -204,8 +234,72 @@ pub struct CollectedSnapshot {
     pub nodes: Vec<BridgeNode>,
     /// Element handles parallel to `nodes`.
     pub handles: Vec<ElementHandle>,
+    /// Scroll-container handle parallel to `nodes`: the
+    /// innermost `Flickable` enclosing the node, when the node
+    /// carries scroll actions.
+    pub scroll_handles: Vec<Option<ElementHandle>>,
     /// Live regions present in this snapshot.
     pub live: Vec<LiveRegion>,
+}
+
+/// A scroll container seen during the walk: physical-pixel
+/// bounds (clipped to the window) and its element handle.
+/// Containers are not snapshot nodes themselves — an unlabelled
+/// container would be a blank TalkBack stop — their scroll
+/// actions ride on the nodes inside them instead.
+struct ScrollContainer {
+    l: i32,
+    t: i32,
+    r: i32,
+    b: i32,
+    handle: ElementHandle,
+}
+
+impl ScrollContainer {
+    /// A wide, short strip (folder tabs, stories row, emoji
+    /// categories) scrolls horizontally; everything else in
+    /// this UI is a vertical page or list. `ElementHandle`
+    /// exposes no content size, so the axis is inferred from
+    /// the container's shape.
+    fn horizontal(&self) -> bool {
+        let width = self.r - self.l;
+        let height = self.b - self.t;
+        width >= height.saturating_mul(2)
+    }
+}
+
+/// Index of the scroll container a node centre belongs to:
+/// the last container in tree order containing the centre.
+/// Tree order is depth-first, so a nested container (a
+/// horizontal strip inside a vertical page, a sheet's list
+/// over the page behind it) is visited after the container
+/// enclosing it and wins over it.
+#[must_use]
+pub fn scroll_target_for(
+    centre_x: i32,
+    centre_y: i32,
+    containers: &[(i32, i32, i32, i32)],
+) -> Option<usize> {
+    containers
+        .iter()
+        .rposition(|&(l, t, r, b)| centre_x >= l && centre_x < r && centre_y >= t && centre_y < b)
+}
+
+/// Wheel delta for one TalkBack scroll page: 80% of the
+/// container's extent along its axis, so a page of rows
+/// overlaps the previous one and no row is skipped unseen.
+/// Slint wheel deltas move the content with the delta, so
+/// scrolling forward (revealing content below/right) is a
+/// negative delta.
+#[must_use]
+pub fn scroll_delta(horizontal: bool, forward: bool, width: f32, height: f32) -> (f32, f32) {
+    let page = if horizontal { width } else { height } * 0.8;
+    let signed = if forward { -page } else { page };
+    if horizontal {
+        (signed, 0.0)
+    } else {
+        (0.0, signed)
+    }
 }
 
 /// Android class name for a Slint role. TalkBack derives the
@@ -308,8 +402,40 @@ pub fn collect_snapshot(component: &impl ComponentHandle) -> CollectedSnapshot {
     let mut nodes: Vec<BridgeNode> = Vec::new();
     let mut handles: Vec<ElementHandle> = Vec::new();
     let mut live: Vec<LiveRegion> = Vec::new();
+    let mut containers: Vec<ScrollContainer> = Vec::new();
 
     component.root_element().visit_descendants(|element| {
+        // Scroll containers are collected whether or not they
+        // are accessible stops: a bare `Flickable`, and the
+        // `Flickable` inside every std-widgets
+        // `ListView`/`ScrollView`, carry no role or label.
+        let is_flickable = element.type_name().as_deref() == Some("Flickable")
+            || element
+                .bases()
+                .is_some_and(|mut bases| bases.any(|base| base == "Flickable"));
+        if is_flickable {
+            let position = element.absolute_position();
+            let element_size = element.size();
+            if let Some((l, t, r, b)) = physical_bounds(
+                position.x,
+                position.y,
+                element_size.width,
+                element_size.height,
+                scale_factor,
+                window_width,
+                window_height,
+            ) && !containers.iter().any(|container| {
+                (container.l, container.t, container.r, container.b) == (l, t, r, b)
+            }) {
+                containers.push(ScrollContainer {
+                    l,
+                    t,
+                    r,
+                    b,
+                    handle: element.clone(),
+                });
+            }
+        }
         let Some(role) = element.accessible_role() else {
             return std::ops::ControlFlow::Continue(());
         };
@@ -437,6 +563,8 @@ pub fn collect_snapshot(component: &impl ComponentHandle) -> CollectedSnapshot {
             sel_start: None,
             sel_end: None,
             actions,
+            scrollable: false,
+            scroll_horizontal: false,
             range_min,
             range_max,
             range_current: if range_min.is_some() && range_max.is_some() {
@@ -449,9 +577,41 @@ pub fn collect_snapshot(component: &impl ComponentHandle) -> CollectedSnapshot {
         std::ops::ControlFlow::Continue(())
     });
 
+    // Route scroll actions: every node inside a container is
+    // scrollable and scrolls that container. Sliders/spinboxes
+    // keep their increment/decrement scroll actions, and
+    // editable fields keep theirs for cursor movement, so
+    // neither also scrolls the page.
+    let container_bounds: Vec<(i32, i32, i32, i32)> = containers
+        .iter()
+        .map(|container| (container.l, container.t, container.r, container.b))
+        .collect();
+    let mut scroll_handles: Vec<Option<ElementHandle>> = Vec::with_capacity(nodes.len());
+    for node in &mut nodes {
+        let target = if node.editable || node.actions & ACTION_INCREMENT != 0 {
+            None
+        } else {
+            scroll_target_for(
+                (node.l + node.r) / 2,
+                (node.t + node.b) / 2,
+                &container_bounds,
+            )
+        };
+        match target {
+            Some(index) => {
+                node.scrollable = true;
+                node.scroll_horizontal = containers[index].horizontal();
+                node.actions |= ACTION_SCROLL_FORWARD | ACTION_SCROLL_BACKWARD;
+                scroll_handles.push(Some(containers[index].handle.clone()));
+            }
+            None => scroll_handles.push(None),
+        }
+    }
+
     CollectedSnapshot {
         nodes,
         handles,
+        scroll_handles,
         live,
     }
 }
@@ -752,7 +912,6 @@ static ACTION_QUEUE: Mutex<Vec<QueuedAction>> = Mutex::new(Vec::new());
 
 /// Queue an action from the Java side. Called from the Android
 /// UI thread through JNI; only touches the queue.
-#[expect(clippy::too_many_arguments)]
 pub fn queue_action(
     node_id: i32,
     action: u32,
@@ -822,6 +981,7 @@ fn dispatch_centre_tap(window: &slint::Window, element: &ElementHandle) {
 pub fn apply_action(
     window: &slint::Window,
     handles: &[ElementHandle],
+    scroll_handles: &[Option<ElementHandle>],
     nodes: &[BridgeNode],
     queued: &QueuedAction,
     text_state: &mut HashMap<String, TextFieldState>,
@@ -878,7 +1038,11 @@ pub fn apply_action(
             set_selection(element, node, anchor, cursor, text_state);
         }
         ACTION_MOVE_GRANULARITY => {
-            if !node.editable || node.password || queued.granularity == 0 {
+            if !node.editable
+                || node.password
+                || queued.granularity == 0
+                || queued.granularity == i32::MIN
+            {
                 return false;
             }
             let (anchor, cursor) =
@@ -902,6 +1066,25 @@ pub fn apply_action(
                 moved
             };
             set_selection(element, node, new_anchor, moved, text_state);
+        }
+        ACTION_SCROLL_FORWARD | ACTION_SCROLL_BACKWARD => {
+            // The wheel event goes to the container's centre;
+            // the `Flickable` clamps it at its limits, so
+            // scrolling past either end is a harmless no-op.
+            let Some(Some(container)) = scroll_handles.get(index) else {
+                return false;
+            };
+            if !container.is_valid() {
+                return false;
+            }
+            let size = container.size();
+            let (delta_x, delta_y) = scroll_delta(
+                node.scroll_horizontal,
+                queued.action == ACTION_SCROLL_FORWARD,
+                size.width,
+                size.height,
+            );
+            container.scroll(delta_x, delta_y);
         }
         _ => return false,
     }
@@ -1022,6 +1205,8 @@ mod android_bridge {
     #[derive(Default)]
     struct BridgeState {
         handles: Vec<i_slint_backend_testing::ElementHandle>,
+        /// Scroll-container handles parallel to `handles`.
+        scroll_handles: Vec<Option<i_slint_backend_testing::ElementHandle>>,
         /// Nodes Java is currently serving (actions resolve
         /// against these, not the next snapshot).
         nodes: Vec<BridgeNode>,
@@ -1042,6 +1227,7 @@ mod android_bridge {
                 // labels linger for the next service.
                 push_json("[]");
                 state.handles.clear();
+                state.scroll_handles.clear();
                 state.nodes.clear();
                 state.text_state.clear();
                 state.last_json.clear();
@@ -1060,12 +1246,20 @@ mod android_bridge {
         // write text_state.
         let BridgeState {
             handles,
+            scroll_handles,
             nodes: served_nodes,
             text_state,
             ..
         } = &mut *state;
         for queued in drain_actions() {
-            if !apply_action(window, handles, served_nodes, &queued, text_state) {
+            if !apply_action(
+                window,
+                handles,
+                scroll_handles,
+                served_nodes,
+                &queued,
+                text_state,
+            ) {
                 eprintln!(
                     "aether: TalkBack action {} for stale node {} dropped",
                     queued.action, queued.node_id
@@ -1076,6 +1270,7 @@ mod android_bridge {
         let CollectedSnapshot {
             mut nodes,
             handles,
+            scroll_handles,
             live,
         } = collect_snapshot(component);
         overlay_text_state(&mut nodes, &mut state.text_state);
@@ -1088,6 +1283,7 @@ mod android_bridge {
         // re-push (below) must not repeat announcements.
         let json = snapshot_json(&nodes, &[]);
         state.handles = handles;
+        state.scroll_handles = scroll_handles;
         state.nodes = nodes.clone();
         state.ticks_since_push += 1;
         // Force a re-push every ~3 s even when unchanged: the
@@ -1298,6 +1494,8 @@ mod tests {
             sel_start: None,
             sel_end: None,
             actions: ACTION_DEFAULT,
+            scrollable: false,
+            scroll_horizontal: false,
             range_min: None,
             range_max: None,
             range_current: None,
@@ -1348,6 +1546,33 @@ mod tests {
             physical_bounds(f32::NAN, 0.0, 10.0, 10.0, 2.0, 360.0, 640.0),
             None
         );
+    }
+
+    #[test]
+    fn scroll_target_is_innermost_containing_container() {
+        // A vertical page, a horizontal strip inside it, and a
+        // sheet list over both, in tree (depth-first) order.
+        let containers = [(0, 0, 720, 1600), (0, 200, 720, 280), (0, 800, 720, 1600)];
+        // Page row: only the page contains it.
+        assert_eq!(scroll_target_for(360, 500, &containers), Some(0));
+        // Strip tab: the strip is visited after the page.
+        assert_eq!(scroll_target_for(360, 240, &containers), Some(1));
+        // Sheet row: the sheet wins over the page behind it.
+        assert_eq!(scroll_target_for(360, 1000, &containers), Some(2));
+        // Outside every container (bottom navigation).
+        assert_eq!(scroll_target_for(360, 1700, &containers), None);
+        // Edges: right/bottom are exclusive.
+        assert_eq!(scroll_target_for(720, 500, &containers), None);
+    }
+
+    #[test]
+    fn scroll_delta_pages_along_container_axis() {
+        // Forward reveals content below/right: negative wheel
+        // delta, 80% of the page so rows overlap.
+        assert_eq!(scroll_delta(false, true, 360.0, 800.0), (0.0, -640.0));
+        assert_eq!(scroll_delta(false, false, 360.0, 800.0), (0.0, 640.0));
+        assert_eq!(scroll_delta(true, true, 360.0, 40.0), (-288.0, 0.0));
+        assert_eq!(scroll_delta(true, false, 360.0, 40.0), (288.0, 0.0));
     }
 
     #[test]
@@ -1402,6 +1627,20 @@ mod tests {
         assert!(entries[0].get("checked").is_none());
         assert_eq!(entries[1]["announce"], "SOS from Rahim");
         assert_eq!(entries[1]["assertive"], true);
+        // Scrollable nodes carry the flag and both scroll bits;
+        // plain nodes omit the flag entirely.
+        assert!(entries[0].get("scrollable").is_none());
+        let mut row = node("Rahim");
+        row.scrollable = true;
+        row.actions |= ACTION_SCROLL_FORWARD | ACTION_SCROLL_BACKWARD;
+        let json = snapshot_json(&[row], &[]);
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+        assert_eq!(parsed[0]["scrollable"], true);
+        assert_eq!(
+            parsed[0]["actions"],
+            ACTION_DEFAULT | ACTION_SCROLL_FORWARD | ACTION_SCROLL_BACKWARD
+        );
+        assert!(parsed[0].get("scrollHorizontal").is_none());
     }
 
     #[test]

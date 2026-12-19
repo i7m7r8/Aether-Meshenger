@@ -198,6 +198,7 @@ fn fan_out(state: &AppState, frame: &StoryFrame) -> usize {
         } => media.local_path.as_deref().map(Path::new),
         _ => None,
     };
+    crate::story_dht_app::queue_story(state, frame, &peers, media_path);
     peers.len()
 }
 
@@ -430,6 +431,7 @@ pub fn post_media_story(state: &AppState, path: &Path, caption: &str) -> anyhow:
     // Second path: DHT mailbox deposit (frame + spool
     // bytes) for audience members offline now; fetched and
     // deduped against live delivery on their next online.
+    crate::story_dht_app::queue_story(state, &frame, &peers, Some(&spool));
     Ok(peers.len())
 }
 

@@ -24,25 +24,49 @@
 //!   verified and raises the safety-change alert with
 //!   signed-rotation wording; a same-identity endpoint move
 //!   (backup restore) keeps verified and drops a system
-//!   message instead.
+//!   message instead. Group/channel seats naming the
+//!   predecessor are rewritten to the successor (members,
+//!   admins, owner, channel state) with one group-key
+//!   rotation and redistribution; a blocked predecessor is
+//!   stripped instead and the successor is never seated.
 //!
 //! A statement anchored to an old identity this device never
 //! accepted links nothing: it is self-consistent, but anyone
 //! can mint an old key and sign a successor for it, so the
 //! anchor — the pinned fingerprint of an accepted contact —
 //! is the whole trust decision.
+//!
+//! - **Group gossip**: whoever first holds a verified
+//!   statement (old device issuing it, successor importing
+//!   it, or any member applying it) gossips it — ratchet-
+//!   sealed per recipient, never plaintext — to the fellow
+//!   members of every group/channel it rewrites, so seats
+//!   follow the successor even for members who never
+//!   handshake with it directly. Receivers require local
+//!   group relevance + sender membership, apply under the
+//!   same anchor rule, and forward once (persisted dedupe
+//!   book, hop bound); an unanchored copy still forwards
+//!   once, because another member may anchor it.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use aether_crypto::safety_number;
+use aether_messaging::capabilities::CapabilityGate;
+use aether_messaging::envelope::CustomFrame;
 use aether_messaging::key_rotation::{
-    DEFAULT_ROTATION_TTL_MILLIS, KeyRotationBook, KeyRotationDecision, KeyRotationRequest,
-    KeyRotationStatement, VerifiedKeyRotation,
+    DEFAULT_ROTATION_TTL_MILLIS, KEY_ROTATION_GOSSIP_KIND, KeyRotationBook, KeyRotationDecision,
+    KeyRotationGossipBook, KeyRotationGossipFrame, KeyRotationRequest, KeyRotationStatement,
+    MAX_ROTATION_GOSSIP_HOPS, VerifiedKeyRotation,
 };
 use aether_store::records::{ContactRecord, MessageRecord};
 use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::{
-    AppState, display_name_for, invite_text_for, is_bn, note_safety_number_change, now_millis,
+    AppState, NodeRequest, capabilities_app, channel_app, display_name_for,
+    distribute_group_key_best_effort, distribute_group_key_to_own_devices, establish_peer_session,
+    invite_text_for, is_blocked, is_bn, linked_devices_app, note_safety_number_change, now_millis,
     peer_is_accepted_contact, record_expected_fingerprint, safety_change_app, save_known_peers,
     save_peer_identities,
 };
@@ -55,6 +79,8 @@ const APP_STATE_ROTATION_BOOK: &str = "key_rotation_book";
 /// Encrypted `app_state` key: last sequence this device
 /// issued as the old key.
 const APP_STATE_ISSUED_SEQUENCE: &str = "key_rotation_issued_sequence";
+/// Encrypted `app_state` key: gossip dedupe book.
+const APP_STATE_GOSSIP_BOOK: &str = "key_rotation_gossip_book";
 
 /// What linking a statement did.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,6 +97,10 @@ pub struct LinkedRotation {
     pub same_identity: bool,
     /// `true` when this exact statement was already applied.
     pub already_applied: bool,
+    /// Groups/channels whose membership was rewritten from
+    /// the predecessor to the successor by this application
+    /// (0 on an idempotent replay once rewritten).
+    pub groups_rewritten: usize,
 }
 
 /// This device's stored rotation statement text, if the old
@@ -98,6 +128,21 @@ pub fn own_statement_text(state: &AppState) -> Option<String> {
     Some(text)
 }
 
+/// Refuse rotation steps when the node failed to bind and
+/// the identity fingerprint is standing in for the endpoint
+/// id: both are 64 hex chars, so a request/statement naming
+/// the fingerprint would parse everywhere and be honoured
+/// nowhere (transport peer ids never equal it).
+fn ensure_real_endpoint(state: &AppState) -> anyhow::Result<()> {
+    if state.local_peer_id == state.fingerprint {
+        anyhow::bail!(
+            "the P2P node is not bound, so this device has no real endpoint id yet; \
+             restart the app online and try the rotation handover again"
+        );
+    }
+    Ok(())
+}
+
 /// New-device step 1: signed request text to hand to the old
 /// device.
 ///
@@ -108,6 +153,7 @@ pub fn own_statement_text(state: &AppState) -> Option<String> {
 /// failed to bind, so the fingerprint is standing in for it —
 /// a request naming that could never be honoured).
 pub fn create_request_text(state: &AppState) -> anyhow::Result<String> {
+    ensure_real_endpoint(state)?;
     let identity = state.identity.identity()?;
     let request = KeyRotationRequest::create(&identity, &state.local_peer_id, now_millis())
         .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -126,6 +172,7 @@ pub fn create_request_text(state: &AppState) -> anyhow::Result<String> {
 /// Returns an error for a malformed/expired request, a no-op
 /// rotation, or a store failure.
 pub fn create_statement_text(state: &AppState, request_text: &str) -> anyhow::Result<String> {
+    ensure_real_endpoint(state)?;
     let request =
         KeyRotationRequest::decode_text(request_text).map_err(|e| anyhow::anyhow!("{e}"))?;
     let identity = state.identity.identity()?;
@@ -148,7 +195,15 @@ pub fn create_statement_text(state: &AppState, request_text: &str) -> anyhow::Re
     state
         .store
         .put_app_state(APP_STATE_ISSUED_SEQUENCE, &sequence)?;
-    statement.encode_text().map_err(|e| anyhow::anyhow!("{e}"))
+    let text = statement
+        .encode_text()
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    // The old device knows every group the predecessor sits
+    // in: gossip the statement to those members now, so
+    // they rewrite the seat even if they never handshake
+    // with the successor directly.
+    gossip_to_group_members(state, &text, Some(&request.new_endpoint_id), 0);
+    Ok(text)
 }
 
 /// New-device step 2: store the statement the old device
@@ -160,6 +215,7 @@ pub fn create_statement_text(state: &AppState, request_text: &str) -> anyhow::Re
 /// Returns an error for a malformed/expired statement, one
 /// naming a different successor, or a store failure.
 pub fn import_own_statement(state: &AppState, statement_text: &str) -> anyhow::Result<()> {
+    ensure_real_endpoint(state)?;
     let statement =
         KeyRotationStatement::decode_text(statement_text).map_err(|e| anyhow::anyhow!("{e}"))?;
     let verified = statement
@@ -182,6 +238,10 @@ pub fn import_own_statement(state: &AppState, statement_text: &str) -> anyhow::R
         "own key-rotation statement stored (sequence {}, same_identity={})",
         verified.sequence, verified.same_identity
     );
+    // Any group this device already holds naming the
+    // predecessor (restored backup) hears about the move
+    // from the successor itself.
+    gossip_to_group_members(state, statement_text.trim(), None, 0);
     Ok(())
 }
 
@@ -224,6 +284,270 @@ fn anchor_contact(state: &AppState, verified: &VerifiedKeyRotation) -> Option<Co
     fingerprint_match
 }
 
+/// Rewrite one id list: predecessor becomes successor
+/// (deduped, position kept), or is removed when `successor`
+/// is `None` (blocked predecessor: the successor inherits
+/// the block, never the seat). Returns whether it changed.
+fn rewrite_id_list(list: &mut Vec<String>, old: &str, successor: Option<&str>) -> bool {
+    if !list.iter().any(|id| id == old) {
+        return false;
+    }
+    let successor_present = successor.is_some_and(|new| list.iter().any(|id| id == new));
+    let mut replaced = false;
+    let mut out = Vec::with_capacity(list.len());
+    for id in std::mem::take(list) {
+        if id == old {
+            if let Some(new) = successor
+                && !successor_present
+                && !replaced
+            {
+                out.push(new.to_string());
+                replaced = true;
+            }
+        } else if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    *list = out;
+    true
+}
+
+fn rewrite_id_set(
+    set: &mut std::collections::BTreeSet<String>,
+    old: &str,
+    successor: Option<&str>,
+) -> bool {
+    if !set.remove(old) {
+        return false;
+    }
+    if let Some(new) = successor {
+        set.insert(new.to_string());
+    }
+    true
+}
+
+/// Rewrite every group/channel membership naming the
+/// predecessor endpoint to the successor: conversation and
+/// group records (members, admins, owner), channel state
+/// (admins, subscribers, pending, invited, banned, views,
+/// owner) and the live group session, whose key rotates
+/// once so the predecessor endpoint cannot read later
+/// messages and the successor cannot read earlier ones.
+/// The rotated key + rewritten roster metadata is then
+/// redistributed to every member (best effort; members
+/// without a live session get it on their next handshake,
+/// and a non-admin rotation may be refused by peers until
+/// an admin rotates or they apply the statement themselves).
+///
+/// A blocked predecessor is stripped instead: the successor
+/// inherits the block, so it is never seated, never sent a
+/// group key, and owner/admin roles are vacated, not
+/// transferred.
+///
+/// Idempotent: a replay after the rewrite changes nothing,
+/// so statements applied before this rewrite existed heal
+/// on their next presentation. Returns how many
+/// groups/channels changed.
+fn rewrite_group_memberships(
+    state: &AppState,
+    old_peer_id: &str,
+    new_peer_id: &str,
+    display_name: &str,
+    blocked: bool,
+) -> usize {
+    let successor = if blocked { None } else { Some(new_peer_id) };
+    let mut group_ids: Vec<String> = Vec::new();
+    if let Ok(records) = state.store.list_group_records() {
+        for record in records {
+            if !group_ids.contains(&record.id) {
+                group_ids.push(record.id);
+            }
+        }
+    }
+    if let Ok(conversations) = state.store.list_conversations() {
+        for conversation in conversations {
+            if (conversation.kind == "group" || conversation.kind == "channel")
+                && !group_ids.contains(&conversation.id)
+            {
+                group_ids.push(conversation.id);
+            }
+        }
+    }
+    let mut channel_book = channel_app::load_book(&state.store);
+    for channel_id in channel_book.keys() {
+        if !group_ids.contains(channel_id) {
+            group_ids.push(channel_id.clone());
+        }
+    }
+
+    let mut rewritten = 0usize;
+    let mut channel_book_changed = false;
+    for group_id_text in group_ids {
+        let mut conversation = state
+            .store
+            .get_conversation(&group_id_text)
+            .ok()
+            .flatten()
+            .filter(|record| record.kind == "group" || record.kind == "channel");
+        let mut group_record = state.store.get_group_record(&group_id_text).ok().flatten();
+        let channel_state = channel_book.get(&group_id_text);
+        let names_old = conversation
+            .as_ref()
+            .is_some_and(|record| record.members.iter().any(|id| id == old_peer_id))
+            || group_record.as_ref().is_some_and(|record| {
+                record.members.iter().any(|id| id == old_peer_id)
+                    || record.admins.iter().any(|id| id == old_peer_id)
+                    || record.owner_id.as_deref() == Some(old_peer_id)
+            })
+            || channel_state.is_some_and(|channel| {
+                channel.admins.contains(old_peer_id)
+                    || channel.subscribers.contains(old_peer_id)
+                    || channel.pending_join.contains(old_peer_id)
+                    || channel.invited.contains(old_peer_id)
+                    || channel.banned.contains(old_peer_id)
+                    || channel
+                        .meta
+                        .as_ref()
+                        .is_some_and(|meta| meta.owner_id == old_peer_id)
+            });
+        if !names_old {
+            continue;
+        }
+
+        if let Some(record) = &mut conversation
+            && rewrite_id_list(&mut record.members, old_peer_id, successor)
+            && let Err(e) = state.store.put_conversation(record)
+        {
+            warn!("could not rewrite group conversation {group_id_text}: {e}");
+        }
+        if let Some(record) = &mut group_record {
+            rewrite_id_list(&mut record.members, old_peer_id, successor);
+            rewrite_id_list(&mut record.admins, old_peer_id, successor);
+            if record.owner_id.as_deref() == Some(old_peer_id) {
+                record.owner_id = successor.map(str::to_string);
+            }
+            if let Err(e) = state.store.put_group_record(record) {
+                warn!("could not rewrite group record {group_id_text}: {e}");
+            }
+        }
+        if let Some(channel) = channel_book.get_mut(&group_id_text) {
+            rewrite_id_set(&mut channel.admins, old_peer_id, successor);
+            rewrite_id_set(&mut channel.subscribers, old_peer_id, successor);
+            rewrite_id_set(&mut channel.pending_join, old_peer_id, successor);
+            rewrite_id_set(&mut channel.invited, old_peer_id, successor);
+            // A channel ban is continuity too: it follows the
+            // identity to the successor either way.
+            rewrite_id_set(&mut channel.banned, old_peer_id, Some(new_peer_id));
+            for viewers in channel.views.values_mut() {
+                rewrite_id_set(viewers, old_peer_id, Some(new_peer_id));
+            }
+            if let Some(meta) = &mut channel.meta
+                && meta.owner_id == old_peer_id
+            {
+                // Empty owner = vacated (blocked successor
+                // must not inherit the channel).
+                meta.owner_id = successor.unwrap_or_default().to_string();
+            }
+            channel_book_changed = true;
+        }
+
+        // Live session: replace + one key rotation, then
+        // redistribute key + rewritten roster to everyone.
+        let mut rotated = false;
+        let mut members_after: Vec<String> = Vec::new();
+        if let Ok(group_id) = Uuid::parse_str(&group_id_text) {
+            if blocked {
+                if state
+                    .session
+                    .group_members(group_id)
+                    .is_ok_and(|members| members.iter().any(|id| id == old_peer_id))
+                {
+                    rotated = state
+                        .session
+                        .remove_group_member(group_id, old_peer_id)
+                        .is_ok();
+                }
+            } else {
+                rotated = matches!(
+                    state
+                        .session
+                        .replace_group_member(group_id, old_peer_id, new_peer_id),
+                    Ok(Some(_))
+                );
+            }
+            if rotated {
+                members_after = state.session.group_members(group_id).unwrap_or_default();
+                if !blocked
+                    && members_after.iter().any(|id| id == new_peer_id)
+                    && !state.session.has_session(new_peer_id)
+                {
+                    let _ = establish_peer_session(state, new_peer_id);
+                }
+                for member in &members_after {
+                    if member != &state.local_peer_id {
+                        distribute_group_key_best_effort(state, group_id, member);
+                    }
+                }
+                distribute_group_key_to_own_devices(state, group_id);
+            }
+        }
+
+        if conversation.is_some() {
+            let body = if blocked {
+                if is_bn(state) {
+                    format!(
+                        "{display_name}-এর পুরনো endpoint সরানো হয়েছে; rotation successor \
+                         blocked থাকায় group-এ যোগ হয়নি। Group key rotate হয়েছে।"
+                    )
+                } else {
+                    format!(
+                        "{display_name}'s old endpoint was removed; the rotation successor \
+                         was not seated because the contact is blocked. The group key rotated."
+                    )
+                }
+            } else if is_bn(state) {
+                format!(
+                    "{display_name} নতুন endpoint-এ সরে এসেছেন; signed rotation statement \
+                     যাচাই করে group membership successor-এ rewrite হয়েছে। Group key \
+                     rotate হয়েছে।"
+                )
+            } else {
+                format!(
+                    "{display_name} moved to a new endpoint; a signed rotation statement \
+                     verified and group membership was rewritten to the successor. The \
+                     group key rotated."
+                )
+            };
+            let record = MessageRecord {
+                id: Uuid::now_v7().to_string(),
+                conversation_id: group_id_text.clone(),
+                sender_id: state.local_peer_id.clone(),
+                kind: "system".to_string(),
+                body,
+                reply_to: None,
+                media_id: None,
+                sent_millis: now_millis(),
+                status: "sent".to_string(),
+                edited_millis: None,
+                forwarded_from: None,
+                expires_at_millis: None,
+            };
+            if let Err(e) = state.store.put_message(&record) {
+                warn!("could not store group rotation system message: {e}");
+            }
+        }
+        rewritten += 1;
+        info!(
+            "key rotation rewrote group {group_id_text}: {old_peer_id} -> {} (blocked={blocked}, key_rotated={rotated})",
+            successor.unwrap_or("<stripped>")
+        );
+    }
+    if channel_book_changed {
+        channel_app::save_book(&state.store, &channel_book);
+    }
+    rewritten
+}
+
 /// Verify and apply a rotation statement presented by (or
 /// for) the successor. `transport_peer_id`, when given, is
 /// the authenticated endpoint the statement arrived from and
@@ -243,6 +567,22 @@ pub fn apply_statement_text(
     state: &AppState,
     statement_text: &str,
     transport_peer_id: Option<&str>,
+) -> anyhow::Result<Option<LinkedRotation>> {
+    apply_statement_text_inner(
+        state,
+        statement_text,
+        transport_peer_id,
+        transport_peer_id,
+        0,
+    )
+}
+
+fn apply_statement_text_inner(
+    state: &AppState,
+    statement_text: &str,
+    transport_peer_id: Option<&str>,
+    gossip_exclude: Option<&str>,
+    gossip_hop: u32,
 ) -> anyhow::Result<Option<LinkedRotation>> {
     let statement =
         KeyRotationStatement::decode_text(statement_text).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -297,9 +637,10 @@ pub fn apply_statement_text(
         KeyRotationDecision::Applied | KeyRotationDecision::AlreadyApplied => {}
     }
     let already_applied = decision == KeyRotationDecision::AlreadyApplied;
-    if !already_applied {
-        state.store.put_app_state(APP_STATE_ROTATION_BOOK, &book)?;
-    }
+    // The book is persisted after the contact/conversation
+    // mutation below, before the alert: a crash in between
+    // replays the same statement idempotently instead of
+    // recording an application that never linked anything.
 
     let new_peer_id = verified.new_endpoint_id.clone();
     let existing_new = state.store.get_contact(&new_peer_id).ok().flatten();
@@ -402,6 +743,16 @@ pub fn apply_statement_text(
         drop(book);
         crate::contact_presence::save_contact_book(state);
     }
+    // Group/channel seats follow the identity: rewrite
+    // memberships, roles and channel state to the successor
+    // (or strip a blocked predecessor) and rotate group
+    // keys. Runs on replay too — idempotent, and it heals
+    // statements applied before this rewrite existed.
+    let groups_rewritten =
+        rewrite_group_memberships(state, &old_peer_id, &new_peer_id, &display_name, blocked);
+    if !already_applied {
+        state.store.put_app_state(APP_STATE_ROTATION_BOOK, &book)?;
+    }
 
     if !already_applied {
         if verified.same_identity {
@@ -439,11 +790,17 @@ pub fn apply_statement_text(
         } else {
             // Fingerprint changed: alert with signed-rotation
             // wording, verified already reset above. The old
-            // number is the predecessor contact's.
+            // number is the predecessor contact's, derived
+            // from the anchored old fingerprint when the
+            // legacy contact row never stored one.
+            let old_number = old_contact
+                .safety_number
+                .clone()
+                .unwrap_or_else(|| safety_number(&state.fingerprint, &verified.old_fingerprint));
             note_safety_number_change(
                 state,
                 &new_peer_id,
-                old_contact.safety_number.as_deref(),
+                Some(&old_number),
                 &new_number,
                 old_contact.verified,
                 safety_change_app::SafetyChangeKind::Accepted,
@@ -456,6 +813,13 @@ pub fn apply_statement_text(
         display_name_for(state, &new_peer_id),
         verified.same_identity
     );
+    // Fellow group members may never handshake with the
+    // successor: gossip the self-authenticating statement
+    // to them (sealed per recipient) so their seats rewrite
+    // too. Runs on replay as well — the dedupe book makes
+    // it a no-op for members already queued, and retries
+    // members who had no known address last time.
+    gossip_to_group_members(state, statement_text.trim(), gossip_exclude, gossip_hop);
     Ok(Some(LinkedRotation {
         new_peer_id,
         old_peer_id,
@@ -463,5 +827,276 @@ pub fn apply_statement_text(
         conversation_id,
         same_identity: verified.same_identity,
         already_applied,
+        groups_rewritten,
     }))
+}
+
+fn load_gossip_book(state: &AppState) -> KeyRotationGossipBook {
+    state
+        .store
+        .get_app_state::<KeyRotationGossipBook>(APP_STATE_GOSSIP_BOOK)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+/// Groups/channels this device holds whose roster names
+/// either endpoint of the rotation, with their member lists.
+/// Relevance is proven locally before anything is sent: a
+/// statement is only gossiped into groups it actually
+/// rewrites, never broadcast to every contact.
+fn relevant_groups(state: &AppState, verified: &VerifiedKeyRotation) -> Vec<(String, Vec<String>)> {
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut consider =
+        |id: String, members: Vec<String>, groups: &mut Vec<(String, Vec<String>)>| {
+            if seen.insert(id.clone())
+                && members.iter().any(|member| {
+                    member == &verified.old_endpoint_id || member == &verified.new_endpoint_id
+                })
+            {
+                groups.push((id, members));
+            }
+        };
+    if let Ok(conversations) = state.store.list_conversations() {
+        for conversation in conversations {
+            if conversation.kind == "group" || conversation.kind == "channel" {
+                consider(conversation.id, conversation.members, &mut groups);
+            }
+        }
+    }
+    if let Ok(records) = state.store.list_group_records() {
+        for record in records {
+            consider(record.id, record.members, &mut groups);
+        }
+    }
+    groups
+}
+
+/// Queue one sealed gossip copy to a device; `true` only
+/// when the node task accepted it (no known address or a
+/// full queue is honestly not sent, and the dedupe book is
+/// not marked, so a later round retries).
+fn queue_gossip_copy(state: &AppState, group_id: &str, device: &str, custom: &CustomFrame) -> bool {
+    let Some(addr) = state.peer_addr(device) else {
+        return false;
+    };
+    let Ok(conversation_id) = Uuid::parse_str(group_id) else {
+        return false;
+    };
+    state
+        .node_tx
+        .try_send(NodeRequest::SendCustom {
+            addr,
+            conversation_id,
+            frame: custom.clone(),
+        })
+        .is_ok()
+}
+
+/// Members eligible for a gossip copy before blocked /
+/// capability / linked-device expansion: everyone except
+/// this device, both rotation endpoints and the peer the
+/// statement arrived from. Pure, so it is unit-tested.
+fn base_recipients(
+    members: &[String],
+    local_peer_id: &str,
+    verified: &VerifiedKeyRotation,
+    exclude: Option<&str>,
+) -> BTreeSet<String> {
+    members
+        .iter()
+        .filter(|member| {
+            member.as_str() != local_peer_id
+                && member.as_str() != verified.old_endpoint_id
+                && member.as_str() != verified.new_endpoint_id
+                && Some(member.as_str()) != exclude
+        })
+        .cloned()
+        .collect()
+}
+
+/// Gossip a verified statement to every fellow member of
+/// every group/channel it rewrites, sealed per recipient
+/// over the ratchet custom-frame channel. Excludes this
+/// device, both rotation endpoints and `exclude` (the peer
+/// it arrived from). Blocked recipients are skipped, as are
+/// peers known to run a build without gossip support
+/// (`Unknown` still gets a copy — old builds ignore unknown
+/// custom kinds). Linked devices of each member are
+/// included. Returns how many copies were queued.
+pub fn gossip_to_group_members(
+    state: &AppState,
+    statement_text: &str,
+    exclude: Option<&str>,
+    hop: u32,
+) -> usize {
+    if hop > MAX_ROTATION_GOSSIP_HOPS {
+        return 0;
+    }
+    let Ok(verified) = KeyRotationStatement::decode_text(statement_text.trim())
+        .and_then(|statement| statement.verify(now_millis()))
+    else {
+        return 0;
+    };
+    let groups = relevant_groups(state, &verified);
+    if groups.is_empty() {
+        return 0;
+    }
+    let mut book = load_gossip_book(state);
+    let mut queued = 0usize;
+    let mut book_changed = false;
+    for (group_id, members) in groups {
+        let frame = KeyRotationGossipFrame {
+            conversation_id: group_id.clone(),
+            statement_text: statement_text.trim().to_string(),
+            hop,
+        };
+        let Ok(custom) = frame.to_custom_frame() else {
+            continue;
+        };
+        let mut recipients: BTreeSet<String> = BTreeSet::new();
+        for member in base_recipients(&members, &state.local_peer_id, &verified, exclude) {
+            if is_blocked(state, &member)
+                || capabilities_app::gate(state, &member, "key_rotation_gossip")
+                    == CapabilityGate::Unsupported
+            {
+                continue;
+            }
+            recipients.extend(linked_devices_app::peer_device_ids(state, &member));
+        }
+        recipients.remove(&state.local_peer_id);
+        if let Some(exclude) = exclude {
+            recipients.remove(exclude);
+        }
+        for recipient in recipients {
+            if is_blocked(state, &recipient) {
+                continue;
+            }
+            // Peek without marking: only a queued copy earns
+            // the dedupe entry, so address-less members are
+            // retried next round instead of marked sent.
+            let mut probe = book.clone();
+            if !probe.mark_sent(
+                &verified.statement_id,
+                &group_id,
+                &recipient,
+                verified.expires_millis,
+                now_millis(),
+            ) {
+                continue;
+            }
+            if queue_gossip_copy(state, &group_id, &recipient, &custom) {
+                book = probe;
+                book_changed = true;
+                queued += 1;
+            }
+        }
+    }
+    if book_changed && let Err(e) = state.store.put_app_state(APP_STATE_GOSSIP_BOOK, &book) {
+        warn!("could not persist key-rotation gossip book: {e}");
+    }
+    if queued > 0 {
+        info!("key-rotation statement gossiped to {queued} group member device(s) (hop {hop})");
+    }
+    queued
+}
+
+/// Handle an incoming gossip copy; `true` when it was a
+/// gossip frame (valid or not — it must not fall through).
+///
+/// Trust rules, unchanged from direct presentation: the
+/// statement verifies on its own signatures, the named
+/// group must be one this device holds naming the old or
+/// new endpoint, the sender must be a member of that group
+/// (or one of the rotation endpoints), and linking still
+/// anchors the old identity to an accepted/blocked contact
+/// here. An unanchored statement links nothing locally but
+/// is still forwarded once — another member may anchor it —
+/// because local group relevance is already proven.
+pub fn handle_frame(state: &Arc<AppState>, peer: &str, custom: &CustomFrame) -> bool {
+    if custom.kind != KEY_ROTATION_GOSSIP_KIND {
+        return false;
+    }
+    let frame = match KeyRotationGossipFrame::from_custom_frame(custom) {
+        Ok(Some(frame)) => frame,
+        Ok(None) => return true,
+        Err(e) => {
+            warn!("bad key-rotation gossip frame from {peer}: {e}");
+            return true;
+        }
+    };
+    let verified = match KeyRotationStatement::decode_text(&frame.statement_text)
+        .and_then(|statement| statement.verify(now_millis()))
+    {
+        Ok(verified) => verified,
+        Err(e) => {
+            warn!("key-rotation gossip from {peer} refused: {e}");
+            return true;
+        }
+    };
+    // Relevance + sender membership, from local records
+    // only: a stranger cannot use gossip to make this
+    // device link identities or relay statements for groups
+    // it does not share.
+    let groups = relevant_groups(state, &verified);
+    let Some((_, members)) = groups
+        .iter()
+        .find(|(group_id, _)| group_id == &frame.conversation_id)
+    else {
+        warn!(
+            "key-rotation gossip from {peer} for unknown/irrelevant group {}; dropped",
+            frame.conversation_id
+        );
+        return true;
+    };
+    let sender_canonical = state.session.canonical_identity(peer);
+    let sender_allowed = peer == verified.old_endpoint_id
+        || peer == verified.new_endpoint_id
+        || members
+            .iter()
+            .any(|member| member == peer || member == &sender_canonical);
+    if !sender_allowed || is_blocked(state, peer) {
+        warn!("key-rotation gossip from non-member {peer} dropped");
+        return true;
+    }
+    match apply_statement_text_inner(
+        state,
+        &frame.statement_text,
+        None,
+        Some(peer),
+        frame.hop.saturating_add(1),
+    ) {
+        Ok(Some(linked)) => {
+            info!(
+                "key-rotation gossip linked {} -> {} ({} group(s) rewritten)",
+                linked.old_peer_id, linked.new_peer_id, linked.groups_rewritten
+            );
+        }
+        Ok(None) => {
+            // Unanchored here: forward once so a member who
+            // accepted the predecessor can still link. The
+            // dedupe book bounds this to one forward round
+            // per statement+group from this device.
+            let mut book = load_gossip_book(state);
+            if book.mark_forwarded(
+                &verified.statement_id,
+                &frame.conversation_id,
+                verified.expires_millis,
+                now_millis(),
+            ) {
+                if let Err(e) = state.store.put_app_state(APP_STATE_GOSSIP_BOOK, &book) {
+                    warn!("could not persist key-rotation gossip book: {e}");
+                }
+                gossip_to_group_members(
+                    state,
+                    &frame.statement_text,
+                    Some(peer),
+                    frame.hop.saturating_add(1),
+                );
+            }
+        }
+        Err(e) => warn!("key-rotation gossip from {peer} refused: {e}"),
+    }
+    true
 }

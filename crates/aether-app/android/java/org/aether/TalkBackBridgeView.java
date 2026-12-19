@@ -3,6 +3,7 @@ package org.aether;
 import android.app.Activity;
 import android.content.Context;
 import android.graphics.Rect;
+import android.os.Build;
 import android.os.Bundle;
 import android.view.View;
 import android.view.ViewGroup;
@@ -33,7 +34,8 @@ import org.json.JSONObject;
  * tree by {@code talkback_bridge_app.rs}).
  *
  * Actions TalkBack performs on a virtual node (click, scroll
- * forward/backward for sliders, set text) are forwarded to Rust
+ * forward/backward for sliders and for the Flickable/ListView
+ * enclosing a row, set text) are forwarded to Rust
  * through {@code nativeAction}, which only
  * queues them; the Slint event-loop thread drains the queue and
  * invokes the element's accessible action there. Nothing here
@@ -63,6 +65,11 @@ public final class TalkBackBridgeView extends View {
     static final int ACTION_FOCUS = 32;
     static final int ACTION_SET_SELECTION = 64;
     static final int ACTION_MOVE_GRANULARITY = 128;
+    // Scroll the node's enclosing Flickable/ListView one page.
+    // Distinct from INCREMENT/DECREMENT (a slider's scroll
+    // action); a node never carries both.
+    static final int ACTION_SCROLL_FORWARD = 256;
+    static final int ACTION_SCROLL_BACKWARD = 512;
 
     private static TalkBackBridgeView installed;
 
@@ -85,6 +92,8 @@ public final class TalkBackBridgeView extends View {
         int selStart = -1;
         int selEnd = -1;
         int actions;
+        boolean scrollable;
+        boolean scrollHorizontal;
         float rangeMin;
         float rangeMax;
         float rangeCurrent;
@@ -213,6 +222,8 @@ public final class TalkBackBridgeView extends View {
                 node.selStart = obj.optInt("selStart", -1);
                 node.selEnd = obj.optInt("selEnd", -1);
                 node.actions = obj.optInt("actions", 0);
+                node.scrollable = obj.optBoolean("scrollable", false);
+                node.scrollHorizontal = obj.optBoolean("scrollHorizontal", false);
                 if (obj.has("rangeMin")) {
                     node.hasRange = true;
                     node.rangeMin = (float) obj.optDouble("rangeMin", 0);
@@ -316,6 +327,12 @@ public final class TalkBackBridgeView extends View {
                 }
                 info.setFocused(node.focused);
                 info.setFocusable(true);
+                // The node sits inside a Flickable/ListView:
+                // TalkBack's two-finger scroll acts on the
+                // focused node, so the scrollable flag and the
+                // scroll actions below live on the row itself,
+                // not only on a container sibling.
+                info.setScrollable(node.scrollable);
                 info.setVisibleToUser(true);
                 info.setAccessibilityFocused(node.id == accessibilityFocusedId);
                 if (node.hasRange) {
@@ -331,6 +348,28 @@ public final class TalkBackBridgeView extends View {
                 }
                 if ((node.actions & ACTION_DECREMENT) != 0) {
                     info.addAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD);
+                }
+                if ((node.actions & ACTION_SCROLL_FORWARD) != 0) {
+                    info.addAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD);
+                    // Directional spelling (API 29+) for services
+                    // that prefer it.
+                    if (Build.VERSION.SDK_INT >= 29) {
+                        info.addAction(node.scrollHorizontal
+                                ? AccessibilityNodeInfo.AccessibilityAction
+                                        .ACTION_SCROLL_RIGHT
+                                : AccessibilityNodeInfo.AccessibilityAction
+                                        .ACTION_SCROLL_DOWN);
+                    }
+                }
+                if ((node.actions & ACTION_SCROLL_BACKWARD) != 0) {
+                    info.addAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD);
+                    if (Build.VERSION.SDK_INT >= 29) {
+                        info.addAction(node.scrollHorizontal
+                                ? AccessibilityNodeInfo.AccessibilityAction
+                                        .ACTION_SCROLL_LEFT
+                                : AccessibilityNodeInfo.AccessibilityAction
+                                        .ACTION_SCROLL_UP);
+                    }
                 }
                 if ((node.actions & ACTION_EXPAND) != 0) {
                     info.addAction(AccessibilityNodeInfo.ACTION_EXPAND);
@@ -376,6 +415,22 @@ public final class TalkBackBridgeView extends View {
                 if (node == null) {
                     return false;
                 }
+                // Directional scroll actions (API 29+) are the
+                // forward/backward actions along the container's
+                // axis; normalise before dispatch.
+                if (Build.VERSION.SDK_INT >= 29) {
+                    if (action == AccessibilityNodeInfo.AccessibilityAction
+                                    .ACTION_SCROLL_DOWN.getId()
+                            || action == AccessibilityNodeInfo.AccessibilityAction
+                                    .ACTION_SCROLL_RIGHT.getId()) {
+                        action = AccessibilityNodeInfo.ACTION_SCROLL_FORWARD;
+                    } else if (action == AccessibilityNodeInfo.AccessibilityAction
+                                    .ACTION_SCROLL_UP.getId()
+                            || action == AccessibilityNodeInfo.AccessibilityAction
+                                    .ACTION_SCROLL_LEFT.getId()) {
+                        action = AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD;
+                    }
+                }
                 switch (action) {
                     case AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS:
                         accessibilityFocusedId = virtualViewId;
@@ -404,16 +459,29 @@ public final class TalkBackBridgeView extends View {
                     case AccessibilityNodeInfo.ACTION_FOCUS:
                         return focusNode(node);
                     case AccessibilityNodeInfo.ACTION_SCROLL_FORWARD:
-                        if ((node.actions & ACTION_INCREMENT) == 0) {
+                        // A slider's scroll action increments it;
+                        // any other node's scrolls its container.
+                        // A node never carries both bits.
+                        if ((node.actions & ACTION_INCREMENT) != 0) {
+                            nativeAction(node.id, ACTION_INCREMENT, null, -1, -1, 0, false);
+                            return true;
+                        }
+                        if ((node.actions & ACTION_SCROLL_FORWARD) == 0) {
                             return false;
                         }
-                        nativeAction(node.id, ACTION_INCREMENT, null, -1, -1, 0, false);
+                        nativeAction(node.id, ACTION_SCROLL_FORWARD, null, -1, -1, 0, false);
+                        sendEventForVirtual(node, AccessibilityEvent.TYPE_VIEW_SCROLLED);
                         return true;
                     case AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD:
-                        if ((node.actions & ACTION_DECREMENT) == 0) {
+                        if ((node.actions & ACTION_DECREMENT) != 0) {
+                            nativeAction(node.id, ACTION_DECREMENT, null, -1, -1, 0, false);
+                            return true;
+                        }
+                        if ((node.actions & ACTION_SCROLL_BACKWARD) == 0) {
                             return false;
                         }
-                        nativeAction(node.id, ACTION_DECREMENT, null, -1, -1, 0, false);
+                        nativeAction(node.id, ACTION_SCROLL_BACKWARD, null, -1, -1, 0, false);
+                        sendEventForVirtual(node, AccessibilityEvent.TYPE_VIEW_SCROLLED);
                         return true;
                     case AccessibilityNodeInfo.ACTION_EXPAND:
                         if ((node.actions & ACTION_EXPAND) == 0) {
