@@ -10,6 +10,8 @@
 //! placeholder tile instead of a fake thumbnail. Tapping a
 //! downloaded tile opens the existing full-screen media
 //! viewer on top of the gallery; closing it returns here.
+//! The media grid paginates ([`PAGE_TILES`] per page, "Show
+//! more" appends) instead of capping: all media is reachable.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -26,10 +28,18 @@ use crate::{
     format_file_size, format_time, is_bn, now_millis, tr,
 };
 
-/// Newest media tiles rendered (thumbnails decoded) at most.
-/// Older items still count in the tab badge; the status line
-/// says so honestly instead of silently truncating.
-const MAX_TILES: usize = 240;
+/// Media tiles rendered (and thumbnails decoded) per page.
+/// This is pagination, not a cap: every tile in the chat is
+/// reachable — "Show more" appends the next page — while
+/// opening a chat with years of media stays instant and
+/// thumbnail decoding stays bounded to what is on screen.
+/// The status line always says how many of how many show.
+const PAGE_TILES: usize = 240;
+/// Decoded-thumbnail cache bound (entries). A cache, not a
+/// user cap: evicted thumbnails simply re-decode on demand.
+/// At most 256x256x4 bytes per entry, so the cache pins at
+/// most ~60 MiB worst-case and usually far less.
+const THUMB_CACHE_TILES: usize = 240;
 /// Thumbnail edge in pixels: grid tiles are ~120px on a phone,
 /// 256 keeps them crisp on hidpi without decoding full photos
 /// into memory for every tile.
@@ -303,7 +313,7 @@ fn spawn_thumbnail_worker(weak: Weak<AppWindow>, generation: u64, jobs: Vec<Thum
                     if let Some(pixels) = &decoded
                         && let Ok(mut cache) = thumb_cache().lock()
                     {
-                        if cache.len() >= MAX_TILES {
+                        if cache.len() >= THUMB_CACHE_TILES {
                             cache.clear();
                         }
                         cache.insert(job.media_id.clone(), pixels.clone());
@@ -324,6 +334,159 @@ fn spawn_thumbnail_worker(weak: Weak<AppWindow>, generation: u64, jobs: Vec<Thum
             });
         }
     });
+}
+
+/// One media tile's plain metadata (no `slint::Image`, so the
+/// full list can wait in a static while pages render).
+#[derive(Clone)]
+struct TileMeta {
+    month: String,
+    message_id: String,
+    kind: String,
+    downloaded: bool,
+    label: String,
+    media_id: Option<String>,
+    path: Option<PathBuf>,
+}
+
+/// Pagination state for the open gallery: every media tile in
+/// the chat (newest first), how many are rendered so far, the
+/// last month header emitted (so a page boundary inside one
+/// month does not repeat it), and the thumbnail-worker
+/// generation pages share.
+#[derive(Default)]
+struct GalleryPages {
+    tiles: Vec<TileMeta>,
+    shown: usize,
+    last_month: String,
+    bn: bool,
+    generation: u64,
+}
+
+fn gallery_pages() -> &'static Mutex<GalleryPages> {
+    static PAGES: OnceLock<Mutex<GalleryPages>> = OnceLock::new();
+    PAGES.get_or_init(|| Mutex::new(GalleryPages::default()))
+}
+
+/// Render the next page of tiles and append its rows to the
+/// grid (or replace the grid when `replace`, on open).
+/// Cached thumbnails paint instantly; the rest decode on the
+/// worker thread and paint in as they land.
+fn append_page(app: &AppWindow, replace: bool) {
+    let (page, shown, total, bn, generation, last_month) = {
+        let Ok(mut pages) = gallery_pages().lock() else {
+            return;
+        };
+        let end = (pages.shown + PAGE_TILES).min(pages.tiles.len());
+        let page: Vec<TileMeta> = pages.tiles[pages.shown..end].to_vec();
+        pages.shown = end;
+        (
+            page,
+            pages.shown,
+            pages.tiles.len(),
+            pages.bn,
+            pages.generation,
+            pages.last_month.clone(),
+        )
+    };
+    let mut thumb_jobs: Vec<ThumbJob> = Vec::new();
+    let mut tiles: Vec<(String, GalleryTile)> = Vec::new();
+    for meta in &page {
+        let cached = if meta.downloaded {
+            meta.media_id.as_deref().and_then(|id| {
+                thumb_cache()
+                    .lock()
+                    .ok()
+                    .and_then(|cache| cache.get(id).cloned())
+            })
+        } else {
+            None
+        };
+        if meta.downloaded
+            && cached.is_none()
+            && let (Some(media_id), Some(path)) = (&meta.media_id, &meta.path)
+        {
+            thumb_jobs.push(ThumbJob {
+                message_id: meta.message_id.clone(),
+                media_id: media_id.clone(),
+                kind: meta.kind.clone(),
+                path: path.clone(),
+            });
+        }
+        let (image, has_image) = cached.map_or((Image::default(), false), |pixels| {
+            (pixels.to_image(), true)
+        });
+        tiles.push((
+            meta.month.clone(),
+            GalleryTile {
+                message_id: SharedString::from(meta.message_id.clone()),
+                kind: SharedString::from(meta.kind.clone()),
+                image,
+                has_image,
+                downloaded: meta.downloaded,
+                label: SharedString::from(meta.label.clone()),
+            },
+        ));
+    }
+    // Chunk tiles into month-headed rows of three (Signal
+    // grid), continuing the previous page's month.
+    let mut rows: Vec<GalleryRow> = Vec::new();
+    let mut current_month = last_month;
+    let mut chunk: Vec<GalleryTile> = Vec::new();
+    for (month, tile) in tiles {
+        if month != current_month {
+            if !chunk.is_empty() {
+                rows.push(GalleryRow {
+                    header: SharedString::from(""),
+                    tiles: ModelRc::new(VecModel::from(std::mem::take(&mut chunk))),
+                });
+            }
+            current_month.clone_from(&month);
+            rows.push(GalleryRow {
+                header: SharedString::from(month),
+                tiles: ModelRc::new(VecModel::from(Vec::<GalleryTile>::new())),
+            });
+        }
+        chunk.push(tile);
+        if chunk.len() == 3 {
+            rows.push(GalleryRow {
+                header: SharedString::from(""),
+                tiles: ModelRc::new(VecModel::from(std::mem::take(&mut chunk))),
+            });
+        }
+    }
+    if !chunk.is_empty() {
+        rows.push(GalleryRow {
+            header: SharedString::from(""),
+            tiles: ModelRc::new(VecModel::from(chunk)),
+        });
+    }
+    if let Ok(mut pages) = gallery_pages().lock() {
+        pages.last_month = current_month;
+    }
+    if replace {
+        app.set_gallery_rows(ModelRc::new(VecModel::from(rows)));
+    } else {
+        // Append to the rows already on screen (their painted
+        // thumbnails ride along in the clone).
+        let existing = app.get_gallery_rows();
+        let mut all: Vec<GalleryRow> = (0..existing.row_count())
+            .filter_map(|index| existing.row_data(index))
+            .collect();
+        all.extend(rows);
+        app.set_gallery_rows(ModelRc::new(VecModel::from(all)));
+    }
+    app.set_gallery_has_more(shown < total);
+    app.set_gallery_status(SharedString::from(if total > PAGE_TILES {
+        if bn {
+            format!("{shown}টি দেখানো হচ্ছে · মোট {total}টি")
+        } else {
+            format!("Showing {shown} of {total}")
+        }
+    } else {
+        String::new()
+    }));
+    spawn_thumbnail_worker(app.as_weak(), generation, thumb_jobs);
 }
 
 fn open(app: &AppWindow, state: &Arc<AppState>) {
@@ -354,11 +517,11 @@ fn open(app: &AppWindow, state: &Arc<AppState>) {
     });
     messages.sort_by_key(|message| std::cmp::Reverse(message.sent_millis));
 
-    let mut tiles: Vec<(String, GalleryTile)> = Vec::new();
-    let mut thumb_jobs: Vec<ThumbJob> = Vec::new();
+    // Every media tile in the chat, uncapped: pagination
+    // renders them a page at a time (see `append_page`).
+    let mut tiles: Vec<TileMeta> = Vec::new();
     let mut files: Vec<GalleryFileItem> = Vec::new();
     let mut links: Vec<GalleryLinkItem> = Vec::new();
-    let mut media_total = 0usize;
     for message in &messages {
         for link in extract_links(&message.body) {
             links.push(GalleryLinkItem {
@@ -384,56 +547,20 @@ fn open(app: &AppWindow, state: &Arc<AppState>) {
             .is_some_and(|path| Path::new(path).exists());
         match tab {
             Tab::Media => {
-                media_total += 1;
-                if tiles.len() >= MAX_TILES {
-                    continue;
-                }
-                // Cached thumbnails paint instantly; the rest
-                // decode on the worker thread (photos, GIFs,
-                // video first frames, video notes) and paint
-                // in as they land — opening never blocks.
-                let cached = if downloaded {
-                    message.media_id.as_deref().and_then(|id| {
-                        thumb_cache()
-                            .lock()
-                            .ok()
-                            .and_then(|cache| cache.get(id).cloned())
-                    })
-                } else {
-                    None
-                };
-                if downloaded
-                    && cached.is_none()
-                    && let (Some(media_id), Some(path)) = (
-                        message.media_id.clone(),
-                        media.as_ref().and_then(|record| record.local_path.clone()),
-                    )
-                {
-                    thumb_jobs.push(ThumbJob {
-                        message_id: message.id.clone(),
-                        media_id,
-                        kind: message.kind.clone(),
-                        path: PathBuf::from(path),
-                    });
-                }
-                let (image, has_image) = cached.map_or((Image::default(), false), |pixels| {
-                    (pixels.to_image(), true)
+                tiles.push(TileMeta {
+                    month: month_label(message.sent_millis, bn),
+                    message_id: message.id.clone(),
+                    kind: message.kind.clone(),
+                    downloaded,
+                    label: media
+                        .as_ref()
+                        .map_or_else(String::new, |r| format_file_size(r.size_bytes)),
+                    media_id: message.media_id.clone(),
+                    path: media
+                        .as_ref()
+                        .and_then(|record| record.local_path.clone())
+                        .map(PathBuf::from),
                 });
-                tiles.push((
-                    month_label(message.sent_millis, bn),
-                    GalleryTile {
-                        message_id: SharedString::from(message.id.clone()),
-                        kind: SharedString::from(message.kind.clone()),
-                        image,
-                        has_image,
-                        downloaded,
-                        label: SharedString::from(
-                            media
-                                .as_ref()
-                                .map_or_else(String::new, |r| format_file_size(r.size_bytes)),
-                        ),
-                    },
-                ));
             }
             Tab::Files => {
                 let name = media
@@ -468,59 +595,26 @@ fn open(app: &AppWindow, state: &Arc<AppState>) {
         }
     }
 
-    // Chunk tiles into month-headed rows of three (Signal grid).
-    let mut rows: Vec<GalleryRow> = Vec::new();
-    let mut current_month = String::new();
-    let mut chunk: Vec<GalleryTile> = Vec::new();
-    for (month, tile) in tiles {
-        if month != current_month {
-            if !chunk.is_empty() {
-                rows.push(GalleryRow {
-                    header: SharedString::from(""),
-                    tiles: ModelRc::new(VecModel::from(std::mem::take(&mut chunk))),
-                });
-            }
-            current_month.clone_from(&month);
-            rows.push(GalleryRow {
-                header: SharedString::from(month),
-                tiles: ModelRc::new(VecModel::from(Vec::<GalleryTile>::new())),
-            });
-        }
-        chunk.push(tile);
-        if chunk.len() == 3 {
-            rows.push(GalleryRow {
-                header: SharedString::from(""),
-                tiles: ModelRc::new(VecModel::from(std::mem::take(&mut chunk))),
-            });
-        }
+    let media_total = tiles.len();
+    let generation = GALLERY_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    if let Ok(mut pages) = gallery_pages().lock() {
+        *pages = GalleryPages {
+            tiles,
+            shown: 0,
+            last_month: String::new(),
+            bn,
+            generation,
+        };
     }
-    if !chunk.is_empty() {
-        rows.push(GalleryRow {
-            header: SharedString::from(""),
-            tiles: ModelRc::new(VecModel::from(chunk)),
-        });
-    }
-
     app.set_gallery_title(SharedString::from(title));
     app.set_gallery_media_count(i32::try_from(media_total).unwrap_or(i32::MAX));
     app.set_gallery_files_count(i32::try_from(files.len()).unwrap_or(i32::MAX));
     app.set_gallery_links_count(i32::try_from(links.len()).unwrap_or(i32::MAX));
-    app.set_gallery_rows(ModelRc::new(VecModel::from(rows)));
     app.set_gallery_files(ModelRc::new(VecModel::from(files)));
     app.set_gallery_links(ModelRc::new(VecModel::from(links)));
-    app.set_gallery_status(SharedString::from(if media_total > MAX_TILES {
-        if bn {
-            format!("সবচেয়ে নতুন {MAX_TILES}টি দেখানো হচ্ছে · মোট {media_total}টি")
-        } else {
-            format!("Showing newest {MAX_TILES} · {media_total} total")
-        }
-    } else {
-        String::new()
-    }));
     app.set_gallery_tab(SharedString::from("media"));
     app.set_gallery_visible(true);
-    let generation = GALLERY_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-    spawn_thumbnail_worker(app.as_weak(), generation, thumb_jobs);
+    append_page(app, true);
 }
 
 /// Wire the shared-media gallery callbacks.
@@ -530,6 +624,13 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
     app.on_open_media_gallery(move || {
         if let Some(app) = weak.upgrade() {
             open(&app, &state_clone);
+        }
+    });
+
+    let weak = app.as_weak();
+    app.on_gallery_load_more(move || {
+        if let Some(app) = weak.upgrade() {
+            append_page(&app, false);
         }
     });
 

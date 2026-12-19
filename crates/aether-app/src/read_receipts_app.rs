@@ -38,18 +38,13 @@ use uuid::Uuid;
 use crate::{AppState, NodeRequest, now_millis, send_envelope_to_peer};
 
 /// Encrypted-store key for the viewed/played dedupe log:
-/// `"<message_id>:<status>"` entries, oldest first, capped
-/// so it cannot grow without bound. Persisted (not just
-/// in-memory) so re-opening media after a restart does not
-/// re-send a receipt with a fresh, dishonest time.
+/// `"<message_id>:<status>"` entries, oldest first, uncapped
+/// (one small entry per viewed/played message the user ever
+/// opens — legitimate use is never truncated, so an old
+/// message re-opened years later still does not re-send a
+/// receipt with a fresh, dishonest time). Persisted, not
+/// just in-memory, for the same reason across restarts.
 const APP_STATE_SEEN_EVENTS_SENT: &str = "seen_events_sent";
-const MAX_SEEN_EVENTS_SENT: usize = 2_000;
-
-/// Cap on read receipts sent for one conversation-open, so a
-/// huge backlog cannot flood the peer (or this device's dial
-/// budget) with hundreds of receipt frames. The newest unread
-/// messages are receipted; older ones simply stay delivered.
-pub(crate) const MAX_READ_RECEIPTS_PER_OPEN: usize = 100;
 
 /// Whether read receipts are enabled. Fail-closed: unreadable
 /// settings send nothing and display no read times.
@@ -61,17 +56,18 @@ pub(crate) fn enabled(state: &AppState) -> bool {
 }
 
 /// Pick the incoming messages a conversation-open should
-/// receipt: the newest `unread_count` messages from other
-/// people, minus deleted/system kinds, capped. `records` is
+/// receipt: every one of the newest `unread_count` messages
+/// from other people, minus deleted/system kinds — however
+/// large the backlog, all of it is receipted (the sends run
+/// sequentially on a worker thread; flood guards bound
+/// noise, not a legitimate backlog). `records` is
 /// oldest-first (store order). Pure, for tests.
 pub(crate) fn receipts_for_unread(
     records: &[MessageRecord],
     local_peer_id: &str,
     unread_count: u64,
 ) -> Vec<MessageRecord> {
-    let want = usize::try_from(unread_count)
-        .unwrap_or(usize::MAX)
-        .min(MAX_READ_RECEIPTS_PER_OPEN);
+    let want = usize::try_from(unread_count).unwrap_or(usize::MAX);
     if want == 0 {
         return Vec::new();
     }
@@ -157,17 +153,14 @@ fn seen_event_key(message_id: &str, status: SeenStatus) -> String {
     format!("{message_id}:{status}")
 }
 
-/// Append to the dedupe log, dropping the oldest entries
-/// past the cap. Pure, for tests.
+/// Append to the dedupe log. Uncapped: dropping old entries
+/// would let a re-opened old message re-send its receipt.
+/// Pure, for tests.
 fn remember_seen_event(log: &mut Vec<String>, key: String) {
     if log.contains(&key) {
         return;
     }
     log.push(key);
-    if log.len() > MAX_SEEN_EVENTS_SENT {
-        let excess = log.len() - MAX_SEEN_EVENTS_SENT;
-        log.drain(..excess);
-    }
 }
 
 /// Send one viewed/played seen-event for an incoming media
@@ -306,28 +299,30 @@ mod tests {
         // Zero unread receipts nothing (no retroactive send
         // when the toggle comes back on).
         assert!(receipts_for_unread(&records, "me", 0).is_empty());
-        // A huge backlog is capped at the newest messages.
-        let many: Vec<MessageRecord> = (0..250)
+        // A huge backlog is receipted in full, oldest first.
+        let many: Vec<MessageRecord> = (0..5000)
             .map(|i| record(&i.to_string(), "alice", "text"))
             .collect();
-        let picked = receipts_for_unread(&many, "me", 250);
-        assert_eq!(picked.len(), MAX_READ_RECEIPTS_PER_OPEN);
-        assert_eq!(picked.first().unwrap().id, "150");
-        assert_eq!(picked.last().unwrap().id, "249");
+        let picked = receipts_for_unread(&many, "me", 5000);
+        assert_eq!(picked.len(), 5000);
+        assert_eq!(picked.first().unwrap().id, "0");
+        assert_eq!(picked.last().unwrap().id, "4999");
     }
 
     #[test]
-    fn seen_event_dedupe_is_per_status_and_capped() {
+    fn seen_event_dedupe_is_per_status_and_uncapped() {
         let mut log = Vec::new();
         remember_seen_event(&mut log, seen_event_key("m1", SeenStatus::Viewed));
         remember_seen_event(&mut log, seen_event_key("m1", SeenStatus::Viewed));
         remember_seen_event(&mut log, seen_event_key("m1", SeenStatus::Played));
         assert_eq!(log, ["m1:viewed", "m1:played"]);
-        for i in 0..MAX_SEEN_EVENTS_SENT {
+        for i in 0..5000 {
             remember_seen_event(&mut log, format!("x{i}:viewed"));
         }
-        assert_eq!(log.len(), MAX_SEEN_EVENTS_SENT);
-        assert!(!log.contains(&"m1:viewed".to_string()), "oldest dropped");
-        assert!(log.contains(&format!("x{}:viewed", MAX_SEEN_EVENTS_SENT - 1)));
+        // Nothing is dropped, however old: re-opening the
+        // first message still dedupes.
+        assert_eq!(log.len(), 5002);
+        assert!(log.contains(&"m1:viewed".to_string()));
+        assert!(log.contains(&"x4999:viewed".to_string()));
     }
 }

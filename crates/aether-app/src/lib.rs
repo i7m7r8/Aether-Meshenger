@@ -25,7 +25,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -60,7 +60,7 @@ use aether_p2p::{
     MdnsStatus, Node, PeerInfo, advertise_port, safety_number_for_invite,
     safety_number_from_public_identity,
 };
-use aether_push::{PushEndpoint, PushManager, WakeOutcome};
+use aether_push::{PushEndpoint, PushManager};
 use aether_store::Store;
 use aether_store::records::{
     BUILTIN_EMOJI, BUILTIN_EMOJI_SET_ID, ContactRecord, ConversationRecord, GroupRecord,
@@ -164,10 +164,14 @@ mod delivery_planner_app;
 /// Ephemeral identity rooms (`src/ephemeral_room_app.rs`):
 /// one-time QR invites that die on expiry/redemption.
 mod ephemeral_room_app;
+/// Equivocation proof import / verify (`src/equivocation_import_app.rs`):
+/// paste a proof bundle in Settings; three-way trust verdict
+/// against the host key this device already knows.
+mod equivocation_import_app;
 /// In-flight incoming file-transfer pool
-/// (`src/file_transfer_app.rs`): per-peer + global
-/// transfer-id count caps, idle expiry, peer binding, so
-/// fresh transfer ids cannot grow RAM/store without bound.
+/// (`src/file_transfer_app.rs`): unlimited count/size
+/// adaptive queue (soft memory budget, idle expiry, peer
+/// binding); legitimate transfers are never rejected.
 mod file_transfer_app;
 /// Group-call app wiring (`src/group_call_app.rs`): manager,
 /// invite fan-out frames, per-leg PeerConnection registry.
@@ -187,8 +191,16 @@ mod incoming_flood_app;
 /// Stories app wiring (`src/stories_app.rs`): 24-hour text
 /// stories, viewer/composer, privacy + view receipts.
 mod linked_devices_app;
+/// Live-location trails + receiver-local geofence arrival
+/// alerts (`src/location_trail_app.rs`).
+mod location_trail_app;
 /// Shared-media gallery (`src/media_gallery_app.rs`): Signal
 /// "All media" per chat — Media / Files / Links tabs.
+/// Online relay map + nearby relay discovery
+/// (`src/mailbox_map_app.rs`): encounter live-relay consent
+/// sightings + carried/waiting mail, shown in the
+/// constellation overlay. Unlimited helpers, honest ages.
+mod mailbox_map_app;
 mod media_gallery_app;
 /// Chat media viewer (`src/media_viewer_app.rs`): full-screen
 /// photo/video, same in-app player as stories.
@@ -224,9 +236,9 @@ mod registration_lock;
 /// Registration lock wiring (`src/registration_lock_app.rs`):
 /// settings card, reminder overlay, restore gate helpers.
 mod registration_lock_app;
-/// Peer-relay + store-and-forward app wiring
+/// Live peer-relay app wiring (online-only)
 /// (`src/relay_forward_app.rs`): frame dispatch, candidate
-/// dial, consent, encounters, custody deposits.
+/// dial, consent, encounters. No custody deposits.
 mod relay_forward_app;
 /// Rendezvous + signed-prekey lifecycle (`src/rendezvous_app.rs`).
 mod rendezvous_app;
@@ -248,11 +260,28 @@ mod route_explain_app;
 /// what this device actually tried for one message, kept in
 /// the encrypted store for the journey sheet.
 mod route_hops_app;
+/// Emergency SOS mesh broadcast + trusted circle
+/// (`src/sos_app.rs`): signed alerts to the trusted circle,
+/// hop-by-hop relay through overlapping circles, ack/cancel.
+mod sos_app;
 mod stories_app;
+/// On-device BN <-> EN dictionary helper
+/// (`src/translate_app.rs`): bundled word/phrase/Banglish
+/// tables, word-by-word gloss with honest coverage; no
+/// network, not machine translation.
+mod translate_app;
 /// Typing-indicator privacy (`src/typing_indicators_app.rs`):
 /// Signal-style toggle, reciprocity, immediate persist.
 mod typing_indicators_app;
 pub mod update;
+/// Voice-note waveform chapters (`src/voice_chapters_app.rs`):
+/// pause-boundary chapters derived on this device, encrypted
+/// cache, tap-to-seek playback. Not transcription.
+mod voice_chapters_app;
+/// Collaborative canvas / shared whiteboard
+/// (`src/whiteboard_app.rs`): per-conversation CRDT board,
+/// strokes fanned out over member ratchets, snapshot sync.
+mod whiteboard_app;
 
 slint::include_modules!();
 
@@ -278,13 +307,12 @@ pub const BACKUP_VERSION: u32 = 3;
 /// Identity file format version.
 const IDENTITY_FILE_VERSION: u32 = 2;
 /// Backoff (millis) before attempt `n` (0-based) of a pending
-/// reaction / group delivery. Delivery retries indefinitely
-/// (Jami-like: a peer offline for a month still gets the
-/// reaction / group copy when they return); only the interval
-/// is capped, at the last table entry (15 minutes), so a
-/// permanently-offline peer costs one dial per quarter hour,
-/// never a spin and never a silent give-up.
-const DELIVERY_BACKOFF_MILLIS: [u64; 6] = [5_000, 15_000, 45_000, 120_000, 300_000, 900_000];
+/// reaction / group delivery. Online-only P2P: retries happen
+/// only inside the short online window
+/// (`ONLINE_RETRY_WINDOW_MILLIS`); after that the row expires
+/// and is dropped — no offline delivery when a peer returns
+/// later.
+const DELIVERY_BACKOFF_MILLIS: [u64; 6] = [2_000, 5_000, 10_000, 20_000, 30_000, 30_000];
 /// How often the node task retries due pending reactions and
 /// group deliveries (millis). The loop itself polls every ~50 ms;
 /// this throttle keeps the retry scan cheap.
@@ -297,7 +325,7 @@ fn delivery_backoff_millis(attempts: u32) -> u64 {
     DELIVERY_BACKOFF_MILLIS
         .get(attempts as usize)
         .copied()
-        .unwrap_or(*DELIVERY_BACKOFF_MILLIS.last().unwrap_or(&900_000))
+        .unwrap_or(*DELIVERY_BACKOFF_MILLIS.last().unwrap_or(&30_000))
 }
 
 /// Encode bytes as lowercase hex.
@@ -1114,11 +1142,14 @@ pub struct ExtraSettings {
     /// contacts-only, revocable instantly.
     #[serde(default)]
     pub peer_relay_volunteer: bool,
-    /// Carry sealed store-and-forward envelopes for nearby
+    /// Legacy field, always false: offline carrying removed.
     /// peers. Off by default; quota-capped, contents unreadable.
     #[serde(default)]
+    /// Legacy offline-carry flag from older builds. Ignored:
+    /// online-only P2P never carries mail for later delivery.
+    #[serde(default)]
     pub custody_carry: bool,
-    /// Use peer relay / custody deposit for our own queued mail
+    /// Use a live peer relay for our own online delivery
     /// when direct delivery fails. Off by default.
     #[serde(default)]
     pub use_peer_help: bool,
@@ -1284,6 +1315,11 @@ static UI_BN: AtomicBool = AtomicBool::new(false);
 /// is gone — actions still apply to the store, only the repaint
 /// is skipped.
 static APP_WEAK: Mutex<Option<Weak<AppWindow>>> = Mutex::new(None);
+
+/// Weak handle to the live window, when one is registered.
+pub(crate) fn app_weak() -> Option<Weak<AppWindow>> {
+    APP_WEAK.lock().ok().and_then(|guard| guard.clone())
+}
 
 /// Repaint chats + messages from any thread (notification
 /// actions). No-op when no window is live.
@@ -3115,12 +3151,15 @@ enum NodeRequest {
         addr: iroh::EndpointAddr,
         frame: HandshakeFrame,
     },
-    /// Send a reaction frame to a peer (best-effort, fire-and-
-    /// forget): the local store was already updated by the UI
-    /// thread, so a failure here only means the peer does not
-    /// learn about the reaction this time.
+    /// Send a reaction frame to every recipient of a
+    /// conversation (the 1:1 peer, or every other group/channel
+    /// member) in one queued request, so a group of any size
+    /// cannot fill the node queue with one request per member.
+    /// Each recipient has their own pending-delivery row: a
+    /// failure for one member reschedules only that member's
+    /// row, never another's.
     SendReaction {
-        addr: iroh::EndpointAddr,
+        addrs: Vec<iroh::EndpointAddr>,
         conversation_id: Uuid,
         message_id: Uuid,
         emoji: String,
@@ -3403,9 +3442,9 @@ pub struct AppState {
     /// every send. The dial itself is unaffected — it still
     /// resolves through iroh's address lookup while connecting.
     dht_lookup_negative: Mutex<HashMap<String, std::time::Instant>>,
-    /// In-progress incoming file transfers, bounded by
-    /// `file_transfer_app` (per-peer + global transfer-id
-    /// caps, idle expiry). Chunks can arrive before the
+    /// In-progress incoming file transfers, queued by
+    /// `file_transfer_app` (unlimited count/size, adaptive
+    /// soft memory budget, idle expiry). Chunks can arrive before the
     /// header (separate streams), so the header is optional
     /// until it shows up.
     reassemblers: Mutex<file_transfer_app::TransferPool<FileHeader>>,
@@ -3494,7 +3533,7 @@ pub struct AppState {
     mdns_fullname: Mutex<Option<String>>,
     /// Port the current mDNS registration advertises.
     mdns_port: Mutex<u16>,
-    /// Last time the offline queue was flushed (millis).
+    /// Last time the online retry queue was flushed (millis).
     last_queue_flush_millis: Mutex<u64>,
     /// Last time pending reaction deliveries and pending
     /// per-member group deliveries were retried (millis).
@@ -3562,8 +3601,8 @@ pub struct AppState {
     /// before playback without decoding the keyframe on every
     /// message refresh.
     video_note_thumbs: Mutex<HashMap<String, VideoFrame>>,
-    /// Peer-relay router/client state + custody store +
-    /// pending deposits (see relay_forward_app). Consent
+    /// Live peer-relay router/client state (see
+    /// relay_forward_app). Consent
     /// defaults off; nothing relays or carries unprompted.
     relay_forward: Mutex<relay_forward_app::RelayForwardState>,
     /// Rendezvous/prekey lifecycle state (announce/publish
@@ -3617,7 +3656,14 @@ struct VoicePlayback {
     stop: Arc<AtomicBool>,
     /// Message id of the voice note being played.
     message_id: String,
+    /// Playback generation: a chapter seek replaces the live
+    /// playback, and the replaced thread must not clear or
+    /// repaint over its successor when it notices the stop.
+    generation: u64,
 }
+
+/// Monotonic voice-playback generation counter.
+static VOICE_PLAYBACK_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// A video-note playback in progress: the same stop-flag +
 /// message-id shape as [`VoicePlayback`], for the in-bubble
@@ -5072,8 +5118,8 @@ pub fn create_group(
 /// # Errors
 ///
 /// Returns an error when the title is empty, no subscribers were
-/// picked, the member cap is exceeded, or the channel cannot be
-/// stored.
+/// picked or the channel cannot be stored. There is no
+/// fixed subscriber limit.
 pub fn create_channel(
     state: &AppState,
     title: &str,
@@ -5669,9 +5715,11 @@ fn refresh_lan_peers(app: &AppWindow, state: &AppState) {
         .map(|guard| guard.values().cloned().collect())
         .unwrap_or_default();
     peers.sort_by_key(|peer| peer.id.to_string());
+    let peer_count = peers.len();
     let items: Vec<LanPeerItem> = peers
         .iter()
-        .map(|peer| {
+        .enumerate()
+        .map(|(index, peer)| {
             let id = peer.id.to_string();
             let name = peer
                 .display_name
@@ -5686,12 +5734,18 @@ fn refresh_lan_peers(app: &AppWindow, state: &AppState) {
                 .unwrap_or_else(|| {
                     "No safety number — peer did not share a fingerprint".to_string()
                 });
+            // Constellation star position: every nearby peer
+            // plots, however many there are (golden-angle
+            // spiral, no slot cap).
+            let (plot_x, plot_y) = constellation_app::plot_position(index, peer_count);
             LanPeerItem {
                 initial: SharedString::from(peer_initial(&name)),
                 avatar_index: avatar_index(&id),
                 name: SharedString::from(localise_ui(name)),
                 peer_id: SharedString::from(id),
                 safety_number: SharedString::from(localise_ui(safety)),
+                plot_x,
+                plot_y,
             }
         })
         .collect();
@@ -7019,6 +7073,7 @@ fn refresh_node_pill(app: &AppWindow, state: &AppState) {
         node_state,
         lan_count,
     )));
+    mailbox_map_app::refresh(app, state);
 }
 
 /// Refresh the chat list from the store. The folder filter
@@ -7875,7 +7930,7 @@ fn wire_profile(app: &AppWindow, state: &Arc<AppState>) {
 /// the sender's name and a snippet, never a UUID; senders show
 /// the contact display name; reactions are their own field.
 /// Message ids whose reactions are still undelivered after at
-/// least one failed attempt (retrying indefinitely with capped
+/// least one failed attempt (online-window retry with capped
 /// backoff), so the message list can mark them "not delivered"
 /// instead of letting the user assume the peer got them. The
 /// marker clears when a retry finally lands.
@@ -8053,14 +8108,12 @@ fn message_item_for(
     let forwarded_from = forwarded_from_text(record);
     let expiry_hint = expiry_hint_text(record.expires_at_millis, now_millis());
     let download_progress = download_progress_for(state, &record.id);
-    let voice_waveform = if record.kind == "voice" {
-        record
-            .media_id
-            .as_deref()
-            .map_or_else(Vec::new, |id| voice_waveform_for(state, id))
-    } else {
-        Vec::new()
-    };
+    let (voice_waveform, voice_chapters, voice_chapter_note, voice_chapters_ready) =
+        if record.kind == "voice" {
+            voice_chapters_app::ui_for(state, record.media_id.as_deref())
+        } else {
+            (Vec::new(), Vec::new(), String::new(), true)
+        };
     // Polls: one option row per option, with live counts,
     // shares and whether we voted for it.
     let (poll_options, poll_closed, poll_can_close) = poll_items_for(state, record);
@@ -8086,6 +8139,9 @@ fn message_item_for(
         expiry_hint: SharedString::from(expiry_hint),
         download_progress,
         voice_waveform: ModelRc::new(VecModel::from(voice_waveform)),
+        voice_chapters: ModelRc::new(VecModel::from(voice_chapters)),
+        voice_chapter_note: SharedString::from(voice_chapter_note),
+        voice_chapters_ready,
         poll_options,
         poll_closed,
         poll_can_close,
@@ -8194,7 +8250,7 @@ fn refresh_messages_inner(app: &AppWindow, state: &AppState, cascade: bool) {
     else {
         return;
     };
-    // Reactions still undelivered (retrying indefinitely):
+    // Reactions still undelivered (online retry window):
     // marked in the list, so the user sees the peer has not got
     // them yet instead of assuming they did.
     let undelivered_reactions = undelivered_reaction_message_ids(state);
@@ -8471,6 +8527,17 @@ fn refresh_live_locations(app: &AppWindow, state: &AppState) {
                 } else {
                     format!("{}h left", remaining / 3_600_000)
                 };
+                let bn = is_bn(state);
+                let trail = location_trail_app::trail_text(guard.trail(share.share_id), bn, now);
+                let fence = location_trail_app::fence_text(guard.geofences(share.share_id), bn);
+                // Schematic trail map, rendered on-device
+                // from received points only; no map tiles
+                // are downloaded (see location_trail_app).
+                let map = location_trail_app::trail_map_render(
+                    guard.trail(share.share_id),
+                    guard.geofences(share.share_id),
+                    bn,
+                );
                 LiveLocationItem {
                     share_id: SharedString::from(share.share_id.to_string()),
                     peer_name: SharedString::from(display_name_for(state, &share.peer_id)),
@@ -8482,6 +8549,15 @@ fn refresh_live_locations(app: &AppWindow, state: &AppState) {
                     )),
                     remaining: SharedString::from(remaining_text),
                     is_mine: share.peer_id == state.local_peer_id,
+                    trail: SharedString::from(trail),
+                    fence: SharedString::from(fence),
+                    has_map: map.is_some(),
+                    map_note: SharedString::from(
+                        map.as_ref()
+                            .map(|render| render.note.clone())
+                            .unwrap_or_default(),
+                    ),
+                    map: map.map(|render| render.image).unwrap_or_default(),
                 }
             })
             .collect()
@@ -8555,57 +8631,6 @@ fn expiry_hint_text(expires_at_millis: Option<u64>, now: u64) -> String {
     } else {
         format!("disappears in {}d", secs / 86_400)
     })
-}
-
-/// Persist a voice-note waveform sidecar for the message whose
-/// body starts with `file_name` (the voice note just sent), so
-/// `voice_waveform_for` can render its bars. Best-effort: a
-/// missing message simply means no waveform is shown.
-fn write_voice_waveform_sidecar(
-    state: &AppState,
-    conversation_id: Uuid,
-    file_name: &str,
-    waveform: &[u8],
-) {
-    if waveform.is_empty() {
-        return;
-    }
-    let Ok(messages) = state.store.list_messages_for(&conversation_id.to_string()) else {
-        return;
-    };
-    let Some(media_id) = messages.iter().rev().find_map(|message| {
-        if message.kind == "voice" && message.body.starts_with(file_name) {
-            message.media_id.clone()
-        } else {
-            None
-        }
-    }) else {
-        return;
-    };
-    let dir = state.data_dir.join("voice-notes");
-    if std::fs::create_dir_all(&dir).is_err() {
-        return;
-    }
-    let _ = std::fs::write(
-        dir.join(format!("{media_id}.waveform.json")),
-        serde_json::to_vec(waveform).unwrap_or_default(),
-    );
-}
-
-/// Voice-note waveform peaks (0..1) for a media id, from the
-/// sidecar file written at record time, or empty when absent.
-fn voice_waveform_for(state: &AppState, media_id: &str) -> Vec<f32> {
-    let path = state
-        .data_dir
-        .join("voice-notes")
-        .join(format!("{media_id}.waveform.json"));
-    let Ok(bytes) = std::fs::read(path) else {
-        return Vec::new();
-    };
-    let Ok(peaks) = serde_json::from_slice::<Vec<u8>>(&bytes) else {
-        return Vec::new();
-    };
-    peaks.iter().map(|peak| f32::from(*peak) / 255.0).collect()
 }
 
 /// Update the call screen from the live call session — and from a
@@ -9366,7 +9391,64 @@ pub fn send_text_message(state: &AppState, text: &str) -> anyhow::Result<()> {
 ///
 /// Returns an error when the peer is unknown or persistence
 /// fails. Text size is unlimited.
+/// Largest text sent as one envelope. Longer text is split
+/// into sequenced parts (see [`split_long_text`]) so no
+/// single frame approaches the transport bound and memory
+/// stays one part at a time — text length itself is
+/// unlimited (Jami-style).
+pub const TEXT_PART_BYTES: usize = 512 * 1024;
+
+/// Split `text` into parts of at most [`TEXT_PART_BYTES`]
+/// bytes on char boundaries. A single part is returned
+/// unchanged (no header); multiple parts carry a `[i/n]`
+/// prefix so the reader sees the order even if delivery
+/// interleaves. Concatenating the bodies after the prefixes
+/// reproduces the original exactly.
+#[must_use]
+pub fn split_long_text(text: &str) -> Vec<String> {
+    if text.len() <= TEXT_PART_BYTES {
+        return vec![text.to_string()];
+    }
+    let mut bodies: Vec<&str> = Vec::new();
+    let mut rest = text;
+    while rest.len() > TEXT_PART_BYTES {
+        let mut cut = TEXT_PART_BYTES;
+        while !rest.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        bodies.push(&rest[..cut]);
+        rest = &rest[cut..];
+    }
+    if !rest.is_empty() {
+        bodies.push(rest);
+    }
+    let total = bodies.len();
+    bodies
+        .iter()
+        .enumerate()
+        .map(|(index, body)| format!("[{}/{total}]\n{body}", index + 1))
+        .collect()
+}
+
 pub(crate) fn send_text_to_conversation(
+    state: &AppState,
+    conversation_id: Uuid,
+    text: &str,
+) -> anyhow::Result<()> {
+    // Unlimited text: send sequenced parts, each persisted
+    // and queued independently, so a part that cannot go out
+    // now still flushes later in order.
+    let parts = split_long_text(text);
+    if parts.len() > 1 {
+        for part in &parts {
+            send_text_part_to_conversation(state, conversation_id, part)?;
+        }
+        return Ok(());
+    }
+    send_text_part_to_conversation(state, conversation_id, text)
+}
+
+fn send_text_part_to_conversation(
     state: &AppState,
     conversation_id: Uuid,
     text: &str,
@@ -9894,28 +9976,40 @@ fn forward_message_stripped(
     Ok(())
 }
 
-/// Send a file, sticker or GIF: validate the size, store the media
-/// record and message, then transfer the bytes in 64 KiB chunks
-/// over P2P when the peer is reachable (each chunk is sent as a
-/// framed `file-chunk` payload on its own stream).
+/// Send a file, sticker or GIF: store the media record and
+/// message, then stream the file in 64 KiB chunks over P2P
+/// when the peer is reachable. The file is hashed and chunked
+/// from disk — never read whole into RAM — so size is bounded
+/// only by storage/bandwidth (Jami-style unlimited). The one
+/// exception is metadata stripping: a recognised photo/video/
+/// audio container with stripping on is read once so EXIF/GPS
+/// can be removed before anything is hashed or sent.
 ///
 /// # Errors
-///
 /// Returns an error when the file cannot be read or persistence
 /// fails. File size is unlimited.
 pub fn send_media_message(state: &AppState, path: &Path, kind: &str) -> anyhow::Result<()> {
-    let bytes = std::fs::read(path)?;
+    let Some(conversation_id) = state
+        .current_conversation
+        .lock()
+        .ok()
+        .and_then(|guard| *guard)
+    else {
+        anyhow::bail!("add a contact first, then send media");
+    };
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("file")
         .to_string();
-    send_media_bytes(
+    let view_once = view_once_app::armed_for(kind);
+    send_media_source_to(
         state,
+        conversation_id,
         &file_name,
-        &bytes,
+        MediaSource::Path(path.to_path_buf()),
         kind,
-        Some(path.to_string_lossy().into_owned()),
+        view_once,
     )
 }
 
@@ -9928,7 +10022,6 @@ pub fn send_media_message(state: &AppState, path: &Path, kind: &str) -> anyhow::
 /// (for example a sticker shipped inside the APK on Android).
 ///
 /// # Errors
-///
 /// Returns an error when persistence fails. File size is unlimited.
 pub fn send_media_bytes(
     state: &AppState,
@@ -9963,7 +10056,6 @@ pub fn send_media_bytes(
 /// current-chat wrapper around this.
 ///
 /// # Errors
-///
 /// Returns an error when persistence fails. File size is unlimited.
 pub fn send_media_bytes_to(
     state: &AppState,
@@ -9974,62 +10066,166 @@ pub fn send_media_bytes_to(
     local_path: Option<String>,
     view_once: bool,
 ) -> anyhow::Result<()> {
-    // Privacy: strip EXIF/GPS/tags before anything is hashed,
-    // stored or sent, so the record, the wire bytes and any
-    // later resend/share all carry the stripped copy — never
-    // the original. The stripped bytes are written into the
-    // app data dir and become the record's local file (the
-    // picked original stays untouched in the gallery).
-    let stripped = strip_outgoing_media(state, kind, bytes)?;
-    let mut local_path = local_path;
-    if matches!(stripped, std::borrow::Cow::Owned(_)) {
-        let dir = state.data_dir.join("media-sent");
-        std::fs::create_dir_all(&dir)?;
-        let safe_name = Path::new(file_name)
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .filter(|name| !name.is_empty() && !name.starts_with('.'))
-            .unwrap_or_else(|| "media".to_string());
-        let path = dir.join(format!("{}-{safe_name}", Uuid::now_v7()));
-        std::fs::write(&path, stripped.as_ref())?;
-        local_path = Some(path.to_string_lossy().into_owned());
-    }
-    let bytes: &[u8] = stripped.as_ref();
+    send_media_source_to(
+        state,
+        conversation_id,
+        file_name,
+        MediaSource::Bytes { bytes, local_path },
+        kind,
+        view_once,
+    )
+}
+
+/// Where outgoing media bytes live: already in RAM (sticker
+/// asset, voice note, scheduled media) or on disk (picked
+/// file — streamed, never buffered whole).
+enum MediaSource<'a> {
+    Bytes {
+        bytes: &'a [u8],
+        local_path: Option<String>,
+    },
+    Path(PathBuf),
+}
+
+/// Prepared outgoing media after stripping/hashing: either
+/// bytes in RAM or a path to stream chunks from.
+enum PreparedMedia<'a> {
+    Bytes(std::borrow::Cow<'a, [u8]>),
+    Path(PathBuf),
+}
+
+/// True when the first bytes look like a container the
+/// metadata stripper handles (JPEG/PNG/WebP/GIF/MP4/MP3/FLAC),
+/// so a picked file must go through the strip path instead of
+/// streaming untouched.
+fn sniff_strippable_container(path: &Path) -> bool {
+    use std::io::Read as _;
+    let mut head = [0u8; 16];
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(read) = file.read(&mut head) else {
+        return false;
+    };
+    let head = &head[..read];
+    head.starts_with(&[0xFF, 0xD8, 0xFF])
+        || head.starts_with(b"\x89PNG")
+        || head.starts_with(b"GIF8")
+        || head.starts_with(b"fLaC")
+        || head.starts_with(b"ID3")
+        || (head.len() >= 12 && &head[4..8] == b"ftyp")
+        || (head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP")
+}
+
+#[allow(clippy::too_many_lines)] // one send's full record+transfer flow
+fn send_media_source_to(
+    state: &AppState,
+    conversation_id: Uuid,
+    file_name: &str,
+    source: MediaSource<'_>,
+    kind: &str,
+    view_once: bool,
+) -> anyhow::Result<()> {
     if is_group_conversation(state, conversation_id) {
         anyhow::bail!(
             "media messages in groups are not wired yet — send text, or share media in a 1:1 chat"
         );
     }
+    // Privacy: strip EXIF/GPS/tags before anything is hashed,
+    // stored or sent. A picked file streams from disk unless
+    // stripping applies to its container (then it is read once,
+    // stripped, and the stripped copy becomes the local file).
+    let (prepared, mut local_path, size_bytes, hash) = match source {
+        MediaSource::Bytes { bytes, local_path } => {
+            let stripped = strip_outgoing_media(state, kind, bytes)?;
+            let mut local_path = local_path;
+            if matches!(stripped, std::borrow::Cow::Owned(_)) {
+                let dir = state.data_dir.join("media-sent");
+                std::fs::create_dir_all(&dir)?;
+                let safe_name = Path::new(file_name)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .filter(|name| !name.is_empty() && !name.starts_with('.'))
+                    .unwrap_or_else(|| "media".to_string());
+                let path = dir.join(format!("{}-{safe_name}", Uuid::now_v7()));
+                std::fs::write(&path, stripped.as_ref())?;
+                local_path = Some(path.to_string_lossy().into_owned());
+            }
+            let size = u64::try_from(stripped.len()).unwrap_or(u64::MAX);
+            let hash = aether_crypto::blake3_hex(stripped.as_ref());
+            (PreparedMedia::Bytes(stripped), local_path, size, hash)
+        }
+        MediaSource::Path(path)
+            if strip_media_metadata_enabled(state)
+                && !matches!(kind, "voice" | "video-note" | "video_note" | "sticker")
+                && sniff_strippable_container(&path) =>
+        {
+            let bytes = std::fs::read(&path)?;
+            let stripped = strip_outgoing_media(state, kind, &bytes)?;
+            let mut local_path = Some(path.to_string_lossy().into_owned());
+            if matches!(stripped, std::borrow::Cow::Owned(_)) {
+                let dir = state.data_dir.join("media-sent");
+                std::fs::create_dir_all(&dir)?;
+                let safe_name = Path::new(file_name)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .filter(|name| !name.is_empty() && !name.starts_with('.'))
+                    .unwrap_or_else(|| "media".to_string());
+                let copy = dir.join(format!("{}-{safe_name}", Uuid::now_v7()));
+                std::fs::write(&copy, stripped.as_ref())?;
+                local_path = Some(copy.to_string_lossy().into_owned());
+                let size = u64::try_from(stripped.len()).unwrap_or(u64::MAX);
+                let hash = aether_crypto::blake3_hex(stripped.as_ref());
+                (PreparedMedia::Bytes(stripped), local_path, size, hash)
+            } else {
+                // Nothing to strip: stream the original from disk.
+                let size = std::fs::metadata(&path)?.len();
+                let mut file = std::fs::File::open(&path)?;
+                let hash = aether_crypto::blake3_hex_reader(&mut file)?;
+                (PreparedMedia::Path(path), local_path, size, hash)
+            }
+        }
+        MediaSource::Path(path) => {
+            let size = std::fs::metadata(&path)?.len();
+            let mut file = std::fs::File::open(&path)?;
+            let hash = aether_crypto::blake3_hex_reader(&mut file)?;
+            let local_path = Some(path.to_string_lossy().into_owned());
+            (PreparedMedia::Path(path), local_path, size, hash)
+        }
+    };
     // Consume the composer toggle only now that the send is
     // known-valid (not a group): a rejected send must
-    // not silently eat the armed view-once intent. Callers
-    // that are not the composer (scheduled, voice/video
-    // notes) pass `false` and never consume it.
+    // not silently eat the armed view-once intent.
     let view_once = view_once && view_once_app::take_view_once_for(kind);
     let expires_at_millis =
         aether_messaging::disappearing::timer_for(&state.store, &conversation_id.to_string())
             .ok()
             .flatten()
             .and_then(|secs| aether_messaging::disappearing::expiry_for(now_millis(), Some(secs)));
-    let hash = aether_crypto::blake3_hex(bytes);
     let media_id = Uuid::now_v7().to_string();
-    // Bare bytes with no on-disk path (shipped sticker/GIF
-    // asset, voice note whose first write failed) persist
-    // under the data dir now, so if this send queues, the
-    // offline flush has bytes to resend chunks from.
-    let local_path = local_path.or_else(|| {
-        queued_media_app::persist_outgoing_bytes(&state.data_dir, &media_id, file_name, bytes)
-    });
+    // Bare bytes with no on-disk path persist under the data
+    // dir now, so if this send queues, the offline flush has
+    // bytes to resend chunks from (streamed from that file).
+    if local_path.is_none()
+        && let PreparedMedia::Bytes(bytes) = &prepared
+    {
+        local_path = queued_media_app::persist_outgoing_bytes(
+            &state.data_dir,
+            &media_id,
+            file_name,
+            bytes.as_ref(),
+        );
+    }
     state.store.put_media(&MediaRecord {
         id: media_id.clone(),
         kind: kind.to_string(),
         file_name: Some(file_name.to_string()),
         mime_type: None,
-        size_bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+        size_bytes,
         blake3_hex: hash.clone(),
         local_path,
     })?;
-    let total_chunks = chunk_count(bytes.len(), FILE_CHUNK_BYTES);
+    let total_chunks = size_bytes.div_ceil(FILE_CHUNK_BYTES as u64).max(1);
     // Message id == transfer id: the recipient's row, the
     // view-once book entry and the opened receipt all key
     // off this one id on both sides.
@@ -10041,7 +10237,7 @@ pub fn send_media_bytes_to(
         kind: kind.to_string(),
         body: format!("{file_name} ({total_chunks} chunks)"),
         reply_to: None,
-        media_id: Some(media_id),
+        media_id: Some(media_id.clone()),
         sent_millis: now_millis(),
         status: "queued".to_string(),
         edited_millis: None,
@@ -10058,19 +10254,10 @@ pub fn send_media_bytes_to(
         );
     }
     touch_conversation(state, conversation_id);
-    // Battery/network bulk deferral: a large transfer under
-    // saver/critical/metered conditions stays queued (the
-    // record above is already persisted as such) and the
-    // offline-queue flush sends its chunks once the schedule
-    // lifts. Small media and all text go out immediately.
-    if state.bulk_deferred(u64::try_from(bytes.len()).unwrap_or(u64::MAX)) {
+    if state.bulk_deferred(size_bytes) {
         info!(
-            "media {file_name} ({kind}, {} bytes) bulk-deferred by battery/network policy; stays queued",
-            bytes.len()
+            "media {file_name} ({kind}, {size_bytes} bytes) bulk-deferred by battery/network policy; stays queued"
         );
-        // Hop record: the transfer was queued by policy, not
-        // attempted — the journey says so instead of showing
-        // no path at all until the flush eventually runs.
         route_hops_app::record_many(
             state,
             &record.id,
@@ -10088,36 +10275,45 @@ pub fn send_media_bytes_to(
         );
         return Ok(());
     }
-    // Rich action: the peer sees "sending a photo / video /
-    // file / sticker / GIF…" for the transfer (never for a
-    // bulk-deferred queueing above — nothing is being sent
-    // then), refreshed inside `send_chunks` on long transfers
-    // and stopped whatever the outcome, so a failed send
-    // cannot leave a stale "sending…" up. Kinds with no
-    // honest action (voice/video notes) announce nothing.
     let action = rich_typing_app::action_for_media_kind(kind);
     if let Some(action) = action {
         send_composer_action_to(state, conversation_id, action, true);
     }
     let media_started = std::time::Instant::now();
-    let sent = send_chunks(
-        state,
-        conversation_id,
-        bytes,
-        file_name,
-        kind,
-        &hash,
-        message_id,
-        view_once,
-        expires_at_millis,
-    );
+    let sent = match &prepared {
+        PreparedMedia::Bytes(bytes) => send_chunks(
+            state,
+            conversation_id,
+            bytes.as_ref(),
+            file_name,
+            kind,
+            &hash,
+            message_id,
+            view_once,
+            expires_at_millis,
+        ),
+        PreparedMedia::Path(path) => match std::fs::File::open(path) {
+            Ok(file) => send_chunks_reader(
+                state,
+                conversation_id,
+                file,
+                size_bytes,
+                file_name,
+                kind,
+                &hash,
+                message_id,
+                view_once,
+                expires_at_millis,
+            ),
+            Err(e) => {
+                warn!("media {file_name}: could not reopen for streaming send: {e}");
+                false
+            }
+        },
+    };
     if let Some(action) = action {
         send_composer_action_to(state, conversation_id, action, false);
     }
-    // Hop record: the chunk transfer as it ended (all frames
-    // accepted, or the first refusal stopped it). This is
-    // the attachment's path, distinct from the envelope hop
-    // a later queued flush records.
     route_hops_app::record_many(
         state,
         &record.id,
@@ -10140,10 +10336,7 @@ pub fn send_media_bytes_to(
         }],
     );
     set_message_status(state, &record, if sent { "sent" } else { "queued" });
-    info!(
-        "media {file_name} ({kind}) stored, {} chunks, sent={sent}",
-        total_chunks
-    );
+    info!("media {file_name} ({kind}) stored, {total_chunks} chunks, sent={sent}");
     Ok(())
 }
 
@@ -10163,16 +10356,48 @@ pub(crate) fn seal_frame(state: &AppState, peer_id: &str, plain: &[u8]) -> Optio
     Some(out)
 }
 
-/// Send file bytes in 64 KiB chunks over P2P, using the messaging
-/// layer's `FileTransfer` chunking. A sealed header frame goes
-/// first, then one sealed chunk frame per chunk. Returns `true`
-/// only when every frame was accepted by the transport. Without a
-/// ratchet session nothing is sent (never plaintext fallback).
-#[allow(clippy::too_many_arguments)] // one transfer's full identity; a struct would just rename them
+/// Send file bytes in 64 KiB chunks over P2P. A sealed header
+/// frame goes first, then one sealed chunk frame per chunk,
+/// produced lazily one at a time — the whole transfer's frames
+/// are never buffered. Returns `true` only when every frame
+/// was accepted. Without a ratchet session nothing is sent
+/// (never plaintext fallback).
+#[allow(clippy::too_many_arguments)]
 fn send_chunks(
     state: &AppState,
     conversation_id: Uuid,
     bytes: &[u8],
+    file_name: &str,
+    kind: &str,
+    hash: &str,
+    transfer_id: Uuid,
+    view_once: bool,
+    expires_at_millis: Option<u64>,
+) -> bool {
+    send_chunks_reader(
+        state,
+        conversation_id,
+        std::io::Cursor::new(bytes),
+        u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+        file_name,
+        kind,
+        hash,
+        transfer_id,
+        view_once,
+        expires_at_millis,
+    )
+}
+
+/// Streaming twin of [`send_chunks`]: chunks are read from
+/// `reader` (a picked file on disk) one 64 KiB piece at a
+/// time, sealed and sent before the next is read, so a
+/// multi-gigabyte file holds one chunk in RAM.
+#[allow(clippy::too_many_arguments)]
+fn send_chunks_reader<R: std::io::Read>(
+    state: &AppState,
+    conversation_id: Uuid,
+    reader: R,
+    size_bytes: u64,
     file_name: &str,
     kind: &str,
     hash: &str,
@@ -10191,11 +10416,12 @@ fn send_chunks(
     let Some(addr) = state.peer_addr(&peer) else {
         return false;
     };
-    let Some(frames) = chunk_frames(
+    let Some(mut frames) = ChunkFrameStream::new(
         state,
         &peer,
         conversation_id,
-        bytes,
+        reader,
+        size_bytes,
         file_name,
         kind,
         hash,
@@ -10206,13 +10432,13 @@ fn send_chunks(
         return false;
     };
     // A large transfer outlives the peer's 6 s action TTL:
-    // refresh the "sending …" frame between chunks (the
-    // caller announced it; kinds with no action refresh
-    // nothing). Each `send_envelope` blocks on its dial, so
-    // the check runs between frames, never on a timer thread.
+    // refresh the "sending …" frame between chunks.
     let action = rich_typing_app::action_for_media_kind(kind);
     let mut last_action_millis = now_millis();
-    for frame in &frames {
+    for frame in &mut frames {
+        let Some(frame) = frame else {
+            return false;
+        };
         if let Some(action) = action {
             let now = now_millis();
             if rich_typing_app::refresh_due(last_action_millis, now) {
@@ -10220,7 +10446,7 @@ fn send_chunks(
                 last_action_millis = now;
             }
         }
-        if !state.send_envelope(&addr, frame) {
+        if !state.send_envelope(&addr, &frame) {
             return false;
         }
     }
@@ -10229,9 +10455,8 @@ fn send_chunks(
 
 /// Async twin of [`send_chunks`] for the node task (the
 /// offline-queue flush resending a queued transfer's
-/// chunks, small or bulk): same frames, awaited sends, no
-/// `block_on` inside the runtime.
-#[allow(clippy::too_many_arguments)] // mirrors send_chunks
+/// chunks): same lazy frames, awaited sends.
+#[allow(clippy::too_many_arguments)]
 async fn send_chunks_async(
     state: &AppState,
     addr: &iroh::EndpointAddr,
@@ -10245,11 +10470,48 @@ async fn send_chunks_async(
     view_once: bool,
     expires_at_millis: Option<u64>,
 ) -> bool {
-    let Some(frames) = chunk_frames(
+    send_chunks_reader_async(
+        state,
+        addr,
+        peer_id,
+        conversation_id,
+        std::io::Cursor::new(bytes),
+        u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+        file_name,
+        kind,
+        hash,
+        transfer_id,
+        view_once,
+        expires_at_millis,
+    )
+    .await
+}
+
+/// Async streaming twin: queued media resends read the local
+/// file chunk-by-chunk instead of loading it whole. Reads are
+/// 64 KiB blocking reads between awaited sends — bounded and
+/// brief, never a whole-file buffer.
+#[allow(clippy::too_many_arguments)]
+async fn send_chunks_reader_async<R: std::io::Read>(
+    state: &AppState,
+    addr: &iroh::EndpointAddr,
+    peer_id: &str,
+    conversation_id: Uuid,
+    reader: R,
+    size_bytes: u64,
+    file_name: &str,
+    kind: &str,
+    hash: &str,
+    transfer_id: Uuid,
+    view_once: bool,
+    expires_at_millis: Option<u64>,
+) -> bool {
+    let Some(mut frames) = ChunkFrameStream::new(
         state,
         peer_id,
         conversation_id,
-        bytes,
+        reader,
+        size_bytes,
         file_name,
         kind,
         hash,
@@ -10259,19 +10521,99 @@ async fn send_chunks_async(
     ) else {
         return false;
     };
-    for frame in &frames {
-        if !state.send_envelope_async(addr, frame).await {
+    for frame in &mut frames {
+        let Some(frame) = frame else {
+            return false;
+        };
+        if !state.send_envelope_async(addr, &frame).await {
             return false;
         }
     }
     true
 }
 
-/// Header + chunk frames for one media transfer, in send
-/// order, each ratchet-sealed for `peer_id`. `None` when a frame
-/// cannot be serialised or no session exists for the peer.
-#[allow(clippy::too_many_arguments)] // mirrors send_chunks
-fn chunk_frames(
+/// Lazy sealed-frame stream for one media transfer: header
+/// first, then one chunk frame per read. Each item is `None`
+/// on serialise/seal/read failure (the send aborts; the
+/// message stays queued for the flush to retry from disk).
+struct ChunkFrameStream<'a, R: std::io::Read> {
+    state: &'a AppState,
+    peer_id: String,
+    header: Option<FileHeader>,
+    chunks: aether_messaging::ChunkReader<R>,
+    failed: bool,
+}
+
+impl<'a, R: std::io::Read> ChunkFrameStream<'a, R> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        state: &'a AppState,
+        peer_id: &str,
+        conversation_id: Uuid,
+        reader: R,
+        size_bytes: u64,
+        file_name: &str,
+        kind: &str,
+        hash: &str,
+        transfer_id: Uuid,
+        view_once: bool,
+        expires_at_millis: Option<u64>,
+    ) -> Option<Self> {
+        let chunks = aether_messaging::ChunkReader::new(reader, transfer_id, size_bytes).ok()?;
+        let header = FileHeader {
+            kind: "file-header".to_string(),
+            transfer_id,
+            file_name: file_name.to_string(),
+            media_kind: kind.to_string(),
+            conversation_id: conversation_id.to_string(),
+            size_bytes,
+            total_chunks: chunks.total(),
+            blake3_hex: hash.to_string(),
+            view_once,
+            expires_at_millis,
+        };
+        Some(Self {
+            state,
+            peer_id: peer_id.to_string(),
+            header: Some(header),
+            chunks,
+            failed: false,
+        })
+    }
+}
+
+impl<R: std::io::Read> Iterator for ChunkFrameStream<'_, R> {
+    type Item = Option<Vec<u8>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
+        let plain = if let Some(header) = self.header.take() {
+            serde_json::to_vec(&header).ok()
+        } else {
+            match self.chunks.next() {
+                Some(Ok(chunk)) => serde_json::to_vec(&chunk).ok(),
+                Some(Err(e)) => {
+                    warn!("media chunk read failed: {e}");
+                    None
+                }
+                None => return None,
+            }
+        };
+        let sealed = plain.and_then(|plain| seal_frame(self.state, &self.peer_id, &plain));
+        if sealed.is_none() {
+            self.failed = true;
+        }
+        Some(sealed)
+    }
+}
+
+/// Header + chunk frames for one media transfer, collected.
+/// Only for bounded live-relay payloads; the direct send
+/// paths stream via [`ChunkFrameStream`] instead.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn chunk_frames(
     state: &AppState,
     peer_id: &str,
     conversation_id: Uuid,
@@ -10283,32 +10625,22 @@ fn chunk_frames(
     view_once: bool,
     expires_at_millis: Option<u64>,
 ) -> Option<Vec<Vec<u8>>> {
-    // Re-key every chunk to the message id so header, chunks,
-    // both sides' message rows and the view-once book agree.
-    let mut chunks = FileTransfer::chunk(bytes);
-    for chunk in &mut chunks {
-        chunk.transfer_id = transfer_id;
-    }
-    let header = FileHeader {
-        kind: "file-header".to_string(),
+    let mut stream = ChunkFrameStream::new(
+        state,
+        peer_id,
+        conversation_id,
+        std::io::Cursor::new(bytes),
+        u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+        file_name,
+        kind,
+        hash,
         transfer_id,
-        file_name: file_name.to_string(),
-        media_kind: kind.to_string(),
-        conversation_id: conversation_id.to_string(),
-        size_bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-        total_chunks: u32::try_from(chunks.len()).unwrap_or(u32::MAX),
-        blake3_hex: hash.to_string(),
         view_once,
         expires_at_millis,
-    };
-    let mut plain = Vec::with_capacity(chunks.len() + 1);
-    plain.push(serde_json::to_vec(&header).ok()?);
-    for chunk in chunks {
-        plain.push(serde_json::to_vec(&chunk).ok()?);
-    }
-    let mut frames = Vec::with_capacity(plain.len());
-    for frame in plain {
-        frames.push(seal_frame(state, peer_id, &frame)?);
+    )?;
+    let mut frames = Vec::new();
+    for frame in &mut stream {
+        frames.push(frame?);
     }
     Some(frames)
 }
@@ -10928,6 +11260,7 @@ fn startup_with_key(data_dir: PathBuf, store_key: [u8; 32]) -> anyhow::Result<St
     let story_book = stories_app::load_story_book(&store, &data_dir);
     let call_history = calls_app::load_call_history(&store);
     let relay_forward = relay_forward_app::RelayForwardState::load(&store);
+    let incoming_dir = data_dir.join("incoming");
     let state = Arc::new(AppState {
         store,
         session,
@@ -10976,7 +11309,7 @@ fn startup_with_key(data_dir: PathBuf, store_key: [u8; 32]) -> anyhow::Result<St
         extra_settings: Mutex::new(extra),
         dht_status: Mutex::new(dht_status),
         dht_lookup_negative: Mutex::new(HashMap::new()),
-        reassemblers: Mutex::new(file_transfer_app::TransferPool::new()),
+        reassemblers: Mutex::new(file_transfer_app::TransferPool::with_dir(incoming_dir)),
         voice_recording: Mutex::new(None),
         qr_scan: Mutex::new(None),
         voice_playing: Mutex::new(None),
@@ -11467,34 +11800,20 @@ pub fn stop_mesh_vpn(state: &AppState) -> bool {
         .is_some()
 }
 
-/// Wake a peer whose queued message could not be delivered:
-/// the peer may be asleep with its distributor holding the wake
-/// channel. The manager throttles pings (one per peer per 5
-/// min), so repeated flush failures do not spam the distributor.
-/// A peer with no known push endpoint is skipped silently —
-/// their endpoint is learned from their invite / DHT record.
-async fn wake_peer_for_queued(state: &Arc<AppState>, peer_id: &str) {
-    let outcome = state.push.wake_peer(peer_id, &state.local_peer_id).await;
-    match outcome {
-        WakeOutcome::Pinged => {
-            info!("wake ping sent to {peer_id} for a queued message");
-        }
-        WakeOutcome::NoEndpoint | WakeOutcome::Throttled => {}
-        WakeOutcome::FcmNeedsCredentials => {
-            warn!("wake ping to {peer_id}: FCM needs credentials (see FCM_GAP)");
-        }
-        WakeOutcome::Failed(e) => {
-            warn!("wake ping to {peer_id} failed: {e}");
-        }
-    }
-}
+/// Online retry window: a queued message is retried only
+/// briefly while this app is running and the peer may be
+/// reachable now. After this it is marked failed — Aether is
+/// online-only P2P with no offline mailbox, so nothing is
+/// held for a peer who comes back later. A manual Send now
+/// can still make one explicit attempt after the window.
+const ONLINE_RETRY_WINDOW_MILLIS: u64 = 120_000;
 
-/// Flush queued messages to their peers: store records with
-/// status "queued" sent by us, rebuilt with the same id
-/// (`Message::from_record`) and re-sent over the node, with a
-/// 10 s timeout each. Returns how many were sent. A record that
-/// cannot be rebuilt (non-text) or whose peer has no dialable
-/// address is skipped, and stays queued for the next flush.
+/// Flush online-retry messages to peers reachable now: store
+/// records with status "queued" sent by us inside
+/// [`ONLINE_RETRY_WINDOW_MILLIS`], rebuilt with the same id
+/// and re-sent over the node, 10 s timeout each. Older queued
+/// records (including any left by a previous app run) are
+/// marked failed instead of being delivered offline.
 async fn flush_queued_messages(state: &Arc<AppState>, node: &Node) -> usize {
     flush_queued_messages_forced(state, node, None).await
 }
@@ -11517,6 +11836,19 @@ async fn flush_queued_messages_forced(
     let mut sent = 0;
     for record in records {
         if record.status != "queued" || record.sender_id != state.local_peer_id {
+            continue;
+        }
+        let forced_early =
+            force_conversation.is_some_and(|id| id.to_string() == record.conversation_id);
+        if !forced_early
+            && now_millis().saturating_sub(record.sent_millis) > ONLINE_RETRY_WINDOW_MILLIS
+        {
+            // Online-only: no offline queue survives the short
+            // retry window or an app restart.
+            set_message_status(state, &record, "failed");
+            state
+                .session
+                .drop_queued(Uuid::parse_str(&record.id).unwrap_or_else(|_| Uuid::now_v7()));
             continue;
         }
         let Some(message) = Message::from_record(&record).or_else(|| {
@@ -11590,23 +11922,37 @@ async fn flush_queued_messages_forced(
                 .as_ref()
                 .and_then(|m| m.local_path.as_ref().map(|path| (m, path)))
             {
-                Some((m, path)) => match std::fs::read(path) {
-                    Ok(bytes) if aether_crypto::blake3_hex(&bytes) == m.blake3_hex => {
-                        send_chunks_async(
-                            state,
-                            &addr,
-                            &peer_id,
-                            message.conversation_id,
-                            &bytes,
-                            m.file_name.as_deref().unwrap_or("file"),
-                            &record.kind,
-                            &m.blake3_hex,
-                            Uuid::parse_str(&record.id).unwrap_or_else(|_| Uuid::now_v7()),
-                            view_once_app::suppress_thumbnail(state, &record.id),
-                            record.expires_at_millis,
-                        )
-                        .await
-                    }
+                // Streamed: hash and chunks read the local file
+                // piece by piece, never whole into RAM.
+                Some((m, path)) => match std::fs::File::open(path)
+                    .and_then(|mut f| aether_crypto::blake3_hex_reader(&mut f))
+                {
+                    Ok(hash) if hash == m.blake3_hex => match std::fs::File::open(path) {
+                        Ok(file) => {
+                            send_chunks_reader_async(
+                                state,
+                                &addr,
+                                &peer_id,
+                                message.conversation_id,
+                                file,
+                                m.size_bytes,
+                                m.file_name.as_deref().unwrap_or("file"),
+                                &record.kind,
+                                &m.blake3_hex,
+                                Uuid::parse_str(&record.id).unwrap_or_else(|_| Uuid::now_v7()),
+                                view_once_app::suppress_thumbnail(state, &record.id),
+                                record.expires_at_millis,
+                            )
+                            .await
+                        }
+                        Err(e) => {
+                            warn!(
+                                "queued media message {}: local file unreadable ({e}); leaving queued",
+                                record.id
+                            );
+                            false
+                        }
+                    },
                     Ok(_) => {
                         warn!(
                             "queued media message {}: local file hash mismatch; leaving queued",
@@ -11690,25 +12036,18 @@ async fn flush_queued_messages_forced(
             }
             Ok(Err(e)) => {
                 warn!("queued message {} could not be flushed: {e}", message.id);
-                // Direct path failed: planner-ordered fallback —
-                // relay/custody in learned order, breaker-parked
-                // routes skipped while the other is live. Both
-                // consent-gated; message stays queued either way.
+                // Direct path failed: live peer-relay fallback
+                // only (online-only; no custody deposit).
                 for route in delivery_planner_app::planned_fallback_routes(state, &peer_id) {
                     match route {
                         aether_messaging::delivery_planner::RouteKind::Relay => {
                             relay_forward_app::dial_relay_for_message(state, &message);
                         }
-                        aether_messaging::delivery_planner::RouteKind::Custody => {
-                            relay_forward_app::deposit_queued_message(state, &message);
-                        }
                         _ => {}
                     }
                 }
-                // The peer is unreachable right now — they may be
-                // asleep. Wake them through their distributor so
-                // they fetch the queued message.
-                wake_peer_for_queued(state, &peer_id).await;
+                // Peer unreachable now: short online retry only;
+                // no wake-to-fetch offline queue.
             }
             Err(_) => {
                 warn!("queued message {} flush timed out", message.id);
@@ -11717,13 +12056,9 @@ async fn flush_queued_messages_forced(
                         aether_messaging::delivery_planner::RouteKind::Relay => {
                             relay_forward_app::dial_relay_for_message(state, &message);
                         }
-                        aether_messaging::delivery_planner::RouteKind::Custody => {
-                            relay_forward_app::deposit_queued_message(state, &message);
-                        }
                         _ => {}
                     }
                 }
-                wake_peer_for_queued(state, &peer_id).await;
             }
         }
     }
@@ -12644,25 +12979,23 @@ async fn handle_incoming_frame(
         return FrameOutcome::Ignored;
     }
     // Peer-relay frames route by magic prefix before any JSON
-    // or ratchet path; store-and-forward frames by kind tag.
+    // or ratchet path; live relay-encounter frames by kind tag.
+    // Legacy store-forward/custody frames are not parsed.
     if let Some(changed) = relay_forward_app::handle_relay_frame(state, node, weak, &frame).await {
         return FrameOutcome::legacy(changed);
     }
-    if let Some(sf_frame) = relay_forward_app::StoreForwardFrame::from_bytes(&frame.payload) {
+    if let Some(sf_frame) = relay_forward_app::RelayEncounterFrame::from_bytes(&frame.payload) {
         return FrameOutcome::legacy(
-            relay_forward_app::handle_store_forward_frame(
+            relay_forward_app::handle_relay_encounter_frame(
                 state,
-                node,
-                weak,
                 &frame.peer.to_string(),
                 sf_frame,
             )
             .await,
         );
     }
-    // Any authenticated frame is an encounter: claim custody
-    // mail / deposit queued mail via this peer (throttled,
-    // consent-gated inside).
+    // Any authenticated frame is a live encounter: exchange
+    // relay-volunteer status only (throttled, consent-gated).
     relay_forward_app::on_encounter(state, &frame.peer.to_string());
     // Group-call frames arrive sealed (below); plaintext
     // roster/host/group metadata is rejected there.
@@ -13175,10 +13508,16 @@ fn handle_custom_frame(
     if capabilities_app::handle_frame(state, peer, custom) {
         return FrameOutcome::Handled;
     }
+    if whiteboard_app::handle_frame(state, weak, peer, custom) {
+        return FrameOutcome::Handled;
+    }
     if view_once_app::handle_frame(state, weak, peer, custom) {
         return FrameOutcome::Handled;
     }
     if ephemeral_room_app::handle_frame(state, weak, peer, custom) {
+        return FrameOutcome::Handled;
+    }
+    if sos_app::handle_frame(state, weak, peer, custom) {
         return FrameOutcome::Handled;
     }
     if let Ok(Some(frame)) =
@@ -13288,13 +13627,32 @@ fn handle_custom_frame(
             if share.peer_id != peer {
                 return FrameOutcome::Handled;
             }
-            if let Ok(mut tracker) = state.location_tracker.lock() {
-                tracker.start(share);
+            // Trail + geofence evaluation are receiver-local:
+            // the point joins this device's ephemeral trail,
+            // and any arrival fence set here fires here only —
+            // the sharer is never told a fence exists.
+            let conversation_id = share.conversation_id;
+            let alerts = state
+                .location_tracker
+                .lock()
+                .map(|mut tracker| tracker.observe(share, now_millis()))
+                .unwrap_or_default();
+            for (alert, _label) in &alerts {
+                location_trail_app::notify_geofence_alert(state, conversation_id, peer, *alert);
             }
             let weak = weak.clone();
             let state_clone = state.clone();
+            let peer_name = display_name_for(state, peer);
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(app) = weak.upgrade() {
+                    if let Some((alert, label)) = alerts.first() {
+                        app.set_status_text(SharedString::from(location_trail_app::alert_text(
+                            *alert,
+                            &peer_name,
+                            label,
+                            is_bn(&state_clone),
+                        )));
+                    }
                     refresh_messages(&app, &state_clone);
                 }
             });
@@ -13875,10 +14233,10 @@ fn handle_chunk_frame(state: &AppState, peer: &iroh::EndpointId, chunk: Chunk) -
         let Ok(mut guard) = state.reassemblers.lock() else {
             return false;
         };
-        // Pool admission bounds distinct transfer ids per
-        // peer and globally; an admitted transfer always
-        // continues. Refusals are silent here (a flooding
-        // peer must not flood the log either).
+        // Pool admission never refuses count/size; only
+        // peer-binding/shape violations are refused, and
+        // silently here (a flooding peer must not flood
+        // the log either).
         let outcome = match guard.accept_chunk(&peer.to_string(), chunk, std::time::Instant::now())
         {
             Ok(outcome) => outcome,
@@ -13974,7 +14332,10 @@ fn ensure_download_placeholder(state: &AppState, peer: &iroh::EndpointId, header
 /// and message records. Returns `true` when the UI should refresh.
 #[allow(clippy::too_many_lines)] // UI refresh/transfer state machine; splitting hurts locality
 fn try_finalize_transfer(state: &AppState, peer: &iroh::EndpointId, transfer_id: Uuid) -> bool {
-    let (bytes, header) = {
+    // Chunks were spilled to a partial file on disk as they
+    // arrived (no fixed file-size cap, no RAM buffering);
+    // finalisation streams the hash and the copy.
+    let (partial_path, received_bytes, header) = {
         let Ok(mut guard) = state.reassemblers.lock() else {
             return false;
         };
@@ -13988,17 +14349,67 @@ fn try_finalize_transfer(state: &AppState, peer: &iroh::EndpointId, transfer_id:
             // All chunks are in but the header has not arrived yet.
             return false;
         };
-        let Ok(bytes) = flight.reassembler.reassemble() else {
-            guard.remove(&transfer_id);
+        let Some(flight) = guard.take(&transfer_id) else {
             return false;
         };
-        guard.remove(&transfer_id);
-        (bytes, header)
+        let (_header, partial_path, received_bytes) = flight.into_parts();
+        (partial_path, received_bytes, header)
     };
     if let Ok(mut downloads) = state.downloads.lock() {
         downloads.remove(&transfer_id);
     }
-    if aether_crypto::blake3_hex(&bytes) != header.blake3_hex {
+    let Some(partial_path) = partial_path else {
+        // Complete with no bytes on disk can only be the
+        // empty file (one empty chunk, nothing written).
+        if header.size_bytes != 0 {
+            warn!("file transfer {} has no partial file", header.transfer_id);
+            return false;
+        }
+        let empty = state
+            .data_dir
+            .join("incoming")
+            .join(format!("{transfer_id}.partial"));
+        if let Some(parent) = empty.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if std::fs::write(&empty, []).is_err() {
+            return false;
+        }
+        return finalize_partial_file(state, peer, &empty, 0, &header);
+    };
+    finalize_partial_file(state, peer, &partial_path, received_bytes, &header)
+}
+
+/// Second half of [`try_finalize_transfer`]: stream-hash the
+/// partial file, verify size, stream-copy it into downloads
+/// (create-new, never truncating), persist media + message
+/// records, and delete the partial file on every path.
+#[allow(clippy::too_many_lines)] // UI refresh/transfer state machine; splitting hurts locality
+fn finalize_partial_file(
+    state: &AppState,
+    peer: &iroh::EndpointId,
+    partial_path: &std::path::Path,
+    received_bytes: u64,
+    header: &FileHeader,
+) -> bool {
+    let header = header.clone();
+    let result = finalize_partial_inner(state, peer, partial_path, received_bytes, &header);
+    let _ = std::fs::remove_file(partial_path);
+    result
+}
+
+#[allow(clippy::too_many_lines)] // see finalize_partial_file
+fn finalize_partial_inner(
+    state: &AppState,
+    peer: &iroh::EndpointId,
+    partial_path: &std::path::Path,
+    received_bytes: u64,
+    header: &FileHeader,
+) -> bool {
+    let header = header.clone();
+    let hashed = std::fs::File::open(partial_path)
+        .and_then(|mut f| aether_crypto::blake3_hex_reader(&mut f));
+    if hashed.as_deref() != Ok(header.blake3_hex.as_str()) {
         warn!("file transfer {} failed hash check", header.transfer_id);
         return false;
     }
@@ -14026,7 +14437,7 @@ fn try_finalize_transfer(state: &AppState, peer: &iroh::EndpointId, transfer_id:
         );
         return false;
     };
-    if header.size_bytes != bytes.len() as u64 {
+    if header.size_bytes != received_bytes {
         warn!(
             "file transfer {} rejected: size mismatch",
             header.transfer_id
@@ -14038,13 +14449,19 @@ fn try_finalize_transfer(state: &AppState, peer: &iroh::EndpointId, transfer_id:
         return false;
     }
     {
-        use std::io::Write as _;
-        let written = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&local_path)
-            .and_then(|mut f| f.write_all(&bytes));
-        if written.is_err() {
+        // Stream-copy partial -> downloads, create-new so an
+        // existing file is never truncated.
+        let copied = std::fs::File::open(partial_path).and_then(|src| {
+            let mut dst = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&local_path)?;
+            // Exactly size_bytes: a short non-final chunk
+            // leaves a sparse hole, never extra file bytes.
+            std::io::copy(&mut std::io::Read::take(src, header.size_bytes), &mut dst)
+        });
+        if copied.is_err() {
+            let _ = std::fs::remove_file(&local_path);
             return false;
         }
     }
@@ -14114,7 +14531,7 @@ fn try_finalize_transfer(state: &AppState, peer: &iroh::EndpointId, transfer_id:
 /// serves send requests from the UI. The poll loop uses a short
 /// timeout so send requests are served promptly without borrowing
 /// the node twice at once.
-/// Flush the offline queue when due (at most once per
+/// Flush the online retry queue when due (at most once per
 /// `min_interval_millis`). Returns `true` when at least one queued
 /// message was sent.
 /// Whether a retry flush of pending reaction / group deliveries
@@ -14265,11 +14682,11 @@ async fn send_scheduled_record(
 /// how many were sent. Failed rows are kept, marked `failed`
 /// with the error, for the user to retry or discard.
 /// Whether a scheduled-send failure is transient (peer
-/// offline / unreachable / timed out): the row stays pending
-/// and retries, instead of failing permanently because the
-/// peer happened to be offline at the due minute. Permanent
-/// failures (media gone, unknown kind, no post permission)
-/// fail at once with the reason shown.
+/// unreachable / timed out right now): the row gets a short
+/// online retry window only. Online-only P2P: if the peer is
+/// not online within that window the scheduled message fails
+/// honestly — it is never held for later offline delivery.
+/// Permanent failures fail at once with the reason shown.
 fn scheduled_send_is_transient(error: &str) -> bool {
     let lower = error.to_ascii_lowercase();
     [
@@ -14286,12 +14703,11 @@ fn scheduled_send_is_transient(error: &str) -> bool {
 }
 
 /// Auto-retry cadence for a transient scheduled-send failure:
-/// every 5 minutes, indefinitely (only the interval is fixed;
-/// there is no attempt budget — a peer offline for a month
-/// still gets the scheduled message when they return).
-/// Permanent failures (media gone, unknown kind, no post
-/// permission) still fail at once with the reason shown.
-const SCHEDULED_RETRY_DELAY_MILLIS: u64 = 5 * 60_000;
+/// every 30 seconds, at most `SCHEDULED_RETRY_MAX_ATTEMPTS`
+/// times (the 2-minute online window). After that it fails:
+/// no offline mailbox holds it for a peer who returns later.
+const SCHEDULED_RETRY_DELAY_MILLIS: u64 = 30_000;
+const SCHEDULED_RETRY_MAX_ATTEMPTS: u32 = 4;
 
 /// Attempts already spent, encoded as the `retry:N:` prefix
 /// of `last_error` (the row has no attempts column; the
@@ -14322,8 +14738,9 @@ async fn send_scheduled_if_due(state: &Arc<AppState>, node: &Node) -> usize {
                 let message = e.to_string();
                 let attempts = scheduled_retry_attempts(record.last_error.as_deref());
                 let mut updated = record.clone();
-                if scheduled_send_is_transient(&message) {
-                    // Stay pending, next attempt in 5 minutes.
+                if scheduled_send_is_transient(&message) && attempts < SCHEDULED_RETRY_MAX_ATTEMPTS
+                {
+                    // Short online retry only.
                     updated.status = "pending".to_string();
                     updated.send_at_millis =
                         now_millis().saturating_add(SCHEDULED_RETRY_DELAY_MILLIS);
@@ -14331,7 +14748,13 @@ async fn send_scheduled_if_due(state: &Arc<AppState>, node: &Node) -> usize {
                         Some(format!("retry:{}:{message}", attempts.saturating_add(1)));
                 } else {
                     updated.status = "failed".to_string();
-                    updated.last_error = Some(message);
+                    updated.last_error = Some(if scheduled_send_is_transient(&message) {
+                        format!(
+                            "peer not online now — online-only P2P, no offline mailbox: {message}"
+                        )
+                    } else {
+                        message
+                    });
                 }
                 let _ = state.store.put_scheduled_message(&updated);
             }
@@ -14578,6 +15001,10 @@ async fn poll_call_and_mdns(state: &Arc<AppState>, node: &Node) -> (bool, bool) 
     // Battery policy first: it sets this tick's cadences.
     let schedule = refresh_battery_node_schedule(state, node);
     rendezvous_app::tick(state, node, schedule.announce_interval).await;
+    // SOS DHT mailbox poll (throttled inside; no-op with DHT
+    // discovery off): alerts/acks deposited while this phone
+    // was offline surface here.
+    sos_app::poll_dht_mailbox(state).await;
     // Presence heartbeat at the battery-policy cadence
     // (state changes still send immediately).
     contact_presence::send_presence_heartbeats_with_interval(
@@ -14702,67 +15129,104 @@ async fn node_task(
                     }
                 }
                 NodeRequest::SendReaction {
-                    addr,
+                    addrs,
                     conversation_id,
                     message_id,
                     emoji,
                     added,
                 } => {
-                    // The pending row was queued by
-                    // `toggle_reaction` before this request was
-                    // sent: success clears it, failure reschedules
-                    // it with backoff (see
+                    // One frame per recipient (1:1 peer or every
+                    // other group member), each with its own
+                    // pending row queued by `toggle_reaction`
+                    // before this request was sent: success
+                    // clears that member's row, failure
+                    // reschedules it with backoff (see
                     // `note_reaction_send_failed`) instead of
-                    // leaving the reaction local-only.
-                    let reaction_started = std::time::Instant::now();
-                    match state
-                        .session
-                        .send_reaction_via_node(
-                            &node,
-                            addr.clone(),
-                            conversation_id,
-                            message_id,
-                            &emoji,
-                            added,
-                        )
-                        .await
-                    {
-                        Ok(()) => {
-                            let _ = state
-                                .store
-                                .remove_pending_reaction(&message_id.to_string(), &emoji);
-                            record_reaction_hop(
-                                &state,
-                                message_id,
-                                &addr.id.to_string(),
-                                aether_messaging::route_hops::HopOutcome::Sent,
-                                Some(
-                                    u64::try_from(reaction_started.elapsed().as_millis())
-                                        .unwrap_or(u64::MAX),
-                                ),
-                            );
-                        }
-                        Err(e) => {
-                            warn!("reaction to {message_id} could not be sent: {e}");
-                            let _first_failure = note_reaction_send_failed(
-                                &state,
+                    // leaving the reaction local-only. A short
+                    // per-member timeout keeps one offline
+                    // member's dial from stalling the node loop
+                    // — or the members after them; their row
+                    // retries later either way.
+                    for addr in addrs {
+                        let peer_id = addr.id.to_string();
+                        let reaction_started = std::time::Instant::now();
+                        let sent = tokio::time::timeout(
+                            Duration::from_secs(8),
+                            state.session.send_reaction_via_node(
+                                &node,
+                                addr,
                                 conversation_id,
                                 message_id,
-                                &addr.id.to_string(),
                                 &emoji,
                                 added,
-                                &e.to_string(),
-                            );
-                            record_reaction_hop(
-                                &state,
-                                message_id,
-                                &addr.id.to_string(),
-                                aether_messaging::route_hops::HopOutcome::Failed,
-                                Some(
-                                    u64::try_from(reaction_started.elapsed().as_millis())
-                                        .unwrap_or(u64::MAX),
-                                ),
-                            );
+                            ),
+                        )
+                        .await;
+                        let latency = Some(
+                            u64::try_from(reaction_started.elapsed().as_millis())
+                                .unwrap_or(u64::MAX),
+                        );
+                        match sent {
+                            Ok(Ok(())) => {
+                                // Only clear the row if it still
+                                // carries the state just sent: a
+                                // toggle during the dial flips it,
+                                // and the flipped row must stay
+                                // queued for its own delivery.
+                                let _ = state.store.remove_pending_reaction_if_matches(
+                                    &message_id.to_string(),
+                                    &peer_id,
+                                    &emoji,
+                                    added,
+                                );
+                                record_reaction_hop(
+                                    &state,
+                                    message_id,
+                                    &peer_id,
+                                    aether_messaging::route_hops::HopOutcome::Sent,
+                                    latency,
+                                );
+                            }
+                            Ok(Err(e)) => {
+                                warn!(
+                                    "reaction to {message_id} could not be sent to {peer_id}: {e}"
+                                );
+                                let _first_failure = note_reaction_send_failed(
+                                    &state,
+                                    conversation_id,
+                                    message_id,
+                                    &peer_id,
+                                    &emoji,
+                                    added,
+                                    &e.to_string(),
+                                );
+                                record_reaction_hop(
+                                    &state,
+                                    message_id,
+                                    &peer_id,
+                                    aether_messaging::route_hops::HopOutcome::Failed,
+                                    latency,
+                                );
+                            }
+                            Err(_elapsed) => {
+                                warn!("reaction to {message_id} timed out sending to {peer_id}");
+                                let _first_failure = note_reaction_send_failed(
+                                    &state,
+                                    conversation_id,
+                                    message_id,
+                                    &peer_id,
+                                    &emoji,
+                                    added,
+                                    "reaction send timed out",
+                                );
+                                record_reaction_hop(
+                                    &state,
+                                    message_id,
+                                    &peer_id,
+                                    aether_messaging::route_hops::HopOutcome::Failed,
+                                    latency,
+                                );
+                            }
                         }
                     }
                 }
@@ -14998,7 +15462,7 @@ async fn node_task(
         // Expired timed mutes / bounded profile activations
         // clear themselves (and the stored muted bools).
         notification_profiles_app::sweep_expired(&state);
-        // Relay/custody housekeeping (throttled inside):
+        // Live relay housekeeping (throttled inside):
         // capability publish, presence refresh, expiry.
         relay_forward_app::tick(&state, &node).await;
         // DHT status can change after a lookup (starting ->
@@ -15229,7 +15693,7 @@ async fn node_task(
                     let outcome = handle_incoming_frame(&state, &node, frame, &weak).await;
                     if !matches!(outcome, FrameOutcome::Ignored) {
                         // A frame from a peer means the peer is
-                        // reachable: flush the offline queue to
+                        // reachable now: flush the online retry queue to
                         // it (throttled to once per 5 s).
                         let _ = flush_if_due(&state, &node, 5_000).await;
                         // Repaint only what the handler said
@@ -16120,11 +16584,13 @@ fn record_reaction_hop(
     );
 }
 
-/// Record a pending reaction delivery (see
+/// Record one recipient's pending reaction delivery (see
 /// [`PendingReactionRecord`]): the reaction was applied locally
-/// and must still reach the peer. Upsert: toggling the same
-/// reaction again supersedes the row (the `added` flag flips)
-/// instead of queueing a second delivery.
+/// and must still reach this peer. Upsert per (message, peer,
+/// emoji): toggling the same reaction again supersedes this
+/// member's row (the `added` flag flips) instead of queueing a
+/// second delivery to them, and never touches another member's
+/// row.
 fn enqueue_pending_reaction(
     state: &AppState,
     conversation_id: Uuid,
@@ -16150,11 +16616,32 @@ fn enqueue_pending_reaction(
 }
 
 /// Schedule the next retry of a failed pending reaction.
-/// Retries indefinitely; only the backoff interval is capped
-/// (see [`delivery_backoff_millis`]). Returns `true` when this
+/// Online window only: past `ONLINE_RETRY_WINDOW_MILLIS` the
+/// row is dropped (no offline delivery). Returns `true` when this
 /// was the first failure (the caller refreshes the message
 /// list, so the "not delivered" marker appears).
 fn schedule_reaction_retry(state: &AppState, pending: &PendingReactionRecord, error: &str) -> bool {
+    // A toggle that landed while this send was in flight flipped
+    // the row to the newer state, due immediately. Rescheduling
+    // the stale copy would overwrite that state and bury it
+    // under this failure's backoff, so leave the flipped row
+    // exactly as the toggle queued it.
+    if let Ok(Some(current)) =
+        state
+            .store
+            .get_pending_reaction(&pending.message_id, &pending.peer_id, &pending.emoji)
+        && current.added != pending.added
+    {
+        return false;
+    }
+    if now_millis().saturating_sub(pending.created_millis) > ONLINE_RETRY_WINDOW_MILLIS {
+        let _ = state.store.remove_pending_reaction(
+            &pending.message_id,
+            &pending.peer_id,
+            &pending.emoji,
+        );
+        return pending.attempts == 0;
+    }
     let mut next = pending.clone();
     next.last_error = Some(error.to_string());
     let first_failure = next.attempts == 0;
@@ -16184,31 +16671,38 @@ fn note_reaction_send_failed(
     added: bool,
     error: &str,
 ) -> bool {
-    let pending = state
+    let existing = state
         .store
-        .get_pending_reaction(&message_id.to_string(), emoji)
+        .get_pending_reaction(&message_id.to_string(), peer_id, emoji)
         .ok()
-        .flatten()
-        .unwrap_or(PendingReactionRecord {
-            message_id: message_id.to_string(),
-            conversation_id: conversation_id.to_string(),
-            peer_id: peer_id.to_string(),
-            emoji: emoji.to_string(),
-            added,
-            attempts: 0,
-            next_retry_millis: 0,
-            created_millis: now_millis(),
-            last_error: None,
-        });
+        .flatten();
+    // The row already carries a newer toggle's state: this
+    // failure belongs to the superseded frame, and the newer
+    // row is due on its own schedule.
+    if existing
+        .as_ref()
+        .is_some_and(|record| record.added != added)
+    {
+        return false;
+    }
+    let pending = existing.unwrap_or(PendingReactionRecord {
+        message_id: message_id.to_string(),
+        conversation_id: conversation_id.to_string(),
+        peer_id: peer_id.to_string(),
+        emoji: emoji.to_string(),
+        added,
+        attempts: 0,
+        next_retry_millis: 0,
+        created_millis: now_millis(),
+        last_error: None,
+    });
     schedule_reaction_retry(state, &pending, error)
 }
 
-/// Retry due pending reaction deliveries. A row is due when its
-/// `next_retry_millis` has passed; retries never expire. A peer
-/// with no dialable address yet does not burn an attempt — the
-/// row waits for the next tick. Legacy rows parked at
-/// `next_retry_millis == u64::MAX` by the old give-up budget are
-/// due immediately, so they revive instead of staying dead.
+/// Retry due pending reaction deliveries inside the short
+/// online window only. Rows older than the window expire and
+/// are dropped — online-only P2P, no delivery when a peer
+/// returns later. Legacy rows parked at `u64::MAX` expire too.
 /// Returns `true` when at least one reaction was delivered or
 /// first failed (the caller refreshes the message list).
 async fn flush_pending_reactions(state: &Arc<AppState>, node: &Node) -> bool {
@@ -16218,22 +16712,54 @@ async fn flush_pending_reactions(state: &Arc<AppState>, node: &Node) -> bool {
     let now = now_millis();
     let mut changed = false;
     for record in pending {
-        if record.next_retry_millis > now && record.next_retry_millis != u64::MAX {
+        if now.saturating_sub(record.created_millis) > ONLINE_RETRY_WINDOW_MILLIS {
+            let _ = state.store.remove_pending_reaction(
+                &record.message_id,
+                &record.peer_id,
+                &record.emoji,
+            );
+            changed = true;
             continue;
         }
-        let Some(addr) = state.peer_addr(&record.peer_id) else {
+        if record.next_retry_millis > now {
             continue;
-        };
+        }
         let Ok(conversation_id) = Uuid::parse_str(&record.conversation_id) else {
-            let _ = state
-                .store
-                .remove_pending_reaction(&record.message_id, &record.emoji);
+            let _ = state.store.remove_pending_reaction(
+                &record.message_id,
+                &record.peer_id,
+                &record.emoji,
+            );
             continue;
         };
         let Ok(message_id) = Uuid::parse_str(&record.message_id) else {
-            let _ = state
-                .store
-                .remove_pending_reaction(&record.message_id, &record.emoji);
+            let _ = state.store.remove_pending_reaction(
+                &record.message_id,
+                &record.peer_id,
+                &record.emoji,
+            );
+            continue;
+        };
+        // A member who left the group/channel since the toggle
+        // no longer receives its reactions; their row can never
+        // legitimately land, so drop it instead of retrying
+        // forever. (A group the session no longer knows counts
+        // the same.)
+        if is_group_conversation(state, conversation_id)
+            && !state
+                .session
+                .group_members(conversation_id)
+                .is_ok_and(|members| members.contains(&record.peer_id))
+        {
+            let _ = state.store.remove_pending_reaction(
+                &record.message_id,
+                &record.peer_id,
+                &record.emoji,
+            );
+            changed = true;
+            continue;
+        }
+        let Some(addr) = state.peer_addr(&record.peer_id) else {
             continue;
         };
         let reaction_started = std::time::Instant::now();
@@ -16254,9 +16780,15 @@ async fn flush_pending_reactions(state: &Arc<AppState>, node: &Node) -> bool {
                     "pending reaction {} to {message_id} delivered on retry",
                     record.emoji
                 );
-                let _ = state
-                    .store
-                    .remove_pending_reaction(&record.message_id, &record.emoji);
+                // Conditional: a toggle during this dial flipped
+                // the row, and the flipped state still owes this
+                // member its own delivery.
+                let _ = state.store.remove_pending_reaction_if_matches(
+                    &record.message_id,
+                    &record.peer_id,
+                    &record.emoji,
+                    record.added,
+                );
                 record_reaction_hop(
                     state,
                     message_id,
@@ -16311,16 +16843,22 @@ fn enqueue_pending_group_delivery(
     }
 }
 
-/// Schedule the next retry of a failed pending group delivery.
-/// Retries indefinitely (a member offline for weeks still gets
-/// their copy); only the backoff interval is capped. Always
-/// returns `false` — nothing failed permanently; the bool is
-/// kept for the caller's refresh bookkeeping.
+/// Schedule the next retry of a failed pending group delivery,
+/// inside the online window only; past it the row expires.
+/// Always returns `false` for caller refresh bookkeeping.
 fn schedule_group_delivery_retry(
     state: &AppState,
     pending: &PendingGroupDeliveryRecord,
     error: &str,
 ) -> bool {
+    if now_millis().saturating_sub(pending.created_millis) > ONLINE_RETRY_WINDOW_MILLIS {
+        let _ = state.store.remove_pending_group_delivery(
+            &pending.group_id,
+            &pending.message_id,
+            &pending.member_id,
+        );
+        return false;
+    }
     let mut next = pending.clone();
     next.last_error = Some(error.to_string());
     let delay = delivery_backoff_millis(next.attempts);
@@ -16335,7 +16873,7 @@ fn schedule_group_delivery_retry(
     false
 }
 
-/// Retry due pending per-member group deliveries, indefinitely.
+/// Retry due pending per-member group deliveries, online window only.
 /// A delivery is dropped (not retried) only when it can never
 /// legitimately land: the group is gone or the member left.
 /// While the member is still waiting for the group key
@@ -16350,6 +16888,15 @@ async fn flush_pending_group_deliveries(state: &Arc<AppState>, node: &Node) -> b
     let now = now_millis();
     let mut changed = false;
     for record in pending {
+        if now.saturating_sub(record.created_millis) > ONLINE_RETRY_WINDOW_MILLIS {
+            let _ = state.store.remove_pending_group_delivery(
+                &record.group_id,
+                &record.message_id,
+                &record.member_id,
+            );
+            changed = true;
+            continue;
+        }
         if record.next_retry_millis > now {
             continue;
         }
@@ -16412,7 +16959,7 @@ async fn flush_pending_group_deliveries(state: &Arc<AppState>, node: &Node) -> b
         let retry_started = std::time::Instant::now();
         let retry_result = node.send_to(addr, &bytes).await;
         // Hop record: this member's retry, as it ended. A
-        // failed copy is rescheduled (never expires), so it
+        // failed copy is rescheduled inside the online window, so it
         // reads Failed, not Expired.
         let retry_outcome = match &retry_result {
             Ok(()) => aether_messaging::route_hops::HopOutcome::Sent,
@@ -16450,8 +16997,47 @@ async fn flush_pending_group_deliveries(state: &Arc<AppState>, node: &Node) -> b
     changed
 }
 
+/// Every recipient a reaction in this conversation must reach:
+/// the 1:1 peer, or every other member of the group/channel —
+/// all of them, with no size limit; each gets an independent
+/// pending-delivery row. The local peer and blocked peers are
+/// excluded, duplicates collapse, member order is preserved.
+/// A group the session no longer holds (e.g. restored from a
+/// backup) falls back to the stored conversation record's
+/// member list, so its reactions still fan out. Saved Messages
+/// and unknown conversations have no recipients.
+fn reaction_recipients(state: &AppState, conversation_id: Uuid) -> Vec<String> {
+    let candidates = if is_group_conversation(state, conversation_id) {
+        state
+            .session
+            .group_members(conversation_id)
+            .ok()
+            .or_else(|| conversation_record(state, conversation_id).map(|record| record.members))
+            .unwrap_or_default()
+    } else {
+        state
+            .session
+            .peer_of_conversation(conversation_id)
+            .map(|peer_id| vec![peer_id])
+            .unwrap_or_default()
+    };
+    let mut recipients: Vec<String> = Vec::new();
+    for peer_id in candidates {
+        if peer_id == state.local_peer_id
+            || is_blocked(state, &peer_id)
+            || recipients.contains(&peer_id)
+        {
+            continue;
+        }
+        recipients.push(peer_id);
+    }
+    recipients
+}
+
 /// Toggle a reaction on a message: remove it when this peer
-/// already reacted with that emoji, otherwise add it.
+/// already reacted with that emoji, otherwise add it. The new
+/// state fans out to every recipient of the conversation (the
+/// 1:1 peer, or every other group/channel member).
 ///
 /// # Errors
 ///
@@ -16466,52 +17052,54 @@ pub fn toggle_reaction(state: &AppState, message_id: Uuid, emoji: &str) -> anyho
     } else {
         state.session.remove_reaction(message_id, emoji)?;
     }
-    // Carry the reaction to the peer when the conversation has one
-    // (1:1). The delivery is queued in the store first, so a send
-    // that fails — no address, node task busy, dial down — is
-    // retried with backoff by the node task instead of staying
-    // local-only with only a log line. The immediate send below
-    // clears the row on success; on failure the row is
+    // Carry the reaction to every recipient. Each member's
+    // delivery is queued in the store first (one row per
+    // member), so a send that fails for a member — no address,
+    // node task busy, dial down — is retried with backoff by
+    // the node task instead of staying local-only with only a
+    // log line, and one member's failure never blocks or
+    // overwrites another's. The immediate sends below clear
+    // each row on success; on failure that member's row is
     // rescheduled (see `note_reaction_send_failed`).
-    if let Ok(Some(record)) = state.store.get_message(&message_id.to_string()) {
-        if let Ok(conversation_id) = Uuid::parse_str(&record.conversation_id) {
-            if let Ok(peer_id) = state.session.peer_of_conversation(conversation_id) {
-                enqueue_pending_reaction(
-                    state,
+    if let Ok(Some(record)) = state.store.get_message(&message_id.to_string())
+        && let Ok(conversation_id) = Uuid::parse_str(&record.conversation_id)
+    {
+        let recipients = reaction_recipients(state, conversation_id);
+        let mut addrs = Vec::new();
+        for peer_id in &recipients {
+            enqueue_pending_reaction(state, conversation_id, message_id, peer_id, emoji, added);
+            // Hop record: this member's copy is in the real
+            // pending-delivery queue from here, whether the
+            // immediate send below lands or not.
+            record_reaction_hop(
+                state,
+                message_id,
+                peer_id,
+                aether_messaging::route_hops::HopOutcome::Queued,
+                None,
+            );
+            if let Some(addr) = state.peer_addr(peer_id) {
+                addrs.push(addr);
+            }
+        }
+        // One queued request for the whole fan-out, however
+        // large the group: the node task dials each member in
+        // turn and settles each member's row independently.
+        if !addrs.is_empty()
+            && state
+                .node_tx
+                .try_send(NodeRequest::SendReaction {
+                    addrs,
                     conversation_id,
                     message_id,
-                    &peer_id,
-                    emoji,
+                    emoji: emoji.to_string(),
                     added,
-                );
-                // Hop record: the reaction is in the real
-                // pending-delivery queue from here, whether
-                // the immediate send below lands or not.
-                record_reaction_hop(
-                    state,
-                    message_id,
-                    &peer_id,
-                    aether_messaging::route_hops::HopOutcome::Queued,
-                    None,
-                );
-                if let Some(addr) = state.peer_addr(&peer_id) {
-                    if state
-                        .node_tx
-                        .try_send(NodeRequest::SendReaction {
-                            addr,
-                            conversation_id,
-                            message_id,
-                            emoji: emoji.to_string(),
-                            added,
-                        })
-                        .is_err()
-                    {
-                        warn!(
-                            "reaction to {message_id} could not be queued for sending; the retry queue will deliver it"
-                        );
-                    }
-                }
-            }
+                })
+                .is_err()
+        {
+            warn!(
+                "reaction to {message_id} could not be queued for sending; the retry queue will deliver it"
+            );
         }
     }
     Ok(())
@@ -17240,7 +17828,10 @@ fn wire_telegram_features(app: &AppWindow, state: &Arc<AppState>) {
     wire_telegram_pins(app, state);
     message_journey_app::wire(app, state);
     route_explain_app::wire(app, state);
+    whiteboard_app::wire(app, state);
+    translate_app::wire(app, state);
     retry_chip_app::wire(app, state);
+    voice_chapters_app::wire(app, state);
     wire_telegram_schedule(app, state);
     wire_telegram_folders(app, state);
     wire_telegram_search(app, state);
@@ -18086,6 +18677,7 @@ fn wire_location_gps_fix(app: &AppWindow, state: &Arc<AppState>) {
 fn wire_telegram_location(app: &AppWindow, state: &Arc<AppState>) {
     // -- live location ----------------------------------------------------
     wire_location_gps_fix(app, state);
+    location_trail_app::wire(app, state);
 
     let weak = app.as_weak();
     let state_clone = state.clone();
@@ -18117,23 +18709,34 @@ fn wire_telegram_location(app: &AppWindow, state: &Arc<AppState>) {
             .ok()
             .and_then(|guard| *guard)
             .filter(|fix| fix.matches(lat, lon));
+        // Sender-side precision: snapping happens here, before
+        // encryption, so a neighbourhood/city share's precise
+        // coordinate never leaves this device. An unknown
+        // picker code refuses instead of silently going exact.
+        let Some(precision) = aether_messaging::location_trail::SharePrecision::from_code(
+            app.get_location_precision(),
+        ) else {
+            show_error(&weak, "invalid location precision");
+            return;
+        };
+        let is_gps_share = pending_fix.is_some();
         let share = match pending_fix {
             Some(fix) => LiveLocationShare::start_share_from_fix(
                 conversation_id,
                 state_clone.local_peer_id.clone(),
-                fix,
+                precision.apply(fix),
                 u64::try_from(duration_secs).unwrap_or(0),
                 now_millis(),
             ),
-            None => LiveLocationShare::start_share(
-                conversation_id,
-                state_clone.local_peer_id.clone(),
-                lat,
-                lon,
-                aether_messaging::MAX_LOCATION_ACCURACY_METERS,
-                u64::try_from(duration_secs).unwrap_or(0),
-                now_millis(),
-            ),
+            None => aether_messaging::location::LocationFix::manual(lat, lon).and_then(|fix| {
+                LiveLocationShare::start_share_from_fix(
+                    conversation_id,
+                    state_clone.local_peer_id.clone(),
+                    precision.apply(fix),
+                    u64::try_from(duration_secs).unwrap_or(0),
+                    now_millis(),
+                )
+            }),
         };
         let share = match share {
             Ok(share) => share,
@@ -18161,8 +18764,22 @@ fn wire_telegram_location(app: &AppWindow, state: &Arc<AppState>) {
             },
         );
         fan_out_envelope(&state_clone, conversation_id, &envelope);
+        let share_id = share.share_id;
         if let Ok(mut tracker) = state_clone.location_tracker.lock() {
-            tracker.start(share);
+            tracker.set_precision(share_id, precision);
+            tracker.observe(share, now_millis());
+        }
+        // A GPS share keeps updating (30 s re-fix, same
+        // precision) until stopped or expired, so the peer's
+        // trail is real. A manual share is one honest point:
+        // there is no sensor to update it from.
+        if is_gps_share {
+            location_trail_app::spawn_share_updates(
+                weak.clone(),
+                state_clone.clone(),
+                share_id,
+                conversation_id,
+            );
         }
         clear_error(&weak);
         refresh_messages(&app, &state_clone);
@@ -19080,11 +19697,46 @@ fn record_voice_note(
             return;
         }
     };
-    let mut packets: Vec<Vec<u8>> = Vec::new();
-    // One peak byte per 20 ms frame; five frames collapse into
-    // one 100 ms waveform bucket at the end (see
-    // `write_voice_waveform_sidecar`).
-    let mut frame_peaks: Vec<u8> = Vec::new();
+    // Packets spool straight to disk as they encode: a voice
+    // note of any length holds one packet in RAM, never the
+    // whole recording (Jami-style unlimited duration).
+    let channels_out: u8 = if channels_in == 1 { 1 } else { 2 };
+    let name = format!("voice-note-{}.opus", Uuid::now_v7());
+    let dir = state.data_dir.join("voice-notes");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join(&name);
+    let mut spool = match std::fs::File::create(&path) {
+        Ok(file) => {
+            use std::io::Write as _;
+            let mut writer = std::io::BufWriter::new(file);
+            if writer.write_all(VOICE_MAGIC).is_err() || writer.write_all(&[channels_out]).is_err()
+            {
+                finish_recording_ui(
+                    state,
+                    weak,
+                    conversation_id,
+                    "could not write voice note to disk",
+                );
+                return;
+            }
+            writer
+        }
+        Err(e) => {
+            finish_recording_ui(
+                state,
+                weak,
+                conversation_id,
+                &format!("could not write voice note to disk: {e}"),
+            );
+            return;
+        }
+    };
+    let mut packet_count: u64 = 0;
+    // Waveform: one peak byte per 100 ms bucket, folded
+    // incrementally (five 20 ms frames per bucket).
+    let mut waveform: Vec<u8> = Vec::new();
+    let mut bucket_peak: u8 = 0;
+    let mut bucket_frames: u8 = 0;
     let mut last_action_millis = now_millis();
     while !stop.load(Ordering::SeqCst) {
         // Keep "recording voice…" alive past the peer's 6 s
@@ -19102,7 +19754,14 @@ fn record_voice_note(
                     .map(|sample| sample.unsigned_abs())
                     .max()
                     .unwrap_or(0);
-                frame_peaks.push(u8::try_from(u32::from(peak) * 255 / 32_768).unwrap_or(u8::MAX));
+                bucket_peak = bucket_peak
+                    .max(u8::try_from(u32::from(peak) * 255 / 32_768).unwrap_or(u8::MAX));
+                bucket_frames += 1;
+                if bucket_frames == 5 {
+                    waveform.push(bucket_peak);
+                    bucket_peak = 0;
+                    bucket_frames = 0;
+                }
                 // Opus wants exactly 20 ms per channel (960 samples
                 // at 48 kHz); a resampled frame can be a sample or
                 // two short, so pad with silence rather than
@@ -19112,7 +19771,17 @@ fn record_voice_note(
                 padded.resize(want, 0);
                 padded.truncate(want);
                 match opus.encode_pcm(&padded) {
-                    Ok(packet) => packets.push(packet),
+                    Ok(packet) => {
+                        use std::io::Write as _;
+                        let len = u32::try_from(packet.len()).unwrap_or(u32::MAX);
+                        if spool.write_all(&len.to_le_bytes()).is_err()
+                            || spool.write_all(&packet).is_err()
+                        {
+                            warn!("voice spool write failed");
+                            break;
+                        }
+                        packet_count += 1;
+                    }
                     Err(e) => {
                         warn!("voice encode failed: {e}");
                         break;
@@ -19127,12 +19796,16 @@ fn record_voice_note(
             }
         }
     }
-    let waveform: Vec<u8> = frame_peaks
-        .chunks(5)
-        .map(|frames| *frames.iter().max().unwrap_or(&0))
-        .collect();
-    let channels_out: u8 = if channels_in == 1 { 1 } else { 2 };
-    if packets.is_empty() {
+    if bucket_frames > 0 {
+        waveform.push(bucket_peak);
+    }
+    {
+        use std::io::Write as _;
+        let _ = spool.flush();
+    }
+    drop(spool);
+    if packet_count == 0 {
+        let _ = std::fs::remove_file(&path);
         finish_recording_ui(
             state,
             weak,
@@ -19141,34 +19814,24 @@ fn record_voice_note(
         );
         return;
     }
-    let bytes = encode_voice_frames(&packets, channels_out);
-    let name = format!("voice-note-{}.opus", Uuid::now_v7());
-    let dir = state.data_dir.join("voice-notes");
-    let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join(&name);
-    let stored_path = if std::fs::write(&path, &bytes).is_ok() {
-        Some(path.to_string_lossy().into_owned())
-    } else {
-        None
-    };
     // The note goes to the chat recording started in, even if
-    // the user switched chats mid-recording.
-    let send_result = send_media_bytes_to(
+    // the user switched chats mid-recording. It streams from
+    // the spool file chunk-by-chunk.
+    let send_result = send_media_source_to(
         state,
         conversation_id,
         &name,
-        &bytes,
+        MediaSource::Path(path.clone()),
         "voice",
-        stored_path,
         false,
     );
     send_composer_action_to(state, conversation_id, TypingAction::RecordingVoice, false);
     match send_result {
         Ok(()) => {
-            // Waveform sidecar: the message row was just stored,
-            // so find its media id and persist the peaks under it
-            // for `voice_waveform_for` to render.
-            write_voice_waveform_sidecar(state, conversation_id, &name, &waveform);
+            // Waveform chapters: the message row was just
+            // stored, so find its media id and persist the
+            // measured peaks (encrypted) under it.
+            voice_chapters_app::store_recorded(state, conversation_id, &name, &waveform);
             if let Ok(mut guard) = state.voice_recording.lock() {
                 *guard = None;
             }
@@ -19450,19 +20113,49 @@ fn finish_video_note_recording_ui(
 /// from their PCM. Anything else is reported honestly — the file
 /// is still saved on disk and can be opened externally.
 pub fn toggle_voice_playback(weak: &Weak<AppWindow>, state: &Arc<AppState>, message_id: &str) {
+    start_voice_playback(weak, state, message_id, 0, true);
+}
+
+/// Play a voice note from a chapter start (waveform-chapter
+/// tap): replaces any live playback of the same or another
+/// note instead of toggling it off.
+pub(crate) fn play_voice_from(
+    weak: &Weak<AppWindow>,
+    state: &Arc<AppState>,
+    message_id: &str,
+    start_millis: u64,
+) {
+    start_voice_playback(weak, state, message_id, start_millis, false);
+}
+
+fn start_voice_playback(
+    weak: &Weak<AppWindow>,
+    state: &Arc<AppState>,
+    message_id: &str,
+    start_millis: u64,
+    toggle_if_same: bool,
+) {
     let already_playing = state
         .voice_playing
         .lock()
         .ok()
         .and_then(|guard| guard.as_ref().map(|playing| playing.message_id.clone()))
         == Some(message_id.to_string());
-    if already_playing {
+    if already_playing && toggle_if_same {
         if let Ok(guard) = state.voice_playing.lock() {
             if let Some(playing) = guard.as_ref() {
                 playing.stop.store(true, Ordering::SeqCst);
             }
         }
         return;
+    }
+    // Replacing a live playback (chapter seek, or another
+    // note): stop the old thread; its generation check keeps
+    // it from clearing the new playback's state.
+    if let Ok(guard) = state.voice_playing.lock() {
+        if let Some(playing) = guard.as_ref() {
+            playing.stop.store(true, Ordering::SeqCst);
+        }
     }
     let Ok(Some(message)) = state.store.get_message(message_id) else {
         show_error(weak, "voice note not found");
@@ -19480,18 +20173,19 @@ pub fn toggle_voice_playback(weak: &Weak<AppWindow>, state: &Arc<AppState>, mess
         show_error(weak, "voice note audio is not saved on this device yet");
         return;
     };
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            show_error(weak, &format!("could not read voice note audio: {e}"));
-            return;
-        }
-    };
+    // Streamed from disk on the playback thread: a voice note
+    // of any length holds one packet in RAM.
+    if let Err(e) = std::fs::File::open(&path) {
+        show_error(weak, &format!("could not read voice note audio: {e}"));
+        return;
+    }
     let stop = Arc::new(AtomicBool::new(false));
+    let generation = VOICE_PLAYBACK_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     if let Ok(mut guard) = state.voice_playing.lock() {
         *guard = Some(VoicePlayback {
             stop: Arc::clone(&stop),
             message_id: message_id.to_string(),
+            generation,
         });
     }
     if let Some(app) = weak.upgrade() {
@@ -19501,46 +20195,87 @@ pub fn toggle_voice_playback(weak: &Weak<AppWindow>, state: &Arc<AppState>, mess
     let weak_clone = weak.clone();
     let message_id = message_id.to_string();
     std::thread::spawn(move || {
-        play_voice_bytes(&state_clone, &weak_clone, &message_id, &bytes, stop);
+        play_voice_path(
+            &state_clone,
+            &weak_clone,
+            &message_id,
+            &path,
+            stop,
+            start_millis,
+            generation,
+        );
     });
 }
 
-/// Playback thread: decode the bytes and queue PCM in real time.
-//
+/// Playback thread: stream packets/samples from disk and
+/// queue PCM in real time. One Opus packet (or one WAV block)
+/// in RAM at a time, however long the note is.
 // The stop flag is moved into the spawned thread, so passing the
 // `Arc` by value is the point, not a needless copy.
 #[allow(clippy::needless_pass_by_value)]
-fn play_voice_bytes(
+fn play_voice_path(
     state: &Arc<AppState>,
     weak: &Weak<AppWindow>,
     message_id: &str,
-    bytes: &[u8],
+    path: &str,
     stop: Arc<AtomicBool>,
+    start_millis: u64,
+    generation: u64,
 ) {
     let result = (|| -> anyhow::Result<()> {
+        use std::io::Read as _;
         let mut reported_played = false;
         let device = AudioDevice::new()?;
         if !device.has_output() {
             anyhow::bail!("no audio output device for playback");
         }
-        if bytes.starts_with(VOICE_MAGIC) {
-            let (channels, packets) = decode_voice_frames(bytes)?;
+        let mut file = std::io::BufReader::new(std::fs::File::open(path)?);
+        let mut magic = [0u8; 8];
+        file.read_exact(&mut magic)?;
+        if &magic == VOICE_MAGIC {
+            let mut channel_byte = [0u8; 1];
+            file.read_exact(&mut channel_byte)?;
+            let channels = channel_byte[0];
+            if channels != 1 && channels != 2 {
+                anyhow::bail!("voice-note channel count must be 1 or 2, got {channels}");
+            }
             let mut opus = OpusAudio::with_channels(if channels == 1 {
                 opus::Channels::Mono
             } else {
                 opus::Channels::Stereo
             })?;
-            for packet in &packets {
+            let mut index: u64 = 0;
+            loop {
                 if stop.load(Ordering::SeqCst) {
                     return Ok(());
                 }
-                let pcm = opus.decode_frame(packet)?;
+                let mut len_bytes = [0u8; 4];
+                match file.read_exact(&mut len_bytes) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                    Err(e) => return Err(e.into()),
+                }
+                let len = u32::from_le_bytes(len_bytes) as usize;
+                // One packet is a 20 ms Opus frame (a few KiB at
+                // most); a huge declared length is corruption,
+                // not a reason to allocate it.
+                if len > 1024 * 1024 {
+                    anyhow::bail!("voice-note frame is truncated");
+                }
+                let mut packet = vec![0u8; len];
+                file.read_exact(&mut packet)
+                    .map_err(|_| anyhow::anyhow!("voice-note frame is truncated"))?;
+                // Decode every packet even when seeking past
+                // it: Opus is predictive.
+                let pcm = opus.decode_frame(&packet)?;
+                index += 1;
+                if index * 20 <= start_millis {
+                    continue;
+                }
                 let per_channel = pcm.len() / usize::from(channels);
                 device.play_pcm(&pcm)?;
                 if !reported_played {
                     reported_played = true;
-                    // First packet actually played: honest
-                    // played receipt (dedupe inside).
                     read_receipts_app::send_media_seen(state, message_id, SeenStatus::Played);
                 }
                 std::thread::sleep(Duration::from_millis(
@@ -19548,15 +20283,74 @@ fn play_voice_bytes(
                 ));
             }
             Ok(())
-        } else if bytes.starts_with(b"RIFF") {
-            let (samples, rate, channels) = parse_wav_pcm16(bytes)?;
-            let samples48 = resample_pcm_i16(&samples, rate, 48_000, channels);
-            let frame = 960 * usize::from(channels);
-            for chunk in samples48.chunks(frame.max(1)) {
+        } else if &magic[..4] == b"RIFF" {
+            // Streaming WAV: walk chunks to fmt/data, then play
+            // the data chunk in 20 ms blocks.
+            use std::io::{Seek, SeekFrom};
+            let mut wave = [0u8; 4];
+            file.read_exact(&mut wave)?;
+            if &wave != b"WAVE" {
+                anyhow::bail!("not a WAV file");
+            }
+            let (mut channels, mut sample_rate, mut bits, mut format) = (0u16, 0u32, 0u16, 0u16);
+            let mut data_len: Option<u64> = None;
+            while data_len.is_none() {
+                let mut header = [0u8; 8];
+                file.read_exact(&mut header)?;
+                let size = u64::from(u32::from_le_bytes([
+                    header[4], header[5], header[6], header[7],
+                ]));
+                match &header[..4] {
+                    b"fmt " => {
+                        let mut fmt = vec![0u8; usize::try_from(size.min(64)).unwrap_or(64)];
+                        file.read_exact(&mut fmt)?;
+                        if fmt.len() < 16 {
+                            anyhow::bail!("WAV fmt chunk is too short");
+                        }
+                        format = u16::from_le_bytes([fmt[0], fmt[1]]);
+                        channels = u16::from_le_bytes([fmt[2], fmt[3]]);
+                        sample_rate = u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]);
+                        bits = u16::from_le_bytes([fmt[14], fmt[15]]);
+                        let rest = size.saturating_sub(fmt.len() as u64) + (size & 1);
+                        file.seek(SeekFrom::Current(i64::try_from(rest).unwrap_or(0)))?;
+                    }
+                    b"data" => data_len = Some(size),
+                    _ => {
+                        file.seek(SeekFrom::Current(
+                            i64::try_from(size + (size & 1)).unwrap_or(0),
+                        ))?;
+                    }
+                }
+            }
+            if format != 1 || bits != 16 || channels == 0 || sample_rate == 0 {
+                anyhow::bail!("only uncompressed 16-bit PCM WAV files can be played");
+            }
+            let mut remaining = data_len.unwrap_or(0);
+            let mut index: u64 = 0;
+            // 20 ms of source audio per block.
+            let block_samples = usize::try_from(u64::from(sample_rate) / 50)
+                .unwrap_or(960)
+                .max(1)
+                * usize::from(channels);
+            while remaining >= 2 {
                 if stop.load(Ordering::SeqCst) {
                     return Ok(());
                 }
-                device.play_pcm(chunk)?;
+                let want =
+                    (block_samples * 2).min(usize::try_from(remaining).unwrap_or(usize::MAX));
+                let mut raw = vec![0u8; want - (want % 2)];
+                file.read_exact(&mut raw)?;
+                remaining -= raw.len() as u64;
+                let samples: Vec<i16> = raw
+                    .chunks_exact(2)
+                    .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+                    .collect();
+                let samples48 = resample_pcm_i16(&samples, sample_rate, 48_000, channels);
+                index += 1;
+                if index * 20 <= start_millis {
+                    continue;
+                }
+                device.play_pcm(&samples48)?;
                 if !reported_played {
                     reported_played = true;
                     read_receipts_app::send_media_seen(state, message_id, SeenStatus::Played);
@@ -19570,12 +20364,29 @@ fn play_voice_bytes(
             )
         }
     })();
-    if let Ok(mut guard) = state.voice_playing.lock() {
-        *guard = None;
+    // Only the current generation clears state / repaints /
+    // reports: a thread replaced by a chapter seek exits
+    // silently instead of stopping its successor's UI.
+    let is_current = state
+        .voice_playing
+        .lock()
+        .map(|mut guard| {
+            if guard
+                .as_ref()
+                .is_some_and(|playing| playing.generation == generation)
+            {
+                *guard = None;
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false);
+    if !is_current {
+        return;
     }
     let weak = weak.clone();
     let state_clone = state.clone();
-    let message_id = message_id.to_string();
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(app) = weak.upgrade() {
             refresh_messages(&app, &state_clone);
@@ -19583,7 +20394,6 @@ fn play_voice_bytes(
         if let Err(e) = result {
             show_error(&weak, &e.to_string());
         }
-        let _ = message_id;
     });
 }
 
@@ -21710,6 +22520,7 @@ fn wire_theme_settings(app: &AppWindow, state: &Arc<AppState>) {
     media_viewer_app::wire(app, state);
     view_once_app::wire(app, state);
     ephemeral_room_app::wire(app, state);
+    sos_app::wire(app, state);
 
     // Shared-media gallery: Signal "All media" per chat
     // (see media_gallery_app).
@@ -21966,7 +22777,7 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
             .map_or(ExtraSettings::default(), |guard| guard.clone());
         match which.as_str() {
             "volunteer" => extra.peer_relay_volunteer = enabled,
-            "carry" => extra.custody_carry = enabled,
+            "carry" => extra.custody_carry = false, // legacy offline carry removed
             "use" => extra.use_peer_help = enabled,
             _ => return,
         }
@@ -22021,6 +22832,169 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
         if let Some(app) = weak.upgrade() {
             app.set_equivocation_warning(SharedString::from(""));
         }
+    });
+
+    // Copy the latched equivocation proof: human summary +
+    // verifiable JSON bundle to the clipboard. The banner
+    // note already warned that this reveals both rosters'
+    // peer ids; copying is the user's explicit action.
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_copy_equivocation_proof(move || {
+        let Some(app) = weak.upgrade() else {
+            return;
+        };
+        let share =
+            state_clone.group_call.lock().ok().and_then(|manager| {
+                manager.equivocation_share_text(is_bn(&state_clone), now_millis())
+            });
+        let (en, bn) = match share {
+            Some(Ok(text)) if copy_text_to_clipboard(&text) => (
+                "Equivocation proof copied — anyone can verify the signed lists inside it.",
+                "প্রমাণ কপি হয়েছে — ভেতরের সই-করা তালিকা যে কেউ যাচাই করতে পারবে।",
+            ),
+            Some(Ok(_)) => (
+                "Copy didn't work — the proof was not copied.",
+                "কপি হয়নি — প্রমাণ কপি করা যায়নি।",
+            ),
+            Some(Err(_)) => ("The proof could not be exported.", "প্রমাণ রপ্তানি করা যায়নি।"),
+            None => (
+                "No equivocation proof to copy.",
+                "কপি করার মতো কোনো প্রমাণ নেই।",
+            ),
+        };
+        app.set_status_text(SharedString::from(tr(&state_clone, en, bn).to_string()));
+    });
+
+    // Share the latched proof as a JSON file through the
+    // Android share sheet (button hidden on desktop, where
+    // copy is the export path). The file lands in the app
+    // data dir the file provider serves; sharing hands the
+    // signed rosters to the chosen app, exactly as the
+    // banner note says.
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_share_equivocation_proof(move || {
+        let Some(app) = weak.upgrade() else {
+            return;
+        };
+        let export = state_clone
+            .group_call
+            .lock()
+            .ok()
+            .and_then(|manager| manager.equivocation_export_file(now_millis()));
+        let (en, bn) = match export {
+            Some(Ok((file_name, json))) => {
+                let dir = state_clone.data_dir.join("proof-exports");
+                let path = dir.join(&file_name);
+                let written = std::fs::create_dir_all(&dir)
+                    .and_then(|()| std::fs::write(&path, json.as_bytes()));
+                match written {
+                    Ok(()) => {
+                        #[cfg(target_os = "android")]
+                        {
+                            match crate::android::share_received_file(
+                                &state_clone.data_dir,
+                                &path,
+                                "application/json",
+                            ) {
+                                Ok(()) => (
+                                    "Share sheet opened for the equivocation proof — nothing is sent until you pick an app.",
+                                    "প্রমাণের জন্য শেয়ার শিট খুলেছে — অ্যাপ না বাছলে কিছুই পাঠানো হবে না।",
+                                ),
+                                Err(_) => (
+                                    "The proof file was written, but the share sheet could not open.",
+                                    "প্রমাণের ফাইল লেখা হয়েছে, কিন্তু শেয়ার শিট খোলা যায়নি।",
+                                ),
+                            }
+                        }
+                        #[cfg(not(target_os = "android"))]
+                        {
+                            let _ = &path;
+                            (
+                                "Proof file written — sharing is only available on Android; use Copy proof instead.",
+                                "প্রমাণের ফাইল লেখা হয়েছে — শেয়ার শুধু Android-এ; প্রমাণ কপি ব্যবহার করুন।",
+                            )
+                        }
+                    }
+                    Err(_) => (
+                        "The proof file could not be written.",
+                        "প্রমাণের ফাইল লেখা যায়নি।",
+                    ),
+                }
+            }
+            Some(Err(_)) => (
+                "The proof could not be exported.",
+                "প্রমাণ রপ্তানি করা যায়নি।",
+            ),
+            None => (
+                "No equivocation proof to share.",
+                "শেয়ার করার মতো কোনো প্রমাণ নেই।",
+            ),
+        };
+        app.set_status_text(SharedString::from(
+            tr(&state_clone, en, bn).to_string(),
+        ));
+    });
+
+    // Verify a pasted equivocation proof (Settings -> Invite
+    // & safety). Local only: nothing is sent, no state
+    // changes, nobody is blocked on an imported proof. The
+    // bundled key is checked against the host key this
+    // device already knows (own identity / exchanged peer
+    // identity / session-established key); a bundle signed
+    // with any other key is not proof about the named host,
+    // and an unknown host stays honestly unconfirmed.
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_verify_equivocation_proof(move |input| {
+        let Some(app) = weak.upgrade() else {
+            return;
+        };
+        let bn = is_bn(&state_clone);
+        let (code, text) = if input.trim().is_empty() {
+            ("invalid", equivocation_import_app::empty_text(bn))
+        } else {
+            match roster_gossip_app::EquivocationProof::import_json(&input) {
+                Ok((proof, bundled_key)) => {
+                    let known_key = if proof.host_id == state_clone.local_peer_id {
+                        state_clone
+                            .identity
+                            .identity()
+                            .ok()
+                            .map(|identity| identity.signing_public())
+                    } else {
+                        state_clone
+                            .peer_identities
+                            .lock()
+                            .ok()
+                            .and_then(|identities| {
+                                identities.get(&proof.host_id).and_then(|identity| {
+                                    HybridVerifyingKey::from_bytes(&identity.signing_public).ok()
+                                })
+                            })
+                            .or_else(|| {
+                                state_clone.session.peer_signing_public(&proof.host_id).ok()
+                            })
+                    };
+                    let host_label = display_name_for(&state_clone, &proof.host_id);
+                    let report = equivocation_import_app::assess(
+                        &proof,
+                        &bundled_key,
+                        known_key.as_ref(),
+                        &host_label,
+                        bn,
+                    );
+                    (report.trust.code(), report.text)
+                }
+                Err(reason) => (
+                    "invalid",
+                    equivocation_import_app::rejection_text(&reason, bn),
+                ),
+            }
+        };
+        app.set_equivocation_import_code(SharedString::from(code));
+        app.set_equivocation_import_result(SharedString::from(text));
     });
 
     app.on_dismiss_dht_notice(move || {
@@ -23146,10 +24120,7 @@ fn save_settings(state: &AppState, form: &SettingsForm<'_>) -> anyhow::Result<()
             .extra_settings
             .lock()
             .is_ok_and(|guard| guard.peer_relay_volunteer),
-        custody_carry: state
-            .extra_settings
-            .lock()
-            .is_ok_and(|guard| guard.custody_carry),
+        custody_carry: false,
         use_peer_help: state
             .extra_settings
             .lock()
@@ -23420,7 +24391,7 @@ fn init_app(app: &AppWindow, startup: Startup) {
     app.set_strip_media_metadata(extra.strip_media_metadata);
     app.set_cover_traffic(i32::from(extra.cover_traffic.min(2)));
     app.set_peer_relay_volunteer(extra.peer_relay_volunteer);
-    app.set_custody_carry(extra.custody_carry);
+    app.set_custody_carry(false);
     app.set_use_peer_help(extra.use_peer_help);
     {
         let (en, bn) = relay_forward_app::status_text(&state);
@@ -23712,13 +24683,34 @@ mod tests {
     }
 
     #[test]
-    fn text_and_file_limits() {
-        assert!(validate_text_message("hello").is_ok());
-        assert!(validate_text_message(&"x".repeat(MAX_TEXT_BYTES)).is_ok());
-        assert!(validate_text_message(&"x".repeat(MAX_TEXT_BYTES + 1)).is_err());
-        assert!(validate_file_size(100).is_ok());
-        assert!(validate_file_size(MAX_FILE_BYTES).is_ok());
-        assert!(validate_file_size(MAX_FILE_BYTES + 1).is_err());
+    fn text_and_file_have_no_fixed_size_limit() {
+        // No validate_text_message / validate_file_size gate
+        // exists any more (Jami-style unlimited): a text far
+        // past the old 64 KiB cap and a file far past the old
+        // 100 MiB cap both chunk without rejection. Actual
+        // bounds are the transport frame protocol (text) and
+        // device storage/bandwidth (chunked files).
+        assert_eq!(chunk_count(1024 * 1024, FILE_CHUNK_BYTES), 16);
+        assert_eq!(
+            chunk_count(5 * 1024 * 1024 * 1024, FILE_CHUNK_BYTES),
+            81_920
+        );
+    }
+
+    #[test]
+    fn long_text_splits_into_sequenced_parts() {
+        assert_eq!(split_long_text("hello"), vec!["hello".to_string()]);
+        // Multi-byte chars straddling the boundary stay intact.
+        let text = "ক".repeat(TEXT_PART_BYTES); // 3 bytes each
+        let parts = split_long_text(&text);
+        assert!(parts.len() > 1);
+        assert!(parts.iter().all(|part| part.len() <= TEXT_PART_BYTES + 16));
+        let joined: String = parts
+            .iter()
+            .map(|part| part.splitn(2, '\n').nth(1).unwrap_or(""))
+            .collect();
+        assert_eq!(joined, text);
+        assert!(parts[0].starts_with("[1/"));
     }
 
     #[test]
@@ -24960,6 +25952,12 @@ mod tests {
         ));
         assert_eq!(scheduled_retry_attempts(None), 0);
         assert_eq!(scheduled_retry_attempts(Some("retry:3:peer offline")), 3);
+        // Past the old 288 cap the count keeps parsing; the
+        // send path retries transient failures indefinitely.
+        assert_eq!(
+            scheduled_retry_attempts(Some("retry:100000:peer offline")),
+            100000
+        );
         assert_eq!(scheduled_retry_attempts(Some("plain failure")), 0);
     }
 
@@ -25697,18 +26695,18 @@ mod tests {
 
     #[test]
     fn delivery_backoff_grows_then_caps_at_fifteen_minutes() {
-        assert_eq!(delivery_backoff_millis(0), 5_000);
-        assert_eq!(delivery_backoff_millis(1), 15_000);
-        assert_eq!(delivery_backoff_millis(2), 45_000);
-        assert_eq!(delivery_backoff_millis(3), 120_000);
-        assert_eq!(delivery_backoff_millis(4), 300_000);
-        assert_eq!(delivery_backoff_millis(5), 900_000);
-        assert_eq!(delivery_backoff_millis(6), 900_000);
-        assert_eq!(delivery_backoff_millis(100), 900_000);
+        assert_eq!(delivery_backoff_millis(0), 2_000);
+        assert_eq!(delivery_backoff_millis(1), 5_000);
+        assert_eq!(delivery_backoff_millis(2), 10_000);
+        assert_eq!(delivery_backoff_millis(3), 20_000);
+        assert_eq!(delivery_backoff_millis(4), 30_000);
+        assert_eq!(delivery_backoff_millis(5), 30_000);
+        assert_eq!(delivery_backoff_millis(6), 30_000);
+        assert_eq!(delivery_backoff_millis(100), 30_000);
     }
 
     #[test]
-    fn reaction_retry_backs_off_then_fails_permanently() {
+    fn reaction_retry_backs_off_and_never_gives_up() {
         let dir = temp_dir();
         let state = test_state(dir.path());
         let message_id = Uuid::now_v7();
@@ -25724,42 +26722,31 @@ mod tests {
             last_error: None,
         };
         state.store.put_pending_reaction(&pending).unwrap();
-        // Attempts 1..5 reschedule with a growing backoff; the
-        // row stays persisted with the error attached.
-        for expected in 1..MAX_DELIVERY_ATTEMPTS {
+        // Well past the old 6-attempt budget: every failure
+        // reschedules with capped backoff, the row stays
+        // persisted, and only the first failure reports true
+        // (the "not delivered" marker appearing).
+        for expected in 1..=50u32 {
             let current = state
                 .store
-                .get_pending_reaction(&message_id.to_string(), "♥")
+                .get_pending_reaction(&message_id.to_string(), "peer-1", "♥")
                 .unwrap()
                 .expect("pending reaction row must persist");
             assert_eq!(current.attempts, expected - 1);
-            assert!(!schedule_reaction_retry(&state, &current, "dial failed"));
+            assert_eq!(
+                schedule_reaction_retry(&state, &current, "dial failed"),
+                expected == 1
+            );
             let next = state
                 .store
-                .get_pending_reaction(&message_id.to_string(), "♥")
+                .get_pending_reaction(&message_id.to_string(), "peer-1", "♥")
                 .unwrap()
                 .expect("pending reaction row must persist");
             assert_eq!(next.attempts, expected);
             assert_eq!(next.last_error.as_deref(), Some("dial failed"));
             assert!(next.next_retry_millis > now_millis());
+            assert_ne!(next.next_retry_millis, u64::MAX);
         }
-        // The sixth failure spends the budget: permanent, and the
-        // row is kept (so the message list can mark it not
-        // delivered) with no further retry scheduled.
-        let current = state
-            .store
-            .get_pending_reaction(&message_id.to_string(), "♥")
-            .unwrap()
-            .expect("pending reaction row must persist");
-        assert_eq!(current.attempts, MAX_DELIVERY_ATTEMPTS - 1);
-        assert!(schedule_reaction_retry(&state, &current, "dial failed"));
-        let failed = state
-            .store
-            .get_pending_reaction(&message_id.to_string(), "♥")
-            .unwrap()
-            .expect("permanently failed row must persist");
-        assert_eq!(failed.attempts, MAX_DELIVERY_ATTEMPTS);
-        assert_eq!(failed.next_retry_millis, u64::MAX);
     }
 
     #[test]
@@ -25797,7 +26784,7 @@ mod tests {
         toggle_reaction(&state, message_id, "♥").unwrap();
         let pending = state
             .store
-            .get_pending_reaction(&message_id.to_string(), "♥")
+            .get_pending_reaction(&message_id.to_string(), &peer_id, "♥")
             .unwrap()
             .expect("failed reaction send must leave a pending row");
         assert_eq!(pending.peer_id, peer_id);
@@ -25808,13 +26795,13 @@ mod tests {
         toggle_reaction(&state, message_id, "♥").unwrap();
         let pending = state
             .store
-            .get_pending_reaction(&message_id.to_string(), "♥")
+            .get_pending_reaction(&message_id.to_string(), &peer_id, "♥")
             .unwrap()
             .expect("pending row must survive the second toggle");
         assert!(!pending.added);
         assert_eq!(state.store.list_pending_reactions().unwrap().len(), 1);
         // A failed send reschedules it with backoff.
-        assert!(!note_reaction_send_failed(
+        assert!(note_reaction_send_failed(
             &state,
             conversation.id,
             message_id,
@@ -25825,11 +26812,84 @@ mod tests {
         ));
         let pending = state
             .store
-            .get_pending_reaction(&message_id.to_string(), "♥")
+            .get_pending_reaction(&message_id.to_string(), &peer_id, "♥")
             .unwrap()
             .expect("pending row must persist after a failed send");
         assert_eq!(pending.attempts, 1);
         assert!(pending.next_retry_millis > now_millis());
+    }
+
+    #[test]
+    fn toggle_reaction_in_group_queues_one_row_per_member() {
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        // A group with more members than any old cap, including
+        // a duplicate entry and the local peer listed twice:
+        // every other member gets exactly one pending row.
+        let members: Vec<String> = (0..40).map(|i| format!("member-{i}")).collect();
+        let mut with_dupes = members.clone();
+        with_dupes.push(members[0].clone());
+        with_dupes.push("local-peer".to_string());
+        let conversation = state.session.create_group("Team", with_dupes).unwrap();
+        let message_id = Uuid::now_v7();
+        state
+            .store
+            .put_message(&MessageRecord {
+                id: message_id.to_string(),
+                conversation_id: conversation.id.to_string(),
+                sender_id: "member-0".to_string(),
+                kind: "text".to_string(),
+                body: "hi all".to_string(),
+                reply_to: None,
+                media_id: None,
+                sent_millis: now_millis(),
+                status: "sent".to_string(),
+                edited_millis: None,
+                forwarded_from: None,
+                expires_at_millis: None,
+            })
+            .unwrap();
+        toggle_reaction(&state, message_id, "♥").unwrap();
+        let pending = state.store.list_pending_reactions().unwrap();
+        assert_eq!(pending.len(), members.len());
+        for member in &members {
+            let row = state
+                .store
+                .get_pending_reaction(&message_id.to_string(), member, "♥")
+                .unwrap()
+                .expect("every member must have a pending row");
+            assert!(row.added);
+            assert_eq!(row.conversation_id, conversation.id.to_string());
+        }
+        // Toggling again flips every member's own row; still one
+        // row per member, none lost or duplicated.
+        toggle_reaction(&state, message_id, "♥").unwrap();
+        let pending = state.store.list_pending_reactions().unwrap();
+        assert_eq!(pending.len(), members.len());
+        assert!(pending.iter().all(|row| !row.added));
+        // One member's failure reschedules only their row.
+        assert!(note_reaction_send_failed(
+            &state,
+            conversation.id,
+            message_id,
+            &members[3],
+            "♥",
+            false,
+            "dial failed"
+        ));
+        let failed = state
+            .store
+            .get_pending_reaction(&message_id.to_string(), &members[3], "♥")
+            .unwrap()
+            .unwrap();
+        assert_eq!(failed.attempts, 1);
+        let untouched = state
+            .store
+            .get_pending_reaction(&message_id.to_string(), &members[4], "♥")
+            .unwrap()
+            .unwrap();
+        assert_eq!(untouched.attempts, 0);
+        assert_eq!(untouched.next_retry_millis, 0);
     }
 
     #[test]
@@ -25916,7 +26976,7 @@ mod tests {
         toggle_reaction(&state, message_id, &picked[0]).unwrap();
         let pending = state
             .store
-            .get_pending_reaction(&message_id.to_string(), "🔥")
+            .get_pending_reaction(&message_id.to_string(), &peer_id, "🔥")
             .unwrap()
             .expect("custom-set reaction must queue for delivery");
         assert_eq!(pending.emoji, "🔥");
@@ -25925,7 +26985,7 @@ mod tests {
         toggle_reaction(&state, message_id, "🔥").unwrap();
         let pending = state
             .store
-            .get_pending_reaction(&message_id.to_string(), "🔥")
+            .get_pending_reaction(&message_id.to_string(), &peer_id, "🔥")
             .unwrap()
             .expect("pending row must survive the second toggle");
         assert!(!pending.added);

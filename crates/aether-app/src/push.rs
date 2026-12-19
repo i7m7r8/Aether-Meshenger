@@ -687,6 +687,54 @@ pub fn notify_missed_call(
     });
 }
 
+/// Notify for a confirmed geofence crossing on a live-location
+/// share. Same suppression rules as messages (toggle, blocked,
+/// mute, notification profile); the fence label never reaches
+/// the notification — it is the user's own place name and does
+/// not belong on a lock screen. The detailed line is shown
+/// in-app only.
+pub fn notify_geofence_alert(
+    state: &AppState,
+    conversation_id: Uuid,
+    peer_id: &str,
+    alert: aether_messaging::location_trail::GeofenceAlert,
+) {
+    use aether_messaging::location_trail::GeofenceAlert;
+    let muted_or_profile =
+        crate::notification_profiles_app::conversation_muted(state, conversation_id)
+            || crate::notification_profiles_app::profile_suppression(state, conversation_id)
+                .is_some();
+    if missed_call_suppressed(
+        notifications_enabled(state),
+        crate::is_blocked(state, peer_id),
+        muted_or_profile,
+    ) {
+        info!("push: geofence notification suppressed for {peer_id}");
+        return;
+    }
+    let sender_name = crate::display_name_for(state, peer_id);
+    let body = match alert {
+        GeofenceAlert::Arrived => crate::tr(state, "Arrival alert", "পৌঁছানোর অ্যালার্ট").to_string(),
+        GeofenceAlert::Left => crate::tr(state, "Departure alert", "ছাড়ার অ্যালার্ট").to_string(),
+    };
+    state.push.notify_request(NotificationRequest {
+        title: sender_name.clone(),
+        body,
+        conversation_id: conversation_id.to_string(),
+        sender_name,
+        is_group: false,
+        unread_count: 1,
+        allow_reply: false,
+        silent_update: false,
+        labels: NotificationLabels {
+            reply: crate::tr(state, "Reply", "উত্তর দিন").to_string(),
+            reply_hint: crate::tr(state, "Reply…", "উত্তর লিখুন…").to_string(),
+            mark_read: crate::tr(state, "Mark as read", "পঠিত হিসেবে চিহ্নিত করুন").to_string(),
+            summary: crate::tr(state, "New messages", "নতুন বার্তা").to_string(),
+        },
+    });
+}
+
 /// Remember a peer's push endpoint: in the manager's cache (what
 /// the wake sender reads) and on the contact record (what
 /// survives a restart). Learned from their invite or DHT record.

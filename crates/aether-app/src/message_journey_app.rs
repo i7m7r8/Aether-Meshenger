@@ -3,7 +3,7 @@
 //!
 //! Innovation (core + UI): Signal/Telegram show ticks; this
 //! shows the whole recorded journey — written here, waiting in
-//! the outbox, sealed copy waiting for a custody carrier, left
+//! the short online retry, left
 //! this device, delivered, read, viewed, played — as a vertical
 //! timeline with real receipt times and how long delivery took.
 //!
@@ -12,14 +12,12 @@
 //!   recorded says so instead of inventing one (the exact
 //!   moment a message left this device is not stored).
 //! - Route hops come from the per-message hop record
-//!   (`route_hops_app`): direct flush, relay bind, custody
-//!   deposit/receipt/expiry, media chunk transfers,
+//!   (`route_hops_app`): direct flush, live relay bind, media chunk transfers,
 //!   per-member group fan-out and edit/delete/reaction
-//!   fan-out as they really ended. A carrier
-//!   receipt is never presented as delivery, and a message
+//!   fan-out as they really ended. A message
 //!   with no hop record says so instead of reconstructing a
-//!   path. A custody deposit still waiting for a carrier is
-//!   also shown from the real pending-deposit record.
+//!   path. Legacy custody hops are filtered out: online-only
+//!   P2P has no carrier deposit.
 //! - Read/viewed/played steps obey read-receipt reciprocity:
 //!   with receipts off they collapse into one "hidden" step,
 //!   exactly like the ticks.
@@ -67,7 +65,7 @@ pub(crate) struct HopView {
 }
 
 /// Everything the pure builder needs; gathered by [`show`]
-/// from the store, seen book, custody deposits and the
+/// from the store, seen book and the
 /// per-message hop record.
 #[derive(Clone, Debug)]
 pub(crate) struct JourneyInput {
@@ -78,9 +76,6 @@ pub(crate) struct JourneyInput {
     pub sent_millis: u64,
     pub edited_millis: Option<u64>,
     pub expires_at_millis: Option<u64>,
-    /// Pending custody deposit creation time, if a sealed copy
-    /// is still waiting for a carrier peer.
-    pub custody_since_millis: Option<u64>,
     /// Recorded route hops, oldest first. Empty means no
     /// record was kept for this message.
     pub hops: Vec<HopView>,
@@ -333,18 +328,18 @@ fn hop_label(hop: &HopView, bn: bool) -> (String, &'static str) {
             "failed",
         ),
         (RouteKind::Custody, HopOutcome::Deposited) => (
-            "Sealed copy deposited for a carrier",
-            "বাহকের জন্য সিল করা কপি রাখা হয়েছে",
+            "Legacy offline deposit (removed)",
+            "পুরনো অফলাইন জমা (সরানো হয়েছে)",
             "done",
         ),
         (RouteKind::Custody, HopOutcome::CarrierAccepted) => (
-            "Carrier accepted the sealed copy",
-            "বাহক সিল করা কপি নিয়েছে",
+            "Legacy carrier receipt (removed)",
+            "পুরনো বাহক রসিদ (সরানো হয়েছে)",
             "done",
         ),
         (RouteKind::Custody, HopOutcome::Expired) => (
-            "Custody copy expired unclaimed",
-            "কাস্টডি কপি কেউ না নিয়ে মেয়াদ শেষ হয়েছে",
+            "Legacy offline copy expired (removed)",
+            "পুরনো অফলাইন কপির মেয়াদ শেষ (সরানো হয়েছে)",
             "failed",
         ),
         // Combinations the recorders never write; shown
@@ -473,11 +468,11 @@ pub(crate) fn build_steps(input: &JourneyInput) -> Vec<JourneyStep> {
     match input.status.as_str() {
         "queued" => {
             steps.push(step(
-                pick(bn, "Waiting in the outbox", "আউটবক্সে অপেক্ষা করছে").to_string(),
+                pick(bn, "Online retry in progress", "অনলাইন retry চলছে").to_string(),
                 pick(
                     bn,
-                    "Still on this device — it sends when the peer is reachable",
-                    "এখনো এই ডিভাইসেই আছে — পিয়ার reachable হলেই যাবে",
+                    "Short online retry only; if the peer is not online now it will fail — no offline mailbox",
+                    "শুধু সংক্ষিপ্ত অনলাইন retry; পিয়ার এখন অনলাইন না থাকলে ব্যর্থ হবে — অফলাইন মেইলবক্স নেই",
                 )
                 .to_string(),
                 "current",
@@ -506,26 +501,6 @@ pub(crate) fn build_steps(input: &JourneyInput) -> Vec<JourneyStep> {
         }
         // Hop steps above already say how it left.
         _ => {}
-    }
-    if let Some(since) = input.custody_since_millis {
-        steps.push(step(
-            pick(
-                bn,
-                "Sealed copy waiting for a carrier peer",
-                "সিল করা কপি বাহক পিয়ারের অপেক্ষায়",
-            )
-            .to_string(),
-            format!(
-                "{} · {}",
-                time_label(since, input.now_millis, bn),
-                pick(
-                    bn,
-                    "a carrier receipt is not delivery",
-                    "বাহকের রসিদ মানেই পৌঁছানো নয়",
-                )
-            ),
-            "current",
-        ));
     }
     let awaiting_delivery = input.status == "sent";
     steps.push(receipt_step(
@@ -673,17 +648,13 @@ fn show(app: &AppWindow, state: &AppState, message_id: &str) {
             })
         })
         .unwrap_or_default();
-    let custody_since_millis = state
-        .relay_forward
-        .lock()
-        .ok()
-        .and_then(|guard| guard.pending_deposit_created(message_id));
     let hop_record: Option<MessageHops> = route_hops_app::hops_for(state, message_id);
     let (hops, hops_dropped_earlier) = match hop_record {
         Some(record) => (
             record
                 .hops
                 .iter()
+                .filter(|hop| hop.route != RouteKind::Custody)
                 .map(|hop| HopView {
                     route: hop.route,
                     outcome: hop.outcome,
@@ -709,7 +680,6 @@ fn show(app: &AppWindow, state: &AppState, message_id: &str) {
         sent_millis: record.sent_millis,
         edited_millis: record.edited_millis,
         expires_at_millis: record.expires_at_millis,
-        custody_since_millis,
         hops,
         hops_dropped_earlier,
         delivered,
@@ -771,7 +741,6 @@ mod tests {
             sent_millis: 1_000_000,
             edited_millis: None,
             expires_at_millis: None,
-            custody_since_millis: None,
             hops: Vec::new(),
             hops_dropped_earlier: 0,
             delivered: EventAgg::default(),
@@ -785,17 +754,15 @@ mod tests {
     }
 
     #[test]
-    fn queued_message_waits_in_outbox_and_custody_is_not_delivery() {
+    fn queued_message_shows_online_retry_only() {
         let mut input = base();
         input.status = "queued".to_string();
-        input.custody_since_millis = Some(1_500_000);
         let steps = build_steps(&input);
         assert_eq!(steps[1].state, "current");
-        assert!(steps[1].label.contains("outbox"));
-        assert!(steps[2].label.contains("carrier"));
-        assert!(steps[2].detail.contains("not delivery"));
+        assert!(steps[1].label.contains("Online retry"));
+        assert!(steps[1].detail.contains("no offline mailbox"));
         // Delivered step stays pending, never faked.
-        assert_eq!(steps[3].state, "pending");
+        assert_eq!(steps[2].state, "pending");
     }
 
     #[test]
@@ -854,7 +821,7 @@ mod tests {
     }
 
     #[test]
-    fn recorded_hops_show_real_path_and_carrier_is_not_delivery() {
+    fn recorded_hops_show_real_online_path() {
         let mut input = base();
         input.hops_dropped_earlier = 2;
         input.hops = vec![
@@ -867,16 +834,16 @@ mod tests {
                 latency_millis: Some(10_000),
             },
             HopView {
-                route: RouteKind::Custody,
-                outcome: HopOutcome::Deposited,
+                route: RouteKind::Relay,
+                outcome: HopOutcome::RelayBound,
                 scope: HopScope::Message,
                 peer_name: "Alice".to_string(),
                 at_millis: 1_011_000,
                 latency_millis: None,
             },
             HopView {
-                route: RouteKind::Custody,
-                outcome: HopOutcome::CarrierAccepted,
+                route: RouteKind::Relay,
+                outcome: HopOutcome::Sent,
                 scope: HopScope::Message,
                 peer_name: "Bob".to_string(),
                 at_millis: 1_371_000,
@@ -887,9 +854,9 @@ mod tests {
         assert!(steps[1].label.contains("2 earlier attempts"));
         assert_eq!(steps[2].state, "failed");
         assert!(steps[2].label.contains("timed out"));
-        assert!(steps[4].label.contains("Carrier accepted"));
-        assert!(steps[4].detail.contains("carrier: Bob"));
-        assert!(steps[4].detail.contains("not delivery"));
+        assert!(steps[4].label.contains("Route attempt"));
+        assert!(steps[4].detail.contains("Bob"));
+        assert!(!steps[4].detail.contains("carrier"));
         // No invented "Left this device" step over real hops.
         assert!(!steps.iter().any(|step| step.label == "Left this device"));
     }
