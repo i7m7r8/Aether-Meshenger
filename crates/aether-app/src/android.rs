@@ -62,8 +62,7 @@
 //!    (`open_received_file` / `share_received_file` /
 //!    `export_received_file`): the system viewer and share sheet
 //!    get the file through the app's file provider
-//!    (`org.aether.AetherFileProvider`, `content://org.aether.
-//!    files/...`), and export writes it to shared storage
+//!    (`org.aether.AetherFileProvider`, `content://com.aethermesh.p2p.qzkxvm.files/...`), and export writes it to shared storage
 //!    through MediaStore (API 29+) or the app's external files
 //!    directory below that. The JNI helpers that do the work take
 //!    a `&JavaVM` and an activity pointer, so they can be
@@ -117,7 +116,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Android package name, matching `android/AndroidManifest.xml`.
-pub const PACKAGE_NAME: &str = "org.aether";
+pub const PACKAGE_NAME: &str = "com.aethermesh.p2p.qzkxvm";
 /// Minimum Android API level (Android 8.0).
 pub const MIN_SDK_VERSION: i32 = 26;
 /// Target Android API level, matching `android/AndroidManifest.xml`.
@@ -3892,7 +3891,7 @@ mod tests {
     fn sdk_levels_match_the_manifest() {
         assert_eq!(MIN_SDK_VERSION, 26);
         assert_eq!(TARGET_SDK_VERSION, 37);
-        assert_eq!(PACKAGE_NAME, "org.aether");
+        assert_eq!(PACKAGE_NAME, "com.aethermesh.p2p.qzkxvm");
     }
 
     #[test]
