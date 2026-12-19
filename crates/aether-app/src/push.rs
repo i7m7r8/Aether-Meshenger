@@ -1047,8 +1047,7 @@ pub fn push_status_text(state: &AppState) -> String {
 pub fn notification_settings_needed(state: &AppState) -> bool {
     notifications_enabled(state)
         && (!android_notifications_allowed()
-            || (android_can_use_full_screen_intent()
-                && !android_incoming_call_channel_can_alert()))
+            || (android_can_use_full_screen_intent() && !android_incoming_call_channel_can_alert()))
 }
 
 /// Whether Settings should offer the Android 14+
@@ -1075,58 +1074,69 @@ pub fn open_full_screen_intent_settings() -> bool {
 /// Whether Android will honour the incoming-call
 /// full-screen intent (Android 14+ per-app grant).
 /// Desktop: always true (no such surface).
-#[cfg(not(target_os = "android"))]
 fn android_can_use_full_screen_intent() -> bool {
-    true
-}
-
-#[cfg(target_os = "android")]
-fn android_can_use_full_screen_intent() -> bool {
-    let Some(outcome) = with_android_vm(|vm, activity_raw| {
-        vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
-            // Safety: as in `discover_distributors`.
-            let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
-            let class = env.find_class(jni::jni_str!("org/aether/PushNotifications"))?;
-            env.call_static_method(
-                class,
-                jni::jni_str!("canUseFullScreenIntent"),
-                jni::jni_sig!("(Landroid/content/Context;)Z"),
-                &[jni::objects::JValue::Object(activity.as_ref())],
-            )?
-            .z()
-        })
-    }) else {
-        return true;
-    };
-    outcome.unwrap_or(true)
+    android_push_bool_or("canUseFullScreenIntent", true)
 }
 
 /// Whether Android will actually post our notifications
 /// (permission + channels). Desktop: always true.
-#[cfg(not(target_os = "android"))]
 fn android_notifications_allowed() -> bool {
-    true
+    android_push_bool_or("areNotificationsEnabled", true)
+}
+
+/// Whether the incoming-call channel is still at high
+/// importance, so a ringing call can peek / take over the
+/// screen. Desktop: always true.
+fn android_incoming_call_channel_can_alert() -> bool {
+    android_push_bool_or("incomingCallChannelCanAlert", true)
+}
+
+/// Call a `PushNotifications` static `(Context) -> boolean`
+/// helper, returning `fallback` on desktop or when the JNI
+/// call cannot run. The check helpers fall back to `true`
+/// (never warn about a permission we could not read); the
+/// settings openers fall back to `false` through
+/// [`android_push_bool`].
+#[cfg(not(target_os = "android"))]
+fn android_push_bool_or(_method: &str, fallback: bool) -> bool {
+    fallback
 }
 
 #[cfg(target_os = "android")]
-fn android_notifications_allowed() -> bool {
-    let Some(outcome) = with_android_vm(|vm, activity_raw| {
-        vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
-            // Safety: as in `discover_distributors`.
-            let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
-            let class = env.find_class(jni::jni_str!("org/aether/PushNotifications"))?;
-            env.call_static_method(
-                class,
-                jni::jni_str!("areNotificationsEnabled"),
-                jni::jni_sig!("(Landroid/content/Context;)Z"),
-                &[jni::objects::JValue::Object(activity.as_ref())],
-            )?
-            .z()
-        })
-    }) else {
-        return true;
+fn android_push_bool_or(method: &str, fallback: bool) -> bool {
+    macro_rules! call_bool {
+        ($name:literal) => {
+            with_android_vm(|vm, activity_raw| {
+                vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
+                    // Safety: as in `discover_distributors`.
+                    let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+                    let class = env.find_class(jni::jni_str!("org/aether/PushNotifications"))?;
+                    env.call_static_method(
+                        class,
+                        jni::jni_str!($name),
+                        jni::jni_sig!("(Landroid/content/Context;)Z"),
+                        &[jni::objects::JValue::Object(activity.as_ref())],
+                    )?
+                    .z()
+                })
+            })
+        };
+    }
+    let outcome = match method {
+        "canUseFullScreenIntent" => call_bool!("canUseFullScreenIntent"),
+        "areNotificationsEnabled" => call_bool!("areNotificationsEnabled"),
+        "incomingCallChannelCanAlert" => call_bool!("incomingCallChannelCanAlert"),
+        "openNotificationSettings" => call_bool!("openNotificationSettings"),
+        "openFullScreenIntentSettings" => call_bool!("openFullScreenIntentSettings"),
+        _ => return fallback,
     };
-    outcome.unwrap_or(true)
+    outcome.and_then(Result::ok).unwrap_or(fallback)
+}
+
+/// Settings-opener form of [`android_push_bool_or`]:
+/// `false` when nothing opened.
+fn android_push_bool(method: &str) -> bool {
+    android_push_bool_or(method, false)
 }
 
 // ---------------------------------------------------------------------------

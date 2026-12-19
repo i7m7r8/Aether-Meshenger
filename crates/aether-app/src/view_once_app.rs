@@ -214,23 +214,28 @@ fn send_receipt(state: &AppState, receipt: &ViewOnceOpenedFrame) {
         return;
     };
     let sender = message.sender_id;
-    let Some(addr) = state.peer_addr(&sender) else {
-        warn!("view-once receipt for {sender}: no known address yet");
-        return;
-    };
     let Ok(frame) = receipt.to_custom_frame() else {
         return;
     };
-    if state
-        .node_tx
-        .try_send(NodeRequest::SendCustom {
-            addr,
-            conversation_id: receipt.conversation_id,
-            frame,
-        })
-        .is_err()
-    {
-        warn!("view-once receipt for {sender}: node queue full");
+    // Every known device of the sender: the burn must
+    // land on the tablet copy too, not only the phone.
+    let mut queued_any = false;
+    for device in crate::linked_devices_app::peer_device_ids(state, &sender) {
+        if let Some(addr) = state.peer_addr(&device)
+            && state
+                .node_tx
+                .try_send(NodeRequest::SendCustom {
+                    addr,
+                    conversation_id: receipt.conversation_id,
+                    frame: frame.clone(),
+                })
+                .is_ok()
+        {
+            queued_any = true;
+        }
+    }
+    if !queued_any {
+        warn!("view-once receipt for {sender}: no device reachable yet");
     }
 }
 
@@ -250,8 +255,14 @@ pub fn handle_frame(
     // report it opened: the book alone cannot tell the real
     // recipient from any other peer who learned the message
     // id, and a forged receipt would burn our copy.
-    let participant = crate::conversation_record(state, frame.conversation_id)
-        .is_some_and(|record| record.members.iter().any(|member| member == peer));
+    let canonical = state.session.canonical_identity(peer);
+    let participant =
+        crate::conversation_record(state, frame.conversation_id).is_some_and(|record| {
+            record
+                .members
+                .iter()
+                .any(|member| member == peer || member == &canonical)
+        });
     if !participant {
         warn!("view-once receipt from non-participant {peer} dropped");
         return true;

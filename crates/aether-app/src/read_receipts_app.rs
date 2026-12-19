@@ -125,7 +125,10 @@ pub(crate) fn send_read_receipts_for_open(
             };
             let receipt = Receipt {
                 message_id,
-                peer_id: record.sender_id.clone(),
+                // The receipting peer is us; naming the
+                // message sender here made every receiver
+                // drop the receipt as forged.
+                peer_id: state.local_peer_id.clone(),
                 status: DeliveryStatus::Read,
                 created_millis,
             };
@@ -207,10 +210,16 @@ pub(crate) fn send_media_seen(state: &AppState, message_id: &str, status: SeenSt
     ) else {
         return;
     };
-    let Some(addr) = state.peer_addr(&record.sender_id) else {
+    // Every known device of the sender identity gets the
+    // seen event, so ticks converge on phone and tablet.
+    let devices = crate::linked_devices_app::peer_device_ids(state, &record.sender_id);
+    if !devices
+        .iter()
+        .any(|device| state.peer_addr(device).is_some())
+    {
         warn!("seen event for {}: no known address yet", record.sender_id);
         return;
-    };
+    }
     let event = SeenEventFrame {
         message_id: message_uuid,
         conversation_id,
@@ -222,15 +231,22 @@ pub(crate) fn send_media_seen(state: &AppState, message_id: &str, status: SeenSt
     let Ok(frame) = event.to_custom_frame() else {
         return;
     };
-    if state
-        .node_tx
-        .try_send(NodeRequest::SendCustom {
-            addr,
-            conversation_id,
-            frame,
-        })
-        .is_err()
-    {
+    let mut queued_any = false;
+    for device in &devices {
+        if let Some(addr) = state.peer_addr(device)
+            && state
+                .node_tx
+                .try_send(NodeRequest::SendCustom {
+                    addr,
+                    conversation_id,
+                    frame: frame.clone(),
+                })
+                .is_ok()
+        {
+            queued_any = true;
+        }
+    }
+    if !queued_any {
         warn!("seen event for {}: node queue full", record.sender_id);
         return;
     }

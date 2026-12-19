@@ -197,6 +197,25 @@ pub fn clear_alert_if_verified(store: &Store, peer_id: &str, verified_number: &s
 /// action that clears it. Never claims the change is safe.
 #[must_use]
 pub fn banner_text(alert: &SafetyChangeAlert, display_name: &str, bn: bool) -> String {
+    if alert.signed_rotation && alert.kind == SafetyChangeKind::Accepted {
+        return if bn {
+            format!(
+                "⚠ {display_name}-এর সেফটি নম্বর বদলে গেছে, তবে আগের identity key দিয়ে \
+                 সই করা rotation statement এসেছে — reinstall বা নতুন ফোনের handover \
+                 হিসেবে এটি যাচাই করা। তবু পুরনো key অন্যের হাতে গেলে তিনিও সই করতে \
+                 পারতেন, তাই এই চ্যাটকে বিশ্বাস করার আগে নতুন নম্বরটি আলাদাভাবে \
+                 মেলান। যাচাই করতে ট্যাপ করুন।"
+            )
+        } else {
+            format!(
+                "⚠ Safety number changed for {display_name}, with a rotation statement \
+                 signed by their previous identity key — the reinstall / new-phone \
+                 handover checks out. A compromised old key could sign one too, so \
+                 compare the new number out of band before trusting this chat. Tap to \
+                 verify."
+            )
+        };
+    }
     match (alert.kind, alert.was_verified, bn) {
         (SafetyChangeKind::Accepted, true, false) => format!(
             "⚠ Safety number changed for {display_name}. The old number was verified by you. \
@@ -264,6 +283,7 @@ mod tests {
             new_safety_number: new.to_string(),
             was_verified: true,
             kind,
+            signed_rotation: false,
             detected_millis: 42,
         }
     }
@@ -327,6 +347,13 @@ mod tests {
         assert!(rejected.contains("unchanged"));
         let bn = banner_text(&alert(SafetyChangeKind::Accepted, "22222"), "রহিম", true);
         assert!(bn.contains("সেফটি নম্বর বদলে গেছে"));
+        let mut signed = alert(SafetyChangeKind::Accepted, "22222");
+        signed.signed_rotation = true;
+        let signed_banner = banner_text(&signed, "Rahim", false);
+        assert!(signed_banner.contains("signed by their previous identity key"));
+        assert!(signed_banner.contains("out of band"));
+        let signed_bn = banner_text(&signed, "রহিম", true);
+        assert!(signed_bn.contains("rotation statement"));
         let system =
             system_message_text(&alert(SafetyChangeKind::Accepted, "22222"), "Rahim", false);
         assert!(system.contains("Old safety number: 11111"));
