@@ -39,6 +39,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use crate::audio_quality::{apply_gain_ramp, clamp_gain};
 use crate::pipeline::OPUS_FRAME_SAMPLES_STEREO;
+use crate::spatial::{SpatialVoice, seat_for};
 use crate::video::VideoFrame;
 
 /// Frames buffered per peer before the oldest is dropped:
@@ -63,7 +64,9 @@ pub fn rms_level(pcm: &[i16]) -> f32 {
             normalised * normalised
         })
         .sum();
-    #[allow(clippy::cast_possible_truncation)] // RMS of normalised samples is in 0..=1
+    // RMS of normalised samples is in 0..=1; a frame length
+    // is far below f64's exact-integer range.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
     let level = (sum / pcm.len() as f64).sqrt() as f32;
     level.clamp(0.0, 1.0)
 }
@@ -92,6 +95,9 @@ struct PeerQueue {
     /// set before the first frame applies immediately
     /// instead of ramping from unity.
     started: bool,
+    /// Spatial-room rendering state (delay line + pan
+    /// ramp) for this peer's seat.
+    spatial: SpatialVoice,
 }
 
 impl Default for PeerQueue {
@@ -103,6 +109,7 @@ impl Default for PeerQueue {
             gain: 1.0,
             previous_gain: 1.0,
             started: false,
+            spatial: SpatialVoice::new(),
         }
     }
 }
@@ -115,6 +122,8 @@ impl Default for PeerQueue {
 pub struct AudioMixer {
     peers: BTreeMap<String, PeerQueue>,
     mixed_frames: u64,
+    /// Spatial audio rooms on/off (see `spatial`).
+    spatial_audio: bool,
 }
 
 impl AudioMixer {
@@ -147,10 +156,16 @@ impl AudioMixer {
     /// plays nothing rather than silence, so the speaker
     /// stream idles instead of being fed zeros.
     pub fn mix_frame(&mut self) -> Option<Vec<i16>> {
+        // Seats come from the whole known roster (sorted
+        // peer id), not just who is talking this tick, so
+        // a voice does not jump seats when others pause.
+        let roster = self.peers.len();
+        let spatial = self.spatial_audio;
         let active: Vec<Vec<i16>> = self
             .peers
             .values_mut()
-            .filter_map(|queue| {
+            .enumerate()
+            .filter_map(|(index, queue)| {
                 let mut frame = queue.frames.pop_front()?;
                 // Per-peer volume, ramped from the last
                 // frame's ending gain: no clicks, and a
@@ -159,6 +174,9 @@ impl AudioMixer {
                 apply_gain_ramp(&mut frame, queue.previous_gain, queue.gain);
                 queue.previous_gain = queue.gain;
                 queue.started = true;
+                if spatial {
+                    queue.spatial.render(&mut frame, seat_for(index, roster));
+                }
                 Some(frame)
             })
             .collect();
@@ -207,6 +225,19 @@ impl AudioMixer {
     #[must_use]
     pub fn peer_volume(&self, peer_id: &str) -> f32 {
         self.peers.get(peer_id).map_or(1.0, |queue| queue.gain)
+    }
+
+    /// Turn spatial audio rooms on/off. Takes effect on
+    /// the next mixed frame; pan ramps make the switch
+    /// click-free.
+    pub fn set_spatial_audio(&mut self, enabled: bool) {
+        self.spatial_audio = enabled;
+    }
+
+    /// Whether spatial audio rooms are on.
+    #[must_use]
+    pub fn spatial_audio(&self) -> bool {
+        self.spatial_audio
     }
 
     /// Latest RMS level per peer (0.0..=1.0), for the group
@@ -314,9 +345,9 @@ mod tests {
         let mut mixer = AudioMixer::new();
         mixer.push("a", frame(30_000));
         mixer.push("b", frame(30_000));
-        let mixed = mixer.mix_frame().unwrap();
+        let output = mixer.mix_frame().unwrap();
         // Louder than one voice, below full scale, no wrap.
-        assert!(mixed.iter().all(|&s| s > 20_000 && s < i16::MAX));
+        assert!(output.iter().all(|&s| s > 20_000 && s < i16::MAX));
         // Opposite phases cancel.
         mixer.push("a", frame(10_000));
         mixer.push("b", frame(-10_000));
@@ -327,8 +358,7 @@ mod tests {
     fn queue_is_bounded_and_drops_are_counted() {
         let mut mixer = AudioMixer::new();
         for i in 0..(MIXER_QUEUE_FRAMES + 3) {
-            #[allow(clippy::cast_possible_truncation)]
-            mixer.push("a", frame(i as i16));
+            mixer.push("a", frame(i16::try_from(i).unwrap()));
         }
         assert_eq!(mixer.dropped_frames(), 3);
         // Oldest surviving frame is the 4th pushed (value 3).
@@ -343,10 +373,10 @@ mod tests {
         assert_eq!(mixer.peer_volume("never-set"), 1.0);
         mixer.push("loud", frame(20_000));
         mixer.push("quiet", frame(1_000));
-        let mixed = mixer.mix_frame().unwrap();
+        let output = mixer.mix_frame().unwrap();
         // Loud peer muted: only the quiet voice remains
         // (headroom-scaled), nowhere near the loud level.
-        assert!(mixed.iter().all(|s| s.abs() < 2_000), "{mixed:?}");
+        assert!(output.iter().all(|s| s.abs() < 2_000), "{output:?}");
         // Boost is clamped, never wrapping.
         mixer.set_peer_volume("quiet", 99.0);
         assert_eq!(
@@ -355,7 +385,7 @@ mod tests {
         );
         mixer.push("quiet", frame(30_000));
         let boosted = mixer.mix_frame().unwrap();
-        assert!(boosted.iter().all(|s| *s >= 30_000 && *s <= i16::MAX));
+        assert!(boosted.iter().all(|s| *s >= 30_000));
         assert!(*boosted.last().unwrap() > 30_000);
     }
 
@@ -379,6 +409,33 @@ mod tests {
         assert_eq!(rms_level(&[]), 0.0);
         assert_eq!(rms_level(&frame(0)), 0.0);
         assert!(rms_level(&frame(i16::MAX)) > 0.99);
+    }
+
+    #[test]
+    fn spatial_room_seats_voices_apart() {
+        // Two talkers, spatial on: "a" seats left, "b"
+        // right, so the mix leans both ways at once —
+        // each ear dominated by its own side's voice.
+        // Distinct levels make the sides identifiable.
+        let mut mixer = AudioMixer::new();
+        mixer.set_spatial_audio(true);
+        assert!(mixer.spatial_audio());
+        for _ in 0..3 {
+            mixer.push("a", frame(12_000));
+            mixer.push("b", frame(4_000));
+            let output = mixer.mix_frame().unwrap();
+            // Last pair: delay lines are full by now.
+            let left = i32::from(output[output.len() - 2]);
+            let right = i32::from(output[output.len() - 1]);
+            assert!(left > right, "left seat louder: {left} vs {right}");
+            assert!(right > 0, "right seat still present: {right}");
+        }
+        // Off again: plain sum, both ears equal.
+        mixer.set_spatial_audio(false);
+        mixer.push("a", frame(12_000));
+        mixer.push("b", frame(4_000));
+        let output = mixer.mix_frame().unwrap();
+        assert_eq!(output[output.len() - 2], output[output.len() - 1]);
     }
 
     #[test]

@@ -302,7 +302,7 @@ fn closest_format(
         let score = (dw + dh) * 1000 + dfps;
         let replace = best
             .as_ref()
-            .map_or(true, |(best_score, _)| score < *best_score);
+            .is_none_or(|(best_score, _)| score < *best_score);
         if replace {
             best = Some((score, *format));
         }
@@ -428,10 +428,10 @@ impl VideoCapture for NokhwaCamera {
 
     fn stop(&mut self) {
         self.started = false;
-        if let Some(camera) = self.camera.as_mut() {
-            if camera.is_stream_open() {
-                let _ = camera.stop_stream();
-            }
+        if let Some(camera) = self.camera.as_mut()
+            && camera.is_stream_open()
+        {
+            let _ = camera.stop_stream();
         }
     }
 }

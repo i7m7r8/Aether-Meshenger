@@ -40,6 +40,14 @@ export global S {
     out property <string> node-searching: bn ? "পিয়ার খুঁজছে…" : "Finding peers…";
     out property <string> nearby-lan: bn ? "কাছের LAN পিয়ার" : "Nearby on LAN";
     out property <string> no-server: bn ? "কোনো সার্ভার নেই · P2P" : "No server · peer-to-peer";
+    out property <string> constellation: bn ? "সংযোগ নক্ষত্রমণ্ডল" : "Connection constellation";
+    out property <string> constellation-you: bn ? "আপনি" : "You";
+    out property <string> constellation-note: bn ? "প্রতিটি তারা কাছের নেটওয়ার্কে সত্যিই দেখা একটি পিয়ার। DHT পিয়ারদের আলাদা করে আঁকা হয় না — তাদের অবস্থান জানা নেই, ভুয়া অবস্থান দেখানো হয় না।" : "Each star is a peer really seen on your nearby network. DHT peers are not plotted individually — their position is unknown, and no fake position is shown.";
+    out property <string> constellation-empty: bn ? "কাছে এখনো কোনো পিয়ার দেখা যায়নি। একই Wi-Fi-তে আরেকটি ফোনে Aether খুলুন।" : "No nearby peer seen yet. Open Aether on another phone on the same Wi-Fi.";
+    out property <string> constellation-open: bn ? "সংযোগ নক্ষত্রমণ্ডল খুলুন" : "Open connection constellation";
+    out property <string> delivery-route: bn ? "ডেলিভারি রুট" : "Delivery route";
+    out property <string> message-journey: bn ? "বার্তার যাত্রা" : "Message journey";
+    out property <string> send-now: bn ? "এখনই পাঠান" : "Send now";
 
     // Messages
     out property <string> message-hint: bn ? "বার্তা লিখুন…" : "Message…";
@@ -77,6 +85,20 @@ export global S {
     out property <string> endpoint-id: bn ? "এন্ডপয়েন্ট আইডি" : "Endpoint ID";
     out property <string> scan-qr: bn ? "QR স্ক্যান করুন" : "Scan QR";
     out property <string> copy-invite: bn ? "ইনভাইট কপি করুন" : "Copy invite";
+    out property <string> ephemeral-room: bn ? "একবারের রুম QR" : "One-time room QR";
+    out property <string> ephemeral-room-note: bn ? "একবারই স্ক্যান হবে — তারপর QR মরে যাবে। মেয়াদ বেছে নিন:" : "One scan only — then the QR dies. Choose how long it lives:";
+    out property <string> ephemeral-room-expiry: bn ? "রুম QR-এর মেয়াদ" : "Room QR expiry";
+    out property <string> ephemeral-room-ttl-1m: bn ? "১ মিনিট" : "1 min";
+    out property <string> ephemeral-room-ttl-10m: bn ? "১০ মিনিট" : "10 min";
+    out property <string> ephemeral-room-ttl-1h: bn ? "১ ঘণ্টা" : "1 hour";
+    out property <string> ephemeral-room-ttl-1d: bn ? "১ দিন" : "1 day";
+    out property <string> ephemeral-room-ttl-7d: bn ? "৭ দিন" : "7 days";
+    out property <string> ephemeral-room-ttl-long-warning: bn ? "লম্বা মেয়াদ মানে QR-এর ছবি অনেকক্ষণ কাজ করবে। সামনে থাকলে ১ বা ১০ মিনিটই নিরাপদ।" : "A long expiry means a photo of this QR keeps working. In person, 1 or 10 minutes is safer.";
+    out property <string> ephemeral-rooms-title: bn ? "আপনার একবারের রুম" : "Your one-time rooms";
+    out property <string> ephemeral-rooms-empty: bn ? "কোনো রুম নেই। উপরে একটা বানালে এখানে দেখা যাবে, মেয়াদ শেষ হলে মুছে যাবে।" : "No rooms yet. Create one above and it will show here until it expires.";
+    out property <string> ephemeral-room-revoke: bn ? "বাতিল করুন" : "Revoke";
+    out property <string> ephemeral-rooms-revoke-all: bn ? "সব live রুম বাতিল করুন" : "Revoke all live rooms";
+    out property <string> ephemeral-rooms-refresh: bn ? "তালিকা হালনাগাদ করুন" : "Refresh list";
     out property <string> your-profile: bn ? "আপনার প্রোফাইল — এই ডিভাইস" : "Your profile — this device";
 
     // Calls
@@ -95,9 +117,14 @@ export global S {
     out property <string> earpiece: bn ? "ইয়ারপিস" : "Earpiece";
     out property <string> volume: bn ? "ভলিউম" : "Volume";
     out property <string> participant-volume: bn ? "অংশগ্রহণকারীর ভলিউম" : "Participant volume";
+    out property <string> spatial-audio: bn ? "স্পেশাল অডিও রুম" : "Spatial audio room";
+    out property <string> spatial-audio-note: bn ? "গ্রুপ কলে প্রত্যেকের কণ্ঠ আলাদা দিক থেকে আসবে। হেডফোনে সবচেয়ে ভালো শোনা যায়; ফোনের স্পিকারে প্রায় বোঝা যায় না।" : "In group calls each voice comes from its own direction. Best on headphones; barely noticeable on the phone speaker.";
     out property <string> volume-boost-note: bn ? "০% = নীরব · ১০০% = স্বাভাবিক · ২০০% পর্যন্ত বাড়ানো যায়" : "0% mute · 100% normal · boost up to 200%";
     out property <string> waiting-video: bn ? "পিয়ারের ভিডিওর অপেক্ষায়…" : "Waiting for peer video…";
     out property <string> incoming-call: bn ? "ইনকামিং কল" : "Incoming call";
+    out property <string> call-waiting: bn ? "অপেক্ষমাণ কল" : "Call waiting";
+    out property <string> end-and-answer: bn ? "শেষ করে উত্তর দিন" : "End & answer";
+    out property <string> call-waiting-note: bn ? "উত্তর দিলে চলমান কল শেষ হয়ে যাবে।" : "Answering ends the current call.";
     // Calls tab + call history (Signal style)
     out property <string> calls: bn ? "কল" : "Calls";
     out property <string> call-history: bn ? "কল হিস্ট্রি" : "Call history";
@@ -204,6 +231,12 @@ export global S {
     out property <string> add-to-folder: bn ? "ফোল্ডারে যোগ করুন" : "Add to folder";
     out property <string> remove-from-folder: bn ? "ফোল্ডার থেকে সরান" : "Remove from folder";
     out property <string> folder-rename-hint: bn ? "নতুন ফোল্ডারের নাম…" : "New folder name…";
+    out property <string> pin-folder: bn ? "ফোল্ডার পিন করুন" : "Pin folder";
+    out property <string> unpin-folder: bn ? "ফোল্ডার আনপিন করুন" : "Unpin folder";
+    out property <string> move-folder-left: bn ? "ফোল্ডার বামে সরান" : "Move folder left";
+    out property <string> move-folder-right: bn ? "ফোল্ডার ডানে সরান" : "Move folder right";
+    out property <string> folder-rule: bn ? "নিয়ম:" : "Rule:";
+    out property <string> rule-manual: bn ? "ম্যানুয়াল" : "Manual";
     out property <string> disappearing-label: bn ? "অদৃশ্য: " : "Disappearing: ";
     out property <string> forwarded-from: bn ? "ফরোয়ার্ড করেছেন " : "Forwarded from ";
     out property <string> no-chat-selected: bn ? "কোনো চ্যাট বেছে নেওয়া হয়নি" : "No chat selected";
@@ -229,6 +262,14 @@ export global S {
     out property <string> minutes-from-now: bn ? "মিনিট পরে" : "minutes from now";
     out property <string> schedule: bn ? "সময় নির্ধারণ করুন" : "Schedule";
     out property <string> scheduled-in-chat: bn ? "এই চ্যাটে নির্ধারিত:" : "Scheduled in this chat:";
+    out property <string> schedule-note: bn ? "বার্তাটি এই ডিভাইস থেকে যাবে। সময়ে অ্যাপ/ডিভাইস বন্ধ থাকলে পরেরবার খুললেই পাঠানো হবে; পিয়ার অফলাইন থাকলে আবার চেষ্টা চলবে।" : "Sent from this device. If the app or device is off at the time, it sends on next launch; if the peer is offline it keeps retrying.";
+    out property <string> schedule-none: bn ? "এই চ্যাটে কোনো নির্ধারিত বার্তা নেই।" : "No scheduled messages in this chat.";
+    out property <string> schedule-preset-15m: bn ? "১৫ মিনিট" : "15 min";
+    out property <string> schedule-preset-1h: bn ? "১ ঘণ্টা" : "1 hour";
+    out property <string> schedule-preset-3h: bn ? "৩ ঘণ্টা" : "3 hours";
+    out property <string> schedule-preset-1d: bn ? "আগামীকাল" : "Tomorrow";
+    out property <string> schedule-delay-label: bn ? "কত মিনিট পরে পাঠাবেন" : "Minutes from now to send";
+    out property <string> schedule-editing: bn ? "নির্ধারিত বার্তা সম্পাদনা হচ্ছে — Schedule চাপলে নতুন লেখা ও সময় সংরক্ষিত হবে।" : "Editing a scheduled message — tap Schedule to save the new text and time.";
     out property <string> live-location-note: bn ? "লাইভ লোকেশন — GPS ফিক্স ব্যবহার করুন, অথবা স্থানাঙ্ক পেস্ট করুন (দশমিক ডিগ্রি)। GPS ফিক্স আসল নির্ভুলতাসহ শেয়ার হয়; পেস্ট করা স্থানাঙ্ক ম্যানুয়াল হিসেবে শেয়ার হয়, কখনো GPS হিসেবে নয়। শেয়ারিং সম্মতি-নির্ভর এবং মেয়াদ শেষ হয়।" : "Live location — use your GPS fix, or paste coordinates (decimal degrees). A GPS fix is shared with its real accuracy; pasted coordinates are shared as manual, never as GPS. Sharing is consent-gated and expires.";
     out property <string> use-my-location-gps: bn ? "আমার লোকেশন ব্যবহার করুন (GPS)" : "Use my location (GPS)";
     out property <string> latitude: bn ? "অক্ষাংশ" : "Latitude";
@@ -371,6 +412,28 @@ export global S {
     out property <string> dht-discovery: bn ? "DHT আবিষ্কার" : "DHT discovery";
     out property <string> dht-discovery-note: bn ? "DHT আবিষ্কার ডিফল্টভাবে চালু। চালু থাকলে এই ডিভাইস তার সরাসরি IP ঠিকানা পাবলিক স্বাক্ষরিত রেকর্ডে প্রকাশ করে যাতে অন্যরা এন্ডপয়েন্ট আইডি দিয়ে খুঁজে পায়, এবং পিয়ার নেটওয়ার্কে যোগ দিতে চারটি DHT বুটস্ট্র্যাপ নোডে (router.bittorrent.com:6881, dht.transmissionbt.com:6881, dht.libtorrent.org:25401, relay.pkarr.org:6881) যোগাযোগ করে। কোনো কেন্দ্রীয় সার্ভার নেই, অ্যাকাউন্ট নেই, বার্তা কোথাও সংরক্ষিত হয় না — কিন্তু আপনার এন্ডপয়েন্ট আইডি জানা যে কারো কাছে আপনার সরাসরি IP দৃশ্যমান। তখন সার্ভার ছাড়াই সারা বিশ্বে এন্ডপয়েন্ট আইডি দিয়ে ডায়াল করা যায়। শুধু ইনভাইট বা LAN দিয়ে খুঁজে পাওয়া যায় এমন রাখতে বন্ধ করুন। পুনরায় চালুর পর কার্যকর হয়।" : "DHT discovery is on by default. When on, this device publishes its direct IP address in a public signed record so others can find it by endpoint ID, and it contacts the four DHT bootstrap nodes (router.bittorrent.com:6881, dht.transmissionbt.com:6881, dht.libtorrent.org:25401, relay.pkarr.org:6881) to join the peer network. No central server, no account, no messages stored anywhere — but your direct IP is visible to anyone who knows your endpoint ID. Dialing by endpoint ID then works worldwide, with no server. Turn it off to stay findable only by invite or on your LAN. Takes effect after a restart.";
     out property <string> messages-privacy-heading: bn ? "বার্তা ও গোপনীয়তা" : "MESSAGES & PRIVACY";
+    out property <string> mute-1h: bn ? "১ ঘণ্টা" : "1 hour";
+    out property <string> mute-8h: bn ? "৮ ঘণ্টা" : "8 hours";
+    out property <string> mute-1d: bn ? "১ দিন" : "1 day";
+    out property <string> mute-1w: bn ? "১ সপ্তাহ" : "1 week";
+    out property <string> mute-always: bn ? "সবসময়" : "Always";
+    out property <string> mute-notifications: bn ? "বিজ্ঞপ্তি মিউট করুন" : "Mute notifications";
+    out property <string> notif-profiles: bn ? "বিজ্ঞপ্তি প্রোফাইল" : "Notification profiles";
+    out property <string> notif-profiles-note: bn ? "প্রোফাইল চালু থাকলে বেছে নেওয়া ব্যতিক্রমী চ্যাট ছাড়া সব বিজ্ঞপ্তি বন্ধ থাকবে। এখনই চালু করুন অথবা সাপ্তাহিক সময়সূচি দিন (ডিভাইসের স্থানীয় সময়)। কলও নীরব থাকবে, যদি না প্রোফাইলে কল অনুমোদন করেন বা কলকারী ব্যতিক্রমী তালিকায় থাকে।" : "While a profile is on, every notification is silenced except the chats you allow. Turn one on now, or give it a weekly schedule (device local time). Calls are silenced too, unless the profile allows calls or the caller is an allowed exception.";
+    out property <string> notif-profile-new-hint: bn ? "নতুন প্রোফাইলের নাম (যেমন: কাজ, ঘুম)" : "New profile name (e.g. Work, Sleep)";
+    out property <string> notif-profile-create: bn ? "প্রোফাইল তৈরি করুন" : "Create profile";
+    out property <string> notif-profile-delete: bn ? "প্রোফাইল মুছুন" : "Delete profile";
+    out property <string> notif-profile-turn-on: bn ? "এখন চালু করুন" : "Turn on now";
+    out property <string> notif-profile-turn-off: bn ? "বন্ধ করুন" : "Turn off";
+    out property <string> notif-profile-for-1h: bn ? "১ ঘণ্টার জন্য" : "For 1 hour";
+    out property <string> notif-profile-for-8h: bn ? "৮ ঘণ্টার জন্য" : "For 8 hours";
+    out property <string> notif-profile-until-off: bn ? "বন্ধ না করা পর্যন্ত" : "Until turned off";
+    out property <string> notif-profile-schedule: bn ? "সময়সূচি" : "Schedule";
+    out property <string> notif-profile-schedule-save: bn ? "সময়সূচি সংরক্ষণ করুন" : "Save schedule";
+    out property <string> notif-profile-allow-calls: bn ? "কল বাজতে দিন" : "Allow calls to ring";
+    out property <string> notif-profile-allowed: bn ? "যেসব চ্যাট তবুও বিজ্ঞপ্তি দেবে" : "Chats that still notify";
+    out property <string> notif-profile-allowed-count: bn ? "টি ব্যতিক্রমী চ্যাট" : "allowed chats";
+    out property <string> notif-profile-edit: bn ? "সম্পাদনা" : "Edit";
     out property <string> notifications: bn ? "বিজ্ঞপ্তি" : "Notifications";
     out property <string> notifications-note: bn ? "বিজ্ঞপ্তি ডিফল্টভাবে চালু। চালু থাকলে আসা বার্তা পুশ পরিবেশকের মাধ্যমে অ্যাপকে জাগায় (Android-এ UnifiedPush — অ্যাপ বন্ধ থাকা অবস্থায় পুশ পেতে একটি ইনস্টল করুন, যেমন ntfy; ডেস্কটপে শুধু স্থানীয় বিজ্ঞপ্তি দেখায়)। জাগানোর পিংয়ে শুধু আপনার এন্ডপয়েন্ট আইডি থাকে, বার্তার বিষয়বস্তু কখনো নয়। বিজ্ঞপ্তি বন্ধ করলে পরিবেশক থেকে নিবন্ধন বাতিল হয় এবং প্রকাশিত এন্ডপয়েন্ট মুছে যায় যাতে পিয়াররা পিং বন্ধ করে। সংরক্ষণে ট্যাপ করলে, অথবা নিচের নিবন্ধন বাতিল দিয়ে সঙ্গে সঙ্গে কার্যকর হয়।" : "Notifications are on by default. When on, incoming messages wake the app through a push distributor (UnifiedPush on Android — install one, e.g. ntfy, to receive pushes while the app is closed; desktop shows local notifications only). Wake pings carry only your endpoint id, never message content. Turning notifications off unregisters from the distributor and clears the published endpoint so peers stop pinging it. Takes effect when you tap Save, or immediately with Unregister below.";
     out property <string> push-endpoint-label: bn ? "পুশ এন্ডপয়েন্ট: " : "Push endpoint: ";
@@ -389,6 +452,7 @@ export global S {
     out property <string> use-peer-help: bn ? "আমার বার্তায় পিয়ার সাহায্য নিন" : "Use peer help for my messages";
     out property <string> use-peer-help-note: bn ? "ডিফল্টভাবে বন্ধ। চালু থাকলে সরাসরি পাঠানো ব্যর্থ হলে সারিতে থাকা বার্তা সম্মত পিয়ার রিলে দিয়ে যাবে, অথবা সিল করে বাহকের কাছে জমা থাকবে। বার্তা প্রাপকের রসিদ না আসা পর্যন্ত সারিতেই দেখাবে — জমা মানেই পৌঁছানো নয়।" : "Off by default. When on, a queued message whose direct send fails goes through a consenting peer relay, or is sealed and deposited with a carrier. It still shows as queued until the recipient's own receipt arrives — deposited is not delivered.";
     out property <string> typing-indicators: bn ? "টাইপিং নির্দেশক" : "Typing indicators";
+    out property <string> typing-indicators-note: bn ? "চালু থাকলে অন্যরা দেখতে পারবে আপনি লিখছেন কিনা, আর আপনিও তাদের লেখা দেখতে পারবেন। বন্ধ করলে কেউ কারো টাইপিং দেখতে পারবে না। সঙ্গে সঙ্গে কার্যকর হয়।" : "When on, others can see when you are typing, and you can see when they are typing. Turn it off and nobody sees typing either way. Takes effect immediately.";
     out property <string> presence-privacy: bn ? "অনলাইন অবস্থা কে দেখতে পারবে" : "Who can see my online status";
     out property <string> presence-everyone: bn ? "সবাই" : "Everyone";
     out property <string> presence-contacts: bn ? "শুধু যোগাযোগ" : "Contacts only";
@@ -396,8 +460,26 @@ export global S {
     out property <string> presence-privacy-note: bn ? "আপনার অনলাইন/শেষ দেখা অবস্থা কে দেখতে পারবে তা বেছে নিন। কেউ না বেছে নিলে আপনিও কারো অবস্থা দেখতে পারবেন না। সঙ্গে সঙ্গে কার্যকর হয়।" : "Choose who can see when you are online or were last seen. If you choose Nobody, you will not see anyone else's status either. Takes effect immediately.";
     // Screen lock (Signal style PIN + biometric)
     out property <string> screenshot-block: bn ? "স্ক্রিনশট ব্লক করুন" : "Block screenshots";
+    out property <string> qr-copy-warning-off: bn ? "সতর্কতা: স্ক্রিনশট ব্লক বন্ধ — স্ক্রিনশট, রেকর্ডিং বা অন্য ক্যামেরা এই QR হুবহু কপি করতে পারে। কপি করা invite QR দেখানোর মতোই কাজ করে: স্থায়ী invite পরে আবার ব্যবহার করা যায়, একবারের রুম মেয়াদ শেষ বা বাতিল না হওয়া পর্যন্ত কাজ করে। শুধু বিশ্বস্ত মানুষকে দেখান।" : "Warning: screenshot blocking is off — a screenshot, recording, or another camera can copy this QR exactly. A copied invite works just like showing it: a permanent invite can be reused later, and a one-time room works until it expires or you revoke it. Show it only to someone you trust.";
+    out property <string> qr-copy-warning-on: bn ? "স্ক্রিনশট ব্লক চালু: এই ডিভাইসে স্ক্রিনশট/রেকর্ডিং ব্লক হবে, কিন্তু অন্য ক্যামেরা তবু QR কপি করতে পারে। কপি করা invite QR দেখানোর মতোই কাজ করে — স্থায়ী invite আবার ব্যবহারযোগ্য, একবারের রুম মেয়াদ/বাতিল পর্যন্ত।" : "Screenshot blocking is on: screenshots and recording on this device are blocked, but another camera can still copy the QR. A copied invite works just like showing it — a permanent invite is reusable, a one-time room lasts until expiry or revocation.";
+    out property <string> qr-copy-warning-desktop: bn ? "সতর্কতা: স্ক্রিনশট, রেকর্ডিং বা অন্য ক্যামেরা এই QR হুবহু কপি করতে পারে। কপি করা invite QR দেখানোর মতোই কাজ করে: স্থায়ী invite পরে আবার ব্যবহার করা যায়, একবারের রুম মেয়াদ শেষ বা বাতিল না হওয়া পর্যন্ত কাজ করে। শুধু বিশ্বস্ত মানুষকে দেখান।" : "Warning: a screenshot, recording, or another camera can copy this QR exactly. A copied invite works just like showing it: a permanent invite can be reused later, and a one-time room works until it expires or you revoke it. Show it only to someone you trust.";
+    out property <string> clipboard-honesty-note: bn ? "কপি করলে invite সিস্টেম ক্লিপবোর্ডে যায়। Android 13+ এ Aether এটিকে sensitive হিসেবে চিহ্নিত করে যাতে প্রিভিউ লুকানো থাকে, কিন্তু ক্লিপবোর্ড history, keyboard বা যেখানে paste করবেন সেই অ্যাপ কপি রাখতে পারে। শুধু বিশ্বস্ত জায়গায় paste করুন, পরে ক্লিপবোর্ড পরিষ্কার করুন।" : "Copying puts the invite on the system clipboard. On Android 13+ Aether marks it sensitive so the preview is hidden, but clipboard history, your keyboard, or the app you paste into may keep a copy. Paste only somewhere you trust, then clear the clipboard.";
+    out property <string> safety-qr-warning: bn ? "এই QR গোপন চাবি নয়, কিন্তু স্ক্রিনশট প্রমাণও নয় — পুরনো ছবি আবার দেখানো যায়। যাচাইয়ের জন্য সামনে থাকা মানুষের ফোন থেকে live scan করুন বা অন্য মাধ্যমে নম্বর মেলান।" : "This QR is not a secret key, but a screenshot of it is not proof either — an old image can be shown again. For verification, scan it live from the person's phone or compare the number out of band.";
+    out property <string> external-handoff-title: bn ? "Aether-এর বাইরে পাঠাবেন?" : "Send outside Aether?";
+    out property <string> external-handoff-share: bn ? "Share sheet থেকে যে অ্যাপ বেছে নেবেন, সেটি এই ফাইলের পাঠযোগ্য (plaintext) কপি পাবে। সেই অ্যাপ বা প্রাপক ফাইলটি সংরক্ষণ, forward বা upload করতে পারে — Aether তা ফিরিয়ে নিতে বা মুছতে পারবে না। ফাইলের ভেতরের metadata-ও সঙ্গে যেতে পারে।" : "The app you pick in the share sheet will receive a readable (plaintext) copy of this file. That app or its recipient can save, forward, or upload it — Aether cannot take it back or delete it. Metadata inside the file may travel with it.";
+    out property <string> external-handoff-open: bn ? "অন্য অ্যাপে খুললে সেই অ্যাপ এই ফাইলের পাঠযোগ্য (plaintext) কপি পাবে। সেটি ফাইল সংরক্ষণ, forward বা upload করতে পারে — Aether তা ফিরিয়ে নিতে বা মুছতে পারবে না। ফাইলের ভেতরের metadata-ও সঙ্গে যেতে পারে।" : "Opening this in another app gives that app a readable (plaintext) copy. It may save, forward, or upload the file — Aether cannot take it back or delete it. Metadata inside the file may travel with it.";
+    out property <string> external-handoff-save: bn ? "Save করলে ফাইলটি Aether-এর এনক্রিপ্ট করা জায়গা ছেড়ে shared storage-এ পাঠযোগ্য (plaintext) কপি হিসেবে যাবে। অন্য অ্যাপ বা ডিভাইসে প্রবেশাধিকার থাকা কেউ তা পড়তে, কপি বা upload করতে পারে — Aether তা ফিরিয়ে নিতে পারবে না।" : "Saving writes a readable (plaintext) copy outside Aether's encrypted storage, into shared storage. Other apps or anyone with access to the device may read, copy, or upload it — Aether cannot take it back.";
+    out property <string> external-handoff-continue: bn ? "বুঝেছি, চালিয়ে যান" : "I understand, continue";
     out property <string> screenshot-block-note: bn ? "চালু থাকলে এই অ্যাপের স্ক্রিনশট ও স্ক্রিন রেকর্ডিং ব্লক হবে এবং সাম্প্রতিক অ্যাপের তালিকায় প্রিভিউ ফাঁকা দেখাবে (Signal-এর স্ক্রিন সিকিউরিটি)। নিজের স্ক্রিন শেয়ার করলেও এই অ্যাপ কালো দেখাবে। অন্য ফোনের ক্যামেরা দিয়ে ছবি তোলা এতে আটকায় না।" : "When on, screenshots and screen recording of this app are blocked and the preview in the recents list is blank (Signal's screen security). Sharing your own screen will also show this app as black. It cannot stop a photo taken with another phone's camera.";
     out property <string> incognito-keyboard: bn ? "ইনকগনিটো কীবোর্ড" : "Incognito keyboard";
+    out property <string> cover-traffic: bn ? "কভার ট্রাফিক" : "Cover traffic";
+    out property <string> cover-off: bn ? "বন্ধ" : "Off";
+    out property <string> cover-light: bn ? "হালকা" : "Light";
+    out property <string> cover-standard: bn ? "সাধারণ" : "Standard";
+    out property <string> cover-traffic-note: bn ? "চালু থাকলে নীরব সময়ে মাঝে মাঝে ডিকয় (ভুয়া) এনক্রিপ্টেড ফ্রেম যায়, যাতে নেটওয়ার্ক পর্যবেক্ষক ঠিক কখন আপনি সক্রিয় তা সহজে বুঝতে না পারে — Signal-এ এটা নেই। সৎ সীমা: যার কাছে যায় সে ডিকয় চিনতে পারে, আপনার IP তবু নেটওয়ার্কে দেখা যায়, এটা Tor নয়। ব্যাটারি ও ডেটা খরচ হয় বলে ডিফল্ট বন্ধ; মিটারড নেটওয়ার্ক ও কম ব্যাটারিতে নিজে থেকেই থামে।" : "When on, decoy encrypted frames fill silence gaps so a network observer cannot easily tell exactly when you are active — Signal does not have this. Honest limits: the contact receiving a decoy can tell it is one, your IP is still visible to the network, and this is not Tor. It costs battery and data, so it is off by default and pauses on metered links and low battery.";
+    out property <string> keep-chats-archived: bn ? "চ্যাট আর্কাইভেই রাখুন" : "Keep chats archived";
+    out property <string> keep-chats-archived-note: bn ? "চালু থাকলে আর্কাইভ করা চ্যাটে নতুন মেসেজ এলেও তা আর্কাইভেই থাকবে, মূল তালিকায় ফিরবে না — নিজে আন-আর্কাইভ করতে হবে (Signal-এর মতো)। বন্ধ থাকলে নতুন মেসেজ এলেই চ্যাট মূল তালিকায় ফিরে আসে। নোটিফিকেশন দুই ক্ষেত্রেই একই থাকে; নোটিফিকেশন বন্ধ করতে চ্যাট মিউট করুন।" : "When on, an archived chat stays archived when a new message arrives — it does not return to the main list until you un-archive it yourself (like Signal). When off, a new message brings the chat back to the main list. Notifications are the same either way; mute the chat to silence them.";
+    out property <string> unarchive: bn ? "আন-আর্কাইভ" : "Unarchive";
     out property <string> incognito-keyboard-note: bn ? "চালু থাকলে অ্যাপ কীবোর্ডকে অনুরোধ করে এই অ্যাপে লেখা থেকে কিছু না শিখতে (Signal-এর ইনকগনিটো কীবোর্ড)। Gboard-এর মতো কীবোর্ড এটা মানে এবং ইনকগনিটো আইকন দেখায়; যেসব কীবোর্ড এই অনুরোধ উপেক্ষা করে, সেগুলো শিখতেই থাকবে — কোনো অ্যাপই তা জোর করে থামাতে পারে না।" : "When on, the app asks the keyboard not to learn from what you type here (Signal's incognito keyboard). Keyboards like Gboard honour this and show an incognito icon; a keyboard that ignores the request will keep learning — no app can force it to stop.";
     out property <string> app-lock-heading: bn ? "স্ক্রিন লক" : "Screen lock";
     out property <string> app-lock: bn ? "স্ক্রিন লক" : "Screen lock";

@@ -23,7 +23,7 @@ use ndk_sys as ffi;
 use crate::android_vp8::{COLOR_FORMAT_YUV420_PLANAR, yuv_buffer_to_rgba};
 
 #[link(name = "mediandk")]
-extern "C" {}
+unsafe extern "C" {}
 
 /// `AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM`.
 const FLAG_EOS: u32 = 4;

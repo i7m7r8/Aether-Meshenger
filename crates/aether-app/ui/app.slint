@@ -103,8 +103,46 @@ struct ChatItem {
     presence-known: bool,
     presence-label: string,
     typing: bool,
+    // Group rows name the typers ("Alice and Bob are
+    // typing..."); empty for direct rows, which show the
+    // plain localised S.typing instead.
+    typing-text: string,
     avatar-index: int,
     verified: bool,
+    archived: bool,
+    // Per-chat mute (Signal durations): bell-off in the row,
+    // grey unread badge; `mute-label` is the localised
+    // remaining-time text from Rust (empty when unmuted).
+    muted: bool,
+    mute-label: string,
+}
+
+// One notification profile row (Settings). Rust fills status
+// / schedule text from the real book; `manual` is the
+// turned-on-now activation, `active` includes schedules.
+struct ProfileItem {
+    id: string,
+    name: string,
+    active: bool,
+    manual: bool,
+    status: string,
+    schedule-enabled: bool,
+    schedule-text: string,
+    allow-calls: bool,
+    allowed-count: int,
+}
+
+// One schedule day chip in the profile editor.
+struct ProfileDayItem {
+    label: string,
+    selected: bool,
+}
+
+// One allowed-exception chat row in the profile editor.
+struct ProfileChatItem {
+    id: string,
+    name: string,
+    allowed: bool,
 }
 
 // One story ring in the Signal stories row. Rust fills this
@@ -117,6 +155,13 @@ struct GroupTileItem {
     image: image,
     live: bool,
     speaking: bool,
+    // Live smoothed audio level 0.0..1.0 and the ring
+    // intensity derived from it (sqrt curve, muted = 0).
+    level: float,
+    ring: float,
+    // Active-speaker spotlight: enlarged stage tile.
+    spotlight: bool,
+    muted: bool,
     // Per-peer volume gain 0.0 mute .. 1.0 unity .. 2.0
     // boost, fed from the pipeline mixer by Rust.
     volume: float,
@@ -241,6 +286,30 @@ struct MessageItem {
     // message (localised in Rust; empty elsewhere). No time is
     // shown until the store records receipt times.
     seen-label: string,
+    // Queued-message retry countdown chip (Rust fills from the
+    // delivery planner's retry gate; empty unless this is an
+    // own queued message). Ticks down once a second in place.
+    retry-label: string,
+}
+
+// One message-journey timeline step (Rust fills from recorded
+// events only). `state`: done | current | pending | failed |
+// hidden. `last` hides the connecting line under the dot.
+struct JourneyStepItem {
+    label: string,
+    detail: string,
+    state: string,
+    last: bool,
+}
+
+// One delivery-route explanation row (Rust fills from the
+// learned planner book). `state`: first | backup | parked |
+// member; badge text is localised in Rust.
+struct RouteRowItem {
+    badge: string,
+    label: string,
+    detail: string,
+    state: string,
 }
 
 struct ContactItem {
@@ -277,6 +346,17 @@ struct LinkedDeviceItem {
     primary: bool,
 }
 
+// One issued one-time room row (My QR panel). Rust fills
+// status/detail from the real issuer book; `revocable` is
+// true only while the room is live (active, unexpired).
+struct EphemeralRoomItem {
+    id: string,
+    pseudonym: string,
+    status: string,
+    detail: string,
+    revocable: bool,
+}
+
 struct GroupItem {
     id: string,
     name: string,
@@ -307,12 +387,19 @@ struct FolderItem {
     count: int,
     unread: int,
     unread-text: string,
+    pinned: bool,
+    rule-code: string,
 }
 
 struct ScheduledItem {
     id: string,
     text: string,
     time: string,
+    // Failed rows show the reason and a Send-now retry;
+    // pending rows auto-retrying after a transient failure
+    // show that in `detail` too. Empty detail = plain pending.
+    failed: bool,
+    detail: string,
 }
 
 struct LiveLocationItem {
@@ -452,6 +539,21 @@ export component AppWindow inherits Window {
     in-out property <string> call-peer: "";
     in-out property <string> call-peer-id: "";
     in-out property <float> call-peer-volume: 1.0;
+    // Local PiP audio ring 0..1 (own mic, sqrt curve, muted
+    // dark) + quality-coach grade code / localised pill text,
+    // set from Rust `refresh_call_coach` at ~8 Hz. Empty grade
+    // hides the pill (no connected call, never stale).
+    in-out property <float> call-local-ring: 0.0;
+    in-out property <string> call-coach-grade: "";
+    in-out property <string> call-coach-text: "";
+    // Pre-call readiness pill (Rust `call_readiness`):
+    // verdict code + one-line localised summary, set when
+    // dialing starts, cleared once media connects (coach
+    // pill owns quality from then). Empty hides it.
+    in-out property <string> call-readiness-code: "";
+    in-out property <string> call-readiness-text: "";
+    // Spatial audio rooms toggle (persisted by Rust).
+    in-out property <bool> spatial-audio: false;
     // Per-peer volume panel starts collapsed (Signal keeps the
     // stage clean); the pill above the control bar expands it.
     // Reset on end-call so the next call starts collapsed too.
@@ -485,6 +587,10 @@ export component AppWindow inherits Window {
         : call-state-code == "idle" && call-state == "Idle" ? S.call-idle
         : call-state;
     in-out property <bool> incoming-call: false;
+    // Call waiting: a second caller held over the live
+    // call (set by Rust `sync_call_ui`).
+    in-out property <bool> waiting-call: false;
+    in-out property <string> waiting-call-peer: "";
     in-out property <bool> call-muted: false;
     // True on Android, where calls route through AudioManager
     // (`MODE_IN_COMMUNICATION` + speakerphone); false on
@@ -532,6 +638,10 @@ export component AppWindow inherits Window {
     in-out property <int> folder-archived-count: 0;
     in-out property <string> folder-archived-text: "";
     in-out property <string> folder-rename-input: "";
+    // Selected custom folder's table state (pin + rule preset),
+    // set from Rust with the tabs.
+    in-out property <bool> folder-pinned: false;
+    in-out property <string> folder-rule-code: "manual";
     in-out property <[PinnedItem]> pinned-items: [];
     in-out property <[ScheduledItem]> scheduled-items: [];
     in-out property <[LiveLocationItem]> live-locations: [];
@@ -540,6 +650,11 @@ export component AppWindow inherits Window {
     in-out property <string> more-actions-for: "";
     in-out property <bool> show-schedule-panel: false;
     in-out property <string> schedule-delay-minutes: "60";
+    // Scheduled rows in the open chat (badge on the attach
+    // chip + panel header), and the row being edited in the
+    // composer ("" = scheduling a new message).
+    in-out property <int> scheduled-count: 0;
+    in-out property <string> scheduled-edit-id: "";
     in-out property <string> peer-search-input: "";
     in-out property <string> peer-search-status: "";
     in-out property <string> peer-search-result: "";
@@ -580,6 +695,12 @@ export component AppWindow inherits Window {
     in-out property <bool> qr-scanning: false;
     in-out property <string> qr-scan-status: "";
     in-out property <image> qr-scan-preview-image;
+    in-out property <[EphemeralRoomItem]> ephemeral-rooms: [];
+    // Room expiry picker (seconds): 60 / 600 / 3600 / 86400 /
+    // 604800 presets only, validated again in Rust. Session-
+    // only by design — every launch starts at the 10-minute
+    // default so a long-lived QR is never a sticky setting.
+    in-out property <int> ephemeral-room-ttl-secs: 600;
     in-out property <string> chats-error: "";
     in-out property <string> contacts-error: "";
     in-out property <string> groups-error: "";
@@ -665,6 +786,10 @@ export component AppWindow inherits Window {
     // real DHT/mDNS state — never invented counts.
     in-out property <string> node-state: "off";
     in-out property <string> node-label: "";
+    // Connection constellation overlay (innovation): real LAN
+    // peers plotted as stars around you; summary from Rust.
+    in-out property <bool> constellation-visible: false;
+    in-out property <string> constellation-summary: "";
     in-out property <[StoryItem]> stories: [];
     // Stories (Signal): row hidden entirely when privacy is
     // "hidden" (reciprocity); viewer/composer state from Rust.
@@ -732,8 +857,25 @@ export component AppWindow inherits Window {
     // Message sheet target reuses `more-actions-for` (msg id);
     // `sheet-msg-mine` gates Edit/Delete rows in the sheet.
     property <bool> sheet-msg-mine: false;
+    // Own queued message: sheet offers Send now (force retry).
+    property <bool> sheet-msg-queued: false;
+    // Message journey sheet (long-press -> Message journey):
+    // honest delivery-path timeline, filled by Rust.
+    in-out property <bool> journey-visible: false;
+    in-out property <[JourneyStepItem]> journey-steps: [];
+    in-out property <string> journey-note: "";
+    // Delivery-route explanation sheet (chat long-press ->
+    // Delivery route): learned planner order, filled by Rust.
+    in-out property <bool> route-visible: false;
+    in-out property <[RouteRowItem]> route-rows: [];
+    in-out property <string> route-title: "";
+    in-out property <string> route-note: "";
     // Chat sheet target (long-press / swipe-left on a chat row).
     property <string> sheet-chat-name: "";
+    property <string> sheet-chat-id: "";
+    property <bool> sheet-chat-muted: false;
+    property <string> sheet-chat-mute-label: "";
+    property <bool> sheet-chat-archived: false;
     property <string> sheet-chat-initial: "";
     property <int> sheet-chat-avatar-index: 0;
     // Shared-element avatar flight: row avatar (52px) morphs to
@@ -762,6 +904,18 @@ export component AppWindow inherits Window {
     // settings (loaded from the store, saved on Save)
     in-out property <string> display-name: "";
     in-out property <bool> notifications: true;
+    // Notification profiles (Settings): list + editor state,
+    // filled by Rust from the encrypted profile book.
+    in-out property <[ProfileItem]> notif-profiles: [];
+    in-out property <string> notif-profile-name-input: "";
+    in-out property <string> profile-editor-id: "";
+    in-out property <string> profile-editor-name: "";
+    in-out property <bool> profile-editor-schedule-enabled: false;
+    in-out property <string> profile-editor-start: "22:00";
+    in-out property <string> profile-editor-end: "07:00";
+    in-out property <bool> profile-editor-allow-calls: false;
+    in-out property <[ProfileDayItem]> profile-editor-days: [];
+    in-out property <[ProfileChatItem]> profile-editor-chats: [];
     // Push notifications (UnifiedPush on Android; desktop uses
     // local notifications only). `push-status` is human status
     // text set from Rust (`push_status_text`) — it never
@@ -820,11 +974,21 @@ export component AppWindow inherits Window {
     // Android only, wired by Rust (`screenshot_block` in
     // ExtraSettings, applied live + at startup).
     in-out property <bool> screenshot-block: false;
+    // External-handoff honesty gate: Open/Share/Save first
+    // stage the action here; nothing leaves Aether until the
+    // user confirms on the sheet below.
+    in-out property <string> external-handoff-kind: "";
+    in-out property <string> external-handoff-message-id: "";
     // Incognito keyboard (Signal style): ask the Android
     // keyboard not to learn from typed text, Android only,
     // wired by Rust (`incognito_keyboard` in ExtraSettings,
     // applied live + at startup).
     in-out property <bool> incognito-keyboard: false;
+    // Cover traffic level: 0 off, 1 light, 2 standard.
+    in-out property <int> cover-traffic: 0;
+    // Keep chats archived (Signal): new message does not
+    // un-archive. Wired by Rust (`keep_chats_archived`).
+    in-out property <bool> keep-chats-archived: false;
     in-out property <bool> app-lock-enabled: false;
     in-out property <bool> app-lock-has-pin: false;
     in-out property <int> app-lock-timeout-secs: 60;
@@ -910,14 +1074,9 @@ export component AppWindow inherits Window {
     in-out property <int> messages-anchor-row: 0;
     in-out property <int> messages-anchor-trigger: 0;
     in-out property <int> messages-bottom-trigger: 0;
-    changed messages-anchor-trigger => {
-        msg-list.ensure-row-visible(messages-anchor-row, ScrollBehavior.instant);
-    }
-    changed messages-bottom-trigger => {
-        if (messages.length > 0) {
-            msg-list.ensure-row-visible(messages.length - 1, ScrollBehavior.instant);
-        }
-    }
+    // Scroll triggers are consumed inside the message ListView
+    // itself: it lives under conditional elements, so its id is
+    // not in scope here (Slint rejects the reference).
     in-out property <[ContactItem]> contacts: [];
     in-out property <[PendingContactItem]> pending-contacts: [];
     in-out property <[AssetItem]> sticker-names: [];
@@ -967,6 +1126,9 @@ export component AppWindow inherits Window {
     // --- callbacks (wired from Rust) ---
     callback send-message(string);
     callback notify-typing(bool);
+    // Sticker picker opened/closed: Rust announces the rich
+    // "choosing a sticker…" action while it is open.
+    callback notify-sticker-picker(bool);
     callback add-contact(string, string);
     callback select-chat(string);
     callback load-older-messages();
@@ -1008,6 +1170,8 @@ export component AppWindow inherits Window {
     callback end-call();
     callback accept-call();
     callback decline-call();
+    callback accept-waiting-call();
+    callback decline-waiting-call();
     // Calls tab: open (marks missed seen), All/Missed
     // filter, clear history, delete one row, row tap opens
     // the chat, call-back dials (peer-id, group-id, video).
@@ -1019,6 +1183,7 @@ export component AppWindow inherits Window {
     callback history-call(string, string, bool);
     callback toggle-mute();
     callback set-peer-volume(string, float);
+    callback spatial-audio-changed(bool);
     callback toggle-camera();
     callback toggle-screen-share();
     callback toggle-speakerphone();
@@ -1044,6 +1209,10 @@ export component AppWindow inherits Window {
     callback start-qr-scan();
     callback cancel-qr-scan();
     callback show-my-qr();
+    callback create-ephemeral-room();
+    callback revoke-ephemeral-room(string);
+    callback revoke-all-ephemeral-rooms();
+    callback refresh-ephemeral-rooms();
     callback hide-my-qr();
     callback open-settings();
     // App updates (Settings → About).
@@ -1067,6 +1236,7 @@ export component AppWindow inherits Window {
     callback reduced-motion-changed(bool);
     callback presence-privacy-changed(string);
     callback read-receipts-changed(bool);
+    callback typing-indicators-changed(bool);
     callback always-relay-calls-changed(bool);
     // Screen lock: enable/disable (disable verifies the
     // current PIN field in Rust), set/change PIN
@@ -1074,7 +1244,9 @@ export component AppWindow inherits Window {
     // biometric toggle, PIN pad submit, biometric prompt,
     // lock right now.
     callback screenshot-block-changed(bool);
+    callback cover-traffic-changed(int);
     callback incognito-keyboard-changed(bool);
+    callback keep-chats-archived-changed(bool);
     callback app-lock-enabled-changed(bool);
     callback app-lock-set-pin(string, string, string);
     callback app-lock-timeout-changed(int);
@@ -1130,6 +1302,12 @@ export component AppWindow inherits Window {
     callback cancel-forward();
     callback forward-to-chat(string, string);
     callback pin-message(string);
+    callback open-message-journey(string);
+    callback open-route-explain(string);
+    callback refresh-retry-countdown();
+    // Force-retry one own queued message now, bypassing the
+    // planner retry gate (retry chip tap / sheet action).
+    callback send-now-message(string);
     // Polls: create with a question and up to four options
     // (the third and fourth may be empty; at least two options
     // are required), vote for one option by index, close a poll
@@ -1137,11 +1315,37 @@ export component AppWindow inherits Window {
     callback create-poll(string, string, string, string, string);
     callback vote-in-poll(string, int);
     callback close-poll(string);
-    callback schedule-message(string);
+    // Delay minutes + scheduled-row id being edited ("" = new).
+    callback schedule-message(string, string);
     callback cancel-scheduled(string);
+    // Load a scheduled row into the composer for editing.
+    callback edit-scheduled(string);
+    // Re-arm a scheduled row to send on the next tick.
+    callback send-scheduled-now(string);
     callback set-folder-filter(string);
     callback move-chat-to-folder(string, string);
+    callback add-chat-to-folder(string, string);
+    callback toggle-pin-folder(string);
+    callback reorder-folder(string, int);
+    callback set-folder-rule(string, string);
     callback archive-chat(string);
+    // Mute durations (chat sheet): conversation id + preset
+    // code ("1h"|"8h"|"1d"|"1w"|"always"), and unmute.
+    callback mute-chat(string, string);
+    callback unmute-chat(string);
+    // Notification profiles (Settings): create/delete,
+    // turn on now (minutes, <=0 = until turned off) / off,
+    // select for editing, schedule day/save, allow-calls,
+    // allowed-exception toggle. All persist immediately.
+    callback notif-profile-create(string);
+    callback notif-profile-delete(string);
+    callback notif-profile-activate(string, int);
+    callback notif-profile-deactivate();
+    callback notif-profile-select(string);
+    callback notif-profile-toggle-day(string, int);
+    callback notif-profile-save-schedule(string, string, string, bool);
+    callback notif-profile-allow-calls(string, bool);
+    callback notif-profile-toggle-allowed(string, string);
     callback rename-folder(string, string);
     callback delete-folder(string);
     callback search-peer(string);
@@ -1224,6 +1428,14 @@ export component AppWindow inherits Window {
             chats-error = "";
             root.back-to-chats();
         }
+    }
+    // Queued-message retry countdown: one cheap in-place row
+    // patch per second while a conversation is open (Rust
+    // no-ops when nothing is queued).
+    Timer {
+        interval: 1s;
+        running: current-chat != "";
+        triggered => { root.refresh-retry-countdown(); }
     }
     if locked: VerticalLayout {
         Flickable {
@@ -1366,7 +1578,7 @@ export component AppWindow inherits Window {
                             label: node-label == "" ? status-text : node-label;
                             horizontal-stretch: 1;
                             min-width: 0px;
-                            clicked => { current-page = "settings"; settings-error = ""; root.open-settings(); }
+                            clicked => { constellation-visible = true; }
                         }
                         Rectangle {
                             width: 84px; height: 32px; background: col-raised; border-radius: 16px;
@@ -1483,6 +1695,7 @@ export component AppWindow inherits Window {
                                 accessible-action-default => { root.set-folder-filter(folder.name); }
                                 HorizontalLayout {
                                     padding-left: 12px; padding-right: 12px; spacing: 6px;
+                                    if folder.pinned: Icon { name: "pin"; size: 12px; tint: folder-filter == folder.name ? col-on-accent : col-accent-text; y: 14px; }
                                     Text { text: folder.name; font-size: 12px * Theme.font-scale; font-weight: 600; color: folder-filter == folder.name ? col-on-accent : col-text; vertical-alignment: center; }
                                     if folder.unread > 0: Rectangle {
                                         width: 20px; height: 20px; y: 10px; border-radius: 10px;
@@ -1539,6 +1752,49 @@ export component AppWindow inherits Window {
                                 accessible-role: button; accessible-label: S.delete-folder;
                                 accessible-action-default => { root.delete-folder(folder-filter); }
                                 clicked => { root.delete-folder(folder-filter); } }
+                        }
+                    }
+                    // Folder table controls for the selected
+                    // folder: pin (lists first), reorder within
+                    // its pin group, and the auto-include rule
+                    // preset. Explicit membership is multi-folder
+                    // via the chat sheet's Add to folder chips.
+                    if folder-filter != "" && folder-filter != "Archived" && folder-filter != "__unread" && folder-filter != "__personal" && folder-filter != "__groups" && folder-filter != "__channels": Flickable {
+                        height: 36px;
+                        HorizontalLayout {
+                            spacing: 6px; padding-left: 16px; padding-right: 16px;
+                            Rectangle {
+                                height: 36px; background: folder-pinned ? col-accent : col-btn; border-radius: 18px;
+                                accessible-role: button; accessible-label: folder-pinned ? S.unpin-folder : S.pin-folder;
+                                accessible-action-default => { root.toggle-pin-folder(folder-filter); }
+                                HorizontalLayout { padding-left: 12px; padding-right: 12px;
+                                    Text { text: folder-pinned ? S.unpin-folder : S.pin-folder; font-size: 12px * Theme.font-scale; color: folder-pinned ? col-on-accent : col-on-chip; vertical-alignment: center; } }
+                                TouchArea { clicked => { root.toggle-pin-folder(folder-filter); } }
+                            }
+                            Rectangle {
+                                width: 36px; height: 36px; background: col-btn; border-radius: 18px;
+                                accessible-role: button; accessible-label: S.move-folder-left;
+                                accessible-action-default => { root.reorder-folder(folder-filter, -1); }
+                                Text { text: "‹"; font-size: 16px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; }
+                                TouchArea { clicked => { root.reorder-folder(folder-filter, -1); } }
+                            }
+                            Rectangle {
+                                width: 36px; height: 36px; background: col-btn; border-radius: 18px;
+                                accessible-role: button; accessible-label: S.move-folder-right;
+                                accessible-action-default => { root.reorder-folder(folder-filter, 1); }
+                                Text { text: "›"; font-size: 16px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; }
+                                TouchArea { clicked => { root.reorder-folder(folder-filter, 1); } }
+                            }
+                            Text { text: S.folder-rule; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-muted; vertical-alignment: center; }
+                            for rule in [{ code: "manual", label: S.rule-manual }, { code: "groups", label: S.folder-groups }, { code: "channels", label: S.folder-channels }, { code: "personal", label: S.folder-personal }, { code: "unread", label: S.folder-unread }]: Rectangle {
+                                height: 36px; background: folder-rule-code == rule.code ? col-accent : col-btn; border-radius: 18px;
+                                accessible-role: tab; accessible-label: rule.label;
+                                accessible-item-selected: folder-rule-code == rule.code;
+                                accessible-action-default => { root.set-folder-rule(folder-filter, rule.code); }
+                                HorizontalLayout { padding-left: 12px; padding-right: 12px;
+                                    Text { text: rule.label; font-size: 12px * Theme.font-scale; font-weight: 600; color: folder-rule-code == rule.code ? col-on-accent : col-on-chip; vertical-alignment: center; } }
+                                TouchArea { clicked => { root.set-folder-rule(folder-filter, rule.code); } }
+                            }
                         }
                     }
                     // Signal stories row: "My story" tile (view
@@ -1685,7 +1941,7 @@ export component AppWindow inherits Window {
                                 padding-left: 20px; spacing: 8px;
                                 cross-axis-alignment: center;
                                 Icon { name: "archive"; size: 22px; tint: white; }
-                                Text { text: S.archive; font-size: 14px * Theme.font-scale; font-weight: 600; color: white; vertical-alignment: center; }
+                                Text { text: chat.archived ? S.unarchive : S.archive; font-size: 14px * Theme.font-scale; font-weight: 600; color: white; vertical-alignment: center; }
                             }
                         }
                         Rectangle {
@@ -1736,6 +1992,7 @@ export component AppWindow inherits Window {
                                             vertical-alignment: center;
                                         }
                                         if chat.verified: Icon { name: "shield"; size: 15px; tint: col-accent-text; }
+                                        if chat.muted: Icon { name: "bell-off"; size: 15px; tint: col-muted; }
                                         Text {
                                             text: chat.time;
                                             font-size: 12px * Theme.font-scale;
@@ -1744,7 +2001,7 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                     Text {
-                                        text: chat.typing ? S.typing : chat.last-message == "" ? S.no-messages : chat.last-message;
+                                        text: chat.typing ? (chat.typing-text != "" ? chat.typing-text : S.typing) : chat.last-message == "" ? S.no-messages : chat.last-message;
                                         font-size: 14px * Theme.font-scale;
                                         font-italic: chat.typing;
                                         font-weight: chat.unread > 0 ? 600 : 400;
@@ -1753,7 +2010,8 @@ export component AppWindow inherits Window {
                                     }
                                 }
                                 if chat.unread > 0: Rectangle {
-                                    min-width: 22px; height: 22px; background: col-accent; border-radius: 11px;
+                                    // Signal greys the badge of a muted chat.
+                                    min-width: 22px; height: 22px; background: chat.muted ? col-muted : col-accent; border-radius: 11px;
                                     HorizontalLayout { padding-left: 6px; padding-right: 6px;
                                         Text { text: chat.unread-text; font-size: 11px * Theme.font-scale; font-weight: 700; color: white; horizontal-alignment: center; vertical-alignment: center; } }
                                 }
@@ -1764,6 +2022,7 @@ export component AppWindow inherits Window {
                             width: parent.width; height: parent.height;
                             accessible-role: button;
                             accessible-label: chat.name
+                                + (chat.muted ? ", " + chat.mute-label : "")
                                 + (chat.unread > 0 ? ", " + chat.unread + " " + S.a11y-unread : "")
                                 + (chat.last-message != "" ? ", " + chat.last-message : "");
                             accessible-action-default => { self.tapped(); }
@@ -1798,16 +2057,24 @@ export component AppWindow inherits Window {
                             long-pressed => {
                                 root.haptic-feedback("long-press");
                                 sheet-chat-name = chat.name;
+                                sheet-chat-archived = chat.archived;
                                 sheet-chat-initial = chat.initial;
                                 sheet-chat-avatar-index = chat.avatar-index;
+                                sheet-chat-id = chat.id;
+                                sheet-chat-muted = chat.muted;
+                                sheet-chat-mute-label = chat.mute-label;
                             }
                             swipe-ended(offset) => {
                                 if (offset > 96px) {
                                     root.archive-chat(chat.name);
                                 } else if (offset < -96px) {
                                     sheet-chat-name = chat.name;
+                                    sheet-chat-archived = chat.archived;
                                     sheet-chat-initial = chat.initial;
                                     sheet-chat-avatar-index = chat.avatar-index;
+                                    sheet-chat-id = chat.id;
+                                    sheet-chat-muted = chat.muted;
+                                    sheet-chat-mute-label = chat.mute-label;
                                 }
                             }
                         }
@@ -2293,6 +2560,26 @@ export component AppWindow inherits Window {
                     // rows are instantiated.
                     msg-list := ListView {
                         vertical-stretch: 1;
+                        // Paged-history scroll triggers (see the
+                        // root properties): mirrored locally
+                        // because this ListView sits under
+                        // conditional elements and its id is not
+                        // visible from the root changed handlers.
+                        property <int> anchor-trigger: root.messages-anchor-trigger;
+                        changed anchor-trigger => {
+                            self.ensure-row-visible(root.messages-anchor-row, ScrollBehavior.instant);
+                        }
+                        property <int> bottom-trigger: root.messages-bottom-trigger;
+                        changed bottom-trigger => {
+                            if (root.messages.length > 0) {
+                                self.ensure-row-visible(root.messages.length - 1, ScrollBehavior.instant);
+                            }
+                        }
+                        init => {
+                            if (root.messages.length > 0) {
+                                self.ensure-row-visible(root.messages.length - 1, ScrollBehavior.instant);
+                            }
+                        }
                     for msg in messages: VerticalLayout {
                         spacing: 4px;
                         padding-bottom: 6px;
@@ -2342,7 +2629,7 @@ export component AppWindow inherits Window {
                                 TouchArea {
                                     accessible-role: button;
                                     accessible-label: S.more-actions;
-                                    accessible-action-default => { sheet-msg-mine = msg.is-mine; more-actions-for = msg.id; } clicked => { sheet-msg-mine = msg.is-mine; more-actions-for = msg.id; } }
+                                    accessible-action-default => { sheet-msg-mine = msg.is-mine; sheet-msg-queued = msg.is-mine && msg.status == "queued"; more-actions-for = msg.id; } clicked => { sheet-msg-mine = msg.is-mine; sheet-msg-queued = msg.is-mine && msg.status == "queued"; more-actions-for = msg.id; } }
                             }
                             Rectangle {
                                 // Signal bubbles: own = accent blue
@@ -2371,6 +2658,7 @@ export component AppWindow inherits Window {
                                         if (!msg.deleted) {
                                             root.haptic-feedback("long-press");
                                             sheet-msg-mine = msg.is-mine;
+                                            sheet-msg-queued = msg.is-mine && msg.status == "queued";
                                             more-actions-for = msg.id;
                                         }
                                     }
@@ -2501,7 +2789,7 @@ export component AppWindow inherits Window {
                                             TouchArea {
                                                 accessible-role: button;
                                                 accessible-label: S.open;
-                                                accessible-action-default => { root.open-message-file(msg.id); } clicked => { root.open-message-file(msg.id); } }
+                                                accessible-action-default => { external-handoff-kind = "open"; external-handoff-message-id = msg.id; } clicked => { external-handoff-kind = "open"; external-handoff-message-id = msg.id; } }
                                         }
                                         // Android: files live in app-private storage, so they
                                         // are opened / shared / saved through the file
@@ -2516,7 +2804,7 @@ export component AppWindow inherits Window {
                                                 TouchArea {
                                                     accessible-role: button;
                                                     accessible-label: S.open;
-                                                    accessible-action-default => { root.open-message-file(msg.id); } clicked => { root.open-message-file(msg.id); } }
+                                                    accessible-action-default => { external-handoff-kind = "open"; external-handoff-message-id = msg.id; } clicked => { external-handoff-kind = "open"; external-handoff-message-id = msg.id; } }
                                             }
                                             Rectangle {
                                                 width: 54px; height: 36px; background: col-btn; border-radius: 6px;
@@ -2524,7 +2812,7 @@ export component AppWindow inherits Window {
                                                 TouchArea {
                                                     accessible-role: button;
                                                     accessible-label: S.share;
-                                                    accessible-action-default => { root.share-message-file(msg.id); } clicked => { root.share-message-file(msg.id); } }
+                                                    accessible-action-default => { external-handoff-kind = "share"; external-handoff-message-id = msg.id; } clicked => { external-handoff-kind = "share"; external-handoff-message-id = msg.id; } }
                                             }
                                             Rectangle {
                                                 width: 54px; height: 36px; background: col-btn; border-radius: 6px;
@@ -2532,7 +2820,7 @@ export component AppWindow inherits Window {
                                                 TouchArea {
                                                     accessible-role: button;
                                                     accessible-label: S.save;
-                                                    accessible-action-default => { root.export-message-file(msg.id); } clicked => { root.export-message-file(msg.id); } }
+                                                    accessible-action-default => { external-handoff-kind = "save"; external-handoff-message-id = msg.id; } clicked => { external-handoff-kind = "save"; external-handoff-message-id = msg.id; } }
                                             }
                                         }
                                     }
@@ -2686,12 +2974,38 @@ export component AppWindow inherits Window {
                                 TouchArea {
                                     accessible-role: button;
                                     accessible-label: S.more-actions;
-                                    accessible-action-default => { sheet-msg-mine = msg.is-mine; more-actions-for = msg.id; } clicked => { sheet-msg-mine = msg.is-mine; more-actions-for = msg.id; } }
+                                    accessible-action-default => { sheet-msg-mine = msg.is-mine; sheet-msg-queued = msg.is-mine && msg.status == "queued"; more-actions-for = msg.id; } clicked => { sheet-msg-mine = msg.is-mine; sheet-msg-queued = msg.is-mine && msg.status == "queued"; more-actions-for = msg.id; } }
                             }
                         }
                         if msg.seen-label != "": HorizontalLayout {
                             alignment: end;
                             Text { text: msg.seen-label; font-size: 11px * Theme.font-scale; font-weight: 600; color: col-text2; }
+                        }
+                        if msg.retry-label != "": HorizontalLayout {
+                            alignment: end;
+                            Rectangle {
+                                height: 24px;
+                                background: col-surface;
+                                border-width: 1px;
+                                border-color: col-hairline;
+                                border-radius: 12px;
+                                accessible-role: button;
+                                accessible-label: msg.retry-label + ". " + S.send-now;
+                                TouchArea {
+                                    accessible-role: button;
+                                    accessible-label: S.send-now;
+                                    accessible-action-default => { root.send-now-message(msg.id); }
+                                    clicked => { root.send-now-message(msg.id); }
+                                }
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    spacing: 4px;
+                                    cross-axis-alignment: center;
+                                    Icon { name: "send"; size: 13px; tint: col-accent-text; }
+                                    Text { text: msg.retry-label + " · " + S.send-now; font-size: 11px * Theme.font-scale; font-weight: 600; color: col-accent-text; vertical-alignment: center; }
+                                }
+                            }
                         }
                     }
                     }
@@ -2781,6 +3095,13 @@ export component AppWindow inherits Window {
                     }
                     if show-sticker-picker: VerticalLayout {
                         spacing: 4px;
+                        // Keep "choosing a sticker…" alive past
+                        // the peer's 6 s TTL while browsing.
+                        Timer {
+                            interval: 4s;
+                            running: show-sticker-picker;
+                            triggered => { root.notify-sticker-picker(true); }
+                        }
                         Rectangle { height: 1px; background: col-hairline; }
                         Text { text: S.stickers-hint; font-size: 12px * Theme.font-scale; color: col-text2; }
                         // Installed packs: import a pack file, or
@@ -2827,7 +3148,7 @@ export component AppWindow inherits Window {
                             TouchArea {
                                 accessible-role: button;
                                 accessible-label: item.label;
-                                accessible-action-default => { show-sticker-picker = false; if item.pack-id != "" { root.send-pack-sticker(item.pack-id, item.media-id); } else { root.send-sticker(item.name); } } clicked => { show-sticker-picker = false; if item.pack-id != "" { root.send-pack-sticker(item.pack-id, item.media-id); } else { root.send-sticker(item.name); } } }
+                                accessible-action-default => { show-sticker-picker = false; root.notify-sticker-picker(false); if item.pack-id != "" { root.send-pack-sticker(item.pack-id, item.media-id); } else { root.send-sticker(item.name); } } clicked => { show-sticker-picker = false; root.notify-sticker-picker(false); if item.pack-id != "" { root.send-pack-sticker(item.pack-id, item.media-id); } else { root.send-sticker(item.name); } } }
                         }
                     }
                     if show-gif-picker: VerticalLayout {
@@ -2854,6 +3175,24 @@ export component AppWindow inherits Window {
                     if show-schedule-panel: VerticalLayout {
                         spacing: 4px;
                         Rectangle { height: 1px; background: col-hairline; }
+                        Text { text: S.schedule-note; font-size: 11px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        if scheduled-edit-id != "": Text { text: S.schedule-editing; font-size: 11px * Theme.font-scale; color: col-accent; wrap: word-wrap; }
+                        // Quick presets set the delay field; the
+                        // field stays editable for a custom time.
+                        HorizontalLayout {
+                            spacing: 6px;
+                            for preset in [{label: S.schedule-preset-15m, minutes: "15"}, {label: S.schedule-preset-1h, minutes: "60"}, {label: S.schedule-preset-3h, minutes: "180"}, {label: S.schedule-preset-1d, minutes: "1440"}]: Rectangle {
+                                height: 36px; horizontal-stretch: 1; min-width: 0px;
+                                background: schedule-delay-minutes == preset.minutes ? col-accent : col-btn;
+                                border-radius: 18px;
+                                Text { text: preset.label; font-size: 11px * Theme.font-scale; color: schedule-delay-minutes == preset.minutes ? col-on-accent : col-on-chip; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+                                TouchArea {
+                                    accessible-role: button;
+                                    accessible-label: preset.label;
+                                    accessible-checked: schedule-delay-minutes == preset.minutes;
+                                    accessible-action-default => { schedule-delay-minutes = preset.minutes; } clicked => { schedule-delay-minutes = preset.minutes; } }
+                            }
+                        }
                         HorizontalLayout {
                             spacing: 6px;
                             Rectangle {
@@ -2862,30 +3201,54 @@ export component AppWindow inherits Window {
                                     x: 8px; width: parent.width - 16px; height: parent.height; min-width: 0px;
                                     text <=> schedule-delay-minutes; font-size: 13px * Theme.font-scale; color: col-text; vertical-alignment: center;
                                     selection-background-color: col-accent; selection-foreground-color: col-on-accent;
+                                    accessible-label: S.schedule-delay-label;
                                 }
                             }
-                            Text { text: S.minutes-from-now; font-size: 12px * Theme.font-scale; color: col-text2; vertical-alignment: center; }
+                            Text { text: S.minutes-from-now; font-size: 12px * Theme.font-scale; color: col-text2; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; overflow: elide; }
                             Rectangle {
                                 width: 96px; height: 44px; background: col-accent; border-radius: 22px;
                                 Text { text: S.schedule; font-size: 12px * Theme.font-scale; color: col-on-accent; horizontal-alignment: center; vertical-alignment: center; }
                                 TouchArea {
                                     accessible-role: button;
                                     accessible-label: S.schedule;
-                                    accessible-action-default => { show-schedule-panel = false; root.schedule-message(schedule-delay-minutes); } clicked => { show-schedule-panel = false; root.schedule-message(schedule-delay-minutes); } }
+                                    // Panel closes from Rust only on
+                                    // success, so a validation error
+                                    // keeps the typed time visible.
+                                    accessible-action-default => { root.schedule-message(schedule-delay-minutes, scheduled-edit-id); } clicked => { root.schedule-message(schedule-delay-minutes, scheduled-edit-id); } }
                             }
                         }
-                        Text { text: S.scheduled-in-chat; font-size: 12px * Theme.font-scale; color: col-text2; }
+                        Text { text: scheduled-count > 0 ? S.scheduled-in-chat + " " + scheduled-count : S.schedule-none; font-size: 12px * Theme.font-scale; color: col-text2; }
                         for item in scheduled-items: Rectangle {
-                            height: 40px; background: col-surface; border-width: 1px; border-color: col-hairline; border-radius: 8px;
+                            height: item.detail != "" ? 64px : 44px; background: col-surface; border-width: 1px; border-color: item.failed ? col-accent : col-hairline; border-radius: 8px;
                             HorizontalLayout {
-                                spacing: 6px; height: parent.height; padding-left: 8px;
-                                Text { text: item.text + " · " + item.time; font-size: 12px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; overflow: elide; }
-                                Rectangle {
-                                    width: 64px; height: 32px; background: col-btn; border-radius: 16px;
-                                    Text { text: S.cancel; font-size: 11px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; }
+                                spacing: 6px; height: parent.height; padding-left: 8px; padding-right: 4px;
+                                VerticalLayout {
+                                    alignment: center; spacing: 2px; horizontal-stretch: 1; min-width: 0px;
+                                    Text { text: item.text + " · " + item.time; font-size: 12px * Theme.font-scale; color: col-text; overflow: elide; }
+                                    if item.detail != "": Text { text: item.detail; font-size: 11px * Theme.font-scale; color: col-text2; overflow: elide; }
+                                }
+                                if item.failed: Rectangle {
+                                    width: 72px; height: 32px; background: col-accent; border-radius: 16px;
+                                    Text { text: S.send-now; font-size: 11px * Theme.font-scale; color: col-on-accent; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
                                     TouchArea {
                                         accessible-role: button;
-                                        accessible-label: S.cancel;
+                                        accessible-label: S.send-now + ": " + item.text;
+                                        accessible-action-default => { root.send-scheduled-now(item.id); } clicked => { root.send-scheduled-now(item.id); } }
+                                }
+                                Rectangle {
+                                    width: 56px; height: 32px; background: col-btn; border-radius: 16px;
+                                    Text { text: S.edit; font-size: 11px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+                                    TouchArea {
+                                        accessible-role: button;
+                                        accessible-label: S.edit + ": " + item.text;
+                                        accessible-action-default => { root.edit-scheduled(item.id); } clicked => { root.edit-scheduled(item.id); } }
+                                }
+                                Rectangle {
+                                    width: 64px; height: 32px; background: col-btn; border-radius: 16px;
+                                    Text { text: S.cancel; font-size: 11px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+                                    TouchArea {
+                                        accessible-role: button;
+                                        accessible-label: S.cancel + ": " + item.text;
                                         accessible-action-default => { root.cancel-scheduled(item.id); } clicked => { root.cancel-scheduled(item.id); } }
                                 }
                             }
@@ -3062,7 +3425,7 @@ export component AppWindow inherits Window {
                                 TouchArea {
                                     accessible-role: button;
                                     accessible-label: S.gif-label;
-                                    accessible-action-default => { show-gif-picker = !show-gif-picker; show-sticker-picker = false; } clicked => { show-gif-picker = !show-gif-picker; show-sticker-picker = false; } }
+                                    accessible-action-default => { show-gif-picker = !show-gif-picker; show-sticker-picker = false; root.notify-sticker-picker(false); } clicked => { show-gif-picker = !show-gif-picker; show-sticker-picker = false; root.notify-sticker-picker(false); } }
                             }
                             Rectangle {
                                 horizontal-stretch: 1; height: 44px; background: col-raised; border-radius: 8px; min-width: 0px;
@@ -3070,7 +3433,7 @@ export component AppWindow inherits Window {
                                 TouchArea {
                                     accessible-role: button;
                                     accessible-label: S.sticker-label;
-                                    accessible-action-default => { show-sticker-picker = !show-sticker-picker; show-gif-picker = false; } clicked => { show-sticker-picker = !show-sticker-picker; show-gif-picker = false; } }
+                                    accessible-action-default => { show-sticker-picker = !show-sticker-picker; show-gif-picker = false; root.notify-sticker-picker(show-sticker-picker); } clicked => { show-sticker-picker = !show-sticker-picker; show-gif-picker = false; root.notify-sticker-picker(show-sticker-picker); } }
                             }
                             Rectangle {
                                 horizontal-stretch: 1; height: 44px; background: col-raised; border-radius: 8px; min-width: 0px;
@@ -3101,7 +3464,7 @@ export component AppWindow inherits Window {
                             }
                             Rectangle {
                                 horizontal-stretch: 1; height: 44px; background: col-raised; border-radius: 8px; min-width: 0px;
-                                HorizontalLayout { height: parent.height; alignment: center; spacing: 6px; cross-axis-alignment: center; Icon { name: "calendar"; size: 17px; tint: col-text2; } Text { text: S.attach-scheduled; font-size: 12px * Theme.font-scale; color: col-text; vertical-alignment: center; } }
+                                HorizontalLayout { height: parent.height; alignment: center; spacing: 6px; cross-axis-alignment: center; Icon { name: "calendar"; size: 17px; tint: col-text2; } Text { text: scheduled-count > 0 ? S.attach-scheduled + " (" + scheduled-count + ")" : S.attach-scheduled; font-size: 12px * Theme.font-scale; color: col-text; vertical-alignment: center; } }
                                 TouchArea {
                                     accessible-role: button;
                                     accessible-label: S.attach-scheduled;
@@ -3573,7 +3936,40 @@ export component AppWindow inherits Window {
                         if my-qr-visible: VerticalLayout {
                             spacing: 8px;
                             Text { text: S.my-invite-qr; font-size: 16px * Theme.font-scale; font-weight: 700; color: col-text; }
+                            // Room expiry picker: preset chips only,
+                            // shortest first; Rust re-validates.
+                            HorizontalLayout {
+                                spacing: 4px;
+                                for option in [{ secs: 60, label: S.ephemeral-room-ttl-1m }, { secs: 600, label: S.ephemeral-room-ttl-10m }, { secs: 3600, label: S.ephemeral-room-ttl-1h }, { secs: 86400, label: S.ephemeral-room-ttl-1d }, { secs: 604800, label: S.ephemeral-room-ttl-7d }]: Rectangle {
+                                    horizontal-stretch: 1; min-width: 0px; height: 44px; border-radius: 22px;
+                                    background: ephemeral-room-ttl-secs == option.secs ? col-accent : col-btn;
+                                    accessible-role: button;
+                                    accessible-label: S.ephemeral-room-expiry + " " + option.label;
+                                    accessible-checked: ephemeral-room-ttl-secs == option.secs;
+                                    accessible-action-default => { ephemeral-room-ttl-secs = option.secs; }
+                                    Text { text: option.label; font-size: 12px * Theme.font-scale; font-weight: 600; color: ephemeral-room-ttl-secs == option.secs ? white : col-on-chip; horizontal-alignment: center; vertical-alignment: center; }
+                                    TouchArea { clicked => { ephemeral-room-ttl-secs = option.secs; } }
+                                }
+                            }
+                            if ephemeral-room-ttl-secs >= 86400: Text {
+                                text: S.ephemeral-room-ttl-long-warning;
+                                font-size: 12px * Theme.font-scale; color: col-danger; wrap: word-wrap;
+                            }
+                            Rectangle {
+                                height: 48px; background: col-btn; border-radius: 8px;
+                                VerticalLayout {
+                                    alignment: center; spacing: 2px;
+                                    Text { text: S.ephemeral-room; font-size: 14px * Theme.font-scale; font-weight: 600; color: col-on-chip; horizontal-alignment: center; }
+                                    Text { text: S.ephemeral-room-note; font-size: 11px * Theme.font-scale; color: col-text2; horizontal-alignment: center; }
+                                }
+                                TouchArea {
+                                    accessible-role: button;
+                                    accessible-label: S.ephemeral-room;
+                                    accessible-action-default => { root.create-ephemeral-room(); } clicked => { root.create-ephemeral-room(); } }
+                            }
                             Text { text: S.my-invite-qr-note; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                            Text { text: is-android ? (screenshot-block ? S.qr-copy-warning-on : S.qr-copy-warning-off) : S.qr-copy-warning-desktop; font-size: 12px * Theme.font-scale; color: col-danger; wrap: word-wrap; }
+                            Text { text: S.clipboard-honesty-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                             HorizontalLayout {
                                 alignment: center;
                                 Rectangle {
@@ -3600,6 +3996,52 @@ export component AppWindow inherits Window {
                                         accessible-label: S.hide;
                                         accessible-action-default => { root.hide-my-qr(); } clicked => { root.hide-my-qr(); } }
                                 }
+                            }
+                        }
+                        // One-time rooms list + revoke (issuer book).
+                        // Always visible on Contacts so a leaked QR can
+                        // be killed without first opening My QR.
+                        VerticalLayout {
+                            spacing: 8px;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text { text: S.ephemeral-rooms-title; font-size: 14px * Theme.font-scale; font-weight: 700; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
+                                Rectangle {
+                                    width: 120px; height: 44px; background: col-btn; border-radius: 8px;
+                                    Text { text: S.ephemeral-rooms-refresh; font-size: 12px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                                    TouchArea {
+                                        accessible-role: button;
+                                        accessible-label: S.ephemeral-rooms-refresh;
+                                        accessible-action-default => { root.refresh-ephemeral-rooms(); } clicked => { root.refresh-ephemeral-rooms(); } }
+                                }
+                            }
+                            if ephemeral-rooms.length == 0: Text { text: S.ephemeral-rooms-empty; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                            for room in ephemeral-rooms: Rectangle {
+                                min-height: 64px; background: col-raised; border-radius: 12px;
+                                HorizontalLayout {
+                                    padding-left: 12px; padding-right: 12px; padding-top: 8px; padding-bottom: 8px; spacing: 12px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1; min-width: 0px; alignment: center; spacing: 2px;
+                                        Text { text: room.pseudonym + " · " + room.status; font-size: 14px * Theme.font-scale; font-weight: 600; color: col-text; overflow: elide; }
+                                        Text { text: room.detail; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                                    }
+                                    if room.revocable: Rectangle {
+                                        width: 92px; height: 44px; background: col-danger-bg; border-radius: 22px;
+                                        Text { text: S.ephemeral-room-revoke; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-danger; horizontal-alignment: center; vertical-alignment: center; }
+                                        TouchArea {
+                                            accessible-role: button;
+                                            accessible-label: S.ephemeral-room-revoke + " " + room.pseudonym;
+                                            accessible-action-default => { root.revoke-ephemeral-room(room.id); } clicked => { root.revoke-ephemeral-room(room.id); } }
+                                    }
+                                }
+                            }
+                            if ephemeral-rooms.length > 0: Rectangle {
+                                height: 48px; background: col-btn; border-radius: 8px;
+                                Text { text: S.ephemeral-rooms-revoke-all; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-danger; horizontal-alignment: center; vertical-alignment: center; }
+                                TouchArea {
+                                    accessible-role: button;
+                                    accessible-label: S.ephemeral-rooms-revoke-all;
+                                    accessible-action-default => { root.revoke-all-ephemeral-rooms(); } clicked => { root.revoke-all-ephemeral-rooms(); } }
                             }
                         }
                         if contacts-error != "": Text {
@@ -4443,6 +4885,15 @@ export component AppWindow inherits Window {
                                 wrap: word-wrap;
                                 horizontal-alignment: center;
                             }
+                            // Group invite: who is on the roster.
+                            // Empty for a 1:1 offer.
+                            if group-call-roster != "": Text {
+                                text: group-call-roster;
+                                font-size: 13px * Theme.font-scale;
+                                color: col-on-dark-2;
+                                wrap: word-wrap;
+                                horizontal-alignment: center;
+                            }
                             HorizontalLayout {
                                 spacing: 48px;
                                 alignment: center;
@@ -4486,8 +4937,41 @@ export component AppWindow inherits Window {
                         // note + one 40px slider row per peer,
                         // capped; the roster scrolls past that).
                         property <length> volume-panel-h: group-call-tiles.length > 0
-                            ? min(96px + group-call-tiles.length * 40px, 228px) : 116px;
+                            ? min(152px + group-call-tiles.length * 40px, 284px) : 172px;
                         property <bool> volume-open-live: call-controls-live && call-volume-open;
+                        // Call-waiting banner (Signal): second
+                        // caller over the live call; decline
+                        // them, or end this call and answer.
+                        if waiting-call: Rectangle {
+                            x: 12px; y: 12px;
+                            width: parent.width - 24px;
+                            height: 92px;
+                            border-radius: 16px;
+                            background: col-raised;
+                            z: 50;
+                            VerticalLayout {
+                                padding: 12px; spacing: 4px;
+                                Text { text: S.call-waiting + " · " + waiting-call-peer; font-size: 15px * Theme.font-scale; font-weight: 700; color: col-accent-text; overflow: elide; }
+                                Text { text: S.call-waiting-note; font-size: 12px * Theme.font-scale; color: col-text2; overflow: elide; }
+                                HorizontalLayout {
+                                    spacing: 12px; alignment: end;
+                                    Rectangle {
+                                        width: 150px; height: 36px; border-radius: 18px; background: col-accent;
+                                        accessible-role: button;
+                                        accessible-label: S.end-and-answer;
+                                        Text { text: S.end-and-answer; color: col-on-accent; font-size: 13px * Theme.font-scale; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                                        TouchArea { clicked => { root.accept-waiting-call(); } }
+                                    }
+                                    Rectangle {
+                                        width: 110px; height: 36px; border-radius: 18px; background: col-btn;
+                                        accessible-role: button;
+                                        accessible-label: S.decline;
+                                        Text { text: S.decline; color: col-accent-text; font-size: 13px * Theme.font-scale; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                                        TouchArea { clicked => { root.decline-waiting-call(); } }
+                                    }
+                                }
+                            }
+                        }
                         // Video stage: the decoded remote video fills
                         // the whole stage (cover, edge to edge).
                         // Until a remote frame has actually decoded
@@ -4651,6 +5135,73 @@ export component AppWindow inherits Window {
                                 }
                             }
                         }
+                        // Quality coach pill: measured grade dot +
+                        // one actionable tip (Rust hysteresis, never
+                        // invented). Below the share pill when both.
+                        if call-coach-grade != "": HorizontalLayout {
+                            x: 0px;
+                            y: group-call-tiles.length > 0 ? 236px : (call-sharing-screen || remote-sharing-screen) ? 164px : 128px;
+                            width: parent.width;
+                            alignment: center;
+                            Rectangle {
+                                width: min(parent.width - 32px, 420px);
+                                height: 30px;
+                                background: col-scrim;
+                                border-radius: 15px;
+                                HorizontalLayout {
+                                    padding-left: 12px; padding-right: 12px;
+                                    spacing: 8px; cross-axis-alignment: center; alignment: center;
+                                    Rectangle {
+                                        width: 10px; height: 10px; border-radius: 5px;
+                                        background: call-coach-grade == "excellent" || call-coach-grade == "good" ? #2ECC71
+                                            : call-coach-grade == "fair" ? #F5A623
+                                            : call-coach-grade == "poor" ? #E74C3C : col-on-dark-2;
+                                    }
+                                    Text {
+                                        text: call-coach-text;
+                                        font-size: 12px * Theme.font-scale;
+                                        color: white;
+                                        vertical-alignment: center;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
+                        // Pre-call readiness pill: same slot as
+                        // the coach pill (they never overlap —
+                        // readiness is pre-connect, coach is
+                        // connected). Dot: green ready, amber
+                        // warning, red blocked.
+                        if call-readiness-text != "" && call-coach-grade == "": HorizontalLayout {
+                            x: 0px;
+                            y: group-call-tiles.length > 0 ? 236px : (call-sharing-screen || remote-sharing-screen) ? 164px : 128px;
+                            width: parent.width;
+                            alignment: center;
+                            accessible-role: text;
+                            accessible-label: call-readiness-text;
+                            Rectangle {
+                                width: min(parent.width - 32px, 420px);
+                                height: 30px;
+                                background: col-scrim;
+                                border-radius: 15px;
+                                HorizontalLayout {
+                                    padding-left: 12px; padding-right: 12px;
+                                    spacing: 8px; cross-axis-alignment: center; alignment: center;
+                                    Rectangle {
+                                        width: 10px; height: 10px; border-radius: 5px;
+                                        background: call-readiness-code == "ready" ? #2ECC71
+                                            : call-readiness-code == "blocked" ? #E74C3C : #F5A623;
+                                    }
+                                    Text {
+                                        text: call-readiness-text;
+                                        font-size: 12px * Theme.font-scale;
+                                        color: white;
+                                        vertical-alignment: center;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
                         // Local preview PiP: small, rounded, floating
                         // bottom-right above the control bar (never
                         // over the header or the controls). Tap it to
@@ -4663,10 +5214,14 @@ export component AppWindow inherits Window {
                             width: is-narrow ? 108px : 160px;
                             height: is-narrow ? 72px : 100px;
                             background: col-camera;
-                            border-width: 1px;
-                            border-color: #FFFFFF40;
+                            // Local audio ring: border thickens
+                            // with your own voice (muted = hairline),
+                            // same language as group tiles.
+                            border-width: 1px + call-local-ring * 4px;
+                            border-color: call-local-ring > 0.05 ? col-accent : #FFFFFF40;
                             border-radius: 12px;
                             clip: true;
+                            animate border-width { duration: Theme.motion-fast; }
                             if !call-video-swapped: Image {
                                 source: call-local-preview-image;
                                 image-fit: cover;
@@ -4697,6 +5252,11 @@ export component AppWindow inherits Window {
                                 horizontal-alignment: center;
                                 vertical-alignment: center;
                             }
+                            if call-muted: Rectangle {
+                                x: 6px; y: 6px; width: 24px; height: 24px;
+                                border-radius: 12px; background: col-scrim;
+                                Icon { name: "mic-off"; size: 14px; tint: white; x: 5px; y: 5px; }
+                            }
                             TouchArea {
                                 accessible-role: button;
                                 accessible-label: S.a11y-swap-video;
@@ -4711,17 +5271,29 @@ export component AppWindow inherits Window {
                             x: 12px;
                             y: 124px;
                             width: parent.width - 24px;
-                            height: 92px;
+                            height: 104px;
                             spacing: 8px;
                             alignment: start;
+                            cross-axis-alignment: center;
                             for tile in group-call-tiles: Rectangle {
-                                width: min(122px, (parent.width - 16px) / 3);
-                                height: 92px;
+                                // Spotlight: the active speaker
+                                // takes ~1.9x stage width and
+                                // full height; stretch shares
+                                // keep every tile on-screen even
+                                // in an 8-person audio call.
+                                horizontal-stretch: tile.spotlight ? 1.9 : 1;
+                                min-width: 0px;
+                                height: tile.spotlight ? 104px : 84px;
                                 background: col-camera;
-                                border-width: tile.speaking ? 3px : 1px;
+                                // Audio level ring: border
+                                // thickens with live voice
+                                // level; muted stays hairline.
+                                border-width: 1px + tile.ring * 4px;
                                 border-color: tile.speaking ? white : col-accent;
                                 border-radius: 12px;
                                 clip: true;
+                                animate height { duration: Theme.motion; easing: cubic-bezier(0.2, 0, 0, 1); }
+                                animate border-width { duration: Theme.motion-fast; }
                                 if tile.live: Image {
                                     source: tile.image;
                                     image-fit: cover;
@@ -4738,15 +5310,45 @@ export component AppWindow inherits Window {
                                     vertical-alignment: center;
                                     wrap: word-wrap;
                                 }
+                                // Echo ring inside the border,
+                                // fading in with voice level.
+                                if tile.ring > 0.03: Rectangle {
+                                    x: 5px;
+                                    y: 5px;
+                                    width: parent.width - 10px;
+                                    height: parent.height - 10px;
+                                    background: transparent;
+                                    border-width: 2px;
+                                    border-color: white.transparentize(1 - tile.ring * 0.85);
+                                    border-radius: 9px;
+                                }
+                                if tile.muted: Icon {
+                                    name: "mic-off";
+                                    size: 14px;
+                                    tint: white;
+                                    x: parent.width - 20px;
+                                    y: 6px;
+                                }
                                 Rectangle {
                                     x: 0px;
                                     y: parent.height - 20px;
                                     width: parent.width;
                                     height: 20px;
                                     background: col-scrim;
+                                    // Level bar under the name:
+                                    // exact voice energy, always
+                                    // honest (muted = empty).
+                                    Rectangle {
+                                        x: 0px;
+                                        y: parent.height - 3px;
+                                        width: parent.width * tile.ring;
+                                        height: 3px;
+                                        background: tile.speaking ? white : col-accent;
+                                        animate width { duration: Theme.motion-fast; }
+                                    }
                                     Text {
                                         text: tile.name;
-                                        font-size: 11px * Theme.font-scale;
+                                        font-size: (tile.spotlight ? 13px : 11px) * Theme.font-scale;
                                         color: white;
                                         width: parent.width;
                                         height: parent.height;
@@ -4808,6 +5410,27 @@ export component AppWindow inherits Window {
                                     Icon { name: "chevron-down"; size: 18px; tint: col-on-dark-2; }
                                 }
                                 Text { text: S.volume-boost-note; font-size: 11px * Theme.font-scale; color: col-on-dark-2; wrap: word-wrap; }
+                                // Spatial audio room toggle: seats
+                                // each group voice on a stereo arc
+                                // (real pan + interaural delay in
+                                // the mixer, applied live by Rust).
+                                HorizontalLayout {
+                                    spacing: 10px; cross-axis-alignment: center;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1; spacing: 1px;
+                                        Text { text: S.spatial-audio; font-size: 13px * Theme.font-scale; color: white; }
+                                        Text { text: S.spatial-audio-note; font-size: 11px * Theme.font-scale; color: col-on-dark-2; wrap: word-wrap; }
+                                    }
+                                    Rectangle {
+                                        width: 52px; height: 32px; background: spatial-audio ? col-accent : col-raised; border-radius: 16px;
+                                        accessible-role: switch;
+                                        accessible-label: S.spatial-audio;
+                                        accessible-checked: spatial-audio;
+                                        accessible-action-default => { spatial-audio = !spatial-audio; root.spatial-audio-changed(spatial-audio); }
+                                        Rectangle { x: spatial-audio ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
+                                        TouchArea { y: -8px; height: 48px; clicked => { spatial-audio = !spatial-audio; root.spatial-audio-changed(spatial-audio); } }
+                                    }
+                                }
                                 if group-call-tiles.length == 0: HorizontalLayout {
                                     spacing: 10px; cross-axis-alignment: center;
                                     Text { text: call-peer; font-size: 13px * Theme.font-scale; color: white; width: 90px; overflow: elide; vertical-alignment: center; }
@@ -5208,7 +5831,7 @@ export component AppWindow inherits Window {
                             Text { text: S.create-set; font-size: 14px * Theme.font-scale; font-weight: 600; color: white; horizontal-alignment: center; vertical-alignment: center; }
                             TouchArea {
                                 accessible-role: button;
-                                accessible-label: quick;
+                                accessible-label: S.create-set;
                                 accessible-action-default => { root.create-emoji-set(new-emoji-set-name, new-emoji-set-emoji); } clicked => { root.create-emoji-set(new-emoji-set-name, new-emoji-set-emoji); } }
                         }
                         if emoji-set-error != "": Text { text: emoji-set-error; font-size: 12px * Theme.font-scale; color: col-danger; wrap: word-wrap; }
@@ -5495,6 +6118,182 @@ export component AppWindow inherits Window {
                                     accessible-action-default => { root.copy-push-endpoint(); } clicked => { root.copy-push-endpoint(); } }
                             }
                         }
+                        // --- Notification profiles (Signal) ---
+                        Text { text: S.notif-profiles; font-size: 15px * Theme.font-scale; font-weight: 600; color: col-text; }
+                        Text { text: S.notif-profiles-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        for profile in notif-profiles: Rectangle {
+                            background: col-raised; border-radius: 12px;
+                            VerticalLayout {
+                                padding: 12px; spacing: 4px;
+                                HorizontalLayout {
+                                    spacing: 8px; cross-axis-alignment: center;
+                                    Icon { name: profile.active ? "bell-off" : "bell"; size: 20px; tint: profile.active ? col-accent-text : col-muted; }
+                                    VerticalLayout {
+                                        horizontal-stretch: 1; min-width: 0px; spacing: 1px;
+                                        Text { text: profile.name; font-size: 15px * Theme.font-scale; font-weight: 600; color: col-text; overflow: elide; }
+                                        Text { text: profile.status + (profile.schedule-enabled ? " · " + profile.schedule-text : "") + (profile.allowed-count > 0 ? " · " + profile.allowed-count + " " + S.notif-profile-allowed-count : ""); font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                                    }
+                                    Rectangle {
+                                        width: 52px; height: 32px; background: profile.manual ? col-accent : col-btn; border-radius: 16px;
+                                        accessible-role: switch;
+                                        accessible-label: profile.name + " " + S.notif-profile-turn-on;
+                                        accessible-checked: profile.manual;
+                                        accessible-action-default => { if (profile.manual) { root.notif-profile-deactivate(); } else { root.notif-profile-activate(profile.id, 0); } }
+                                        Rectangle { x: profile.manual ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
+                                        TouchArea { y: -8px; height: 48px; clicked => { if (profile.manual) { root.notif-profile-deactivate(); } else { root.notif-profile-activate(profile.id, 0); } } }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Rectangle {
+                                        horizontal-stretch: 1; min-width: 0px; height: 40px; background: col-btn; border-radius: 8px;
+                                        Text { text: S.notif-profile-edit; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; }
+                                        TouchArea {
+                                            accessible-role: button; accessible-label: S.notif-profile-edit + " " + profile.name;
+                                            accessible-action-default => { root.notif-profile-select(profile.id); } clicked => { root.notif-profile-select(profile.id); } }
+                                    }
+                                    Rectangle {
+                                        horizontal-stretch: 1; min-width: 0px; height: 40px; background: col-btn; border-radius: 8px;
+                                        Text { text: S.notif-profile-delete; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-danger; horizontal-alignment: center; vertical-alignment: center; }
+                                        TouchArea {
+                                            accessible-role: button; accessible-label: S.notif-profile-delete + " " + profile.name;
+                                            accessible-action-default => { root.notif-profile-delete(profile.id); } clicked => { root.notif-profile-delete(profile.id); } }
+                                    }
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Rectangle {
+                                horizontal-stretch: 1; min-width: 0px; height: 48px; background: col-raised; border-radius: 12px;
+                                TextInput {
+                                    x: 12px; width: parent.width - 24px; height: parent.height; min-width: 0px;
+                                    text <=> notif-profile-name-input;
+                                    font-size: 14px * Theme.font-scale; color: col-text; vertical-alignment: center;
+                                    selection-background-color: col-accent; selection-foreground-color: col-on-accent;
+                                    accepted => { root.notif-profile-create(notif-profile-name-input); }
+                                }
+                                if notif-profile-name-input == "": Text { x: 12px; text: S.notif-profile-new-hint; font-size: 13px * Theme.font-scale; color: col-muted; vertical-alignment: center; height: parent.height; }
+                            }
+                            Rectangle {
+                                width: 120px; height: 48px; background: col-accent; border-radius: 8px;
+                                Text { text: S.notif-profile-create; font-size: 12px * Theme.font-scale; font-weight: 600; color: white; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                                TouchArea {
+                                    accessible-role: button; accessible-label: S.notif-profile-create;
+                                    accessible-action-default => { root.notif-profile-create(notif-profile-name-input); } clicked => { root.notif-profile-create(notif-profile-name-input); } }
+                            }
+                        }
+                        if profile-editor-id != "": Rectangle {
+                            background: col-raised; border-radius: 12px;
+                            VerticalLayout {
+                                padding: 12px; spacing: 10px;
+                                Text { text: profile-editor-name; font-size: 16px * Theme.font-scale; font-weight: 700; color: col-text; }
+                                Text { text: S.notif-profile-turn-on; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-text2; }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    for option in [{ minutes: 60, label: S.notif-profile-for-1h }, { minutes: 480, label: S.notif-profile-for-8h }, { minutes: 0, label: S.notif-profile-until-off }]: Rectangle {
+                                        horizontal-stretch: 1; min-width: 0px; height: 40px; background: col-btn; border-radius: 20px;
+                                        accessible-role: button; accessible-label: option.label;
+                                        accessible-action-default => { root.notif-profile-activate(profile-editor-id, option.minutes); }
+                                        Text { text: option.label; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                                        TouchArea { clicked => { root.notif-profile-activate(profile-editor-id, option.minutes); } }
+                                    }
+                                }
+                                Rectangle {
+                                    width: 140px; height: 40px; background: col-btn; border-radius: 20px;
+                                    Text { text: S.notif-profile-turn-off; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; }
+                                    TouchArea {
+                                        accessible-role: button; accessible-label: S.notif-profile-turn-off;
+                                        accessible-action-default => { root.notif-profile-deactivate(); } clicked => { root.notif-profile-deactivate(); } }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px; cross-axis-alignment: center;
+                                    Text { text: S.notif-profile-schedule; font-size: 14px * Theme.font-scale; font-weight: 600; color: col-text; horizontal-stretch: 1; min-width: 0px; }
+                                    Rectangle {
+                                        width: 52px; height: 32px; background: profile-editor-schedule-enabled ? col-accent : col-btn; border-radius: 16px;
+                                        accessible-role: switch;
+                                        accessible-label: S.notif-profile-schedule;
+                                        accessible-checked: profile-editor-schedule-enabled;
+                                        accessible-action-default => { profile-editor-schedule-enabled = !profile-editor-schedule-enabled; root.notif-profile-save-schedule(profile-editor-id, profile-editor-start, profile-editor-end, profile-editor-schedule-enabled); }
+                                        Rectangle { x: profile-editor-schedule-enabled ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
+                                        TouchArea { y: -8px; height: 48px; clicked => { profile-editor-schedule-enabled = !profile-editor-schedule-enabled; root.notif-profile-save-schedule(profile-editor-id, profile-editor-start, profile-editor-end, profile-editor-schedule-enabled); } }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 4px;
+                                    for day[idx] in profile-editor-days: Rectangle {
+                                        horizontal-stretch: 1; min-width: 0px; height: 36px; border-radius: 18px;
+                                        background: day.selected ? col-accent : col-btn;
+                                        accessible-role: button; accessible-label: day.label;
+                                        accessible-checked: day.selected;
+                                        accessible-action-default => { root.notif-profile-toggle-day(profile-editor-id, idx); }
+                                        Text { text: day.label; font-size: 11px * Theme.font-scale; font-weight: 600; color: day.selected ? white : col-on-chip; horizontal-alignment: center; vertical-alignment: center; }
+                                        TouchArea { clicked => { root.notif-profile-toggle-day(profile-editor-id, idx); } }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px; cross-axis-alignment: center;
+                                    Rectangle {
+                                        horizontal-stretch: 1; min-width: 0px; height: 44px; background: col-bg; border-radius: 8px;
+                                        TextInput {
+                                            width: parent.width; height: parent.height; min-width: 0px;
+                                            text <=> profile-editor-start;
+                                            font-size: 14px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-alignment: center;
+                                            selection-background-color: col-accent; selection-foreground-color: col-on-accent;
+                                        }
+                                    }
+                                    Text { text: "–"; color: col-muted; vertical-alignment: center; }
+                                    Rectangle {
+                                        horizontal-stretch: 1; min-width: 0px; height: 44px; background: col-bg; border-radius: 8px;
+                                        TextInput {
+                                            width: parent.width; height: parent.height; min-width: 0px;
+                                            text <=> profile-editor-end;
+                                            font-size: 14px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-alignment: center;
+                                            selection-background-color: col-accent; selection-foreground-color: col-on-accent;
+                                        }
+                                    }
+                                    Rectangle {
+                                        horizontal-stretch: 1; min-width: 0px; height: 44px; background: col-accent; border-radius: 8px;
+                                        Text { text: S.notif-profile-schedule-save; font-size: 12px * Theme.font-scale; font-weight: 600; color: white; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                                        TouchArea {
+                                            accessible-role: button; accessible-label: S.notif-profile-schedule-save;
+                                            accessible-action-default => { root.notif-profile-save-schedule(profile-editor-id, profile-editor-start, profile-editor-end, profile-editor-schedule-enabled); } clicked => { root.notif-profile-save-schedule(profile-editor-id, profile-editor-start, profile-editor-end, profile-editor-schedule-enabled); } }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px; cross-axis-alignment: center;
+                                    Text { text: S.notif-profile-allow-calls; font-size: 14px * Theme.font-scale; color: col-text; horizontal-stretch: 1; min-width: 0px; wrap: word-wrap; }
+                                    Rectangle {
+                                        width: 52px; height: 32px; background: profile-editor-allow-calls ? col-accent : col-btn; border-radius: 16px;
+                                        accessible-role: switch;
+                                        accessible-label: S.notif-profile-allow-calls;
+                                        accessible-checked: profile-editor-allow-calls;
+                                        accessible-action-default => { profile-editor-allow-calls = !profile-editor-allow-calls; root.notif-profile-allow-calls(profile-editor-id, profile-editor-allow-calls); }
+                                        Rectangle { x: profile-editor-allow-calls ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
+                                        TouchArea { y: -8px; height: 48px; clicked => { profile-editor-allow-calls = !profile-editor-allow-calls; root.notif-profile-allow-calls(profile-editor-id, profile-editor-allow-calls); } }
+                                    }
+                                }
+                                Text { text: S.notif-profile-allowed; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-text2; }
+                                Flickable {
+                                    height: Math.min(220px, profile-editor-chats.length * 48px);
+                                    VerticalLayout {
+                                        spacing: 4px;
+                                        for chat in profile-editor-chats: Rectangle {
+                                            height: 44px; background: col-bg; border-radius: 8px;
+                                            accessible-role: button; accessible-label: chat.name;
+                                            accessible-checked: chat.allowed;
+                                            accessible-action-default => { root.notif-profile-toggle-allowed(profile-editor-id, chat.id); }
+                                            HorizontalLayout {
+                                                padding-left: 12px; padding-right: 12px; spacing: 8px; cross-axis-alignment: center;
+                                                Text { text: chat.name; font-size: 14px * Theme.font-scale; color: col-text; horizontal-stretch: 1; min-width: 0px; overflow: elide; vertical-alignment: center; }
+                                                if chat.allowed: Icon { name: "check"; size: 18px; tint: col-accent-text; }
+                                            }
+                                            TouchArea { clicked => { root.notif-profile-toggle-allowed(profile-editor-id, chat.id); } }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         Rectangle {
                             height: 56px; background: col-raised; border-radius: 12px;
                             HorizontalLayout {
@@ -5612,12 +6411,13 @@ export component AppWindow inherits Window {
                                     accessible-role: switch;
                                     accessible-label: S.typing-indicators;
                                     accessible-checked: typing-indicators;
-                                    accessible-action-default => { typing-indicators = !typing-indicators; }
+                                    accessible-action-default => { typing-indicators = !typing-indicators; root.typing-indicators-changed(typing-indicators); }
                                     Rectangle { x: typing-indicators ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
-                                    TouchArea { y: -8px; height: 48px; clicked => { typing-indicators = !typing-indicators; } }
+                                    TouchArea { y: -8px; height: 48px; clicked => { typing-indicators = !typing-indicators; root.typing-indicators-changed(typing-indicators); } }
                                 }
                             }
                         }
+                        Text { text: S.typing-indicators-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         // Screen lock (Signal style): PIN +
                         // biometric + relock timeout. Persists
                         // immediately via app-lock-* callbacks,
@@ -5782,6 +6582,47 @@ export component AppWindow inherits Window {
                             }
                         }
                         if is-android: Text { text: S.incognito-keyboard-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        // Keep chats archived (Signal style):
+                        // all platforms, persists immediately.
+                        Rectangle {
+                            height: 56px; background: col-raised; border-radius: 12px;
+                            HorizontalLayout {
+                                padding-left: 12px; padding-right: 12px; spacing: 12px;
+                                Icon { name: "archive"; size: 20px; tint: col-text2; }
+                                Text { text: S.keep-chats-archived; font-size: 15px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
+                                Rectangle {
+                                    width: 52px; height: 32px; background: keep-chats-archived ? col-accent : col-raised; border-radius: 16px;
+                                    accessible-role: switch;
+                                    accessible-label: S.keep-chats-archived;
+                                    accessible-checked: keep-chats-archived;
+                                    accessible-action-default => { keep-chats-archived = !keep-chats-archived; root.keep-chats-archived-changed(keep-chats-archived); }
+                                    Rectangle { x: keep-chats-archived ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
+                                    TouchArea { y: -8px; height: 48px; clicked => { keep-chats-archived = !keep-chats-archived; root.keep-chats-archived-changed(keep-chats-archived); } }
+                                }
+                            }
+                        }
+                        // Cover traffic (innovation beyond Signal):
+                        // decoy frames fill silence gaps so network
+                        // observers see steadier timing. Off default.
+                        Rectangle {
+                            height: 56px; background: col-raised; border-radius: 12px;
+                            HorizontalLayout {
+                                padding-left: 12px; padding-right: 12px; spacing: 8px;
+                                Icon { name: "shield"; size: 20px; tint: col-text2; }
+                                Text { text: S.cover-traffic; font-size: 15px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
+                                for opt in [{v: 0, label: S.cover-off}, {v: 1, label: S.cover-light}, {v: 2, label: S.cover-standard}]: Rectangle {
+                                    width: 64px; height: 32px; border-radius: 16px;
+                                    background: cover-traffic == opt.v ? col-accent : col-bg;
+                                    accessible-role: button;
+                                    accessible-label: opt.label;
+                                    accessible-action-default => { cover-traffic = opt.v; root.cover-traffic-changed(opt.v); }
+                                    Text { text: opt.label; font-size: 12px * Theme.font-scale; color: cover-traffic == opt.v ? white : col-text2; horizontal-alignment: center; vertical-alignment: center; }
+                                    TouchArea { y: -8px; height: 48px; clicked => { cover-traffic = opt.v; root.cover-traffic-changed(opt.v); } }
+                                }
+                            }
+                        }
+                        Text { text: S.cover-traffic-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        Text { text: S.keep-chats-archived-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         // Registration lock (Signal style): PIN
                         // gates identity restore on a new device.
                         Text { text: S.reg-lock-heading; font-size: 15px * Theme.font-scale; font-weight: 600; color: col-text; wrap: word-wrap; }
@@ -6136,6 +6977,8 @@ export component AppWindow inherits Window {
                                 accessible-label: S.copy-invite;
                                 accessible-action-default => { root.copy-invite(); } clicked => { root.copy-invite(); } }
                         }
+                        Text { text: is-android ? (screenshot-block ? S.qr-copy-warning-on : S.qr-copy-warning-off) : S.qr-copy-warning-desktop; font-size: 12px * Theme.font-scale; color: col-danger; wrap: word-wrap; }
+                        Text { text: S.clipboard-honesty-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         if invite-text != "": Image {
                             source: invite-qr-image;
                             width: 200px;
@@ -6817,7 +7660,7 @@ export component AppWindow inherits Window {
                                 if file.downloaded: TouchArea {
         accessible-role: button;
         accessible-label: file.name;
-        accessible-action-default => { root.open-message-file(file.message-id); } clicked => { root.open-message-file(file.message-id); } }
+        accessible-action-default => { external-handoff-kind = "open"; external-handoff-message-id = file.message-id; } clicked => { external-handoff-kind = "open"; external-handoff-message-id = file.message-id; } }
                             }
                             Rectangle { height: 1px; background: col-hairline; }
                         }
@@ -7279,6 +8122,7 @@ export component AppWindow inherits Window {
                     horizontal-alignment: center; wrap: word-wrap;
                 }
                 Text { text: S.verify-explain; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                if safety-verify-available: Text { text: S.safety-qr-warning; font-size: 12px * Theme.font-scale; color: col-danger; wrap: word-wrap; }
                 if safety-verify-verified: HorizontalLayout {
                     alignment: center;
                     Rectangle {
@@ -7322,13 +8166,175 @@ export component AppWindow inherits Window {
             }
         }
     }
+    // ---- External handoff honesty sheet ----
+    // Open/Share/Save hand a plaintext copy to another app or
+    // shared storage. Stage-then-confirm: the staged action
+    // only runs from the explicit continue button; closing
+    // the sheet (scrim, drag, Cancel) discards it.
+    if external-handoff-kind != "": BottomSheet {
+        width: root.width; height: root.height;
+        sheet-height: 340px;
+        closed => { external-handoff-kind = ""; external-handoff-message-id = ""; }
+        VerticalLayout {
+            padding-left: 20px; padding-right: 20px; spacing: 14px;
+            Text { text: S.external-handoff-title; font-size: 18px * Theme.font-scale; font-weight: 700; color: col-text; wrap: word-wrap; }
+            Text {
+                text: external-handoff-kind == "share" ? S.external-handoff-share : external-handoff-kind == "save" ? S.external-handoff-save : S.external-handoff-open;
+                font-size: 14px * Theme.font-scale; color: col-text2; wrap: word-wrap;
+                accessible-role: text;
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                Rectangle {
+                    horizontal-stretch: 1; min-width: 0px; height: 52px; background: col-raised; border-radius: 26px;
+                    Text { text: S.cancel; font-size: 15px * Theme.font-scale; font-weight: 600; color: col-text; horizontal-alignment: center; vertical-alignment: center; }
+                    TouchArea {
+                        accessible-role: button; accessible-label: S.cancel;
+                        accessible-action-default => { external-handoff-kind = ""; external-handoff-message-id = ""; }
+                        clicked => { external-handoff-kind = ""; external-handoff-message-id = ""; } }
+                }
+                Rectangle {
+                    horizontal-stretch: 1; min-width: 0px; height: 52px; background: col-danger-bg; border-radius: 26px;
+                    Text { text: S.external-handoff-continue; font-size: 15px * Theme.font-scale; font-weight: 700; color: col-danger; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                    TouchArea {
+                        accessible-role: button; accessible-label: S.external-handoff-continue;
+                        accessible-action-default => {
+                            if (external-handoff-kind == "share") { root.share-message-file(external-handoff-message-id); }
+                            else if (external-handoff-kind == "save") { root.export-message-file(external-handoff-message-id); }
+                            else { root.open-message-file(external-handoff-message-id); }
+                            external-handoff-kind = ""; external-handoff-message-id = "";
+                        }
+                        clicked => {
+                            if (external-handoff-kind == "share") { root.share-message-file(external-handoff-message-id); }
+                            else if (external-handoff-kind == "save") { root.export-message-file(external-handoff-message-id); }
+                            else { root.open-message-file(external-handoff-message-id); }
+                            external-handoff-kind = ""; external-handoff-message-id = "";
+                        } }
+                }
+            }
+        }
+    }
+    if constellation-visible: Rectangle {
+        width: root.width; height: root.height;
+        background: col-window;
+        accessible-role: text;
+        accessible-label: S.constellation + ". " + constellation-summary;
+        Flickable {
+            width: parent.width; height: parent.height;
+            content-width: self.width;
+            VerticalLayout {
+                width: parent.width;
+                padding: 20px; spacing: 14px;
+                HorizontalLayout {
+                    spacing: 8px; cross-axis-alignment: center;
+                    Rectangle {
+                        width: 44px; height: 44px; border-radius: 22px; background: col-raised;
+                        Icon { name: "back"; size: 20px; tint: col-text; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+                        TouchArea {
+                            accessible-role: button; accessible-label: S.close;
+                            accessible-action-default => { constellation-visible = false; } clicked => { constellation-visible = false; } }
+                    }
+                    Text { text: S.constellation; font-size: 20px * Theme.font-scale; font-weight: 700; color: col-text; vertical-alignment: center; wrap: word-wrap; }
+                }
+                Text { text: constellation-summary; font-size: 14px * Theme.font-scale; font-weight: 600; color: col-text; wrap: word-wrap; }
+                Rectangle {
+                    height: 300px; border-radius: 16px; background: col-surface;
+                    // Orbit rings: DHT reach (outer) + nearby (inner).
+                    Rectangle { x: (parent.width - 260px) / 2; y: 20px; width: 260px; height: 260px; border-radius: 130px; background: transparent; border-width: 1px; border-color: node-state == "ready" ? col-accent : col-muted; }
+                    Rectangle { x: (parent.width - 160px) / 2; y: 70px; width: 160px; height: 160px; border-radius: 80px; background: transparent; border-width: 1px; border-color: col-muted; }
+                        if lan-peers.length > 0: Rectangle {
+                            x: parent.width * 0.5 - 22px; y: parent.height * 0.08 - 22px;
+                            width: 44px; height: 44px;
+                            accessible-role: image;
+                            accessible-label: lan-peers[0].name;
+                            Rectangle { x: 16px; y: 4px; width: 12px; height: 12px; border-radius: 6px; background: col-teal; }
+                            Text { x: 0px; y: 18px; width: 44px; text: lan-peers[0].initial; font-size: 11px * Theme.font-scale; font-weight: 700; color: col-text; horizontal-alignment: center; }
+                        }
+                        if lan-peers.length > 1: Rectangle {
+                            x: parent.width * 0.82 - 22px; y: parent.height * 0.24 - 22px;
+                            width: 44px; height: 44px;
+                            accessible-role: image;
+                            accessible-label: lan-peers[1].name;
+                            Rectangle { x: 16px; y: 4px; width: 12px; height: 12px; border-radius: 6px; background: col-teal; }
+                            Text { x: 0px; y: 18px; width: 44px; text: lan-peers[1].initial; font-size: 11px * Theme.font-scale; font-weight: 700; color: col-text; horizontal-alignment: center; }
+                        }
+                        if lan-peers.length > 2: Rectangle {
+                            x: parent.width * 0.88 - 22px; y: parent.height * 0.58 - 22px;
+                            width: 44px; height: 44px;
+                            accessible-role: image;
+                            accessible-label: lan-peers[2].name;
+                            Rectangle { x: 16px; y: 4px; width: 12px; height: 12px; border-radius: 6px; background: col-teal; }
+                            Text { x: 0px; y: 18px; width: 44px; text: lan-peers[2].initial; font-size: 11px * Theme.font-scale; font-weight: 700; color: col-text; horizontal-alignment: center; }
+                        }
+                        if lan-peers.length > 3: Rectangle {
+                            x: parent.width * 0.68 - 22px; y: parent.height * 0.85 - 22px;
+                            width: 44px; height: 44px;
+                            accessible-role: image;
+                            accessible-label: lan-peers[3].name;
+                            Rectangle { x: 16px; y: 4px; width: 12px; height: 12px; border-radius: 6px; background: col-teal; }
+                            Text { x: 0px; y: 18px; width: 44px; text: lan-peers[3].initial; font-size: 11px * Theme.font-scale; font-weight: 700; color: col-text; horizontal-alignment: center; }
+                        }
+                        if lan-peers.length > 4: Rectangle {
+                            x: parent.width * 0.32 - 22px; y: parent.height * 0.85 - 22px;
+                            width: 44px; height: 44px;
+                            accessible-role: image;
+                            accessible-label: lan-peers[4].name;
+                            Rectangle { x: 16px; y: 4px; width: 12px; height: 12px; border-radius: 6px; background: col-teal; }
+                            Text { x: 0px; y: 18px; width: 44px; text: lan-peers[4].initial; font-size: 11px * Theme.font-scale; font-weight: 700; color: col-text; horizontal-alignment: center; }
+                        }
+                        if lan-peers.length > 5: Rectangle {
+                            x: parent.width * 0.12 - 22px; y: parent.height * 0.58 - 22px;
+                            width: 44px; height: 44px;
+                            accessible-role: image;
+                            accessible-label: lan-peers[5].name;
+                            Rectangle { x: 16px; y: 4px; width: 12px; height: 12px; border-radius: 6px; background: col-teal; }
+                            Text { x: 0px; y: 18px; width: 44px; text: lan-peers[5].initial; font-size: 11px * Theme.font-scale; font-weight: 700; color: col-text; horizontal-alignment: center; }
+                        }
+                        if lan-peers.length > 6: Rectangle {
+                            x: parent.width * 0.18 - 22px; y: parent.height * 0.24 - 22px;
+                            width: 44px; height: 44px;
+                            accessible-role: image;
+                            accessible-label: lan-peers[6].name;
+                            Rectangle { x: 16px; y: 4px; width: 12px; height: 12px; border-radius: 6px; background: col-teal; }
+                            Text { x: 0px; y: 18px; width: 44px; text: lan-peers[6].initial; font-size: 11px * Theme.font-scale; font-weight: 700; color: col-text; horizontal-alignment: center; }
+                        }
+                        if lan-peers.length > 7: Rectangle {
+                            x: parent.width * 0.5 - 22px; y: parent.height * 0.3 - 22px;
+                            width: 44px; height: 44px;
+                            accessible-role: image;
+                            accessible-label: lan-peers[7].name;
+                            Rectangle { x: 16px; y: 4px; width: 12px; height: 12px; border-radius: 6px; background: col-teal; }
+                            Text { x: 0px; y: 18px; width: 44px; text: lan-peers[7].initial; font-size: 11px * Theme.font-scale; font-weight: 700; color: col-text; horizontal-alignment: center; }
+                        }
+                    // You, centre star.
+                    Rectangle {
+                        x: parent.width / 2 - 26px; y: parent.height / 2 - 26px;
+                        width: 52px; height: 52px; border-radius: 26px; background: col-accent;
+                        accessible-role: image; accessible-label: S.constellation-you;
+                        Text { text: S.me; font-size: 13px * Theme.font-scale; font-weight: 700; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                    }
+                }
+                if lan-peers.length == 0: Text { text: S.constellation-empty; font-size: 14px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                Text { text: node-label; font-size: 14px * Theme.font-scale; color: col-text; wrap: word-wrap; }
+                Text { text: lan-status; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                Text { text: S.constellation-note; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                Rectangle {
+                    height: 48px; background: col-raised; border-radius: 24px;
+                    Text { text: S.settings; font-size: 14px * Theme.font-scale; font-weight: 600; color: col-text; horizontal-alignment: center; vertical-alignment: center; }
+                    TouchArea {
+                        accessible-role: button; accessible-label: S.settings;
+                        accessible-action-default => { constellation-visible = false; current-page = "settings"; settings-error = ""; root.open-settings(); } clicked => { constellation-visible = false; current-page = "settings"; settings-error = ""; root.open-settings(); } }
+                }
+            }
+        }
+    }
     // ---- Signal bottom sheets + shared-element overlay ----
     // Message actions (long-press / ⋯): reaction strip on top,
     // then full-width action rows — replaces the inline pill row
     // that overflowed 360px. Every callback is the existing one.
     if more-actions-for != "": BottomSheet {
         width: root.width; height: root.height;
-        sheet-height: sheet-msg-mine ? 366px : 262px;
+        sheet-height: sheet-msg-queued ? 470px : (sheet-msg-mine ? 418px : 314px);
         closed => { more-actions-for = ""; }
         HorizontalLayout {
             alignment: center; spacing: 2px;
@@ -7343,16 +8349,122 @@ export component AppWindow inherits Window {
                     accessible-action-default => { root.react-to-message(more-actions-for, emoji); more-actions-for = ""; } clicked => { root.react-to-message(more-actions-for, emoji); more-actions-for = ""; } }
             }
         }
+        if sheet-msg-queued: ActionRow { icon: "send"; label: S.send-now; clicked => { root.send-now-message(more-actions-for); more-actions-for = ""; } }
         ActionRow { icon: "reply"; label: S.reply; clicked => { root.set-reply(more-actions-for); more-actions-for = ""; } }
         if sheet-msg-mine: ActionRow { icon: "edit"; label: S.edit; clicked => { root.edit-message(more-actions-for); more-actions-for = ""; } }
         ActionRow { icon: "forward"; label: S.forward; clicked => { root.forward-message(more-actions-for); more-actions-for = ""; } }
         ActionRow { icon: "pin"; label: S.pin; clicked => { root.pin-message(more-actions-for); more-actions-for = ""; } }
+        ActionRow { icon: "clock"; label: S.message-journey; clicked => { root.open-message-journey(more-actions-for); more-actions-for = ""; } }
         if sheet-msg-mine: ActionRow { icon: "trash"; label: S.delete; danger: true; clicked => { root.delete-message(more-actions-for); more-actions-for = ""; } }
+    }
+    // Message journey: honest delivery-path timeline. Dots are
+    // recorded events only — done (check), current (clock),
+    // pending (hollow), failed (alert), hidden (eye, receipts
+    // off). No step or time is ever guessed.
+    if journey-visible: BottomSheet {
+        width: root.width; height: root.height;
+        sheet-height: 540px;
+        closed => { journey-visible = false; }
+        Text {
+            text: S.message-journey;
+            font-size: 17px * Theme.font-scale; font-weight: 700; color: col-text;
+            x: 20px; height: 36px; vertical-alignment: center;
+        }
+        Flickable {
+            height: 400px;
+            content-width: self.width;
+            VerticalLayout {
+                width: parent.width;
+                padding-left: 20px; padding-right: 20px; spacing: 0px;
+                for step in journey-steps: HorizontalLayout {
+                    spacing: 12px;
+                    VerticalLayout {
+                        width: 28px; spacing: 0px;
+                        Rectangle {
+                            width: 28px; height: 28px; border-radius: 14px;
+                            background: step.state == "done" ? col-accent : step.state == "failed" ? col-danger : col-raised;
+                            border-width: step.state == "pending" || step.state == "hidden" ? 2px : 0px;
+                            border-color: col-muted;
+                            accessible-role: image;
+                            accessible-label: step.label + ". " + step.detail;
+                            Icon {
+                                name: step.state == "done" ? "check" : step.state == "failed" ? "alert" : step.state == "hidden" ? "eye" : "clock";
+                                size: 15px;
+                                tint: step.state == "done" || step.state == "failed" ? white : step.state == "current" ? col-accent : col-muted;
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                            }
+                        }
+                        if !step.last: HorizontalLayout {
+                            alignment: center;
+                            Rectangle { width: 2px; height: 30px; background: col-border; }
+                        }
+                    }
+                    VerticalLayout {
+                        spacing: 1px; padding-bottom: 14px;
+                        Text { text: step.label; font-size: 15px * Theme.font-scale; font-weight: 600; color: step.state == "pending" || step.state == "hidden" ? col-muted : col-text; wrap: word-wrap; }
+                        Text { text: step.detail; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                    }
+                }
+            }
+        }
+        Text {
+            text: journey-note;
+            font-size: 12px * Theme.font-scale; color: col-muted; wrap: word-wrap;
+            x: 20px; width: root.width - 40px; height: 64px;
+        }
+    }
+    // Delivery route: learned planner try-order with evidence.
+    // Badges: First (accent), Backup, Resting (breaker/gate),
+    // Member (group fan-out). No figure is shown without a
+    // recorded attempt behind it.
+    if route-visible: BottomSheet {
+        width: root.width; height: root.height;
+        sheet-height: 540px;
+        closed => { route-visible = false; }
+        Text {
+            text: S.delivery-route + (route-title != "" ? " · " + route-title : "");
+            font-size: 17px * Theme.font-scale; font-weight: 700; color: col-text;
+            x: 20px; width: root.width - 40px; height: 36px;
+            vertical-alignment: center; overflow: elide;
+        }
+        Flickable {
+            height: 400px;
+            VerticalLayout {
+                padding-left: 20px; padding-right: 20px; spacing: 14px;
+                for row in route-rows: HorizontalLayout {
+                    spacing: 12px;
+                    Rectangle {
+                        width: 76px; height: 28px; border-radius: 14px;
+                        background: row.state == "first" ? col-accent : col-raised;
+                        accessible-role: image;
+                        accessible-label: row.badge + ". " + row.label + ". " + row.detail;
+                        Text {
+                            text: row.badge;
+                            font-size: 12px * Theme.font-scale; font-weight: 700;
+                            color: row.state == "first" ? col-on-accent : col-muted;
+                            horizontal-alignment: center; vertical-alignment: center;
+                            width: parent.width; height: parent.height; overflow: elide;
+                        }
+                    }
+                    VerticalLayout {
+                        spacing: 1px;
+                        Text { text: row.label; font-size: 15px * Theme.font-scale; font-weight: 600; color: row.state == "parked" ? col-muted : col-text; wrap: word-wrap; }
+                        Text { text: row.detail; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                    }
+                }
+            }
+        }
+        Text {
+            text: route-note;
+            font-size: 12px * Theme.font-scale; color: col-muted; wrap: word-wrap;
+            x: 20px; width: root.width - 40px; height: 64px;
+        }
     }
     // Chat actions (long-press / swipe-left): header + Archive.
     if sheet-chat-name != "": BottomSheet {
         width: root.width; height: root.height;
-        sheet-height: folders.length > 0 ? 228px : 148px;
+        sheet-height: folders.length > 0 ? 380px : 300px;
         closed => { sheet-chat-name = ""; }
         HorizontalLayout {
             padding-left: 20px; spacing: 12px;
@@ -7361,7 +8473,27 @@ export component AppWindow inherits Window {
             Avatar { initial: sheet-chat-initial; color-index: sheet-chat-avatar-index; size: 44px; }
             Text { text: sheet-chat-name; font-size: 17px * Theme.font-scale; font-weight: 600; color: col-text; vertical-alignment: center; overflow: elide; }
         }
-        ActionRow { icon: "archive"; label: S.archive; clicked => { root.archive-chat(sheet-chat-name); sheet-chat-name = ""; } }
+        ActionRow { icon: "archive"; label: sheet-chat-archived ? S.unarchive : S.archive; clicked => { root.archive-chat(sheet-chat-name); sheet-chat-name = ""; } }
+        ActionRow { icon: "send"; label: S.delivery-route; clicked => { root.open-route-explain(sheet-chat-id); sheet-chat-name = ""; } }
+        // Mute durations (Signal): 1h / 8h / 1d / 1w / Always,
+        // or Unmute with the remaining time when already muted.
+        if sheet-chat-muted: ActionRow { icon: "bell"; label: S.unmute + (sheet-chat-mute-label != "" ? " · " + sheet-chat-mute-label : ""); clicked => { root.unmute-chat(sheet-chat-id); sheet-chat-name = ""; } }
+        if !sheet-chat-muted: Text { text: S.mute-notifications; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-muted; x: 20px; }
+        if !sheet-chat-muted: Flickable {
+            height: 40px;
+            HorizontalLayout {
+                spacing: 6px; padding-left: 16px; padding-right: 16px;
+                for preset in [{ code: "1h", label: S.mute-1h }, { code: "8h", label: S.mute-8h }, { code: "1d", label: S.mute-1d }, { code: "1w", label: S.mute-1w }, { code: "always", label: S.mute-always }]: Rectangle {
+                    height: 36px; background: col-raised; border-radius: 18px;
+                    accessible-role: button; accessible-label: S.mute-notifications + " " + preset.label;
+                    accessible-action-default => { root.mute-chat(sheet-chat-id, preset.code); sheet-chat-name = ""; }
+                    HorizontalLayout { padding-left: 12px; padding-right: 12px; spacing: 6px;
+                        Icon { name: "bell-off"; size: 14px; tint: col-muted; }
+                        Text { text: preset.label; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-text; vertical-alignment: center; } }
+                    TouchArea { clicked => { root.mute-chat(sheet-chat-id, preset.code); sheet-chat-name = ""; } }
+                }
+            }
+        }
         if folders.length > 0: Text { text: S.add-to-folder; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-muted; x: 20px; }
         if folders.length > 0: Flickable {
             height: 40px;
@@ -7370,10 +8502,10 @@ export component AppWindow inherits Window {
                 for folder in folders: Rectangle {
                     height: 36px; background: col-raised; border-radius: 18px;
                     accessible-role: button; accessible-label: folder.name;
-                    accessible-action-default => { root.move-chat-to-folder(sheet-chat-name, folder.name); sheet-chat-name = ""; }
+                    accessible-action-default => { root.add-chat-to-folder(sheet-chat-name, folder.name); sheet-chat-name = ""; }
                     HorizontalLayout { padding-left: 12px; padding-right: 12px;
                         Text { text: folder.name; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-text; vertical-alignment: center; } }
-                    TouchArea { clicked => { root.move-chat-to-folder(sheet-chat-name, folder.name); sheet-chat-name = ""; } }
+                    TouchArea { clicked => { root.add-chat-to-folder(sheet-chat-name, folder.name); sheet-chat-name = ""; } }
                 }
                 Rectangle {
                     height: 36px; background: col-raised; border-radius: 18px;

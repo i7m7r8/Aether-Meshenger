@@ -341,10 +341,11 @@ fn pick_config(
             format,
             SampleFormat::I16 | SampleFormat::F32 | SampleFormat::U16
         );
-        if covers_48k && convertible {
-            if let Some(chosen) = range.try_with_sample_rate(OPUS_SAMPLE_RATE) {
-                return Ok((chosen.config(), chosen.sample_format()));
-            }
+        if covers_48k
+            && convertible
+            && let Some(chosen) = range.try_with_sample_rate(OPUS_SAMPLE_RATE)
+        {
+            return Ok((chosen.config(), chosen.sample_format()));
         }
     }
     Ok((default.config(), default.sample_format()))
@@ -921,6 +922,6 @@ mod tests {
         audio.set_bitrate_bps(10_000_000).unwrap();
         assert_eq!(audio.bitrate_bps(), Some(128_000));
         let packet = audio.encode_pcm(&vec![0i16; 960 * 2]).unwrap();
-        assert!(!packet.is_empty());
+        assert_ne!(packet, [] as [u8; 0]);
     }
 }

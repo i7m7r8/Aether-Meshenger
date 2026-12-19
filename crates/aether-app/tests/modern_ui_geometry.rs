@@ -112,8 +112,12 @@ fn chat(name: &str, last: &str, time: &str, unread: i32) -> ChatItem {
         presence_known: true,
         presence_label: SharedString::from("Online · LAN"),
         typing: false,
+        typing_text: SharedString::from(""),
         avatar_index: 0,
         verified: false,
+        archived: false,
+        muted: false,
+        mute_label: SharedString::from(""),
     }
 }
 
@@ -147,6 +151,7 @@ fn message(id: &str, sender: &str, text: &str, is_mine: bool, status: &str) -> M
         video_note_has_image: false,
         video_note_progress: -1.0,
         seen_label: SharedString::from(""),
+        retry_label: SharedString::from(""),
     }
 }
 

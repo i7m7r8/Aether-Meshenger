@@ -266,6 +266,34 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_set_view_once_next(move |on| {
+        // Capability gate: a peer known not to support
+        // view-once would receive a plain photo while the
+        // sender believes it is protected — refuse to arm
+        // instead of pretending. Unknown peers keep baseline
+        // behaviour with the honest note below.
+        if on {
+            if let Some(peer) = crate::open_conversation_id(&state_clone)
+                .and_then(|id| state_clone.session.peer_of_conversation(id).ok())
+            {
+                if crate::capabilities_app::gate(&state_clone, &peer, "view_once")
+                    == aether_messaging::capabilities::CapabilityGate::Unsupported
+                {
+                    set_view_once_next(false);
+                    if let Some(app) = weak.upgrade() {
+                        app.set_view_once_next(false);
+                    }
+                    show_error(
+                        &weak,
+                        tr(
+                            &state_clone,
+                            "This contact's app version does not support view once — not armed.",
+                            "এই যোগাযোগের অ্যাপ সংস্করণে একবার-দেখা নেই — চালু হয়নি।",
+                        ),
+                    );
+                    return;
+                }
+            }
+        }
         set_view_once_next(on);
         if on {
             show_error(

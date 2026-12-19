@@ -369,9 +369,11 @@ impl NetworkChangeDetector {
             self.local_addr = local_addr.map(str::to_string);
         }
         if self.pending && kind != NetworkKind::Offline {
-            let cooldown_ok = self
-                .last_restart_ms
-                .is_none_or(|last| now_ms < last || now_ms - last >= self.restart_cooldown_ms);
+            // `map_or(true, …)`, not `is_none_or`: the latter
+            // is Rust 1.82 and the workspace MSRV is 1.80.
+            let cooldown_ok = self.last_restart_ms.map_or(true, |last| {
+                now_ms < last || now_ms - last >= self.restart_cooldown_ms
+            });
             if cooldown_ok {
                 self.pending = false;
                 self.last_restart_ms = Some(now_ms);
@@ -632,7 +634,7 @@ fn severe_rung_cap(sample: &StatsSample) -> Option<usize> {
 /// Charging lifts the level-based caps; an explicitly enabled
 /// battery-saver still caps at 720p even while charging,
 /// because the user asked for saving, not for a loophole.
-fn battery_rung_cap(battery: &BatteryInput) -> Option<usize> {
+fn battery_rung_cap(battery: BatteryInput) -> Option<usize> {
     let level = battery.level_percent.map(|l| l.min(100));
     if battery.power_saver && !battery.charging {
         return Some(3); // 480p
@@ -735,7 +737,9 @@ pub fn quality_ceiling(
 
     let mut rung_index = rung_for_budget(budget);
 
-    if let Some(cap) = battery_rung_cap(&context.battery) {
+    // Nested `if`s, not let-chains: let-chains need edition
+    // 2024 and this workspace is edition 2021.
+    if let Some(cap) = battery_rung_cap(context.battery) {
         if cap < rung_index {
             rung_index = cap;
             reason = AdaptationReason::BatterySaver;

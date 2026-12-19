@@ -67,11 +67,11 @@ use crate::video::VideoFrame;
 // is already linked via the `ndk` crate's `audio` feature.)
 #[cfg(target_os = "android")]
 #[link(name = "camera2ndk")]
-extern "C" {}
+unsafe extern "C" {}
 
 #[cfg(target_os = "android")]
 #[link(name = "mediandk")]
-extern "C" {}
+unsafe extern "C" {}
 
 /// NDK status "OK" (`ACAMERA_OK` / `AMEDIA_OK` are both 0).
 /// `camera_status_t` and `media_status_t` are distinct newtypes

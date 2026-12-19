@@ -350,12 +350,13 @@ impl GroupCallSession {
         if self.ended {
             return Err(MediaError::Invalid("group call has ended".into()));
         }
-        if let Some(existing) = self.participants.get(peer_id) {
-            if existing.leg != LegState::Left && existing.leg != LegState::Failed {
-                return Err(MediaError::Invalid(
-                    "peer is already in the group call".into(),
-                ));
-            }
+        if let Some(existing) = self.participants.get(peer_id)
+            && existing.leg != LegState::Left
+            && existing.leg != LegState::Failed
+        {
+            return Err(MediaError::Invalid(
+                "peer is already in the group call".into(),
+            ));
         }
         if !self.can_admit() {
             return Err(MediaError::Invalid(format!(
@@ -586,6 +587,51 @@ impl GroupCallSession {
             GroupCallKind::Audio => AUDIO_STREAM_BITRATE_BPS,
         };
         remotes.saturating_mul(per_stream)
+    }
+
+    /// Fan-out uplink budget for the live legs: audio
+    /// reserved per leg, video divided by copy count, weak
+    /// legs frame-dropped instead of dragging the encode
+    /// rung. `uplink_bps: None` = unmeasured (conservative
+    /// assumption, flagged in the result). Legs that left or
+    /// failed cost nothing and are excluded.
+    #[must_use]
+    pub fn fanout_budget(&self, uplink_bps: Option<u64>) -> crate::mesh_budget::MeshBudget {
+        crate::mesh_budget::allocate_mesh_budget(uplink_bps, &self.leg_demands())
+    }
+
+    /// Live legs as budget demands, without health: legs
+    /// that left or failed cost nothing and are excluded.
+    /// The app stamps measured [`crate::mesh_budget::LegHealth`]
+    /// onto these before handing them to the budget
+    /// controller, so a weak leg frame-drops its own copy
+    /// instead of dragging everyone's encode rung.
+    #[must_use]
+    pub fn leg_demands(&self) -> Vec<crate::mesh_budget::LegDemand> {
+        // We send video when *our* camera is on; a remote
+        // participant's camera flag describes their stream.
+        let sending_video = self.kind == GroupCallKind::Video
+            && self
+                .participants
+                .get(&self.local_id)
+                .is_some_and(|p| p.video_on);
+        self.participants
+            .values()
+            .filter(|p| {
+                p.peer_id != self.local_id
+                    && matches!(
+                        p.leg,
+                        LegState::Invited | LegState::Connecting | LegState::Connected
+                    )
+            })
+            .map(|p| crate::mesh_budget::LegDemand {
+                peer_id: p.peer_id.clone(),
+                connected: p.leg == LegState::Connected,
+                wants_video: sending_video,
+                packet_loss_permille: None,
+                round_trip_ms: None,
+            })
+            .collect()
     }
 
     /// Whether the estimated uplink fits `budget_bps`

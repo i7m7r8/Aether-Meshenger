@@ -28,8 +28,6 @@ rtc = "0.21.4"
 opus = "0.4"
 async-trait = "0.1"
 uuid = { workspace = true }
-nokhwa = { version = "0.10", features = ["input-native", "camera-sync-impl"] }
-xcap = "0.10"
 cpal = "0.18"
 # RTP packet payloads (`pipeline.rs`).
 bytes = "1"
@@ -58,6 +56,12 @@ webrtc = { version = "0.21.4", features = ["runtime-mock"] }
 [target.'cfg(not(target_os = "android"))'.dependencies]
 vp8-encoder = "=0.1.3"
 vp8-decoder = "=0.1.3"
+# Desktop capture backends (`capture.rs`): nokhwa has no Android
+# bindings (Camera2 NDK is used there) and xcap is desktop-only
+# (MediaProjection on Android). Keeping them unconditional made
+# the Android build warn about unused crates.
+nokhwa = { version = "0.10", features = ["input-native", "camera-sync-impl"] }
+xcap = "0.10"
 
 # Android-only backends: AAudio (`android_audio.rs`, via `ndk`) and
 # the native Camera2 NDK API (`android_camera.rs`, via `ndk-sys`).

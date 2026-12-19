@@ -478,6 +478,19 @@ fn play_current_video(app: &AppWindow, state: &Arc<AppState>) {
 /// the `player-*` UI properties, Signal controls, rotation
 /// metadata applied to every frame. Never a system player.
 pub(crate) fn play_video_path(app: &AppWindow, state: &Arc<AppState>, path: std::path::PathBuf) {
+    play_video_path_on_played(app, state, path, None);
+}
+
+/// [`play_video_path`] plus a one-shot callback fired when
+/// the first frame actually renders (chat media viewer: the
+/// honest moment to send a played receipt — a decode
+/// failure never fires it).
+pub(crate) fn play_video_path_on_played(
+    app: &AppWindow,
+    state: &Arc<AppState>,
+    path: std::path::PathBuf,
+    on_played: Option<Box<dyn FnOnce() + Send>>,
+) {
     stop_player(Some(app));
     let control = Arc::new(PlayerControl {
         player: std::sync::Mutex::new(aether_media::VideoPlayer::new(0, false, now_millis())),
@@ -490,6 +503,7 @@ pub(crate) fn play_video_path(app: &AppWindow, state: &Arc<AppState>, path: std:
     render_player(app, &control);
     let weak = app.as_weak();
     let _ = state;
+    let mut on_played = on_played;
     std::thread::spawn(move || {
         let fail = |control: &Arc<PlayerControl>, weak: &Weak<AppWindow>, msg: String| {
             if let Ok(mut player) = control.player.lock() {
@@ -579,6 +593,9 @@ pub(crate) fn play_video_path(app: &AppWindow, state: &Arc<AppState>, path: std:
                             core.on_first_frame(now_millis());
                             core.on_position(due);
                         }
+                        if let Some(on_played) = on_played.take() {
+                            on_played();
+                        }
                         let (rgba, width, height) =
                             aether_media::rotate_rgba_degrees(&rgba, width, height, rotation);
                         let weak_frame = weak.clone();
@@ -620,6 +637,9 @@ pub(crate) fn play_video_path(app: &AppWindow, state: &Arc<AppState>, path: std:
         }
         #[cfg(not(target_os = "android"))]
         {
+            // No frame ever renders here, so the played
+            // callback must not fire.
+            drop(on_played);
             let _ = &path;
             fail(
                 &control,

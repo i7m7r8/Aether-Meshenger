@@ -59,6 +59,10 @@
 //! - Group calls (`group_call.rs`): honest full mesh, capped
 //!   at 4 participants for video / 8 for audio, active-speaker
 //!   tiles. Never "unlimited" — there is no SFU/server.
+//! - Spatial audio rooms (`spatial.rs`): group-call
+//!   participants seated on a stereo arc (equal-power
+//!   pan + interaural delay), rendered in the mixer.
+//!   Stereo placement, not HRTF; headphones territory.
 //! - Mesh VPN (`vpn.rs`): TUN routing core, per-peer
 //!   AEAD-sealed datagrams, anti-spoof + replay rejection.
 //!   Platform TUN/VpnService glue lives in the app.
@@ -74,9 +78,11 @@ pub mod capture;
 pub mod gifs;
 pub mod group_call;
 pub mod group_mix;
+pub mod mesh_budget;
 pub mod pipeline;
 pub mod player;
 pub mod rotation;
+pub mod spatial;
 pub mod stickers;
 pub mod video;
 pub mod video_note;
@@ -148,12 +154,21 @@ pub use group_call::{
     SPEAKER_HOLD_MILLIS, SPEAKING_LEVEL_THRESHOLD, VIDEO_STREAM_BITRATE_BPS,
 };
 pub use group_mix::{AudioMixer, MIXER_QUEUE_FRAMES, TileStore, rms_level};
+pub use mesh_budget::{
+    LEG_AUDIO_RESERVE_BPS, LegDemand, LegHealth, MESH_HEADROOM_PERMILLE, MeshBudget,
+    MeshBudgetController, MeshBudgetMode, UNKNOWN_UPLINK_BPS, WEAK_LEG_LOSS_PERMILLE,
+    WEAK_LEG_RTT_MS, allocate_mesh_budget,
+};
 pub use pipeline::{
     AppliedAdaptation, MediaPipeline, PipelineConfig, PipelineStats, ScreenCaptureFactory,
+    should_drop_frame,
 };
 pub use player::{CONTROLS_HIDE_AFTER_MILLIS, PlayerState, VideoPlayer};
 pub use rotation::{
     apply_orientation_rgba, exif_orientation, mp4_rotation_degrees, rotate_rgba_degrees,
+};
+pub use spatial::{
+    MAX_ITD_SAMPLES, MAX_SEAT_ANGLE_DEG, Seat, SpatialVoice, equal_power_gains, seat_for,
 };
 pub use stickers::{
     BUNDLED_PACK_ID, BUNDLED_PACK_NAME, BUNDLED_STICKERS, STICKER_KIND, StickerEntry,

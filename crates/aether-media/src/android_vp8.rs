@@ -168,7 +168,7 @@ pub const COLOR_FORMAT_QCOM_YUV420_SEMI_PLANAR_32M: i32 = 0x7FA3_0C00;
 // `libaether.so` carries `DT_NEEDED libmediandk.so`.
 #[cfg(target_os = "android")]
 #[link(name = "mediandk")]
-extern "C" {}
+unsafe extern "C" {}
 
 /// Errors from the VP8 codec. Every message is human-readable:
 /// it is surfaced to the user as the reason video is not sending.

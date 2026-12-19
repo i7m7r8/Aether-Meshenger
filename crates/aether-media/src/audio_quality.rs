@@ -233,19 +233,19 @@ impl JitterBuffer {
     pub fn push(&mut self, sequence: u16, payload: Vec<u8>, arrival_ms: u64) -> PushOutcome {
         self.stats.received = self.stats.received.saturating_add(1);
         let extended = self.extend(sequence);
-        if let Some(next) = self.next_sequence {
-            if extended < next {
-                // Before playout starts, an earlier packet
-                // is not late — it is the real stream start
-                // arriving reordered. Rewind to it.
-                if !self.playing
-                    && next - extended <= i64::try_from(MAX_BUFFERED_FRAMES).unwrap_or(i64::MAX)
-                {
-                    self.next_sequence = Some(extended);
-                } else {
-                    self.stats.late = self.stats.late.saturating_add(1);
-                    return PushOutcome::Late;
-                }
+        if let Some(next) = self.next_sequence
+            && extended < next
+        {
+            // Before playout starts, an earlier packet
+            // is not late — it is the real stream start
+            // arriving reordered. Rewind to it.
+            if !self.playing
+                && next - extended <= i64::try_from(MAX_BUFFERED_FRAMES).unwrap_or(i64::MAX)
+            {
+                self.next_sequence = Some(extended);
+            } else {
+                self.stats.late = self.stats.late.saturating_add(1);
+                return PushOutcome::Late;
             }
         }
         if self.packets.contains_key(&extended) {
@@ -905,7 +905,7 @@ mod tests {
         assert!(pcm[99].abs() < 200, "ramp ends near mute: {}", pcm[99]);
         let mut loud = vec![30_000i16; 10];
         apply_gain_ramp(&mut loud, 2.0, 2.0);
-        assert!(loud.iter().all(|s| *s > 30_000 && *s <= i16::MAX));
+        assert!(loud.iter().all(|s| *s > 30_000));
         let mut unity = vec![12_345i16; 4];
         apply_gain_ramp(&mut unity, 1.0, 1.0);
         assert_eq!(unity, vec![12_345; 4]);
@@ -935,7 +935,7 @@ mod tests {
                 (0..960)
                     .flat_map(|_| {
                         state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                        #[allow(clippy::cast_possible_wrap)]
+                        #[allow(clippy::cast_possible_wrap, clippy::cast_precision_loss)]
                         let noise = ((state >> 16) as i32 - 32_768) as f32 / 32_768.0;
                         #[allow(clippy::cast_possible_truncation)]
                         let sample = (noise * envelope * 20_000.0) as i16;
