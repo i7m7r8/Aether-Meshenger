@@ -46,9 +46,15 @@ tied to a call site, not a benchmark.
    (Slint models notify per-row). Same for contacts/groups.
 4. **Refresh cascade.** `refresh_chats` also refreshes stories,
    node pill, folders and contacts; `refresh_messages` also
-   pinned/scheduled/live-locations/disappearing. A typing frame
-   therefore repaints far more than the typing row. Split into
-   targeted refreshes per event kind.
+   pinned/scheduled/live-locations/disappearing.
+   ~~A typing frame therefore repaints far more than the typing
+   row~~ — **fixed 2026-12-19**: typing frames patch only the
+   header line (change-only) and that chat's list row in place
+   (`patch_chat_typing_row`, rows now carry the conversation
+   id); repeat frames with the same name/action repaint
+   nothing, and one expiry thread per session replaces one
+   thread per frame. Remaining: split the other event kinds
+   (message arrival, presence) into targeted refreshes too.
 5. **Startup is fully synchronous before first paint.**
    `startup_with_key` (store open, identity, node bind, prekeys,
    books) then `init_app` (QR encode, sticker hydration, picker
@@ -61,16 +67,25 @@ tied to a call site, not a benchmark.
    20 wakeups/s forever, each draining channels. Move request/
    mDNS/timer work onto `select!` arms so idle is truly idle;
    call-preview/timer pushes already self-throttle to 1–2 Hz.
-7. **Release profile favours size over speed** (`opt-level="z"`,
-   fat LTO, codegen-units=1). For Signal-like smoothness
-   `opt-level=2` is the usual compromise; measure APK delta
-   before switching. Dev profile is opt-0 + full debug, so
-   local runs feel far slower than release — never judge
-   smoothness from a debug build.
-8. **Tokio runtime** is `new_multi_thread` with default worker
-   count (= cores) plus `features=["full"]`; on an 8-core phone
-   that is 8 mostly-idle threads/stacks. Cap workers (2–4) for
-   memory/battery; audit `full` features per crate.
+7. ~~**Release profile favours size over speed**~~ — **fixed
+   2026-12-19**: `opt-level = 2` (fat LTO, codegen-units=1,
+   strip kept). Proxy bench (rustc 1.100.1, interleaved rounds,
+   hash/sort/format mix): sort median 62.4 ms at `"z"` vs
+   13.5 ms at `2` (~4.6×; generic list-building code is what
+   `"z"` punishes), hash ~5% faster, binary +2.8% (316,248 →
+   325,080 B). VM CPU noise makes totals indicative only;
+   real APK delta is the next manual CI release's number.
+   Dev profile is opt-0 + full debug — never judge smoothness
+   from a debug build.
+8. ~~**Tokio runtime** default worker count (= cores)~~ —
+   **fixed 2026-12-19**: `build_runtime()` in aether-app caps
+   workers at cores clamped to 2..=4, blocking pool 512 → 16
+   (only media mic/track loops use `spawn_blocking`), threads
+   named `aether-worker`; test `runtime_workers_are_capped`
+   asserts `metrics().num_workers()`. `features=["full"]`
+   kept: `cargo tree -e features -i tokio` shows fs/process/
+   signal etc. already unified in by dependencies, so
+   trimming our list would not shrink the binary.
 9. **Search decrypts matches fully** (`search_messages` fetches
    every matching record; `search_messages_paged` scans all
    bodies). Cap chat-list search to conversation ids via the
