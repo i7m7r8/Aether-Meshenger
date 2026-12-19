@@ -439,7 +439,7 @@ impl SframeContext {
     fn sender_key_salt(&self, epoch_secret: &EpochSecret, sender_id: &str) -> ([u8; 32], [u8; 12]) {
         let derive = |context: &str| {
             let mut hasher = blake3::Hasher::new_derive_key(context);
-            hasher.update(&epoch_secret.secret);
+            hasher.update(&*epoch_secret.secret);
             hasher.update(&self.call_id);
             hasher.update(&epoch_secret.epoch.to_be_bytes());
             hasher.update(sender_id.as_bytes());
