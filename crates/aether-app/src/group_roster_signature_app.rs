@@ -389,6 +389,7 @@ impl SignedGroupInvite {
     ///
     /// Returns the reason on any failed check; the caller drops
     /// the invite and does not ring.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn verify(
         &self,
         public: &HybridVerifyingKey,
