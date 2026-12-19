@@ -1049,8 +1049,10 @@ pub fn request_gps_fix(
 
 /// The JNI half of [`request_gps_fix`]: call the static
 /// `GpsFixHelper.getFix(Context, long)` and decode its
-/// `double[] {lat, lon, accuracy, source}` (source 1 = GPS,
-/// 2 = network). A `null` return means the helper waited the
+/// `double[] {lat, lon, accuracy, source, altitude}` (source
+/// 1 = GPS, 2 = network; altitude metres above sea level,
+/// NaN when the fix has no height). A `null` return means
+/// the helper waited the
 /// full timeout with no usable fix. Split out like
 /// [`copy_text_to_clipboard_via_vm`] so the call shapes can be
 /// type-checked without an activity (see the scratch check in
@@ -1084,19 +1086,24 @@ fn request_gps_fix_via_vm(
         let raw = result.l()?;
         let array = env.cast_local::<jni::objects::JDoubleArray>(raw)?;
         let length = array.len(env)?;
-        if length != 4 {
+        // 5 with altitude; 4 tolerated so an older helper
+        // class still yields a fix (height unknown).
+        if length != 4 && length != 5 {
             return Ok(None);
         }
-        let mut values = [0.0_f64; 4];
-        array.get_region(env, 0, &mut values)?;
-        let [lat, lon, accuracy, source] = values;
+        let mut values = [f64::NAN; 5];
+        array.get_region(env, 0, &mut values[..length])?;
+        let [lat, lon, accuracy, source, altitude] = values;
         let fix = match source {
             1.0 => LocationFix::gps(lat, lon, accuracy),
             2.0 => LocationFix::network(lat, lon, accuracy),
             _ => Err(aether_messaging::MessagingError::Invalid(format!(
                 "unknown GPS fix source {source}"
             ))),
-        };
+        }
+        // NaN/implausible altitude drops to unknown inside
+        // with_elevation; the fix itself stays usable.
+        .map(|fix| fix.with_elevation(Some(altitude)));
         // An invalid fix (out-of-range coordinates, unknown
         // accuracy) is no fix, never a shareable position.
         Ok(fix.ok())

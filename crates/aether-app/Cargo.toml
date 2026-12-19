@@ -128,6 +128,13 @@ android-native-keyring-store = "2"
 [target.'cfg(not(target_os = "android"))'.dependencies]
 arboard = "3"
 
+# Terminal echo control for the CLI passphrase prompt
+# (`TerminalEchoGuard` in src/lib.rs): tcgetattr/tcsetattr so
+# the passphrase is not echoed to the screen/scrollback.
+# Already in the lockfile transitively (0.2.191).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # cargo-apk2 packaging configuration (no Gradle, no Kotlin, no Java).
 # The APK is built from the cdylib library target (see android/README.md
 # for the wiring) with the hand-written manifest copied verbatim via

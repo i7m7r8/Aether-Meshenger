@@ -3,7 +3,7 @@
 //!
 //! Before this slice the composer offered six hard-coded emoji
 //! and reactions were limited to the active custom set — there
-//! was no way to reach the other ~1,900 emoji a phone keyboard
+//! was no way to reach the other ~1,950 emoji a phone keyboard
 //! has. Now both entry points open one bottom sheet:
 //!
 //! - the composer smile button (insert into the draft, sheet
@@ -159,6 +159,11 @@ fn aliases(term: &str) -> &[&str] {
         "ফুটবল" => &["soccer", "football"],
         "চা" => &["tea", "teacup"],
         "বাংলাদেশ" => &["bangladesh"],
+        "প্রজাপতি" => &["butterfly"],
+        "আচার" => &["pickle"],
+        "বাতিঘর" => &["lighthouse"],
+        "উল্কা" => &["meteor"],
+        "তিমি" => &["orca", "whale"],
         "ok" => &["ok hand", "thumbs up"],
         "yes" => &["thumbs up", "check"],
         "no" => &["thumbs down", "cross mark"],
@@ -421,7 +426,42 @@ mod tests {
 
     #[test]
     fn catalog_is_the_full_rgi_base_set() {
-        assert_eq!(EMOJI_CATALOG.len(), 1921);
+        // Unicode Emoji 18.0 (2026-09): 3,963 fully-qualified
+        // sequences collapse to 1,952 bases.
+        assert_eq!(EMOJI_CATALOG.len(), 1952);
+        // Newest additions (16.0/17.0/18.0) are present.
+        for name in [
+            "face with bags under eyes",
+            "distorted face",
+            "fight cloud",
+            "hairy creature",
+            "ballet dancer",
+            "fingerprint",
+            "orca",
+            "leafless tree",
+            "root vegetable",
+            "landslide",
+            "trombone",
+            "harp",
+            "treasure chest",
+            "shovel",
+            "splatter",
+            "flag: Sark",
+            "cracking face",
+            "leftwards thumb sign",
+            "rightwards thumb sign",
+            "monarch butterfly",
+            "pickle",
+            "lighthouse",
+            "meteor",
+            "eraser",
+            "net with handle",
+        ] {
+            assert!(
+                EMOJI_CATALOG.iter().any(|(_, n, _, _)| *n == name),
+                "missing {name}"
+            );
+        }
         for category in 0..=8_u8 {
             assert!(
                 EMOJI_CATALOG.iter().any(|(_, _, c, _)| *c == category),
@@ -443,6 +483,11 @@ mod tests {
         assert_eq!(apply_tone("☝️", 1, true), "☝🏻");
         assert_eq!(apply_tone("👨‍👩‍👧", 5, true), "👨🏿‍👩🏿‍👧🏿");
         assert_eq!(apply_tone("🫱‍🫲", 2, true), "🫱🏼‍🫲🏼");
+        // Emoji 17.0/18.0 tone-capable bases.
+        assert_eq!(apply_tone("🫹", 3, true), "🫹🏽");
+        assert_eq!(apply_tone("👯‍♂️", 1, true), "👯🏻‍♂️");
+        assert_eq!(apply_tone("🧑‍🐰‍🧑", 4, true), "🧑🏾‍🐰‍🧑🏾");
+        assert_eq!(apply_tone("🤼‍♀️", 5, true), "🤼🏿‍♀️");
         // No tone / not capable / already toned: unchanged.
         assert_eq!(apply_tone("👋", 0, true), "👋");
         assert_eq!(apply_tone("😀", 3, false), "😀");
@@ -455,6 +500,8 @@ mod tests {
         assert!(name_matches("face with tears of joy", "lol"));
         assert!(name_matches("red heart", "ভালোবাসা"));
         assert!(name_matches("flag: Bangladesh", "বাংলাদেশ"));
+        assert!(name_matches("monarch butterfly", "প্রজাপতি"));
+        assert!(name_matches("pickle", "আচার"));
         assert!(name_matches("grinning face with sweat", "grinning sweat"));
         assert!(!name_matches("fire", "water"));
     }

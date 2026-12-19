@@ -54,9 +54,10 @@ static VERIFY_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 /// locked-overlay forcing below only touches JNI on change.
 static SECURE_APPLIED: Mutex<Option<bool>> = Mutex::new(None);
 
-/// Clear every PIN entry property in the UI — screen-lock
-/// pad + settings fields, registration-lock fields and
-/// reminder, and the backup-restore PIN. Called on submit
+/// Clear every PIN/passphrase entry property in the UI —
+/// screen-lock pad + settings fields, registration-lock
+/// fields and reminder, the backup-restore PIN, and the
+/// backup/identity passphrase fields. Called on submit
 /// (before verification, so the digits do not sit in a
 /// bound property for the whole Argon2 wait) and when the
 /// app leaves the foreground (a partial PIN must not be
@@ -72,7 +73,17 @@ fn clear_all_pin_fields(app: &AppWindow) {
     app.set_reg_lock_new_pin(empty.clone());
     app.set_reg_lock_confirm_pin(empty.clone());
     app.set_reg_lock_reminder_pin(empty.clone());
-    app.set_backup_reg_lock_pin(empty);
+    app.set_backup_reg_lock_pin(empty.clone());
+    // Passphrase entry gets the same sweep (see
+    // docs/audit/passphrase-entry-privacy.md): a half-typed
+    // backup/identity passphrase must not wait in Settings
+    // across backgrounding. The TURN credential is excluded
+    // on purpose — it is a persisted setting shown back to
+    // the user, not entry-only material.
+    app.set_backup_passphrase(empty.clone());
+    app.set_backup_confirm_passphrase(empty.clone());
+    app.set_identity_passphrase(empty.clone());
+    app.set_identity_current_passphrase(empty);
 }
 
 /// While the lock overlay is up, force Android FLAG_SECURE

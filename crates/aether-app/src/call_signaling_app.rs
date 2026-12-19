@@ -819,8 +819,15 @@ mod tests {
             // Terminate every call except peer-1, whose live
             // state must survive eviction pressure.
             if i != 1 {
-                book.seal(SECRET, "local", &peer, CallSignaling::Hangup, NOW, &DummySigner)
-                    .unwrap();
+                book.seal(
+                    SECRET,
+                    "local",
+                    &peer,
+                    CallSignaling::Hangup,
+                    NOW,
+                    &DummySigner,
+                )
+                .unwrap();
             }
         }
         assert_eq!(book.peers.len(), MAX_CALL_SIGNALING_PEERS);

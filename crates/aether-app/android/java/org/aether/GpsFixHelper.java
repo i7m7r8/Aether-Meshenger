@@ -32,9 +32,13 @@ import java.util.concurrent.atomic.AtomicReference;
  * back to manual entry.
  *
  * <p>Result layout: {@code double[] {latitude, longitude,
- * accuracyMetres, source}} where {@code source} is {@code 1} for
- * GPS and {@code 2} for the network provider. Accuracy is the
- * {@link Location#getAccuracy()} the receiver reported.
+ * accuracyMetres, source, altitudeMetres}} where {@code source}
+ * is {@code 1} for GPS and {@code 2} for the network provider.
+ * Accuracy is the {@link Location#getAccuracy()} the receiver
+ * reported. Altitude is {@link Location#getAltitude()} (metres
+ * above sea level) when {@link Location#hasAltitude()} — the
+ * elevation profile is drawn from it — and {@code NaN} when the
+ * fix carries no height: unknown, never a fabricated 0.
  *
  * <p>No androidx, min API 26: only
  * {@code requestLocationUpdates(String, long, float,
@@ -61,7 +65,7 @@ public final class GpsFixHelper {
      * @param timeoutMs how long to wait for a live fix, in
      *                milliseconds. Non-positive means "last-known
      *                fix only, do not wait".
-     * @return {@code {lat, lon, accuracy, source}} or {@code null}
+     * @return {@code {lat, lon, accuracy, source, altitude}} or {@code null}
      *         when no usable fix exists.
      */
     public static double[] getFix(Context context, long timeoutMs) {
@@ -199,6 +203,7 @@ public final class GpsFixHelper {
             location.getLongitude(),
             (double) location.getAccuracy(),
             (double) source,
+            location.hasAltitude() ? location.getAltitude() : Double.NaN,
         };
     }
 }
