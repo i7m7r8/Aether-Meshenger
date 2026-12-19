@@ -232,6 +232,11 @@ mod group_typing_app;
 /// episode budget, so offer floods cannot keep the phone
 /// ringing or flipping the incoming screen.
 mod incoming_flood_app;
+/// Signed key-rotation statement (`src/key_rotation_app.rs`):
+/// old key endorses the reinstall/new-phone successor so
+/// contacts link it to the old contact instead of seeing a
+/// stranger.
+mod key_rotation_app;
 /// Stories app wiring (`src/stories_app.rs`): 24-hour text
 /// stories, viewer/composer, privacy + view receipts.
 mod linked_devices_app;
@@ -4583,6 +4588,14 @@ struct IdentityExchangeFrame {
     peer_id: String,
     /// Hex of `PublicIdentity` bytes (`YZPB02` format).
     identity_hex: String,
+    /// Signed key-rotation statement naming this endpoint as
+    /// the successor of a previous identity (reinstall / new
+    /// phone), when the old device signed one for us. The
+    /// receiver anchors it to the old contact it already
+    /// accepted; unanchored statements link nothing. Absent
+    /// from older builds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rotation_statement: Option<String>,
 }
 
 /// Sealed group metadata: everything a member needs to list a
@@ -4991,6 +5004,7 @@ fn note_safety_number_change(
     new_number: &str,
     was_verified: bool,
     kind: safety_change_app::SafetyChangeKind,
+    signed_rotation: bool,
 ) {
     if safety_change_app::classify(old_number, new_number)
         != safety_change_app::SafetyNumberTransition::Changed
@@ -5003,6 +5017,7 @@ fn note_safety_number_change(
         new_safety_number: new_number.to_string(),
         was_verified,
         kind,
+        signed_rotation,
         detected_millis: now_millis(),
     };
     warn!(
@@ -5083,6 +5098,7 @@ fn note_peer_identity(
                 &new_number,
                 contact.as_ref().is_some_and(|contact| contact.verified),
                 safety_change_app::SafetyChangeKind::Rejected,
+                false,
             );
             anyhow::bail!(
                 "identity fingerprint {} does not match the fingerprint from the invite / LAN advertisement ({expected})",
@@ -5134,6 +5150,7 @@ fn note_peer_identity(
                     &new_number,
                     was_verified,
                     safety_change_app::SafetyChangeKind::Accepted,
+                    false,
                 );
             }
             safety_change_app::SafetyNumberTransition::Unchanged => {}
@@ -5150,6 +5167,7 @@ fn identity_exchange_bytes(state: &AppState) -> anyhow::Result<Vec<u8>> {
         kind: "aether-public-identity-v1".to_string(),
         peer_id: state.local_peer_id.clone(),
         identity_hex: hex_encode(&identity.public_identity_bytes()),
+        rotation_statement: key_rotation_app::own_statement_text(state),
     };
     Ok(serde_json::to_vec(&frame)?)
 }
@@ -5338,6 +5356,26 @@ async fn handle_identity_exchange(
         warn!("public identity from {peer_id} failed to parse");
         return false;
     };
+    // Signed rotation statement (reinstall / new phone): link
+    // this successor endpoint to the accepted old contact
+    // before recording the identity, so the fingerprint pin
+    // and contact row the link creates are what
+    // `note_peer_identity` checks against. An invalid or
+    // unanchored statement links nothing and never rejects
+    // the identity itself — the peer is then simply a new
+    // contact, as before statements existed.
+    if let Some(statement) = &exchange.rotation_statement {
+        match key_rotation_app::apply_statement_text(state, statement, Some(&peer_id)) {
+            Ok(Some(linked)) => {
+                info!(
+                    "rotation statement linked {} -> {} (same_identity={})",
+                    linked.old_peer_id, linked.new_peer_id, linked.same_identity
+                );
+            }
+            Ok(None) => {}
+            Err(e) => warn!("rotation statement from {peer_id} refused: {e}"),
+        }
+    }
     let is_new = state.peer_public_identity(&peer_id).is_none();
     if let Err(e) = note_peer_identity(state, &peer_id, &identity) {
         warn!("rejected public identity from {peer_id}: {e}");
@@ -15961,7 +15999,10 @@ async fn handle_ratchet_frame(
             if let Some(addr) = state.peer_addr(&peer) {
                 let receipt = Receipt {
                     message_id: message.id,
-                    peer_id: peer.clone(),
+                    // The receipting peer is us (see
+                    // `Receipt::peer_id`); naming the message
+                    // sender made receivers drop it as forged.
+                    peer_id: state.local_peer_id.clone(),
                     status: if read_on_arrival {
                         DeliveryStatus::Read
                     } else {
@@ -15971,10 +16012,36 @@ async fn handle_ratchet_frame(
                 };
                 if let Err(e) = state
                     .session
-                    .send_receipt_via_node(node, addr, conversation_id, receipt)
+                    .send_receipt_via_node(node, addr, conversation_id, receipt.clone())
                     .await
                 {
                     warn!("could not send receipt: {e}");
+                }
+                // The sender's other devices get the same
+                // receipt, so ticks converge there too. Off
+                // the node loop: the envelope fan-out dials
+                // synchronously.
+                let other_devices: Vec<String> = linked_devices_app::peer_device_ids(state, &peer)
+                    .into_iter()
+                    .filter(|device| device != &peer)
+                    .collect();
+                if !other_devices.is_empty() {
+                    let state = state.clone();
+                    std::thread::spawn(move || {
+                        let envelope = aether_messaging::envelope::Envelope::for_receipt(
+                            state.local_peer_id.clone(),
+                            conversation_id,
+                            receipt,
+                        );
+                        for device in other_devices {
+                            let _ = send_envelope_to_peer_hops(
+                                &state,
+                                &device,
+                                &envelope,
+                                aether_messaging::route_hops::HopScope::Message,
+                            );
+                        }
+                    });
                 }
             }
             FrameOutcome::MessageArrived(conversation_id)
@@ -17297,6 +17364,24 @@ async fn send_scheduled_record(
                 if let Err(e) = state.store.put_message(&updated) {
                     warn!("could not attach scheduled reply reference: {e}");
                 }
+            }
+            // Device fan-out exactly like an immediate send:
+            // peer linked devices (1:1; group already expands)
+            // plus own-device sync, off the node loop because
+            // the copies dial synchronously.
+            if result.is_ok()
+                && let Some(sent) = latest_own_message(state, conversation_id, &record.body)
+            {
+                let state = state.clone();
+                let is_group = is_group_conversation(&state, conversation_id);
+                std::thread::spawn(move || {
+                    if !is_group
+                        && let Ok(peer_id) = state.session.peer_of_conversation(conversation_id)
+                    {
+                        fan_text_copies_to_peer_devices(&state, &peer_id, &sent);
+                    }
+                    linked_devices_app::sync_sent_to_own_devices(&state, &sent);
+                });
             }
             result
         }
@@ -20995,7 +21080,7 @@ fn wire_telegram_pins(app: &AppWindow, state: &Arc<AppState>) {
                 state_clone.local_peer_id.clone(),
                 frame,
             );
-            fan_out_envelope(&state_clone, conversation_id, &envelope);
+            fan_out_envelope_with_own_devices(&state_clone, conversation_id, &envelope);
             Ok(())
         })();
         match result {
@@ -21462,21 +21547,20 @@ fn wire_telegram_disappearing(app: &AppWindow, state: &Arc<AppState>) {
         ) {
             Ok(()) => {
                 // Sync the change to the peer (Signal-style):
-                // one side's timer is both sides' timer.
-                if let Ok(peer_id) = state_clone.session.peer_of_conversation(conversation_id) {
-                    if let Some(addr) = state_clone.peer_addr(&peer_id) {
-                        let frame = aether_messaging::disappearing::DisappearingTimerFrame {
-                            conversation_id,
-                            timer_secs: timer,
-                        };
-                        if let Ok(custom) = frame.to_custom_frame() {
-                            let _ = state_clone.node_tx.try_send(NodeRequest::SendCustom {
-                                addr,
-                                conversation_id,
-                                frame: custom,
-                            });
-                        }
-                    }
+                // one side's timer is both sides' timer — on
+                // every device of both identities, group
+                // members included.
+                let frame = aether_messaging::disappearing::DisappearingTimerFrame {
+                    conversation_id,
+                    timer_secs: timer,
+                };
+                if let Ok(custom) = frame.to_custom_frame() {
+                    let envelope = aether_messaging::envelope::Envelope::for_custom(
+                        state_clone.local_peer_id.clone(),
+                        conversation_id,
+                        custom,
+                    );
+                    fan_out_envelope_with_own_devices(&state_clone, conversation_id, &envelope);
                 }
                 clear_error(&weak);
                 if let Some(app) = weak.upgrade() {
@@ -21684,7 +21768,7 @@ fn wire_telegram_location(app: &AppWindow, state: &Arc<AppState>) {
                 payload_json: payload,
             },
         );
-        fan_out_envelope(&state_clone, conversation_id, &envelope);
+        fan_out_envelope_with_own_devices(&state_clone, conversation_id, &envelope);
         let share_id = share.share_id;
         if let Ok(mut tracker) = state_clone.location_tracker.lock() {
             tracker.set_precision(share_id, precision);
@@ -21731,7 +21815,7 @@ fn wire_telegram_location(app: &AppWindow, state: &Arc<AppState>) {
                 payload_json: payload,
             },
         );
-        fan_out_envelope(&state_clone, conversation_id, &envelope);
+        fan_out_envelope_with_own_devices(&state_clone, conversation_id, &envelope);
         if let Some(app) = weak.upgrade() {
             refresh_messages(&app, &state_clone);
         }
@@ -22204,6 +22288,31 @@ fn wire_telegram_gifs(app: &AppWindow, state: &Arc<AppState>) {
 ///
 /// Returns an error when the invite is malformed or the store fails.
 fn add_contact(state: &AppState, invite: &str, name: &str) -> anyhow::Result<()> {
+    // Signed key-rotation statement pasted directly (the
+    // reinstall handover shared out of band): link the
+    // successor to the accepted old contact it anchors to.
+    // Unanchored statements are an honest error here — the
+    // user pasted one expecting a link, and silently adding
+    // a stranger would hide that the anchor is missing.
+    if aether_messaging::key_rotation::KeyRotationStatement::is_statement_text(invite) {
+        let linked =
+            key_rotation_app::apply_statement_text(state, invite, None)?.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "this rotation statement's previous identity is not an accepted contact \
+                     on this device, so there is nothing to link it to; add the old contact \
+                     first, or add the new invite as a fresh contact and compare safety numbers"
+                )
+            })?;
+        if let Ok(mut current) = state.current_conversation.lock() {
+            *current = Some(linked.conversation_id);
+        }
+        establish_peer_session(state, &linked.new_peer_id)?;
+        info!(
+            "contact linked by rotation statement: {} -> {}",
+            linked.old_peer_id, linked.new_peer_id
+        );
+        return Ok(());
+    }
     // Signal-style username link: unwrap to the invite inside
     // (the trust anchor) and default the display name to the
     // username. A bare username resolves only through an
@@ -22334,6 +22443,7 @@ fn add_contact(state: &AppState, invite: &str, name: &str) -> anyhow::Result<()>
             new_number,
             was_verified,
             safety_change_app::SafetyChangeKind::Accepted,
+            false,
         );
     }
     if let Some(endpoint) = &parsed.push_endpoint {
@@ -25398,6 +25508,8 @@ fn refresh_push_ui(app: &AppWindow, state: &AppState) {
     app.set_push_status(SharedString::from(localise_ui(
         crate::push::push_status_text(state),
     )));
+    app.set_notification_settings_needed(crate::push::notification_settings_needed(state));
+    app.set_full_screen_settings_needed(crate::push::full_screen_settings_needed(state));
     let endpoint = crate::push::our_push_endpoint(state)
         .map(|endpoint| endpoint.describe())
         .unwrap_or_default();
@@ -25423,6 +25535,23 @@ fn wire_push(app: &AppWindow, state: &Arc<AppState>) {
             app.set_settings_status(SharedString::from(localise_ui(
                 "Push registration requested — reopen Settings to see the new status once the distributor answers.",
             )));
+        }
+    });
+
+    // Android permission repair: a permanently denied
+    // POST_NOTIFICATIONS and the Android 14+ full-screen
+    // grant can only be fixed on their system Settings
+    // pages, so the buttons under the push status open
+    // exactly those pages. Status re-reads on the next
+    // Settings open (`on_open_settings`).
+    app.on_open_notification_settings(move || {
+        if !crate::push::open_notification_settings() {
+            warn!("could not open system notification settings");
+        }
+    });
+    app.on_open_full_screen_settings(move || {
+        if !crate::push::open_full_screen_intent_settings() {
+            warn!("could not open full-screen intent settings");
         }
     });
 
