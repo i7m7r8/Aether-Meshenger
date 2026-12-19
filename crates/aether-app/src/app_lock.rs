@@ -40,7 +40,7 @@ pub enum LockTimeout {
 }
 
 impl LockTimeout {
-    /// Stored seconds value (ExtraSettings).
+    /// Stored seconds value (`ExtraSettings`).
     #[must_use]
     pub fn seconds(self) -> u64 {
         match self {

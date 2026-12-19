@@ -40,6 +40,7 @@ use crate::{ExtraSettings, PersistedIdentity, civil_date, export_backup, now_mil
 /// for the mobile Downloads copy: `aether-backup-YYYY-MM-DD.yzbak`
 /// (UTC date, as before).
 pub(crate) fn default_backup_file_name() -> String {
+    #[expect(clippy::cast_possible_wrap)] // days since epoch fits i64
     let (year, month, date) = civil_date((now_millis() / 86_400_000) as i64);
     format!("aether-backup-{year:04}-{month:02}-{date:02}.yzbak")
 }

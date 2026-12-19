@@ -31,7 +31,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
-use slint::{ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::emoji_catalog::EMOJI_CATALOG;
 use crate::{AppState, AppWindow, EmojiCellItem, EmojiRowItem, is_bn};

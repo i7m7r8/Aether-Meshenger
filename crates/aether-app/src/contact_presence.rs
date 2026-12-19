@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use aether_messaging::contact::{ContactBook, ContactFrame, ContactOutcome, ContactState};
 use aether_messaging::envelope::CustomFrame;
@@ -521,7 +521,7 @@ pub fn send_presence_heartbeats_with_interval(
         .unwrap_or_default()
         .into_iter()
         .filter(|contact| !contact.blocked)
-        .map(|contact| contact.peer_id)
+        .map(|contact| contact.peer_id.clone())
         .collect();
     let now = now_millis();
     for peer_id in peers {
@@ -562,6 +562,7 @@ pub fn send_presence_heartbeats_with_interval(
 
 /// Contact state label for diagnostics/UI, EN/BN.
 #[must_use]
+#[expect(dead_code)] // kept for the wiring that consumes it; not yet called
 pub fn contact_state_label(state: &AppState, peer_id: &str) -> String {
     match state
         .contact_book

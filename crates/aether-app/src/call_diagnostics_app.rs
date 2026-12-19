@@ -24,6 +24,8 @@
 //! peer-declined-silently from signalling loss, and the
 //! text says so instead of inventing a cause.
 
+use std::fmt::Write as _;
+
 /// ICE candidate type counts. Types only — the candidate
 /// strings themselves (which carry IP addresses) are never
 /// stored.
@@ -121,6 +123,7 @@ impl FailureStage {
 
 /// Measured facts of one 1:1 call episode.
 #[derive(Clone, Debug)]
+#[expect(clippy::struct_excessive_bools)] // measured facts, each bool independent
 pub struct CallDiag {
     pub outgoing: bool,
     pub video: bool,
@@ -372,7 +375,8 @@ impl CallDiag {
             "AetherMesh call diagnostics (no peer id / IP included)\n",
             "AetherMesh কল ডায়াগনস্টিকস (পিয়ার আইডি / IP নেই)\n",
         ));
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "direction={} media={} stage={}\n",
             if self.outgoing {
                 "outgoing"
@@ -381,15 +385,17 @@ impl CallDiag {
             },
             if self.video { "video" } else { "audio" },
             self.failure.map_or("none", FailureStage::code),
-        ));
-        out.push_str(&format!(
+        );
+        let _ = write!(
+            out,
             "offer_at={} answer_at={} connected_at={} ended_at={} (seconds from start)\n",
             fmt_secs(Self::secs(self.started_millis, self.offer_millis)),
             fmt_secs(Self::secs(self.started_millis, self.answer_millis)),
             fmt_secs(Self::secs(self.started_millis, self.connected_millis)),
             fmt_secs(Self::secs(self.started_millis, self.ended_millis)),
-        ));
-        out.push_str(&format!(
+        );
+        let _ = write!(
+            out,
             "local_candidates host={} srflx={} prflx={} relay={} unknown={} send_failed={}\n",
             self.local_candidates.host,
             self.local_candidates.srflx,
@@ -397,8 +403,9 @@ impl CallDiag {
             self.local_candidates.relay,
             self.local_candidates.unknown,
             self.local_send_failed,
-        ));
-        out.push_str(&format!(
+        );
+        let _ = write!(
+            out,
             "remote_candidates host={} srflx={} prflx={} relay={} unknown={} held_early={}\n",
             self.remote_candidates.host,
             self.remote_candidates.srflx,
@@ -406,22 +413,24 @@ impl CallDiag {
             self.remote_candidates.relay,
             self.remote_candidates.unknown,
             self.remote_held,
-        ));
-        out.push_str(&format!(
+        );
+        let _ = write!(
+            out,
             "readiness verdict={} blocker={} warning={} route={}\n",
             self.readiness_verdict.unwrap_or("-"),
             self.readiness_blocker.unwrap_or("-"),
             self.readiness_warning.unwrap_or("-"),
             self.route.unwrap_or("-"),
-        ));
-        out.push_str(&format!(
+        );
+        let _ = write!(
+            out,
             "stun={} turn_configured={} always_relay={}\n",
             self.use_stun, self.turn_configured, self.always_relay,
-        ));
+        );
         if let Some(error) = &self.error {
-            out.push_str(&format!("error={error}\n"));
+            let _ = write!(out, "error={error}\n");
         }
-        out.push_str(&format!("likely_cause={cause}\nnext_step={next}\n"));
+        let _ = write!(out, "likely_cause={cause}\nnext_step={next}\n");
         out
     }
 }
@@ -512,6 +521,7 @@ impl LegFailureStage {
 
 /// Measured facts of one group leg episode.
 #[derive(Clone, Debug)]
+#[expect(clippy::struct_excessive_bools)] // measured facts, each bool independent
 pub struct GroupLegDiag {
     /// We create the offer (glare-free rule); otherwise we
     /// answer theirs.
@@ -853,6 +863,7 @@ fn scrub_peer_id(error: &str, peer_id: &str) -> String {
 /// peer id, in first-noted order for stable anonymised
 /// `leg-N` labels in the report.
 #[derive(Clone, Debug, Default)]
+#[expect(clippy::struct_excessive_bools)] // measured facts, each bool independent
 pub struct GroupLegDiagBook {
     /// Identity of the call these records belong to
     /// (compared only, never rendered).
@@ -1075,7 +1086,8 @@ impl GroupLegDiagBook {
             "AetherMesh group-call leg diagnostics (no peer id / name / IP included)\n",
             "AetherMesh গ্রুপ-কল সংযোগ ডায়াগনস্টিকস (পিয়ার আইডি / নাম / IP নেই)\n",
         ));
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "media={} roster={} invite_reached={} legs={} failed={}\n",
             if self.video { "video" } else { "audio" },
             self.roster_size
@@ -1084,11 +1096,12 @@ impl GroupLegDiagBook {
                 .map_or_else(|| "-".to_string(), |n| n.to_string()),
             self.legs.len(),
             self.failed_count(),
-        ));
-        out.push_str(&format!(
+        );
+        let _ = write!(
+            out,
             "stun={} turn_configured={} always_relay={}\n",
             self.use_stun, self.turn_configured, self.always_relay,
-        ));
+        );
         for (index, peer_id) in self.order.iter().enumerate() {
             let Some(leg) = self.legs.get(peer_id) else {
                 continue;
@@ -1096,7 +1109,8 @@ impl GroupLegDiagBook {
             let secs = |to: Option<u64>| {
                 fmt_secs(to.map(|to| to.saturating_sub(leg.started_millis) / 1000))
             };
-            out.push_str(&format!(
+            let _ = write!(
+                out,
                 "leg-{} role={} first={} stage={} reoffers={} offer_at={} answer_at={} connected_at={} failed_at={} (seconds from leg start)\n",
                 index + 1,
                 if leg.we_offer { "offer" } else { "answer" },
@@ -1107,8 +1121,9 @@ impl GroupLegDiagBook {
                 secs(leg.answer_millis),
                 secs(leg.connected_millis),
                 secs(leg.failed_millis),
-            ));
-            out.push_str(&format!(
+            );
+            let _ = write!(
+                out,
                 "leg-{} local_candidates host={} srflx={} prflx={} relay={} unknown={} send_failed={}\n",
                 index + 1,
                 leg.local_candidates.host,
@@ -1117,8 +1132,9 @@ impl GroupLegDiagBook {
                 leg.local_candidates.relay,
                 leg.local_candidates.unknown,
                 leg.local_send_failed,
-            ));
-            out.push_str(&format!(
+            );
+            let _ = write!(
+                out,
                 "leg-{} remote_candidates host={} srflx={} prflx={} relay={} unknown={} held_early={} apply_failed={} dropped={}\n",
                 index + 1,
                 leg.remote_candidates.host,
@@ -1129,25 +1145,27 @@ impl GroupLegDiagBook {
                 leg.remote_held,
                 leg.remote_apply_failed,
                 leg.remote_dropped,
-            ));
+            );
             if leg.degraded_audio_only || leg.media_unwired {
-                out.push_str(&format!(
+                let _ = write!(
+                    out,
                     "leg-{} degraded_audio_only={} media_unwired={}\n",
                     index + 1,
                     leg.degraded_audio_only,
                     leg.media_unwired,
-                ));
+                );
             }
             if let Some(error) = &leg.error {
-                out.push_str(&format!("leg-{} error={error}\n", index + 1));
+                let _ = write!(out, "leg-{} error={error}\n", index + 1);
             }
             if leg.failure.is_some() {
                 let (cause, next) = leg.cause_and_next(bn);
-                out.push_str(&format!(
+                let _ = write!(
+                    out,
                     "leg-{} likely_cause={cause}\nleg-{} next_step={next}\n",
                     index + 1,
                     index + 1,
-                ));
+                );
             }
         }
         Some(out)

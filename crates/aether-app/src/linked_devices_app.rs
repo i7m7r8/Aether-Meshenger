@@ -349,6 +349,7 @@ pub fn fan_out_targets(
 /// Send a custom frame to a peer and each of its known
 /// linked devices (per-device ratchet copy). Returns how
 /// many devices it was queued to.
+#[expect(dead_code)] // kept for the wiring that consumes it; not yet called
 pub fn fan_out_to_peer_devices(
     state: &AppState,
     peer_id: &str,
@@ -938,7 +939,7 @@ pub(crate) fn delete_message_for_me_local(state: &AppState, message_id: Uuid) ->
         .get_message(&message_id.to_string())
         .ok()
         .flatten();
-    let media_id = record.and_then(|record| record.media_id);
+    let media_id = record.and_then(|record| record.media_id.clone());
     match state.session.delete_for_me(message_id) {
         Ok(true) => {}
         Ok(false) => return false,
@@ -1166,7 +1167,7 @@ fn apply_sync_delete(
         Ok(aether_messaging::delete::DeleteOutcome::Applied { .. }) => {
             // A tombstoned message must not go out afterwards
             // from the online retry queue either.
-            state.session.drop_queued(id);
+            let _ = state.session.drop_queued(id);
             refresh_ui(state, weak);
         }
         Ok(aether_messaging::delete::DeleteOutcome::UnknownMessage { .. }) => {
@@ -1216,6 +1217,7 @@ fn apply_sync_delete_for_me(
 
 /// Dispatch one linked-device frame. Returns true when the
 /// frame was ours (handled or deliberately dropped).
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub fn handle_frame(
     state: &Arc<AppState>,
     weak: &Weak<AppWindow>,
@@ -1225,7 +1227,11 @@ pub fn handle_frame(
     let Some(frame) = LinkedDeviceFrame::from_custom_frame(custom) else {
         return false;
     };
-    match frame {
+    // Borrow-match: `LinkedDeviceFrame` impls `Drop` (zeroizes
+    // sync bodies / book_json), so fields cannot move out of it.
+    // Clone only where an owned value is required; `frame` still
+    // drops (and zeroizes) at the end of dispatch.
+    match &frame {
         LinkedDeviceFrame::LinkRequest { device, code_hash } => {
             // Authenticated sender must be the requesting device.
             if device.device_id != peer {
@@ -1235,7 +1241,7 @@ pub fn handle_frame(
             let Some(mut book) = load_book(state) else {
                 return true;
             };
-            match book.present_code(device, &code_hash, now_millis()) {
+            match book.present_code(device.clone(), code_hash, now_millis()) {
                 Ok(()) => {
                     info!("device {peer} presented the link code; awaiting approval");
                     save_book(state, &book);
@@ -1266,7 +1272,7 @@ pub fn handle_frame(
                 let Some(mut book) = load_book(state) else {
                     return true;
                 };
-                if book.apply_remote_list(list, &identity.signing_public()) {
+                if book.apply_remote_list(list.clone(), &identity.signing_public()) {
                     save_book(state, &book);
                     refresh_reaction_aliases(state);
                     info!("own device list updated from {peer}");
@@ -1298,7 +1304,7 @@ pub fn handle_frame(
                 let mut lists = load_peer_lists(state);
                 let newer = lists.get(peer).is_none_or(|held| list.seq > held.seq);
                 if newer {
-                    lists.insert(peer.to_string(), list);
+                    lists.insert(peer.to_string(), list.clone());
                     save_peer_lists(state, &lists);
                     refresh_reaction_aliases(state);
                     info!("peer device list updated from {peer}");
@@ -1324,23 +1330,23 @@ pub fn handle_frame(
                 .ok()
                 .flatten()
                 .unwrap_or_default();
-            if !dedupe.first_time(&message_id) {
+            if !dedupe.first_time(message_id) {
                 return true;
             }
             let _ = state.store.put_app_state(APP_STATE_SYNC_DEDUPE, &dedupe);
             let record = MessageRecord {
-                id: message_id,
-                conversation_id,
+                id: message_id.clone(),
+                conversation_id: conversation_id.clone(),
                 sender_id: state.local_peer_id.clone(),
                 kind: "text".to_string(),
-                body,
-                reply_to,
+                body: body.clone(),
+                reply_to: reply_to.clone(),
                 media_id: None,
-                sent_millis: sent_at_millis,
+                sent_millis: *sent_at_millis,
                 status: "sent".to_string(),
                 edited_millis: None,
-                forwarded_from,
-                expires_at_millis,
+                forwarded_from: forwarded_from.clone(),
+                expires_at_millis: *expires_at_millis,
             };
             // Insert-only: a re-delivered copy must never
             // clobber a body an edit already updated here.
@@ -1372,7 +1378,7 @@ pub fn handle_frame(
                 warn!("sync-edit from non-own device {peer}; dropped");
                 return true;
             }
-            apply_sync_edit(state, weak, &message_id, new_body, edited_millis);
+            apply_sync_edit(state, weak, message_id, new_body.clone(), *edited_millis);
         }
         LinkedDeviceFrame::SyncDelete {
             conversation_id: _,
@@ -1383,7 +1389,7 @@ pub fn handle_frame(
                 warn!("sync-delete from non-own device {peer}; dropped");
                 return true;
             }
-            apply_sync_delete(state, weak, &message_id, deleted_millis);
+            apply_sync_delete(state, weak, message_id, *deleted_millis);
         }
         LinkedDeviceFrame::SyncDeleteForMe {
             conversation_id,
@@ -1396,7 +1402,7 @@ pub fn handle_frame(
                 warn!("sync delete-for-me from non-own device {peer}; dropped");
                 return true;
             }
-            apply_sync_delete_for_me(state, weak, &conversation_id, &message_id, deleted_millis);
+            apply_sync_delete_for_me(state, weak, conversation_id, message_id, *deleted_millis);
         }
         LinkedDeviceFrame::SyncRead {
             conversation_id,
@@ -1406,12 +1412,12 @@ pub fn handle_frame(
                 warn!("sync-read from non-own device {peer}; dropped");
                 return true;
             }
-            if let Ok(id) = Uuid::parse_str(&conversation_id) {
+            if let Ok(id) = Uuid::parse_str(conversation_id) {
                 // Legacy frame (older build): raw local id,
                 // but honour the read-up-to time so messages
                 // that arrived after that read stay unread.
                 // No echo either way.
-                crate::read_state_app::apply_legacy_sync_read(state, id, read_up_to_millis);
+                crate::read_state_app::apply_legacy_sync_read(state, id, *read_up_to_millis);
                 refresh_ui(state, weak);
             }
         }
@@ -1474,7 +1480,7 @@ pub fn handle_frame(
                 return true;
             }
             let Ok(remote) =
-                serde_json::from_str::<crate::search_history_app::SearchHistoryBook>(&book_json)
+                serde_json::from_str::<crate::search_history_app::SearchHistoryBook>(book_json)
             else {
                 warn!("sync-search-history malformed book; dropped");
                 return true;
@@ -1504,7 +1510,7 @@ pub fn handle_frame(
                 return true;
             }
             let (Ok(call_id), group_id) = (
-                Uuid::parse_str(&call_id),
+                Uuid::parse_str(call_id),
                 group_id.as_deref().map(Uuid::parse_str).transpose(),
             ) else {
                 warn!("sync-call-answered with malformed ids; dropped");
@@ -1514,7 +1520,7 @@ pub fn handle_frame(
                 warn!("sync-call-answered with malformed group id; dropped");
                 return true;
             };
-            if peer_id.is_empty() || answered_millis == 0 {
+            if peer_id.is_empty() || *answered_millis == 0 {
                 warn!("sync-call-answered with empty peer/time; dropped");
                 return true;
             }
@@ -1540,7 +1546,7 @@ pub fn handle_frame(
                 }
             }
             if !was_ringing {
-                let canonical = state.session.canonical_identity(&peer_id);
+                let canonical = state.session.canonical_identity(peer_id);
                 let pending_match = state.pending_call_offer.lock().is_ok_and(|guard| {
                     guard.as_ref().is_some_and(|offer| {
                         state.session.canonical_identity(&offer.peer_id) == canonical
@@ -1562,7 +1568,7 @@ pub fn handle_frame(
                     }
                 }
                 if was_ringing {
-                    crate::clear_early_ice(state, &peer_id);
+                    crate::clear_early_ice(state, peer_id);
                 }
             }
             if was_ringing {
@@ -1570,12 +1576,12 @@ pub fn handle_frame(
             }
             let event = aether_messaging::call_history::AnsweredElsewhereEvent {
                 call_id,
-                peer_id,
-                display_name,
+                peer_id: peer_id.clone(),
+                display_name: display_name.clone(),
                 group_id,
-                media,
-                started_millis,
-                answered_millis,
+                media: *media,
+                started_millis: *started_millis,
+                answered_millis: *answered_millis,
             };
             let changed = crate::calls_app::apply_answered_elsewhere(state, &event);
             crate::push::sync_incoming_call_notification(state);
@@ -1605,7 +1611,7 @@ pub fn handle_frame(
             // Validation + dedupe live in the core book
             // (outgoing-only outcomes, plausible times,
             // exact-id identity, never downgrade). No echo.
-            if crate::calls_app::apply_synced_outgoing(state, &record) {
+            if crate::calls_app::apply_synced_outgoing(state, record) {
                 info!("outgoing call history synced from own device {peer}");
                 let weak = weak.clone();
                 let state = state.clone();
@@ -1630,7 +1636,7 @@ pub fn handle_frame(
             // only towards seen, deleted stays deleted).
             // No echo, no missed-call notification for a
             // synced row — the badge is the signal here.
-            if crate::calls_app::apply_synced_incoming(state, &record) {
+            if crate::calls_app::apply_synced_incoming(state, record) {
                 info!("incoming call history synced from own device {peer}");
                 let weak = weak.clone();
                 let state = state.clone();
@@ -1648,7 +1654,7 @@ pub fn handle_frame(
                 warn!("sync-call-history-delete from non-own device {peer}; dropped");
                 return true;
             }
-            if crate::calls_app::apply_synced_call_delete(state, &tombstone) {
+            if crate::calls_app::apply_synced_call_delete(state, tombstone) {
                 info!("call history deletion synced from own device {peer}");
                 let weak = weak.clone();
                 let state = state.clone();
@@ -1665,11 +1671,11 @@ pub fn handle_frame(
                 warn!("sync-call-history-clear from non-own device {peer}; dropped");
                 return true;
             }
-            if cleared_millis == 0 {
+            if *cleared_millis == 0 {
                 warn!("sync-call-history-clear with zero time; dropped");
                 return true;
             }
-            if crate::calls_app::apply_synced_call_clear(state, cleared_millis) {
+            if crate::calls_app::apply_synced_call_clear(state, *cleared_millis) {
                 info!("call history clear synced from own device {peer}");
                 let weak = weak.clone();
                 let state = state.clone();
@@ -1694,11 +1700,11 @@ pub fn handle_frame(
                 warn!("sync-draft from non-own device {peer}; dropped");
                 return true;
             }
-            let Ok(sender_conversation) = Uuid::parse_str(&conversation_id) else {
+            let Ok(sender_conversation) = Uuid::parse_str(conversation_id) else {
                 warn!("sync-draft with malformed conversation id; dropped");
                 return true;
             };
-            if updated_millis == 0
+            if *updated_millis == 0
                 || !matches!(
                     conversation_kind.as_str(),
                     "direct" | "group" | "channel" | "saved"
@@ -1713,7 +1719,7 @@ pub fn handle_frame(
             // those map by identity; group/channel ids are
             // shared and key the draft row directly, even
             // before this device joins (the draft waits).
-            let resolved = if conversation_kind == "saved" {
+            let resolved = if conversation_kind.as_str() == "saved" {
                 match aether_messaging::saved::ensure_saved_conversation(
                     &state.store,
                     &state.local_peer_id,
@@ -1721,13 +1727,13 @@ pub fn handle_frame(
                     Ok(conversation) => Uuid::parse_str(&conversation.id).ok(),
                     Err(_) => None,
                 }
-            } else if let Ok(Some(existing)) = state.store.get_conversation(&conversation_id) {
+            } else if let Ok(Some(existing)) = state.store.get_conversation(conversation_id) {
                 if existing.is_saved_messages {
                     warn!("sync-draft kind mismatch for saved chat; dropped");
                     return true;
                 }
                 Some(sender_conversation)
-            } else if conversation_kind == "direct" {
+            } else if conversation_kind.as_str() == "direct" {
                 match peer_id.as_deref().filter(|peer| !peer.is_empty()) {
                     Some(peer_id) => {
                         let canonical = state.session.canonical_identity(peer_id);
@@ -1746,7 +1752,7 @@ pub fn handle_frame(
                             // No local row yet: create it under
                             // the sender's id so opening the
                             // chat finds this draft.
-                            crate::ensure_conversation(state, &conversation_id, peer_id);
+                            crate::ensure_conversation(state, conversation_id, peer_id);
                         }
                         Some(local.unwrap_or(sender_conversation))
                     }
@@ -1764,10 +1770,13 @@ pub fn handle_frame(
             match aether_messaging::drafts::apply_synced_draft(
                 &state.store,
                 resolved,
-                &body,
-                updated_millis,
+                body,
+                *updated_millis,
             ) {
                 Ok(true) => {
+                    // Owned copy for the 'static UI closure below;
+                    // the frame's own body still zeroizes on drop.
+                    let body = body.clone();
                     // No echo: applying a draft never sends
                     // one back. If that chat is open here
                     // (and the composer is not holding an
@@ -1815,15 +1824,15 @@ pub fn handle_frame(
                 warn!("sync-story-draft from non-own device {peer}; dropped");
                 return true;
             }
-            if updated_millis == 0 {
+            if *updated_millis == 0 {
                 warn!("sync-story-draft with zero time; dropped");
                 return true;
             }
             let incoming = aether_messaging::drafts::StoryDraft {
-                body,
-                color_index,
-                media,
-                updated_millis,
+                body: body.clone(),
+                color_index: *color_index,
+                media: media.clone(),
+                updated_millis: *updated_millis,
             };
             // No echo: applying a story draft never sends
             // one back. If the composer is open here, the
@@ -1853,7 +1862,7 @@ pub fn handle_frame(
                 warn!("sync-privacy-settings from non-own device {peer}; dropped");
                 return true;
             }
-            if crate::privacy_settings_app::apply_synced(state, weak, &settings, updated_millis) {
+            if crate::privacy_settings_app::apply_synced(state, weak, settings, *updated_millis) {
                 info!("privacy settings synced from own device {peer}");
             }
         }
@@ -1870,7 +1879,7 @@ pub fn handle_frame(
             }
             let Ok(remote) = serde_json::from_str::<
                 aether_messaging::chat_organization::ChatOrganizationBook,
-            >(&book_json) else {
+            >(book_json) else {
                 warn!("sync-chat-organization malformed book; dropped");
                 return true;
             };
@@ -1922,7 +1931,7 @@ pub fn handle_frame(
             }
             let Ok(remote) = serde_json::from_str::<
                 aether_messaging::unread_reminders::UnreadReminderBook,
-            >(&book_json) else {
+            >(book_json) else {
                 warn!("sync-unread-reminders malformed book; dropped");
                 return true;
             };
@@ -1945,7 +1954,7 @@ pub fn handle_frame(
             }
             let Ok(remote) = serde_json::from_str::<
                 aether_messaging::notification_profiles::NotificationProfileSyncBook,
-            >(&book_json) else {
+            >(book_json) else {
                 warn!("sync-notification-profiles malformed book; dropped");
                 return true;
             };
@@ -1958,7 +1967,7 @@ pub fn handle_frame(
                         crate::notification_profiles_app::refresh_profiles_ui(&app, &state_clone);
                     }
                 });
-                if request_reply {
+                if *request_reply {
                     // The one sanctioned echo: a device that
                     // just opted in converges with our merged
                     // book now. Our reply never asks again.

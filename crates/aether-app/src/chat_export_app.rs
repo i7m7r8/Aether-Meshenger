@@ -38,7 +38,7 @@ use aether_messaging::chat_export::{
 };
 use aether_store::records::{ConversationRecord, MessageRecord};
 use rand::{TryRng, rngs::SysRng};
-use slint::SharedString;
+use slint::{ComponentHandle, SharedString};
 use tracing::warn;
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -309,7 +309,7 @@ fn export_name(state: &AppState, peer_id: &str, cache: &mut HashMap<String, Stri
             .get_contact(peer_id)
             .ok()
             .flatten()
-            .map(|contact| contact.display_name)
+            .map(|contact| contact.display_name.clone())
             .filter(|name| !name.trim().is_empty())
             .unwrap_or_else(|| "Unknown participant".to_string())
     };
@@ -369,7 +369,7 @@ fn prepare_message(
 
     match record.kind.as_str() {
         "text" | "reply" | "system" => {
-            prepared.body = record.body;
+            prepared.body = record.body.clone();
         }
         "poll" => {
             if let Ok(Some(poll)) = state.store.get_poll(&record.id) {
@@ -382,8 +382,8 @@ fn prepare_message(
                     }
                 }
                 prepared.poll = Some(ChatExportPoll {
-                    question: poll.question,
-                    options: poll.options.into_iter().zip(counts).collect(),
+                    question: poll.question.clone(),
+                    options: poll.options.iter().cloned().zip(counts).collect(),
                     multiple_choice: poll.multiple_choice,
                     closed: poll.closed,
                 });
@@ -608,6 +608,7 @@ fn is_media_kind(kind: &str) -> bool {
     )
 }
 
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn write_export(
     state: &Arc<AppState>,
     conversation: &ConversationRecord,
@@ -804,6 +805,7 @@ fn write_export(
     })
 }
 
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn export_chat(
     state: &Arc<AppState>,
     weak: &slint::Weak<AppWindow>,

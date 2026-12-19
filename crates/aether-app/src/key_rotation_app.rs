@@ -353,6 +353,7 @@ fn rewrite_id_set(
 /// so statements applied before this rewrite existed heal
 /// on their next presentation. Returns how many
 /// groups/channels changed.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn rewrite_group_memberships(
     state: &AppState,
     old_peer_id: &str,
@@ -459,7 +460,6 @@ fn rewrite_group_memberships(
         // Live session: replace + one key rotation, then
         // redistribute key + rewritten roster to everyone.
         let mut rotated = false;
-        let mut members_after: Vec<String> = Vec::new();
         if let Ok(group_id) = Uuid::parse_str(&group_id_text) {
             if blocked {
                 if state
@@ -481,7 +481,7 @@ fn rewrite_group_memberships(
                 );
             }
             if rotated {
-                members_after = state.session.group_members(group_id).unwrap_or_default();
+                let members_after = state.session.group_members(group_id).unwrap_or_default();
                 if !blocked
                     && members_after.iter().any(|id| id == new_peer_id)
                     && !state.session.has_session(new_peer_id)
@@ -582,6 +582,7 @@ pub fn apply_statement_text(
     )
 }
 
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn apply_statement_text_inner(
     state: &AppState,
     statement_text: &str,

@@ -36,6 +36,7 @@ pub struct SafeInsets {
 /// Marking is informational for the caller (scrim / shift);
 /// it never changes the tile size.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[expect(clippy::struct_excessive_bools)] // measured facts, each bool independent
 pub struct UnsafeEdges {
     pub top: bool,
     pub right: bool,

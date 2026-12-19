@@ -65,11 +65,11 @@ use uuid::Uuid;
 /// Idle time after which an in-flight transfer is pruned.
 /// Activity (an accepted chunk or the header) refreshes
 /// it, so a slow-but-moving large file never expires.
-pub const INFLIGHT_TTL: Duration = Duration::from_secs(60 * 60);
+pub const INFLIGHT_TTL: Duration = Duration::from_hours(1);
 /// Idle threshold while buffered bytes exceed the soft
 /// memory budget: silent transfers are reclaimed sooner
 /// under pressure, active ones are untouched.
-pub const PRESSURE_IDLE_TTL: Duration = Duration::from_secs(5 * 60);
+pub const PRESSURE_IDLE_TTL: Duration = Duration::from_mins(5);
 /// Floor for the soft budget, so a device reporting very
 /// little available RAM still queues a useful amount
 /// before pressure pruning engages.
@@ -476,6 +476,7 @@ impl<H> TransferPool<H> {
     /// Suggested parallel-transfer concurrency for this
     /// device's memory (see [`adaptive_concurrency`]).
     #[must_use]
+    #[expect(dead_code)] // kept for the wiring that consumes it; not yet called
     pub fn concurrency_hint(&self) -> usize {
         adaptive_concurrency(self.soft_budget_bytes)
     }

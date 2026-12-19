@@ -22,10 +22,12 @@ pub(crate) fn plot_position(index: usize, count: usize) -> (f32, f32) {
     if count == 0 {
         return (0.5, 0.5);
     }
+    #[expect(clippy::cast_precision_loss)] // display geometry, precision loss immaterial
     let share = (index as f32 + 0.5) / count as f32;
     // 0.42 of the half-map: stars (44px) stay inside the
     // 300px-tall map even on the outer ring.
     let radius = 0.42 * share.sqrt();
+    #[expect(clippy::cast_precision_loss)] // display geometry, precision loss immaterial
     let angle = index as f32 * GOLDEN_ANGLE - std::f32::consts::FRAC_PI_2;
     (0.5 + radius * angle.cos(), 0.5 + radius * angle.sin())
 }

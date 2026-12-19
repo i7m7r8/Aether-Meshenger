@@ -27,7 +27,7 @@ use aether_messaging::call_history::{
     CallHistoryTombstone, CallOutcome, CallRecord, HistoryDirection, HistoryMedia, derive_outcome,
     record_matches_call_search, write_call_history_csv,
 };
-use slint::{ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -1049,6 +1049,7 @@ fn prune_call_exports(state: &AppState, keep: &std::path::Path) {
 /// not encrypted (it carries names, peer ids and times —
 /// the user's own explicit export, nothing is sent to
 /// any peer).
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn export_call_history(
     state: &Arc<AppState>,
     weak: &slint::Weak<AppWindow>,
@@ -1220,6 +1221,7 @@ pub fn sync_calls_badge(app: &AppWindow, state: &AppState) {
 }
 
 /// Wire the Calls tab callbacks.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
     refresh_calls(app, state);
 

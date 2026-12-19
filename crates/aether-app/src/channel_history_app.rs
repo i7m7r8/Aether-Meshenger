@@ -76,6 +76,7 @@ fn send_custom(state: &AppState, channel_id: Uuid, peer: &str, custom: CustomFra
 /// Serve one page to `requester` if the core gates allow it.
 /// Outer `None` = refused/nothing sent; inner cursor `Some`
 /// = more pages remain.
+#[expect(clippy::option_option)] // outer None = refused, inner = cursor (see doc)
 fn serve_one_page(
     state: &AppState,
     channel_id: Uuid,
@@ -98,19 +99,19 @@ fn serve_one_page(
         .filter(|record| record.kind == "poll")
         .filter_map(|record| state.store.get_poll(&record.id).ok().flatten())
         .map(|poll| HistoryPoll {
-            poll_id: poll.poll_id,
-            creator_id: poll.creator_id,
-            question: poll.question,
-            options: poll.options,
+            poll_id: poll.poll_id.clone(),
+            creator_id: poll.creator_id.clone(),
+            question: poll.question.clone(),
+            options: poll.options.clone(),
             multiple_choice: poll.multiple_choice,
             closed: poll.closed,
             closed_millis: poll.closed_millis,
             votes: poll
                 .votes
-                .into_iter()
+                .iter()
                 .map(|vote| HistoryPollVote {
-                    peer_id: vote.peer_id,
-                    option_indexes: vote.option_indexes,
+                    peer_id: vote.peer_id.clone(),
+                    option_indexes: vote.option_indexes.clone(),
                 })
                 .collect(),
         })

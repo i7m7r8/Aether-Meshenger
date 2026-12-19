@@ -327,7 +327,7 @@ fn cityhash64(data: &[u8]) -> u64 {
 /// libc++). The function is only ever called by the linked Skia
 /// objects, never from Rust.
 #[cfg(target_os = "android")]
-#[export_name = "_ZNSt6__ndk113__hash_memoryEPKvm"]
+#[unsafe(export_name = "_ZNSt6__ndk113__hash_memoryEPKvm")]
 pub unsafe extern "C" fn libcxx_hash_memory(ptr: *const core::ffi::c_void, len: usize) -> usize {
     if len == 0 {
         return cityhash64(&[]) as usize;

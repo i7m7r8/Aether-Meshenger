@@ -38,7 +38,7 @@ use serde::{Deserialize, Serialize};
 /// Longest allowed announce interval. Half the one-hour DHT
 /// record TTL, so a single failed publish cannot let the
 /// record expire. No battery state overrides this.
-pub const MAX_ANNOUNCE_INTERVAL: Duration = Duration::from_secs(30 * 60);
+pub const MAX_ANNOUNCE_INTERVAL: Duration = Duration::from_mins(30);
 
 /// A transfer at or above this size counts as bulk for
 /// [`NodeSchedule::defer_bulk_transfers`]: large files and
@@ -293,38 +293,38 @@ fn base_cadence(mode: NodeMode) -> (Duration, Duration, Duration, u8, bool) {
         // Announce matches the p2p crate's 15-minute republish
         // cadence when nothing constrains us.
         NodeMode::Full => (
-            Duration::from_secs(15 * 60),
+            Duration::from_mins(15),
             Duration::from_secs(30),
             Duration::from_secs(60),
             8,
             false,
         ),
         NodeMode::Balanced => (
-            Duration::from_secs(20 * 60),
+            Duration::from_mins(20),
             Duration::from_secs(60),
-            Duration::from_secs(3 * 60),
+            Duration::from_mins(3),
             4,
             false,
         ),
         NodeMode::Saver => (
             MAX_ANNOUNCE_INTERVAL,
-            Duration::from_secs(3 * 60),
-            Duration::from_secs(10 * 60),
+            Duration::from_mins(3),
+            Duration::from_mins(10),
             2,
             true,
         ),
         NodeMode::Critical => (
             MAX_ANNOUNCE_INTERVAL,
-            Duration::from_secs(5 * 60),
-            Duration::from_secs(15 * 60),
+            Duration::from_mins(5),
+            Duration::from_mins(15),
             1,
             true,
         ),
         // Timers are paused offline; these are resume values.
         NodeMode::Offline => (
             MAX_ANNOUNCE_INTERVAL,
-            Duration::from_secs(5 * 60),
-            Duration::from_secs(15 * 60),
+            Duration::from_mins(5),
+            Duration::from_mins(15),
             0,
             true,
         ),
@@ -443,7 +443,7 @@ impl BatteryNodePolicy {
             // urgency below may shorten them again — the user
             // looking at the app outranks the saving.
             if context.metered || context.network == NodeNetwork::Cellular {
-                heartbeat = (heartbeat * 2).min(Duration::from_secs(10 * 60));
+                heartbeat = (heartbeat * 2).min(Duration::from_mins(10));
             }
             if context.metered {
                 defer_bulk = true;
@@ -549,7 +549,7 @@ mod tests {
     fn desktop_on_mains_is_full_and_may_help() {
         let schedule = schedule_for(&context(None));
         assert_eq!(schedule.mode, NodeMode::Full);
-        assert_eq!(schedule.announce_interval, Duration::from_secs(15 * 60));
+        assert_eq!(schedule.announce_interval, Duration::from_mins(15));
         assert_eq!(schedule.heartbeat_interval, Duration::from_secs(30));
         assert!(schedule.may_help_peers);
         assert!(!schedule.defer_bulk_transfers);
@@ -708,7 +708,7 @@ mod tests {
 
     #[test]
     fn jitter_is_bounded_and_deterministic() {
-        let base = Duration::from_secs(900);
+        let base = Duration::from_mins(15);
         for seed in 0..64_u64 {
             let jittered = jittered_interval(base, seed);
             assert!(jittered >= Duration::from_secs(810));

@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use slint::{SharedString, Weak};
+use slint::{ComponentHandle, SharedString, Weak};
 use tracing::warn;
 
 use crate::app_lock::{
@@ -30,7 +30,7 @@ use crate::{AppState, AppWindow, ExtraSettings, is_bn, now_millis, save_extra_se
 const APP_STATE_APP_LOCK_PIN: &str = "app_lock_pin";
 
 /// Live lock state. One app process, one lock — the same
-/// static shape as `APP_WEAK` in lib.rs, so no AppState field
+/// static shape as `APP_WEAK` in lib.rs, so no `AppState` field
 /// churn. Starts disabled/unlocked; `wire` initialises it
 /// from settings (locked at launch when enabled).
 static LOCK: Mutex<LockState> = Mutex::new(LockState {
@@ -461,6 +461,7 @@ fn wire_pin_pad(app: &AppWindow, state: &Arc<AppState>) {
     });
 }
 
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
     // Enable/disable. Enabling needs a PIN; disabling needs
     // the current PIN (verified, lockout counts).

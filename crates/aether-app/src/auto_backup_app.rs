@@ -150,7 +150,7 @@ pub(crate) fn load_passphrase(
             "stored auto-backup passphrase no longer decrypts (store key changed?) — set it again"
         )
     })?;
-    let text = String::from_utf8(plain.to_vec())
+    let text = String::from_utf8(plain)
         .map_err(|_| anyhow::anyhow!("stored auto-backup passphrase is corrupt — set it again"))?;
     Ok(Some(Zeroizing::new(text)))
 }

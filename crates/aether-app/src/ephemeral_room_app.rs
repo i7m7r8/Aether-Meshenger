@@ -25,7 +25,7 @@ use aether_messaging::ephemeral_room::{
     DEFAULT_ROOM_TTL_MILLIS, EphemeralRoomBook, EphemeralRoomInvite, EphemeralRoomOutcome,
     EphemeralRoomRedeemFrame, EphemeralRoomState, is_room_ttl_preset,
 };
-use slint::{ModelRc, SharedString, VecModel, Weak};
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel, Weak};
 use tracing::{info, warn};
 use uuid::Uuid;
 

@@ -48,6 +48,7 @@ pub(crate) fn gate(state: &AppState, peer: &str, feature: &str) -> CapabilityGat
 
 /// Peer's advertised app version, if known (honest UI:
 /// "peer is on an older version" instead of a guess).
+#[expect(dead_code)] // kept for the wiring that consumes it; not yet called
 pub(crate) fn peer_app_version(state: &AppState, peer: &str) -> Option<String> {
     load_book(state).get(peer).map(|f| f.app_version.clone())
 }

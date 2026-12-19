@@ -177,6 +177,7 @@ fn result(check: Check, status: CheckStatus) -> CheckResult {
 /// the order checks are pushed: hard local blockers first,
 /// then route, then quality warnings.
 #[must_use]
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub fn assess(input: &ReadinessInput) -> ReadinessReport {
     let mut checks = Vec::with_capacity(10);
 

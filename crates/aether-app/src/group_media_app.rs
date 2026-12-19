@@ -506,6 +506,7 @@ enum PublishOutcome {
 /// Publish (or re-seed) one deposit: chunks first, manifest
 /// last as the commit point. Every record must be stored by
 /// at least one DHT node or the publish counts as failed.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 async fn publish_deposit(
     state: &Arc<AppState>,
     dht: &aether_p2p::rendezvous::RendezvousDht,
@@ -657,7 +658,7 @@ async fn fetch_tick(
     let mut peers: Vec<String> = Vec::new();
     if let Ok(contacts) = state.store.list_contacts() {
         for contact in contacts {
-            peers.push(contact.peer_id);
+            peers.push(contact.peer_id.clone());
         }
     }
     if let Ok(conversations) = state.store.list_conversations() {

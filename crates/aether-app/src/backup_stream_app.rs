@@ -355,6 +355,7 @@ fn write_record<W: Write>(writer: &mut W, record_type: u8, payload: &[u8]) -> an
 ///
 /// Returns an error if the store cannot be read, a media file
 /// changes during export, or the writer fails.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub(crate) fn export_streaming<W: Write>(
     store: &Store,
     identity: &PersistedIdentity,
@@ -940,6 +941,7 @@ fn consume_media<R: Read>(
 /// in the same pass); without it, the pass is a pure verify /
 /// preview that still authenticates every chunk and hash-
 /// verifies every media file.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn scan<R: Read>(
     reader: R,
     passphrase: &str,

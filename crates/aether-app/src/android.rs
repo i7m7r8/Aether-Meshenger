@@ -512,20 +512,22 @@ pub fn call_platform_facts() -> CallPlatformFacts {
         // Safety: live activity reference, non-owning borrow
         // tied to this JNI frame (as elsewhere in this file).
         let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
-        let service = |env: &mut jni::Env<'_>,
-                       name: &str|
-         -> jni::errors::Result<jni::objects::JObject<'_>> {
+        fn service<'local>(
+            env: &mut jni::Env<'local>,
+            activity: &jni::objects::JObject<'local>,
+            name: &str,
+        ) -> jni::errors::Result<jni::objects::JObject<'local>> {
             let name_arg = env.new_string(name)?;
             env.call_method(
-                &activity,
+                activity,
                 jni::jni_str!("getSystemService"),
                 jni::jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"),
                 &[jni::objects::JValue::Object(name_arg.as_ref())],
             )?
             .l()
-        };
+        }
         let mut facts = CallPlatformFacts::default();
-        if let Ok(battery) = service(env, "batterymanager") {
+        if let Ok(battery) = service(env, &activity, "batterymanager") {
             // BATTERY_PROPERTY_CAPACITY = 4.
             if let Ok(level) = env
                 .call_method(
@@ -550,7 +552,7 @@ pub fn call_platform_facts() -> CallPlatformFacts {
                 .and_then(|value| value.z())
                 .unwrap_or(false);
         }
-        if let Ok(power) = service(env, "power") {
+        if let Ok(power) = service(env, &activity, "power") {
             facts.power_saver = env
                 .call_method(
                     &power,
@@ -561,7 +563,7 @@ pub fn call_platform_facts() -> CallPlatformFacts {
                 .and_then(|value| value.z())
                 .unwrap_or(false);
         }
-        if let Ok(connectivity) = service(env, "connectivity") {
+        if let Ok(connectivity) = service(env, &activity, "connectivity") {
             facts.metered = env
                 .call_method(
                     &connectivity,
@@ -742,6 +744,42 @@ pub fn granted_runtime_permissions(app: &slint::android::AndroidApp) -> Vec<&'st
         .into_iter()
         .filter(|permission| permission_granted(&vm, activity_raw, permission))
         .collect()
+}
+
+/// Request the startup runtime permissions for this device's
+/// SDK level ([`runtime_permissions_for_sdk`]: notifications,
+/// plus local-network on API 37+) that are not granted yet,
+/// and return the permissions asked for — the ones still
+/// undecided when `android_main` continues. Camera/mic and
+/// location are deliberately not startup permissions; they
+/// are requested on demand ([`request_call_permissions`],
+/// [`request_location_permission`]). The system dialog is
+/// asynchronous and its result is not forwarded to Rust, so
+/// callers re-check with [`granted_runtime_permissions`].
+/// The actual `requestPermissions` call is posted to the
+/// Java main thread, as it shows the system dialog.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn request_runtime_permissions(app: &slint::android::AndroidApp) -> Vec<&'static str> {
+    let granted = granted_runtime_permissions(app);
+    let missing: Vec<&'static str> = runtime_permissions_for_sdk(android_sdk_int(app))
+        .into_iter()
+        .filter(|permission| !granted.contains(permission))
+        .collect();
+    if missing.is_empty() {
+        return missing;
+    }
+    let vm = java_vm(app);
+    let app_for_request = app.clone();
+    let requested = missing.clone();
+    app.run_on_java_main_thread(Box::new(move || {
+        let Some(vm) = vm else {
+            return;
+        };
+        let activity_raw = app_for_request.activity_as_ptr() as jni::sys::jobject;
+        request_permissions_on_ui_thread(&vm, activity_raw, &requested);
+    }));
+    missing
 }
 
 /// Check whether one runtime permission is granted right now (for
@@ -1035,11 +1073,6 @@ fn request_permissions_on_ui_thread(
 // [`LocationFixError::Unavailable`], so the UI falls back to
 // pasted coordinates and labels them manual, never GPS.
 
-/// Whether the fine-location permission is granted right now.
-/// Returns `false` when the activity is not published yet: the
-/// caller treats that as "not granted" and asks the user to
-/// retry, instead of starting a fix that cannot run.
-#[must_use]
 /// Whether LAN traffic is allowed right now: always true
 /// below API 37 (implicit via `INTERNET`) and on desktop;
 /// on API 37+ only when the user granted
@@ -1061,6 +1094,11 @@ pub fn local_network_access_granted() -> bool {
     }
 }
 
+/// Whether the fine-location permission is granted right now.
+/// Returns `false` when the activity is not published yet: the
+/// caller treats that as "not granted" and asks the user to
+/// retry, instead of starting a fix that cannot run.
+#[must_use]
 pub fn location_permission_granted() -> bool {
     #[cfg(target_os = "android")]
     {
@@ -2981,9 +3019,9 @@ fn call_service_via_vm(
 }
 
 /// Start `org.aether.MeshVpnService` with the mesh virtual IP.
-/// Consent (`VpnService.prepare`) must already be granted by
-/// the UI flow; without it `establish()` returns null in Java
-/// and no TUN comes up. Returns `false` when the activity is
+/// Requests `VpnService.prepare` consent first when needed:
+/// returns `false` while the system consent dialog is up, and
+/// the caller retries once the user approves. Returns `false` when the activity is
 /// not published yet or the JNI call fails. Poll
 /// [`mesh_vpn_tun_fd`] for the established fd, then hand it to
 /// `crate::start_mesh_vpn`.
@@ -3001,6 +3039,30 @@ pub fn start_mesh_vpn_service(virtual_ip: &str) -> bool {
         // Safety: live activity reference, non-owning borrow
         // tied to this JNI frame (see `call_service_via_vm`).
         let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+        // VpnService consent: prepare() returns an intent when
+        // the user has not approved this app as a VPN yet.
+        // Launch it and report not-started; the caller retries
+        // after consent. Without this establish() always
+        // returned null on first use.
+        let vpn_class = env.find_class(jni::jni_str!("android/net/VpnService"))?;
+        let consent = env
+            .call_static_method(
+                &vpn_class,
+                jni::jni_str!("prepare"),
+                jni::jni_sig!("(Landroid/content/Context;)Landroid/content/Intent;"),
+                &[jni::objects::JValue::Object(activity.as_ref())],
+            )?
+            .l()?;
+        if !consent.is_null() {
+            env.call_method(
+                &activity,
+                jni::jni_str!("startActivity"),
+                jni::jni_sig!("(Landroid/content/Intent;)V"),
+                &[jni::objects::JValue::Object(consent.as_ref())],
+            )?
+            .v()?;
+            return Ok(false);
+        }
         let service_class = env.find_class(jni::jni_str!("org/aether/MeshVpnService"))?;
         let intent = env.new_object(
             jni::jni_str!("android/content/Intent"),
@@ -3011,12 +3073,13 @@ pub fn start_mesh_vpn_service(virtual_ip: &str) -> bool {
             ],
         )?;
         let vip = env.new_string(virtual_ip)?;
+        let vip_key = env.new_string("virtual_ip")?;
         env.call_method(
             &intent,
             jni::jni_str!("putExtra"),
             jni::jni_sig!("(Ljava/lang/String;Ljava/lang/String;)Landroid/content/Intent;"),
             &[
-                jni::objects::JValue::Object(env.new_string("virtual_ip")?.as_ref()),
+                jni::objects::JValue::Object(vip_key.as_ref()),
                 jni::objects::JValue::Object(vip.as_ref()),
             ],
         )?

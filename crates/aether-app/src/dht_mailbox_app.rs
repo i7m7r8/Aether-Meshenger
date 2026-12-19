@@ -285,6 +285,7 @@ fn keeper_env(state: &AppState) -> StorageCheckEnv {
 /// item. No-op (false) with DHT off, without a session
 /// secret, for non-direct conversations, or when all
 /// manifest slots for this contact are in flight.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub(crate) async fn publish_queued(
     state: &Arc<AppState>,
     message: &Message,
@@ -371,7 +372,7 @@ pub(crate) async fn publish_queued(
         .map_or(0, |e| e.last_seq);
     // Streaming deposit: chained segment manifests, u32
     // indexes, no payload cap, bounded RAM at any size.
-    let mut reader: Box<dyn std::io::Read> = match &media {
+    let mut reader: Box<dyn std::io::Read + Send> = match &media {
         Some(source) => match MediaMailboxReader::open(source) {
             Ok(reader) => Box::new(reader),
             Err(e) => {
@@ -760,6 +761,7 @@ async fn keeper_tick(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) {
     }
 }
 
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) {
     let now = now_millis();
     let epoch = mailbox_epoch(now);
@@ -1257,7 +1259,8 @@ pub(crate) fn deposit_sos(
         let payload = payload.clone();
         let recipient = recipient.clone();
         let message_id = sos_deposit_id(frame, &recipient);
-        state.runtime.spawn(async move {
+        let handle = state.runtime.handle();
+        handle.spawn(async move {
             deposit_sos_one(&state, message_id, &recipient, payload, expires_millis).await;
         });
     }

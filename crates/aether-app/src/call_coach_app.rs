@@ -16,6 +16,7 @@ use std::sync::Mutex;
 
 /// Measured inputs for one coach sample.
 #[derive(Clone, Copy, Debug, Default)]
+#[expect(clippy::struct_excessive_bools)] // measured facts, each bool independent
 pub struct CoachInput {
     pub connected: bool,
     pub muted: bool,

@@ -54,9 +54,11 @@ use aether_media::{VideoNoteRecorder, bundled_gifs};
 use aether_messaging::location::LiveLocationShare;
 use aether_messaging::typing::{TYPING_ACTION_KIND, TypingAction, TypingFrame};
 use aether_messaging::{
-    Chunk, Conversation, DeliveryStatus, FileTransfer, Message, MessagingSession, Reassembler,
-    Receipt, SEEN_EVENT_KIND, SeenBook, SeenEventFrame, SeenStatus, TypingIndicator,
+    Chunk, Conversation, DeliveryStatus, Message, MessagingSession, Receipt, SEEN_EVENT_KIND,
+    SeenBook, SeenEventFrame, SeenStatus, TypingIndicator,
 };
+#[cfg(test)]
+use aether_messaging::{FileTransfer, Reassembler};
 use aether_p2p::{
     DHT_BOOTSTRAP_NODES, DhtStatus, HandshakeFrame, IncomingFrame, KnownPeerCache, MdnsDiscovery,
     MdnsStatus, Node, PeerInfo, advertise_port, safety_number_for_invite,
@@ -115,7 +117,7 @@ mod call_screen_geometry;
 /// libc++ `__hash_memory` compatibility shim (`src/libcxx_hash_memory.rs`):
 /// defines the one libc++ symbol the prebuilt Skia binary needs on
 /// Android (`std::__ndk1::__hash_memory`, missing from NDK 27.2's
-/// libc++) as CityHash64, exported from `libaether.so` itself. The
+/// libc++) as `CityHash64`, exported from `libaether.so` itself. The
 /// exported symbol is Android-gated inside the module; the hash
 /// itself is platform-independent and unit-tested on host. Declared
 /// unconditionally so those tests run, with dead-code warnings
@@ -123,7 +125,7 @@ mod call_screen_geometry;
 #[allow(dead_code, unsafe_code)] // exported libc++ shim
 mod libcxx_hash_memory;
 
-/// Push notifications (`src/push.rs`): UnifiedPush distributor
+/// Push notifications (`src/push.rs`): `UnifiedPush` distributor
 /// registration + wake pings, FCM sender (SDK binding still
 /// missing — see [`aether_push::FCM_GAP`]), the real
 /// message-notification sender behind the notifications toggle,
@@ -136,6 +138,7 @@ mod push;
 
 /// Screen lock core (`src/app_lock.rs`): PIN verifier,
 /// lockout, relock timeout policy.
+#[allow(unsafe_code)] // PIN byte wipe
 mod app_lock;
 /// Screen lock wiring (`src/app_lock_app.rs`): PIN pad,
 /// settings card, biometric prompt, relock tick.
@@ -170,7 +173,7 @@ mod backup_stream_app;
 /// of battery, charging, metered-ness and urgency. The announce
 /// interval never exceeds half the DHT record TTL.
 pub mod battery_node;
-/// Call quality coach + local PiP ring (`src/call_coach_app.rs`).
+/// Call quality coach + local `PiP` ring (`src/call_coach_app.rs`).
 mod call_coach_app;
 /// Call connection failure diagnostics (`src/call_diagnostics_app.rs`):
 /// measured stage/candidate facts of the latest 1:1 episode,
@@ -185,7 +188,7 @@ mod call_fork_app;
 /// relay policy) before capture or WebRTC setup starts.
 mod call_readiness_app;
 /// Honest call security status line (`src/call_security_app.rs`):
-/// pending / verified / unverified / group SFrame claims,
+/// pending / verified / unverified / group `SFrame` claims,
 /// never an unconditional E2E label.
 mod call_security_app;
 /// Hybrid-signed call signalling wiring
@@ -243,7 +246,7 @@ mod equivocation_import_app;
 /// binding); legitimate transfers are never rejected.
 mod file_transfer_app;
 /// Group-call app wiring (`src/group_call_app.rs`): manager,
-/// invite fan-out frames, per-leg PeerConnection registry.
+/// invite fan-out frames, per-leg `PeerConnection` registry.
 mod group_call_app;
 /// Group-call invite forking to every device of each
 /// roster identity, identity-level join dedupe
@@ -386,11 +389,12 @@ mod story_dht_app;
 /// Emergency SOS mesh broadcast + trusted circle
 /// (`src/sos_app.rs`): signed alerts to the trusted circle,
 /// hop-by-hop relay through overlapping circles, ack/cancel.
-/// Android TalkBack bridge (`src/talkback_bridge_app.rs`):
+/// Android `TalkBack` bridge (`src/talkback_bridge_app.rs`):
 /// Slint's Android backend ships no accessibility, so the
 /// accessible tree is snapshotted through `ElementHandle` and
-/// served to TalkBack as a Java virtual hierarchy. Public so
+/// served to `TalkBack` as a Java virtual hierarchy. Public so
 /// the snapshot contract is integration-testable on host.
+#[allow(unsafe_code)] // JNI TalkBack bridge
 pub mod talkback_bridge_app;
 /// Video transcode progress + cancel registry
 /// (`src/transcode_progress_app.rs`): live Standard/High
@@ -832,6 +836,7 @@ struct TerminalEchoGuard {
     original_mode: Option<u32>,
 }
 
+#[allow(unsafe_code)] // termios/console echo toggle
 impl TerminalEchoGuard {
     fn disable() -> Self {
         #[cfg(unix)]
@@ -884,6 +889,7 @@ impl TerminalEchoGuard {
     }
 }
 
+#[allow(unsafe_code)] // termios/console echo restore
 impl Drop for TerminalEchoGuard {
     fn drop(&mut self) {
         #[cfg(unix)]
@@ -991,9 +997,9 @@ fn keychain_entry() -> Option<keyring_core::Entry> {
 /// The Android Keystore entry for the generated store key.
 ///
 /// The store is created once (a named `keyring-core` store backed
-/// by SharedPreferences + Android Keystore, default configuration)
+/// by `SharedPreferences` + Android Keystore, default configuration)
 /// and reused: creating it is the step that touches the Keystore,
-/// and a second creation would re-read the same SharedPreferences
+/// and a second creation would re-read the same `SharedPreferences`
 /// file. A `None` is cached too — when the Keystore is
 /// unavailable the app must not retry the (failing) Keystore
 /// setup on every key load; it falls back to the encrypted file
@@ -1036,7 +1042,9 @@ fn android_keychain_entry() -> Option<keyring_core::Entry> {
 fn keychain_load_from(entry: &keyring_core::Entry) -> Option<Zeroizing<[u8; 32]>> {
     let hex = Zeroizing::new(entry.get_password().ok()?);
     let bytes = Zeroizing::new(hex_decode(&hex).ok()?);
-    <[u8; 32]>::try_from(*bytes).ok().map(Zeroizing::new)
+    <[u8; 32]>::try_from(bytes.as_slice())
+        .ok()
+        .map(Zeroizing::new)
 }
 
 /// Store a generated random key in the OS keychain through the
@@ -1136,7 +1144,7 @@ fn obtain_store_key_with_keychain(
     if key_file.exists() {
         let bytes = Zeroizing::new(std::fs::read(&key_file)?);
         let key = Zeroizing::new(
-            <[u8; 32]>::try_from(*bytes)
+            <[u8; 32]>::try_from(bytes.as_slice())
                 .map_err(|_| anyhow::anyhow!("store-key.bin is not 32 bytes"))?,
         );
         // Best-effort migration: the file was the only backend
@@ -1183,7 +1191,7 @@ fn obtain_store_key_with_keychain(
     if keychain_store(&key) {
         info!("generated store key saved in the OS keychain");
     } else {
-        write_private_file(&key_file, &key)?;
+        write_private_file(&key_file, &*key)?;
         warn!(
             "OS keychain unavailable: generated store key saved to {} with owner-only permissions. \
              This is a local-only fallback; anyone with read access to this file can open the store.",
@@ -1283,7 +1291,7 @@ fn unwrap_store_key(wrapped: &[u8], passphrase: &str) -> anyhow::Result<Zeroizin
     let key = Zeroizing::new(decrypt(&kek, ciphertext, STORE_KEY_WRAP_AAD).map_err(|_| {
         anyhow::anyhow!("wrong passphrase — the store is protected by a different passphrase")
     })?);
-    <[u8; 32]>::try_from(*key)
+    <[u8; 32]>::try_from(key.as_slice())
         .map(Zeroizing::new)
         .map_err(|_| anyhow::anyhow!("store key wrap is corrupt: wrong key length"))
 }
@@ -1414,16 +1422,16 @@ pub struct ExtraSettings {
     pub dht_notice_pending: bool,
     /// UI language: "en" or "bn" (Settings → Appearance).
     /// Drives the Slint `S` string global and every
-    /// Rust-generated UI string via [`tr`]. Serde-defaulted
+    /// Rust-generated UI string via `tr`. Serde-defaulted
     /// so older settings files parse as English.
     #[serde(default = "default_language")]
     pub language: String,
-    /// Presence privacy: "everyone" | "contacts_only" |
-    /// "hidden" (Signal reciprocity; see contact_presence).
+    /// Presence privacy: "everyone" | "`contacts_only`" |
+    /// "hidden" (Signal reciprocity; see `contact_presence`).
     #[serde(default = "default_presence_privacy")]
     pub presence_privacy: String,
     /// Story privacy: "contacts" | "hidden" (Signal
-    /// reciprocity; see stories_app).
+    /// reciprocity; see `stories_app`).
     #[serde(default = "default_story_privacy")]
     pub story_privacy: String,
     /// Send view receipts when viewing others' stories
@@ -1431,7 +1439,7 @@ pub struct ExtraSettings {
     #[serde(default = "default_story_view_receipts")]
     pub story_view_receipts: bool,
     /// Volunteer as a peer relay for contacts stuck behind hard
-    /// CGNAT (see relay_forward_app). Off by default; capped,
+    /// CGNAT (see `relay_forward_app`). Off by default; capped,
     /// contacts-only, revocable instantly.
     #[serde(default)]
     pub peer_relay_volunteer: bool,
@@ -1449,7 +1457,7 @@ pub struct ExtraSettings {
     /// When a restore drill last passed (millis), 0 = never.
     /// A drill restores a picked backup into a scratch store
     /// and deletes it; it proves the file really restores
-    /// without touching live data (see backup_drill_app).
+    /// without touching live data (see `backup_drill_app`).
     #[serde(default)]
     pub last_drill_at_millis: u64,
     /// Whether the last drill's restored counts matched the
@@ -1511,7 +1519,7 @@ pub struct ExtraSettings {
     #[serde(default)]
     pub username: String,
     /// Username discovery privacy: "everyone" (DHT-published,
-    /// a bare username resolves to us) | "contacts_only"
+    /// a bare username resolves to us) | "`contacts_only`"
     /// (QR/link only, default) | "nobody".
     #[serde(default = "default_username_privacy")]
     pub username_privacy: String,
@@ -1881,6 +1889,7 @@ fn tr<'a>(state: &AppState, en: &'a str, bn: &'a str) -> &'a str {
 /// diagnostics detail) passes through untouched rather than
 /// being mangled. All status/error/busy setters route
 /// through here, so no call site can leak English in BN mode.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn localise_ui_text(message: &str) -> String {
     if !UI_BN.load(Ordering::Relaxed) {
         return message.to_string();
@@ -3164,7 +3173,7 @@ struct BackupPayload {
 
 /// One media file inside a v3 backup: content hash (the join key
 /// back to media records), a display file name, and the bytes
-/// base64-encoded. The whole payload is Argon2id + ChaCha20-
+/// base64-encoded. The whole payload is Argon2id + `ChaCha20`-
 /// Poly1305 encrypted, so media is never plaintext in the file.
 #[derive(Serialize, Deserialize)]
 struct BackupMedia {
@@ -3668,7 +3677,7 @@ fn backup_verified_line(summary: &BackupSummary, bn: bool) -> String {
             "unknown date".to_string()
         }
     } else {
-        let day = (summary.created_at_millis / 86_400_000) as i64;
+        let day = i64::try_from(summary.created_at_millis / 86_400_000).unwrap_or_default();
         let (year, month, date) = civil_date(day);
         format!("{year:04}-{month:02}-{date:02}")
     };
@@ -3702,7 +3711,7 @@ fn backup_preview_line(summary: &BackupSummary, bn: bool) -> String {
             "unknown date".to_string()
         }
     } else {
-        let day = (summary.created_at_millis / 86_400_000) as i64;
+        let day = i64::try_from(summary.created_at_millis / 86_400_000).unwrap_or_default();
         let (year, month, date) = civil_date(day);
         format!("{year:04}-{month:02}-{date:02}")
     };
@@ -4096,7 +4105,7 @@ pub struct AppState {
     /// the local clock at render time.
     seen_book: Mutex<SeenBook>,
     /// Contact relationships (request/accept), persisted in
-    /// the encrypted store (see contact_presence).
+    /// the encrypted store (see `contact_presence`).
     contact_book: Mutex<aether_messaging::contact::ContactBook>,
     /// Authenticated presence heartbeats, persisted in the
     /// encrypted store; never fake online.
@@ -4112,10 +4121,10 @@ pub struct AppState {
     /// Last battery-policy evaluation (millis).
     last_battery_check_millis: Mutex<u64>,
     /// Live 24-hour stories (ours + received), persisted in
-    /// the encrypted store (see stories_app).
+    /// the encrypted store (see `stories_app`).
     story_book: Mutex<aether_messaging::stories::StoryBook>,
     /// Call history book + live calls, persisted in the
-    /// encrypted store (see calls_app).
+    /// encrypted store (see `calls_app`).
     call_history: Mutex<calls_app::CallHistoryState>,
     /// Story viewer cursor: (author peer id, index).
     story_cursor: Mutex<Option<(String, usize)>>,
@@ -4348,7 +4357,7 @@ pub struct AppState {
     /// message refresh.
     video_note_thumbs: Mutex<HashMap<String, VideoFrame>>,
     /// Live peer-relay router/client state (see
-    /// relay_forward_app). Consent
+    /// `relay_forward_app`). Consent
     /// defaults off; nothing relays or carries unprompted.
     relay_forward: Mutex<relay_forward_app::RelayForwardState>,
     /// Rendezvous/prekey lifecycle state (announce/publish
@@ -6019,7 +6028,9 @@ fn redistribute_group_keys_to_peer(state: &AppState, peer_id: &str) {
                     .iter()
                     .any(|m| m == &state.local_peer_id));
         if member {
-            distribute_group_key_best_effort(state, conversation.id, peer_id);
+            if let Ok(group_id) = conversation.id.parse::<Uuid>() {
+                distribute_group_key_best_effort(state, group_id, peer_id);
+            }
         }
     }
 }
@@ -6221,6 +6232,7 @@ pub fn remove_group_member(
 /// the group (creating the group conversation record when this is
 /// the first we hear of it). Returns `true` when the UI should
 /// refresh.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn handle_group_key_frame(
     state: &AppState,
     peer: &iroh::EndpointId,
@@ -6797,7 +6809,7 @@ fn display_name_for(state: &AppState, peer_id: &str) -> String {
         .get_contact(peer_id)
         .ok()
         .flatten()
-        .map(|contact| contact.display_name)
+        .map(|contact| contact.display_name.clone())
         .unwrap_or_else(|| peer_id.chars().take(12).collect())
 }
 
@@ -6879,6 +6891,7 @@ fn refresh_lan_peers(app: &AppWindow, state: &AppState) {
 
 /// Refresh the Create Group screen: the member picker (contacts
 /// with the draft selection) and the list of existing groups.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn refresh_groups(app: &AppWindow, state: &AppState) {
     let draft: Vec<String> = state
         .group_draft_members
@@ -6894,8 +6907,8 @@ fn refresh_groups(app: &AppWindow, state: &AppState) {
         .map(|contact| {
             let selected = draft_set.contains(contact.peer_id.as_str());
             GroupMemberItem {
-                name: SharedString::from(contact.display_name),
-                peer_id: SharedString::from(contact.peer_id),
+                name: SharedString::from(contact.display_name.clone()),
+                peer_id: SharedString::from(contact.peer_id.clone()),
                 selected,
             }
         })
@@ -6958,7 +6971,7 @@ fn refresh_groups(app: &AppWindow, state: &AppState) {
                 }
             }
             GroupItem {
-                id: SharedString::from(conversation.id),
+                id: SharedString::from(conversation.id.as_str()),
                 name: SharedString::from(conversation.title),
                 members: SharedString::from(members),
                 role: SharedString::from(role),
@@ -6993,11 +7006,9 @@ fn refresh_groups(app: &AppWindow, state: &AppState) {
             .as_ref()
             .is_some_and(|record| aether_messaging::roles::is_owner(record, &state.local_peer_id)),
     );
-    app.set_group_editing_member_count(
-        editing_record
-            .as_ref()
-            .map_or(0, |record| record.members.len() as i32),
-    );
+    app.set_group_editing_member_count(editing_record.as_ref().map_or(0, |record| {
+        i32::try_from(record.members.len()).unwrap_or(i32::MAX)
+    }));
     refresh_channel_settings(app, state);
 }
 
@@ -8044,7 +8055,7 @@ fn clear_unread(state: &Arc<AppState>, conversation_id: Uuid) {
             warn!("could not clear unread count: {e}");
         }
     }
-    read_receipts_app::send_read_receipts_for_open(state, conversation_id, was_unread);
+    read_receipts_app::send_read_receipts_for_open(state, conversation_id, u64::from(was_unread));
     // Channel views are per post, not per open: the
     // message list's viewport dwell timer reports each
     // post actually seen (`message-viewport-visible`),
@@ -8346,6 +8357,7 @@ pub fn parse_wav_pcm16(bytes: &[u8]) -> anyhow::Result<(Vec<i16>, u32, u16)> {
 // stays inside the input) and the interpolated value is clamped
 // to the i16 range before conversion, so the casts cannot lose
 // meaningful data; precision loss at these scales is inaudible.
+#[must_use]
 pub fn resample_pcm_i16(samples: &[i16], in_rate: u32, out_rate: u32, channels: u16) -> Vec<i16> {
     if in_rate == out_rate || in_rate == 0 || out_rate == 0 || channels == 0 {
         return samples.to_vec();
@@ -8400,8 +8412,11 @@ const MESSAGE_THUMB_EDGE: u32 = 720;
 /// the cache is dropped whole when full (simple, bounded).
 const MESSAGE_THUMB_CACHE_CAP: usize = 48;
 
-fn message_thumb_cache() -> &'static Mutex<HashMap<String, Image>> {
-    static CACHE: std::sync::OnceLock<Mutex<HashMap<String, Image>>> = std::sync::OnceLock::new();
+// `Image` is not `Send`; cache the pixel buffer (which is)
+// and rebuild the image on a hit.
+fn message_thumb_cache() -> &'static Mutex<HashMap<String, SharedPixelBuffer<Rgba8Pixel>>> {
+    static CACHE: std::sync::OnceLock<Mutex<HashMap<String, SharedPixelBuffer<Rgba8Pixel>>>> =
+        std::sync::OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -8410,14 +8425,18 @@ fn cached_thumbnail(key: &str) -> Option<Image> {
         .lock()
         .ok()
         .and_then(|cache| cache.get(key).cloned())
+        .map(Image::from_rgba8)
 }
 
 fn store_thumbnail(key: String, image: &Image) {
+    let Some(buffer) = image.to_rgba8() else {
+        return;
+    };
     if let Ok(mut cache) = message_thumb_cache().lock() {
         if cache.len() >= MESSAGE_THUMB_CACHE_CAP && !cache.contains_key(&key) {
             cache.clear();
         }
-        cache.insert(key, image.clone());
+        cache.insert(key, buffer);
     }
 }
 
@@ -8817,7 +8836,7 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
             .map_or_else(|| "?".to_string(), |c| c.to_uppercase().collect::<String>());
         items.push(ChatItem {
             id: SharedString::from(id.to_string()),
-            name: SharedString::from(conversation.title),
+            name: SharedString::from(conversation.title.as_str()),
             last_message: SharedString::from(last_text),
             time: SharedString::from(time),
             unread,
@@ -9050,7 +9069,7 @@ pub(crate) fn patch_chat_presence(app: &AppWindow, state: &AppState, peer_id: &s
 }
 
 /// Patch the open-conversation header presence, direct chats
-/// only (the same rule refresh_conversation_header applies),
+/// only (the same rule `refresh_conversation_header` applies),
 /// only when the rendered value changed.
 fn patch_header_presence(
     app: &AppWindow,
@@ -9289,8 +9308,8 @@ fn refresh_contacts(app: &AppWindow, state: &AppState) {
                     })
             });
             ContactItem {
-                name: SharedString::from(contact.display_name),
-                peer_id: SharedString::from(contact.peer_id),
+                name: SharedString::from(contact.display_name.clone()),
+                peer_id: SharedString::from(contact.peer_id.clone()),
                 safety_number: SharedString::from(safety_number),
                 blocked: contact.blocked,
             }
@@ -9367,7 +9386,7 @@ fn group_header_facts(state: &AppState, record: &ConversationRecord) -> (usize, 
         let entry =
             seen.entry(member.as_str())
                 .or_insert_with(|| match state.store.get_contact(member) {
-                    Ok(Some(contact)) => (contact.display_name, contact.verified),
+                    Ok(Some(contact)) => (contact.display_name.clone(), contact.verified),
                     Ok(None) => (member.chars().take(12).collect(), false),
                     Err(_) => {
                         had_error = true;
@@ -9981,6 +10000,7 @@ fn message_item_for(
 /// the label names ("Album 3/5 arrived"), never invented
 /// cells. Grouping is presentation only: store rows,
 /// receipts and resends stay per item.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn group_album_items(
     state: &AppState,
     records: &[MessageRecord],
@@ -10077,14 +10097,15 @@ fn group_album_items(
             })
             .collect();
         let album_word = tr(state, "Album", "অ্যালবাম");
-        lead.album_label = SharedString::from(if present as u32 >= total {
-            format!("{album_word} {present}/{total}")
-        } else {
-            format!(
-                "{album_word} {present}/{total} {}",
-                tr(state, "arrived", "এসেছে")
-            )
-        });
+        lead.album_label =
+            SharedString::from(if u32::try_from(present).unwrap_or(u32::MAX) >= total {
+                format!("{album_word} {present}/{total}")
+            } else {
+                format!(
+                    "{album_word} {present}/{total} {}",
+                    tr(state, "arrived", "এসেছে")
+                )
+            });
         lead.album_rows = ModelRc::new(VecModel::from(rows));
         lead.album_columns = i32::try_from(columns).unwrap_or(3);
         lead.kind = SharedString::from("album");
@@ -10156,6 +10177,7 @@ pub(crate) fn refresh_messages_targeted(app: &AppWindow, state: &AppState) {
     refresh_messages_inner(app, state, false);
 }
 
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn refresh_messages_inner(app: &AppWindow, state: &AppState, cascade: bool) {
     sync_typing_ui(app, state);
     let Some(conversation_id) = state
@@ -10553,7 +10575,7 @@ fn refresh_scheduled(app: &AppWindow, state: &AppState) {
                 format!("{}: {}", record.kind, truncate_snippet(&record.body, 48))
             };
             ScheduledItem {
-                id: SharedString::from(record.id),
+                id: SharedString::from(record.id.clone()),
                 text: SharedString::from(text),
                 time: SharedString::from(scheduled_time_label(
                     record.send_at_millis,
@@ -10974,7 +10996,7 @@ fn diag_note_readiness(state: &AppState, report: &call_readiness_app::ReadinessR
 }
 
 /// Push the failure diagnostics panel state: summary text
-/// + stage code after a recorded failure, empty otherwise
+/// plus stage code after a recorded failure, empty otherwise
 /// (live call, normal hangup/decline, no episode).
 fn sync_call_diagnostics(app: &AppWindow, state: &AppState) {
     let (code, text) = state
@@ -11003,6 +11025,7 @@ fn sync_call_diagnostics(app: &AppWindow, state: &AppState) {
     app.set_group_leg_diagnostics_text(SharedString::from(leg_text));
 }
 
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn sync_call_ui(app: &AppWindow, state: &AppState) {
     // A finished call may have landed in history (missed
     // badge / Calls tab list) since the last sync.
@@ -11451,10 +11474,10 @@ fn refresh_group_rings(app: &AppWindow, state: &AppState) {
     }
 }
 
-/// Local PiP ring + quality coach repaint (~8 Hz between
+/// Local `PiP` ring + quality coach repaint (~8 Hz between
 /// video refreshes, any live call): samples the pipeline's
 /// measured counters through the coach's hysteresis, so the
-/// PiP border pulses with your own voice and the coach pill
+/// `PiP` border pulses with your own voice and the coach pill
 /// shows one grade + at most one actionable tip. No
 /// pipeline / no connected call resets the coach and hides
 /// the pill — a stale grade must never describe a dead call.
@@ -12385,6 +12408,7 @@ pub(crate) fn transcode_outgoing_video(
 /// Original quality / already-inside-quality) and any
 /// failure — desktop, HDR, codec — is an error, never a
 /// silent whole-video send.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub(crate) fn transcode_outgoing_video_trim(
     state: &AppState,
     input: &Path,
@@ -12675,6 +12699,7 @@ fn media_sent_copy_path(state: &AppState, travel_name: &str) -> PathBuf {
 /// already-inside-quality video and media with no local
 /// file forward byte-identical, as before. Blocking: the
 /// caller runs this on a worker thread.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn forward_message_stripped(
     state: &AppState,
     message_id: Uuid,
@@ -13369,18 +13394,26 @@ fn send_media_source_to(
                 None => {
                     let bytes = std::fs::read(&path)?;
                     let stripped = strip_outgoing_media(state, kind, &bytes)?;
-                    let mut local_path = Some(path.to_string_lossy().into_owned());
-                    if matches!(stripped, std::borrow::Cow::Owned(_)) {
-                        std::fs::create_dir_all(&dir)?;
-                        std::fs::write(&copy, stripped.as_ref())?;
-                        local_path = Some(copy.to_string_lossy().into_owned());
-                        let size = u64::try_from(stripped.len()).unwrap_or(u64::MAX);
-                        let hash = aether_crypto::blake3_hex(stripped.as_ref());
-                        (PreparedMedia::Bytes(stripped), local_path, size, hash)
-                    } else {
-                        let size = std::fs::metadata(&path)?.len();
-                        let hash = hash_file(&path)?;
-                        (PreparedMedia::Path(path), local_path, size, hash)
+                    let local_path = Some(path.to_string_lossy().into_owned());
+                    match stripped {
+                        std::borrow::Cow::Owned(owned) => {
+                            std::fs::create_dir_all(&dir)?;
+                            std::fs::write(&copy, &owned)?;
+                            let local_path = Some(copy.to_string_lossy().into_owned());
+                            let size = u64::try_from(owned.len()).unwrap_or(u64::MAX);
+                            let hash = aether_crypto::blake3_hex(&owned);
+                            (
+                                PreparedMedia::Bytes(std::borrow::Cow::Owned(owned)),
+                                local_path,
+                                size,
+                                hash,
+                            )
+                        }
+                        std::borrow::Cow::Borrowed(_) => {
+                            let size = std::fs::metadata(&path)?.len();
+                            let hash = hash_file(&path)?;
+                            (PreparedMedia::Path(path), local_path, size, hash)
+                        }
                     }
                 }
             }
@@ -14049,7 +14082,7 @@ pub fn asset_path(subdir: &str, name: &str) -> anyhow::Result<PathBuf> {
 /// Read the bytes of a shipped asset under `assets/<subdir>/<name>`,
 /// rejecting names that try to escape the directory. On Android the
 /// bytes come from the APK's `assets/` through the NDK `AssetManager`
-/// (see [`crate::android::read_asset_bytes`]); on desktop they are
+/// (see `crate::android::read_asset_bytes`); on desktop they are
 /// read from the crate directory, the same place [`asset_path`]
 /// resolves to.
 ///
@@ -14194,7 +14227,7 @@ const GIF_GRID_COLUMNS: usize = 3;
 /// Chunk flat picker items into grid rows for the virtualised
 /// picker `ListView`s (the emoji-sheet pattern). The last row
 /// may be short; the caller publishes the true item total
-/// separately for TalkBack collection info, since rows alone
+/// separately for `TalkBack` collection info, since rows alone
 /// cannot state it. No count cap: an installed pack with
 /// many stickers scrolls inside the bounded picker instead
 /// of overflowing the composer.
@@ -14584,7 +14617,7 @@ fn startup() -> anyhow::Result<Startup> {
 /// forever, surviving message deletion and disappearing timers.
 /// The receiving app already has its copy; ours is residue.
 fn sweep_external_handoff_residue(data_dir: &Path) {
-    let cutoff = std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(3600));
+    let cutoff = std::time::SystemTime::now().checked_sub(std::time::Duration::from_hours(1));
     let Some(cutoff) = cutoff else {
         return;
     };
@@ -14864,7 +14897,7 @@ fn ensure_conversation(state: &AppState, conversation_id: &str, peer_id: &str) {
             contacts
                 .into_iter()
                 .find(|contact| contact.peer_id == peer_id)
-                .map(|contact| contact.display_name)
+                .map(|contact| contact.display_name.clone())
         })
         .unwrap_or_else(|| peer_id.chars().take(12).collect());
     let _ = state.store.put_conversation(&ConversationRecord {
@@ -14966,7 +14999,7 @@ fn video_config_from_settings(state: &AppState) -> (VideoConfig, CallVideoInfo) 
 
 /// Screen-capture factory for the call pipeline, Android only:
 /// the pipeline calls it when screen sharing starts, and it opens
-/// the MediaProjection bridge at the call's video size. Desktop
+/// the `MediaProjection` bridge at the call's video size. Desktop
 /// has no factory (the pipeline's default xcap capturer).
 #[cfg(target_os = "android")]
 fn screen_capture_factory(video: &VideoConfig) -> Option<aether_media::ScreenCaptureFactory> {
@@ -14985,6 +15018,7 @@ fn screen_capture_factory(video: &VideoConfig) -> Option<aether_media::ScreenCap
 /// camera/screen -> local preview). The pipeline is stored in app
 /// state so the mute/camera/screen-share toggles can act on it.
 /// Returns the peer connection; the pipeline lives in state.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 async fn setup_call_media(
     state: &Arc<AppState>,
     signalling_tx: tokio::sync::mpsc::Sender<CallSignaling>,
@@ -15271,6 +15305,7 @@ pub fn start_mesh_vpn(
 /// Stop the mesh VPN loop (closes our TUN fd copy; the
 /// Android service still owns its descriptor and must be
 /// stopped separately). Returns `true` when it was running.
+#[must_use]
 pub fn stop_mesh_vpn(state: &AppState) -> bool {
     state
         .mesh_vpn
@@ -15380,6 +15415,7 @@ fn flush_device_copies(state: &Arc<AppState>, record: &MessageRecord, peer_id: &
 /// that conversation. Every other conversation keeps its
 /// gate/deferral, and a forced attempt that fails records a
 /// fresh gate exactly like a scheduled one.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 async fn flush_queued_messages_forced(
     state: &Arc<AppState>,
     node: &Node,
@@ -15408,7 +15444,7 @@ async fn flush_queued_messages_forced(
             // failed); the flush itself cannot rebuild a group
             // fan-out (no single peer), so it leaves them be.
             set_message_status(state, &record, "failed");
-            state
+            let _ = state
                 .session
                 .drop_queued(Uuid::parse_str(&record.id).unwrap_or_else(|_| Uuid::now_v7()));
             continue;
@@ -15603,7 +15639,7 @@ async fn flush_queued_messages_forced(
         );
         match resend {
             Ok(Ok(())) => {
-                state.session.drop_queued(message.id);
+                let _ = state.session.drop_queued(message.id);
                 sent += 1;
                 flush_device_copies(state, &record, &peer_id);
             }
@@ -16170,6 +16206,7 @@ fn is_live_call_peer(state: &AppState, peer_id: &str) -> bool {
 /// Handle one incoming call-signalling message (offer / answer /
 /// ICE candidate / hangup). Returns `true` when the UI should
 /// refresh.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 async fn handle_call_signaling(
     state: &Arc<AppState>,
     peer: &iroh::EndpointId,
@@ -16614,7 +16651,7 @@ async fn handle_call_signaling(
                 if notification_profiles_app::call_suppressed_for_peer(state, &peer_id) {
                     info!("incoming call ring silenced by notification profile");
                 } else {
-                    state
+                    let _ = state
                         .push
                         .ringtone()
                         .start_ringing(&display_name_for(state, &peer_id));
@@ -16895,6 +16932,7 @@ pub fn accept_pending_call(state: &Arc<AppState>) -> Result<bool, String> {
 /// Decline the pending incoming call: tell the caller we hung up
 /// and clear the offer. Returns `true` when there was an offer to
 /// decline.
+#[must_use]
 pub fn decline_pending_call(state: &Arc<AppState>) -> bool {
     // A decline tap after the ring ran out is a missed
     // call, not a decline.
@@ -16969,7 +17007,7 @@ fn promote_waiting_call(state: &Arc<AppState>) {
     if notification_profiles_app::call_suppressed_for_peer(state, &peer_id) {
         info!("promoted waiting call ring silenced by notification profile");
     } else {
-        state
+        let _ = state
             .push
             .ringtone()
             .start_ringing(&display_name_for(state, &peer_id));
@@ -16980,6 +17018,7 @@ fn promote_waiting_call(state: &Arc<AppState>) {
 
 /// Decline the waiting call: tell that caller we hung up,
 /// clear the banner, leave the live call untouched.
+#[must_use]
 pub fn decline_waiting_call(state: &Arc<AppState>) -> bool {
     if group_call_app::decline_waiting_group_invite(state) {
         return true;
@@ -17016,6 +17055,7 @@ pub fn decline_waiting_call(state: &Arc<AppState>) -> bool {
 ///
 /// Returns `Err` with the human reason when answering was
 /// refused; the waiting caller is told (Hangup) either way.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub fn accept_waiting_call(state: &Arc<AppState>) -> Result<bool, String> {
     // A waiting group invite takes the same banner button:
     // end the current call (the banner says so), then join.
@@ -17148,6 +17188,7 @@ pub fn accept_waiting_call(state: &Arc<AppState>) -> Result<bool, String> {
 
 /// Handle one incoming P2P frame: try a media chunk first, then a
 /// messaging envelope. Returns `true` when the UI should refresh.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 async fn handle_incoming_frame(
     state: &Arc<AppState>,
     node: &Node,
@@ -17391,8 +17432,12 @@ async fn handle_incoming_frame(
     // call / media JSON parses above, so a frame is never
     // misread as one of those.
     if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&frame.payload) {
-        if let Some(kind) = value.get("kind").and_then(|kind| kind.as_str()) {
-            match kind {
+        if let Some(kind) = value
+            .get("kind")
+            .and_then(|kind| kind.as_str())
+            .map(str::to_owned)
+        {
+            match kind.as_str() {
                 "aether-public-identity-v1" => {
                     if let Ok(exchange) = serde_json::from_value::<IdentityExchangeFrame>(value) {
                         return FrameOutcome::legacy(
@@ -17411,7 +17456,7 @@ async fn handle_incoming_frame(
                 }
                 rendezvous_app::BUNDLE_REQUEST_KIND | rendezvous_app::BUNDLE_RESPONSE_KIND => {
                     return FrameOutcome::legacy(
-                        rendezvous_app::handle_frame(state, &frame.peer, kind, value).await,
+                        rendezvous_app::handle_frame(state, &frame.peer, &kind, value).await,
                     );
                 }
                 "aether-group-message-v2" => {
@@ -17506,6 +17551,7 @@ impl FrameOutcome {
 /// session, ask the peer for its public identity and drop
 /// the frame; otherwise decrypt and dispatch (typing / edit
 /// / pin / custom / message / receipt).
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 async fn handle_ratchet_frame(
     state: &Arc<AppState>,
     node: &Node,
@@ -17812,6 +17858,7 @@ fn record_seen_event(state: &AppState, peer: &str, event: &SeenEventFrame) {
 /// Every path repaints precisely what it changed (or
 /// nothing), so the outcome is always `Handled`; an unknown
 /// kind is ignored, never an error.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub(crate) fn handle_custom_frame(
     state: &Arc<AppState>,
     weak: &Weak<AppWindow>,
@@ -18325,6 +18372,7 @@ fn clear_peer_typing(state: &AppState, conversation_id: Uuid, peer_id: &str) {
 /// peer who vanishes mid-typing never leaves a stale
 /// "typing…"; repeat frames extend the session without
 /// spawning more threads.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn record_peer_typing_action(
     state: &Arc<AppState>,
     weak: &Weak<AppWindow>,
@@ -18549,7 +18597,7 @@ fn typing_recipient_addrs(state: &AppState, conversation_id: Uuid) -> Vec<iroh::
             contacts
                 .into_iter()
                 .filter(|contact| contact.blocked)
-                .map(|contact| contact.peer_id)
+                .map(|contact| contact.peer_id.clone())
                 .collect()
         })
         .unwrap_or_default();
@@ -18800,7 +18848,6 @@ pub(crate) fn ensure_download_placeholder(
 /// Finalize an incoming transfer when all chunks and the header
 /// have arrived: verify the hash, save the file, persist the media
 /// and message records. Returns `true` when the UI should refresh.
-#[expect(clippy::too_many_lines)] // UI refresh/transfer state machine; splitting hurts locality
 fn try_finalize_transfer(state: &AppState, peer: &iroh::EndpointId, transfer_id: Uuid) -> bool {
     // Chunks were spilled to a partial file on disk as they
     // arrived (no fixed file-size cap, no RAM buffering);
@@ -18854,7 +18901,6 @@ fn try_finalize_transfer(state: &AppState, peer: &iroh::EndpointId, transfer_id:
 /// partial file, verify size, stream-copy it into downloads
 /// (create-new, never truncating), persist media + message
 /// records, and delete the partial file on every path.
-#[expect(clippy::too_many_lines)] // UI refresh/transfer state machine; splitting hurts locality
 fn finalize_partial_file(
     state: &AppState,
     peer: &iroh::EndpointId,
@@ -18885,7 +18931,7 @@ pub(crate) fn finalize_partial_inner(
         f.seek(SeekFrom::Start(offset))?;
         aether_crypto::blake3_hex_reader(&mut f.take(header.size_bytes))
     });
-    if hashed.as_deref() != Ok(header.blake3_hex.as_str()) {
+    if hashed.as_deref().ok() != Some(header.blake3_hex.as_str()) {
         warn!("file transfer {} failed hash check", header.transfer_id);
         return false;
     }
@@ -19579,7 +19625,7 @@ fn sweep_disappearing_if_due(state: &Arc<AppState>) -> bool {
     let media_paths: Vec<String> = expired_ids
         .iter()
         .filter_map(|id| state.store.get_message(id).ok().flatten())
-        .filter_map(|record| record.media_id)
+        .filter_map(|record| record.media_id.clone())
         .filter_map(|media_id| state.store.get_media(&media_id).ok().flatten())
         .filter_map(|media| media.local_path)
         .collect();
@@ -19678,6 +19724,7 @@ fn refresh_battery_node_schedule(state: &Arc<AppState>, node: &Node) -> battery_
 
 /// Poll call and queue state from the node task. Returns
 /// `(call UI changed, messages changed)`.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 async fn poll_call_and_mdns(state: &Arc<AppState>, node: &Node) -> (bool, bool) {
     // Group leg connected / newly failed transitions
     // refresh the call screen (roster + leg panel).
@@ -19760,7 +19807,7 @@ async fn poll_call_and_mdns(state: &Arc<AppState>, node: &Node) -> (bool, bool) 
     // Safety net: an incoming-call ringtone past its cap
     // stops itself even if the offer state was already
     // cleared by another path.
-    state.push.ringtone().stop_if_expired();
+    let _ = state.push.ringtone().stop_if_expired();
     // A call ringing/connecting past the timeout has failed: end
     // it instead of showing "Ringing" forever.
     let mut expired_peer: Option<(String, bool)> = None;
@@ -20751,7 +20798,7 @@ fn select_chat_by_name(app: &AppWindow, state: &Arc<AppState>, name: &str) {
         let stored = aether_messaging::drafts::load_draft(&state.store, previous)
             .ok()
             .flatten()
-            .map(|row| row.body)
+            .map(|row| row.body.clone())
             .unwrap_or_default();
         if text != stored
             && aether_messaging::drafts::save_draft(&state.store, previous, &text).is_ok()
@@ -20863,6 +20910,7 @@ fn commit_current_search(app: &AppWindow, state: &AppState, save: bool) {
     }
 }
 
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn wire_chat(app: &AppWindow, state: &Arc<AppState>) {
     // Paged history: grow the window by one page; the refresh
     // anchors scroll on the previously first visible row.
@@ -20931,8 +20979,8 @@ fn wire_chat(app: &AppWindow, state: &Arc<AppState>) {
             let items: Vec<ContactItem> = contacts
                 .into_iter()
                 .map(|contact| ContactItem {
-                    name: SharedString::from(contact.display_name),
-                    peer_id: SharedString::from(contact.peer_id),
+                    name: SharedString::from(contact.display_name.clone()),
+                    peer_id: SharedString::from(contact.peer_id.clone()),
                     safety_number: SharedString::from(""),
                     blocked: contact.blocked,
                 })
@@ -21203,7 +21251,7 @@ fn wire_contact_selection(app: &AppWindow, state: &Arc<AppState>) {
             .flatten()
             .map_or_else(
                 || (display_name_for(&state_clone, &peer_id), false),
-                |contact| (contact.display_name, contact.blocked),
+                |contact| (contact.display_name.clone(), contact.blocked),
             );
         if let Some(app) = weak.upgrade() {
             app.set_selected_contact(SharedString::from(peer_id));
@@ -21834,6 +21882,7 @@ fn note_reaction_send_failed(
 /// returns later. Legacy rows parked at `u64::MAX` expire too.
 /// Returns `true` when at least one reaction was delivered or
 /// first failed (the caller refreshes the message list).
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 async fn flush_pending_reactions(state: &Arc<AppState>, node: &Node) -> bool {
     let Ok(pending) = state.store.list_pending_reactions() else {
         return false;
@@ -22026,6 +22075,7 @@ fn schedule_group_delivery_retry(
 /// an attempt — a message they cannot decrypt is worse than a
 /// late one. Returns `true` when at least one copy was delivered
 /// or a row was dropped (the caller refreshes the message list).
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 async fn flush_pending_group_deliveries(state: &Arc<AppState>, node: &Node) -> bool {
     let Ok(pending) = state.store.list_pending_group_deliveries() else {
         return false;
@@ -22178,7 +22228,7 @@ fn reaction_recipients(state: &AppState, conversation_id: Uuid) -> Vec<String> {
             .unwrap_or_default()
     };
     let mut recipients: Vec<String> = Vec::new();
-    let mut push = |recipients: &mut Vec<String>, device_id: String| {
+    let push = |recipients: &mut Vec<String>, device_id: String| {
         if device_id != state.local_peer_id
             && !is_blocked(state, &device_id)
             && !recipients.contains(&device_id)
@@ -22305,6 +22355,7 @@ pub fn toggle_reaction(state: &AppState, message_id: Uuid, emoji: &str) -> anyho
 }
 
 /// Wire reaction, reply and typing-indicator callbacks.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn wire_message_actions(app: &AppWindow, state: &Arc<AppState>) {
     // The composer's `edited` hook reports typing through here:
     // `send_typing` throttles and gates on the setting (see its
@@ -22384,8 +22435,6 @@ fn wire_message_actions(app: &AppWindow, state: &Arc<AppState>) {
         }
     });
 
-    let weak = app.as_weak();
-    let state_clone = state.clone();
     // Copy message (Signal long-press action): text/reply
     // bodies only, never a tombstone or a media file name.
     // The clipboard is the system one (sensitive-marked on
@@ -22420,6 +22469,8 @@ fn wire_message_actions(app: &AppWindow, state: &Arc<AppState>) {
         }
     });
 
+    let weak = app.as_weak();
+    let state_clone = state.clone();
     app.on_set_reply(move |id| {
         let Ok(message_id) = Uuid::parse_str(id.as_str()) else {
             show_error(&weak, "invalid message id for reply");
@@ -22800,6 +22851,7 @@ fn send_pack_sticker(weak: &Weak<AppWindow>, state: &Arc<AppState>, pack_id: &st
 }
 
 /// Wire media picking and sticker / GIF sending callbacks.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn wire_media_pick(app: &AppWindow, state: &Arc<AppState>) {
     let weak = app.as_weak();
     let state_clone = state.clone();
@@ -23166,7 +23218,7 @@ fn wire_telegram_message_edit(app: &AppWindow, state: &Arc<AppState>) {
         if let Some(app) = weak.upgrade() {
             app.set_editing_message(true);
             app.set_composer_sendable(!record.body.trim().is_empty());
-            app.set_message_input(SharedString::from(record.body));
+            app.set_message_input(SharedString::from(record.body.clone()));
         }
     });
 
@@ -23328,6 +23380,7 @@ fn wire_telegram_polls(app: &AppWindow, state: &Arc<AppState>) {
 /// second tap must not start a double forward.
 static FORWARD_IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn wire_telegram_forward(app: &AppWindow, state: &Arc<AppState>) {
     // -- message forward ----------------------------------------------
     let weak = app.as_weak();
@@ -23708,6 +23761,7 @@ fn cleanup_cancelled_scheduled_media(
     }
 }
 
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn wire_telegram_schedule(app: &AppWindow, state: &Arc<AppState>) {
     // -- scheduled messages ---------------------------------------------
     let weak = app.as_weak();
@@ -23919,8 +23973,8 @@ fn wire_telegram_schedule(app: &AppWindow, state: &Arc<AppState>) {
                 clear_error(&weak);
                 if let Some(app) = weak.upgrade() {
                     app.set_composer_sendable(!record.body.trim().is_empty());
-                    app.set_message_input(SharedString::from(record.body));
-                    app.set_scheduled_edit_id(SharedString::from(record.id));
+                    app.set_message_input(SharedString::from(record.body.clone()));
+                    app.set_scheduled_edit_id(SharedString::from(record.id.clone()));
                     // Preload the row's remaining delay (rounded
                     // up to whole minutes): saving a text edit
                     // must not silently move the send instant
@@ -23988,6 +24042,7 @@ fn wire_telegram_schedule(app: &AppWindow, state: &Arc<AppState>) {
     });
 }
 
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn wire_telegram_folders(app: &AppWindow, state: &Arc<AppState>) {
     // -- folders + archive ----------------------------------------------
     let weak = app.as_weak();
@@ -24471,6 +24526,7 @@ fn wire_location_gps_fix(app: &AppWindow, state: &Arc<AppState>) {
     });
 }
 
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn wire_telegram_location(app: &AppWindow, state: &Arc<AppState>) {
     // -- live location ----------------------------------------------------
     wire_location_gps_fix(app, state);
@@ -24799,6 +24855,7 @@ fn set_channel_status(app: &AppWindow, state: &AppState, en: &str, bn: &str) {
 /// copy/revoke, and subscriber/admin management. Every action
 /// is re-checked in the channel core; button visibility is
 /// never the enforcement.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn wire_channel_settings(app: &AppWindow, state: &Arc<AppState>) {
     use aether_messaging::channels_v2::{ChannelVisibility, JoinPolicy};
 
@@ -25103,6 +25160,7 @@ fn wire_telegram_gifs(app: &AppWindow, state: &Arc<AppState>) {
 /// # Errors
 ///
 /// Returns an error when the invite is malformed or the store fails.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn add_contact(state: &AppState, invite: &str, name: &str) -> anyhow::Result<()> {
     // Signed key-rotation statement pasted directly (the
     // reinstall handover shared out of band): link the
@@ -25380,7 +25438,7 @@ pub(crate) enum PickedFiles {
 impl Drop for PickedFiles {
     fn drop(&mut self) {
         if let Self::TempPaths(paths) = self {
-            for path in paths.iter() {
+            for path in &*paths {
                 let _ = std::fs::remove_file(path);
             }
             // The per-pick cache directory, once empty.
@@ -25564,7 +25622,7 @@ fn verify_equivocation_proof_text(state: &AppState, input: &str) -> (&'static st
 /// library's byte-buffer save (`save_data`) would put the
 /// whole backup back in RAM, so export streams to a temp file
 /// in the data directory and this copies it out by path
-/// (`save_to_downloads`: MediaStore on Android). Returns
+/// (`save_to_downloads`: `MediaStore` on Android). Returns
 /// `Ok(true)` when saved.
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn save_backup_file(path: &Path) -> anyhow::Result<bool> {
@@ -25773,6 +25831,7 @@ pub fn toggle_voice_record(weak: &Weak<AppWindow>, state: &Arc<AppState>) {
 // The stop flag is moved into the spawned thread, so passing the
 // `Arc` by value is the point, not a needless copy.
 #[expect(clippy::needless_pass_by_value)]
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn record_voice_note(
     state: &Arc<AppState>,
     weak: &Weak<AppWindow>,
@@ -26049,6 +26108,7 @@ pub fn toggle_video_note_record(weak: &Weak<AppWindow>, state: &Arc<AppState>) {
 // The stop flag is moved into the spawned thread, so passing the
 // `Arc` by value is the point, not a needless copy.
 #[expect(clippy::needless_pass_by_value)]
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn record_video_note(
     state: &Arc<AppState>,
     weak: &Weak<AppWindow>,
@@ -26316,6 +26376,7 @@ fn start_voice_playback(
 // The stop flag is moved into the spawned thread, so passing the
 // `Arc` by value is the point, not a needless copy.
 #[expect(clippy::needless_pass_by_value)]
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn play_voice_path(
     state: &Arc<AppState>,
     weak: &Weak<AppWindow>,
@@ -27000,7 +27061,7 @@ fn message_file_for_sharing(
     let Some(message) = state.store.get_message(message_id)? else {
         anyhow::bail!("message not found");
     };
-    let Some(media_id) = message.media_id else {
+    let Some(media_id) = message.media_id.clone() else {
         anyhow::bail!("this message has no file attached");
     };
     let Some(media) = state.store.get_media(&media_id)? else {
@@ -27273,8 +27334,6 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
 
     let weak = app.as_weak();
     let state_clone = state.clone();
-    let weak = app.as_weak();
-    let state_clone = state.clone();
     let weak_group_leg = app.as_weak();
     let state_group_leg = state_clone.clone();
     app.on_copy_group_leg_diagnostics(move || {
@@ -27320,6 +27379,8 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
         }
     });
 
+    let weak = app.as_weak();
+    let state_clone = state.clone();
     app.on_end_call(move || {
         group_call_app::end_group_call(&state_clone);
         // History: ending a still-ringing incoming call from
@@ -27638,7 +27699,7 @@ pub fn start_audio_call(state: &Arc<AppState>, peer_name: &str) -> Result<(), St
 /// to check there and the gate is compiled out.)
 #[cfg(target_os = "android")]
 fn call_permissions_granted_for_kind(kind: MediaKind) -> bool {
-    crate::android::android_app().map_or(false, |app| {
+    crate::android::android_app().is_some_and(|app| {
         if kind == MediaKind::Audio {
             crate::android::audio_permissions_granted(&app)
         } else {
@@ -27967,6 +28028,7 @@ pub(crate) fn group_call_readiness_error(
 /// (no address for the peer, no call permissions on Android, or
 /// WebRTC setup failed); the stored call is then Failed, so the UI
 /// shows an error instead of "Ringing" forever.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn start_call_with_kind(
     state: &Arc<AppState>,
     peer_name: &str,
@@ -28261,7 +28323,7 @@ fn seal_signaling_envelope(
     let envelope = {
         let mut book = state.call_signaling.lock().ok()?;
         match book.seal(
-            &secret,
+            &*secret,
             &state.local_peer_id,
             peer_id,
             signal.clone(),
@@ -28346,7 +28408,7 @@ fn open_signaling_envelope(state: &AppState, peer_id: &str, plain: &[u8]) -> Opt
     let verifier = call_signaling_app::HybridSignalingVerifier::new(public);
     let mut book = state.call_signaling.lock().ok()?;
     match book.open(
-        &secret,
+        &*secret,
         &state.local_peer_id,
         peer_id,
         &envelope,
@@ -28378,7 +28440,7 @@ pub(crate) fn seal_group_leg_envelope(
     let signer = call_signaling_app::HybridSignalingSigner::new(identity);
     let mut book = state.group_leg_signaling.lock().ok()?;
     match book.seal(
-        &secret,
+        &*secret,
         &state.local_peer_id,
         peer_id,
         call_id,
@@ -28410,7 +28472,7 @@ pub(crate) fn open_group_leg_envelope(
     let verifier = call_signaling_app::HybridSignalingVerifier::new(public);
     let mut book = state.group_leg_signaling.lock().ok()?;
     match book.open(
-        &secret,
+        &*secret,
         &state.local_peer_id,
         peer_id,
         call_id,
@@ -28656,6 +28718,7 @@ fn wire_push(app: &AppWindow, state: &Arc<AppState>) {
 /// they persist immediately, never as part of `save-settings`.
 /// Brand colours are fixed cobalt #2C6BED + teal #00D09C —
 /// there is no accent picker any more.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn wire_theme_settings(app: &AppWindow, state: &Arc<AppState>) {
     let weak = app.as_weak();
     let state_clone = state.clone();
@@ -29151,6 +29214,7 @@ fn wire_emoji_sets(app: &AppWindow, state: &Arc<AppState>) {
     );
 }
 
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
     app.set_store_passphrase_protected(store_is_passphrase_protected(&state.data_dir));
     wire_theme_settings(app, state);
@@ -29342,8 +29406,8 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
     // separate callback from Save settings on purpose — the
     // notice is not a setting the user toggles, and dismissing it
     // must not require (or wait for) a settings save.
-    let weak = app.as_weak();
-    let state_clone = state.clone();
+    // (The callback itself is wired below, after the
+    // equivocation handlers.)
     // Dismiss the equivocation banner: clears the latch in
     // the group-call manager (the proof itself stays in the
     // gossip book, so that call remains refused).
@@ -29742,7 +29806,7 @@ fn render_update_state(app: &AppWindow, state: &AppState, update_state: &update:
 }
 
 /// Installed-app facts for the updater, or an honest error when
-/// they cannot be read (desktop build, PackageManager failure).
+/// they cannot be read (desktop build, `PackageManager` failure).
 /// Also returns the installed APK bytes (delta base + certs).
 fn installed_update_facts() -> Result<(update::InstalledApp, Vec<u8>), String> {
     let facts = android::installed_package_facts()
@@ -29773,6 +29837,7 @@ fn installed_update_facts() -> Result<(update::InstalledApp, Vec<u8>), String> {
 /// indeterminate progress bar (the client reports no byte
 /// progress, so none is faked), and the user-confirmed install
 /// hand-off. All network/disk work runs on worker threads.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn wire_updates(app: &AppWindow, state: &Arc<AppState>) {
     let service = Arc::new(std::sync::Mutex::new(update::UpdateService::new()));
     if let Ok(guard) = service.lock() {
@@ -29911,7 +29976,7 @@ fn refresh_last_backup_info(app: &AppWindow, state: &AppState) {
             "No backup has been created yet.".to_string()
         }
     } else {
-        let day = (extra.last_backup_at_millis / 86_400_000) as i64;
+        let day = i64::try_from(extra.last_backup_at_millis / 86_400_000).unwrap_or_default();
         let (year, month, date) = civil_date(day);
         let kib = extra.last_backup_bytes.div_ceil(1024);
         if bn {
@@ -29923,7 +29988,7 @@ fn refresh_last_backup_info(app: &AppWindow, state: &AppState) {
     let text = if extra.last_drill_at_millis == 0 {
         text
     } else {
-        let day = (extra.last_drill_at_millis / 86_400_000) as i64;
+        let day = i64::try_from(extra.last_drill_at_millis / 86_400_000).unwrap_or_default();
         let (year, month, date) = civil_date(day);
         if bn {
             format!(
@@ -29975,6 +30040,7 @@ fn refresh_last_backup_info(app: &AppWindow, state: &AppState) {
 }
 
 /// Wire backup export / import callbacks.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn wire_backup(app: &AppWindow, state: &Arc<AppState>) {
     refresh_last_backup_info(app, state);
     // Backup reminder schedule pick: persist at once,
@@ -30171,6 +30237,7 @@ fn wire_backup(app: &AppWindow, state: &Arc<AppState>) {
 
 /// Wire backup import (pick → preview → confirm restore, Signal
 /// style), verify-only, and cancel.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn wire_backup_import(app: &AppWindow, state: &Arc<AppState>) {
     // Shared pick+decrypt for import-preview and verify; the
     // difference is only whether the payload is stashed for a
@@ -30675,7 +30742,7 @@ fn wire_backup_import(app: &AppWindow, state: &Arc<AppState>) {
 }
 
 /// Refresh the username card (Settings → Messages & privacy)
-/// from ExtraSettings: current username, privacy choice, and —
+/// from `ExtraSettings`: current username, privacy choice, and —
 /// when a username is set and privacy allows showing it — the
 /// share link + its QR. Nobody mode shows no link/QR at all.
 pub(crate) fn refresh_username_ui(app: &AppWindow, state: &Arc<AppState>) {
@@ -30707,7 +30774,7 @@ pub(crate) fn refresh_username_ui(app: &AppWindow, state: &Arc<AppState>) {
     app.set_username_link(SharedString::from(link));
 }
 
-/// Persist a mutated ExtraSettings clone and repaint the
+/// Persist a mutated `ExtraSettings` clone and repaint the
 /// username card; returns false (with status shown) on failure.
 fn save_username_settings(
     app: &AppWindow,
@@ -30837,6 +30904,7 @@ fn wire_username(app: &AppWindow, state: &Arc<AppState>) {
 }
 
 /// Wire copy-invite and safety-number callbacks.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn wire_identity_actions(app: &AppWindow, state: &Arc<AppState>) {
     let weak = app.as_weak();
     let state_clone = state.clone();
@@ -31138,7 +31206,7 @@ fn safety_number_for_peer(state: &AppState, peer: &str) -> Option<String> {
             contacts
                 .into_iter()
                 .find(|contact| contact.peer_id == peer)
-                .and_then(|contact| contact.safety_number)
+                .and_then(|contact| contact.safety_number.clone())
         })
         .or_else(|| {
             state.expected_fingerprint(peer).and_then(|fingerprint| {
@@ -31218,6 +31286,7 @@ pub struct SettingsForm<'a> {
 ///
 /// Returns an error when the video quality is unknown or the store
 /// or settings file cannot be written.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn save_settings(state: &AppState, form: &SettingsForm<'_>) -> anyhow::Result<()> {
     if !matches!(form.max_quality, "720p" | "1080p" | "4k" | "4k60") {
         anyhow::bail!("Video quality must be 720p, 1080p, 4k or 4k60.");
@@ -31303,33 +31372,27 @@ fn save_settings(state: &AppState, form: &SettingsForm<'_>) -> anyhow::Result<()
             .is_ok_and(|guard| guard.last_drill_counts_matched),
         // Backup reminder schedule persists on its own
         // callbacks; a save must not reset it.
-        backup_reminder_days: state
-            .extra_settings
-            .lock()
-            .map_or_else(default_backup_reminder_days, |guard| {
-                backup_reminder_app::normalize_days(guard.backup_reminder_days)
-            }),
+        backup_reminder_days: state.extra_settings.lock().map_or_else(
+            |_| default_backup_reminder_days(),
+            |guard| backup_reminder_app::normalize_days(guard.backup_reminder_days),
+        ),
         backup_reminder_snoozed_until_millis: state
             .extra_settings
             .lock()
             .map_or(0, |guard| guard.backup_reminder_snoozed_until_millis),
-        backup_reminder_notified_for_millis: state
-            .extra_settings
-            .lock()
-            .map_or_else(default_backup_reminder_notified_for, |guard| {
-                guard.backup_reminder_notified_for_millis
-            }),
+        backup_reminder_notified_for_millis: state.extra_settings.lock().map_or_else(
+            |_| default_backup_reminder_notified_for(),
+            |guard| guard.backup_reminder_notified_for_millis,
+        ),
         // Automatic local backup persists on its own
         // callbacks/tick; a save must not reset it.
         auto_backup_days: state.extra_settings.lock().map_or(0, |guard| {
             auto_backup_app::normalize_days(guard.auto_backup_days)
         }),
-        auto_backup_keep: state
-            .extra_settings
-            .lock()
-            .map_or_else(default_auto_backup_keep, |guard| {
-                auto_backup_app::normalize_keep(guard.auto_backup_keep)
-            }),
+        auto_backup_keep: state.extra_settings.lock().map_or_else(
+            |_| default_auto_backup_keep(),
+            |guard| auto_backup_app::normalize_keep(guard.auto_backup_keep),
+        ),
         last_auto_backup_at_millis: state
             .extra_settings
             .lock()
@@ -31356,7 +31419,7 @@ fn save_settings(state: &AppState, form: &SettingsForm<'_>) -> anyhow::Result<()
         username: state
             .extra_settings
             .lock()
-            .map_or_else(String::new, |guard| guard.username.clone()),
+            .map_or_else(|_| String::new(), |guard| guard.username.clone()),
         username_privacy: state.extra_settings.lock().map_or_else(
             |_| default_username_privacy(),
             |guard| guard.username_privacy.clone(),
@@ -31365,16 +31428,14 @@ fn save_settings(state: &AppState, form: &SettingsForm<'_>) -> anyhow::Result<()
             .extra_settings
             .lock()
             .is_ok_and(|guard| guard.app_lock_enabled),
-        app_lock_timeout_secs: state
-            .extra_settings
-            .lock()
-            .map_or_else(default_app_lock_timeout_secs, |guard| {
-                guard.app_lock_timeout_secs
-            }),
-        app_lock_biometric: state
-            .extra_settings
-            .lock()
-            .map_or_else(default_app_lock_biometric, |guard| guard.app_lock_biometric),
+        app_lock_timeout_secs: state.extra_settings.lock().map_or_else(
+            |_| default_app_lock_timeout_secs(),
+            |guard| guard.app_lock_timeout_secs,
+        ),
+        app_lock_biometric: state.extra_settings.lock().map_or_else(
+            |_| default_app_lock_biometric(),
+            |guard| guard.app_lock_biometric,
+        ),
         screenshot_block: state
             .extra_settings
             .lock()
@@ -31387,16 +31448,14 @@ fn save_settings(state: &AppState, form: &SettingsForm<'_>) -> anyhow::Result<()
             .extra_settings
             .lock()
             .is_ok_and(|guard| guard.keep_chats_archived),
-        strip_media_metadata: state
-            .extra_settings
-            .lock()
-            .map_or_else(default_strip_media_metadata, |guard| {
-                guard.strip_media_metadata
-            }),
-        rename_attachments: state
-            .extra_settings
-            .lock()
-            .map_or_else(default_rename_attachments, |guard| guard.rename_attachments),
+        strip_media_metadata: state.extra_settings.lock().map_or_else(
+            |_| default_strip_media_metadata(),
+            |guard| guard.strip_media_metadata,
+        ),
+        rename_attachments: state.extra_settings.lock().map_or_else(
+            |_| default_rename_attachments(),
+            |guard| guard.rename_attachments,
+        ),
         cover_traffic: state
             .extra_settings
             .lock()
@@ -31543,6 +31602,7 @@ fn hydrate_sticker_packs(state: &AppState) {
     }
 }
 
+#[expect(clippy::too_many_lines, clippy::cast_precision_loss)] // one wiring flow; font percent is snapped 85..=200, exact in f32
 fn init_app(app: &AppWindow, startup: Startup) {
     let state = startup.state;
     let _ = is_bn(&state);
@@ -34017,6 +34077,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines)] // one scenario; splitting scatters the assertions
     fn inbound_gate_requires_accepted_contact_or_group_membership() {
         let dir = temp_dir();
         let state = test_state(dir.path());
@@ -34253,6 +34314,7 @@ mod tests {
         test_state_with_id(dir, "local-peer")
     }
 
+    #[expect(clippy::too_many_lines)] // one scenario; splitting scatters the assertions
     fn test_state_with_id(dir: &Path, local_peer_id: &str) -> Arc<AppState> {
         let store = test_store(dir, "state.redb");
         let identity = PersistedIdentity::from_identity(&Identity::generate());
@@ -34367,6 +34429,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines)] // one scenario; splitting scatters the assertions
     fn rotation_statement_links_successor_to_accepted_contact() {
         let dir = temp_dir();
         let local_id = "cc".repeat(32);
@@ -36700,6 +36763,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines)] // one scenario; splitting scatters the assertions
     fn delete_for_me_local_sync_and_parked_arrival() {
         use aether_messaging::linked_devices::{
             DeviceRecord, LinkedDeviceBook, LinkedDeviceFrame, SignedDeviceList,

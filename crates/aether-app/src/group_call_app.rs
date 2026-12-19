@@ -529,6 +529,7 @@ impl GroupCallManager {
 
     /// Whether this `(call, host)` already equivocated.
     #[must_use]
+    #[expect(dead_code)] // kept for the wiring that consumes it; not yet called
     pub fn roster_equivocated(&self, call_id: Uuid, host_id: &str) -> bool {
         self.roster_gossip.is_equivocated(call_id, host_id)
     }
@@ -1090,7 +1091,7 @@ impl GroupCallManager {
             .map(|key| GroupCallFrame::MediaKey {
                 call_id: key.call_id,
                 epoch: key.epoch,
-                secret_hex: to_hex(&key.secret).into(),
+                secret_hex: to_hex(&*key.secret).into(),
             })
     }
 
@@ -1726,7 +1727,7 @@ impl GroupCallManager {
     /// divided by fan-out, audio reserved per leg, weak
     /// legs shed instead of dragging the rung. Ticks the
     /// budget controller, so the cap carries the smoothing
-    /// + hysteresis. `None` when no group call is live
+    /// plus hysteresis. `None` when no group call is live
     /// (1:1 keeps full budget).
     pub fn per_copy_budget_cap_bps(
         &mut self,
@@ -2935,7 +2936,8 @@ fn spawn_leg_ice_forwarder(
     call_id: Uuid,
 ) {
     let state = state.clone();
-    state.runtime.handle().spawn(async move {
+    let handle = state.runtime.handle();
+    handle.spawn(async move {
         while let Some(signal) = receiver.recv().await {
             // ICE candidates carry IP addresses: hybrid-signed
             // envelope inside the ratchet-sealed frame, same
@@ -2954,7 +2956,7 @@ fn spawn_leg_ice_forwarder(
     });
 }
 
-/// Create the PeerConnection for one tree-neighbour leg.
+/// Create the `PeerConnection` for one tree-neighbour leg.
 /// The first neighbour leg runs through the shared media
 /// pipeline (mic / camera / speaker, exactly like a 1:1
 /// call); further neighbour legs join the pipeline's
@@ -3114,7 +3116,7 @@ async fn create_leg(
 /// manager's current neighbour set. Safe to call after
 /// every leg creation / tree repair; a no-op without a
 /// pipeline or a live session.
-fn arm_relay_tree(state: &Arc<AppState>) {
+fn arm_relay_tree(state: &AppState) {
     let (neighbors, roster, media_key, authorship) = state.group_call.lock().map_or_else(
         |_| (Vec::new(), Vec::new(), None, None),
         |manager| {
@@ -3803,11 +3805,11 @@ pub fn decline_waiting_group_invite(state: &Arc<AppState>) -> bool {
         aether_messaging::call_history::CallEndReason::DeclinedLocally,
     );
     let frame = GroupCallFrame::signal(invite.call_id, GroupCallSignal::Decline);
+    info!("declined waiting group call invite from {}", invite.host_id);
     let state_for_work = state.clone();
     state.runtime.spawn(async move {
         send_frame_expanded(&state_for_work, &invite.host_id, &frame).await;
     });
-    info!("declined waiting group call invite from {}", invite.host_id);
     true
 }
 
@@ -3834,7 +3836,7 @@ pub fn promote_waiting_group_invite(state: &Arc<AppState>) -> bool {
     ) {
         info!("promoted waiting group call ring silenced by notification profile");
     } else {
-        state
+        let _ = state
             .push
             .ringtone()
             .start_ringing(&display_name_for(state, &invite.host_id));
@@ -4161,7 +4163,7 @@ pub async fn handle_group_call_frame(
                     ) {
                         info!("incoming group call ring silenced by notification profile");
                     } else {
-                        state
+                        let _ = state
                             .push
                             .ringtone()
                             .start_ringing(&display_name_for(state, peer_id));
@@ -4864,7 +4866,8 @@ pub fn poll_group_legs(state: &Arc<AppState>) -> bool {
     });
     if let Some(legs) = sweep {
         let state = state.clone();
-        state.runtime.handle().spawn(async move {
+        let handle = state.runtime.handle();
+        handle.spawn(async move {
             let mut snapshots = Vec::with_capacity(legs.len());
             for (peer_id, pc) in legs {
                 let snapshot = collect_counter_snapshot(&pc, now_millis()).await;

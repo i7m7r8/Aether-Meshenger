@@ -155,6 +155,7 @@ fn next_stamp(changed_at: Option<u64>, previous: u64) -> u64 {
 /// capture (startup / before applying a sibling snapshot /
 /// link approval) that records pre-existing state at its
 /// old stamp so it unions instead of clobbering.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn capture(
     state: &AppState,
     book: &mut ChatOrganizationBook,
