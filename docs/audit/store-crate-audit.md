@@ -124,7 +124,10 @@ derivation.
 - `list_*` APIs still decrypt whole tables by design
   (callers that need one record have `get_*`; chat-list and
   search paths are indexed/paged already).
-- Rekey still holds whole-store plaintext (zeroized) in RAM
-  for the transaction; streaming rekey is future work.
+- ~~Rekey still holds whole-store plaintext (zeroized) in RAM
+  for the transaction; streaming rekey is future work.~~
+  Fixed by the streaming-rekey slice: rekey and the
+  one-time index migrations now hold one key batch plus
+  one record (see `store-rekey-streaming.md`).
 - Compile/test verdict is the integrated CI run; local
   cargo was contended by parallel agents during this slice.

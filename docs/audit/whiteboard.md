@@ -313,10 +313,9 @@ no shared canvas; Jami has no group whiteboard.
   nearest, ties to the topmost layer — own items only.
   Selected stroke paints the same halo as a shape;
   status EN+BN says the layer buttons now act on it.
-- Honest limits: a stroke has no transform/resize op
-  (its points are the drawing), so dragging a selected
-  stroke moves nothing and the resize buttons say so
-  EN+BN instead of silently resizing a label underneath.
+ - Honest limits (superseded by stroke transform
+  below): a stroke had no transform/resize op, so
+  dragging a selected stroke moved nothing.
   A selection whose item was erased/cleared remotely is
   dropped on the next layer tap with a select-first
   status. Capability `whiteboard_stroke_selection`
@@ -330,3 +329,220 @@ no shared canvas; Jami has no group whiteboard.
   front over both, send to back under the image, tap a
   peer's stroke (never selected), resize buttons on a
   selected stroke, BN 360px move hint.
+
+## Stroke move/resize transform (2026-12-19)
+
+- Gap closed: a selected stroke could only be
+  re-layered; dragging moved nothing and Smaller/Bigger
+  refused. Now the Move tool drags own strokes and the
+  resize buttons scale them, same as labels/shapes/images.
+- Core CRDT: points are never rewritten. `StrokeTransform`
+  carries one affine transform (anchor in drawn
+  coordinates + offset + uniform scale permille), so one
+  frame moves a stroke of any length and segments
+  arriving after the transform land already moved.
+  Author-only; last-writer-wins by `transform_millis`
+  with a deterministic (anchor, offset, scale) tie-break;
+  a transform arriving before its segments is held in
+  `pending_stroke_transforms` (author re-checked on
+  landing, foreign pending never applies); snapshot
+  merge carries the transform without rewinding a newer
+  one; erase/clear drop pending. Forged transforms
+  (anchor off-board, offset beyond one board width,
+  scale outside 1..=100000 permille) refuse.
+- Geometry helpers: `moved_stroke_transform` clamps the
+  whole transformed bounding box to the board (slides
+  along the edge); `resized_stroke_transform` scales
+  about the drawn centre by 5/4 / 4/5, shifts inward so
+  the box stays on the board, scale-clamps so the box
+  never exceeds the board, and returns the current
+  transform for no-op steps (board-filling, dot already
+  at the painted-width bound) so the app sends nothing.
+  Painted width scales with the stroke
+  (`effective_width`, clamped to the 500 board bound);
+  screen, PNG, SVG and hit-testing all use transformed
+  points at the effective width.
+- App: drag previews locally under the in-flight
+  transform and fans exactly one op on pointer-up;
+  Smaller/Bigger act on the selected stroke; status and
+  move hint EN+BN updated. Capability
+  `whiteboard_stroke_transform` advertised (baseline +
+  guard manifest updated, guard pass); old
+  boards/snapshots without the transform fields load at
+  drawn size (`#[serde(default)]`, scale defaults to
+  1000 permille); older builds drop the unknown op and
+  keep the stroke at its drawn place until they update,
+  then converge via snapshot.
+- Honest limits: uniform scale only (no non-uniform
+  stretch; rotation landed later, see the rotation
+  section below); the anchor is the drawn centre
+  at first transform, so segments arriving later that
+  expand the bounding box resize about that original
+  centre, not the new one; a dot's growth is bounded by
+  the painted-width cap.
+- Tests written: helper clamp/centre/edge-slide/
+  board-filling/dot bounds + forged refusal; pending
+  transform before segments, late segments transformed,
+  hit-test follows transform, stale/foreign/forged
+  refusal, same-millis convergence both orders,
+  snapshot carry + no-rewind, erase drops pending,
+  foreign pending inert, pre-transform board loads.
+  Integrated compile/test not locally proven (parallel
+  build-directory lock); CI is the verdict.
+- Device proof owed: two-phone stroke drag (edge clamp),
+  Smaller/Bigger steps, stroke under shape/label moved
+  out, peer stroke never moves, offline member converges
+  via snapshot, PNG/SVG export matches screen, BN 360px
+  move hint + selected-stroke status.
+
+## Item rotation CRDT (2026-12-19)
+
+- Gap: items could move/resize/re-layer but never turn;
+  the stroke-transform section above recorded "uniform
+  scale only (no rotation)" as the honest limit.
+- Core CRDT: rotation is its own last-writer-wins
+  register per item (`rotation_millidegrees` normalised
+  `0..360000` + `rotation_millis`, angle tie-break),
+  separate from the move/resize transform register, so
+  an older build's move never silently un-rotates an
+  item and the two never rewind each other. One
+  `Rotate` op carries the whole angle for any kind
+  (stroke/text/shape/image), author-only; a rotation
+  arriving before its item is held in
+  `pending_rotations` (author re-checked on landing,
+  foreign pending inert), travels in snapshot chunks as
+  held entries while live items carry it in their
+  record, and erase/clear drop it. Forged angles beyond
+  one turn refuse; negative angles normalise. Default
+  rotation fields are skip-serialised, so unrotated
+  items and pre-rotation boards/snapshots are
+  byte-identical to before; `SNAPSHOT_SHAPES_PER_CHUNK`
+  dropped 256 -> 160 so a chunk of rotated shapes stays
+  under the 64 KiB frame bound the tests assert.
+- Geometry: rotation pivots on the item centre (stroke:
+  move/resize-transformed bounds centre; shape/image:
+  box centre; text: centre of the core-shared
+  approximate label box `canvas_text_box_size`, the same
+  estimate hit-testing uses). Stroke points and shape
+  outlines rotate in the core, so screen, PNG, SVG and
+  hit-testing all see the same rotated geometry; filled
+  shape / image / label hit-tests un-rotate the tap into
+  the item frame. Text and image render via Slint
+  `transform-rotation` about the same centre; SVG export
+  emits `transform="rotate(deg cx cy)"`; PNG image
+  compositing inverse-rotates each destination pixel.
+- App: Move tool gains Rotate left/right 15° buttons
+  (EN+BN, accessible labels, 44px) acting on the
+  selected own item of any kind, with an angle status
+  line EN+BN; nothing selected / stale selection says
+  so and sends nothing. Capability `whiteboard_rotation`
+  advertised (baseline + string baseline + guard
+  manifest updated); older builds drop the unknown op
+  and keep the item unrotated until they update, then
+  converge via snapshot.
+- Honest limits: 15° steps from the buttons (the wire
+  register itself is millidegree-exact); a rotated
+  corner past the board edge clips at the edge like
+  every other transform here; text pivot uses the
+  approximate label box, so a label whose rendered
+  glyphs differ from the estimate rotates about a
+  slightly offset centre; stroke resize fit-clamp is
+  computed on the unrotated box.
+- Tests: standalone harness over the real
+  `whiteboard.rs` (stub envelope/error): **34/34 pass**,
+  including 3 new rotation tests (register
+  pending/LWW/snapshot for all four kinds, foreign
+  held inert + erase drops + pre-rotation board loads,
+  geometry: 90° stroke renders vertical, filled
+  rectangle/image hit follows rotation, forged angle
+  refusal). Integrated compile/test not locally proven
+  (parallel build-directory lock + `/tmp` full); the
+  integrator must run fmt/clippy `-D warnings`/workspace
+  test + Slint generation (`CanvasItem.rotation`,
+  `on_canvas_rotate`) + manual CI.
+- Device proof owed: two-phone rotate each kind in 15°
+  steps to 90/180/270 and back to 0, rotated item
+  grab/drag/resize/re-layer, peer item never rotates,
+  offline member converges via snapshot, PNG/SVG export
+  matches screen, BN 360px rotate row + angle status,
+  TalkBack rotate buttons.
+
+## Image crop (2026-12-19)
+
+- Core: `CanvasImageCrop` visible window in permille of
+  the source pixels (full = `0,0,1000,1000`, minimum
+  window 5% per edge) as a separate LWW register on the
+  image (`crop` + `crop_millis`, defaulted/skipped when
+  full so pre-crop boards and snapshots load and
+  serialise unchanged). New `ImageCrop` op
+  (`ImageCropped` outcome), author-only, epoch/tombstone
+  rules as every other op; crop-before-pieces is held in
+  `pending_image_crops` and applied on landing only from
+  the image author (foreign held crop inert, erase/clear
+  drop it). Snapshot chunks and the legacy snapshot carry
+  held crops (`image_crops`, defaulted; live images carry
+  their own register); merge is LWW with a window
+  tie-break and never rewinds, forged windows
+  (sliver/off-source/inverted) refuse or sanitise to
+  full. Bytes never change — un-crop/reset is lossless.
+  `stepped_image_crop` insets/outsets 5% per side per tap
+  (clamped at the minimum window) and resets to full;
+  `CanvasBoard::crop_op_for` stamps past the current
+  version so rapid taps order. Capability
+  `whiteboard_image_crop` advertised (baseline updated).
+- App: Move tool gains Crop in / Crop out / Full image
+  buttons (EN+BN, accessible labels, 44px) acting on the
+  selected own image, with a showing-percent status line
+  EN+BN; nothing selected / already at that crop says so
+  and sends nothing. Screen render uses Slint
+  `source-clip-*` in source pixels computed from the
+  decoded size (full verified bytes stay in the decode
+  cache); SVG export nests the image in a permille
+  `viewBox` (bytes whole, metadata strip unchanged); PNG
+  composite maps box uv through the crop window. Older
+  builds drop the unknown op and show the full image
+  until they update, then converge via snapshot.
+- Freeform handles (2026-12-19): the selected own image
+  shows 8 drag handles (corners + edges, move tool,
+  positions rotate with the image) over the board
+  TouchArea. Core `dragged_image_crop` moves only the
+  edges a handle owns, clamping to the source and the
+  minimum window (never inverts, never slivers);
+  `crop_window_op_for` sends the arbitrary final window
+  as the same crop op. The app converts pointer
+  movement through the placement box and the grab-time
+  window (edge tracks the finger), un-rotates the
+  pointer for a rotated image, previews locally, and
+  fans exactly one op on pointer-up (cancel discards).
+  Capability `whiteboard_freeform_crop` advertised.
+  Buttons remain for stepped/accessible cropping.
+- Honest limits: no aspect-ratio presets yet (handles
+  are freeform; the wire window is arbitrary permille);
+  the window
+  stretches over the placement box, so a tight crop
+  upscales; animated GIF/WebP crop applies to the first
+  frame on screen/PNG like every other render here.
+- Tests: standalone harness over the real
+  `whiteboard.rs` (stub envelope/error): **35/35 pass**,
+  including the new crop test (pending-before-pieces,
+  LWW no-rewind, foreign + forged refusal, foreign
+  pending inert, same-millis convergence, snapshot +
+  held-chunk carry, erase drops held, stepped floor /
+  reset, wire round-trip, pre-crop image JSON loads).
+  Feature guard pass (prepush `--check`: manifest /
+  capabilities 75/75 / strings clean, DHT + feature
+  guard OK). Integrated compile/test not locally proven
+  (parallel build contention; `cargo test -p
+  aether-messaging` timed out compiling dependencies) —
+  the integrator must run fmt/clippy `-D warnings`/
+  workspace test + Slint generation (`CanvasItem.clip-*`,
+  `on_canvas_crop`, `source-clip-*`) + manual CI.
+- Device proof owed: two-phone crop in steps to the
+  floor, crop out, reset to full (bytes identical),
+  peer image never crops, crop before pieces arrive,
+  offline member converges via snapshot, PNG/SVG export
+  matches screen, BN 360px crop row + percent status,
+  TalkBack crop buttons; freeform: each corner/edge
+  handle drags only its edges, edge tracks finger on a
+  tight crop and on a rotated image, cancel discards,
+  peer image shows no handles, BN handle labels.

@@ -23,11 +23,14 @@ Three parts, no fake layer:
    `ElementHandle` API of `i-slint-backend-testing` 1.19.1
    (pinned to the Slint version; only element traversal is used,
    never its testing backend). Each visible accessible element
-   becomes a flat node: physical-pixel bounds clipped to the
+   becomes a node: physical-pixel bounds clipped to the
    window, Android class name mapped from the Slint role
    (Button/Switch/CheckBox/EditText/SeekBar/… — this is what
    TalkBack speaks as the role), label, value,
-   checked/selected/enabled, range info, supported actions.
+   checked/selected/enabled, range info, supported actions,
+   plus a parent link to its scroll/collection container
+   node and declared collection-item position (hierarchy
+   slice below).
    Decorative `accessible-role: none` elements never appear;
    same-label/same-rect duplicates collapse to one stop.
    Traversal needs Slint debug info in generated code, so
@@ -85,9 +88,73 @@ push.
 
 ## Honest limits / next slices
 
-- **Flat hierarchy**: no container nesting, headings or
-  landmarks; swipe walks every materialised element. Slint
-  landmark roles exist but the UI does not declare them yet.
+- **Hierarchy + collection info** (hierarchy slice,
+  2026-12-19): every scroll/collection container with
+  visible children is a non-focusable, unlabelled parent
+  node (`setFocusable(false)`, API 28+
+  `setScreenReaderFocusable(false)`, no accessibility-focus
+  action) and the nodes inside it are its children in the
+  Java provider; containers nest under an enclosing
+  container. A std-widgets `ListView` element (it declares
+  `accessible-role: list`, vertical orientation) merges
+  with its inner `Flickable` (same left/top, scrollbar
+  inset right/bottom) into one collection container; a
+  plain `Flickable` becomes a collection only when a child
+  declares `accessible-item-index`, so a settings page is
+  a scroll container, not a fake list. Java sets
+  `CollectionInfo` (selection mode none, hierarchical when
+  collections nest) and `CollectionItemInfo` (span 1,
+  selected state) from the snapshot. Counts and positions
+  come only from UI declarations, never from visible
+  order: a virtualised list materialises only visible
+  rows, so an undeclared count is -1 (unknown) and an
+  undeclared position is absent, rather than announcing
+  the first visible row as item 1. Chat rows and search
+  results now declare `accessible-item-index`/`-count`
+  against their full models; the message list deliberately
+  does not (its model is a paged window, not the whole
+  history, so a window index would lie). The emoji grid
+  (grid slice, 2026-12-19) declares a flat index
+  (`row * 8 + column`) and the true total cell count per
+  cell, plus an `aether-grid:8` marker id carrying the
+  column count — Slint's item index is one-dimensional, so
+  the bridge folds flat index + columns into row/column
+  `CollectionItemInfo` and row/column `CollectionInfo`
+  (rows = total folded by columns, last row may be short;
+  container class `android.widget.GridView`). Marked cells
+  disagreeing on the column count leave both dimensions
+  and positions unknown, never folded by a guessed width;
+  an unknown/inconsistent total leaves rows -1 while the
+  declared column count stands. Java needed no change (it
+  already serves row/column counts and positions
+  generically). The sticker/GIF pickers (grid slice,
+  2026-12-19) use the same declaration: they were unbounded
+  vertical row lists in the composer (many installed-pack
+  stickers pushed the composer off screen, and with no
+  scroll container the bridge could attach no collection
+  info at all); now each is a bounded virtualised
+  `ListView` grid — stickers 4 columns (`aether-grid:4`),
+  GIFs 3 wider columns (`aether-grid:3`) — Rust chunks the
+  flat items into rows (`asset_rows`) and publishes the
+  true total beside them, exactly like the emoji sheet.
+  The GIF cell's accessible label is now the visible label
+  (`bounce`), not the file name (`bounce.gif`). Honest
+  limits: nesting is inferred from geometry + tree order
+  (`ElementHandle` exposes no parent), so a sheet over a
+  page nests under that page and swipe still walks the
+  page before the sheet; no headings or landmarks yet
+  (Slint landmark roles exist, UI does not declare them).
+  Device proof owed: entering the chat list announces the
+  list and "item N of M" with the true N after scrolling,
+  search results likewise, container nodes are never swipe
+  stops, folder/stories strips keep swipe order, settings
+  page announces no list position; emoji sheet cells
+  announce grid row/column (e.g. row 2, column 3 of 8) with
+  the true row after scrolling, in composer and reaction
+  mode, EN + BN; sticker cells announce row/column of 4
+  and GIF cells of 3, a many-sticker pack scrolls inside
+  the picker with the true row after scrolling, and the
+  last short row keeps the column range honest.
 - **Polling, not events**: 300 ms while an accessibility
   service is enabled. The Android backend has no repaint hook
   to subscribe to; bounds can lag one poll during scroll.
@@ -102,9 +169,9 @@ push.
   the innermost containing container in tree order, so a
   horizontal strip inside a vertical page and a sheet list
   over the page behind it scroll themselves, not the page.
-  The actions live on the row because TalkBack's two-finger
-  scroll acts on the focused node and this hierarchy is
-  flat — a container sibling would never be found. A scroll
+  The actions live on the row (and on the container node)
+  because TalkBack's two-finger scroll acts on the focused
+  node. A scroll
   action dispatches a wheel event of 80% of the container's
   page size at its centre (`ElementHandle::scroll`); the
   `Flickable` clamps at its limits. Sliders/spinboxes keep
@@ -113,10 +180,9 @@ push.
   the page. Honest limits: `ElementHandle` exposes no
   content size or offset, so both directions are always
   offered and scrolling past an end is a no-op rather than
-  the action disappearing; there is no collection info
-  (row count/position) and no scroll-to-position; a
-  container with no labelled descendants visible offers no
-  scroll stop. Device proof owed: two-finger scroll on chat
+  the action disappearing; there is no scroll-to-position;
+  a container with no labelled descendants visible offers
+  no scroll stop. Device proof owed: two-finger scroll on chat
   list / message history / settings moves a page and focus
   survives, folder-tab and stories strips scroll
   horizontally, sheet lists scroll themselves, slider

@@ -309,3 +309,54 @@ Push include: `tools/string-baseline.txt`,
 `tools/check-feature-guard.sh`,
 `crates/aether-app/ui/strings.slint` (quote escapes),
 this doc.
+
+## Prepush drift automation (2026-12-19)
+
+Gap: baseline drift (new capability id / string key /
+source file from a parallel slice, baseline row forgotten)
+kept failing CI's feature-guard job — e.g.
+`whiteboard_rotation` unbaselined — because the integrator
+had to remember three separate `--write` commands before
+every snapshot push.
+
+`tools/prepush_guard.py` is now the single pre-push step:
+runs all three update tools with `--write` (safe adds /
+floor raises only; it never passes `--allow-remove` /
+`--allow-lower`, so a vanished entry stays BLOCKED for a
+human decision with a recorded `--reason`), repeats until
+a full pass changes nothing (parallel slices mutate the
+shared tree; max 5 passes), then runs
+`tools/check-feature-guard.sh` — the exact CI gate — and
+prints the baseline files that changed so they land in the
+push chunk. If the guard fails but a fresh write pass
+changes a baseline (a parallel slice landed drift between
+the passes and the guard — seen live: clean 72/72, then
+2 new capability ids), it re-runs the guard; a failure
+with no fresh drift is real and stands. `--check` verifies without writing; `--json`
+for tooling. The guard's failure banner now points here.
+
+Tests: `tools/test_prepush_guard.py` 5/5 (drift fix +
+push-include report, check writes nothing, blocked never
+auto-blessed and guard skipped, guard failure fails
+prepush, JSON report). Live run 2026-12-19 fixed real
+drift (`unread_reminder_sync` capability, manifest add +
+2 floor raises) across 3 passes, then correctly refused
+the push: a parallel slice's `unread_reminder_app.rs` was
+mid-flight and not yet declared as a module (orphan) —
+exactly the failure this step exists to catch before CI.
+
+Push include: `tools/prepush_guard.py`,
+`tools/test_prepush_guard.py`, `tools/check-feature-guard.sh`
+(banner), the updated baselines it reports, this doc.
+
+## Integrator docs audit (2026-12-19, follow-up)
+
+The full integrator round (collect slices -> fmt ->
+prepush guard -> honest local compile -> whole-crate
+chunk push -> browser workflow landing -> head/CI raw
+log -> release APK) is now one runbook:
+`docs/audit/prepush-integrator.md`. That audit also
+fixed two prepush report bugs: `--check` claiming a
+parallel slice's baseline edit as its own "update", and
+update-tool parse errors (exit 2) being reported as a
+possible feature removal. Tests 7/7.

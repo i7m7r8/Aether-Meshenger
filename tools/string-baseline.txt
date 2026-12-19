@@ -162,6 +162,7 @@ channel-transfer-owner
 channel-views-self-reported
 channel-visibility
 chat-capabilities-note
+chat-export-encrypt-note
 chat-export-note
 chat-verb
 chats
@@ -216,6 +217,7 @@ current-version
 dark
 decline
 decline-request
+decrypt-chat-export
 delete
 delete-confirm-tap
 delete-folder
@@ -302,7 +304,10 @@ equivocation-title
 export-backup
 export-calls-csv
 export-chat
+export-confirm-passphrase-label
+export-encrypt-passphrase
 export-include-media
+export-passphrase-label
 external-handoff-continue
 external-handoff-open
 external-handoff-open-title
@@ -421,6 +426,12 @@ mark-unread
 mark-verified
 max-video-quality-note
 me
+media-caption-add
+media-caption-no-preview
+media-caption-note
+media-caption-remove
+media-caption-replace
+media-caption-title
 media-quality
 media-quality-high
 media-quality-note
@@ -591,6 +602,8 @@ rename-set-label
 replay-video
 reply
 restart-aether-now
+restore-drill
+restore-drill-note
 roles-hint
 rule-manual
 safety-number
@@ -833,6 +846,7 @@ whiteboard-add-image
 whiteboard-clear
 whiteboard-clear-confirm
 whiteboard-color
+whiteboard-crop-handle
 whiteboard-crop-in
 whiteboard-crop-out
 whiteboard-crop-reset

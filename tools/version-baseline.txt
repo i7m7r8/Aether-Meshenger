@@ -1,0 +1,5 @@
+# Recorded release truth. tools/bump_version.py owns
+# this file; --check fails if any version source
+# drifts from it. Never lower either value.
+version=2.0.0
+version_code=100

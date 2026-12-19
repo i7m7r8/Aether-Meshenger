@@ -118,6 +118,16 @@ acceptance test for the bridge when it exists.
    list scrolls itself, not the page behind it; a slider's
    scroll action still increments it; virtualised rows do
    not lose focus or announce stale (recycled) names.
+   Hierarchy/collection: container nodes are never swipe
+   stops; entering the chat list announces the list and each
+   row's true "item N of M" (scroll first — N must not reset
+   to the first visible row); search results likewise;
+   message history and settings announce no invented list
+   position (paged window / plain page). Emoji grid: cells
+   announce row/column within the 8-column grid (scroll
+   deep first — the row must be the true row, not the first
+   visible one), last short row columns stay in range,
+   composer and reaction mode, EN + BN.
 9. Back gesture: closes sheet → leaves chat → leaves app, in
    that order, and TalkBack announces the new screen.
 10. 360px + Extra-large font + BN: no clipped/unreachable
@@ -159,8 +169,10 @@ acceptance test for the bridge when it exists.
   confirm is a labelled two-step.
 - Composer: attach, emoji, voice-record, send labels; typing
   indicator polite; scheduled-send and disappearing timers
-  announce chosen value; sticker/GIF picker items labelled by
-  name (thumbnail decorative).
+  announce chosen value; sticker/GIF picker grids announce
+  cell label plus grid row/column (stickers of 4, GIFs of 3;
+  thumbnail decorative), and a pack with many stickers
+  scrolls inside the bounded picker.
 
 ### Contacts / QR / invite
 - Add-contact, search-by-ID field label; **shown QR codes**
@@ -242,10 +254,10 @@ Fixed in tree (compile/CI + device still owed):
 
 Still open (documented, not claimed):
 - **Android TalkBack bridge implemented, unproven on device**
-  (Gate 0 above, `talkback-bridge.md`) — flat hierarchy,
-  300 ms polling; scroll-container actions and text-field
-  focus/cursor and long-press custom actions implemented,
-  all device-unproven.
+  (Gate 0 above, `talkback-bridge.md`) — container hierarchy
+  + collection info, 300 ms polling; scroll-container
+  actions and text-field focus/cursor and long-press custom
+  actions implemented, all device-unproven.
 - No heading/dialog/list-item roles used: Slint 1.19.1
   `AccessibleRole` has no heading/dialog variant (landmarks
   exist: banner/main/navigation/search/region — worth adding

@@ -34,9 +34,12 @@ were no notification profiles at all.
   silenced by an active profile unless the caller is an
   allowed exception or the profile allows calls; the offer
   still waits on screen and expires as missed.
-- **Schedule timezone**: device local offset via chrono
-  (already in the lockfile transitively at 0.4.46; direct
-  dep added with `clock` feature only), Android + desktop.
+- **Schedule timezone**: wall-clock in the device's
+  current local time, offset read fresh at every
+  decision — Android `TimeZone.getDefault()` over JNI
+  (chrono `Local` there can silently fall back to UTC),
+  chrono on desktop. Travel/DST semantics and the audit
+  trail: `notification-profile-timezone-travel.md`.
 
 ## Honest limits
 
@@ -52,9 +55,11 @@ were no notification profiles at all.
   silenced 1:1 offer. Device proof owed: profile on →
   group invite silent but answerable; group allowed →
   rings.
-- Profile/mute state is local-only by design (Signal does
-  not sync it to peers either); it rides encrypted backups
-  via `app_state`.
+- Profile state is local-only by default and never syncs
+  to peers; opt-in sync between own linked devices is in
+  `notification-profile-sync.md`. Mute state syncs with
+  chat organisation. Both ride encrypted backups via
+  `app_state`.
 - Compile/test proof is the integrated CI run (parallel
   slice contention on the shared target dir); device proof
   owed: mute a chat, profile schedule overnight, allowed

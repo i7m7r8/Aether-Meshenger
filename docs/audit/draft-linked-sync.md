@@ -62,8 +62,10 @@ unsent on the tablet.
 - Last-writer-wins means truly simultaneous typing in
   the same chat on two devices keeps the newer text
   whole — drafts do not merge character-wise.
-- Story drafts and the group-creation member selection
-  are not composer drafts and do not sync.
+- Story drafts sync separately (see
+  `story-draft-autosave-sync.md`); the group-creation
+  member selection is not a composer draft and does not
+  sync.
 - Device proof owed: type on phone → tablet composer
   shows it; send on tablet → phone composer clears;
   erase on one → cleared on the other; direct chat held

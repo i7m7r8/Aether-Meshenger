@@ -60,9 +60,86 @@ is `media_quality_app::plan_video_transcode`:
   the picked file goes exactly. The transcoded MP4
   lands in `media-sent/` as the local file, so queued
   resend / DHT mailbox seeding use the sent bytes.
-  Bytes-in-RAM sends (scheduled) stage through a temp
-  file. Group/channel sends share the path; stories and
-  forwards do not re-apply quality (below).
+  Bytes-in-RAM sends stage through a temp file.
+  Group/channel sends share the path.
+
+## Stories and forwards
+
+The same quality applies off the chat send path:
+
+- **Stories** (`stories_app::post_media_story`): a picked
+  photo goes through `transcode_outgoing_image_file`
+  (the shared header-guarded read + `transcode_image`),
+  a picked video through `transcode_outgoing_video`,
+  before metadata stripping and spooling. The descriptor
+  carries the posted bytes' extension, MIME type and
+  dimensions (video dimensions probed from the spool,
+  display orientation, instead of the old 0x0). The
+  transcoded temp file is deleted once the spool holds
+  the posted bytes. A banner cancel aborts the post
+  before any story record exists.
+- **Forwards** (`forward_message_stripped`): a received
+  image/video with a local file is re-encoded at the
+  chosen quality before stripping/renaming, and the
+  forwarded copy gets its own media record (corrected
+  extension + MIME, travel name extension follows the
+  bytes even with privacy renaming off); the original
+  message and file are untouched. A banner cancel
+  aborts the forward before any queued copy exists —
+  in a multi-select batch the remaining messages are
+  counted refused rather than starting new transcodes
+  behind the user's back. Media with no local file
+  (not downloaded) forwards as before.
+- The forward UI callback now runs the whole
+  quality/strip/hash work on a worker thread
+  (`run_in_background`, one batch at a time): it used to
+  run inline on the UI thread, where a transcode banner
+  could never paint and Cancel could never be tapped
+  (the metadata strip of a large file blocked the UI
+  the same way). Toast/error/refresh semantics are
+  unchanged; a single failed forward keeps its pick for
+  retry.
+
+## Scheduled media
+
+A due scheduled photo/video goes through the same
+`send_media_source_to` quality path, with three rules
+the audit pinned down:
+
+- **Quality is chosen at send time**, not when the row
+  was scheduled — the disappearing timer follows the
+  same send-time rule, and the Settings note (EN+BN)
+  says so. Changing Standard/High/Original between
+  scheduling and the due time changes what goes out.
+- **The stored file streams from its path**
+  (`send_media_path_to`). It used to be read whole into
+  RAM (`fs::read`) and, for video, staged through a
+  temp copy before transcoding — a multi-GB scheduled
+  video could OOM the app at its due time, against the
+  unlimited rule. Now the photo path is the same
+  header-guarded read as a picked file and the video
+  transcodes straight from the stored file.
+- **The work runs on a worker thread**, claimed per
+  row (`claim_scheduled_media`) so the next 5 s flush
+  cannot start a duplicate attempt while a transcode
+  runs; it used to run inline on the node loop,
+  stalling message/call polling for the whole
+  transcode. The worker records the outcome (row
+  deleted on success, short online retry on a
+  transient failure, failed-with-reason otherwise)
+  and repaints. A banner cancel therefore fails the
+  row with "video send cancelled", retryable manually,
+  never a silent original-size send. The stored source
+  is never modified, so every retry re-applies quality
+  to the untouched original — no generation loss.
+  The claim is memory-only: process death mid-send
+  leaves the row pending for the next launch.
+
+The gap this audit found — the app UI only scheduled
+text, and a scheduled media row's reply reference and
+caption were not carried into the sent message — is
+closed by the scheduled-media creation slice; see
+`scheduled-media-creation.md`.
 
 ## Progress + cancel
 
@@ -109,16 +186,11 @@ banner already gone — does not recall the send.
   stated duration, so a container that lies about
   duration makes the percent lie the same way (clamped,
   monotonic). No stated duration = indeterminate bar.
-- Stories/forwards have no transcode, so no banner
-  there either (they do not re-apply quality, below).
 - Animated GIF/WebP are never touched (a still re-encode
   would kill the animation).
 - Standard/High re-encode drops EXIF even when metadata
   stripping is off; the note says so. Original keeps
   everything.
-- Forwarding and stories do not re-apply quality
-  (Signal forwards the received bytes; story media has
-  its own path).
 
 ## Verification
 
@@ -155,4 +227,19 @@ row on either phone, a second video sent during the
 first shows count 2 and cancel stops both, a
 duration-less container shows the indeterminate bar,
 BN banner at 360 px, TalkBack reads the banner and the
-Cancel button.
+Cancel button. Scheduled proof owed on top: a scheduled 4K video
+due at Standard arrives 720p30 MP4 with the banner
+showing and the node loop responsive (a message/call
+during the transcode is not stalled), Cancel fails
+the row with the reason and sends nothing, retry
+re-sends at the then-chosen quality, a scheduled
+large photo arrives <= 2048 px without an OOM, and
+the BN Settings note mentions scheduled media.
+Story/forward proof owed on top: 4K video
+story at Standard posts 720p30 MP4 (descriptor `.mp4`,
+real dimensions), Cancel on the banner posts nothing;
+forwarding a received 4K video at Standard delivers
+720p MP4 to the next chat and Cancel forwards nothing;
+forwarding a large received photo at Standard delivers
+<= 2048 px; Original story/forward byte-identical; BN
+Settings note at 360 px.

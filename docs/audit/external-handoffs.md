@@ -17,8 +17,10 @@ rename, sensitive clipboard marking, QR screenshot warnings
   dictionary, voice chapters are waveform analysis — no cloud
   ASR, no platform recogniser.
 - No share-target/deep-link intent filters; other apps cannot
-  share into Aether. No chat export, print, save-to-gallery,
-  diagnostics export, crash reporting, telemetry, ads.
+  share into Aether. No print, save-to-gallery, diagnostics
+  export, crash reporting, telemetry, ads. (Chat export was
+  added later as an explicit, warned, privacy-shaped
+  transcript — see `chat-export-privacy.md`.)
 - `allowBackup=false`, `debuggable=false`, cleartext off.
   Notifications carry sender/group name + generic body, never
   message text; `VISIBILITY_PRIVATE` on Android.

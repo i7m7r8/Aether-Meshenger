@@ -37,7 +37,12 @@
 #      tools/update_string_baseline.py --write);
 #   8. the workflow mirror docs/rust-ci-workflow.yml drifts
 #      from .github/workflows/rust-ci.yml, or the guard job /
-#      its `needs` wiring vanishes from the workflow.
+#      its `needs` wiring vanishes from the workflow;
+#   9. any release-version source (Cargo.toml, Android
+#      manifest, Cargo.lock, changelog, release notes,
+#      READMEs) drifts from tools/version-baseline.txt, or
+#      the release job trigger is pinned to one major
+#      version again (run tools/bump_version.py --check).
 #
 # Intentional tombstones (allowlisted, do not resurrect):
 #   store_forward.rs / mesh_sync.rs — peer-custody offline
@@ -219,6 +224,15 @@ for needle in 'feature-guard:' 'check-feature-guard.sh' \
         note_fail "workflow guard wiring missing: $needle"
     fi
 done
+
+# 9. Version/release consistency (tools/bump_version.py is
+# the single source of truth; read-only under --check).
+# Fail closed if python3 is unavailable.
+if ! command -v python3 >/dev/null 2>&1; then
+    note_fail "python3 unavailable; version consistency unchecked"
+elif ! python3 tools/bump_version.py --check; then
+    note_fail "version guard failed (see above; bump with tools/bump_version.py)"
+fi
 
 if [ "$fail" -ne 0 ]; then
     echo "FEATURE GUARD FAILED — a feature was stubbed, gutted,"

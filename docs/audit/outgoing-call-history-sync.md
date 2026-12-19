@@ -57,15 +57,12 @@ an owed limit.
   by the existing retry paths, or at the next link
   approval backlog resend. No DHT mailbox deposit for
   this frame yet.
-- Deleting a history row or clearing history on one
-  device does not propagate; the row can return on that
-  device only via a later backlog resend from a device
-  that still holds it (link approval). Seen state is
-  not synced either (outgoing rows are always seen, so
-  nothing user-visible diverges).
-- Incoming history beyond the answered-elsewhere fact
-  (missed/declined/completed-incoming rows on a device
-  that never rang) still does not sync.
+- Deleting a history row or clearing history, seen
+  state, and incoming history beyond the
+  answered-elsewhere fact (missed/declined/completed
+  rows on a device that never rang) now sync too —
+  see `incoming-call-history-sync.md`, which
+  supersedes these limits.
 - Older builds drop the unknown frame variant and keep
   per-device outgoing history, exactly as before.
 

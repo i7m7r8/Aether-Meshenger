@@ -36,6 +36,7 @@ key_rotation_gossip_dht_mailbox
 leave_dht_mailbox
 linked_devices
 live_location
+media_album
 media_caption
 media_dht_mailbox
 mesh_vpn
@@ -72,6 +73,7 @@ unread_reminder_sync
 username
 view_once
 whiteboard
+whiteboard_freeform_crop
 whiteboard_image
 whiteboard_image_crop
 whiteboard_rotation
