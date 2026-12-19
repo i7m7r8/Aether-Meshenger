@@ -267,7 +267,11 @@ fun ChatDetailScreen(
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
-        containerColor = scheme.background,
+        containerColor = when (wallpaper) {
+            "gradient" -> scheme.primaryContainer.copy(alpha = 0.35f)
+            "dots" -> scheme.surfaceVariant.copy(alpha = 0.55f)
+            else -> scheme.background
+        },
         topBar = {
             TopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(

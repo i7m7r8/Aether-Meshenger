@@ -128,433 +128,6 @@ data class OutboxDiagnostics(
             (if (dhtLine.isNotBlank()) "$dhtLine\n" else "") +
             rowDetails.joinToString("\n")
 
-    // ---------- v1.2.0 features ----------
-
-    suspend fun sendTyping(chatId: String, isTyping: Boolean) {
-        val settings = settingsRepository.settingsFlow.first()
-        if (!settings.typingIndicators) return
-        val now = System.currentTimeMillis()
-        val last = lastTypingSentMs[chatId] ?: 0L
-        if (isTyping && !FeaturePolicy.typingShouldSend(last, now, true)) return
-        lastTypingSentMs[chatId] = now
-        val chat = db.chatDao().getChat(chatId) ?: return
-        val me = db.identityDao().getIdentity() ?: return
-        when (chat.type) {
-            ChatType.DIRECT, ChatType.SECRET -> {
-                val peerId = chat.peerNodeId ?: return
-                val peer = db.peerDao().getPeer(peerId) ?: return
-                if (peer.blocked) return
-                p2pEngine.sendTyping(
-                    peerId,
-                    if (settings.torParanoidMode) peer.onionAddress else peer.ipAddress,
-                    peer.port, chatId, isTyping
-                )
-            }
-            ChatType.GROUP, ChatType.CHANNEL -> {
-                db.groupMemberDao().getMembers(chatId)
-                    .map { it.peerNodeId }
-                    .filter { it != me.nodeId }
-                    .forEach { memberId ->
-                        val peer = db.peerDao().getPeer(memberId) ?: return@forEach
-                        if (!peer.blocked) {
-                            p2pEngine.sendTyping(
-                                memberId,
-                                if (settings.torParanoidMode) {
-                                    peer.onionAddress
-                                } else {
-                                    peer.ipAddress
-                                },
-                                peer.port, chatId, isTyping
-                            )
-                        }
-                    }
-            }
-            ChatType.VAULT -> Unit
-        }
-    }
-
-    suspend fun dispatchDueScheduledMessages() {
-        val due = db.messageDao().getDueScheduled(System.currentTimeMillis())
-        val me = db.identityDao().getIdentity() ?: return
-        due.forEach { message ->
-            val chat = db.chatDao().getChat(message.chatId) ?: return@forEach
-            val now = System.currentTimeMillis()
-            val claimed = db.messageDao().markScheduledDispatching(
-                message.messageId, "SENDING", now
-            )
-            if (claimed != 1) return@forEach
-            val kind = when {
-                FeaturePolicy.isStickerPayload(message.content) -> "sticker"
-                runCatching { JSONObject(message.content) }.getOrNull()
-                    ?.optString("kind") == "poll" -> "poll"
-                else -> "msg"
-            }
-            val payload = JSONObject()
-                .put("kind", kind)
-                .put("messageId", message.messageId)
-                .put("content", message.content)
-                .put("type", message.messageType.name)
-                .put("ts", now)
-                .put("expiresInSec", chat.selfDestructSeconds)
-            if (message.replyToMessageId != null) {
-                payload.put("replyToId", message.replyToMessageId)
-            }
-            if (message.replyToPreview != null) {
-                payload.put("replyPreview", message.replyToPreview)
-            }
-            if (message.forwardedFrom.isNotBlank()) {
-                payload.put("forwardedFrom", message.forwardedFrom)
-            }
-            when (chat.type) {
-                ChatType.DIRECT, ChatType.SECRET -> {
-                    val peer = chat.peerNodeId?.let { db.peerDao().getPeer(it) }
-                    if (peer == null || peer.blocked) {
-                        db.messageDao().updateDeliveryStatus(message.messageId, "FAILED")
-                    } else {
-                        scope.launch {
-                            sendSecurePayload(peer, payload, message.messageId)
-                        }
-                    }
-                }
-                ChatType.GROUP, ChatType.CHANNEL -> {
-                    val members = db.groupMemberDao().getMembers(chat.chatId)
-                        .map { it.peerNodeId }.filter { it != me.nodeId }
-                    val peers = members.mapNotNull { db.peerDao().getPeer(it) }
-                        .filter { !it.blocked }
-                    if (peers.isEmpty()) {
-                        db.messageDao().updateDeliveryStatus(message.messageId, "FAILED")
-                    } else {
-                        val groupPayload = JSONObject(payload.toString())
-                            .put("groupChatId", chat.chatId)
-                            .put("groupTitle", chat.title)
-                            .put("groupType", chat.type.name)
-                            .put("groupMembers", JSONArray(members + me.nodeId))
-                        peers.forEach { peer ->
-                            scope.launch {
-                                sendSecurePayload(peer, groupPayload, message.messageId)
-                            }
-                        }
-                    }
-                }
-                ChatType.VAULT -> db.messageDao().updateDeliveryStatus(
-                    message.messageId, "SENT"
-                )
-            }
-        }
-    }
-
-    suspend fun searchMessages(query: String): List<MessageEntity> {
-        val clean = query.trim().replace("%", "").replace("_", "")
-            .replace("\\", "")
-        if (clean.length < 2) return emptyList()
-        return db.messageDao().searchMessages(clean)
-    }
-
-    suspend fun searchPeers(query: String): List<PeerEntity> {
-        val clean = query.trim().removePrefix("@")
-            .replace("%", "").replace("_", "")
-        if (clean.isBlank()) return emptyList()
-        return db.peerDao().searchPeers(clean.lowercase())
-    }
-
-    suspend fun setChatArchived(chatId: String, archived: Boolean) =
-        db.chatDao().setArchived(chatId, archived)
-
-    suspend fun setChatPinned(chatId: String, pinned: Boolean) =
-        db.chatDao().setPinned(chatId, pinned)
-
-    /** mutedUntilMs is the single source of truth; isMuted is kept
-     *  synced only as a display cache. Indefinite mute = MAX_VALUE. */
-    suspend fun setChatMuted(chatId: String, muted: Boolean, untilMs: Long = 0L) =
-        db.chatDao().setMuted(
-            chatId, muted,
-            if (!muted) 0L else if (untilMs > 0L) untilMs else Long.MAX_VALUE
-        )
-
-    suspend fun setChatDraft(chatId: String, draft: String) =
-        db.chatDao().setDraft(chatId, draft.take(4_000))
-
-    suspend fun setChatCustomFolder(chatId: String, folder: String) =
-        db.chatDao().setCustomFolder(chatId, folder.trim().take(40))
-
-    suspend fun setChatNotifications(chatId: String, enabled: Boolean) =
-        db.chatDao().setNotificationsEnabled(chatId, enabled)
-
-    suspend fun deleteChatLocal(chatId: String) {
-        db.messageDao().deleteMessagesForChat(chatId)
-        db.groupMemberDao().deleteForChat(chatId)
-        db.chatDao().deleteChat(chatId)
-    }
-
-    suspend fun leaveChat(chatId: String) {
-        val chat = db.chatDao().getChat(chatId) ?: return
-        val me = db.identityDao().getIdentity() ?: return
-        if (chat.type == ChatType.GROUP || chat.type == ChatType.CHANNEL) {
-            fanOutMessageOp(
-                chat,
-                JSONObject().put("kind", "group_admin")
-                    .put("action", "leave").put("targetNodeId", me.nodeId)
-            )
-            db.groupMemberDao().remove(chatId, me.nodeId)
-        }
-        db.chatDao().setArchived(chatId, true)
-    }
-
-    suspend fun setPeerBlocked(peerNodeId: String, blocked: Boolean) {
-        if (db.peerDao().getPeer(peerNodeId) == null) {
-            // Stub row so blocking an unknown nodeId sticks.
-            db.peerDao().upsertPeer(
-                PeerEntity(
-                    nodeId = peerNodeId,
-                    displayName = "Peer ${peerNodeId.take(6)}",
-                    onionAddress = "", ipAddress = "", port = 0,
-                    meshVirtualIp = "", publicKeyHex = peerNodeId,
-                    latencyMs = 0, isOnline = false, isVerified = false,
-                    hopCount = 0, lastSeenAt = 0L,
-                    avatarColorHex = 0xFF607D8B, blocked = blocked
-                )
-            )
-        } else {
-            db.peerDao().setBlocked(peerNodeId, blocked)
-        }
-        if (blocked) {
-            _typingByChat.update { current ->
-                current.mapValues { (_, peers) -> peers - peerNodeId }
-                    .filterValues { it.isNotEmpty() }
-            }
-            if (_incomingCall.value?.peerNodeId == peerNodeId) {
-                clearIncomingCallState()
-            }
-        }
-    }
-
-    suspend fun forwardMessage(message: MessageEntity, targetChatId: String) {
-        val poll = runCatching { JSONObject(message.content) }.getOrNull()
-        val content = if (poll?.optString("kind") == "poll") {
-            JSONObject()
-                .put("kind", "poll")
-                .put("question", poll.optString("question"))
-                .put("options", poll.optJSONArray("options") ?: JSONArray())
-                .put("votes", JSONObject())
-                .toString()
-        } else {
-            message.content
-        }
-        sendMessage(
-            chatId = targetChatId,
-            content = content,
-            messageType = message.messageType,
-            attachmentUri = message.attachmentUri,
-            attachmentName = message.attachmentName,
-            attachmentCid = message.attachmentCid,
-            attachmentSizeBytes = message.attachmentSizeBytes,
-            voiceDurationSec = message.voiceDurationSec,
-            forwardedFrom = message.senderName,
-            wireKind = when {
-                poll?.optString("kind") == "poll" -> "poll"
-                FeaturePolicy.isStickerPayload(message.content) -> "sticker"
-                else -> "msg"
-            }
-        )
-    }
-
-    suspend fun createPoll(chatId: String, question: String, options: List<String>) {
-        val cleanOptions = options.map { it.trim() }.filter { it.isNotBlank() }
-            .take(10)
-        if (question.isBlank() || cleanOptions.size < 2) return
-        val content = JSONObject()
-            .put("kind", "poll")
-            .put("question", question.trim().take(300))
-            .put("options", JSONArray(cleanOptions))
-            .put("votes", JSONObject())
-            .toString()
-        sendMessage(
-            chatId = chatId, content = content,
-            messageType = MessageType.TEXT, wireKind = "poll"
-        )
-    }
-
-    suspend fun votePoll(message: MessageEntity, optionIndex: Int) {
-        val current = db.messageDao().getMessage(message.messageId) ?: return
-        val poll = runCatching { JSONObject(current.content) }.getOrNull() ?: return
-        if (poll.optString("kind") != "poll") return
-        val options = poll.optJSONArray("options") ?: return
-        if (optionIndex !in 0 until options.length()) return
-        val me = db.identityDao().getIdentity() ?: return
-        val votes = poll.optJSONObject("votes") ?: JSONObject()
-        votes.put(me.nodeId.take(16), optionIndex)
-        poll.put("votes", votes)
-        db.messageDao().updateContent(current.messageId, poll.toString())
-        val chat = db.chatDao().getChat(current.chatId) ?: return
-        scope.launch {
-            fanOutMessageOp(
-                chat,
-                JSONObject().put("kind", "poll_vote")
-                    .put("messageId", current.messageId)
-                    .put("optionIndex", optionIndex)
-            )
-        }
-    }
-
-    suspend fun sendSticker(chatId: String, emoji: String) {
-        if (emoji !in FeaturePolicy.STICKER_PACK) return
-        sendMessage(
-            chatId = chatId, content = "sticker:$emoji",
-            messageType = MessageType.TEXT, wireKind = "sticker"
-        )
-    }
-
-    suspend fun exportChat(chatId: String): String {
-        val chat = db.chatDao().getChat(chatId) ?: return ""
-        val messages = db.messageDao().getMessagesForChatOnce(chatId)
-        val format = java.text.SimpleDateFormat(
-            "yyyy-MM-dd HH:mm", java.util.Locale.US
-        )
-        return buildString {
-            appendLine("AetherMesh chat export: ${chat.title}")
-            appendLine("Exported: ${format.format(java.util.Date())}")
-            appendLine()
-            messages.filter { !it.hiddenForMe }.forEach { message ->
-                val body = when {
-                    message.deletedAt > 0 -> "[deleted]"
-                    FeaturePolicy.isStickerPayload(message.content) ->
-                        message.content.removePrefix("sticker:")
-                    else -> previewFor(message)
-                }
-                appendLine(
-                    "[${format.format(java.util.Date(message.timestamp))}] " +
-                        "${message.senderName}: $body"
-                )
-            }
-        }
-    }
-
-    data class StorageStats(
-        val cacheBytes: Long,
-        val mediaBytes: Long,
-        val partialBytes: Long
-    )
-
-    private fun directoryBytes(dir: File?): Long {
-        if (dir == null || !dir.exists()) return 0L
-        return dir.walkTopDown().filter { it.isFile }
-            .sumOf { runCatching { it.length() }.getOrDefault(0L) }
-    }
-
-    fun storageStats(): StorageStats {
-        val mediaDir = File(context.filesDir, "chat_media")
-        val partial = mediaDir.listFiles()
-            ?.filter { it.name.endsWith(".part") }
-            ?.sumOf { it.length() } ?: 0L
-        return StorageStats(
-            cacheBytes = directoryBytes(context.cacheDir),
-            mediaBytes = directoryBytes(mediaDir),
-            partialBytes = partial
-        )
-    }
-
-    fun clearCache(): Long {
-        val before = storageStats()
-        context.cacheDir?.listFiles()?.forEach { it.deleteRecursively() }
-        File(context.filesDir, "chat_media").listFiles()
-            ?.filter { it.name.endsWith(".part") }
-            ?.forEach { it.delete() }
-        val after = storageStats()
-        return (before.cacheBytes + before.partialBytes -
-            after.cacheBytes - after.partialBytes).coerceAtLeast(0L)
-    }
-
-    fun observeGroupMembers(chatId: String): Flow<List<GroupMemberEntity>> =
-        db.groupMemberDao().observeMembers(chatId)
-
-    suspend fun groupAdminAction(
-        chatId: String, action: String, targetNodeId: String? = null,
-        title: String? = null
-    ): String? {
-        val chat = db.chatDao().getChat(chatId) ?: return "Chat not found"
-        val me = db.identityDao().getIdentity() ?: return "No identity"
-        val myRole = groupRole(chatId, me.nodeId)
-        if (myRole !in setOf("owner", "admin")) {
-            return "Only group admins can do that"
-        }
-        when (action) {
-            "add" -> {
-                if (targetNodeId.isNullOrBlank()) return "No member selected"
-                db.groupMemberDao().upsert(
-                    GroupMemberEntity(chatId, targetNodeId, role = "member")
-                )
-                val members = db.groupMemberDao().getMembers(chatId)
-                val roles = JSONObject()
-                members.forEach { roles.put(it.peerNodeId, it.role) }
-                val peer = db.peerDao().getPeer(targetNodeId)
-                if (peer != null) {
-                    scope.launch {
-                        sendSecurePayload(
-                            peer,
-                            JSONObject().put("kind", "group_invite")
-                                .put("chatId", chatId).put("title", chat.title)
-                                .put("type", chat.type.name)
-                                .put(
-                                    "members",
-                                    JSONArray(members.map { it.peerNodeId })
-                                )
-                                .put("roles", roles)
-                        )
-                    }
-                }
-            }
-            "remove" -> {
-                if (targetNodeId.isNullOrBlank()) return "No member selected"
-                if (groupRole(chatId, targetNodeId) == "owner") {
-                    return "The owner cannot be removed"
-                }
-                db.groupMemberDao().remove(chatId, targetNodeId)
-            }
-            "promote" -> {
-                if (targetNodeId.isNullOrBlank()) return "No member selected"
-                db.groupMemberDao().setRole(chatId, targetNodeId, "admin")
-            }
-            "demote" -> {
-                if (targetNodeId.isNullOrBlank()) return "No member selected"
-                if (groupRole(chatId, targetNodeId) == "owner") {
-                    return "The owner cannot be demoted"
-                }
-                db.groupMemberDao().setRole(chatId, targetNodeId, "member")
-            }
-            "title" -> {
-                val clean = title?.trim()?.take(80).orEmpty()
-                if (clean.isBlank()) return "Title is empty"
-                db.chatDao().upsertChat(chat.copy(title = clean))
-            }
-            else -> return "Unknown action"
-        }
-        refreshGroupMemberCount(chatId)
-        scope.launch {
-            fanOutMessageOp(
-                chat,
-                JSONObject().put("kind", "group_admin")
-                    .put("action", action)
-                    .put("targetNodeId", targetNodeId ?: "")
-                    .put("title", title ?: "")
-            )
-        }
-        return null
-    }
-
-    suspend fun requestLedgerCrossCheck(chatId: String) {
-        val chat = db.chatDao().getChat(chatId) ?: return
-        _ledgerWarning.value = null
-        fanOutMessageOp(
-            chat,
-            JSONObject().put("kind", "ledger_head")
-                .put("chatId", chatId)
-                .put("head", chat.chainHeadHash)
-                .put("height", chat.blockHeight)
-                .put("request", true)
-        )
-    }
-
-
     companion object {
         /** The ONE diagnostics builder (repository + UI share it):
          *  newest non-blank lastError, per-row detail included. */
@@ -586,7 +159,9 @@ data class OutboxDiagnostics(
             )
         }
     }
+
 }
+
 
 /**
  * Serverless messenger core. Identity = Ed25519+X25519+ML-KEM-768 keypair
@@ -3199,7 +2774,7 @@ class AetherRepository(
     }
 
     private fun emitCallSignal(signal: RemoteCallSignal) {
-        if (!emitCallSignal(signal)) {
+        if (!_remoteCallSignals.tryEmit(signal)) {
             p2pEngine.recordSendDiagnostic("call signal buffer full; signal dropped")
         }
     }
@@ -5126,6 +4701,433 @@ class AetherRepository(
         if (ok) db.peerDao().setVerified(peer.nodeId, true)
         return ok
     }
+
+    // ---------- v1.2.0 features ----------
+
+    suspend fun sendTyping(chatId: String, isTyping: Boolean) {
+        val settings = settingsRepository.settingsFlow.first()
+        if (!settings.typingIndicators) return
+        val now = System.currentTimeMillis()
+        val last = lastTypingSentMs[chatId] ?: 0L
+        if (isTyping && !FeaturePolicy.typingShouldSend(last, now, true)) return
+        lastTypingSentMs[chatId] = now
+        val chat = db.chatDao().getChat(chatId) ?: return
+        val me = db.identityDao().getIdentity() ?: return
+        when (chat.type) {
+            ChatType.DIRECT, ChatType.SECRET -> {
+                val peerId = chat.peerNodeId ?: return
+                val peer = db.peerDao().getPeer(peerId) ?: return
+                if (peer.blocked) return
+                p2pEngine.sendTyping(
+                    peerId,
+                    if (settings.torParanoidMode) peer.onionAddress else peer.ipAddress,
+                    peer.port, chatId, isTyping
+                )
+            }
+            ChatType.GROUP, ChatType.CHANNEL -> {
+                db.groupMemberDao().getMembers(chatId)
+                    .map { it.peerNodeId }
+                    .filter { it != me.nodeId }
+                    .forEach { memberId ->
+                        val peer = db.peerDao().getPeer(memberId) ?: return@forEach
+                        if (!peer.blocked) {
+                            p2pEngine.sendTyping(
+                                memberId,
+                                if (settings.torParanoidMode) {
+                                    peer.onionAddress
+                                } else {
+                                    peer.ipAddress
+                                },
+                                peer.port, chatId, isTyping
+                            )
+                        }
+                    }
+            }
+            ChatType.VAULT -> Unit
+        }
+    }
+
+    suspend fun dispatchDueScheduledMessages() {
+        val due = db.messageDao().getDueScheduled(System.currentTimeMillis())
+        val me = db.identityDao().getIdentity() ?: return
+        due.forEach { message ->
+            val chat = db.chatDao().getChat(message.chatId) ?: return@forEach
+            val now = System.currentTimeMillis()
+            val claimed = db.messageDao().markScheduledDispatching(
+                message.messageId, "SENDING", now
+            )
+            if (claimed != 1) return@forEach
+            val kind = when {
+                FeaturePolicy.isStickerPayload(message.content) -> "sticker"
+                runCatching { JSONObject(message.content) }.getOrNull()
+                    ?.optString("kind") == "poll" -> "poll"
+                else -> "msg"
+            }
+            val payload = JSONObject()
+                .put("kind", kind)
+                .put("messageId", message.messageId)
+                .put("content", message.content)
+                .put("type", message.messageType.name)
+                .put("ts", now)
+                .put("expiresInSec", chat.selfDestructSeconds)
+            if (message.replyToMessageId != null) {
+                payload.put("replyToId", message.replyToMessageId)
+            }
+            if (message.replyToPreview != null) {
+                payload.put("replyPreview", message.replyToPreview)
+            }
+            if (message.forwardedFrom.isNotBlank()) {
+                payload.put("forwardedFrom", message.forwardedFrom)
+            }
+            when (chat.type) {
+                ChatType.DIRECT, ChatType.SECRET -> {
+                    val peer = chat.peerNodeId?.let { db.peerDao().getPeer(it) }
+                    if (peer == null || peer.blocked) {
+                        db.messageDao().updateDeliveryStatus(message.messageId, "FAILED")
+                    } else {
+                        scope.launch {
+                            sendSecurePayload(peer, payload, message.messageId)
+                        }
+                    }
+                }
+                ChatType.GROUP, ChatType.CHANNEL -> {
+                    val members = db.groupMemberDao().getMembers(chat.chatId)
+                        .map { it.peerNodeId }.filter { it != me.nodeId }
+                    val peers = members.mapNotNull { db.peerDao().getPeer(it) }
+                        .filter { !it.blocked }
+                    if (peers.isEmpty()) {
+                        db.messageDao().updateDeliveryStatus(message.messageId, "FAILED")
+                    } else {
+                        val groupPayload = JSONObject(payload.toString())
+                            .put("groupChatId", chat.chatId)
+                            .put("groupTitle", chat.title)
+                            .put("groupType", chat.type.name)
+                            .put("groupMembers", JSONArray(members + me.nodeId))
+                        peers.forEach { peer ->
+                            scope.launch {
+                                sendSecurePayload(peer, groupPayload, message.messageId)
+                            }
+                        }
+                    }
+                }
+                ChatType.VAULT -> db.messageDao().updateDeliveryStatus(
+                    message.messageId, "SENT"
+                )
+            }
+        }
+    }
+
+    suspend fun searchMessages(query: String): List<MessageEntity> {
+        val clean = query.trim().replace("%", "").replace("_", "")
+            .replace("\\", "")
+        if (clean.length < 2) return emptyList()
+        return db.messageDao().searchMessages(clean)
+    }
+
+    suspend fun searchPeers(query: String): List<PeerEntity> {
+        val clean = query.trim().removePrefix("@")
+            .replace("%", "").replace("_", "")
+        if (clean.isBlank()) return emptyList()
+        return db.peerDao().searchPeers(clean.lowercase())
+    }
+
+    suspend fun setChatArchived(chatId: String, archived: Boolean) =
+        db.chatDao().setArchived(chatId, archived)
+
+    suspend fun setChatPinned(chatId: String, pinned: Boolean) =
+        db.chatDao().setPinned(chatId, pinned)
+
+    /** mutedUntilMs is the single source of truth; isMuted is kept
+     *  synced only as a display cache. Indefinite mute = MAX_VALUE. */
+    suspend fun setChatMuted(chatId: String, muted: Boolean, untilMs: Long = 0L) =
+        db.chatDao().setMuted(
+            chatId, muted,
+            if (!muted) 0L else if (untilMs > 0L) untilMs else Long.MAX_VALUE
+        )
+
+    suspend fun setChatDraft(chatId: String, draft: String) =
+        db.chatDao().setDraft(chatId, draft.take(4_000))
+
+    suspend fun setChatCustomFolder(chatId: String, folder: String) =
+        db.chatDao().setCustomFolder(chatId, folder.trim().take(40))
+
+    suspend fun setChatNotifications(chatId: String, enabled: Boolean) =
+        db.chatDao().setNotificationsEnabled(chatId, enabled)
+
+    suspend fun deleteChatLocal(chatId: String) {
+        db.messageDao().deleteMessagesForChat(chatId)
+        db.groupMemberDao().deleteForChat(chatId)
+        db.chatDao().deleteChat(chatId)
+    }
+
+    suspend fun leaveChat(chatId: String) {
+        val chat = db.chatDao().getChat(chatId) ?: return
+        val me = db.identityDao().getIdentity() ?: return
+        if (chat.type == ChatType.GROUP || chat.type == ChatType.CHANNEL) {
+            fanOutMessageOp(
+                chat,
+                JSONObject().put("kind", "group_admin")
+                    .put("action", "leave").put("targetNodeId", me.nodeId)
+            )
+            db.groupMemberDao().remove(chatId, me.nodeId)
+        }
+        db.chatDao().setArchived(chatId, true)
+    }
+
+    suspend fun setPeerBlocked(peerNodeId: String, blocked: Boolean) {
+        if (db.peerDao().getPeer(peerNodeId) == null) {
+            // Stub row so blocking an unknown nodeId sticks.
+            db.peerDao().upsertPeer(
+                PeerEntity(
+                    nodeId = peerNodeId,
+                    displayName = "Peer ${peerNodeId.take(6)}",
+                    onionAddress = "", ipAddress = "", port = 0,
+                    meshVirtualIp = "", publicKeyHex = peerNodeId,
+                    latencyMs = 0, isOnline = false, isVerified = false,
+                    hopCount = 0, lastSeenAt = 0L,
+                    avatarColorHex = 0xFF607D8B, blocked = blocked
+                )
+            )
+        } else {
+            db.peerDao().setBlocked(peerNodeId, blocked)
+        }
+        if (blocked) {
+            _typingByChat.update { current ->
+                current.mapValues { (_, peers) -> peers - peerNodeId }
+                    .filterValues { it.isNotEmpty() }
+            }
+            if (_incomingCall.value?.peerNodeId == peerNodeId) {
+                clearIncomingCallState()
+            }
+        }
+    }
+
+    suspend fun forwardMessage(message: MessageEntity, targetChatId: String) {
+        val poll = runCatching { JSONObject(message.content) }.getOrNull()
+        val content = if (poll?.optString("kind") == "poll") {
+            JSONObject()
+                .put("kind", "poll")
+                .put("question", poll.optString("question"))
+                .put("options", poll.optJSONArray("options") ?: JSONArray())
+                .put("votes", JSONObject())
+                .toString()
+        } else {
+            message.content
+        }
+        sendMessage(
+            chatId = targetChatId,
+            content = content,
+            messageType = message.messageType,
+            attachmentUri = message.attachmentUri,
+            attachmentName = message.attachmentName,
+            attachmentCid = message.attachmentCid,
+            attachmentSizeBytes = message.attachmentSizeBytes,
+            voiceDurationSec = message.voiceDurationSec,
+            forwardedFrom = message.senderName,
+            wireKind = when {
+                poll?.optString("kind") == "poll" -> "poll"
+                FeaturePolicy.isStickerPayload(message.content) -> "sticker"
+                else -> "msg"
+            }
+        )
+    }
+
+    suspend fun createPoll(chatId: String, question: String, options: List<String>) {
+        val cleanOptions = options.map { it.trim() }.filter { it.isNotBlank() }
+            .take(10)
+        if (question.isBlank() || cleanOptions.size < 2) return
+        val content = JSONObject()
+            .put("kind", "poll")
+            .put("question", question.trim().take(300))
+            .put("options", JSONArray(cleanOptions))
+            .put("votes", JSONObject())
+            .toString()
+        sendMessage(
+            chatId = chatId, content = content,
+            messageType = MessageType.TEXT, wireKind = "poll"
+        )
+    }
+
+    suspend fun votePoll(message: MessageEntity, optionIndex: Int) {
+        val current = db.messageDao().getMessage(message.messageId) ?: return
+        val poll = runCatching { JSONObject(current.content) }.getOrNull() ?: return
+        if (poll.optString("kind") != "poll") return
+        val options = poll.optJSONArray("options") ?: return
+        if (optionIndex !in 0 until options.length()) return
+        val me = db.identityDao().getIdentity() ?: return
+        val votes = poll.optJSONObject("votes") ?: JSONObject()
+        votes.put(me.nodeId.take(16), optionIndex)
+        poll.put("votes", votes)
+        db.messageDao().updateContent(current.messageId, poll.toString())
+        val chat = db.chatDao().getChat(current.chatId) ?: return
+        scope.launch {
+            fanOutMessageOp(
+                chat,
+                JSONObject().put("kind", "poll_vote")
+                    .put("messageId", current.messageId)
+                    .put("optionIndex", optionIndex)
+            )
+        }
+    }
+
+    suspend fun sendSticker(chatId: String, emoji: String) {
+        if (emoji !in FeaturePolicy.STICKER_PACK) return
+        sendMessage(
+            chatId = chatId, content = "sticker:$emoji",
+            messageType = MessageType.TEXT, wireKind = "sticker"
+        )
+    }
+
+    suspend fun exportChat(chatId: String): String {
+        val chat = db.chatDao().getChat(chatId) ?: return ""
+        val messages = db.messageDao().getMessagesForChatOnce(chatId)
+        val format = java.text.SimpleDateFormat(
+            "yyyy-MM-dd HH:mm", java.util.Locale.US
+        )
+        return buildString {
+            appendLine("AetherMesh chat export: ${chat.title}")
+            appendLine("Exported: ${format.format(java.util.Date())}")
+            appendLine()
+            messages.filter { !it.hiddenForMe }.forEach { message ->
+                val body = when {
+                    message.deletedAt > 0 -> "[deleted]"
+                    FeaturePolicy.isStickerPayload(message.content) ->
+                        message.content.removePrefix("sticker:")
+                    else -> previewFor(message)
+                }
+                appendLine(
+                    "[${format.format(java.util.Date(message.timestamp))}] " +
+                        "${message.senderName}: $body"
+                )
+            }
+        }
+    }
+
+    data class StorageStats(
+        val cacheBytes: Long,
+        val mediaBytes: Long,
+        val partialBytes: Long
+    )
+
+    private fun directoryBytes(dir: File?): Long {
+        if (dir == null || !dir.exists()) return 0L
+        return dir.walkTopDown().filter { it.isFile }
+            .sumOf { runCatching { it.length() }.getOrDefault(0L) }
+    }
+
+    fun storageStats(): StorageStats {
+        val mediaDir = File(context.filesDir, "chat_media")
+        val partial = mediaDir.listFiles()
+            ?.filter { it.name.endsWith(".part") }
+            ?.sumOf { it.length() } ?: 0L
+        return StorageStats(
+            cacheBytes = directoryBytes(context.cacheDir),
+            mediaBytes = directoryBytes(mediaDir),
+            partialBytes = partial
+        )
+    }
+
+    fun clearCache(): Long {
+        val before = storageStats()
+        context.cacheDir?.listFiles()?.forEach { it.deleteRecursively() }
+        File(context.filesDir, "chat_media").listFiles()
+            ?.filter { it.name.endsWith(".part") }
+            ?.forEach { it.delete() }
+        val after = storageStats()
+        return (before.cacheBytes + before.partialBytes -
+            after.cacheBytes - after.partialBytes).coerceAtLeast(0L)
+    }
+
+    fun observeGroupMembers(chatId: String): Flow<List<GroupMemberEntity>> =
+        db.groupMemberDao().observeMembers(chatId)
+
+    suspend fun groupAdminAction(
+        chatId: String, action: String, targetNodeId: String? = null,
+        title: String? = null
+    ): String? {
+        val chat = db.chatDao().getChat(chatId) ?: return "Chat not found"
+        val me = db.identityDao().getIdentity() ?: return "No identity"
+        val myRole = groupRole(chatId, me.nodeId)
+        if (myRole !in setOf("owner", "admin")) {
+            return "Only group admins can do that"
+        }
+        when (action) {
+            "add" -> {
+                if (targetNodeId.isNullOrBlank()) return "No member selected"
+                db.groupMemberDao().upsert(
+                    GroupMemberEntity(chatId, targetNodeId, role = "member")
+                )
+                val members = db.groupMemberDao().getMembers(chatId)
+                val roles = JSONObject()
+                members.forEach { roles.put(it.peerNodeId, it.role) }
+                val peer = db.peerDao().getPeer(targetNodeId)
+                if (peer != null) {
+                    scope.launch {
+                        sendSecurePayload(
+                            peer,
+                            JSONObject().put("kind", "group_invite")
+                                .put("chatId", chatId).put("title", chat.title)
+                                .put("type", chat.type.name)
+                                .put(
+                                    "members",
+                                    JSONArray(members.map { it.peerNodeId })
+                                )
+                                .put("roles", roles)
+                        )
+                    }
+                }
+            }
+            "remove" -> {
+                if (targetNodeId.isNullOrBlank()) return "No member selected"
+                if (groupRole(chatId, targetNodeId) == "owner") {
+                    return "The owner cannot be removed"
+                }
+                db.groupMemberDao().remove(chatId, targetNodeId)
+            }
+            "promote" -> {
+                if (targetNodeId.isNullOrBlank()) return "No member selected"
+                db.groupMemberDao().setRole(chatId, targetNodeId, "admin")
+            }
+            "demote" -> {
+                if (targetNodeId.isNullOrBlank()) return "No member selected"
+                if (groupRole(chatId, targetNodeId) == "owner") {
+                    return "The owner cannot be demoted"
+                }
+                db.groupMemberDao().setRole(chatId, targetNodeId, "member")
+            }
+            "title" -> {
+                val clean = title?.trim()?.take(80).orEmpty()
+                if (clean.isBlank()) return "Title is empty"
+                db.chatDao().upsertChat(chat.copy(title = clean))
+            }
+            else -> return "Unknown action"
+        }
+        refreshGroupMemberCount(chatId)
+        scope.launch {
+            fanOutMessageOp(
+                chat,
+                JSONObject().put("kind", "group_admin")
+                    .put("action", action)
+                    .put("targetNodeId", targetNodeId ?: "")
+                    .put("title", title ?: "")
+            )
+        }
+        return null
+    }
+
+    suspend fun requestLedgerCrossCheck(chatId: String) {
+        val chat = db.chatDao().getChat(chatId) ?: return
+        _ledgerWarning.value = null
+        fanOutMessageOp(
+            chat,
+            JSONObject().put("kind", "ledger_head")
+                .put("chatId", chatId)
+                .put("head", chat.chainHeadHash)
+                .put("height", chat.blockHeight)
+                .put("request", true)
+        )
+    }
+
 
     companion object {
         private const val CALL_SIGNAL_ATTEMPTS = 4
