@@ -26,7 +26,7 @@ crates/aether-app/android/java/org/aether/PushNotifications.java	630
 crates/aether-app/android/java/org/aether/PushReceiver.java	60
 crates/aether-app/android/java/org/aether/RaiseToForegroundService.java	14
 crates/aether-app/android/java/org/aether/ScreenCaptureActivity.java	137
-crates/aether-app/android/java/org/aether/TalkBackBridgeView.java	392
+crates/aether-app/android/java/org/aether/TalkBackBridgeView.java	492
 crates/aether-app/android/java/org/aether/VideoTranscoder.java	447
 crates/aether-app/src/android.rs	1850
 crates/aether-app/src/app_lock.rs	275

@@ -71,9 +71,14 @@ push.
 
 ## Verification done here
 
-- Java: `javac -Xlint:all` clean against android-36 `android.jar`
-  (deprecated `obtain()`/`addAction(int)` forms are the
-  minSdk-26 spellings, suppressed with a comment).
+- Java: `javac -Xlint:all -Werror` clean against android-36
+  `android.jar` (2026-12-19 deprecation sweep: `addAction(int)`
+  replaced by `AccessibilityAction` constants unconditionally;
+  `obtain()` constructors on API 30+, `setChecked(int)` on
+  API 36+, deprecated forms only inside narrowly-suppressed
+  pre-API fallback helpers; class-level suppression removed).
+  CI android-check now runs this javac step against the
+  API 37.2 jar so a new deprecation fails the build.
 - Rust unit tests in the module: role→class mapping, bounds
   clipping/offscreen drop, live-region announce rules, JSON
   wire format, action queue bounds/stale-id drop.

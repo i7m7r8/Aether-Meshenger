@@ -70,12 +70,17 @@ signed-in browser.
    `cargo check` (lib+bins only). Android-only test code can rot with
    warnings/errors no job sees. Fix: add `--all-targets` to the
    android-check command (still `--exclude aether-desktop`).
-3. **Java glue warnings pass.** 13 files under
+3. **Java glue warnings pass.** ~~13 files under
    `crates/aether-app/android/java/org/aether/` compile via
-   cargo-apk2 without `-Werror`. Deprecation/unchecked warnings on
-   API 37 would not fail CI. Fix options: pass javac args if
-   cargo-apk2 supports it, or add a javac `-Xlint:all -Werror`
-   compile-check step against android.jar in android-check.
+   cargo-apk2 without `-Werror`.~~ Fixed 2026-12-19: android-check
+   runs `javac -Xlint:all -Werror` against the API 37.2
+   android.jar (workflow mirror + browser landing), and the
+   deprecation sweep modernised TalkBackBridgeView (constructors
+   API 30+, AccessibilityAction constants, setChecked(int)
+   API 36+); remaining deprecated calls are pre-API fallbacks
+   inside narrowly-scoped `@SuppressWarnings` helpers only.
+   Local proof: `-Xlint:all -Werror` clean vs android-36 jar;
+   underlying suppressed deprecations 32 -> 16.
 4. **Nursery lints allowed** (`nursery = allow` in workspace lints).
    Deliberate (nursery lints are unstable-quality), but it means
    "zero warnings" excludes that group. Keep, but say so — or promote
