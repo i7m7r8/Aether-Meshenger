@@ -976,6 +976,25 @@ pub async fn create_answer(pc: &Arc<dyn PeerConnection>, offer: &SdpOffer) -> Re
     Ok(SdpOffer { sdp_type, sdp })
 }
 
+/// Roll back our outstanding local offer (glare yield on
+/// a live call): the connection returns to its previous
+/// stable state, so the peer's winning offer can then be
+/// answered with [`create_answer`] instead of failing in
+/// have-local-offer. Tracks and the media pipeline are
+/// untouched — only the pending negotiation is abandoned.
+///
+/// # Errors
+///
+/// Returns an error if there is no pending local offer to
+/// roll back or the rollback is rejected.
+pub async fn rollback_local_offer(pc: &Arc<dyn PeerConnection>) -> Result<()> {
+    let desc =
+        RTCSessionDescription::rollback(None).map_err(|e| MediaError::WebRtc(e.to_string()))?;
+    pc.set_local_description(desc)
+        .await
+        .map_err(|e| MediaError::WebRtc(e.to_string()))
+}
+
 /// Apply a remote SDP answer to a peer connection.
 ///
 /// # Errors

@@ -22,9 +22,8 @@ use crate::{MessagingError, Result, now_millis};
 /// store fails.
 pub fn save_draft(store: &Store, conversation_id: Uuid, body: &str) -> Result<DraftRecord> {
     if store
-        .list_conversations()?
-        .iter()
-        .all(|c| c.id != conversation_id.to_string())
+        .get_conversation(&conversation_id.to_string())?
+        .is_none()
     {
         return Err(MessagingError::Invalid(format!(
             "unknown conversation {conversation_id}"

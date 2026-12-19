@@ -153,16 +153,20 @@ impl RelayTree {
             .max(MIN_RELAY_FANOUT);
         queue.push_back((root.to_string(), root_fanout));
         for capacity in order.iter().filter(|c| c.peer_id != root) {
-            // Find the shallowest parent with a free slot.
-            let mut chosen: Option<String> = None;
-            for (candidate, slots) in &queue {
-                if *slots > 0 {
-                    chosen = Some(candidate.clone());
-                    break;
-                }
+            // The shallowest parent with a free slot is the
+            // queue front once depleted parents are popped:
+            // slots never refill, so a depleted front can
+            // never be chosen again. Popping it (instead of
+            // rescanning the whole queue for the first free
+            // slot, then scanning again to decrement it) keeps
+            // assembly O(roster) instead of O(roster²) — and
+            // picks exactly the same parent sequence, so the
+            // tree shape every phone computes is unchanged.
+            while queue.front().is_some_and(|(_, slots)| *slots == 0) {
+                queue.pop_front();
             }
-            let parent_id = match chosen {
-                Some(id) => id,
+            let parent_id = match queue.front() {
+                Some((id, _)) => id.clone(),
                 None => {
                     // Willing capacity exhausted (e.g. everyone
                     // opted out): attach under the least-loaded
@@ -173,8 +177,10 @@ impl RelayTree {
                         .map_or_else(|| root.to_string(), |(id, _)| id.clone())
                 }
             };
-            if let Some(entry) = queue.iter_mut().find(|(id, _)| *id == parent_id) {
-                entry.1 = entry.1.saturating_sub(1);
+            if let Some((id, slots)) = queue.front_mut()
+                && *id == parent_id
+            {
+                *slots = slots.saturating_sub(1);
             }
             let node_depth = depth.get(&parent_id).copied().unwrap_or(0) + 1;
             depth.insert(capacity.peer_id.clone(), node_depth);

@@ -111,11 +111,7 @@ pub fn set_timer(store: &Store, conversation_id: &str, timer_secs: Option<u64>) 
             ));
         }
     }
-    let Some(mut conversation) = store
-        .list_conversations()?
-        .into_iter()
-        .find(|conversation| conversation.id == conversation_id)
-    else {
+    let Some(mut conversation) = store.get_conversation(conversation_id)? else {
         return Err(MessagingError::Invalid(format!(
             "unknown conversation: {conversation_id}"
         )));
@@ -131,11 +127,7 @@ pub fn set_timer(store: &Store, conversation_id: &str, timer_secs: Option<u64>) 
 ///
 /// Returns an error for an unknown conversation id.
 pub fn timer_for(store: &Store, conversation_id: &str) -> Result<Option<u64>> {
-    let Some(conversation) = store
-        .list_conversations()?
-        .into_iter()
-        .find(|conversation| conversation.id == conversation_id)
-    else {
+    let Some(conversation) = store.get_conversation(conversation_id)? else {
         return Err(MessagingError::Invalid(format!(
             "unknown conversation: {conversation_id}"
         )));

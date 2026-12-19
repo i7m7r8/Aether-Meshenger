@@ -10,9 +10,8 @@
 //! message moves only while the recipient is reachable now —
 //! direct, LAN, or a live peer relay — with a short in-session
 //! online retry, then it is marked failed for manual resend.
-//! Peer-custody deposits are removed; the public DHT mailbox
-//! (`dht_mailbox`, chained segment manifests, no payload cap)
-//! is preserved for recipients who come online later.
+//! Nothing is published to a DHT mailbox, deposited with a
+//! carrier, or held for a peer who returns later.
 //!
 //! Feature scope in v1:
 //! - Text, replies, reactions, images/video, voice notes, files,
@@ -37,9 +36,6 @@ pub mod contact;
 pub mod cover;
 pub mod delete;
 pub mod delivery_planner;
-pub mod dht_mailbox;
-pub mod dht_seed_keeper;
-pub mod dht_storage_check;
 pub mod disappearing;
 pub mod drafts;
 pub mod edit;
@@ -52,7 +48,6 @@ pub mod linked_devices;
 pub mod location;
 pub mod location_trail;
 pub mod media;
-pub mod media_mailbox;
 // Mesh VPN lives in `aether_media::vpn` (AEAD-sealed core);
 // the unauthenticated encapsulation duplicate that used to be
 // `mesh_vpn` here was deleted — do not re-add a second core.
@@ -71,9 +66,7 @@ pub mod schedule;
 pub mod seen;
 pub mod session;
 pub mod sos;
-pub mod sos_mailbox;
 pub mod stories;
-pub mod story_dht_mailbox;
 pub mod transfer;
 pub mod types;
 pub mod typing;
@@ -103,22 +96,6 @@ pub use cover::{
     COVER_DECOY_KIND, CoverGates, CoverLevel, CoverScheduler, decoy_payload_json, is_cover_decoy,
 };
 pub use delete::{DeleteScope, delete_for_everyone, delete_for_me};
-pub use dht_mailbox::{
-    DEFAULT_MAILBOX_TTL_MILLIS, MAILBOX_EPOCH_MILLIS, MAILBOX_POLL_INTERVAL_MILLIS,
-    MAILBOX_REPUBLISH_INTERVAL_MILLIS, MANIFEST_SLOTS, MAX_MAILBOX_TTL_MILLIS, MailboxError,
-    MailboxInboxBook, MailboxManifest, MailboxMediaSource, MailboxOutboxBook, MailboxOutboxEntry,
-    MailboxPayloadKind, MailboxPublishReceipt, MailboxRecordReceipt, MailboxRecordRole,
-    MailboxSegmentManifest, MailboxStreamingDeposit, ManifestSlotState, SEGMENT_CHUNKS,
-    SEGMENT_PLAINTEXT_BYTES, SEGMENT_SEALED_BYTES, SealedPayload, SealedSegment, ack_manifest_slot,
-    fetch_payload, fetch_payload_to_writer, mailbox_chunk_count, mailbox_epoch,
-    mailbox_segment_count, open_segment_manifest_value, publish_payload, publish_payload_streaming,
-    read_manifest_slot, seal_payload, seal_segment_manifest_value,
-};
-pub use dht_seed_keeper::{SeedKind, next_keeper_wake_millis, story_reseed_due};
-pub use dht_storage_check::{
-    SeedEntry, StorageAction, StorageCheckEnv, StorageHealth, StorageHealthBook,
-    StorageHealthSummary, assess as assess_storage, ensure_seeded, health_summary, summarise,
-};
 pub use disappearing::{
     DISAPPEARING_TIMER_FRAME_KIND, DISAPPEARING_TIMER_PRESETS_SECS, DisappearingTimerFrame,
     assign_expiry, expired_message_ids, expiry_for, is_expired, set_timer, sweep_expired,
@@ -147,17 +124,13 @@ pub use location::{
 };
 pub use location_trail::{
     ElevationProfile, ElevationSample, Geofence, GeofenceAlert, GeofenceSide, GeofenceTrigger,
-    GeofenceWatch, GpxExportError, GpxExportOptions, GpxExportStats, LocationTrail,
-    SharePrecision, TrailMapProjection, TrailPoint, bearing_deg, compass_label,
-    elevation_profile, haversine_m, trail_map_projection, trail_to_gpx, write_gpx,
+    GeofenceWatch, GpxExportError, GpxExportOptions, GpxExportStats, LocationTrail, SharePrecision,
+    TrailMapProjection, TrailPoint, bearing_deg, compass_label, elevation_profile, haversine_m,
+    trail_map_projection, trail_to_gpx, write_gpx,
 };
 pub use media::{
     MediaFrame, MediaKind, MediaReceiver, REPLAY_WINDOW, decrypt_media_frame,
     derive_group_media_key, derive_media_key, encrypt_media_frame, media_frame_aad,
-};
-pub use media_mailbox::{
-    MAX_MEDIA_MAILBOX_HEADER_BYTES, MEDIA_MAILBOX_KINDS, MEDIA_MAILBOX_MAGIC, MediaMailboxHeader,
-    MediaMailboxReader, read_media_mailbox_header,
 };
 pub use mute::{MuteBook, MuteDuration, MuteState};
 pub use notification_profiles::{NotificationProfile, NotificationProfileBook};
@@ -201,21 +174,11 @@ pub use sos::{
     SOS_DEFAULT_HOPS, SOS_DEFAULT_TTL_MILLIS, SosAck, SosAckRoute, SosAlert, SosBook, SosCancel,
     SosDecision, SosKind, SosLocation, SosRecord, TrustedCircle,
 };
-pub use sos_mailbox::{
-    SOS_MAILBOX_KIND, is_sos_frame_kind, parse_sos_mailbox_payload, sos_deposit_ttl_millis,
-    sos_mailbox_payload,
-};
 pub use stories::{
     MAX_STORY_MEDIA_TOTAL_BYTES, MAX_STORY_PHOTO_BYTES, MAX_STORY_VIDEO_BYTES, STORY_CHUNK_BYTES,
     STORY_COLOR_COUNT, STORY_KIND, STORY_MAX_FUTURE_SKEW_MILLIS, STORY_TTL_MILLIS, Story,
     StoryAction, StoryBook, StoryFrame, StoryMedia, StoryMediaKind, StoryOutcome, StoryPrivacy,
     StoryRing, story_chunk_b64, story_chunk_bytes,
-};
-pub use story_dht_mailbox::{
-    STORY_DHT_EPOCH_MILLIS, STORY_DHT_POLL_INTERVAL_MILLIS, STORY_DHT_REPUBLISH_INTERVAL_MILLIS,
-    STORY_DHT_SLOTS, StoryDhtDeposit, StoryDhtError, StoryDhtManifest, StoryManifestSlotState,
-    ack_story_manifest_slot, fetch_story_deposit, publish_story_deposit, read_story_manifest_slot,
-    story_dht_epoch,
 };
 pub use transfer::{
     CHUNK_SIZE, Chunk, ChunkReader, DownloadState, FileTransfer, Reassembler, ResumeState,
@@ -245,10 +208,12 @@ pub use view_once::{
 pub use whiteboard::{
     CANVAS_CAPABILITY, CANVAS_COORD_MAX, CANVAS_FRAME_KIND, CANVAS_TEXT_SIZE_MAX,
     CANVAS_TEXT_SIZE_MIN, CANVAS_WIDTH_MAX, CanvasBoard, CanvasBook, CanvasOp, CanvasOutcome,
-    CanvasPoint, CanvasStroke, CanvasText, CanvasTextTransform, POINTS_PER_SEGMENT,
-    SNAPSHOT_POINTS_PER_CHUNK, SNAPSHOT_TEXT_CHARS_PER_CHUNK, SNAPSHOT_TOMBSTONES_PER_CHUNK,
-    TEXT_CHARS_PER_PIECE, canvas_text_char_ok, canvas_text_piece_ok, clamp_point, segment_ops,
-    simplify_points, text_ops, text_transform_op,
+    CanvasPoint, CanvasShape, CanvasShapeKind, CanvasStroke, CanvasText, CanvasTextTransform,
+    POINTS_PER_SEGMENT, SNAPSHOT_POINTS_PER_CHUNK, SNAPSHOT_SHAPES_PER_CHUNK,
+    SNAPSHOT_TEXT_CHARS_PER_CHUNK, SNAPSHOT_TOMBSTONES_PER_CHUNK, TEXT_CHARS_PER_PIECE,
+    canvas_shape_geometry_ok, canvas_text_char_ok, canvas_text_piece_ok, clamp_point, segment_ops,
+    shape_op, shape_outline_polylines, shape_path_commands, simplify_points, text_ops,
+    text_transform_op,
 };
 
 /// Errors returned by this crate.

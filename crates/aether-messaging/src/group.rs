@@ -44,6 +44,7 @@ use aether_crypto::{
 };
 use rand::{TryRng, rngs::SysRng};
 use uuid::Uuid;
+use zeroize::Zeroize;
 
 use crate::{MessagingError, Result, now_millis};
 
@@ -116,7 +117,9 @@ pub fn page_of_member(members: &[String], peer: &str, page_size: usize) -> Optio
 ///
 /// `epoch` increments on every key rotation, so receivers can tell
 /// which key a message needs.
-#[derive(Clone, Debug)]
+/// `Debug` is redacted (the group key never prints) and the key
+/// is zeroized on drop and on rotation.
+#[derive(Clone)]
 pub struct GroupSession {
     /// Group id.
     pub group_id: Uuid,
@@ -126,6 +129,23 @@ pub struct GroupSession {
     pub members: Vec<String>,
     /// Current shared group key.
     pub group_key: [u8; 32],
+}
+
+impl std::fmt::Debug for GroupSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GroupSession")
+            .field("group_id", &self.group_id)
+            .field("epoch", &self.epoch)
+            .field("members", &self.members.len())
+            .field("group_key", &"[redacted]")
+            .finish()
+    }
+}
+
+impl Drop for GroupSession {
+    fn drop(&mut self) {
+        self.group_key.zeroize();
+    }
 }
 
 impl GroupSession {
@@ -156,6 +176,7 @@ impl GroupSession {
         SysRng
             .try_fill_bytes(&mut key)
             .expect("OS random source unavailable");
+        self.group_key.zeroize();
         self.group_key = key;
         self.epoch += 1;
     }
@@ -293,7 +314,8 @@ impl GroupSession {
         ratchet: &mut Ratchet,
         aad: &[u8],
     ) -> Result<[u8; 32]> {
-        let key_bytes = ratchet.decrypt(msg, aad).map_err(MessagingError::Crypto)?;
+        let key_bytes =
+            zeroize::Zeroizing::new(ratchet.decrypt(msg, aad).map_err(MessagingError::Crypto)?);
         let key: [u8; 32] = key_bytes.try_into().map_err(|_| {
             MessagingError::Invalid("distributed group key must be 32 bytes".into())
         })?;

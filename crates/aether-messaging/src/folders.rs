@@ -382,13 +382,11 @@ pub fn validate_folder_name(name: &str) -> Result<String> {
 }
 
 /// Load one conversation by id (`None` when it does not exist).
-/// The store has no `get_conversation`, so this scans the list —
-/// the conversation list is small (one entry per chat).
+/// Single-record lookup: a group record carries its whole
+/// roster, so scanning every conversation to find one decrypts
+/// every roster in the store.
 fn find_conversation(store: &Store, conversation_id: &str) -> Result<Option<ConversationRecord>> {
-    Ok(store
-        .list_conversations()?
-        .into_iter()
-        .find(|conversation| conversation.id == conversation_id))
+    Ok(store.get_conversation(conversation_id)?)
 }
 
 /// Load the folder table, migrating legacy labels on first

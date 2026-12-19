@@ -233,9 +233,8 @@ pub fn forward_message(
         )));
     };
     if store
-        .list_conversations()?
-        .iter()
-        .all(|c| c.id != target_conversation_id.to_string())
+        .get_conversation(&target_conversation_id.to_string())?
+        .is_none()
     {
         return Err(MessagingError::Invalid(format!(
             "unknown conversation {target_conversation_id}"

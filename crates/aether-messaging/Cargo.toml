@@ -7,6 +7,7 @@ license.workspace = true
 description = "Messaging for aether: message types, groups/channels, receipts, typing, offline queue, over P2P + crypto"
 
 [dependencies]
+zeroize = { workspace = true }
 aether-crypto = { path = "../aether-crypto" }
 aether-p2p = { path = "../aether-p2p" }
 aether-store = { path = "../aether-store" }

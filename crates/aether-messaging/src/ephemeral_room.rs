@@ -154,7 +154,8 @@ pub fn room_pseudonym(room_id: Uuid) -> String {
 }
 
 /// One ephemeral room invite, as encoded in the QR.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+/// `Debug` is redacted: the one-time token never prints.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EphemeralRoomInvite {
     /// Fresh random room id.
     pub room_id: Uuid,
@@ -166,6 +167,16 @@ pub struct EphemeralRoomInvite {
     pub token: String,
     /// The dialable invite inside (endpoint + fingerprint).
     pub inner_invite: String,
+}
+
+impl std::fmt::Debug for EphemeralRoomInvite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EphemeralRoomInvite")
+            .field("room_id", &self.room_id)
+            .field("expires_millis", &self.expires_millis)
+            .field("token", &"[redacted]")
+            .finish_non_exhaustive()
+    }
 }
 
 impl EphemeralRoomInvite {
