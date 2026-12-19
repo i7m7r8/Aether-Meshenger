@@ -131,6 +131,7 @@ export global S {
     out property <string> whiteboard-crop-in: bn ? "ক্রপ করুন" : "Crop in";
     out property <string> whiteboard-crop-out: bn ? "ক্রপ কমান" : "Crop out";
     out property <string> whiteboard-crop-reset: bn ? "পুরো ছবি" : "Full image";
+    out property <string> whiteboard-crop-aspect: bn ? "অনুপাতে ক্রপ করুন" : "Crop to aspect ratio";
     out property <string> whiteboard-crop-handle: bn ? "ক্রপ হ্যান্ডল টেনে ছবি কাটুন" : "Drag crop handle";
     out property <string> translate-helper: bn ? "শব্দার্থ সহায়ক" : "Dictionary helper";
     out property <string> translate-note: bn ? "এটি ডিভাইসের ভেতরের অভিধান দিয়ে শব্দে শব্দে অর্থ — পূর্ণ অনুবাদ নয়, ব্যাকরণ বা শব্দের ক্রম বদলায় না। অজানা শব্দ অনুমান করা হয় না। বার্তা এই ডিভাইস ছেড়ে কোথাও যায় না। বড় অভিধানের তথ্য: Wiktionary অবদানকারীগণ (CC BY-SA 4.0), kaikki.org হয়ে।" : "Word-by-word meanings from a dictionary on this device — not full translation; grammar and word order are not changed. Unknown words are never guessed. The message never leaves this device. Expanded dictionary data: Wiktionary contributors (CC BY-SA 4.0) via kaikki.org.";
@@ -403,6 +404,8 @@ export global S {
     out property <string> font-default: bn ? "সাধারণ" : "Default";
     out property <string> font-large: bn ? "বড়" : "Large";
     out property <string> font-extra-large: bn ? "আরো বড়" : "Extra large";
+    out property <string> font-huge: bn ? "অনেক বড়" : "Huge";
+    out property <string> font-maximum: bn ? "সর্বোচ্চ" : "Maximum";
     out property <string> reduce-motion: bn ? "অ্যানিমেশন কমান" : "Reduce motion";
     out property <string> reduce-motion-note: bn ? "স্লাইড ও ফেড অ্যানিমেশন বন্ধ থাকবে; টাইপিং ডট স্থির থাকবে।" : "Slide and fade animations turn off; typing dots stay still.";
     out property <string> save: bn ? "সংরক্ষণ" : "Save";
@@ -837,6 +840,14 @@ export global S {
     out property <string> backup-confirm-label: bn ? "পাসফ্রেজ আবার লিখুন (রপ্তানির জন্য):" : "Confirm passphrase (for export):";
     out property <string> backup-note-v2: bn ? "এনক্রিপ্ট করা লোকাল ব্যাকআপ: পরিচয়, সব চ্যাট, মিডিয়া ফাইল, গ্রুপ, চ্যানেল ও সেটিংস। কোনো সার্ভারে যায় না। Android-এ ফাইলটি Downloads-এ যায়, যেখানে storage access থাকা অন্য অ্যাপ কপি করতে পারে — পাসফ্রেজই (কমপক্ষে ১২ অক্ষর) একমাত্র সুরক্ষা, তাই লম্বা পাসফ্রেজ দিন। হারালে ব্যাকআপ আর খোলা যাবে না।" : "Encrypted local backup: identity, all chats, media files, groups, channels and settings. Nothing goes to a server; on Android the file is saved to Downloads, where other apps with storage access can copy it — the passphrase (at least 12 characters) is the only protection, so make it long. If you lose it, the backup can never be opened.";
     out property <string> verify-backup: bn ? "ব্যাকআপ যাচাই করুন" : "Verify backup";
+    out property <string> backup-reminder: bn ? "ব্যাকআপ অনুস্মারক" : "Backup reminder";
+    out property <string> backup-reminder-off: bn ? "বন্ধ" : "Off";
+    out property <string> backup-reminder-weekly: bn ? "সাপ্তাহিক" : "Weekly";
+    out property <string> backup-reminder-2weeks: bn ? "২ সপ্তাহ" : "2 weeks";
+    out property <string> backup-reminder-monthly: bn ? "মাসিক" : "Monthly";
+    out property <string> backup-reminder-quarterly: bn ? "৩ মাস" : "3 months";
+    out property <string> backup-reminder-note: bn ? "শেষ ব্যাকআপ রপ্তানির পর এই সময় পেরোলেই Aether মনে করিয়ে দেবে। কোনো ব্যাকআপ না থাকলে অনুস্মারক এখনই প্রাপ্য। অ্যাপ বন্ধ থাকলে পরের বার খোলার সময় মনে করিয়ে দেওয়া হবে — কোনো সার্ভার বা OS অ্যালার্ম নেই।" : "Aether reminds you this long after your last backup export. With no backup yet, the reminder is due now. If the app is closed, it catches up on next launch — no server and no OS alarm.";
+    out property <string> backup-reminder-snooze: bn ? "আগামীকাল মনে করিয়ে দিন" : "Remind me tomorrow";
     out property <string> restore-drill: bn ? "রিস্টোর ড্রিল চালান" : "Run restore drill";
     out property <string> restore-drill-note: bn ? "ড্রিলে ব্যাকআপ ফাইলটি আলাদা অস্থায়ী স্টোরে সত্যিই ফিরিয়ে এনে যাচাই করা হয়, তারপর অস্থায়ী কপি মুছে ফেলা হয়। আপনার আসল ডেটা ছোঁয়া হয় না — নতুন ফোনে যাওয়ার আগে ব্যাকআপ কাজ করে কিনা নিশ্চিত হতে এটি চালান।" : "The drill really restores the backup file into a separate scratch store, checks it, then deletes the scratch copy. Your real data is not touched — run it before moving to a new phone to prove the backup works.";
     out property <string> confirm-restore: bn ? "ফিরিয়ে আনুন — বর্তমান ডেটা বদলে যাবে" : "Restore — replaces current data";

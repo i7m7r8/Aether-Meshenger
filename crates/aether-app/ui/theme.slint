@@ -19,6 +19,10 @@ export global Theme {
     // in app/components; reduced-motion zeroes every animate
     // duration (motion-* tokens) and stills typing dots.
     in-out property <float> font-scale: 1.0;
+    // Text-bearing rows/bars grow with large type (never shrink
+    // below the default touch geometry at small sizes), so a
+    // 2.0x label is not clipped by a 1.0x fixed-height row.
+    out property <float> layout-scale: font-scale > 1.0 ? font-scale : 1.0;
     in-out property <bool> reduced-motion: false;
     out property <duration> motion-fast: reduced-motion ? 0ms : 150ms;
     out property <duration> motion: reduced-motion ? 0ms : 220ms;
@@ -47,15 +51,16 @@ export global Theme {
     out property <color> text:    dark ? #F2F2F2 : #1B1B1B;
     out property <color> text2:   dark ? #B3B3B3 : #5E5E5E;
     // Muted must stay AA (>=4.5) on raised as well as window:
-    // light #6B6B6B = 5.33/4.68, dark #9E9E9E = 7.84/5.21.
-    out property <color> muted:   dark ? #9E9E9E : #6B6B6B;
+    // light #666666 = 5.74/5.04/4.74 (window/raised/btn),
+    // dark #A8A8A8 = 8.83/5.87/4.78. Guard: tools/check_contrast.py.
+    out property <color> muted:   dark ? #A8A8A8 : #666666;
     // Cobalt as *text* (badges/links): plain cobalt on dark
     // cobalt-soft is 2.60 (fail); this pair is 6.13 dark /
     // 7.34 light on white. Fills keep plain cobalt.
     out property <color> cobalt-text: dark ? #93B8F7 : #1D4FB8;
-    out property <color> danger:  dark ? #FF7A72 : #D92D20;
-    out property <color> danger-bg: #E5484D;
-    out property <color> amber:   dark ? #FFB224 : #B54708;
+    out property <color> danger:  dark ? #FF8A80 : #C81E1E;
+    out property <color> danger-bg: #C81E1E; // white on it 5.74 (was 3.91)
+    out property <color> amber:   dark ? #FFB224 : #A63F06;
     out property <color> amber-bg: dark ? #3A2A08 : #FFFAEB;
     out property <color> scrim: #000000B8;
     out property <color> call-bg: #000000;
@@ -68,7 +73,7 @@ export global Theme {
     out property <length> r-pill: 999px;
     out property <length> pad: 16px;
     out property <length> gap: 8px;
-    out property <length> touch: 48px;
+    out property <length> touch: 48px * layout-scale;
     out property <length> fs-title: 20px * font-scale;
     out property <length> fs-name: 16px * font-scale;
     out property <length> fs-body: 16px * font-scale;
@@ -78,8 +83,10 @@ export global Theme {
     // Deterministic avatar palette (Rust passes index 0..7 from
     // peer-id hash; Slint cannot hash strings). Signal-style.
     // Signal's muted avatar palette (flat, no gradients).
+    // Every entry carries white initials/story text at >=4.5
+    // (darkened 2026-12-19: was 3.08-4.31 on four entries).
     out property <[color]> avatar-colors: [
-        #2C6BED, #3D9375, #8A6BC1, #C73E7C,
-        #D97B29, #4A7FA5, #7A6AA5, #B0526B,
+        #2C6BED, #2F7D61, #7C5CB5, #C73E7C,
+        #AE5A12, #3F7196, #7A6AA5, #B0526B,
     ];
 }

@@ -40,7 +40,7 @@ export component Avatar inherits Rectangle {
         x: parent.width - self.width - 1px;
         y: parent.height - self.height - 1px;
         border-radius: self.width / 2;
-        background: online ? #00A651 : Theme.muted;
+        background: online ? (Theme.dark ? #00A651 : Theme.teal-deep) : Theme.muted;
         border-width: 2px; border-color: Theme.window;
     }
     TouchArea { enabled: clickable; clicked => { root.clicked(); } }
@@ -79,7 +79,7 @@ export component NodePill inherits Rectangle {
         Rectangle {
             width: 8px; height: 8px; border-radius: 4px;
             y: (parent.height - self.height) / 2;
-            background: state == "ready" ? #00A651
+            background: state == "ready" ? (Theme.dark ? #00A651 : Theme.teal-deep)
                       : state == "searching" ? Theme.amber : Theme.muted;
         }
         Text {
@@ -148,7 +148,7 @@ export component ReactionChip inherits Rectangle {
     accessible-label: label;
     height: 24px; border-radius: 12px;
     background: Theme.surface;
-    border-width: 1px; border-color: Theme.border;
+    border-width: 1px; border-color: Theme.muted;
     HorizontalLayout {
         padding-left: 8px; padding-right: 8px;
         Text { accessible-role: none;
@@ -203,8 +203,8 @@ export component CallButton inherits VerticalLayout {
         alignment: center;
         Rectangle {
             width: size; height: size; border-radius: size / 2;
-            background: kind == "end" ? #E5484D
-                      : kind == "accept" ? #00A651
+            background: kind == "end" ? #C81E1E
+                      : kind == "accept" ? Theme.teal-deep
                       : kind == "active" ? #FFFFFF : #FFFFFF2E;
             Icon {
                 name: icon; size: size * 0.44;
@@ -252,7 +252,7 @@ export component VolumeSlider inherits Rectangle {
         Rectangle {
             width: parent.width * Math.clamp(root.value / 2, 0, 1);
             height: parent.height; border-radius: 3px;
-            background: Theme.cobalt;
+            background: #7AA7F0; // 4.81 on the #FFFFFF38 track (cobalt was 2.48)
         }
     }
     Rectangle {
@@ -260,7 +260,7 @@ export component VolumeSlider inherits Rectangle {
         x: (parent.width - self.width) * Math.clamp(root.value / 2, 0, 1);
         y: (parent.height - self.height) / 2;
         background: white;
-        border-width: 2px; border-color: Theme.cobalt;
+        border-width: 2px; border-color: #7AA7F0;
     }
     TouchArea {
         moved => {
@@ -466,8 +466,7 @@ export component BottomSheet inherits Rectangle {
                     width: 36px; height: 4px; border-radius: 2px;
                     x: (parent.width - self.width) / 2;
                     y: 10px;
-                    background: Theme.muted;
-                    opacity: 0.55;
+                    background: Theme.muted; // full strength: 0.55 opacity was 2.32 on light surface
                 }
                 TouchArea {
                     moved => {

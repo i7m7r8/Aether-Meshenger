@@ -324,9 +324,15 @@ runtime grants first (`call_permissions_granted`).
   10+. Picked files arrive as `content://` URIs and are staged into
   a temp copy in the app cache dir, which is deleted once the send
   or import has read it — so a sent attachment's stored `local_path`
-  points at a temp copy that no longer exists afterwards. A native
-  Android picker is proven only by running the APK on a device; it
-  has not been exercised here.
+  points at a temp copy that no longer exists afterwards. Album
+  multi-pick is the exception: robius has no multi-select, so
+  `MultiPickActivity.java` runs `ACTION_OPEN_DOCUMENT` with
+  `EXTRA_ALLOW_MULTIPLE` itself, stream-copies every pick into the
+  cache dir (sanitised display name kept), and Rust polls the
+  result (`pick_multiple_files_blocking` in `src/android.rs`) and
+  deletes the temp copies after staging. A native Android picker
+  is proven only by running the APK on a device; it has not been
+  exercised here.
 - **Passphrase entry.** On Android there is no terminal, so the
   stdin passphrase prompt in `lib.rs` never fires. Instead the
   Settings page has an identity passphrase field (set/change; the

@@ -243,6 +243,16 @@
             android:exported="false"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
+        <!-- Transparent activity for the album multi-select
+             picker (ACTION_OPEN_DOCUMENT + EXTRA_ALLOW_MULTIPLE).
+             It shows only the system picker, stream-copies the
+             picks into the app cache dir, then finishes; the
+             result is polled from Rust. Not exported. -->
+        <activity
+            android:name="org.aether.MultiPickActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <!-- Notification Reply / Mark-as-read actions (see
              NotificationActionReceiver.java). Not exported: only
              this app's own notification PendingIntents reach it. -->

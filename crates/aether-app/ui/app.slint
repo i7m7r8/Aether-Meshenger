@@ -694,7 +694,7 @@ export component AppWindow inherits Window {
     // UI language ("en" | "bn"), restored/persisted by Rust
     // (ExtraSettings.language); mirrors into the S global.
     in-out property <string> language: "en";
-    // Accessibility (Appearance): font scale 0.85/1/1.15/1.3
+    // Accessibility (Appearance): font scale 0.85..2.0
     // + reduced motion; Rust restores/persists both in
     // ExtraSettings, Theme mirrors them for every element.
     in-out property <float> font-scale: 1.0;
@@ -725,10 +725,10 @@ export component AppWindow inherits Window {
     property <color> col-accent: Theme.cobalt;
     property <color> col-accent-strong: Theme.cobalt-deep;
     property <color> col-accent-deep: Theme.cobalt-deep;
-    property <color> col-accent-text: theme-dark ? #7AA7F0 : Theme.cobalt;
+    property <color> col-accent-text: Theme.cobalt-text; // AA on raised/btn/soft too (plain cobalt was 3.91-4.16 light, 2.40-3.64 dark)
     property <color> col-accent-on-deep: theme-dark ? Theme.cobalt : #7AA7F0;
-    property <color> col-success: Theme.cobalt;
-    property <color> col-teal: #00A651;
+    property <color> col-success: Theme.cobalt-text;
+    property <color> col-teal: theme-dark ? #00A651 : Theme.teal-deep; // dot on soft/raised: plain teal 2.73 light
     property <color> col-amber: Theme.amber;
     property <color> col-amber-soft: Theme.amber;
     property <color> col-amber-bg: Theme.amber-bg;
@@ -1548,6 +1548,9 @@ export component AppWindow inherits Window {
     in-out property <string> backup-passphrase: "";
     in-out property <string> backup-confirm-passphrase: "";
     in-out property <string> backup-last-info: "";
+    // Backup reminder interval days: 0=off | 7 | 14 | 30 | 90.
+    in-out property <int> backup-reminder-days: 30;
+    in-out property <bool> backup-reminder-due: false;
     in-out property <string> backup-preview: "";
     in-out property <bool> backup-restore-pending: false;
     // Registration lock on the pending backup's identity:
@@ -1792,6 +1795,8 @@ export component AppWindow inherits Window {
     callback import-backup();
     callback verify-backup();
     callback restore-drill-backup();
+    callback backup-reminder-days-changed(int);
+    callback backup-reminder-snooze();
     callback confirm-restore-backup();
     callback cancel-restore-backup();
     callback restart-app();
@@ -1860,6 +1865,9 @@ export component AppWindow inherits Window {
     callback canvas-rotate(int);
     // Crop selected image: 1 tighter, -1 looser, 0 reset.
     callback canvas-crop(int);
+    // Aspect preset chip: index into the core preset
+    // list (1:1, 4:3, 3:4, 16:9, 9:16).
+    callback canvas-crop-aspect(int);
     // Freeform crop handle: handle 0..7 clockwise from
     // top-left, phase 0 down / 1 move / 2 up / 3 cancel.
     callback canvas-crop-drag(int, int, float, float, float, float);
@@ -2161,7 +2169,7 @@ export component AppWindow inherits Window {
                 Text { text: S.unlock-passphrase-hint; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; horizontal-alignment: center; }
                 Text { text: S.passphrase-label; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; horizontal-alignment: center; }
                 Rectangle {
-                    height: 52px;
+                    height: 52px * Theme.layout-scale;
                     background: col-raised;
                     border-radius: 12px;
                     unlock-field := TextInput {
@@ -2237,7 +2245,7 @@ export component AppWindow inherits Window {
                     HorizontalLayout {
                         spacing: 8px;
                         padding-left: 16px; padding-right: 8px;
-                        height: 52px;
+                        height: 52px * Theme.layout-scale;
                         cross-axis-alignment: center;
                         Rectangle {
                             width: 36px; height: 36px; background: col-accent; border-radius: 18px;
@@ -2889,7 +2897,7 @@ export component AppWindow inherits Window {
                     ListView {
                         vertical-stretch: 1;
                     for chat[chat-idx] in chats: Rectangle {
-                        height: 72px;
+                        height: 72px * Theme.layout-scale;
                         clip: true;
                         background: col-bg;
                         // Signal swipe actions behind the row:
@@ -3078,7 +3086,7 @@ export component AppWindow inherits Window {
                     if search-results.length > 0: ListView {
                         vertical-stretch: 1;
                         for result[result-idx] in search-results: Rectangle {
-                            height: 72px;
+                            height: 72px * Theme.layout-scale;
                             clip: true;
                             background: col-bg;
                             HorizontalLayout {
@@ -3220,7 +3228,7 @@ export component AppWindow inherits Window {
                     }
                     Rectangle { height: 12px; }
                     Rectangle {
-                        height: 56px;
+                        height: 56px * Theme.layout-scale;
                         background: current-page == "calls" ? col-raised : col-bg;
                         HorizontalLayout {
                             padding-left: 16px; padding-right: 16px;
@@ -3246,7 +3254,7 @@ export component AppWindow inherits Window {
                             accessible-action-default => { current-page = "calls"; root.open-calls(); } clicked => { current-page = "calls"; root.open-calls(); } }
                     }
                     Rectangle {
-                        height: 56px;
+                        height: 56px * Theme.layout-scale;
                         background: col-bg;
                         Text {
                             text: S.contacts;
@@ -3262,7 +3270,7 @@ export component AppWindow inherits Window {
                             accessible-action-default => { current-page = "contacts"; contacts-error = ""; } clicked => { current-page = "contacts"; contacts-error = ""; } }
                     }
                     Rectangle {
-                        height: 56px;
+                        height: 56px * Theme.layout-scale;
                         background: col-bg;
                         Text {
                             text: S.groups;
@@ -3278,7 +3286,7 @@ export component AppWindow inherits Window {
                             accessible-action-default => { current-page = "groups"; groups-error = ""; } clicked => { current-page = "groups"; groups-error = ""; } }
                     }
                     Rectangle {
-                        height: 56px;
+                        height: 56px * Theme.layout-scale;
                         background: col-bg;
                         Text {
                             text: S.settings-identity;
@@ -3325,7 +3333,7 @@ export component AppWindow inherits Window {
                     // buttons: the 44px icon circles fit at 360px.
                     HorizontalLayout {
                         spacing: 2px;
-                        height: 56px;
+                        height: 56px * Theme.layout-scale;
                         cross-axis-alignment: center;
                         // ← Back: phones only, returns to the chats list.
                         if is-narrow: Rectangle {
@@ -4569,11 +4577,25 @@ export component AppWindow inherits Window {
                         // Installed packs: import a pack file, or
                         // uninstall a user-installed pack. The
                         // bundled pack has no Uninstall button.
+                        // The pack list itself is a bounded,
+                        // virtualised ListView (three rows
+                        // visible, then it scrolls inside the
+                        // picker), so installing many packs
+                        // cannot push the composer or the
+                        // sticker grid off screen — the same
+                        // bound the sticker/GIF grids below
+                        // already have. Each row declares its
+                        // true index + the full pack count, so
+                        // TalkBack announces "item N of M"
+                        // against every installed pack, not
+                        // just the materialised rows; the
+                        // Uninstall button names its pack, so
+                        // consecutive buttons are told apart.
                         HorizontalLayout {
                             spacing: 6px;
                             Text { text: S.sticker-packs; font-size: 12px * Theme.font-scale; color: col-text2; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
                             Rectangle {
-                                width: 110px; height: 36px; background: col-accent; border-radius: 18px;
+                                width: 110px; height: 40px; background: col-accent; border-radius: 20px;
                                 Text { text: S.import-pack; font-size: 11px * Theme.font-scale; color: col-on-accent; horizontal-alignment: center; vertical-alignment: center; }
                                 TouchArea {
                                     accessible-role: button;
@@ -4581,18 +4603,40 @@ export component AppWindow inherits Window {
                                     accessible-action-default => { root.import-sticker-pack(); } clicked => { root.import-sticker-pack(); } }
                             }
                         }
-                        for pack in sticker-packs: Rectangle {
-                            height: 40px; background: col-surface; border-width: 1px; border-color: col-hairline; border-radius: 8px;
-                            HorizontalLayout {
-                                spacing: 6px; height: parent.height; padding-left: 8px; padding-right: 6px;
-                                Text { text: pack.name + " · " + pack.detail; font-size: 12px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; overflow: elide; }
-                                if pack.can-uninstall: Rectangle {
-                                    width: 76px; height: 30px; background: col-btn; border-radius: 15px;
-                                    Text { text: S.uninstall; font-size: 11px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; }
-                                    TouchArea {
-                                        accessible-role: button;
-                                        accessible-label: S.uninstall;
-                                        accessible-action-default => { root.uninstall-sticker-pack(pack.pack-id); } clicked => { root.uninstall-sticker-pack(pack.pack-id); } }
+                        ListView {
+                            height: Math.min(144px, sticker-packs.length * 48px);
+                            for pack[pack-idx] in sticker-packs: Rectangle {
+                                height: 48px;
+                                Rectangle {
+                                    y: 0px; width: parent.width; height: 44px;
+                                    background: col-surface; border-width: 1px; border-color: col-hairline; border-radius: 8px;
+                                    HorizontalLayout {
+                                        spacing: 6px; height: parent.height; padding-left: 8px; padding-right: 6px;
+                                        Text {
+                                            text: pack.name + " · " + pack.detail;
+                                            font-size: 12px * Theme.font-scale; color: col-text;
+                                            vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; overflow: elide;
+                                            accessible-role: text;
+                                            accessible-label: pack.name + ", " + pack.detail;
+                                            // True position in the
+                                            // full installed-pack
+                                            // list (the ListView
+                                            // materialises only
+                                            // visible rows):
+                                            // TalkBack
+                                            // collection-item info.
+                                            accessible-item-index: pack-idx;
+                                            accessible-item-count: sticker-packs.length;
+                                        }
+                                        if pack.can-uninstall: Rectangle {
+                                            width: 84px; height: 36px; background: col-btn; border-radius: 18px;
+                                            Text { text: S.uninstall; font-size: 11px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; }
+                                            TouchArea {
+                                                accessible-role: button;
+                                                accessible-label: S.uninstall + " " + pack.name;
+                                                accessible-action-default => { root.uninstall-sticker-pack(pack.pack-id); } clicked => { root.uninstall-sticker-pack(pack.pack-id); } }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -5394,7 +5438,7 @@ export component AppWindow inherits Window {
                     spacing: 8px;
                     HorizontalLayout {
                         padding-left: 16px; padding-right: 8px;
-                        height: 52px;
+                        height: 52px * Theme.layout-scale;
                         spacing: 8px;
                         cross-axis-alignment: center;
                         Text {
@@ -5581,7 +5625,7 @@ export component AppWindow inherits Window {
                         VerticalLayout {
                             width: parent.width;
                             for entry in call-history: Rectangle {
-                                height: 72px;
+                                height: 72px * Theme.layout-scale;
                                 background: col-bg;
                                 TouchArea {
                                     accessible-role: button;
@@ -6117,7 +6161,7 @@ export component AppWindow inherits Window {
                             }
                         }
                         for contact in contacts: Rectangle {
-                            height: 72px;
+                            height: 72px * Theme.layout-scale;
                             background: selected-contact == contact.peer-id ? col-raised : col-surface;
                             border-radius: 12px;
                             TouchArea {
@@ -6300,7 +6344,7 @@ export component AppWindow inherits Window {
                             }
                         }
                         for peer in lan-peers: Rectangle {
-                            height: 72px;
+                            height: 72px * Theme.layout-scale;
                             background: col-raised;
                             border-radius: 12px;
                             HorizontalLayout {
@@ -6429,7 +6473,7 @@ export component AppWindow inherits Window {
                                 for member in group-members: VerticalLayout {
                                     spacing: 0px;
                                     Rectangle {
-                                        height: 56px;
+                                        height: 56px * Theme.layout-scale;
                                         HorizontalLayout {
                                             padding-left: 12px;
                                             padding-right: 12px;
@@ -6806,7 +6850,7 @@ export component AppWindow inherits Window {
                             }
                         }
                         for group in groups: Rectangle {
-                            height: 72px;
+                            height: 72px * Theme.layout-scale;
                             background: col-raised;
                             border-radius: 12px;
                             HorizontalLayout {
@@ -7480,12 +7524,12 @@ export component AppWindow inherits Window {
                                         Text { text: S.spatial-audio-note; font-size: 11px * Theme.font-scale; color: col-on-dark-2; wrap: word-wrap; }
                                     }
                                     Rectangle {
-                                        width: 52px; height: 32px; background: spatial-audio ? col-accent : col-raised; border-radius: 16px;
+                                        width: 52px; height: 32px; background: spatial-audio ? col-accent : col-raised; border-radius: 16px; border-width: 1px; border-color: col-text2;
                                         accessible-role: switch;
                                         accessible-label: S.spatial-audio;
                                         accessible-checked: spatial-audio;
                                         accessible-action-default => { spatial-audio = !spatial-audio; root.spatial-audio-changed(spatial-audio); }
-                                        Rectangle { x: spatial-audio ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
+                                        Rectangle { x: spatial-audio ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; border-width: 1px; border-color: col-text2; }
                                         TouchArea { y: -8px; height: 48px; clicked => { spatial-audio = !spatial-audio; root.spatial-audio-changed(spatial-audio); } }
                                     }
                                 }
@@ -7830,18 +7874,19 @@ export component AppWindow inherits Window {
                             }
                         }
                         Text { text: S.font-size-label; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; }
-                        Rectangle {
-                            height: 52px; background: col-raised; border-radius: 26px;
+                        for row in [[{v: 0.85, t: S.font-small, p: "85%"}, {v: 1.0, t: S.font-default, p: "100%"}, {v: 1.15, t: S.font-large, p: "115%"}, {v: 1.3, t: S.font-extra-large, p: "130%"}],
+                                    [{v: 1.5, t: S.font-huge, p: "150%"}, {v: 1.75, t: S.font-huge, p: "175%"}, {v: 2.0, t: S.font-maximum, p: "200%"}]]: Rectangle {
+                            height: 52px * Theme.layout-scale; background: col-raised; border-radius: 26px;
                             HorizontalLayout {
                                 padding-left: 6px; padding-right: 6px; spacing: 6px;
-                                for opt in [{v: 0.85, t: S.font-small}, {v: 1.0, t: S.font-default}, {v: 1.15, t: S.font-large}, {v: 1.3, t: S.font-extra-large}]: Rectangle {
-                                    horizontal-stretch: 1; height: 40px;
+                                for opt in row: Rectangle {
+                                    horizontal-stretch: 1; height: 40px * Theme.layout-scale;
                                     background: font-scale == opt.v ? col-surface : transparent; border-radius: 20px;
-                                    Text { text: opt.t; font-size: 13px * Theme.font-scale; color: col-text; font-weight: font-scale == opt.v ? 600 : 400; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+                                    Text { text: opt.p; font-size: 13px * Theme.font-scale; color: col-text; font-weight: font-scale == opt.v ? 600 : 400; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
                                     TouchArea {
-                                        y: -6px; height: 52px;
+                                        y: -6px; height: 52px * Theme.layout-scale;
                                         accessible-role: tab;
-                                        accessible-label: opt.t;
+                                        accessible-label: opt.t + " " + opt.p;
                                         accessible-item-selected: font-scale == opt.v;
                                         accessible-action-default => { font-scale = opt.v; root.font-scale-changed(opt.v); }
                                         clicked => { font-scale = opt.v; root.font-scale-changed(opt.v); }
@@ -7851,17 +7896,17 @@ export component AppWindow inherits Window {
                         }
                         Text { text: S.font-size-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         Rectangle {
-                            height: 56px; background: col-raised; border-radius: 12px;
+                            height: 56px * Theme.layout-scale; background: col-raised; border-radius: 12px;
                             HorizontalLayout {
                                 padding-left: 12px; padding-right: 12px; spacing: 12px;
                                 Text { text: S.reduce-motion; font-size: 15px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
                                 Rectangle {
-                                    width: 52px; height: 32px; background: reduced-motion ? col-accent : col-raised; border-radius: 16px;
+                                    width: 52px; height: 32px; background: reduced-motion ? col-accent : col-raised; border-radius: 16px; border-width: 1px; border-color: col-text2;
                                     accessible-role: switch;
                                     accessible-label: S.reduce-motion;
                                     accessible-checked: reduced-motion;
                                     accessible-action-default => { reduced-motion = !reduced-motion; root.reduced-motion-changed(reduced-motion); }
-                                    Rectangle { x: reduced-motion ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
+                                    Rectangle { x: reduced-motion ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; border-width: 1px; border-color: col-text2; }
                                     TouchArea { y: -8px; height: 48px; clicked => { reduced-motion = !reduced-motion; root.reduced-motion-changed(reduced-motion); } }
                                 }
                             }
@@ -7875,7 +7920,7 @@ export component AppWindow inherits Window {
                         Rectangle { height: 1px; background: col-hairline; }
                         Text { text: S.reaction-sets-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         for eset in emoji-sets: Rectangle {
-                            height: 56px; background: col-raised; border-radius: 12px;
+                            height: 56px * Theme.layout-scale; background: col-raised; border-radius: 12px;
                             HorizontalLayout {
                                 spacing: 6px; padding-left: 12px; padding-right: 12px;
                                 VerticalLayout {
@@ -8238,34 +8283,34 @@ export component AppWindow inherits Window {
                             }
                         }
                         Rectangle {
-                            height: 56px; background: col-raised; border-radius: 12px;
+                            height: 56px * Theme.layout-scale; background: col-raised; border-radius: 12px;
                             HorizontalLayout {
                                 padding-left: 12px; padding-right: 12px; spacing: 12px;
                                 Text { text: S.turn-relay-only; font-size: 15px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
                                 Rectangle {
-                                    width: 52px; height: 32px; background: turn-relay-only ? col-accent : col-raised; border-radius: 16px;
+                                    width: 52px; height: 32px; background: turn-relay-only ? col-accent : col-raised; border-radius: 16px; border-width: 1px; border-color: col-text2;
                                     accessible-role: switch;
                                     accessible-label: S.turn-relay-only;
                                     accessible-checked: turn-relay-only;
                                     accessible-action-default => { turn-relay-only = !turn-relay-only; root.always-relay-calls-changed(turn-relay-only); }
-                                    Rectangle { x: turn-relay-only ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
+                                    Rectangle { x: turn-relay-only ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; border-width: 1px; border-color: col-text2; }
                                     TouchArea { y: -8px; height: 48px; clicked => { turn-relay-only = !turn-relay-only; root.always-relay-calls-changed(turn-relay-only); } }
                                 }
                             }
                         }
                         Text { text: S.turn-relay-only-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         Rectangle {
-                            height: 56px; background: col-raised; border-radius: 12px;
+                            height: 56px * Theme.layout-scale; background: col-raised; border-radius: 12px;
                             HorizontalLayout {
                                 padding-left: 12px; padding-right: 12px; spacing: 12px;
                                 Text { text: S.stun-google; font-size: 15px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
                                 Rectangle {
-                                    width: 52px; height: 32px; background: use-stun ? col-accent : col-raised; border-radius: 16px;
+                                    width: 52px; height: 32px; background: use-stun ? col-accent : col-raised; border-radius: 16px; border-width: 1px; border-color: col-text2;
                                     accessible-role: switch;
                                     accessible-label: S.stun-google;
                                     accessible-checked: use-stun;
                                     accessible-action-default => { use-stun = !use-stun; }
-                                    Rectangle { x: use-stun ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
+                                    Rectangle { x: use-stun ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; border-width: 1px; border-color: col-text2; }
                                     TouchArea { y: -8px; height: 48px; clicked => { use-stun = !use-stun; } }
                                 }
                             }
@@ -8293,17 +8338,17 @@ export component AppWindow inherits Window {
                             }
                         }
                         Rectangle {
-                            height: 56px; background: col-raised; border-radius: 12px;
+                            height: 56px * Theme.layout-scale; background: col-raised; border-radius: 12px;
                             HorizontalLayout {
                                 padding-left: 12px; padding-right: 12px; spacing: 12px;
                                 Text { text: S.dht-discovery; font-size: 15px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
                                 Rectangle {
-                                    width: 52px; height: 32px; background: use-dht ? col-accent : col-raised; border-radius: 16px;
+                                    width: 52px; height: 32px; background: use-dht ? col-accent : col-raised; border-radius: 16px; border-width: 1px; border-color: col-text2;
                                     accessible-role: switch;
                                     accessible-label: S.dht-discovery;
                                     accessible-checked: use-dht;
                                     accessible-action-default => { use-dht = !use-dht; }
-                                    Rectangle { x: use-dht ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
+                                    Rectangle { x: use-dht ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; border-width: 1px; border-color: col-text2; }
                                     TouchArea { y: -8px; height: 48px; clicked => { use-dht = !use-dht; } }
                                 }
                             }
@@ -8318,17 +8363,17 @@ export component AppWindow inherits Window {
                         Text { text: S.messages-privacy-heading; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-text2; }
                         Rectangle { height: 1px; background: col-hairline; }
                         Rectangle {
-                            height: 56px; background: col-raised; border-radius: 12px;
+                            height: 56px * Theme.layout-scale; background: col-raised; border-radius: 12px;
                             HorizontalLayout {
                                 padding-left: 12px; padding-right: 12px; spacing: 12px;
                                 Text { text: S.notifications; font-size: 15px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
                                 Rectangle {
-                                    width: 52px; height: 32px; background: notifications ? col-accent : col-raised; border-radius: 16px;
+                                    width: 52px; height: 32px; background: notifications ? col-accent : col-raised; border-radius: 16px; border-width: 1px; border-color: col-text2;
                                     accessible-role: switch;
                                     accessible-label: S.notifications;
                                     accessible-checked: notifications;
                                     accessible-action-default => { notifications = !notifications; }
-                                    Rectangle { x: notifications ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
+                                    Rectangle { x: notifications ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; border-width: 1px; border-color: col-text2; }
                                     TouchArea { y: -8px; height: 48px; clicked => { notifications = !notifications; } }
                                 }
                             }
@@ -8399,12 +8444,12 @@ export component AppWindow inherits Window {
                                 Text { text: S.notif-profile-sync-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                             }
                             Rectangle {
-                                width: 52px; height: 32px; background: notif-profile-sync ? col-accent : col-btn; border-radius: 16px;
+                                width: 52px; height: 32px; background: notif-profile-sync ? col-accent : col-btn; border-radius: 16px; border-width: 1px; border-color: col-text2;
                                 accessible-role: switch;
                                 accessible-label: S.notif-profile-sync;
                                 accessible-checked: notif-profile-sync;
                                 accessible-action-default => { notif-profile-sync = !notif-profile-sync; root.notif-profile-sync-changed(notif-profile-sync); }
-                                Rectangle { x: notif-profile-sync ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
+                                Rectangle { x: notif-profile-sync ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; border-width: 1px; border-color: col-text2; }
                                 TouchArea { y: -8px; height: 48px; clicked => { notif-profile-sync = !notif-profile-sync; root.notif-profile-sync-changed(notif-profile-sync); } }
                             }
                         }
@@ -8421,12 +8466,12 @@ export component AppWindow inherits Window {
                                         Text { text: profile.status + (profile.schedule-enabled ? " · " + profile.schedule-text : "") + (profile.allowed-count > 0 ? " · " + profile.allowed-count + " " + S.notif-profile-allowed-count : ""); font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                                     }
                                     Rectangle {
-                                        width: 52px; height: 32px; background: profile.manual ? col-accent : col-btn; border-radius: 16px;
+                                        width: 52px; height: 32px; background: profile.manual ? col-accent : col-btn; border-radius: 16px; border-width: 1px; border-color: col-text2;
                                         accessible-role: switch;
                                         accessible-label: profile.name + " " + S.notif-profile-turn-on;
                                         accessible-checked: profile.manual;
                                         accessible-action-default => { if (profile.manual) { root.notif-profile-deactivate(); } else { root.notif-profile-activate(profile.id, 0); } }
-                                        Rectangle { x: profile.manual ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
+                                        Rectangle { x: profile.manual ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; border-width: 1px; border-color: col-text2; }
                                         TouchArea { y: -8px; height: 48px; clicked => { if (profile.manual) { root.notif-profile-deactivate(); } else { root.notif-profile-activate(profile.id, 0); } } }
                                     }
                                 }
@@ -8498,12 +8543,12 @@ export component AppWindow inherits Window {
                                     spacing: 8px; cross-axis-alignment: center;
                                     Text { text: S.notif-profile-schedule; font-size: 14px * Theme.font-scale; font-weight: 600; color: col-text; horizontal-stretch: 1; min-width: 0px; }
                                     Rectangle {
-                                        width: 52px; height: 32px; background: profile-editor-schedule-enabled ? col-accent : col-btn; border-radius: 16px;
+                                        width: 52px; height: 32px; background: profile-editor-schedule-enabled ? col-accent : col-btn; border-radius: 16px; border-width: 1px; border-color: col-text2;
                                         accessible-role: switch;
                                         accessible-label: S.notif-profile-schedule;
                                         accessible-checked: profile-editor-schedule-enabled;
                                         accessible-action-default => { profile-editor-schedule-enabled = !profile-editor-schedule-enabled; root.notif-profile-save-schedule(profile-editor-id, profile-editor-start, profile-editor-end, profile-editor-schedule-enabled); }
-                                        Rectangle { x: profile-editor-schedule-enabled ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
+                                        Rectangle { x: profile-editor-schedule-enabled ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; border-width: 1px; border-color: col-text2; }
                                         TouchArea { y: -8px; height: 48px; clicked => { profile-editor-schedule-enabled = !profile-editor-schedule-enabled; root.notif-profile-save-schedule(profile-editor-id, profile-editor-start, profile-editor-end, profile-editor-schedule-enabled); } }
                                     }
                                 }
@@ -8554,12 +8599,12 @@ export component AppWindow inherits Window {
                                     spacing: 8px; cross-axis-alignment: center;
                                     Text { text: S.notif-profile-allow-calls; font-size: 14px * Theme.font-scale; color: col-text; horizontal-stretch: 1; min-width: 0px; wrap: word-wrap; }
                                     Rectangle {
-                                        width: 52px; height: 32px; background: profile-editor-allow-calls ? col-accent : col-btn; border-radius: 16px;
+                                        width: 52px; height: 32px; background: profile-editor-allow-calls ? col-accent : col-btn; border-radius: 16px; border-width: 1px; border-color: col-text2;
                                         accessible-role: switch;
                                         accessible-label: S.notif-profile-allow-calls;
                                         accessible-checked: profile-editor-allow-calls;
                                         accessible-action-default => { profile-editor-allow-calls = !profile-editor-allow-calls; root.notif-profile-allow-calls(profile-editor-id, profile-editor-allow-calls); }
-                                        Rectangle { x: profile-editor-allow-calls ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
+                                        Rectangle { x: profile-editor-allow-calls ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; border-width: 1px; border-color: col-text2; }
                                         TouchArea { y: -8px; height: 48px; clicked => { profile-editor-allow-calls = !profile-editor-allow-calls; root.notif-profile-allow-calls(profile-editor-id, profile-editor-allow-calls); } }
                                     }
                                 }
@@ -8585,17 +8630,17 @@ export component AppWindow inherits Window {
                             }
                         }
                         Rectangle {
-                            height: 56px; background: col-raised; border-radius: 12px;
+                            height: 56px * Theme.layout-scale; background: col-raised; border-radius: 12px;
                             HorizontalLayout {
                                 padding-left: 12px; padding-right: 12px; spacing: 12px;
                                 Text { text: S.read-receipts; font-size: 15px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
                                 Rectangle {
-                                    width: 52px; height: 32px; background: read-receipts ? col-accent : col-raised; border-radius: 16px;
+                                    width: 52px; height: 32px; background: read-receipts ? col-accent : col-raised; border-radius: 16px; border-width: 1px; border-color: col-text2;
                                     accessible-role: switch;
                                     accessible-label: S.read-receipts;
                                     accessible-checked: read-receipts;
                                     accessible-action-default => { read-receipts = !read-receipts; root.read-receipts-changed(read-receipts); }
-                                    Rectangle { x: read-receipts ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
+                                    Rectangle { x: read-receipts ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; border-width: 1px; border-color: col-text2; }
                                     TouchArea { y: -8px; height: 48px; clicked => { read-receipts = !read-receipts; root.read-receipts-changed(read-receipts); } }
                                 }
                             }
@@ -8605,34 +8650,34 @@ export component AppWindow inherits Window {
                         // turn-relay-only state as Network section,
                         // persisted immediately by Rust.
                         Rectangle {
-                            height: 56px; background: col-raised; border-radius: 12px;
+                            height: 56px * Theme.layout-scale; background: col-raised; border-radius: 12px;
                             HorizontalLayout {
                                 padding-left: 12px; padding-right: 12px; spacing: 12px;
                                 Text { text: S.turn-relay-only; font-size: 15px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
                                 Rectangle {
-                                    width: 52px; height: 32px; background: turn-relay-only ? col-accent : col-raised; border-radius: 16px;
+                                    width: 52px; height: 32px; background: turn-relay-only ? col-accent : col-raised; border-radius: 16px; border-width: 1px; border-color: col-text2;
                                     accessible-role: switch;
                                     accessible-label: S.turn-relay-only;
                                     accessible-checked: turn-relay-only;
                                     accessible-action-default => { turn-relay-only = !turn-relay-only; root.always-relay-calls-changed(turn-relay-only); }
-                                    Rectangle { x: turn-relay-only ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
+                                    Rectangle { x: turn-relay-only ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; border-width: 1px; border-color: col-text2; }
                                     TouchArea { y: -8px; height: 48px; clicked => { turn-relay-only = !turn-relay-only; root.always-relay-calls-changed(turn-relay-only); } }
                                 }
                             }
                         }
                         Text { text: S.turn-relay-only-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         Rectangle {
-                            height: 56px; background: col-raised; border-radius: 12px;
+                            height: 56px * Theme.layout-scale; background: col-raised; border-radius: 12px;
                             HorizontalLayout {
                                 padding-left: 12px; padding-right: 12px; spacing: 12px;
                                 Text { text: S.opt-in-relay; font-size: 15px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
                                 Rectangle {
-                                    width: 52px; height: 32px; background: use-relay ? col-accent : col-raised; border-radius: 16px;
+                                    width: 52px; height: 32px; background: use-relay ? col-accent : col-raised; border-radius: 16px; border-width: 1px; border-color: col-text2;
                                     accessible-role: switch;
                                     accessible-label: S.opt-in-relay;
                                     accessible-checked: use-relay;
                                     accessible-action-default => { use-relay = !use-relay; }
-                                    Rectangle { x: use-relay ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
+                                    Rectangle { x: use-relay ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; border-width: 1px; border-color: col-text2; }
                                     TouchArea { y: -8px; height: 48px; clicked => { use-relay = !use-relay; } }
                                 }
                             }
@@ -8640,34 +8685,34 @@ export component AppWindow inherits Window {
                         Text { text: S.opt-in-relay-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         Text { text: S.peer-help-heading; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-text2; }
                         Rectangle {
-                            height: 56px; background: col-raised; border-radius: 12px;
+                            height: 56px * Theme.layout-scale; background: col-raised; border-radius: 12px;
                             HorizontalLayout {
                                 padding-left: 12px; padding-right: 12px; spacing: 12px;
                                 Text { text: S.peer-relay-volunteer; font-size: 15px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
                                 Rectangle {
-                                    width: 52px; height: 32px; background: peer-relay-volunteer ? col-accent : col-raised; border-radius: 16px;
+                                    width: 52px; height: 32px; background: peer-relay-volunteer ? col-accent : col-raised; border-radius: 16px; border-width: 1px; border-color: col-text2;
                                     accessible-role: switch;
                                     accessible-label: S.peer-relay-volunteer;
                                     accessible-checked: peer-relay-volunteer;
                                     accessible-action-default => { peer-relay-volunteer = !peer-relay-volunteer; root.peer-help-changed("volunteer", peer-relay-volunteer); }
-                                    Rectangle { x: peer-relay-volunteer ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
+                                    Rectangle { x: peer-relay-volunteer ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; border-width: 1px; border-color: col-text2; }
                                     TouchArea { y: -8px; height: 48px; clicked => { peer-relay-volunteer = !peer-relay-volunteer; root.peer-help-changed("volunteer", peer-relay-volunteer); } }
                                 }
                             }
                         }
                         Text { text: S.peer-relay-volunteer-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         Rectangle {
-                            height: 56px; background: col-raised; border-radius: 12px;
+                            height: 56px * Theme.layout-scale; background: col-raised; border-radius: 12px;
                             HorizontalLayout {
                                 padding-left: 12px; padding-right: 12px; spacing: 12px;
                                 Text { text: S.use-peer-help; font-size: 15px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
                                 Rectangle {
-                                    width: 52px; height: 32px; background: use-peer-help ? col-accent : col-raised; border-radius: 16px;
+                                    width: 52px; height: 32px; background: use-peer-help ? col-accent : col-raised; border-radius: 16px; border-width: 1px; border-color: col-text2;
                                     accessible-role: switch;
                                     accessible-label: S.use-peer-help;
                                     accessible-checked: use-peer-help;
                                     accessible-action-default => { use-peer-help = !use-peer-help; root.peer-help-changed("use", use-peer-help); }
-                                    Rectangle { x: use-peer-help ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
+                                    Rectangle { x: use-peer-help ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; border-width: 1px; border-color: col-text2; }
                                     TouchArea { y: -8px; height: 48px; clicked => { use-peer-help = !use-peer-help; root.peer-help-changed("use", use-peer-help); } }
                                 }
                             }
@@ -8675,17 +8720,17 @@ export component AppWindow inherits Window {
                         Text { text: S.use-peer-help-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         if relay-forward-status != "": Text { text: relay-forward-status; accessible-role: text; accessible-live-region: polite; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         Rectangle {
-                            height: 56px; background: col-raised; border-radius: 12px;
+                            height: 56px * Theme.layout-scale; background: col-raised; border-radius: 12px;
                             HorizontalLayout {
                                 padding-left: 12px; padding-right: 12px; spacing: 12px;
                                 Text { text: S.typing-indicators; font-size: 15px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
                                 Rectangle {
-                                    width: 52px; height: 32px; background: typing-indicators ? col-accent : col-raised; border-radius: 16px;
+                                    width: 52px; height: 32px; background: typing-indicators ? col-accent : col-raised; border-radius: 16px; border-width: 1px; border-color: col-text2;
                                     accessible-role: switch;
                                     accessible-label: S.typing-indicators;
                                     accessible-checked: typing-indicators;
                                     accessible-action-default => { typing-indicators = !typing-indicators; root.typing-indicators-changed(typing-indicators); }
-                                    Rectangle { x: typing-indicators ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
+                                    Rectangle { x: typing-indicators ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; border-width: 1px; border-color: col-text2; }
                                     TouchArea { y: -8px; height: 48px; clicked => { typing-indicators = !typing-indicators; root.typing-indicators-changed(typing-indicators); } }
                                 }
                             }
@@ -8698,18 +8743,18 @@ export component AppWindow inherits Window {
                         // UI gate, passphrase encrypts at rest.
                         Text { text: S.app-lock-heading; font-size: 15px * Theme.font-scale; font-weight: 600; color: col-text; wrap: word-wrap; }
                         Rectangle {
-                            height: 56px; background: col-raised; border-radius: 12px;
+                            height: 56px * Theme.layout-scale; background: col-raised; border-radius: 12px;
                             HorizontalLayout {
                                 padding-left: 12px; padding-right: 12px; spacing: 12px;
                                 Icon { name: "lock"; size: 20px; tint: col-text2; }
                                 Text { text: S.app-lock; font-size: 15px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
                                 Rectangle {
-                                    width: 52px; height: 32px; background: app-lock-enabled ? col-accent : col-raised; border-radius: 16px;
+                                    width: 52px; height: 32px; background: app-lock-enabled ? col-accent : col-raised; border-radius: 16px; border-width: 1px; border-color: col-text2;
                                     accessible-role: switch;
                                     accessible-label: S.app-lock;
                                     accessible-checked: app-lock-enabled;
                                     accessible-action-default => { app-lock-enabled = !app-lock-enabled; root.app-lock-enabled-changed(app-lock-enabled); }
-                                    Rectangle { x: app-lock-enabled ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
+                                    Rectangle { x: app-lock-enabled ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; border-width: 1px; border-color: col-text2; }
                                     TouchArea { y: -8px; height: 48px; clicked => { app-lock-enabled = !app-lock-enabled; root.app-lock-enabled-changed(app-lock-enabled); } }
                                 }
                             }
@@ -8802,17 +8847,17 @@ export component AppWindow inherits Window {
                             }
                         }
                         Rectangle {
-                            height: 56px; background: col-raised; border-radius: 12px;
+                            height: 56px * Theme.layout-scale; background: col-raised; border-radius: 12px;
                             HorizontalLayout {
                                 padding-left: 12px; padding-right: 12px; spacing: 12px;
                                 Text { text: S.app-lock-biometric; font-size: 15px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
                                 Rectangle {
-                                    width: 52px; height: 32px; background: app-lock-biometric ? col-accent : col-raised; border-radius: 16px;
+                                    width: 52px; height: 32px; background: app-lock-biometric ? col-accent : col-raised; border-radius: 16px; border-width: 1px; border-color: col-text2;
                                     accessible-role: switch;
                                     accessible-label: S.app-lock-biometric;
                                     accessible-checked: app-lock-biometric;
                                     accessible-action-default => { app-lock-biometric = !app-lock-biometric; root.app-lock-biometric-changed(app-lock-biometric); }
-                                    Rectangle { x: app-lock-biometric ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
+                                    Rectangle { x: app-lock-biometric ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; border-width: 1px; border-color: col-text2; }
                                     TouchArea { y: -8px; height: 48px; clicked => { app-lock-biometric = !app-lock-biometric; root.app-lock-biometric-changed(app-lock-biometric); } }
                                 }
                             }
@@ -8825,18 +8870,18 @@ export component AppWindow inherits Window {
                         // Android only — no dead toggle on
                         // desktop. Persists immediately.
                         if is-android: Rectangle {
-                            height: 56px; background: col-raised; border-radius: 12px;
+                            height: 56px * Theme.layout-scale; background: col-raised; border-radius: 12px;
                             HorizontalLayout {
                                 padding-left: 12px; padding-right: 12px; spacing: 12px;
                                 Icon { name: "eye"; size: 20px; tint: col-text2; }
                                 Text { text: S.screenshot-block; font-size: 15px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
                                 Rectangle {
-                                    width: 52px; height: 32px; background: screenshot-block ? col-accent : col-raised; border-radius: 16px;
+                                    width: 52px; height: 32px; background: screenshot-block ? col-accent : col-raised; border-radius: 16px; border-width: 1px; border-color: col-text2;
                                     accessible-role: switch;
                                     accessible-label: S.screenshot-block;
                                     accessible-checked: screenshot-block;
                                     accessible-action-default => { screenshot-block = !screenshot-block; root.screenshot-block-changed(screenshot-block); }
-                                    Rectangle { x: screenshot-block ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
+                                    Rectangle { x: screenshot-block ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; border-width: 1px; border-color: col-text2; }
                                     TouchArea { y: -8px; height: 48px; clicked => { screenshot-block = !screenshot-block; root.screenshot-block-changed(screenshot-block); } }
                                 }
                             }
@@ -8848,18 +8893,18 @@ export component AppWindow inherits Window {
                         // no dead toggle on desktop. Persists
                         // immediately.
                         if is-android: Rectangle {
-                            height: 56px; background: col-raised; border-radius: 12px;
+                            height: 56px * Theme.layout-scale; background: col-raised; border-radius: 12px;
                             HorizontalLayout {
                                 padding-left: 12px; padding-right: 12px; spacing: 12px;
                                 Icon { name: "compose"; size: 20px; tint: col-text2; }
                                 Text { text: S.incognito-keyboard; font-size: 15px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
                                 Rectangle {
-                                    width: 52px; height: 32px; background: incognito-keyboard ? col-accent : col-raised; border-radius: 16px;
+                                    width: 52px; height: 32px; background: incognito-keyboard ? col-accent : col-raised; border-radius: 16px; border-width: 1px; border-color: col-text2;
                                     accessible-role: switch;
                                     accessible-label: S.incognito-keyboard;
                                     accessible-checked: incognito-keyboard;
                                     accessible-action-default => { incognito-keyboard = !incognito-keyboard; root.incognito-keyboard-changed(incognito-keyboard); }
-                                    Rectangle { x: incognito-keyboard ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
+                                    Rectangle { x: incognito-keyboard ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; border-width: 1px; border-color: col-text2; }
                                     TouchArea { y: -8px; height: 48px; clicked => { incognito-keyboard = !incognito-keyboard; root.incognito-keyboard-changed(incognito-keyboard); } }
                                 }
                             }
@@ -8868,18 +8913,18 @@ export component AppWindow inherits Window {
                         // Keep chats archived (Signal style):
                         // all platforms, persists immediately.
                         Rectangle {
-                            height: 56px; background: col-raised; border-radius: 12px;
+                            height: 56px * Theme.layout-scale; background: col-raised; border-radius: 12px;
                             HorizontalLayout {
                                 padding-left: 12px; padding-right: 12px; spacing: 12px;
                                 Icon { name: "archive"; size: 20px; tint: col-text2; }
                                 Text { text: S.keep-chats-archived; font-size: 15px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
                                 Rectangle {
-                                    width: 52px; height: 32px; background: keep-chats-archived ? col-accent : col-raised; border-radius: 16px;
+                                    width: 52px; height: 32px; background: keep-chats-archived ? col-accent : col-raised; border-radius: 16px; border-width: 1px; border-color: col-text2;
                                     accessible-role: switch;
                                     accessible-label: S.keep-chats-archived;
                                     accessible-checked: keep-chats-archived;
                                     accessible-action-default => { keep-chats-archived = !keep-chats-archived; root.keep-chats-archived-changed(keep-chats-archived); }
-                                    Rectangle { x: keep-chats-archived ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
+                                    Rectangle { x: keep-chats-archived ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; border-width: 1px; border-color: col-text2; }
                                     TouchArea { y: -8px; height: 48px; clicked => { keep-chats-archived = !keep-chats-archived; root.keep-chats-archived-changed(keep-chats-archived); } }
                                 }
                             }
@@ -8889,18 +8934,18 @@ export component AppWindow inherits Window {
                         // on send/story/system-viewer open/share/export.
                         // persists immediately.
                         Rectangle {
-                            height: 56px; background: col-raised; border-radius: 12px;
+                            height: 56px * Theme.layout-scale; background: col-raised; border-radius: 12px;
                             HorizontalLayout {
                                 padding-left: 12px; padding-right: 12px; spacing: 12px;
                                 Icon { name: "shield"; size: 20px; tint: col-text2; }
                                 Text { text: S.strip-media-metadata; font-size: 15px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
                                 Rectangle {
-                                    width: 52px; height: 32px; background: strip-media-metadata ? col-accent : col-raised; border-radius: 16px;
+                                    width: 52px; height: 32px; background: strip-media-metadata ? col-accent : col-raised; border-radius: 16px; border-width: 1px; border-color: col-text2;
                                     accessible-role: switch;
                                     accessible-label: S.strip-media-metadata;
                                     accessible-checked: strip-media-metadata;
                                     accessible-action-default => { strip-media-metadata = !strip-media-metadata; root.strip-media-metadata-changed(strip-media-metadata); }
-                                    Rectangle { x: strip-media-metadata ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
+                                    Rectangle { x: strip-media-metadata ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; border-width: 1px; border-color: col-text2; }
                                     TouchArea { y: -8px; height: 48px; clicked => { strip-media-metadata = !strip-media-metadata; root.strip-media-metadata-changed(strip-media-metadata); } }
                                 }
                             }
@@ -8910,18 +8955,18 @@ export component AppWindow inherits Window {
                         // file name on send/forward/story/system-viewer
                         // open/share/export. Default on, persists immediately.
                         Rectangle {
-                            height: 56px; background: col-raised; border-radius: 12px;
+                            height: 56px * Theme.layout-scale; background: col-raised; border-radius: 12px;
                             HorizontalLayout {
                                 padding-left: 12px; padding-right: 12px; spacing: 12px;
                                 Icon { name: "shield"; size: 20px; tint: col-text2; }
                                 Text { text: S.rename-attachments; font-size: 15px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
                                 Rectangle {
-                                    width: 52px; height: 32px; background: rename-attachments ? col-accent : col-raised; border-radius: 16px;
+                                    width: 52px; height: 32px; background: rename-attachments ? col-accent : col-raised; border-radius: 16px; border-width: 1px; border-color: col-text2;
                                     accessible-role: switch;
                                     accessible-label: S.rename-attachments;
                                     accessible-checked: rename-attachments;
                                     accessible-action-default => { rename-attachments = !rename-attachments; root.rename-attachments-changed(rename-attachments); }
-                                    Rectangle { x: rename-attachments ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
+                                    Rectangle { x: rename-attachments ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; border-width: 1px; border-color: col-text2; }
                                     TouchArea { y: -8px; height: 48px; clicked => { rename-attachments = !rename-attachments; root.rename-attachments-changed(rename-attachments); } }
                                 }
                             }
@@ -8949,7 +8994,7 @@ export component AppWindow inherits Window {
                         // decoy frames fill silence gaps so network
                         // observers see steadier timing. Off default.
                         Rectangle {
-                            height: 56px; background: col-raised; border-radius: 12px;
+                            height: 56px * Theme.layout-scale; background: col-raised; border-radius: 12px;
                             HorizontalLayout {
                                 padding-left: 12px; padding-right: 12px; spacing: 8px;
                                 Icon { name: "shield"; size: 20px; tint: col-text2; }
@@ -8971,18 +9016,18 @@ export component AppWindow inherits Window {
                         // gates identity restore on a new device.
                         Text { text: S.reg-lock-heading; font-size: 15px * Theme.font-scale; font-weight: 600; color: col-text; wrap: word-wrap; }
                         Rectangle {
-                            height: 56px; background: col-raised; border-radius: 12px;
+                            height: 56px * Theme.layout-scale; background: col-raised; border-radius: 12px;
                             HorizontalLayout {
                                 padding-left: 12px; padding-right: 12px; spacing: 12px;
                                 Icon { name: "shield"; size: 20px; tint: col-text2; }
                                 Text { text: S.reg-lock; font-size: 15px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
                                 Rectangle {
-                                    width: 52px; height: 32px; background: reg-lock-enabled ? col-accent : col-raised; border-radius: 16px;
+                                    width: 52px; height: 32px; background: reg-lock-enabled ? col-accent : col-raised; border-radius: 16px; border-width: 1px; border-color: col-text2;
                                     accessible-role: switch;
                                     accessible-label: S.reg-lock;
                                     accessible-checked: reg-lock-enabled;
                                     accessible-action-default => { reg-lock-enabled = !reg-lock-enabled; root.reg-lock-enabled-changed(reg-lock-enabled); }
-                                    Rectangle { x: reg-lock-enabled ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
+                                    Rectangle { x: reg-lock-enabled ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; border-width: 1px; border-color: col-text2; }
                                     TouchArea { y: -8px; height: 48px; clicked => { reg-lock-enabled = !reg-lock-enabled; root.reg-lock-enabled-changed(reg-lock-enabled); } }
                                 }
                             }
@@ -9029,17 +9074,17 @@ export component AppWindow inherits Window {
                             if reg-lock-confirm-pin == "": Text { x: 12px; text: S.reg-lock-confirm-pin; font-size: 13px * Theme.font-scale; color: col-muted; vertical-alignment: center; height: parent.height; }
                         }
                         Rectangle {
-                            height: 56px; background: col-raised; border-radius: 12px;
+                            height: 56px * Theme.layout-scale; background: col-raised; border-radius: 12px;
                             HorizontalLayout {
                                 padding-left: 12px; padding-right: 12px; spacing: 12px;
                                 Text { text: S.reg-lock-alphanumeric; font-size: 15px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
                                 Rectangle {
-                                    width: 52px; height: 32px; background: reg-lock-alphanumeric ? col-accent : col-raised; border-radius: 16px;
+                                    width: 52px; height: 32px; background: reg-lock-alphanumeric ? col-accent : col-raised; border-radius: 16px; border-width: 1px; border-color: col-text2;
                                     accessible-role: switch;
                                     accessible-label: S.reg-lock-alphanumeric;
                                     accessible-checked: reg-lock-alphanumeric;
                                     accessible-action-default => { reg-lock-alphanumeric = !reg-lock-alphanumeric; }
-                                    Rectangle { x: reg-lock-alphanumeric ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
+                                    Rectangle { x: reg-lock-alphanumeric ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; border-width: 1px; border-color: col-text2; }
                                     TouchArea { y: -8px; height: 48px; clicked => { reg-lock-alphanumeric = !reg-lock-alphanumeric; } }
                                 }
                             }
@@ -9054,17 +9099,17 @@ export component AppWindow inherits Window {
                                 accessible-action-default => { root.reg-lock-set-pin(reg-lock-current-pin, reg-lock-new-pin, reg-lock-confirm-pin, reg-lock-alphanumeric); } clicked => { root.reg-lock-set-pin(reg-lock-current-pin, reg-lock-new-pin, reg-lock-confirm-pin, reg-lock-alphanumeric); } }
                         }
                         Rectangle {
-                            height: 56px; background: col-raised; border-radius: 12px;
+                            height: 56px * Theme.layout-scale; background: col-raised; border-radius: 12px;
                             HorizontalLayout {
                                 padding-left: 12px; padding-right: 12px; spacing: 12px;
                                 Text { text: S.reg-lock-reminders; font-size: 15px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
                                 Rectangle {
-                                    width: 52px; height: 32px; background: reg-lock-reminders ? col-accent : col-raised; border-radius: 16px;
+                                    width: 52px; height: 32px; background: reg-lock-reminders ? col-accent : col-raised; border-radius: 16px; border-width: 1px; border-color: col-text2;
                                     accessible-role: switch;
                                     accessible-label: S.reg-lock-reminders;
                                     accessible-checked: reg-lock-reminders;
                                     accessible-action-default => { reg-lock-reminders = !reg-lock-reminders; root.reg-lock-reminders-changed(reg-lock-reminders); }
-                                    Rectangle { x: reg-lock-reminders ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
+                                    Rectangle { x: reg-lock-reminders ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; border-width: 1px; border-color: col-text2; }
                                     TouchArea { y: -8px; height: 48px; clicked => { reg-lock-reminders = !reg-lock-reminders; root.reg-lock-reminders-changed(reg-lock-reminders); } }
                                 }
                             }
@@ -9194,17 +9239,17 @@ export component AppWindow inherits Window {
                         }
                         Text { text: S.story-privacy-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         Rectangle {
-                            height: 56px; background: col-raised; border-radius: 12px;
+                            height: 56px * Theme.layout-scale; background: col-raised; border-radius: 12px;
                             HorizontalLayout {
                                 padding-left: 12px; padding-right: 12px; spacing: 12px;
                                 Text { text: S.story-view-receipts; font-size: 15px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
                                 Rectangle {
-                                    width: 52px; height: 32px; background: story-view-receipts ? col-accent : col-raised; border-radius: 16px;
+                                    width: 52px; height: 32px; background: story-view-receipts ? col-accent : col-raised; border-radius: 16px; border-width: 1px; border-color: col-text2;
                                     accessible-role: switch;
                                     accessible-label: S.story-view-receipts;
                                     accessible-checked: story-view-receipts;
                                     accessible-action-default => { story-view-receipts = !story-view-receipts; root.story-view-receipts-changed(story-view-receipts); }
-                                    Rectangle { x: story-view-receipts ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
+                                    Rectangle { x: story-view-receipts ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; border-width: 1px; border-color: col-text2; }
                                     TouchArea { y: -8px; height: 48px; clicked => { story-view-receipts = !story-view-receipts; root.story-view-receipts-changed(story-view-receipts); } }
                                 }
                             }
@@ -9534,7 +9579,7 @@ export component AppWindow inherits Window {
                         Text { text: S.storage-chats-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         Text { text: S.storage-delete-chat-media-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         for chat in storage-chats: Rectangle {
-                            height: 56px; background: col-raised; border-radius: 12px;
+                            height: 56px * Theme.layout-scale; background: col-raised; border-radius: 12px;
                             HorizontalLayout {
                                 spacing: 8px; padding-left: 12px; padding-right: 12px;
                                 VerticalLayout {
@@ -9604,7 +9649,30 @@ export component AppWindow inherits Window {
                         }
                         Text { text: S.backup-passphrase-note; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-amber; wrap: word-wrap; }
                         Text { text: S.backup-note-v2; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
-                        if backup-last-info != "": Text { text: backup-last-info; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        if backup-last-info != "": Text { text: backup-last-info; font-size: 12px * Theme.font-scale; color: backup-reminder-due ? col-amber : col-text2; font-weight: backup-reminder-due ? 600 : 400; wrap: word-wrap; }
+                        Text { text: S.backup-reminder; font-size: 15px * Theme.font-scale; color: col-text; wrap: word-wrap; }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            for opt in [{v: 0, label: S.backup-reminder-off}, {v: 7, label: S.backup-reminder-weekly}, {v: 14, label: S.backup-reminder-2weeks}, {v: 30, label: S.backup-reminder-monthly}, {v: 90, label: S.backup-reminder-quarterly}]: Rectangle {
+                                horizontal-stretch: 1; min-width: 0px; height: 36px; border-radius: 18px;
+                                background: backup-reminder-days == opt.v ? col-accent : col-bg;
+                                accessible-role: button;
+                                accessible-label: S.backup-reminder + " — " + opt.label;
+                                accessible-item-selected: backup-reminder-days == opt.v;
+                                accessible-action-default => { backup-reminder-days = opt.v; root.backup-reminder-days-changed(opt.v); }
+                                Text { text: opt.label; font-size: 12px * Theme.font-scale; color: backup-reminder-days == opt.v ? white : col-text2; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+                                TouchArea { y: -6px; height: 48px; clicked => { backup-reminder-days = opt.v; root.backup-reminder-days-changed(opt.v); } }
+                            }
+                        }
+                        Text { text: S.backup-reminder-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        if backup-reminder-due: Rectangle {
+                            height: 48px; background: col-btn; border-radius: 8px;
+                            Text { text: S.backup-reminder-snooze; font-size: 14px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; }
+                            TouchArea {
+                                accessible-role: button;
+                                accessible-label: S.backup-reminder-snooze;
+                                accessible-action-default => { root.backup-reminder-snooze(); } clicked => { root.backup-reminder-snooze(); } }
+                        }
                         HorizontalLayout {
                             spacing: 8px;
                             Rectangle {
@@ -10238,7 +10306,7 @@ export component AppWindow inherits Window {
                         spacing: 0px;
                         for file in gallery-files: VerticalLayout {
                             Rectangle {
-                                height: 60px;
+                                height: 60px * Theme.layout-scale;
                                 HorizontalLayout {
                                     spacing: 12px; padding-left: 4px; padding-right: 4px; cross-axis-alignment: center;
                                     Rectangle {
@@ -10264,7 +10332,7 @@ export component AppWindow inherits Window {
                         Text { text: S.gallery-copy-hint; font-size: 12px * Theme.font-scale; color: col-muted; height: 28px; vertical-alignment: center; }
                         for link in gallery-links: VerticalLayout {
                             Rectangle {
-                                height: 60px;
+                                height: 60px * Theme.layout-scale;
                                 HorizontalLayout {
                                     spacing: 12px; padding-left: 4px; padding-right: 4px; cross-axis-alignment: center;
                                     Rectangle {
@@ -10387,7 +10455,7 @@ export component AppWindow inherits Window {
                         }
                         if player-has-audio: Rectangle {
                             width: 40px; height: 40px; border-radius: 20px; background: #ffffff26;
-                            Icon { name: "speaker"; size: 20px; tint: player-muted ? #888888 : white; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+                            Icon { name: "speaker"; size: 20px; tint: player-muted ? #BDBDBD : white; // 4.50 on worst-case bar (was 2.38) x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
                             TouchArea {
                                 accessible-role: button;
                                 accessible-label: S.a11y-mute;
@@ -10513,7 +10581,7 @@ export component AppWindow inherits Window {
                         }
                         if player-has-audio: Rectangle {
                             width: 40px; height: 40px; border-radius: 20px; background: #ffffff26;
-                            Icon { name: "speaker"; size: 20px; tint: player-muted ? #888888 : white; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+                            Icon { name: "speaker"; size: 20px; tint: player-muted ? #BDBDBD : white; // 4.50 on worst-case bar (was 2.38) x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
                             TouchArea {
                                 accessible-role: button;
                                 accessible-label: S.a11y-mute;
@@ -11644,6 +11712,17 @@ export component AppWindow inherits Window {
                         accessible-action-default => { root.canvas-crop(crop.dir); } clicked => { root.canvas-crop(crop.dir); } }
                 }
             }
+
+            if canvas-tool == 2: HorizontalLayout {
+                spacing: 6px;
+                for preset[index] in ["1:1", "4:3", "3:4", "16:9", "9:16"]: Rectangle {
+                    horizontal-stretch: 1; height: 44px; border-radius: 22px; background: col-raised;
+                    Text { text: preset; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; horizontal-alignment: center; vertical-alignment: center; }
+                    TouchArea {
+                        accessible-role: button; accessible-label: S.whiteboard-crop-aspect + " " + preset;
+                        accessible-action-default => { root.canvas-crop-aspect(index); } clicked => { root.canvas-crop-aspect(index); } }
+                }
+            }
             if canvas-tool == 3: HorizontalLayout {
                 spacing: 6px;
                 for kind[index] in [S.whiteboard-shape-line, S.whiteboard-shape-rectangle, S.whiteboard-shape-ellipse, S.whiteboard-shape-arrow, S.whiteboard-shape-triangle]: Rectangle {
@@ -11673,7 +11752,7 @@ export component AppWindow inherits Window {
                     width: 40px; height: 40px; border-radius: 20px;
                     background: chip;
                     border-width: canvas-color-index == index ? 3px : 1px;
-                    border-color: canvas-color-index == index ? col-text : col-hairline;
+                    border-color: canvas-color-index == index ? col-text : col-muted; // chip boundary >=4.68 (hairline was ~1.2)
                     TouchArea {
                         accessible-role: button;
                         accessible-label: S.whiteboard-color + " " + (index + 1);
@@ -11709,7 +11788,7 @@ export component AppWindow inherits Window {
                 }
                 Rectangle {
                     horizontal-stretch: 1; height: 48px; border-radius: 24px;
-                    background: canvas-clear-armed ? #E53935 : col-raised;
+                    background: canvas-clear-armed ? #C81E1E : col-raised; // white label 5.74 (was 4.23)
                     Text { text: canvas-clear-armed ? S.whiteboard-clear-confirm : S.whiteboard-clear; font-size: 14px * Theme.font-scale; font-weight: 600; color: canvas-clear-armed ? white : col-text; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
                     TouchArea {
                         accessible-role: button; accessible-label: S.whiteboard-clear;
