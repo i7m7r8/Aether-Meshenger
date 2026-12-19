@@ -37,7 +37,12 @@ public class NotificationActionReceiver extends BroadcastReceiver {
     public static final String ACTION_REPLY = "org.aether.NOTIFICATION_REPLY";
     public static final String ACTION_MARK_READ = "org.aether.NOTIFICATION_MARK_READ";
     public static final String ACTION_CALL_BACK = "org.aether.NOTIFICATION_CALL_BACK";
+    public static final String ACTION_ANSWER_CALL = "org.aether.NOTIFICATION_ANSWER_CALL";
+    public static final String ACTION_DECLINE_CALL = "org.aether.NOTIFICATION_DECLINE_CALL";
     public static final String ACTION_MESSAGE = "org.aether.NOTIFICATION_MESSAGE";
+    public static final String ACTION_DISMISSED = "org.aether.NOTIFICATION_DISMISSED";
+    public static final String ACTION_SUMMARY_DISMISSED =
+            "org.aether.NOTIFICATION_SUMMARY_DISMISSED";
     public static final String KEY_REPLY_TEXT = "org.aether.REPLY_TEXT";
 
     private static native void nativeOnNotificationReply(
@@ -47,10 +52,65 @@ public class NotificationActionReceiver extends BroadcastReceiver {
             String peerId, String groupId, boolean video);
     private static native void nativeOnNotificationMessage(
             String peerId, String groupId);
+    private static native void nativeOnNotificationAnswerCall(
+            String peerId, String groupId);
+    private static native void nativeOnNotificationDeclineCall(
+            String peerId, String groupId);
 
     @Override
     public void onReceive(Context context, Intent intent) {
         if (intent == null || intent.getAction() == null) {
+            return;
+        }
+        if (ACTION_DISMISSED.equals(intent.getAction())) {
+            // Child swiped away: clean the group summary if it
+            // was the last one (unread state itself is untouched;
+            // dismissing is not marking read).
+            String dismissedId =
+                    intent.getStringExtra(PushNotifications.EXTRA_CONVERSATION_ID);
+            if (dismissedId != null) {
+                PushNotifications.cancelConversationNotification(context, dismissedId);
+            }
+            return;
+        }
+        if (ACTION_SUMMARY_DISMISSED.equals(intent.getAction())) {
+            PushNotifications.cancelAllConversationNotifications(context);
+            return;
+        }
+        if (ACTION_ANSWER_CALL.equals(intent.getAction())
+                || ACTION_DECLINE_CALL.equals(intent.getAction())) {
+            String peerId = intent.getStringExtra(PushNotifications.EXTRA_PEER_ID);
+            String groupId = intent.getStringExtra(PushNotifications.EXTRA_GROUP_ID);
+            peerId = peerId == null ? "" : peerId;
+            groupId = groupId == null ? "" : groupId;
+            boolean answer = ACTION_ANSWER_CALL.equals(intent.getAction());
+            // The ringing surface settles with the tap either
+            // way: notification + full-screen activity down
+            // now, not whenever Rust next polls. Rust still
+            // re-checks the PIN lock and that this exact call
+            // is the one ringing before it answers / declines.
+            PushNotifications.cancelIncomingCallNotification(context);
+            try {
+                if (answer) {
+                    nativeOnNotificationAnswerCall(peerId, groupId);
+                } else {
+                    nativeOnNotificationDeclineCall(peerId, groupId);
+                }
+            } catch (UnsatisfiedLinkError e) {
+                // Rust core not running: the ringing offer is
+                // gone with the process, so there is nothing
+                // to answer. Never queued — a queued answer
+                // replayed at next launch would answer a
+                // different, later call.
+                Log.w(TAG, "incoming-call action before Rust init; dropped");
+                return;
+            }
+            if (answer) {
+                // Land on the call screen. Behind a locked
+                // keyguard Android holds the main activity
+                // until unlock; the call runs either way.
+                launchApp(context, "");
+            }
             return;
         }
         if (ACTION_CALL_BACK.equals(intent.getAction())

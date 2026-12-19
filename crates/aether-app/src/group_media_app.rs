@@ -1,56 +1,15 @@
-//! Group media live fan-out support + DHT mailbox wiring.
+//! Group media live fan-out support (online-only).
 //!
 //! Live path (in `send_media_source_to`): header + chunks are
-//! ratchet-sealed per member, exactly like 1:1 media, with the
-//! group conversation id in the sealed header. A member who
-//! cannot be reached live (no address, no session, dial
-//! failure) gets a [`GroupMediaDeposit`] instead of a silent
-//! drop: this module publishes the real media bytes as
-//! encrypted BEP 44 chunks on the public mainline DHT
-//! (core: `aether_messaging::group_media_mailbox`), keeps them
-//! re-seeded until the member acks or the deposit expires, and
-//! fetches deposits addressed to us when we come online.
-//! No server and no peer custody; DHT retention is
-//! best-effort and the sender marks expired copies honestly.
+//! ratchet-sealed per member device, exactly like 1:1 media,
+//! with the group conversation id in the sealed header. A
+//! member who cannot be reached live gets nothing deposited
+//! anywhere — no DHT mailbox, no peer custody; the copy
+//! retries inside the short online window, then fails.
 
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
-
-use aether_messaging::group_media_mailbox::{
-    CHUNK_PLAIN_BYTES, DEFAULT_TTL_MILLIS, GroupMediaDeposit, GroupMediaManifest, PairKeys,
-    SLOT_COUNT, free_slot,
-};
-use aether_p2p::rendezvous::RecordLookup;
-use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::{
-    AppState, FileHeader, conversation_record, ensure_download_placeholder, finalize_partial_inner,
-    is_blocked, is_group_conversation, now_millis, rendezvous_app, send_chunks_reader_async,
-    set_message_status,
-};
-
-const APP_STATE_DEPOSITS: &str = "group_media_deposits";
-const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
-const TICK_INTERVAL_MILLIS: u64 = 30_000;
-static LAST_TICK_MILLIS: AtomicU64 = AtomicU64::new(0);
-
-fn load_deposits(state: &AppState) -> Vec<GroupMediaDeposit> {
-    state
-        .store
-        .get_app_state::<Vec<GroupMediaDeposit>>(APP_STATE_DEPOSITS)
-        .ok()
-        .flatten()
-        .unwrap_or_default()
-}
-
-fn save_deposits(state: &AppState, deposits: &[GroupMediaDeposit]) {
-    if let Err(e) = state.store.put_app_state(APP_STATE_DEPOSITS, &deposits) {
-        warn!("group media deposits persist failed: {e}");
-    }
-}
+use crate::{AppState, conversation_record, is_blocked, linked_devices_app};
 
 /// Every member a group-media copy must reach: all other
 /// members, no size limit, blocked excluded, duplicates
@@ -72,617 +31,64 @@ pub(crate) fn recipients(state: &AppState, conversation_id: Uuid) -> Vec<String>
     out
 }
 
-/// Queue DHT-mailbox copies for members the live fan-out could
-/// not reach. Idempotent per (transfer, member): a retry of
-/// the send path never duplicates a deposit.
-pub(crate) fn enqueue_deposits(
+/// Every *device* a group-media copy must reach: each other
+/// member expanded to the devices in its signed list
+/// (primary + linked, like the reaction/envelope fan-out),
+/// plus a self-sync copy to each of our own other devices so
+/// the media shows there too. No size limit; this device and
+/// blocked identities/devices are excluded; duplicates
+/// collapse; member order is preserved.
+///
+/// View-once media stays primary-only per member and gets no
+/// own-device copy: fanning the bytes out to every linked
+/// device would give one identity a fresh view per device,
+/// which is exactly what view-once promises not to do. A
+/// member whose primary is offline therefore does not get a
+/// view-once copy on a linked device (same as 1:1 today).
+pub(crate) fn device_recipients(
     state: &AppState,
-    group_id: Uuid,
-    transfer_id: Uuid,
-    members: &[String],
-) {
-    if members.is_empty() {
-        return;
+    conversation_id: Uuid,
+    view_once: bool,
+) -> Vec<String> {
+    let members = recipients(state, conversation_id);
+    if view_once {
+        return members;
     }
-    let now = now_millis();
-    let mut deposits = load_deposits(state);
-    for member in members {
-        if deposits
-            .iter()
-            .any(|d| d.transfer_id == transfer_id && &d.member_id == member)
-        {
-            continue;
-        }
-        deposits.push(GroupMediaDeposit {
-            group_id: group_id.to_string(),
-            transfer_id,
-            member_id: member.clone(),
-            slot: None,
-            last_seq: 0,
-            last_published_millis: 0,
-            expires_millis: now.saturating_add(DEFAULT_TTL_MILLIS),
-            attempts: 0,
-            next_retry_millis: 0,
-            created_millis: now,
-        });
-    }
-    save_deposits(state, &deposits);
-}
-
-/// Whether any deposit for this transfer is still outstanding
-/// (the message must stay `queued`, not flip to `sent`).
-pub(crate) fn has_deposits(state: &AppState, transfer_id: Uuid) -> bool {
-    load_deposits(state)
+    let member_devices: Vec<Vec<String>> = members
         .iter()
-        .any(|d| d.transfer_id == transfer_id)
+        .map(|member| linked_devices_app::peer_device_ids(state, member))
+        .collect();
+    let own_devices = linked_devices_app::own_other_device_ids(state);
+    expand_device_recipients(&member_devices, &own_devices, &state.local_peer_id, |id| {
+        is_blocked(state, id)
+    })
 }
 
-fn pair_keys(state: &AppState, from: &str, to: &str) -> Option<PairKeys> {
-    let other = if from == state.local_peer_id {
-        to
-    } else {
-        from
-    };
-    let secret = state.session.session_handshake_hash(other).ok()?;
-    Some(PairKeys::derive(&secret, from, to))
-}
-
-/// Node-loop tick (throttled): keeper publish/re-seed/ack for
-/// our deposits, then fetch deposits addressed to us.
-/// Returns true when a message row changed.
-pub(crate) async fn tick(state: &Arc<AppState>) -> bool {
-    let now = now_millis();
-    let last = LAST_TICK_MILLIS.load(Ordering::Relaxed);
-    if now.saturating_sub(last) < TICK_INTERVAL_MILLIS {
-        return false;
-    }
-    LAST_TICK_MILLIS.store(now, Ordering::Relaxed);
-    if !state.dht_enabled() {
-        return false;
-    }
-    let Some(dht) = rendezvous_app::dht_client(state) else {
-        return false;
-    };
-    let mut changed = keeper_tick(state, &dht, now).await;
-    changed |= fetch_tick(state, &dht, now).await;
-    changed
-}
-
-async fn keeper_tick(
-    state: &Arc<AppState>,
-    dht: &aether_p2p::rendezvous::RendezvousDht,
-    now: u64,
-) -> bool {
-    let mut deposits = load_deposits(state);
-    if deposits.is_empty() {
-        return false;
-    }
-    let mut changed = false;
-    let mut i = 0;
-    while i < deposits.len() {
-        let deposit = deposits[i].clone();
-        // Expiry: stop honestly. If this was the last copy and
-        // the row never reached `sent`, it fails — never a
-        // fake delivered.
-        if now >= deposit.expires_millis {
-            deposits.remove(i);
-            changed = true;
-            if !deposits
-                .iter()
-                .any(|d| d.transfer_id == deposit.transfer_id)
-                && let Ok(Some(record)) = state.store.get_message(&deposit.transfer_id.to_string())
-                && record.status == "queued"
-            {
-                set_message_status(state, &record, "failed");
-            }
-            continue;
-        }
-        if is_blocked(state, &deposit.member_id) {
-            deposits.remove(i);
-            changed = true;
-            continue;
-        }
-        // Live first, every tick: the member may be back.
-        if try_live_delivery(state, &deposit).await {
-            deposits.remove(i);
-            changed = true;
-            finish_transfer_if_done(state, &deposits, deposit.transfer_id);
-            continue;
-        }
-        // Ack poll for published deposits.
-        if let Some(slot) = deposit.slot
-            && let Some(keys) = pair_keys(state, &state.local_peer_id, &deposit.member_id)
-            && let RecordLookup::Found(record) = dht
-                .lookup_record(
-                    keys.public_key(),
-                    Some(&keys.ack_salt(slot)),
-                    LOOKUP_TIMEOUT,
-                )
-                .await
-            && keys.open_ack(slot, &record.value) == Some(deposit.transfer_id)
+/// Pure expansion behind [`device_recipients`]: flatten each
+/// member's device list, append own devices, drop this
+/// device and blocked ids, collapse duplicates, keep order.
+pub(crate) fn expand_device_recipients(
+    member_devices: &[Vec<String>],
+    own_devices: &[String],
+    local_peer_id: &str,
+    blocked: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let push = |out: &mut Vec<String>, device_id: &str| {
+        if device_id != local_peer_id
+            && !blocked(device_id)
+            && !out.iter().any(|id| id == device_id)
         {
-            // Retire: tombstone the manifest so the slot is
-            // clean, then drop the deposit.
-            if let Some(tombstone) = keys.seal_tombstone(slot) {
-                let _ = dht
-                    .publish_record(
-                        keys.signing_seed(),
-                        Some(&keys.manifest_salt(slot)),
-                        &tombstone,
-                        deposit.next_seq(now),
-                    )
-                    .await;
-            }
-            info!(
-                "group media {} acked by {}; deposit retired",
-                deposit.transfer_id, deposit.member_id
-            );
-            deposits.remove(i);
-            changed = true;
-            finish_transfer_if_done(state, &deposits, deposit.transfer_id);
-            continue;
+            out.push(device_id.to_string());
         }
-        if deposit.publish_due(now) {
-            match publish_deposit(state, dht, &mut deposits, i, now).await {
-                PublishOutcome::Published | PublishOutcome::Deferred => {}
-                PublishOutcome::Failed => {
-                    let d = &mut deposits[i];
-                    d.attempts = d.attempts.saturating_add(1);
-                    let backoff = 30_000u64
-                        .saturating_mul(1u64 << d.attempts.min(5))
-                        .min(15 * 60 * 1000);
-                    d.next_retry_millis = now.saturating_add(backoff);
-                }
-            }
-            changed = true;
-        }
-        i += 1;
-    }
-    save_deposits(state, &deposits);
-    changed
-}
-
-fn finish_transfer_if_done(state: &AppState, deposits: &[GroupMediaDeposit], transfer_id: Uuid) {
-    if deposits.iter().any(|d| d.transfer_id == transfer_id) {
-        return;
-    }
-    if let Ok(Some(record)) = state.store.get_message(&transfer_id.to_string())
-        && record.status == "queued"
-    {
-        set_message_status(state, &record, "sent");
-    }
-}
-
-/// Try the live ratchet chunk path for one deposit copy.
-/// True only when every frame was accepted.
-async fn try_live_delivery(state: &Arc<AppState>, deposit: &GroupMediaDeposit) -> bool {
-    let Some(addr) = state.peer_addr(&deposit.member_id) else {
-        return false;
     };
-    if !state.session.has_session(&deposit.member_id) {
-        return false;
-    }
-    let Ok(group_id) = Uuid::parse_str(&deposit.group_id) else {
-        return false;
-    };
-    let Some((record, media, path)) = deposit_media(state, deposit) else {
-        return false;
-    };
-    if state.bulk_deferred(media.size_bytes) {
-        return false;
-    }
-    let Ok(file) = std::fs::File::open(&path) else {
-        return false;
-    };
-    send_chunks_reader_async(
-        state,
-        &addr,
-        &deposit.member_id,
-        group_id,
-        file,
-        media.size_bytes,
-        media.file_name.as_deref().unwrap_or("file"),
-        &record.kind,
-        &media.blake3_hex,
-        deposit.transfer_id,
-        crate::view_once_app::suppress_thumbnail(state, &deposit.transfer_id.to_string()),
-        record.expires_at_millis,
-    )
-    .await
-}
-
-/// Stored message + media + verified local path for a deposit.
-/// `None` when bytes are missing/changed — never deposit or
-/// send a pointer the member cannot open.
-fn deposit_media(
-    state: &AppState,
-    deposit: &GroupMediaDeposit,
-) -> Option<(
-    aether_store::MessageRecord,
-    aether_store::MediaRecord,
-    String,
-)> {
-    let record = state
-        .store
-        .get_message(&deposit.transfer_id.to_string())
-        .ok()
-        .flatten()?;
-    let media = record
-        .media_id
-        .as_ref()
-        .and_then(|id| state.store.get_media(id).ok().flatten())?;
-    let path = media.local_path.clone()?;
-    let mut file = std::fs::File::open(&path).ok()?;
-    if file.metadata().map(|m| m.len()).ok() != Some(media.size_bytes) {
-        return None;
-    }
-    let hash = aether_crypto::blake3_hex_reader(&mut file).ok()?;
-    (hash == media.blake3_hex).then_some((record, media, path))
-}
-
-enum PublishOutcome {
-    Published,
-    Deferred,
-    Failed,
-}
-
-/// Publish (or re-seed) one deposit: chunks first, manifest
-/// last as the commit point. Every record must be stored by
-/// at least one DHT node or the publish counts as failed.
-async fn publish_deposit(
-    state: &Arc<AppState>,
-    dht: &aether_p2p::rendezvous::RendezvousDht,
-    deposits: &mut [GroupMediaDeposit],
-    index: usize,
-    now: u64,
-) -> PublishOutcome {
-    let deposit = deposits[index].clone();
-    let Some(keys) = pair_keys(state, &state.local_peer_id, &deposit.member_id) else {
-        return PublishOutcome::Failed;
-    };
-    let Some((record, media, path)) = deposit_media(state, &deposit) else {
-        warn!(
-            "group media deposit {} has no verified local bytes; not publishing",
-            deposit.transfer_id
-        );
-        return PublishOutcome::Failed;
-    };
-    if state.bulk_deferred(media.size_bytes) {
-        return PublishOutcome::Deferred;
-    }
-    let slot = match deposit.slot {
-        Some(slot) => slot,
-        None => match free_slot(deposits, &deposit.member_id) {
-            Some(slot) => slot,
-            None => return PublishOutcome::Deferred,
-        },
-    };
-    let manifest = GroupMediaManifest {
-        kind: "aether-group-media-manifest-v1".to_string(),
-        transfer_id: deposit.transfer_id,
-        group_id: deposit.group_id.clone(),
-        sender_id: state.local_peer_id.clone(),
-        file_name: media
-            .file_name
-            .clone()
-            .unwrap_or_else(|| "file".to_string()),
-        media_kind: record.kind.clone(),
-        size_bytes: media.size_bytes,
-        blake3_hex: media.blake3_hex.clone(),
-        chunk_count: GroupMediaManifest::chunk_count_for(media.size_bytes),
-        view_once: crate::view_once_app::suppress_thumbnail(
-            state,
-            &deposit.transfer_id.to_string(),
-        ),
-        expires_at_millis: record.expires_at_millis,
-        sent_millis: record.sent_millis,
-        deposit_expires_millis: deposit.expires_millis,
-    };
-    let Some(sealed_manifest) = keys.seal_manifest(slot, &manifest) else {
-        warn!(
-            "group media deposit {} manifest too large for BEP 44",
-            deposit.transfer_id
-        );
-        return PublishOutcome::Failed;
-    };
-    let seq = deposit.next_seq(now);
-    // Stream chunks from disk; one record in flight at a time
-    // keeps RAM bounded at any file size.
-    let Ok(mut file) = std::fs::File::open(&path) else {
-        return PublishOutcome::Failed;
-    };
-    let mut buf = vec![0u8; CHUNK_PLAIN_BYTES];
-    for chunk_index in 0..manifest.chunk_count {
-        let mut filled = 0usize;
-        while filled < CHUNK_PLAIN_BYTES {
-            match file.read(&mut buf[filled..]) {
-                Ok(0) => break,
-                Ok(n) => filled += n,
-                Err(_) => return PublishOutcome::Failed,
-            }
-        }
-        if manifest.size_bytes > 0 && filled == 0 {
-            return PublishOutcome::Failed;
-        }
-        let Some(sealed) = keys.seal_chunk(slot, chunk_index, &buf[..filled]) else {
-            return PublishOutcome::Failed;
-        };
-        match dht
-            .publish_record(
-                keys.signing_seed(),
-                Some(&keys.chunk_salt(slot, chunk_index)),
-                &sealed,
-                seq,
-            )
-            .await
-        {
-            Ok(receipt) if receipt.stored_at >= 1 => {}
-            _ => return PublishOutcome::Failed,
+    for devices in member_devices {
+        for device_id in devices {
+            push(&mut out, device_id);
         }
     }
-    match dht
-        .publish_record(
-            keys.signing_seed(),
-            Some(&keys.manifest_salt(slot)),
-            &sealed_manifest,
-            seq,
-        )
-        .await
-    {
-        Ok(receipt) if receipt.stored_at >= 1 => {
-            let d = &mut deposits[index];
-            d.slot = Some(slot);
-            d.last_seq = seq;
-            d.last_published_millis = now;
-            d.attempts = 0;
-            d.next_retry_millis = 0;
-            info!(
-                "group media {} deposited for {} (slot {slot}, {} chunks)",
-                deposit.transfer_id, deposit.member_id, manifest.chunk_count
-            );
-            PublishOutcome::Published
-        }
-        _ => PublishOutcome::Failed,
+    for device_id in own_devices {
+        push(&mut out, device_id);
     }
-}
-
-/// Fetch deposits addressed to us from every session peer.
-/// Manifest slots are probed concurrently per peer; a found
-/// manifest is validated (sender, group membership, shape)
-/// before any chunk is fetched.
-async fn fetch_tick(
-    state: &Arc<AppState>,
-    dht: &aether_p2p::rendezvous::RendezvousDht,
-    now: u64,
-) -> bool {
-    let mut peers: Vec<String> = Vec::new();
-    if let Ok(contacts) = state.store.list_contacts() {
-        for contact in contacts {
-            peers.push(contact.peer_id);
-        }
-    }
-    if let Ok(conversations) = state.store.list_conversations() {
-        for conversation in conversations {
-            peers.extend(conversation.members);
-        }
-    }
-    peers.sort();
-    peers.dedup();
-    let mut changed = false;
-    for peer in peers {
-        if peer == state.local_peer_id || is_blocked(state, &peer) {
-            continue;
-        }
-        let Some(keys) = pair_keys(state, &peer, &state.local_peer_id) else {
-            continue;
-        };
-        // Probe all slots concurrently: sequential 5 s lookups
-        // would take minutes per peer.
-        let mut probes = tokio::task::JoinSet::new();
-        for slot in 0..SLOT_COUNT {
-            let dht = dht.clone();
-            let keys = keys.clone();
-            probes.spawn(async move {
-                let found = dht
-                    .lookup_record(
-                        keys.public_key(),
-                        Some(&keys.manifest_salt(slot)),
-                        LOOKUP_TIMEOUT,
-                    )
-                    .await;
-                (slot, found)
-            });
-        }
-        while let Some(joined) = probes.join_next().await {
-            let Ok((slot, RecordLookup::Found(record))) = joined else {
-                continue;
-            };
-            let Some(manifest) = keys.open_manifest(slot, &record.value) else {
-                continue;
-            };
-            if manifest.sender_id != peer || !manifest.is_well_formed(now) {
-                continue;
-            }
-            changed |= fetch_deposit(state, dht, &keys, &peer, slot, &manifest, now).await;
-        }
-    }
-    changed
-}
-
-/// Fetch + ingest one deposit, then ack. Already-delivered
-/// transfers ack without re-downloading (live copy won).
-async fn fetch_deposit(
-    state: &Arc<AppState>,
-    dht: &aether_p2p::rendezvous::RendezvousDht,
-    keys: &PairKeys,
-    peer: &str,
-    slot: u32,
-    manifest: &GroupMediaManifest,
-    now: u64,
-) -> bool {
-    let Ok(group_id) = Uuid::parse_str(&manifest.group_id) else {
-        return false;
-    };
-    // Only accept group media for a group we are in, from a
-    // current member — a deposit must not inject rows into a
-    // conversation the sender does not belong to.
-    if !is_group_conversation(state, group_id)
-        || !recipients(state, group_id).contains(&peer.to_string())
-    {
-        warn!(
-            "group media deposit {} refused: sender not a member of {}",
-            manifest.transfer_id, manifest.group_id
-        );
-        return false;
-    }
-    let existing = state
-        .store
-        .get_message(&manifest.transfer_id.to_string())
-        .ok()
-        .flatten();
-    if existing.as_ref().is_some_and(|r| r.media_id.is_some()) {
-        publish_ack(state, dht, keys, slot, manifest.transfer_id, now).await;
-        return false;
-    }
-    // Spool chunks to disk at their offsets; RAM stays bounded
-    // however large the file.
-    let spool_dir = state.data_dir.join("incoming");
-    if std::fs::create_dir_all(&spool_dir).is_err() {
-        return false;
-    }
-    let spool = spool_dir.join(format!("{}-dht.partial", manifest.transfer_id));
-    let fetched = fetch_chunks(dht, keys, slot, manifest, &spool).await;
-    if !fetched {
-        let _ = std::fs::remove_file(&spool);
-        return false;
-    }
-    let Ok(peer_id) = peer.parse::<iroh::EndpointId>() else {
-        let _ = std::fs::remove_file(&spool);
-        return false;
-    };
-    let header = FileHeader {
-        kind: "file-header".to_string(),
-        transfer_id: manifest.transfer_id,
-        file_name: manifest.file_name.clone(),
-        media_kind: manifest.media_kind.clone(),
-        conversation_id: manifest.group_id.clone(),
-        size_bytes: manifest.size_bytes,
-        total_chunks: u32::try_from(
-            manifest
-                .size_bytes
-                .div_ceil(crate::FILE_CHUNK_BYTES as u64)
-                .max(1),
-        )
-        .unwrap_or(u32::MAX),
-        blake3_hex: manifest.blake3_hex.clone(),
-        view_once: manifest.view_once,
-        expires_at_millis: manifest.expires_at_millis,
-        reply_to: None,
-        forwarded_from: None,
-        sent_millis: manifest.sent_millis,
-    };
-    ensure_download_placeholder(state, &peer_id, &header);
-    // Same finalize as live: hash verify, safe name,
-    // create-new download, media + message records.
-    let ok = finalize_partial_inner(state, &peer_id, &spool, manifest.size_bytes, &header, 0);
-    let _ = std::fs::remove_file(&spool);
-    if ok {
-        info!(
-            "group media {} fetched from DHT mailbox ({} bytes)",
-            manifest.transfer_id, manifest.size_bytes
-        );
-        publish_ack(state, dht, keys, slot, manifest.transfer_id, now).await;
-    }
-    ok
-}
-
-async fn fetch_chunks(
-    dht: &aether_p2p::rendezvous::RendezvousDht,
-    keys: &PairKeys,
-    slot: u32,
-    manifest: &GroupMediaManifest,
-    spool: &std::path::Path,
-) -> bool {
-    let Ok(mut file) = std::fs::File::create(spool) else {
-        return false;
-    };
-    // Bounded concurrency window; results written in order.
-    const WINDOW: u64 = 32;
-    let mut index = 0u64;
-    while index < manifest.chunk_count {
-        let batch_end = (index + WINDOW).min(manifest.chunk_count);
-        let mut probes = tokio::task::JoinSet::new();
-        for chunk_index in index..batch_end {
-            let dht = dht.clone();
-            let keys = keys.clone();
-            probes.spawn(async move {
-                let found = dht
-                    .lookup_record(
-                        keys.public_key(),
-                        Some(&keys.chunk_salt(slot, chunk_index)),
-                        LOOKUP_TIMEOUT,
-                    )
-                    .await;
-                (chunk_index, found)
-            });
-        }
-        let mut batch: Vec<(u64, Vec<u8>)> = Vec::new();
-        while let Some(joined) = probes.join_next().await {
-            let Ok((chunk_index, RecordLookup::Found(record))) = joined else {
-                return false;
-            };
-            let Some(plain) = keys.open_chunk(slot, chunk_index, &record.value) else {
-                return false;
-            };
-            // Exact length except the final chunk.
-            let expected = if chunk_index + 1 == manifest.chunk_count {
-                let rem = manifest.size_bytes % CHUNK_PLAIN_BYTES as u64;
-                if rem == 0 && manifest.size_bytes > 0 {
-                    CHUNK_PLAIN_BYTES as u64
-                } else {
-                    rem
-                }
-            } else {
-                CHUNK_PLAIN_BYTES as u64
-            };
-            if plain.len() as u64 != expected {
-                return false;
-            }
-            batch.push((chunk_index, plain));
-        }
-        batch.sort_by_key(|(chunk_index, _)| *chunk_index);
-        for (chunk_index, plain) in batch {
-            if file
-                .seek(SeekFrom::Start(chunk_index * CHUNK_PLAIN_BYTES as u64))
-                .is_err()
-                || file.write_all(&plain).is_err()
-            {
-                return false;
-            }
-        }
-        index = batch_end;
-    }
-    file.flush().is_ok()
-}
-
-async fn publish_ack(
-    state: &AppState,
-    dht: &aether_p2p::rendezvous::RendezvousDht,
-    keys: &PairKeys,
-    slot: u32,
-    transfer_id: Uuid,
-    now: u64,
-) {
-    let _ = state;
-    if let Some(sealed) = keys.seal_ack(slot, transfer_id) {
-        let seq = i64::try_from(now).unwrap_or(i64::MAX - 1);
-        let _ = dht
-            .publish_record(
-                keys.signing_seed(),
-                Some(&keys.ack_salt(slot)),
-                &sealed,
-                seq,
-            )
-            .await;
-    }
+    out
 }

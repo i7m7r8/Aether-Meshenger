@@ -14,6 +14,10 @@ import android.media.MediaPlayer;
 import android.media.RingtoneManager;
 import android.net.Uri;
 import android.os.Build;
+import android.os.VibrationEffect;
+import android.provider.Settings;
+import android.os.Vibrator;
+import android.os.VibratorManager;
 import android.service.notification.StatusBarNotification;
 import android.util.Base64;
 import android.util.Log;
@@ -55,14 +59,33 @@ import java.util.List;
 public class PushNotifications {
     private static final String TAG = "aether-push";
 
-    /** Notification channel id for incoming-message notifications. */
+    /** Legacy message channel (IMPORTANCE_DEFAULT: no heads-up). */
     public static final String MESSAGE_CHANNEL_ID = "aether-messages";
+    /** Heads-up message channel; see {@link #messageChannelId}. */
+    public static final String MESSAGE_CHANNEL_ID_V2 = "aether-messages-v2";
+    /** Contact-request channel (separate from messages). */
+    public static final String CONTACT_CHANNEL_ID = "aether-contact-requests";
+    /** SOS channel: high importance, its own user control. */
+    public static final String SOS_CHANNEL_ID = "aether-sos";
+    /** Geofence arrival/departure channel. */
+    public static final String GEOFENCE_CHANNEL_ID = "aether-location-alerts";
+
+    // Notification kinds, mirroring aether-push NotificationKind.
+    public static final int KIND_MESSAGE = 0;
+    public static final int KIND_CONTACT_REQUEST = 1;
+    public static final int KIND_SOS = 2;
+    public static final int KIND_GEOFENCE = 3;
 
     /** Group key every conversation notification belongs to. */
     public static final String MESSAGE_GROUP_KEY = "aether-messages-group";
 
-    /** Notification channel id for missed-call notifications. */
+    /** Ringing incoming-call channel (CallStyle / full-screen). */
+    public static final String INCOMING_CALL_CHANNEL_ID = "aether-incoming-calls";
+
+    /** Legacy missed-call channel (IMPORTANCE_DEFAULT). */
     public static final String CALL_CHANNEL_ID = "aether-calls";
+    /** Heads-up missed-call channel; see {@link #callChannelId}. */
+    public static final String CALL_CHANNEL_ID_V2 = "aether-calls-v2";
 
     /** Intent extra carrying the conversation id to open. */
     public static final String EXTRA_CONVERSATION_ID = "org.aether.CONVERSATION_ID";
@@ -76,20 +99,61 @@ public class PushNotifications {
     /** Tag prefix for missed-call notifications. */
     public static final String MISSED_TAG_PREFIX = "missed:";
 
+    /** Intent extras for the incoming-call surface. */
+    public static final String EXTRA_CALL_TITLE = "org.aether.CALL_TITLE";
+    public static final String EXTRA_CALL_BODY = "org.aether.CALL_BODY";
+    public static final String EXTRA_CALL_ALLOW_ACTIONS =
+            "org.aether.CALL_ALLOW_ACTIONS";
+    public static final String EXTRA_CALL_ANSWER_LABEL =
+            "org.aether.CALL_ANSWER_LABEL";
+    public static final String EXTRA_CALL_DECLINE_LABEL =
+            "org.aether.CALL_DECLINE_LABEL";
+
+    /** Tag / id of the one ringing incoming-call notification. */
+    public static final String INCOMING_CALL_TAG = "incoming-call";
+    private static final int INCOMING_CALL_NOTIFICATION_ID = 5;
+
     private static final int SUMMARY_NOTIFICATION_ID = 3;
     private static final String PENDING_ACTIONS_FILE = "pending-notification-actions.tsv";
 
+    private static final Object PENDING_LOCK = new Object();
+    /** Queued shade actions older than this are dropped, not
+     * replayed: a reply typed days ago must not send itself
+     * on a later launch without the user's review. */
+    private static final long PENDING_ACTION_MAX_AGE_MILLIS = 24L * 60L * 60L * 1000L;
+
     private static MediaPlayer ringtonePlayer;
+    private static Vibrator ringtoneVibrator;
     private static final Object RINGTONE_LOCK = new Object();
 
     private PushNotifications() {}
 
     /** Stable notification id for one conversation. */
     public static int notificationIdFor(String conversationId) {
-        if (conversationId == null) {
-            return 2;
+        return notificationIdFor(KIND_MESSAGE, conversationId);
+    }
+
+    /** Stable id per kind + conversation: kinds never replace
+     * each other, even for the same (or empty) conversation. */
+    public static int notificationIdFor(int kind, String conversationId) {
+        String key = kind + ":" + (conversationId == null ? "" : conversationId);
+        return 1000 + kind * 1_100_000 + (key.hashCode() & 0x3fffffff) % 1_000_000;
+    }
+
+    /** Tag per kind + conversation (message keeps the legacy
+     * bare-conversation tag so cancel finds pre-kind posts). */
+    public static String tagFor(int kind, String conversationId) {
+        String conv = conversationId == null ? "" : conversationId;
+        switch (kind) {
+            case KIND_CONTACT_REQUEST:
+                return "contact:" + conv;
+            case KIND_SOS:
+                return "sos:" + conv;
+            case KIND_GEOFENCE:
+                return "geofence:" + conv;
+            default:
+                return conv;
         }
-        return 1000 + (conversationId.hashCode() & 0x3fffffff) % 1_000_000;
     }
 
     /** Stable missed-call notification id for one caller/group key. */
@@ -108,14 +172,58 @@ public class PushNotifications {
         return "peer:" + (peerId == null ? "" : peerId);
     }
 
-    private static void createCallChannel(Context context) {
+    /**
+     * Heads-up channel migration: the legacy channels were
+     * created IMPORTANCE_DEFAULT, so message/missed-call
+     * notifications never peeked. Android ignores importance
+     * changes on an existing channel, so a v2 channel is
+     * needed — but only when the legacy channel still sits at
+     * the app-chosen default. A user who deliberately changed
+     * it (silenced, minimised, or already raised it) keeps
+     * their channel and their setting.
+     */
+    private static String migratedChannelId(
+            Context context, String legacyId, String v2Id, String name, String description) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            return legacyId;
+        }
+        NotificationManager manager = context.getSystemService(NotificationManager.class);
+        if (manager == null) {
+            return legacyId;
+        }
+        NotificationChannel legacy = manager.getNotificationChannel(legacyId);
+        if (legacy != null
+                && legacy.getImportance() != NotificationManager.IMPORTANCE_DEFAULT) {
+            return legacyId;
+        }
+        NotificationChannel channel = new NotificationChannel(
+                v2Id, name, NotificationManager.IMPORTANCE_HIGH);
+        channel.setDescription(description);
+        channel.setShowBadge(true);
+        manager.createNotificationChannel(channel);
+        if (legacy != null) {
+            manager.deleteNotificationChannel(legacyId);
+        }
+        return v2Id;
+    }
+
+    private static String callChannelId(Context context) {
+        return migratedChannelId(context, CALL_CHANNEL_ID, CALL_CHANNEL_ID_V2,
+                "Missed calls", "Missed aether calls");
+    }
+
+    private static String messageChannelId(Context context) {
+        return migratedChannelId(context, MESSAGE_CHANNEL_ID, MESSAGE_CHANNEL_ID_V2,
+                "Messages", "New aether messages");
+    }
+
+    private static void createKindChannel(
+            Context context, String id, String name, String description, int importance) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
             return;
         }
-        NotificationChannel channel = new NotificationChannel(
-                CALL_CHANNEL_ID, "Missed calls",
-                NotificationManager.IMPORTANCE_DEFAULT);
-        channel.setDescription("Missed aether calls");
+        NotificationChannel channel = new NotificationChannel(id, name, importance);
+        channel.setDescription(description);
         channel.setShowBadge(true);
         NotificationManager manager = context.getSystemService(NotificationManager.class);
         if (manager != null) {
@@ -123,38 +231,168 @@ public class PushNotifications {
         }
     }
 
-    private static void createMessageChannel(Context context) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
-            return;
-        }
-        NotificationChannel channel = new NotificationChannel(
-                MESSAGE_CHANNEL_ID, "Messages", NotificationManager.IMPORTANCE_DEFAULT);
-        channel.setDescription("New aether messages");
-        channel.setShowBadge(true);
-        NotificationManager manager = context.getSystemService(NotificationManager.class);
-        if (manager != null) {
-            manager.createNotificationChannel(channel);
+    private static String channelIdForKind(Context context, int kind) {
+        switch (kind) {
+            case KIND_CONTACT_REQUEST:
+                createKindChannel(context, CONTACT_CHANNEL_ID, "Contact requests",
+                        "New aether contact requests",
+                        NotificationManager.IMPORTANCE_DEFAULT);
+                return CONTACT_CHANNEL_ID;
+            case KIND_SOS:
+                createKindChannel(context, SOS_CHANNEL_ID, "SOS alerts",
+                        "Emergency SOS alerts from your trusted circle",
+                        NotificationManager.IMPORTANCE_HIGH);
+                return SOS_CHANNEL_ID;
+            case KIND_GEOFENCE:
+                createKindChannel(context, GEOFENCE_CHANNEL_ID, "Location alerts",
+                        "Live-location arrival and departure alerts",
+                        NotificationManager.IMPORTANCE_DEFAULT);
+                return GEOFENCE_CHANNEL_ID;
+            default:
+                return messageChannelId(context);
         }
     }
 
-    /** Whether the user allows this app to post notifications. */
+    /**
+     * Whether notifications can actually post: app permission
+     * granted AND no aether channel switched off. Before this
+     * the Java check existed but nothing called it, so Settings
+     * reported push healthy while Android silently dropped
+     * every notification.
+     */
     public static boolean areNotificationsEnabled(Context context) {
         NotificationManager manager =
                 (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
         if (manager == null) {
             return false;
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            return manager.areNotificationsEnabled();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N
+                && !manager.areNotificationsEnabled()) {
+            return false;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            // Only the channels that will actually be posted
+            // to. The legacy message/missed-call ids are
+            // deleted by the v2 migration, but a user who
+            // silenced a legacy channel before migrating (or
+            // an OEM that keeps deleted channels listed) must
+            // not make Settings report notifications off
+            // while the active v2 channel alerts fine — and
+            // the reverse: checking both hid which one the
+            // user actually needs to fix.
+            String[] ids = {
+                messageChannelId(context), callChannelId(context),
+                CONTACT_CHANNEL_ID, SOS_CHANNEL_ID, GEOFENCE_CHANNEL_ID,
+                INCOMING_CALL_CHANNEL_ID,
+            };
+            for (String id : ids) {
+                NotificationChannel channel = manager.getNotificationChannel(id);
+                if (channel != null
+                        && channel.getImportance() == NotificationManager.IMPORTANCE_NONE) {
+                    return false;
+                }
+            }
         }
         return true;
     }
 
-    private static Notification.Builder newBuilder(Context context) {
+    /**
+     * Whether the incoming-call channel can still alert as a
+     * heads-up / full-screen call. Below IMPORTANCE_HIGH
+     * Android will not peek or take over the screen, so a
+     * ringing call would sit silently in the shade even with
+     * POST_NOTIFICATIONS and the full-screen grant both on.
+     * A channel that does not exist yet is fine: it is
+     * created at HIGH on the first ring.
+     */
+    public static boolean incomingCallChannelCanAlert(Context context) {
+        if (context == null
+                || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            return true;
+        }
+        NotificationManager manager =
+                (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (manager == null) {
+            return false;
+        }
+        NotificationChannel channel =
+                manager.getNotificationChannel(INCOMING_CALL_CHANNEL_ID);
+        return channel == null
+                || channel.getImportance() >= NotificationManager.IMPORTANCE_HIGH;
+    }
+
+    /**
+     * Open this app's system notification settings — the
+     * only place a permanently denied POST_NOTIFICATIONS
+     * (Android 13+) or a silenced channel can be turned
+     * back on; re-requesting the runtime permission after a
+     * permanent denial shows no dialog at all.
+     */
+    public static boolean openNotificationSettings(Context context) {
+        if (context == null) {
+            return false;
+        }
+        Intent intent;
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            return new Notification.Builder(context, MESSAGE_CHANNEL_ID);
+            intent = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                    .putExtra(Settings.EXTRA_APP_PACKAGE, context.getPackageName());
+        } else {
+            intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                    .setData(Uri.parse("package:" + context.getPackageName()));
+        }
+        return startSettings(context, intent);
+    }
+
+    /**
+     * Open the Android 14+ per-app full-screen-intent grant
+     * page (Special app access → Manage full screen
+     * intents) for this app. Before Android 14 the manifest
+     * permission alone was enough, so this falls back to
+     * the notification settings page.
+     */
+    public static boolean openFullScreenIntentSettings(Context context) {
+        if (context == null) {
+            return false;
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            return openNotificationSettings(context);
+        }
+        Intent intent = new Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT)
+                .setData(Uri.parse("package:" + context.getPackageName()));
+        if (startSettings(context, intent)) {
+            return true;
+        }
+        // Some OEM builds do not resolve the per-app page;
+        // the notification settings page is the closest
+        // surface that always exists.
+        return openNotificationSettings(context);
+    }
+
+    private static boolean startSettings(Context context, Intent intent) {
+        try {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            context.startActivity(intent);
+            return true;
+        } catch (Exception e) {
+            Log.w(TAG, "opening system settings failed", e);
+            return false;
+        }
+    }
+
+    private static Notification.Builder newBuilder(Context context, String channelId) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            return new Notification.Builder(context, channelId);
         }
         return new Notification.Builder(context);
+    }
+
+    /** Redacted lock-screen form: no sender name, ever. */
+    private static Notification publicVersion(Context context, String channelId, String body) {
+        return newBuilder(context, channelId)
+                .setContentTitle("AetherMesh")
+                .setContentText(body)
+                .setSmallIcon(smallIcon(context))
+                .build();
     }
 
     /**
@@ -187,7 +425,7 @@ public class PushNotifications {
             Context context, String title, String body) {
         return showConversationNotification(
                 context, title, body, "", title, false, false, false, 1,
-                "Reply", "Reply…", "Mark as read", "New messages");
+                "Reply", "Reply…", "Mark as read", "New messages", KIND_MESSAGE);
     }
 
     /**
@@ -200,24 +438,29 @@ public class PushNotifications {
             Context context, String title, String body, String conversationId,
             String senderName, boolean isGroup, boolean allowReply, boolean silentUpdate,
             int unreadCount,
-            String replyLabel, String replyHint, String markReadLabel, String summaryText) {
+            String replyLabel, String replyHint, String markReadLabel, String summaryText,
+            int kind) {
         if (context == null || title == null || body == null) {
             return false;
         }
-        createMessageChannel(context);
+        String channelId = channelIdForKind(context, kind);
         NotificationManager manager =
                 (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
         if (manager == null) {
             return false;
         }
         String convId = conversationId == null ? "" : conversationId;
-        int notificationId = notificationIdFor(convId);
+        int notificationId = notificationIdFor(kind, convId);
+        boolean isMessage = kind == KIND_MESSAGE;
 
         // Tap: open this exact conversation (NotificationOpenActivity
         // forwards to Rust, or cold-starts the app with the extra).
+        // A contact request opens the app itself (accept lives in
+        // Contacts, and the chat is not accepted yet).
         Intent open = new Intent(context, NotificationOpenActivity.class);
-        open.putExtra(EXTRA_CONVERSATION_ID, convId);
-        open.setData(Uri.parse("aether://chat/" + Uri.encode(convId)));
+        open.putExtra(EXTRA_CONVERSATION_ID,
+                kind == KIND_CONTACT_REQUEST ? "" : convId);
+        open.setData(Uri.parse("aether://chat/" + kind + "/" + Uri.encode(convId)));
         open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         PendingIntent contentIntent = PendingIntent.getActivity(
                 context, notificationId, open,
@@ -234,14 +477,26 @@ public class PushNotifications {
             style.setConversationTitle(title);
         }
 
-        Notification.Builder builder = newBuilder(context)
+        String category = kind == KIND_SOS
+                ? Notification.CATEGORY_ALARM
+                : kind == KIND_CONTACT_REQUEST
+                        ? Notification.CATEGORY_SOCIAL
+                        : kind == KIND_GEOFENCE
+                                ? Notification.CATEGORY_STATUS
+                                : Notification.CATEGORY_MESSAGE;
+        Notification.Builder builder = newBuilder(context, channelId)
                 .setContentTitle(title)
                 .setContentText(body)
                 .setSmallIcon(smallIcon(context))
                 .setStyle(style)
-                .setGroup(MESSAGE_GROUP_KEY)
-                .setCategory(Notification.CATEGORY_MESSAGE)
+                .setCategory(category)
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
+                .setPublicVersion(publicVersion(context, channelId, body))
+                .setWhen(System.currentTimeMillis())
+                .setShowWhen(true)
+                .setPriority(kind == KIND_SOS || isMessage
+                        ? Notification.PRIORITY_HIGH
+                        : Notification.PRIORITY_DEFAULT)
                 .setNumber(Math.max(1, unreadCount))
                 // Not auto-cancel for a real conversation:
                 // while the PIN lock is on, Rust refuses the
@@ -255,13 +510,26 @@ public class PushNotifications {
                 // no-conversation form (contact requests)
                 // keeps auto-cancel: there is no chat for
                 // Rust to settle.
-                .setAutoCancel(convId.isEmpty())
+                .setAutoCancel(!isMessage || convId.isEmpty())
                 // Flood-coalesced updates refresh the count
                 // without re-alerting (sound/vibration/heads-up).
                 .setOnlyAlertOnce(silentUpdate)
                 .setContentIntent(contentIntent);
+        if (isMessage) {
+            builder.setGroup(MESSAGE_GROUP_KEY);
+            // Swipe-dismiss must clean the group summary too;
+            // without a delete intent an orphan summary stayed
+            // in the shade after the last child was swiped away.
+            Intent dismissed = new Intent(context, NotificationActionReceiver.class)
+                    .setAction(NotificationActionReceiver.ACTION_DISMISSED)
+                    .putExtra(EXTRA_CONVERSATION_ID, convId)
+                    .setData(Uri.parse("aether://dismissed/" + Uri.encode(convId)));
+            builder.setDeleteIntent(PendingIntent.getBroadcast(
+                    context, notificationId * 2 + 2, dismissed,
+                    PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT));
+        }
 
-        if (allowReply && !convId.isEmpty()) {
+        if (allowReply && isMessage && !convId.isEmpty()) {
             RemoteInput remoteInput = new RemoteInput.Builder(
                     NotificationActionReceiver.KEY_REPLY_TEXT)
                     .setLabel(replyHint)
@@ -293,34 +561,75 @@ public class PushNotifications {
         }
 
         try {
-            // Tag = conversation id: no hash collision can merge
-            // two chats into one notification.
-            manager.notify(convId, notificationId, builder.build());
-            // Group summary (Signal/Android collapses the group
-            // under it; on its own it is the shade entry).
-            Notification summary = newBuilder(context)
-                    .setContentTitle(title)
-                    .setContentText(summaryText)
-                    .setSmallIcon(smallIcon(context))
-                    .setStyle(new Notification.InboxStyle().addLine(title))
-                    .setGroup(MESSAGE_GROUP_KEY)
-                    .setGroupSummary(true)
-                    .setCategory(Notification.CATEGORY_MESSAGE)
-                    .setVisibility(Notification.VISIBILITY_PRIVATE)
-                    // Same rule as the child above: a locked
-                    // tap must not make the summary vanish
-                    // either; Rust cancels it once no
-                    // conversation notification remains.
-                    .setAutoCancel(convId.isEmpty())
-                    .setOnlyAlertOnce(silentUpdate)
-                    .setContentIntent(contentIntent)
-                    .build();
-            manager.notify(SUMMARY_NOTIFICATION_ID, summary);
+            // Tag = kind + conversation: no hash collision and
+            // no kind can merge/replace another notification.
+            manager.notify(tagFor(kind, convId), notificationId, builder.build());
+            if (isMessage) {
+                postGroupSummary(context, manager, channelId, title, summaryText,
+                        silentUpdate, contentIntent);
+            }
             return true;
         } catch (Exception e) {
             Log.w(TAG, "posting message notification failed", e);
             return false;
         }
+    }
+
+    /**
+     * Rebuild the group summary from the children actually in
+     * the shade. The old summary only ever named the most
+     * recent conversation, so with several unread chats the
+     * collapsed entry lied about who had written.
+     */
+    private static void postGroupSummary(
+            Context context, NotificationManager manager, String channelId,
+            String latestTitle, String summaryText, boolean silentUpdate,
+            PendingIntent contentIntent) {
+        java.util.LinkedHashSet<String> titles = new java.util.LinkedHashSet<>();
+        int totalUnread = 0;
+        try {
+            for (StatusBarNotification active : manager.getActiveNotifications()) {
+                Notification n = active.getNotification();
+                if (MESSAGE_GROUP_KEY.equals(n.getGroup())
+                        && (n.flags & Notification.FLAG_GROUP_SUMMARY) == 0) {
+                    CharSequence childTitle =
+                            n.extras.getCharSequence(Notification.EXTRA_TITLE);
+                    if (childTitle != null) {
+                        titles.add(childTitle.toString());
+                    }
+                    totalUnread += Math.max(1, n.number);
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "reading active notifications for summary failed", e);
+        }
+        titles.add(latestTitle);
+        Notification.InboxStyle inbox = new Notification.InboxStyle();
+        for (String childTitle : titles) {
+            inbox.addLine(childTitle);
+        }
+        Intent summaryDismissed = new Intent(context, NotificationActionReceiver.class)
+                .setAction(NotificationActionReceiver.ACTION_SUMMARY_DISMISSED)
+                .setData(Uri.parse("aether://dismissed-summary"));
+        Notification summary = newBuilder(context, channelId)
+                .setContentTitle(summaryText)
+                .setContentText(titles.size() == 1 ? latestTitle : summaryText)
+                .setSmallIcon(smallIcon(context))
+                .setStyle(inbox)
+                .setGroup(MESSAGE_GROUP_KEY)
+                .setGroupSummary(true)
+                .setCategory(Notification.CATEGORY_MESSAGE)
+                .setVisibility(Notification.VISIBILITY_PRIVATE)
+                .setPublicVersion(publicVersion(context, channelId, summaryText))
+                .setNumber(Math.max(1, totalUnread))
+                .setAutoCancel(false)
+                .setOnlyAlertOnce(silentUpdate)
+                .setContentIntent(contentIntent)
+                .setDeleteIntent(PendingIntent.getBroadcast(
+                        context, SUMMARY_NOTIFICATION_ID * 2 + 2, summaryDismissed,
+                        PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT))
+                .build();
+        manager.notify(SUMMARY_NOTIFICATION_ID, summary);
     }
 
     /**
@@ -345,7 +654,7 @@ public class PushNotifications {
         if (context == null || title == null || body == null) {
             return false;
         }
-        createCallChannel(context);
+        String channelId = callChannelId(context);
         NotificationManager manager =
                 (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
         if (manager == null) {
@@ -364,14 +673,14 @@ public class PushNotifications {
                 context, notificationId, open,
                 PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
 
-        Notification.Builder builder = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-                        ? new Notification.Builder(context, CALL_CHANNEL_ID)
-                        : new Notification.Builder(context))
+        Notification.Builder builder = newBuilder(context, channelId)
                 .setContentTitle(title)
                 .setContentText(body)
                 .setSmallIcon(smallIcon(context))
                 .setCategory(Notification.CATEGORY_CALL)
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
+                .setPublicVersion(publicVersion(context, channelId, body))
+                .setPriority(Notification.PRIORITY_HIGH)
                 .setNumber(Math.max(1, count))
                 .setWhen(System.currentTimeMillis())
                 .setShowWhen(true)
@@ -428,6 +737,203 @@ public class PushNotifications {
             Log.w(TAG, "posting missed-call notification failed", e);
             return false;
         }
+    }
+
+    /**
+     * Whether Android will honour a full-screen intent from
+     * this app. Before Android 14 the permission alone was
+     * enough; from Android 14 only calling / alarm apps get
+     * it by default and everyone else must be granted it in
+     * system Settings. When this is false the incoming-call
+     * notification still posts as a heads-up CallStyle
+     * notification with Answer / Decline — it just cannot
+     * take over a locked / dark screen — and Settings push
+     * status says so instead of promising a full screen.
+     */
+    public static boolean canUseFullScreenIntent(Context context) {
+        if (context == null) {
+            return false;
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            return true;
+        }
+        NotificationManager manager =
+                (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+        return manager != null && manager.canUseFullScreenIntent();
+    }
+
+    private static String incomingCallChannelId(Context context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationChannel channel = new NotificationChannel(
+                    INCOMING_CALL_CHANNEL_ID, "Incoming calls",
+                    NotificationManager.IMPORTANCE_HIGH);
+            channel.setDescription("Ringing aether calls");
+            // The ringtone / vibration is played by
+            // playRingtone (it honours silent / vibrate ringer
+            // modes); a channel sound or vibration pattern on
+            // top would double-ring and ignore those modes.
+            channel.setSound(null, null);
+            channel.enableVibration(false);
+            channel.setShowBadge(false);
+            NotificationManager manager =
+                    context.getSystemService(NotificationManager.class);
+            if (manager != null) {
+                manager.createNotificationChannel(channel);
+            }
+        }
+        return INCOMING_CALL_CHANNEL_ID;
+    }
+
+    /**
+     * Show the ringing incoming-call notification: CallStyle
+     * (API 31+) with Answer / Decline, a full-screen intent
+     * to {@link IncomingCallActivity} for a locked / dark
+     * screen, and the same intents as heads-up actions while
+     * another app is in front. Before this, a backgrounded
+     * incoming call only rang — the user had to find and
+     * open the app to answer.
+     *
+     * <p>{@code allowActions} is false while the app PIN
+     * lock is engaged (or due): the notification posts
+     * action-less with the "unlock first" body Rust passed,
+     * and tapping / the full screen opens the app onto the
+     * PIN pad — the shade must never answer around it.
+     * Answer / Decline deliberately do not require device
+     * authentication: answering on a keyguard-locked phone
+     * is the whole point, exactly like a system call; the
+     * app PIN gate above is the app's own lock.
+     *
+     * <p>Visibility stays private with a generic public
+     * version, so the lock screen never shows the caller
+     * name (the full-screen activity applies the same rule
+     * while the keyguard is locked).
+     */
+    public static boolean showIncomingCallNotification(
+            Context context, String title, String body, String peerId,
+            String groupId, boolean video, boolean allowActions,
+            String answerLabel, String declineLabel) {
+        if (context == null || title == null || body == null) {
+            return false;
+        }
+        String channelId = incomingCallChannelId(context);
+        NotificationManager manager =
+                (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (manager == null) {
+            return false;
+        }
+        String peer = peerId == null ? "" : peerId;
+        String group = groupId == null ? "" : groupId;
+
+        Intent fullScreen = new Intent(context, IncomingCallActivity.class);
+        fullScreen.putExtra(EXTRA_CALL_TITLE, title);
+        fullScreen.putExtra(EXTRA_CALL_BODY, body);
+        fullScreen.putExtra(EXTRA_PEER_ID, peer);
+        fullScreen.putExtra(EXTRA_GROUP_ID, group);
+        fullScreen.putExtra(EXTRA_VIDEO, video);
+        fullScreen.putExtra(EXTRA_CALL_ALLOW_ACTIONS, allowActions);
+        fullScreen.putExtra(EXTRA_CALL_ANSWER_LABEL, answerLabel);
+        fullScreen.putExtra(EXTRA_CALL_DECLINE_LABEL, declineLabel);
+        fullScreen.setData(Uri.parse("aether://incoming-call/"
+                + Uri.encode(peer) + "/" + Uri.encode(group)));
+        fullScreen.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        PendingIntent fullScreenPending = PendingIntent.getActivity(
+                context, INCOMING_CALL_NOTIFICATION_ID, fullScreen,
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+
+        Notification.Builder builder = newBuilder(context, channelId)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setSmallIcon(smallIcon(context))
+                .setCategory(Notification.CATEGORY_CALL)
+                .setVisibility(Notification.VISIBILITY_PRIVATE)
+                .setPublicVersion(publicVersion(context, channelId, body))
+                .setPriority(Notification.PRIORITY_HIGH)
+                .setOngoing(true)
+                .setAutoCancel(false)
+                // Alert once: reposts (lock state flipped,
+                // caller refreshed) replace in place without
+                // a second heads-up over the ringing call.
+                .setOnlyAlertOnce(true)
+                // The ring itself times out at 45 s in Rust
+                // and Rust cancels this on every settle path;
+                // the timeout is the backstop so a lost cancel
+                // can never leave a ringing notification (or
+                // its full screen) up forever.
+                .setTimeoutAfter(45_000L)
+                .setContentIntent(fullScreenPending)
+                .setFullScreenIntent(fullScreenPending, true);
+
+        if (allowActions) {
+            Intent answer = new Intent(context, NotificationActionReceiver.class)
+                    .setAction(NotificationActionReceiver.ACTION_ANSWER_CALL)
+                    .putExtra(EXTRA_PEER_ID, peer)
+                    .putExtra(EXTRA_GROUP_ID, group)
+                    .putExtra(EXTRA_VIDEO, video)
+                    .setData(Uri.parse("aether://answer-call/"
+                            + Uri.encode(peer) + "/" + Uri.encode(group)));
+            PendingIntent answerPending = PendingIntent.getBroadcast(
+                    context, INCOMING_CALL_NOTIFICATION_ID * 2, answer,
+                    PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+            Intent decline = new Intent(context, NotificationActionReceiver.class)
+                    .setAction(NotificationActionReceiver.ACTION_DECLINE_CALL)
+                    .putExtra(EXTRA_PEER_ID, peer)
+                    .putExtra(EXTRA_GROUP_ID, group)
+                    .putExtra(EXTRA_VIDEO, video)
+                    .setData(Uri.parse("aether://decline-call/"
+                            + Uri.encode(peer) + "/" + Uri.encode(group)));
+            PendingIntent declinePending = PendingIntent.getBroadcast(
+                    context, INCOMING_CALL_NOTIFICATION_ID * 2 + 1, decline,
+                    PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                Person caller = new Person.Builder()
+                        .setName(title)
+                        .setKey(peer.isEmpty() ? group : peer)
+                        .setImportant(true)
+                        .build();
+                builder.setStyle(Notification.CallStyle.forIncomingCall(
+                        caller, declinePending, answerPending));
+            } else {
+                // Pre-CallStyle Android: the same two actions
+                // as plain notification buttons.
+                builder.addAction(new Notification.Action.Builder(
+                        video ? android.R.drawable.presence_video_online
+                                : android.R.drawable.sym_call_incoming,
+                        answerLabel, answerPending).build());
+                builder.addAction(new Notification.Action.Builder(
+                        android.R.drawable.sym_call_missed,
+                        declineLabel, declinePending).build());
+            }
+        }
+
+        try {
+            manager.notify(INCOMING_CALL_TAG, INCOMING_CALL_NOTIFICATION_ID,
+                    builder.build());
+            return true;
+        } catch (Exception e) {
+            Log.w(TAG, "posting incoming-call notification failed", e);
+            return false;
+        }
+    }
+
+    /**
+     * Cancel the ringing incoming-call notification and take
+     * its full-screen activity down with it (the call
+     * settled somewhere else: answered / declined in-app,
+     * caller hung up, ring expired).
+     */
+    public static boolean cancelIncomingCallNotification(Context context) {
+        IncomingCallActivity.finishIfShowing();
+        if (context == null) {
+            return false;
+        }
+        NotificationManager manager =
+                (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (manager == null) {
+            return false;
+        }
+        manager.cancel(INCOMING_CALL_TAG, INCOMING_CALL_NOTIFICATION_ID);
+        return true;
     }
 
     /** Cancel one caller / group's missed-call notification. */
@@ -516,6 +1022,31 @@ public class PushNotifications {
         return true;
     }
 
+    /** Cancel every message child + the summary (summary swiped). */
+    public static boolean cancelAllConversationNotifications(Context context) {
+        if (context == null) {
+            return false;
+        }
+        NotificationManager manager =
+                (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (manager == null) {
+            return false;
+        }
+        try {
+            for (StatusBarNotification active : manager.getActiveNotifications()) {
+                Notification n = active.getNotification();
+                if (MESSAGE_GROUP_KEY.equals(n.getGroup())) {
+                    manager.cancel(active.getTag(), active.getId());
+                }
+            }
+            manager.cancel(SUMMARY_NOTIFICATION_ID);
+        } catch (Exception e) {
+            Log.w(TAG, "cancelling conversation notifications failed", e);
+            return false;
+        }
+        return true;
+    }
+
     // -----------------------------------------------------------------
     // Pending actions (app process was dead when the user acted)
     // -----------------------------------------------------------------
@@ -534,16 +1065,20 @@ public class PushNotifications {
      */
     public static void queuePendingAction(
             Context context, String type, String conversationId, String text) {
-        try {
-            File file = new File(context.getFilesDir(), PENDING_ACTIONS_FILE);
-            String encoded = text == null ? "" : Base64.encodeToString(
-                    text.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
-            String line = type + "\t" + conversationId + "\t" + encoded + "\n";
-            try (FileOutputStream out = new FileOutputStream(file, true)) {
-                out.write(line.getBytes(StandardCharsets.UTF_8));
+        synchronized (PENDING_LOCK) {
+            try {
+                File file = new File(context.getFilesDir(), PENDING_ACTIONS_FILE);
+                String encoded = text == null ? "" : Base64.encodeToString(
+                        text.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
+                String line = type + "\t" + conversationId + "\t" + encoded
+                        + "\t" + System.currentTimeMillis() + "\n";
+                try (FileOutputStream out = new FileOutputStream(file, true)) {
+                    out.write(line.getBytes(StandardCharsets.UTF_8));
+                    out.getFD().sync();
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "queueing pending notification action failed", e);
             }
-        } catch (Exception e) {
-            Log.w(TAG, "queueing pending notification action failed", e);
         }
     }
 
@@ -552,6 +1087,12 @@ public class PushNotifications {
      * {@code type \t conversationId \t text} lines (text decoded).
      */
     public static String[] consumePendingActions(Context context) {
+        synchronized (PENDING_LOCK) {
+            return consumePendingActionsLocked(context);
+        }
+    }
+
+    private static String[] consumePendingActionsLocked(Context context) {
         File file = new File(context.getFilesDir(), PENDING_ACTIONS_FILE);
         if (!file.exists()) {
             return new String[0];
@@ -561,9 +1102,20 @@ public class PushNotifications {
                 new FileInputStream(file), StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
-                String[] parts = line.split("\t", 3);
+                String[] parts = line.split("\t", 4);
                 if (parts.length < 2) {
                     continue;
+                }
+                if (parts.length == 4) {
+                    try {
+                        long queuedAt = Long.parseLong(parts[3]);
+                        long age = System.currentTimeMillis() - queuedAt;
+                        if (age > PENDING_ACTION_MAX_AGE_MILLIS) {
+                            continue;
+                        }
+                    } catch (NumberFormatException e) {
+                        continue;
+                    }
                 }
                 String text = "";
                 if (parts.length == 3 && !parts[2].isEmpty()) {
@@ -610,8 +1162,41 @@ public class PushNotifications {
         }
         AudioManager audio =
                 (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
-        if (audio != null && audio.getRingerMode() != AudioManager.RINGER_MODE_NORMAL) {
+        if (audio != null && audio.getRingerMode() == AudioManager.RINGER_MODE_SILENT) {
             return false;
+        }
+        if (audio != null && audio.getRingerMode() == AudioManager.RINGER_MODE_VIBRATE) {
+            // Vibrate mode used to mean no alert at all: the
+            // ringtone refused and nothing vibrated, so a
+            // background incoming call was silently missed.
+            synchronized (RINGTONE_LOCK) {
+                stopRingtoneLocked();
+                try {
+                    Vibrator vibrator;
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        VibratorManager manager = (VibratorManager) context
+                                .getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
+                        vibrator = manager == null ? null : manager.getDefaultVibrator();
+                    } else {
+                        vibrator = (Vibrator) context
+                                .getSystemService(Context.VIBRATOR_SERVICE);
+                    }
+                    if (vibrator == null || !vibrator.hasVibrator()) {
+                        return false;
+                    }
+                    long[] pattern = {0, 700, 500, 700, 1000};
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        vibrator.vibrate(VibrationEffect.createWaveform(pattern, 0));
+                    } else {
+                        vibrator.vibrate(pattern, 0);
+                    }
+                    ringtoneVibrator = vibrator;
+                    return true;
+                } catch (Exception e) {
+                    Log.w(TAG, "starting ring vibration failed", e);
+                    return false;
+                }
+            }
         }
         Uri uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
         if (uri == null) {
@@ -649,6 +1234,14 @@ public class PushNotifications {
     }
 
     private static void stopRingtoneLocked() {
+        if (ringtoneVibrator != null) {
+            try {
+                ringtoneVibrator.cancel();
+            } catch (Exception ignored) {
+                // Already cancelled: nothing to do.
+            }
+            ringtoneVibrator = null;
+        }
         if (ringtonePlayer != null) {
             try {
                 if (ringtonePlayer.isPlaying()) {

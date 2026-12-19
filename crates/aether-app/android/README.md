@@ -14,6 +14,7 @@ crates/aether-app/android/
 ├── make_icon.py               # regenerates res/ from assets/stickers/rocket.png
 ├── java/org/aether/           # Java sources cargo-apk2 compiles into DEX
 │   ├── CallService.java       # foreground service for active calls
+│   ├── IncomingCallActivity.java # full-screen ringing-call surface
 │   ├── GpsFixHelper.java      # real GPS fix for live location sharing
 │   └── ScreenCaptureActivity.java  # MediaProjection permission flow + frames
 └── res/

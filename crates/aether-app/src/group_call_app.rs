@@ -339,7 +339,7 @@ pub struct GroupCallManager {
 /// Local ephemeral authorship keypair for one call.
 struct AuthorshipState {
     call_id: Uuid,
-    secret: [u8; 32],
+    secret: zeroize::Zeroizing<[u8; 32]>,
     public: [u8; 32],
 }
 
@@ -355,11 +355,11 @@ impl Drop for AuthorshipState {
 /// failure is an error: authorship under a weak/predictable
 /// key would be a false claim.
 fn generate_authorship(call_id: Uuid) -> Result<AuthorshipState, String> {
-    let mut secret = [0_u8; 32];
+    let mut secret = zeroize::Zeroizing::new([0_u8; 32]);
     {
         use rand::{TryRng, rngs::SysRng};
         SysRng
-            .try_fill_bytes(&mut secret)
+            .try_fill_bytes(&mut *secret)
             .map_err(|_| "secure RNG unavailable for authorship key".to_string())?;
     }
     let public = ed25519_dalek::SigningKey::from_bytes(&secret)
@@ -377,7 +377,7 @@ fn generate_authorship(call_id: Uuid) -> Result<AuthorshipState, String> {
 struct MediaKeyState {
     call_id: Uuid,
     epoch: u32,
-    secret: [u8; 32],
+    secret: zeroize::Zeroizing<[u8; 32]>,
 }
 
 impl Drop for MediaKeyState {
@@ -639,11 +639,11 @@ impl GroupCallManager {
         // their ratchet-sealed channel right after the
         // invite. RNG failure refuses the call rather than
         // sealing media under a weak key.
-        let mut secret = [0_u8; 32];
+        let mut secret = zeroize::Zeroizing::new([0_u8; 32]);
         {
             use rand::{TryRng, rngs::SysRng};
             SysRng
-                .try_fill_bytes(&mut secret)
+                .try_fill_bytes(&mut *secret)
                 .map_err(|_| "secure RNG unavailable for call media key".to_string())?;
         }
         let mut session = GroupCallSession::new(call_id, kind, local_id, now_millis)
@@ -981,14 +981,14 @@ impl GroupCallManager {
     /// `(call_id, epoch, secret)` for arming the pipeline,
     /// when a key is held.
     #[must_use]
-    pub fn media_key(&self) -> Option<(Uuid, u32, [u8; 32])> {
+    pub fn media_key(&self) -> Option<(Uuid, u32, zeroize::Zeroizing<[u8; 32]>)> {
         // Only the live session's secret ever arms the
         // pipeline; a ringing/waiting invite's key waits in
         // the map until that call is accepted.
         let call_id = self.session.as_ref()?.id();
         self.media_keys
             .get(&call_id)
-            .map(|key| (key.call_id, key.epoch, key.secret))
+            .map(|key| (key.call_id, key.epoch, key.secret.clone()))
     }
 
     /// Current roster peer ids (remote, not left) for the
@@ -1101,7 +1101,7 @@ impl GroupCallManager {
             .filter(|peer| matches!(peer.leg, LegState::Connecting | LegState::Connected))
             .all(|peer| pins.is_some_and(|pins| pins.contains_key(&peer.peer_id)));
         Some(aether_media::SframeAuthorshipConfig {
-            signer_secret: Some(authorship.secret),
+            signer_secret: Some(authorship.secret.clone()),
             verifiers,
             require,
         })
@@ -1155,7 +1155,7 @@ impl GroupCallManager {
         sender_id: &str,
         call_id: Uuid,
         epoch: u32,
-        secret: [u8; 32],
+        secret: zeroize::Zeroizing<[u8; 32]>,
     ) -> bool {
         let host_matches = self
             .session
@@ -1204,10 +1204,10 @@ impl GroupCallManager {
             return None;
         }
         let held = self.media_keys.get(&session.id())?;
-        let mut secret = [0_u8; 32];
+        let mut secret = zeroize::Zeroizing::new([0_u8; 32]);
         {
             use rand::{TryRng, rngs::SysRng};
-            SysRng.try_fill_bytes(&mut secret).ok()?;
+            SysRng.try_fill_bytes(&mut *secret).ok()?;
         }
         let epoch = held.epoch.checked_add(1)?;
         let call_id = held.call_id;
@@ -1723,12 +1723,27 @@ mod tests {
             .unwrap();
         // The waiting host's key installs for its own call
         // only; the live pipeline key is untouched.
-        assert!(manager.install_media_key("mallory", waiting_call, 9, [9_u8; 32]));
+        assert!(manager.install_media_key(
+            "mallory",
+            waiting_call,
+            9,
+            zeroize::Zeroizing::new([9_u8; 32])
+        ));
         assert_eq!(manager.media_key(), Some(live_key));
         // A non-host cannot rekey either call, and a stale
         // epoch for the waiting call is refused.
-        assert!(!manager.install_media_key("alice", waiting_call, 10, [1_u8; 32]));
-        assert!(!manager.install_media_key("mallory", waiting_call, 8, [2_u8; 32]));
+        assert!(!manager.install_media_key(
+            "alice",
+            waiting_call,
+            10,
+            zeroize::Zeroizing::new([1_u8; 32])
+        ));
+        assert!(!manager.install_media_key(
+            "mallory",
+            waiting_call,
+            8,
+            zeroize::Zeroizing::new([2_u8; 32])
+        ));
         assert_eq!(manager.media_key(), Some(live_key));
     }
 
@@ -2050,11 +2065,11 @@ fn to_hex(bytes: &[u8]) -> String {
 
 /// Parse a 32-byte secret from hex; `None` on any
 /// malformed input (wrong length, non-hex).
-fn secret_from_hex(text: &str) -> Option<[u8; 32]> {
+fn secret_from_hex(text: &str) -> Option<zeroize::Zeroizing<[u8; 32]>> {
     if text.len() != 64 {
         return None;
     }
-    let mut out = [0_u8; 32];
+    let mut out = zeroize::Zeroizing::new([0_u8; 32]);
     for (index, pair) in text.as_bytes().chunks_exact(2).enumerate() {
         let digit = |byte: u8| match byte {
             b'0'..=b'9' => Some(byte - b'0'),
@@ -3021,6 +3036,7 @@ pub fn promote_waiting_group_invite(state: &Arc<AppState>) -> bool {
             .ringtone()
             .start_ringing(&display_name_for(state, &invite.host_id));
     }
+    crate::push::sync_incoming_call_notification(state);
     info!(
         "waiting group call invite from {} promoted to incoming",
         invite.host_id
@@ -3039,6 +3055,12 @@ pub fn end_group_call(state: &Arc<AppState>) -> bool {
             (manager.end(), call_id, pending_id)
         },
     );
+    if let Ok(mut buffer) = state.early_ice.lock() {
+        buffer.clear_prefix(&format!("group:{call_id}:"));
+        if let Some(pending_id) = pending_id {
+            buffer.clear_prefix(&format!("group:{pending_id}:"));
+        }
+    }
     if call_id != Uuid::nil() {
         crate::calls_app::finish(
             state,
@@ -3330,6 +3352,9 @@ pub async fn handle_group_call_frame(
                             .ringtone()
                             .start_ringing(&display_name_for(state, peer_id));
                     }
+                    // Backgrounded: CallStyle + full-screen
+                    // notification, exactly like a 1:1 ring.
+                    crate::push::sync_incoming_call_notification(state);
                     true
                 }
                 Err(reason) => {
@@ -3633,6 +3658,10 @@ async fn handle_leg_signal(
                             let _ = session.set_leg(peer_id, LegState::Connecting);
                         }
                     }
+                    // Candidates that overtook the leg offer
+                    // apply now its remote description is set.
+                    crate::flush_early_ice_to(state, &format!("group:{call_id}:{peer_id}"), &pc)
+                        .await;
                     send_leg_signal(state, peer_id, call_id, CallSignaling::Answer(answer)).await;
                     true
                 }
@@ -3653,6 +3682,10 @@ async fn handle_leg_signal(
                             let _ = session.set_leg(peer_id, LegState::Connecting);
                         }
                     }
+                    // Candidates that overtook the leg answer
+                    // were held; apply them now.
+                    crate::flush_early_ice_to(state, &format!("group:{call_id}:{peer_id}"), &pc)
+                        .await;
                     true
                 }
                 Err(e) => {
@@ -3662,12 +3695,22 @@ async fn handle_leg_signal(
             }
         }
         CallSignaling::IceCandidate(json) => {
+            // Early leg ICE: the neighbour trickles from its
+            // offer, which this candidate may have overtaken,
+            // or it overtakes the answer to our leg offer.
+            // Hold it for the flush on offer-answer / answer
+            // instead of dropping the pair the leg may need.
+            let key = format!("group:{call_id}:{peer_id}");
             let Some(pc) = state.group_call.lock().ok().and_then(|m| m.leg_pc(peer_id)) else {
-                return false;
+                return crate::buffer_early_ice(state, &key, &json);
             };
-            handle_ice_candidate(&pc, &json).await.is_ok()
+            match handle_ice_candidate(&pc, &json).await {
+                Ok(()) => true,
+                Err(_) => crate::buffer_early_ice(state, &key, &json),
+            }
         }
         CallSignaling::Hangup => {
+            crate::clear_early_ice(state, &format!("group:{call_id}:{peer_id}"));
             if let Some(pipeline) = state
                 .media_pipeline
                 .lock()

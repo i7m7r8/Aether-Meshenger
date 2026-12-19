@@ -33,7 +33,7 @@ pub enum PeerPresence {
 /// Every field is a fact the app already holds; nothing
 /// here requires a network round trip.
 #[derive(Clone, Copy, Debug)]
-#[allow(clippy::struct_excessive_bools)]
+#[expect(clippy::struct_excessive_bools)]
 pub struct ReadinessInput {
     /// Video call requested (audio otherwise).
     pub video: bool,
@@ -347,7 +347,7 @@ impl GroupMemberInput {
 /// Local facts for one group-call readiness assessment.
 /// Member facts are per invitee (host excluded).
 #[derive(Clone, Copy, Debug)]
-#[allow(clippy::struct_excessive_bools)]
+#[expect(clippy::struct_excessive_bools)]
 pub struct GroupReadinessInput<'a> {
     /// Video call requested (audio otherwise).
     pub video: bool,

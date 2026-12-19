@@ -162,7 +162,7 @@ impl PeerCallSignaling {
     /// # Errors
     ///
     /// Same as [`Self::outgoing`].
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn outgoing_with_call_id(
         call_id: Uuid,
         session_secret: &[u8],
@@ -503,7 +503,7 @@ impl GroupLegSignalingBook {
     /// Returns the reason when there is no leg state for a
     /// non-offer message, the leg already offered, or
     /// sealing fails.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn seal(
         &mut self,
         session_secret: &[u8],
@@ -550,7 +550,7 @@ impl GroupLegSignalingBook {
     /// Returns the reason on any failed check (MAC,
     /// signature, replay, expiry, offer binding) or a
     /// non-offer frame with no leg state.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn open(
         &mut self,
         session_secret: &[u8],

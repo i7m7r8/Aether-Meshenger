@@ -53,6 +53,14 @@ tokio = { workspace = true }
 uuid = { workspace = true }
 rand = { workspace = true }
 slint = "1.19.1"
+# TalkBack bridge (`src/talkback_bridge_app.rs`): Slint's Android
+# backend ships no accessibility, so the bridge walks the
+# accessible tree through this crate's public `ElementHandle`
+# API (pinned to the same 1.19.1 as Slint). Only the traversal
+# half is used — never its testing backend — and no renderer
+# feature is enabled here (the dev-dependency below adds
+# `renderer-software` for headless geometry tests).
+i-slint-backend-testing = "1.19.1"
 # Direct dependency for voice notes: `OpusAudio::with_channels`
 # takes `opus::Channels`, so the app crate names the type itself.
 opus = "0.4"
@@ -78,7 +86,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # with a bundled Java helper, min API 26 — our minSdk. rfd on its
 # own has no Android backend (run #109: `FileDialog:
 # AsyncFilePickerDialogImpl` not satisfied), so the app must not
-# depend on it directly; robius gates rfd to desktop internally.
+# depend on it ungated; robius gates rfd to desktop internally,
+# and the direct rfd dependency below is gated the same way.
 robius-file-picker = "0.3.1"
 # QR code for the invite link (`src/invite_qr.rs`), rendered to a
 # grayscale PNG the UI shows next to the invite text. Only the
@@ -91,7 +100,7 @@ png = "0.18"
 # not cover (GIF: Slint enables only PNG + JPEG — see
 # `decode_image_bytes`). Default features off, only the formats
 # the UI previews; pure Rust, no native deps.
-image = { version = "0.25", default-features = false, features = ["gif", "png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["gif", "png", "jpeg", "webp"] }
 # QR decoding for the camera scanner (`src/qr_scan.rs`): `rqrr`
 # 0.10 is pure Rust (detects + decodes QR codes from a grayscale
 # buffer, no `image` crate needed — default features off, so the
@@ -128,6 +137,18 @@ android-native-keyring-store = "2"
 # uses the JNI ClipboardManager in `src/android.rs`).
 [target.'cfg(not(target_os = "android"))'.dependencies]
 arboard = "3"
+
+# Native desktop save dialog for backup export
+# (`src/backup_save_app.rs`). robius-file-picker has no
+# save-dialog-returns-a-path call — `save_data` is a whole-file
+# byte buffer (backup back in RAM) and `save_to_downloads`
+# shows no dialog — so desktop uses rfd directly, the same
+# backend robius wraps there, and streams the backup to the
+# chosen path. Gated to desktop targets only: rfd has no
+# Android backend and must never enter the APK build. Already
+# in the lockfile transitively via robius (0.17.2).
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
+rfd = "0.17"
 
 # Terminal echo control for the CLI passphrase prompt
 # (`TerminalEchoGuard` in src/lib.rs): tcgetattr/tcsetattr so
@@ -226,6 +247,10 @@ name = "android.permission.REQUEST_INSTALL_PACKAGES"
 name = "android.permission.ACCESS_LOCAL_NETWORK"
 [[package.metadata.android.uses_permission]]
 name = "android.permission.WAKE_LOCK"
+[[package.metadata.android.uses_permission]]
+name = "android.permission.VIBRATE"
+[[package.metadata.android.uses_permission]]
+name = "android.permission.USE_FULL_SCREEN_INTENT"
 [[package.metadata.android.uses_permission]]
 name = "android.permission.USE_BIOMETRIC"
 

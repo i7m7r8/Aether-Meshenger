@@ -147,6 +147,8 @@ pub const MANIFEST_PERMISSIONS: &[&str] = &[
     "android.permission.REQUEST_INSTALL_PACKAGES",
     "android.permission.ACCESS_LOCAL_NETWORK",
     "android.permission.WAKE_LOCK",
+    "android.permission.VIBRATE",
+    "android.permission.USE_FULL_SCREEN_INTENT",
 ];
 /// Fine location: the precise GPS fix live location sharing uses.
 /// Declared in the manifest, but deliberately NOT in
@@ -214,6 +216,13 @@ pub const INSTALL_TIME_PERMISSIONS: &[&str] = &[
     "android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION",
     // CallService's bounded partial wake lock (active calls only).
     "android.permission.WAKE_LOCK",
+    // Incoming-call vibration in vibrate ringer mode.
+    "android.permission.VIBRATE",
+    // Full-screen incoming-call notification. Normal
+    // permission; Android 14+ additionally gates it behind
+    // a per-app grant for non-calling apps, checked through
+    // `PushNotifications.canUseFullScreenIntent`.
+    "android.permission.USE_FULL_SCREEN_INTENT",
 ];
 /// File name of the encrypted-file fallback for the store key, as used
 /// by `obtain_store_key` in `src/lib.rs`.
@@ -1049,9 +1058,12 @@ pub fn request_gps_fix(
 
 /// The JNI half of [`request_gps_fix`]: call the static
 /// `GpsFixHelper.getFix(Context, long)` and decode its
-/// `double[] {lat, lon, accuracy, source, altitude}` (source
-/// 1 = GPS, 2 = network; altitude metres above sea level,
-/// NaN when the fix has no height). A `null` return means
+/// `double[] {lat, lon, accuracy, source, altitude,
+/// fixTimeMillis}` (source 1 = GPS, 2 = network; altitude
+/// metres above sea level, NaN when the fix has no height;
+/// fixTimeMillis is the epoch millis the fix was measured,
+/// so a last-known fix states its real age). A `null`
+/// return means
 /// the helper waited the
 /// full timeout with no usable fix. Split out like
 /// [`copy_text_to_clipboard_via_vm`] so the call shapes can be
@@ -1086,14 +1098,15 @@ fn request_gps_fix_via_vm(
         let raw = result.l()?;
         let array = env.cast_local::<jni::objects::JDoubleArray>(raw)?;
         let length = array.len(env)?;
-        // 5 with altitude; 4 tolerated so an older helper
-        // class still yields a fix (height unknown).
-        if length != 4 && length != 5 {
+        // 6 with fix time; 5/4 tolerated so an older helper
+        // class still yields a fix (height / fix time
+        // unknown, never invented).
+        if !(4..=6).contains(&length) {
             return Ok(None);
         }
-        let mut values = [f64::NAN; 5];
+        let mut values = [f64::NAN; 6];
         array.get_region(env, 0, &mut values[..length])?;
-        let [lat, lon, accuracy, source, altitude] = values;
+        let [lat, lon, accuracy, source, altitude, fix_time_millis] = values;
         let fix = match source {
             1.0 => LocationFix::gps(lat, lon, accuracy),
             2.0 => LocationFix::network(lat, lon, accuracy),
@@ -1102,8 +1115,15 @@ fn request_gps_fix_via_vm(
             ))),
         }
         // NaN/implausible altitude drops to unknown inside
-        // with_elevation; the fix itself stays usable.
-        .map(|fix| fix.with_elevation(Some(altitude)));
+        // with_elevation; the fix itself stays usable. The
+        // measurement time rides along the same way: absent
+        // or non-finite is unknown, never "now".
+        .map(|fix| {
+            fix.with_elevation(Some(altitude)).with_fix_millis(
+                (fix_time_millis.is_finite() && fix_time_millis > 0.0)
+                    .then_some(fix_time_millis as u64),
+            )
+        });
         // An invalid fix (out-of-range coordinates, unknown
         // accuracy) is no fix, never a shareable position.
         Ok(fix.ok())
@@ -2240,11 +2260,16 @@ pub fn on_android_lifecycle_event(event: &slint::android::android_activity::Poll
 /// (`org.aether.CallService`, declared in the manifest with
 /// `foregroundServiceType="microphone|camera"`). The service
 /// holds a partial wake lock and a call notification, so a call
-/// survives the app being backgrounded. Returns `false` when the
-/// activity is not published yet or the JNI call fails.
+/// survives the app being backgrounded. `video` must say
+/// whether the call actually uses the camera: Android 14+
+/// verifies the runtime permission behind every claimed
+/// foreground-service type, so claiming the camera type for
+/// an audio call throws in the service when CAMERA was never
+/// granted. Returns `false` when the activity is not
+/// published yet or the JNI call fails.
 #[cfg(target_os = "android")]
 #[must_use]
-pub fn start_call_service() -> bool {
+pub fn start_call_service(video: bool) -> bool {
     let Some(app) = android_app() else {
         return false;
     };
@@ -2252,7 +2277,7 @@ pub fn start_call_service() -> bool {
         return false;
     };
     let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
-    call_service_via_vm(&vm, activity_raw, true)
+    call_service_via_vm(&vm, activity_raw, true, video)
 }
 
 /// Stop the foreground call service. Returns `false` when the
@@ -2267,13 +2292,18 @@ pub fn stop_call_service() -> bool {
         return false;
     };
     let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
-    call_service_via_vm(&vm, activity_raw, false)
+    call_service_via_vm(&vm, activity_raw, false, false)
 }
 
 /// Start or stop `org.aether.CallService` over JNI (see
 /// [`copy_text_to_clipboard_via_vm`] for why this is split out).
 #[cfg(target_os = "android")]
-fn call_service_via_vm(vm: &jni::JavaVM, activity_raw: jni::sys::jobject, start: bool) -> bool {
+fn call_service_via_vm(
+    vm: &jni::JavaVM,
+    activity_raw: jni::sys::jobject,
+    start: bool,
+    video: bool,
+) -> bool {
     let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
         // Safety: `activity_raw` is the live activity reference,
         // and the wrapper is a non-owning borrow tied to this JNI
@@ -2289,6 +2319,20 @@ fn call_service_via_vm(vm: &jni::JavaVM, activity_raw: jni::sys::jobject, start:
             ],
         )?;
         if start {
+            // CallService.EXTRA_VIDEO: claim the camera
+            // foreground-service type only for a video call
+            // (see `start_call_service`).
+            let extra_video = env.new_string("org.aether.CALL_VIDEO")?;
+            env.call_method(
+                &intent,
+                jni::jni_str!("putExtra"),
+                jni::jni_sig!("(Ljava/lang/String;Z)Landroid/content/Intent;"),
+                &[
+                    jni::objects::JValue::Object(extra_video.as_ref()),
+                    jni::objects::JValue::Bool(video),
+                ],
+            )?
+            .l()?;
             env.call_method(
                 &activity,
                 jni::jni_str!("startForegroundService"),

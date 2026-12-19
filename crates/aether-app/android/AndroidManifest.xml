@@ -70,6 +70,20 @@
          Normal permission. No other wake lock is taken anywhere:
          the node does not keep the CPU awake in the background. -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Incoming-call vibration in vibrate ringer mode
+         (PushNotifications.playRingtone). Normal permission. -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- Full-screen incoming-call notification
+         (PushNotifications.showIncomingCallNotification):
+         a ringing call takes over a locked / dark screen
+         with Answer / Decline, like a system call, instead
+         of only ringing while the app is backgrounded.
+         Normal permission, but Android 14+ only grants it
+         by default to calling / alarm apps; otherwise the
+         user grants it in system Settings and the call
+         still posts as a heads-up CallStyle notification
+         (Settings push status says which). -->
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
     <!-- Screen-lock biometric prompt (BiometricUnlockActivity).
          Normal permission; the prompt itself is the consent. -->
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
@@ -240,6 +254,21 @@
         <receiver
             android:name="org.aether.NotificationActionReceiver"
             android:exported="false" />
+
+        <!-- Full-screen incoming-call surface (see
+             IncomingCallActivity.java): the full-screen
+             intent target of the ringing-call notification.
+             Shows only the ringing call over the keyguard,
+             never the chats. Not exported. -->
+        <activity
+            android:name="org.aether.IncomingCallActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTop"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|screenLayout|smallestScreenSize|density|layoutDirection|uiMode"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
 
         <!-- Notification tap target: opens the exact conversation
              (see NotificationOpenActivity.java). Transparent,

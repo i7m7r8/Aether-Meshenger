@@ -3,12 +3,14 @@ package org.aether;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
+import android.util.Log;
 
 /**
  * Foreground service for an active call.
@@ -22,9 +24,15 @@ import android.os.PowerManager;
  *
  * {@code startForeground} must be called within ~5 seconds of
  * {@code startForegroundService} or the system kills the app, so
- * {@link #onStartCommand} does it immediately. The
- * microphone|camera foreground service types (API 29+) match what
- * a call uses; on API 26-28 the untyped overload is used.
+ * {@link #onStartCommand} does it immediately. The foreground
+ * service type matches what the call actually uses: microphone
+ * for an audio call, microphone|camera for a video call (the
+ * {@link #EXTRA_VIDEO} extra from Rust). Claiming the camera
+ * type for an audio call is not harmless on Android 14+: the
+ * system verifies the runtime permission for every claimed
+ * type and throws {@code SecurityException} when CAMERA was
+ * never granted — exactly the state of a user who only ever
+ * made audio calls. On API 26-28 the untyped overload is used.
  *
  * Declared in android/AndroidManifest.xml with
  * {@code foregroundServiceType="microphone|camera"}.
@@ -38,8 +46,13 @@ import android.os.PowerManager;
  * claim otherwise.
  */
 public class CallService extends Service {
+    private static final String TAG = "aether-call";
+
     /** Notification channel id for the ongoing-call notification. */
     public static final String CHANNEL_ID = "aether-call";
+
+    /** Start-intent extra: true when the call uses the camera. */
+    public static final String EXTRA_VIDEO = "org.aether.CALL_VIDEO";
 
     private static final int NOTIFICATION_ID = 1;
 
@@ -71,18 +84,38 @@ public class CallService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         // startForeground FIRST: it has a ~5 second deadline, and
         // nothing (least of all the wake lock) may throw before it.
-        Notification notification = new Notification.Builder(this, CHANNEL_ID)
-                .setContentTitle("aether call")
+        // Tap returns to the call screen; before this the
+        // ongoing notification was a dead end.
+        Intent launch = getPackageManager().getLaunchIntentForPackage(getPackageName());
+        PendingIntent contentIntent = launch == null ? null : PendingIntent.getActivity(
+                this, NOTIFICATION_ID,
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                        | Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        Notification.Builder builder = new Notification.Builder(this, CHANNEL_ID)
+                .setContentTitle("AetherMesh call")
                 .setContentText("Call in progress")
                 .setSmallIcon(android.R.drawable.ic_menu_call)
+                .setCategory(Notification.CATEGORY_CALL)
+                .setVisibility(Notification.VISIBILITY_PRIVATE)
                 .setOngoing(true)
-                .build();
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            int type = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                    | ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA;
-            startForeground(NOTIFICATION_ID, notification, type);
-        } else {
-            startForeground(NOTIFICATION_ID, notification);
+                .setOnlyAlertOnce(true);
+        if (contentIntent != null) {
+            builder.setContentIntent(contentIntent);
+        }
+        Notification notification = builder.build();
+        boolean video = intent != null && intent.getBooleanExtra(EXTRA_VIDEO, false);
+        if (!promote(notification, video)) {
+            // No type combination was accepted (permission
+            // revoked mid-call, background-start refusal):
+            // stop rather than crash the app or linger as a
+            // started service that never promoted — Android
+            // kills the process for the latter. The call
+            // itself continues in-process; it just loses
+            // foreground importance, which Rust's call
+            // diagnostics already surface as a risk.
+            stopSelf(startId);
+            return START_NOT_STICKY;
         }
         if (wakeLock != null) {
             try {
@@ -99,6 +132,50 @@ public class CallService extends Service {
             }
         }
         return START_NOT_STICKY;
+    }
+
+    /**
+     * Promote to foreground with the narrowest type set the
+     * call needs. Android 14+ verifies the runtime
+     * permission behind every claimed type, and a
+     * while-in-use permission (mic/camera) does not count
+     * while the app is backgrounded — answering from the
+     * full-screen surface on a locked phone is exactly that
+     * case. A refused camera claim retries microphone-only
+     * (audio keeps flowing; video resumes when the app
+     * comes forward) instead of crashing the process with
+     * an uncaught SecurityException.
+     */
+    private boolean promote(Notification notification, boolean video) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            try {
+                startForeground(NOTIFICATION_ID, notification);
+                return true;
+            } catch (RuntimeException e) {
+                Log.w(TAG, "startForeground refused", e);
+                return false;
+            }
+        }
+        int microphone = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+        int wanted = video
+                ? microphone | ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                : microphone;
+        try {
+            startForeground(NOTIFICATION_ID, notification, wanted);
+            return true;
+        } catch (RuntimeException e) {
+            Log.w(TAG, "startForeground refused for type " + wanted, e);
+        }
+        if (wanted == microphone) {
+            return false;
+        }
+        try {
+            startForeground(NOTIFICATION_ID, notification, microphone);
+            return true;
+        } catch (RuntimeException e) {
+            Log.w(TAG, "startForeground refused for microphone type", e);
+            return false;
+        }
     }
 
     @Override

@@ -8,5 +8,15 @@ fn main() {
     // script output would silently skip the deny-warnings check
     // when the variable toggles or CI restores a warm target cache.
     println!("cargo:rerun-if-env-changed=SLINT_COMPILER_DENY_WARNINGS");
-    slint_build::compile("ui/app.slint").expect("failed to compile Slint UI");
+    // The TalkBack bridge walks the accessible tree through
+    // `ElementHandle`, whose descendant traversal needs Slint
+    // debug info in the generated code. Android (any profile)
+    // and host debug builds (the snapshot integration test)
+    // only: desktop release already exposes the tree through
+    // AccessKit and does not pay the size/id-exposure cost.
+    let target = std::env::var("TARGET").unwrap_or_default();
+    let profile = std::env::var("PROFILE").unwrap_or_default();
+    let config = slint_build::CompilerConfiguration::new()
+        .with_debug_info(target.contains("android") || profile == "debug");
+    slint_build::compile_with_config("ui/app.slint", config).expect("failed to compile Slint UI");
 }

@@ -153,7 +153,7 @@ pub enum NodePolicyReason {
 /// The bools are independent platform facts (charging,
 /// saver, metered, foreground, call, pending), not states of
 /// one machine, so `struct_excessive_bools` is allowed here.
-#[allow(clippy::struct_excessive_bools)]
+#[expect(clippy::struct_excessive_bools)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodePowerContext {
     /// Charge level, 0–100 (clamped). `None` means the

@@ -136,7 +136,7 @@ impl<W: Write> ChunkWriter<W> {
         SysRng
             .try_fill_bytes(&mut salt)
             .expect("OS random source unavailable");
-        let key = zeroize::Zeroizing::new(derive_store_key(passphrase, &salt)?);
+        let key = derive_store_key(passphrase, &salt)?;
         inner.write_all(MAGIC)?;
         inner.write_all(&salt)?;
         Ok(Self {
@@ -228,7 +228,7 @@ impl<R: Read> ChunkReader<R> {
         inner
             .read_exact(&mut salt)
             .map_err(|_| anyhow::anyhow!("backup file is too short to be valid"))?;
-        let key = zeroize::Zeroizing::new(derive_store_key(passphrase, &salt)?);
+        let key = derive_store_key(passphrase, &salt)?;
         Ok(Self {
             inner,
             key,
@@ -302,6 +302,14 @@ impl<R: Read> ChunkReader<R> {
         self.plain = plain;
         self.pos = 0;
         Ok(())
+    }
+}
+
+impl<R: Read> Drop for ChunkReader<R> {
+    fn drop(&mut self) {
+        // The last decrypted chunk (identity hex, record JSON)
+        // must not linger in freed memory after the pass.
+        zeroize::Zeroize::zeroize(&mut self.plain);
     }
 }
 
@@ -488,6 +496,277 @@ pub(crate) fn export_streaming<W: Write>(
     })
 }
 
+/// What the restore preview promised, bound into the apply
+/// pass. The picker hands back a path (desktop/iOS: the real
+/// file; Android: a cache-dir temp copy), and the file at that
+/// path can change between preview and confirm — swapped,
+/// overwritten by a sync tool, or truncated. Without this
+/// binding, confirm would restore whatever is there now while
+/// the registration-lock gate and the counts the user approved
+/// came from the previewed file. The apply pass therefore
+/// re-checks identity (by hash — the identity hex itself is
+/// secret material and is not retained), creation time, every
+/// count and the registration-lock record inside the store
+/// transaction: a mismatch fails the producer, so the store
+/// rolls back untouched. Media files written before a late
+/// (count) mismatch are hash-named orphans, as with any failed
+/// restore; an identity/creation mismatch fails on the meta
+/// record, before any media is written.
+pub(crate) struct ExpectedBackup {
+    identity_hash: String,
+    created_at_millis: u64,
+    records: u64,
+    contacts: u64,
+    conversations: u64,
+    messages: u64,
+    media_files: u64,
+    media_bytes: u64,
+    reg_lock: Option<RegistrationLockRecord>,
+    space: RestoreSpaceEstimate,
+}
+
+impl ExpectedBackup {
+    /// Bind a preview summary (and the registration-lock
+    /// record the preview found) for the confirm pass.
+    pub(crate) fn from_preview(
+        summary: &BackupSummary,
+        reg_lock: Option<&RegistrationLockRecord>,
+        space: RestoreSpaceEstimate,
+    ) -> Self {
+        Self {
+            identity_hash: aether_crypto::blake3_hex(summary.identity.to_hex().as_bytes()),
+            created_at_millis: summary.created_at_millis,
+            records: summary.records as u64,
+            contacts: summary.contacts as u64,
+            conversations: summary.conversations as u64,
+            messages: summary.messages as u64,
+            media_files: summary.media_files as u64,
+            media_bytes: summary.media_bytes,
+            reg_lock: reg_lock.cloned(),
+            space,
+        }
+    }
+
+    fn check_meta(&self, meta: &BackupMeta) -> anyhow::Result<()> {
+        if aether_crypto::blake3_hex(meta.identity.as_bytes()) != self.identity_hash
+            || meta.created_at_millis != self.created_at_millis
+        {
+            anyhow::bail!("backup file changed since it was previewed — pick it again");
+        }
+        Ok(())
+    }
+
+    fn check_end(
+        &self,
+        end: &BackupEnd,
+        reg_lock: Option<&RegistrationLockRecord>,
+    ) -> anyhow::Result<()> {
+        if end.records != self.records
+            || end.contacts != self.contacts
+            || end.conversations != self.conversations
+            || end.messages != self.messages
+            || end.media_files != self.media_files
+            || end.media_bytes != self.media_bytes
+            || reg_lock != self.reg_lock.as_ref()
+        {
+            anyhow::bail!("backup file changed since it was previewed — pick it again");
+        }
+        Ok(())
+    }
+}
+
+impl ExpectedBackup {
+    /// Space estimate bound at preview time (media that will
+    /// actually be written, given what already sits in
+    /// `downloads/`, plus store growth and margin).
+    pub(crate) fn space_estimate(&self) -> RestoreSpaceEstimate {
+        self.space
+    }
+}
+
+/// Estimated additional free space a restore needs on the
+/// data directory's filesystem. An estimate, not a guarantee:
+/// the store transaction's exact growth depends on redb page
+/// reuse and index sizes, so the figure carries margin and a
+/// mid-restore disk-full still rolls the store back. Its job
+/// is to refuse the obvious case — gigabytes of media onto a
+/// nearly full phone — before anything is written, instead of
+/// failing halfway and leaving hash-named media orphans.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RestoreSpaceEstimate {
+    /// Media bytes that will actually be written (files
+    /// already in `downloads/` under their restored name are
+    /// not rewritten and do not count), plus per-file
+    /// allocation slack.
+    pub(crate) media_bytes_to_write: u64,
+    /// Estimated store-file growth for the replace
+    /// transaction: encrypted rows plus derived indexes
+    /// (word/trigram/conversation), which multiply text.
+    pub(crate) store_bytes: u64,
+    /// Total additional free space to require, margin included.
+    pub(crate) required_bytes: u64,
+}
+
+/// Build a [`RestoreSpaceEstimate`] from observed parts.
+/// `media_bytes_to_write` already includes per-file slack;
+/// `row_bytes` is the plaintext row payload total.
+pub(crate) fn estimate_restore_space(
+    media_bytes_to_write: u64,
+    row_bytes: u64,
+    records: u64,
+    messages: u64,
+) -> RestoreSpaceEstimate {
+    // Encrypted row values are close to plaintext size; the
+    // derived indexes are the multiplier (a trigram entry per
+    // distinct 3-char window, word postings, conversation
+    // postings), hence row bytes counted fourfold plus a
+    // per-message allowance and a fixed base for table roots
+    // and the identity/settings writes after the transaction.
+    let store_bytes = row_bytes
+        .saturating_mul(4)
+        .saturating_add(messages.saturating_mul(2048))
+        .saturating_add(records.saturating_mul(256))
+        .saturating_add(1024 * 1024);
+    let subtotal = media_bytes_to_write.saturating_add(store_bytes);
+    // Margin for filesystem allocation granularity, redb
+    // copy-on-write page churn and other apps writing
+    // concurrently: 5% of the subtotal, at least 2 MiB.
+    let margin = (subtotal / 20).max(2 * 1024 * 1024);
+    RestoreSpaceEstimate {
+        media_bytes_to_write,
+        store_bytes,
+        required_bytes: subtotal.saturating_add(margin),
+    }
+}
+
+/// Human size for space messages (`1.5 GB`, `320 MB`).
+pub(crate) fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1000.0 && unit < UNITS.len() - 1 {
+        value /= 1000.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+pub(crate) fn insufficient_space_message(required: u64, available: u64) -> String {
+    format!(
+        "not enough free space to restore this backup (needs about {}, free {}) — free up space and try again",
+        format_bytes(required),
+        format_bytes(available)
+    )
+}
+
+/// Free bytes available to this process on the filesystem
+/// holding `path` (nearest existing ancestor), or `None` when
+/// the platform query is unavailable or fails — callers then
+/// proceed without the pre-check rather than blocking a
+/// restore on a broken probe; the store transaction still
+/// rolls back on a real disk-full. Note this is filesystem
+/// free space: an Android per-app quota below that is not
+/// visible to `statvfs`, so the check can pass and the write
+/// still fail, never the reverse.
+pub(crate) fn available_space_bytes(path: &Path) -> Option<u64> {
+    let existing = path.ancestors().find(|ancestor| ancestor.exists())?;
+    available_space_bytes_existing(existing)
+}
+
+#[cfg(unix)]
+#[allow(unsafe_code)] // statvfs(2) on a NUL-terminated path copy
+fn available_space_bytes_existing(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `c_path` is a live NUL-terminated string for the
+    // call; `stat` is fully overwritten by statvfs on success
+    // and only read when it returns 0.
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_path.as_ptr(), &raw mut stat) } != 0 {
+        return None;
+    }
+    // f_bavail: blocks available to unprivileged users (the
+    // reserved-block-adjusted figure). Field widths vary by
+    // libc (Android/Linux/macOS), hence the u128 funnel.
+    let blocks = u128::try_from(stat.f_bavail).ok()?;
+    let block_size = u128::try_from(stat.f_frsize)
+        .ok()
+        .filter(|size| *size > 0)?;
+    u64::try_from(blocks.saturating_mul(block_size))
+        .ok()
+        .or(Some(u64::MAX))
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)] // GetDiskFreeSpaceExW on a NUL-terminated wide path
+fn available_space_bytes_existing(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            directory_name: *const u16,
+            free_bytes_available_to_caller: *mut u64,
+            total_number_of_bytes: *mut u64,
+            total_number_of_free_bytes: *mut u64,
+        ) -> i32;
+    }
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut available: u64 = 0;
+    // SAFETY: `wide` is a live NUL-terminated UTF-16 string
+    // for the call; the out-pointers are valid and the two
+    // totals we do not need are null, as the API allows.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &raw mut available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(available)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn available_space_bytes_existing(_path: &Path) -> Option<u64> {
+    None
+}
+
+/// `Some((required, available))` when the filesystem holding
+/// `data_dir` provably has less free space than the estimate
+/// requires; `None` when there is enough, or when free space
+/// cannot be determined on this platform.
+pub(crate) fn restore_space_shortfall(
+    data_dir: &Path,
+    estimate: RestoreSpaceEstimate,
+) -> Option<(u64, u64)> {
+    let available = available_space_bytes(data_dir)?;
+    (available < estimate.required_bytes).then_some((estimate.required_bytes, available))
+}
+
+/// Refuse a restore up front when free space provably cannot
+/// hold it, before any media file or store page is written.
+///
+/// # Errors
+///
+/// Returns a localisable error naming the estimated need and
+/// the free space when the pre-check fails.
+pub(crate) fn ensure_restore_space(
+    data_dir: &Path,
+    estimate: RestoreSpaceEstimate,
+) -> anyhow::Result<()> {
+    if let Some((required, available)) = restore_space_shortfall(data_dir, estimate) {
+        anyhow::bail!(insufficient_space_message(required, available));
+    }
+    Ok(())
+}
+
 /// What one pass over a v4 stream observed.
 struct ScanOutcome {
     summary: BackupSummary,
@@ -495,6 +774,7 @@ struct ScanOutcome {
     settings: SettingsRecord,
     saw_settings_row: bool,
     reg_lock: Option<RegistrationLockRecord>,
+    space: RestoreSpaceEstimate,
 }
 
 /// Read one record header; `Ok(None)` at clean plaintext EOF.
@@ -509,12 +789,34 @@ fn read_record_header<R: Read>(reader: &mut R) -> anyhow::Result<Option<(u8, u64
 }
 
 /// Read a whole record payload. Only used for bounded records
-/// (meta, end, one store row); media payloads stream.
-fn read_payload<R: Read>(reader: &mut R, len: u64) -> anyhow::Result<Vec<u8>> {
-    let len = usize::try_from(len)
-        .map_err(|_| anyhow::anyhow!("backup record too large for this device"))?;
-    let mut payload = vec![0u8; len];
-    reader.read_exact(&mut payload)?;
+/// (meta, end, one store row); media payloads stream. The
+/// buffer grows only as bytes actually arrive: `len` is a
+/// claimed length inside an authenticated stream, and a
+/// crafted backup (valid passphrase, hostile author) must not
+/// be able to force a multi-gigabyte allocation by claiming
+/// one. A genuinely huge record (one enormous message body)
+/// still reads in full — unlimited, but paid for byte by byte.
+/// The payload is plaintext (meta carries the identity), so it
+/// is wiped on drop and on the error path.
+fn read_payload<R: Read>(reader: &mut R, len: u64) -> anyhow::Result<zeroize::Zeroizing<Vec<u8>>> {
+    let mut payload = zeroize::Zeroizing::new(Vec::with_capacity(
+        usize::try_from(len.min(COPY_BYTES as u64)).unwrap_or(0),
+    ));
+    let mut buffer = vec![0u8; COPY_BYTES];
+    let mut remaining = len;
+    while remaining > 0 {
+        let want = remaining.min(COPY_BYTES as u64) as usize;
+        match reader.read(&mut buffer[..want]) {
+            Ok(0) => {
+                anyhow::bail!("backup decryption failed: wrong passphrase or corrupt file")
+            }
+            Ok(read) => {
+                payload.extend_from_slice(&buffer[..read]);
+                remaining -= read as u64;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
     Ok(payload)
 }
 
@@ -522,15 +824,24 @@ fn read_payload<R: Read>(reader: &mut R, len: u64) -> anyhow::Result<Vec<u8>> {
 /// rules as the legacy restore: final name component only,
 /// content-hash prefix, never escapes the downloads directory.
 fn restored_media_path(data_dir: &Path, header: &MediaHeader) -> Option<PathBuf> {
+    media_target_path(data_dir, &header.blake3_hex, header.file_name.as_deref())
+}
+
+/// Restored-media target for one embedded file, shared with
+/// the legacy restore's space estimate so both formats agree
+/// on which files already exist and will not be rewritten.
+pub(crate) fn media_target_path(
+    data_dir: &Path,
+    blake3_hex: &str,
+    file_name: Option<&str>,
+) -> Option<PathBuf> {
     let downloads = data_dir.join("downloads");
-    let safe_name = header
-        .file_name
-        .as_deref()
+    let safe_name = file_name
         .and_then(|name| Path::new(name).file_name())
         .map(|name| name.to_string_lossy().into_owned())
         .filter(|name| !name.is_empty() && !name.starts_with('.'))
         .unwrap_or_else(|| "media".to_string());
-    let short_hash: String = header.blake3_hex.chars().take(16).collect();
+    let short_hash: String = blake3_hex.chars().take(16).collect();
     let path = downloads.join(format!("{short_hash}-{safe_name}"));
     (path.parent() == Some(downloads.as_path())).then_some(path)
 }
@@ -625,13 +936,22 @@ fn scan<R: Read>(
     reader: R,
     passphrase: &str,
     data_dir: Option<&Path>,
+    // Where restored media would land, for the space estimate
+    // only: files already there are not rewritten. Distinct
+    // from `data_dir`, which actually writes — the preview
+    // pass probes without writing anything.
+    probe_dir: Option<&Path>,
     mut row_writer: Option<&mut BackupRowWriter<'_>>,
+    expected: Option<&ExpectedBackup>,
 ) -> anyhow::Result<ScanOutcome> {
     let mut reader = ChunkReader::new(reader, passphrase)?;
     let mut meta: Option<BackupMeta> = None;
     let mut restored: HashMap<String, String> = HashMap::new();
     let (mut records, mut contacts, mut conversations, mut messages) = (0u64, 0u64, 0u64, 0u64);
     let (mut media_files, mut media_bytes) = (0u64, 0u64);
+    let mut media_bytes_to_write = 0u64;
+    let mut counted_media: HashSet<String> = HashSet::new();
+    let mut row_bytes = 0u64;
     let mut saw_settings_row = false;
     let mut reg_lock = None;
     let mut phase = 0u8; // 0 = meta, 1 = media, 2 = rows, 3 = done
@@ -645,6 +965,9 @@ fn scan<R: Read>(
                     serde_json::from_slice(&read_payload(&mut reader, payload_len)?)?;
                 if parsed.version == 0 || parsed.version > crate::BACKUP_VERSION {
                     anyhow::bail!("unsupported backup version {}", parsed.version);
+                }
+                if let Some(expected) = expected {
+                    expected.check_meta(&parsed)?;
                 }
                 meta = Some(parsed);
                 phase = 1;
@@ -664,6 +987,24 @@ fn scan<R: Read>(
                 if payload_len != 4 + header_len + header.size_bytes {
                     anyhow::bail!("backup decryption failed: wrong passphrase or corrupt file");
                 }
+                // Space accounting before the bytes stream:
+                // count each distinct target once, and not at
+                // all when the file already sits in downloads/
+                // (consume_media then writes nothing).
+                let target = probe_dir
+                    .or(data_dir)
+                    .and_then(|dir| restored_media_path(dir, &header));
+                let count_key = target.as_ref().map_or_else(
+                    || header.blake3_hex.clone(),
+                    |path| path.to_string_lossy().into_owned(),
+                );
+                if counted_media.insert(count_key)
+                    && !target.as_ref().is_some_and(|path| path.exists())
+                {
+                    media_bytes_to_write = media_bytes_to_write
+                        .saturating_add(header.size_bytes)
+                        .saturating_add(4096);
+                }
                 if let Some(path) = consume_media(&mut reader, &header, data_dir)? {
                     restored.insert(header.blake3_hex.clone(), path);
                 }
@@ -672,6 +1013,7 @@ fn scan<R: Read>(
             }
             RECORD_ROW if phase == 1 || phase == 2 => {
                 phase = 2;
+                row_bytes = row_bytes.saturating_add(payload_len);
                 let payload = read_payload(&mut reader, payload_len)?;
                 if payload.len() < 2 {
                     anyhow::bail!("backup decryption failed: wrong passphrase or corrupt file");
@@ -754,6 +1096,9 @@ fn scan<R: Read>(
                 if end != observed {
                     anyhow::bail!("backup decryption failed: wrong passphrase or corrupt file");
                 }
+                if let Some(expected) = expected {
+                    expected.check_end(&end, reg_lock.as_ref())?;
+                }
                 phase = 3;
                 break;
             }
@@ -785,6 +1130,7 @@ fn scan<R: Read>(
         settings: meta.settings,
         saw_settings_row,
         reg_lock,
+        space: estimate_restore_space(media_bytes_to_write, row_bytes, records, messages),
     })
 }
 
@@ -800,29 +1146,64 @@ pub(crate) fn inspect_streaming<R: Read>(
     reader: R,
     passphrase: &str,
 ) -> anyhow::Result<(BackupSummary, Option<RegistrationLockRecord>)> {
-    let outcome = scan(reader, passphrase, None, None)?;
+    let outcome = scan(reader, passphrase, None, None, None, None)?;
     Ok((outcome.summary, outcome.reg_lock))
+}
+
+/// As [`inspect_streaming`], plus the restore space estimate
+/// probed against `data_dir` (media already in `downloads/`
+/// excluded). The preview pass writes nothing.
+///
+/// # Errors
+///
+/// As [`inspect_streaming`].
+pub(crate) fn inspect_streaming_for_restore<R: Read>(
+    reader: R,
+    passphrase: &str,
+    data_dir: &Path,
+) -> anyhow::Result<(
+    BackupSummary,
+    Option<RegistrationLockRecord>,
+    RestoreSpaceEstimate,
+)> {
+    let outcome = scan(reader, passphrase, None, Some(data_dir), None, None)?;
+    Ok((outcome.summary, outcome.reg_lock, outcome.space))
 }
 
 /// Restore a v4 backup stream: media files stream to
 /// `<data_dir>/downloads/` hash-verified, then rows stream into
 /// one store transaction that replaces current data. A failure
-/// anywhere rolls the store back untouched.
+/// anywhere rolls the store back untouched. When `expected`
+/// is set (the preview→confirm path), the stream must still be
+/// the previewed backup — see [`ExpectedBackup`].
 ///
 /// # Errors
 ///
-/// Returns an error if the stream is malformed, truncated, or
-/// the passphrase is wrong.
+/// Returns an error if the stream is malformed, truncated, the
+/// passphrase is wrong, or the file changed since preview.
 pub(crate) fn apply_streaming<R: Read>(
     store: &Store,
     reader: R,
     passphrase: &str,
     data_dir: Option<&Path>,
+    expected: Option<&ExpectedBackup>,
 ) -> anyhow::Result<BackupSummary> {
+    // Free-space pre-check before the transaction (and before
+    // any media file) when the preview bound an estimate.
+    if let (Some(dir), Some(expected)) = (data_dir, expected) {
+        ensure_restore_space(dir, expected.space_estimate())?;
+    }
     let mut outcome: Option<ScanOutcome> = None;
     store
         .import_backup_rows(true, |writer| -> anyhow::Result<()> {
-            outcome = Some(scan(reader, passphrase, data_dir, Some(writer))?);
+            outcome = Some(scan(
+                reader,
+                passphrase,
+                data_dir,
+                data_dir,
+                Some(writer),
+                expected,
+            )?);
             Ok(())
         })
         .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -874,7 +1255,7 @@ mod tests {
     use std::io::Cursor;
 
     fn test_store(dir: &Path) -> Store {
-        Store::open(dir.join("store.redb"), [7u8; 32]).unwrap()
+        Store::open(dir.join("store.redb"), zeroize::Zeroizing::new([7u8; 32])).unwrap()
     }
 
     fn identity() -> PersistedIdentity {
@@ -936,6 +1317,7 @@ mod tests {
             Cursor::new(&bytes),
             "correct horse battery",
             Some(dir2.path()),
+            None,
         )
         .unwrap();
         assert_eq!(restored.records, summary.records);
@@ -1012,7 +1394,8 @@ mod tests {
                 &store,
                 Cursor::new(&tampered),
                 "correct horse battery",
-                Some(dir.path())
+                Some(dir.path()),
+                None
             )
             .is_err()
         );
@@ -1023,5 +1406,193 @@ mod tests {
                 .as_deref(),
             Some("original")
         );
+    }
+
+    #[test]
+    fn apply_bound_to_preview_rejects_swapped_file() {
+        // Preview backup A, then the file at the picked path is
+        // replaced by backup B (same passphrase): confirm must
+        // refuse and leave the store untouched, not restore B
+        // under A's preview / registration-lock gate.
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path());
+        store
+            .put_app_state("known_peers", &"original".to_string())
+            .unwrap();
+        let mut bytes_a = Vec::new();
+        export_streaming(
+            &store,
+            &identity(),
+            &ExtraSettings::default(),
+            "correct horse battery",
+            &mut bytes_a,
+        )
+        .unwrap();
+        let (summary_a, reg_lock_a) =
+            inspect_streaming(Cursor::new(&bytes_a), "correct horse battery").unwrap();
+        let expected = ExpectedBackup::from_preview(
+            &summary_a,
+            reg_lock_a.as_ref(),
+            estimate_restore_space(0, 0, 0, 0),
+        );
+
+        let dir_b = tempfile::tempdir().unwrap();
+        let store_b = test_store(dir_b.path());
+        store_b
+            .put_app_state("known_peers", &"swapped".to_string())
+            .unwrap();
+        let mut bytes_b = Vec::new();
+        export_streaming(
+            &store_b,
+            &identity(),
+            &ExtraSettings::default(),
+            "correct horse battery",
+            &mut bytes_b,
+        )
+        .unwrap();
+        let err = apply_streaming(
+            &store,
+            Cursor::new(&bytes_b),
+            "correct horse battery",
+            Some(dir.path()),
+            Some(&expected),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("changed since it was previewed"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            store
+                .get_app_state::<String>("known_peers")
+                .unwrap()
+                .as_deref(),
+            Some("original")
+        );
+        // The previewed file itself still applies cleanly.
+        apply_streaming(
+            &store,
+            Cursor::new(&bytes_a),
+            "correct horse battery",
+            Some(dir.path()),
+            Some(&expected),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn read_payload_claimed_length_does_not_allocate() {
+        // A claimed multi-gigabyte record over a 3-byte stream
+        // must fail on the missing bytes, not try to allocate
+        // the claim first.
+        let mut short = Cursor::new(vec![1u8, 2, 3]);
+        assert!(read_payload(&mut short, u64::MAX).is_err());
+        let mut exact = Cursor::new(vec![1u8, 2, 3]);
+        assert_eq!(&*read_payload(&mut exact, 3).unwrap(), &[1, 2, 3]);
+    }
+
+    #[test]
+    fn restore_space_estimate_covers_media_store_and_margin() {
+        let estimate = estimate_restore_space(1_000_000_000, 10_000_000, 5_000, 4_000);
+        assert_eq!(estimate.media_bytes_to_write, 1_000_000_000);
+        // Store: rows x4 + per-message/per-record + 1 MiB base.
+        assert!(estimate.store_bytes > 40_000_000);
+        // Required adds at least the 2 MiB margin floor.
+        assert!(
+            estimate.required_bytes
+                >= estimate.media_bytes_to_write + estimate.store_bytes + 2 * 1024 * 1024
+        );
+        // Saturates instead of wrapping on absurd inputs.
+        let huge = estimate_restore_space(u64::MAX, u64::MAX, u64::MAX, u64::MAX);
+        assert_eq!(huge.required_bytes, u64::MAX);
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1_500_000), "1.5 MB");
+        assert_eq!(format_bytes(2_000_000_000), "2.0 GB");
+    }
+
+    #[test]
+    fn ensure_restore_space_refuses_only_provable_shortfall() {
+        let dir = tempfile::tempdir().unwrap();
+        // A real directory on a real filesystem: the probe
+        // answers on unix/windows and free space is positive.
+        #[cfg(any(unix, windows))]
+        assert!(available_space_bytes(dir.path()).is_some_and(|free| free > 0));
+        // A not-yet-created data dir probes its ancestor.
+        #[cfg(any(unix, windows))]
+        assert!(available_space_bytes(&dir.path().join("nope/deeper")).is_some());
+        // Tiny restore fits anywhere the probe can see.
+        ensure_restore_space(dir.path(), estimate_restore_space(0, 0, 0, 0)).unwrap();
+        // An impossible restore is refused before anything is
+        // written, with both figures in the message.
+        let impossible = RestoreSpaceEstimate {
+            media_bytes_to_write: u64::MAX / 2,
+            store_bytes: 0,
+            required_bytes: u64::MAX / 2,
+        };
+        #[cfg(any(unix, windows))]
+        {
+            let err = ensure_restore_space(dir.path(), impossible).unwrap_err();
+            assert!(
+                err.to_string().contains("not enough free space"),
+                "unexpected error: {err}"
+            );
+            assert!(restore_space_shortfall(dir.path(), impossible).is_some());
+        }
+    }
+
+    #[test]
+    fn inspect_for_restore_excludes_media_already_downloaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(dir.path());
+        let media_bytes = vec![7u8; 100_000];
+        let media_path = dir.path().join("photo.jpg");
+        std::fs::write(&media_path, &media_bytes).unwrap();
+        let hash = aether_crypto::blake3_hex(&media_bytes);
+        store
+            .put_media(&aether_store::MediaRecord {
+                id: "media-1".to_string(),
+                kind: "photo".to_string(),
+                file_name: Some("photo.jpg".to_string()),
+                mime_type: Some("image/jpeg".to_string()),
+                size_bytes: media_bytes.len() as u64,
+                blake3_hex: hash.clone(),
+                local_path: Some(media_path.to_string_lossy().into_owned()),
+            })
+            .unwrap();
+        let mut bytes = Vec::new();
+        export_streaming(
+            &store,
+            &identity(),
+            &ExtraSettings::default(),
+            "correct horse battery",
+            &mut bytes,
+        )
+        .unwrap();
+
+        // Fresh device: the media file must be written.
+        let fresh = tempfile::tempdir().unwrap();
+        let (_, _, estimate) = inspect_streaming_for_restore(
+            Cursor::new(&bytes),
+            "correct horse battery",
+            fresh.path(),
+        )
+        .unwrap();
+        assert_eq!(
+            estimate.media_bytes_to_write,
+            media_bytes.len() as u64 + 4096
+        );
+
+        // Same file already in downloads/ under its restored
+        // name: restore writes nothing for it.
+        let target = media_target_path(fresh.path(), &hash, Some("photo.jpg")).unwrap();
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, &media_bytes).unwrap();
+        let (_, _, estimate) = inspect_streaming_for_restore(
+            Cursor::new(&bytes),
+            "correct horse battery",
+            fresh.path(),
+        )
+        .unwrap();
+        assert_eq!(estimate.media_bytes_to_write, 0);
     }
 }

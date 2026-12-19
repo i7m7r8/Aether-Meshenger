@@ -55,19 +55,23 @@ pub(crate) fn peer_app_version(state: &AppState, peer: &str) -> Option<String> {
 /// Send this build's advertisement to a peer in a
 /// conversation. Best-effort: no known address, no send.
 pub(crate) fn send_advertisement(state: &Arc<AppState>, conversation_id: Uuid, peer: &str) {
-    let Some(addr) = state.peer_addr(peer) else {
-        return;
-    };
     let frame = CapabilityFrame::local(
         env!("CARGO_PKG_VERSION"),
         i64::try_from(now_millis()).unwrap_or(i64::MAX),
     );
-    if let Ok(custom) = frame.to_custom_frame() {
-        let _ = state.node_tx.try_send(NodeRequest::SendCustom {
-            addr,
-            conversation_id,
-            frame: custom,
-        });
+    let Ok(custom) = frame.to_custom_frame() else {
+        return;
+    };
+    // Every known device of the identity learns our set;
+    // feature gates are decided per identity in the UI.
+    for device in crate::linked_devices_app::peer_device_ids(state, peer) {
+        if let Some(addr) = state.peer_addr(&device) {
+            let _ = state.node_tx.try_send(NodeRequest::SendCustom {
+                addr,
+                conversation_id,
+                frame: custom.clone(),
+            });
+        }
     }
 }
 
@@ -95,7 +99,13 @@ pub(crate) fn handle_frame(state: &Arc<AppState>, peer: &str, custom: &CustomFra
     match CapabilityFrame::from_custom_frame(custom) {
         Ok(Some(frame)) => {
             let mut book = load_book(state);
-            if book.record(peer, frame) {
+            // Record under the device and its identity: an
+            // advertisement from the peer's tablet must
+            // answer the identity-level gate the UI asks.
+            let canonical = state.session.canonical_identity(peer);
+            let learned = book.record(peer, frame.clone());
+            let learned = book.record(&canonical, frame) || learned;
+            if learned {
                 if let Err(e) = state.store.put_app_state(BOOK_KEY, &book) {
                     warn!("could not persist peer capabilities: {e}");
                 }

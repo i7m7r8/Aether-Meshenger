@@ -175,24 +175,11 @@ pub fn readiness_presence(
 }
 
 fn peer_is_accepted_contact(state: &AppState, peer_id: &str) -> bool {
-    // Accepted in the book, or a legacy contact row with no
-    // book entry at all (added before request/accept). A
-    // pending/declined/blocked book entry overrides the row:
-    // a stranger whose request we have not accepted must not
-    // receive presence or stories (external-handoffs audit).
-    match state.contact_book.lock() {
-        Ok(book) => match book.state(peer_id) {
-            Some(aether_messaging::contact::ContactState::Accepted) => true,
-            Some(_) => false,
-            None => state
-                .store
-                .get_contact(peer_id)
-                .ok()
-                .flatten()
-                .is_some_and(|contact| !contact.blocked),
-        },
-        Err(_) => false,
-    }
+    // One canonical rule for every inbound/outbound gate
+    // (accepted-contact inbound audit): accepted in the book,
+    // or a legacy contact row with no book entry; a
+    // pending/declined/blocked book entry overrides the row.
+    crate::peer_is_accepted_contact(state, peer_id)
 }
 
 /// Queue one ratchet custom frame to a peer (best-effort).
@@ -286,17 +273,33 @@ pub fn handle_frame(
     custom: &CustomFrame,
 ) -> bool {
     if let Ok(Some(frame)) = PresenceFrame::from_custom_frame(custom) {
+        // Accepted-contact gate: a pending/declined/unknown
+        // peer's heartbeat is not recorded, does not clear a
+        // delivery retry gate, and does not repaint presence.
+        // (The central envelope gate already drops these; this
+        // keeps the handler safe if called directly.)
+        if !peer_is_accepted_contact(state, peer) {
+            return true;
+        }
+        // Record under the identity, not the device: a
+        // heartbeat from the peer's tablet is that peer
+        // being online, and the header looks the identity up.
+        let canonical = state.session.canonical_identity(peer);
+        let canonical_frame = PresenceFrame {
+            peer_id: canonical.clone(),
+            ..frame.clone()
+        };
         let recorded = state
             .presence_tracker
             .lock()
-            .is_ok_and(|mut tracker| tracker.record(peer, &frame, now_millis()));
+            .is_ok_and(|mut tracker| tracker.record(&canonical, &canonical_frame, now_millis()));
         if recorded {
             save_presence(state);
             // Peer is reachable again: drop any adaptive
             // delivery retry gate so queued mail flushes on
             // the next cycle, not after a learned delay.
             if frame.state == PresenceState::Online {
-                crate::delivery_planner_app::clear_gate(state, peer);
+                crate::delivery_planner_app::clear_gate(state, &canonical);
             }
             // Targeted: patch only this peer's presence on
             // its chat rows / the open header, and only when
@@ -305,7 +308,7 @@ pub fn handle_frame(
             // rebuilt the chat list with its full cascade.
             let weak = weak.clone();
             let state = state.clone();
-            let peer = peer.to_string();
+            let peer = canonical;
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(app) = weak.upgrade() {
                     patch_chat_presence(&app, &state, &peer);
@@ -370,7 +373,8 @@ fn on_contact_outcome(
                 // No Reply action: replying before accepting
                 // would bypass the accept flow. Tap opens the
                 // conversation; accept lives in Contacts.
-                let mut request = aether_push::NotificationRequest::plain(
+                let mut request = aether_push::NotificationRequest::plain_with_kind(
+                    aether_push::NotificationKind::ContactRequest,
                     &name,
                     tr(
                         state,
@@ -534,7 +538,11 @@ pub fn send_presence_heartbeats_with_interval(
             .unwrap_or_else(Uuid::now_v7);
         let frame = PresenceFrame::new(state.local_peer_id.clone(), presence, now);
         if let Ok(custom) = frame.to_custom_frame() {
-            send_custom(state, &peer_id, conversation_id, custom);
+            // Every known device of the identity: presence
+            // on the phone must show on the tablet too.
+            for device in crate::linked_devices_app::peer_device_ids(state, &peer_id) {
+                send_custom(state, &device, conversation_id, custom.clone());
+            }
         }
     }
 }
@@ -569,7 +577,9 @@ mod tests {
     fn side_records_migrate_into_encrypted_store_and_corrupt_starts_empty() {
         let dir = std::env::temp_dir().join(format!("aether-cp-{}", Uuid::now_v7()));
         std::fs::create_dir_all(&dir).unwrap();
-        let store = aether_store::Store::open(dir.join("aether.db"), [7u8; 32]).unwrap();
+        let store =
+            aether_store::Store::open(dir.join("aether.db"), zeroize::Zeroizing::new([7u8; 32]))
+                .unwrap();
         let mut book = ContactBook::new();
         book.request("me", "bob", Some("Me"), None).unwrap();
         std::fs::write(

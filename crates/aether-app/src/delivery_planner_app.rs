@@ -47,7 +47,7 @@ fn save(state: &AppState, book: &PlannerBook) {
 /// peer is skipped this cycle; its mail stays queued.
 pub(crate) fn may_flush_now(state: &AppState, peer_id: &str) -> bool {
     let book = load(state);
-    #[allow(clippy::cast_possible_wrap)]
+    #[expect(clippy::cast_possible_wrap)]
     let now = now_millis() as i64;
     book.next_retry_millis
         .get(peer_id)
@@ -66,7 +66,7 @@ pub(crate) fn record_flush_outcome(
     constrained_link: bool,
 ) {
     let mut book = load(state);
-    #[allow(clippy::cast_possible_wrap)]
+    #[expect(clippy::cast_possible_wrap)]
     let now = now_millis() as i64;
     book.planner
         .record_outcome(peer_id, RouteKind::Direct, success, latency_millis, now);
@@ -86,7 +86,7 @@ pub(crate) fn record_flush_outcome(
             *attempt,
             now,
         );
-        #[allow(clippy::cast_possible_wrap)]
+        #[expect(clippy::cast_possible_wrap)]
         let next = now.saturating_add(plan.retry_delay_millis as i64);
         book.next_retry_millis.insert(peer_id.to_string(), next);
     }
@@ -105,7 +105,7 @@ pub(crate) fn record_route_outcome(
     latency_millis: u64,
 ) {
     let mut book = load(state);
-    #[allow(clippy::cast_possible_wrap)]
+    #[expect(clippy::cast_possible_wrap)]
     let now = now_millis() as i64;
     book.planner
         .record_outcome(peer_id, route, success, latency_millis, now);
@@ -135,7 +135,7 @@ fn fallback_routes(
 /// only, unless its breaker is parked.
 pub(crate) fn planned_fallback_routes(state: &AppState, peer_id: &str) -> Vec<RouteKind> {
     let book = load(state);
-    #[allow(clippy::cast_possible_wrap)]
+    #[expect(clippy::cast_possible_wrap)]
     let now = now_millis() as i64;
     let attempt = book.attempts.get(peer_id).copied().unwrap_or(0);
     fallback_routes(&book.planner, peer_id, attempt, now)
@@ -157,7 +157,7 @@ pub(crate) fn explain_peer(
     peer_id: &str,
 ) -> (Vec<RouteExplanation>, Option<(i64, u32)>) {
     let book = load(state);
-    #[allow(clippy::cast_possible_wrap)]
+    #[expect(clippy::cast_possible_wrap)]
     let now = now_millis() as i64;
     let rows = book.planner.explain(peer_id, &FLUSH_ROUTES, now);
     let gate = book

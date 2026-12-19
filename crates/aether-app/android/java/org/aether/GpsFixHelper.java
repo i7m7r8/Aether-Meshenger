@@ -4,6 +4,7 @@ import android.content.Context;
 import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -41,13 +42,18 @@ import java.util.concurrent.atomic.AtomicReference;
  * back to manual entry.
  *
  * <p>Result layout: {@code double[] {latitude, longitude,
- * accuracyMetres, source, altitudeMetres}} where {@code source}
+ * accuracyMetres, source, altitudeMetres, fixTimeMillis}} where
+ * {@code source}
  * is {@code 1} for GPS and {@code 2} for the network provider.
  * Accuracy is the {@link Location#getAccuracy()} the receiver
  * reported. Altitude is {@link Location#getAltitude()} (metres
  * above sea level) when {@link Location#hasAltitude()} — the
  * elevation profile is drawn from it — and {@code NaN} when the
  * fix carries no height: unknown, never a fabricated 0.
+ * {@code fixTimeMillis} is {@link Location#getTime()} (epoch
+ * millis the fix was measured): a last-known fix can be tens of
+ * seconds old, and SOS location updates state that age honestly
+ * instead of claiming the position is current.
  *
  * <p>No androidx, min API 26: only
  * {@code requestLocationUpdates(String, long, float,
@@ -136,7 +142,10 @@ public final class GpsFixHelper {
                 }
             }
 
+            // Required on API < 30, where it is still abstract;
+            // deprecated (and never called) on newer versions.
             @Override
+            @SuppressWarnings("deprecation")
             public void onStatusChanged(String provider, int status, Bundle extras) {}
 
             @Override
@@ -254,6 +263,7 @@ public final class GpsFixHelper {
      * in-range finite coordinates, a reported positive finite
      * accuracy, and not a mock location.
      */
+    @SuppressWarnings("deprecation") // isFromMockProvider fallback below API 31
     private static boolean isUsable(Location location) {
         return Double.isFinite(location.getLatitude())
                 && location.getLatitude() >= -90
@@ -264,7 +274,9 @@ public final class GpsFixHelper {
                 && location.hasAccuracy()
                 && Float.isFinite(location.getAccuracy())
                 && location.getAccuracy() > 0
-                && !location.isFromMockProvider();
+                && !(Build.VERSION.SDK_INT >= 31
+                        ? location.isMock()
+                        : location.isFromMockProvider());
     }
 
     private static double[] toResult(Location location, int source) {
@@ -274,6 +286,7 @@ public final class GpsFixHelper {
             (double) location.getAccuracy(),
             (double) source,
             location.hasAltitude() ? location.getAltitude() : Double.NaN,
+            (double) location.getTime(),
         };
     }
 }
