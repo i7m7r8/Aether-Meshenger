@@ -46,6 +46,8 @@ use webrtc::peer_connection::{
 };
 use webrtc::runtime::TokioRuntime;
 
+use aether_crypto::SecretString;
+
 use crate::{MediaError, Result};
 
 /// The public STUN server used ONLY when the user explicitly opts
@@ -66,7 +68,7 @@ pub struct TurnConfig {
     /// TURN username.
     pub username: String,
     /// TURN credential (password).
-    pub credential: String,
+    pub credential: SecretString,
 }
 
 impl TurnConfig {
@@ -144,7 +146,7 @@ impl IceConfig {
             servers.push(RTCIceServer {
                 urls: vec![self.turn.url.clone()],
                 username: self.turn.username.clone(),
-                credential: self.turn.credential.clone(),
+                credential: self.turn.credential.expose_secret().to_string(),
             });
         }
         servers
@@ -2556,7 +2558,7 @@ mod tests {
         config.turn = TurnConfig {
             url: "turn:turn.example.com:3478".to_string(),
             username: "user".to_string(),
-            credential: "secret".to_string(),
+            credential: "secret".into(),
         };
         assert!(config.turn.is_configured());
         assert!(!config.use_relay_only());

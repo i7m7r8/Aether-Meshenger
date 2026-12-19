@@ -671,7 +671,7 @@ impl SignalingReceiver {
         }
         let word = usize::try_from(behind / 64).unwrap_or(usize::MAX);
         let bit = 1u64 << (behind % 64);
-        if self.window[word] & bit != 0 {
+        if (self.window[word] & bit) != 0 {
             return Err(invalid("replayed signalling sequence"));
         }
         self.window[word] |= bit;
@@ -685,7 +685,7 @@ fn shift_window(window: &mut [u64; 64], shift: u64) {
     let mut aged = [0u64; 64];
     for behind in 0..REPLAY_WINDOW {
         let word = usize::try_from(behind / 64).unwrap_or(usize::MAX);
-        if window[word] & (1u64 << (behind % 64)) != 0 {
+        if (window[word] & (1u64 << (behind % 64))) != 0 {
             let moved = behind + shift;
             if moved < REPLAY_WINDOW {
                 let mword = usize::try_from(moved / 64).unwrap_or(usize::MAX);

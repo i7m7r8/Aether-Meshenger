@@ -7,6 +7,9 @@ license.workspace = true
 description = "Media and calling for aether: WebRTC, Opus audio, video up to 4K, screen share"
 
 [dependencies]
+# SecretString for serde-carried secret fields (wiped on drop,
+# redacted Debug, wire-transparent).
+aether-crypto = { path = "../aether-crypto" }
 thiserror = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
