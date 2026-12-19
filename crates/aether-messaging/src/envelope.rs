@@ -22,11 +22,10 @@
 //! ```
 //! Neither the sender nor the conversation id travels in
 //! plaintext: both live only inside the encrypted body, so a
-//! relay, a store-and-forward carrier, or a network observer
-//! learns nothing about who sent the envelope or which
-//! conversation it belongs to. Routing uses the transport peer
-//! (direct) or the sealed custody tag (offline), never a
-//! plaintext header. `AAD = b"aether envelope v2"`.
+//! live relay, or a network observer learns nothing about who
+//! sent the envelope or which conversation it belongs to.
+//! Routing uses the transport peer only, never a plaintext
+//! header. `AAD = b"aether envelope v2"`.
 
 use aether_crypto::aead::{decrypt, encrypt};
 use serde::{Deserialize, Serialize};

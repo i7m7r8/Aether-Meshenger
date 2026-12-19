@@ -4,11 +4,15 @@
 //! Telegram/WhatsApp, where the trail is a server-rendered
 //! history):
 //!
-//! * **The trail is receiver-local and ephemeral.** The sender
-//!   never transmits a history; each device builds the trail
-//!   only from updates it actually received during this share,
-//!   in memory only. Stop, expiry, or app restart destroys it.
-//!   Nothing is written to the store, ever.
+//! * **The trail is receiver-local and ephemeral by default.**
+//!   The sender never transmits a history; each device builds
+//!   the trail only from updates it actually received during
+//!   this share, in memory only. Stop, expiry, or app restart
+//!   destroys it — unless the receiver explicitly opted in to
+//!   encrypted on-device trail persistence in the app layer
+//!   (default off; the core types still have no `Serialize`
+//!   impl, so persistence goes through an app-local DTO
+//!   written only to the encrypted store, never the wire).
 //! * **The geofence never leaves the receiver's device.** The
 //!   sharer is not told a fence exists, where it is, or that an
 //!   alert fired — so setting an arrival alert around your home
@@ -158,9 +162,10 @@ impl SharePrecision {
     }
 }
 
-/// One received position on a trail. In-memory only; this type
-/// deliberately has no `Serialize` impl, so a trail cannot be
-/// persisted or transmitted by accident.
+/// One received position on a trail. This type deliberately
+/// has no `Serialize` impl, so a trail cannot be persisted or
+/// transmitted by accident — opt-in encrypted persistence
+/// uses an app-local DTO, never this type on the wire.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TrailPoint {
     /// Latitude in degrees.
@@ -248,6 +253,50 @@ impl LocationTrail {
             });
         }
         self.points.push(point);
+    }
+
+    /// Rebuild a trail from points the user explicitly opted
+    /// to persist encrypted on this device (app-local DTO;
+    /// never received from a peer). Every point is validated
+    /// again — finite in-range coordinates, usable accuracy,
+    /// source/accuracy agreement, non-decreasing time — and
+    /// the whole restore is refused (`None`) on any bad
+    /// point, so a corrupted or hand-edited saved trail is
+    /// dropped, never drawn. `received` is raised to at
+    /// least the kept-point count; a non-finite or negative
+    /// distance is refused. No point-count cap: thinning
+    /// already bounded what was kept.
+    #[must_use]
+    pub fn restore(points: Vec<TrailPoint>, total_distance_m: f64, received: u64) -> Option<Self> {
+        if !total_distance_m.is_finite() || total_distance_m < 0.0 {
+            return None;
+        }
+        let mut previous_at: Option<u64> = None;
+        for point in &points {
+            if !point.lat.is_finite()
+                || !(-90.0..=90.0).contains(&point.lat)
+                || !point.lon.is_finite()
+                || !(-180.0..=180.0).contains(&point.lon)
+                || !point.accuracy_meters.is_finite()
+                || point.accuracy_meters <= 0.0
+                || point.accuracy_meters > MAX_LOCATION_ACCURACY_METERS
+                || (point.source == LocationSource::Manual
+                    && point.accuracy_meters != MAX_LOCATION_ACCURACY_METERS)
+                || (point.source != LocationSource::Manual
+                    && point.accuracy_meters >= MAX_LOCATION_ACCURACY_METERS)
+                || previous_at.is_some_and(|at| point.at_millis < at)
+            {
+                return None;
+            }
+            previous_at = Some(point.at_millis);
+        }
+        let received = received.max(points.len() as u64);
+        Ok(Self {
+            last_accepted: points.last().copied(),
+            points,
+            total_distance_m,
+            received,
+        })
     }
 
     /// Kept points, oldest first.
@@ -840,6 +889,38 @@ mod tests {
             Some(SharePrecision::Neighbourhood)
         );
         assert_eq!(SharePrecision::from_code(9), None);
+    }
+
+    #[test]
+    fn trail_restore_validates_every_point() {
+        let points = vec![
+            point(23.8103, 90.4125, 10.0, 0),
+            point(23.8203, 90.4125, 10.0, 120_000),
+        ];
+        let trail = LocationTrail::restore(points.clone(), 1_100.0, 5).unwrap();
+        assert_eq!(trail.points().len(), 2);
+        assert_eq!(trail.received(), 5);
+        assert_eq!(trail.distance_m(), 1_100.0);
+        // Recording continues from the restored trail.
+        let mut trail = trail;
+        assert!(trail.record(point(23.8303, 90.4125, 10.0, 240_000)));
+        assert_eq!(trail.points().len(), 3);
+        // Any bad point refuses the whole restore.
+        let mut bad = points.clone();
+        bad[1].lat = 91.0;
+        assert!(LocationTrail::restore(bad, 0.0, 2).is_none());
+        let mut bad = points.clone();
+        bad[1].at_millis = 0;
+        bad[0].at_millis = 10;
+        assert!(LocationTrail::restore(bad, 0.0, 2).is_none());
+        // Manual point claiming measured accuracy is refused.
+        let manual = TrailPoint {
+            source: LocationSource::Manual,
+            ..points[0]
+        };
+        assert!(LocationTrail::restore(vec![manual], 0.0, 1).is_none());
+        assert!(LocationTrail::restore(points, f64::NAN, 2).is_none());
+        assert!(LocationTrail::restore(Vec::new(), 0.0, 0).is_some());
     }
 
     #[test]

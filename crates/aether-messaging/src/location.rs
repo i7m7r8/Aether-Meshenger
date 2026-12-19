@@ -661,6 +661,26 @@ impl LiveLocationTracker {
         self.trails.get(&share_id)
     }
 
+    /// Seed a share's trail from the user's own opt-in
+    /// encrypted saved trail (same share id, restored after
+    /// an app restart while the share is still live), so the
+    /// next received point continues the trail instead of
+    /// starting over. Only seeds when no trail exists yet or
+    /// it is still empty — a live trail is never overwritten
+    /// by a saved snapshot. Returns whether it seeded.
+    pub fn seed_trail(&mut self, share_id: Uuid, trail: LocationTrail) -> bool {
+        if trail.points().is_empty() {
+            return false;
+        }
+        match self.trails.get(&share_id) {
+            Some(existing) if !existing.points().is_empty() => false,
+            _ => {
+                self.trails.insert(share_id, trail);
+                true
+            }
+        }
+    }
+
     /// Add a receiver-local geofence watch to a share. A share
     /// may carry any number of fences (Home, Office, … — no
     /// cap); each is evaluated independently against future

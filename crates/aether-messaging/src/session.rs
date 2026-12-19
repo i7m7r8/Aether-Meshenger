@@ -10,7 +10,7 @@
 //! hybrid KEM + Noise IK handshake in `aether-crypto` (`noise.rs`):
 //! `establish_session` begins the handshake as initiator (fresh
 //! ML-KEM-768 encapsulation to the peer's KEM public key, fresh
-//! ephemeral X25519 keys, hybrid signatures), `accept_session`
+//! ephemeral `X25519` keys, hybrid signatures), `accept_session`
 //! answers it as responder, and `complete_session` finishes it as
 //! initiator. The handshake messages travel as [`HandshakeFrame`]s
 //! over the P2P node (see `send_handshake_via_node` /
@@ -122,7 +122,7 @@ fn read_identity_field(bytes: &[u8], offset: &mut usize) -> Result<Vec<u8>> {
 /// This mirrors the documented v1 serialisation of
 /// [`Identity::to_bytes`] (magic `"YZID02"`, then four u32
 /// little-endian length-prefixed fields: Ed25519 secret, ML-DSA
-/// secret + public, ML-KEM secret, X25519 secret) and rebuilds the
+/// secret + public, ML-KEM secret, `X25519` secret) and rebuilds the
 /// keypairs with their own validated constructors, so a corrupt or
 /// foreign blob is rejected here. If `Identity` grows accessors for
 /// its keypairs, this helper should be replaced by them; the bytes
@@ -381,7 +381,7 @@ impl MessagingSession {
     ///
     /// Runs the full hybrid KEM + Noise IK handshake: a fresh
     /// ML-KEM-768 encapsulation to `peer_kem_pub`, fresh ephemeral
-    /// X25519 keys, and a hybrid signature over message 1 (see
+    /// `X25519` keys, and a hybrid signature over message 1 (see
     /// `aether-crypto` `noise::initiator_begin_session`). No static
     /// shared secret is reused: every call generates fresh KEM and
     /// ephemeral material, so every session has fresh keys.

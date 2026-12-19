@@ -23,7 +23,8 @@
 //! an old list to resurrect itself.
 //!
 //! Self-sync: sent messages, edits and deletes of our own
-//! messages, and read marks fan out to own devices as
+//! messages, delete-for-me of any message, and read marks
+//! fan out to own devices as
 //! [`LinkedDeviceFrame::SyncSent`] etc. over the per-device
 //! ratchet; [`SyncDedupe`] makes re-delivery harmless, and
 //! edit/delete application is idempotent and stale-safe, so
@@ -192,6 +193,22 @@ pub enum LinkedDeviceFrame {
         /// Conversation the message is in.
         conversation_id: String,
         /// Message being deleted.
+        message_id: String,
+        /// Delete time (Unix millis).
+        deleted_millis: u64,
+    },
+    /// Own device → own devices: we deleted a message for
+    /// ourselves only. Unlike [`Self::SyncDelete`] this works
+    /// for anyone's message (own or a peer's): the receiver
+    /// removes its local copy outright, no tombstone, and
+    /// nothing is ever sent to the peer — their copy stays.
+    /// Only trusted from an own device in our signed list;
+    /// a peer sending this frame must be dropped, or anyone
+    /// could delete messages from our devices.
+    SyncDeleteForMe {
+        /// Conversation the message is in.
+        conversation_id: String,
+        /// Message being deleted locally.
         message_id: String,
         /// Delete time (Unix millis).
         deleted_millis: u64,
@@ -562,6 +579,11 @@ mod tests {
                 conversation_id: "c1".into(),
                 message_id: "m1".into(),
                 deleted_millis: 7,
+            },
+            LinkedDeviceFrame::SyncDeleteForMe {
+                conversation_id: "c1".into(),
+                message_id: "m2".into(),
+                deleted_millis: 8,
             },
         ] {
             let custom = frame.to_custom_frame().unwrap();

@@ -5,7 +5,7 @@
 //! hybrid KEM key (see `aether-crypto` `noise`). If that long-term
 //! secret is ever compromised, recorded handshakes to it can be
 //! decapsulated after the fact. This module adds the Signal-style
-//! answer, adapted to the hybrid ML-KEM-768 + X25519 KEM:
+//! answer, adapted to the hybrid ML-KEM-768 + `X25519` KEM:
 //!
 //! - A **signed prekey**: a medium-term hybrid KEM keypair whose
 //!   public half is signed by the long-term identity, rotated
