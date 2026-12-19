@@ -50,22 +50,25 @@ env:
   ANDROID_PLATFORM_PACKAGE: android-37.2 # latest API 37 minor, Dec 2026; no android-37 package
 
 jobs:
-  # DHT mailbox tombstone guard (owner directive 2026-12-19):
-  # public-DHT mailbox + storage-check re-seed helper are
-  # preserved features; a parallel slice repeatedly replaced
-  # them with stubs. Fail fast, before any compile job, if a
-  # guarded file shrank to a stub or its wiring/capability
-  # vanished. See docs/audit/dht-mailbox-guard.md.
-  dht-guard:
-    name: DHT mailbox guard
+  # Feature tombstone guard (owner rules: no feature removal,
+  # no prototypes; public-DHT mailbox preserved 2026-12-19).
+  # Parallel slices repeatedly replaced feature files with
+  # stubs and stripped wiring/capabilities; compile can still
+  # pass if wiring is removed too. Fail fast, before any
+  # compile job (every other job needs this one), if any
+  # guarded file is stubbed/gutted/orphaned or a capability
+  # vanishes. See docs/audit/feature-tombstone-guard.md.
+  feature-guard:
+    name: Feature tombstone guard
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - run: sh tools/check-dht-mailbox-guard.sh
+      - run: sh tools/check-feature-guard.sh
 
   fmt:
     name: Format
     runs-on: ubuntu-latest
+    needs: [feature-guard]
     steps:
       - uses: actions/checkout@v7
       - run: sh tools/decode-assets.sh
@@ -77,6 +80,7 @@ jobs:
   clippy:
     name: Clippy (zero warnings)
     runs-on: ubuntu-latest
+    needs: [feature-guard]
     steps:
       - uses: actions/checkout@v7
       - run: sh tools/decode-assets.sh
@@ -93,6 +97,7 @@ jobs:
   test:
     name: Test (ubuntu)
     runs-on: ubuntu-latest
+    needs: [feature-guard]
     steps:
       - uses: actions/checkout@v7
       - run: sh tools/decode-assets.sh
@@ -119,6 +124,7 @@ jobs:
   android-check:
     name: Android cross-check (arm64, no Gradle / Kotlin)
     runs-on: ubuntu-latest
+    needs: [feature-guard]
     steps:
       - uses: actions/checkout@v7
       - run: sh tools/decode-assets.sh
@@ -146,7 +152,7 @@ jobs:
   android-apk:
     name: Android APK (arm64-v8a, release, signed)
     runs-on: ubuntu-latest
-    needs: [dht-guard, fmt, clippy, test, android-check]
+    needs: [feature-guard, fmt, clippy, test, android-check]
     outputs:
       version_name: ${{ steps.version.outputs.version_name }}
       version_code: ${{ steps.version.outputs.version_code }}

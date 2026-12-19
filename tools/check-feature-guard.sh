@@ -76,14 +76,24 @@ allowlisted() {
 
 # 3. Tombstone markers anywhere in source.
 markers='tombstone overwrites legacy|tombstone stub|intentionally removed|online-only stub|feature removed|not implemented yet|TODO: implement|unimplemented!()|todo!()'
-for file in $(find crates -name '*.rs' -o -name '*.java' -o -name '*.slint' | sort); do
+for file in $(grep -rliE "$markers" crates --include='*.rs' \
+        --include='*.java' --include='*.slint' | sort); do
     allowlisted "$file" && continue
-    if grep -qiE "$markers" "$file"; then
-        note_fail "TOMBSTONE/PROTOTYPE MARKER in $file: $(grep -inE "$markers" "$file" | head -n 1)"
-    fi
+    note_fail "TOMBSTONE/PROTOTYPE MARKER in $file: $(grep -inE "$markers" "$file" | head -n 1)"
 done
 
-# 4+5. Small/orphan src modules.
+# 4+5. Small/orphan src modules. Declared-module set built
+# once (mod declarations + include! of a sibling .rs).
+declared=$(mktemp ./.feature-guard-declared.XXXXXX)
+trap 'rm -f "$declared"' EXIT
+grep -rhE 'mod[[:space:]]+[a-z_][a-z0-9_]*[[:space:]]*;' \
+    crates --include='*.rs' \
+    | sed -E 's/.*mod[[:space:]]+([a-z_][a-z0-9_]*)[[:space:]]*;.*/\1/' \
+    | sort -u > "$declared"
+grep -rhE 'include!\("[a-z_][a-z0-9_]*\.rs"\)' \
+    crates --include='*.rs' \
+    | sed -E 's/.*include!\("([a-z_][a-z0-9_]*)\.rs"\).*/\1/' \
+    >> "$declared"
 for file in $(find crates -path '*/src/*.rs' | sort); do
     allowlisted "$file" && continue
     lines=$(wc -l < "$file")
@@ -92,8 +102,7 @@ for file in $(find crates -path '*/src/*.rs' | sort); do
     fi
     base=$(basename "$file" .rs)
     case "$base" in lib|main|mod) continue ;; esac
-    crate_src=$(echo "$file" | cut -d/ -f1-3)
-    if ! grep -rqE "(^|[^a-z_])mod[[:space:]]+$base[[:space:]]*;|include!\(\"$base\.rs\"\)" "$crate_src"; then
+    if ! grep -qx "$base" "$declared"; then
         note_fail "ORPHAN MODULE never declared: $file"
     fi
 done

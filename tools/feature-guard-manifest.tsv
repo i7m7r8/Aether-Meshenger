@@ -51,7 +51,6 @@ crates/aether-app/src/lib.rs	17130
 crates/aether-app/src/libcxx_hash_memory.rs	209
 crates/aether-app/src/linked_devices_app.rs	563
 crates/aether-app/src/location_trail_app.rs	1264
-crates/aether-app/src/main.rs	10
 crates/aether-app/src/media_gallery_app.rs	360
 crates/aether-app/src/media_quality_app.rs	317
 crates/aether-app/src/media_viewer_app.rs	101
@@ -103,7 +102,6 @@ crates/aether-crypto/src/persist.rs	263
 crates/aether-crypto/src/ratchet.rs	601
 crates/aether-crypto/src/secret_string.rs	108
 crates/aether-crypto/src/sig.rs	159
-crates/aether-desktop/src/main.rs	11
 crates/aether-media/src/adaptive.rs	653
 crates/aether-media/src/android_audio.rs	201
 crates/aether-media/src/android_camera.rs	511
