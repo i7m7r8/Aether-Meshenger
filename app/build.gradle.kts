@@ -215,3 +215,27 @@ tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach 
     }
   }
 }
+
+// Zero-warning gate: Kotlin warnings fail the build (local kotlinc audit
+// 2026-12-19: 0 warnings in main sources).
+tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
+  compilerOptions {
+    freeCompilerArgs.add("-Werror")
+  }
+}
+
+// Serialize KSP tasks: debug/release/unit-test KSP all write the Room
+// schema to the same directory; running them in parallel races and
+// kspReleaseKotlin reads a half-written/empty schema JSON
+// (JsonDecodingException EOF, release run #15).
+val kspTaskNames = listOf(
+  "kspDebugKotlin",
+  "kspDebugUnitTestKotlin",
+  "kspReleaseKotlin",
+  "kspReleaseUnitTestKotlin"
+)
+kspTaskNames.zipWithNext().forEach { (before, after) ->
+  tasks.matching { it.name == after }.configureEach {
+    mustRunAfter(before)
+  }
+}
