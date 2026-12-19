@@ -44,6 +44,7 @@ pub mod hash;
 pub mod identity;
 pub mod kem;
 pub mod noise;
+pub mod padding;
 pub mod persist;
 pub mod ratchet;
 pub mod sig;

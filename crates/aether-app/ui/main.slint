@@ -1,0 +1,8 @@
+// Stale-file overwrite (CI #11): the real UI is ui/app.slint,
+// compiled by build.rs. This file is not imported anywhere; it
+// exists only to overwrite the stale branch copy that referenced
+// removed properties (id/show-call/call-peer).
+
+export component MainWindow inherits Window {
+    title: "aether";
+}

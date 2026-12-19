@@ -652,7 +652,7 @@ impl Ratchet {
         let encrypted_header = encrypt(&header_key, &header.to_bytes(), associated_data)?;
         let mut aad = encrypted_header.clone();
         aad.extend_from_slice(associated_data);
-        let ciphertext = encrypt(&message_key, plaintext, &aad)?;
+        let ciphertext = encrypt(&message_key, &crate::padding::pad(plaintext), &aad)?;
         Ok(RatchetMessage {
             encrypted_header,
             ciphertext,
@@ -715,7 +715,8 @@ impl Ratchet {
         };
         let mut aad = message.encrypted_header.clone();
         aad.extend_from_slice(associated_data);
-        decrypt(&message_key, &message.ciphertext, &aad)
+        let padded = decrypt(&message_key, &message.ciphertext, &aad)?;
+        crate::padding::unpad(&padded)
     }
 }
 
@@ -805,6 +806,16 @@ mod tests {
         assert_eq!(b.decrypt(&m1, b"aad").unwrap(), b"hello from A");
         let m2 = b.encrypt(b"hello from B", b"aad").unwrap();
         assert_eq!(a.decrypt(&m2, b"aad").unwrap(), b"hello from B");
+    }
+
+    #[test]
+    fn ratchet_ciphertext_hides_exact_size() {
+        let (mut a, mut b) = pair();
+        let short = a.encrypt(b"hi", b"").unwrap();
+        let longer = a.encrypt(&vec![b'x'; 200], b"").unwrap();
+        assert_eq!(short.ciphertext.len(), longer.ciphertext.len());
+        assert_eq!(b.decrypt(&short, b"").unwrap(), b"hi");
+        assert_eq!(b.decrypt(&longer, b"").unwrap().len(), 200);
     }
 
     #[test]

@@ -87,6 +87,9 @@ import { Icon } from "icons.slint";
 import { ListView } from "std-widgets.slint";
 
 struct ChatItem {
+    // Conversation id: lets Rust patch one row in place
+    // (typing flag) instead of rebuilding the whole model.
+    id: string,
     name: string,
     last-message: string,
     time: string,
@@ -302,6 +305,8 @@ struct PinnedItem {
 struct FolderItem {
     name: string,
     count: int,
+    unread: int,
+    unread-text: string,
 }
 
 struct ScheduledItem {
@@ -521,6 +526,12 @@ export component AppWindow inherits Window {
     // --- Telegram round: folders, pins, schedule, search, location ---
     in-out property <string> folder-filter: "";
     in-out property <[FolderItem]> folders: [];
+    // Smart-folder tab badges (set from Rust with the tabs).
+    in-out property <int> folder-unread-count: 0;
+    in-out property <string> folder-unread-text: "";
+    in-out property <int> folder-archived-count: 0;
+    in-out property <string> folder-archived-text: "";
+    in-out property <string> folder-rename-input: "";
     in-out property <[PinnedItem]> pinned-items: [];
     in-out property <[ScheduledItem]> scheduled-items: [];
     in-out property <[LiveLocationItem]> live-locations: [];
@@ -551,6 +562,7 @@ export component AppWindow inherits Window {
     in-out property <string> location-status: "";
     in-out property <string> disappearing-timer-text: "";
     in-out property <bool> show-disappearing-picker: false;
+    in-out property <bool> view-once-next: false;
     in-out property <bool> video-note-recording: false;
     in-out property <string> video-note-recording-text: "";
     in-out property <string> folder-name-input: "";
@@ -603,6 +615,13 @@ export component AppWindow inherits Window {
     // True after S.show-safety-number displayed a number, until
     // the user confirms the out-of-band comparison.
     in-out property <bool> safety-verify-pending: false;
+    // Signal-style verify screen (overlay), filled by Rust.
+    in-out property <bool> safety-verify-visible: false;
+    in-out property <string> safety-verify-name: "";
+    in-out property <string> safety-verify-number: "";
+    in-out property <bool> safety-verify-available: false;
+    in-out property <bool> safety-verify-verified: false;
+    in-out property <image> safety-verify-qr-image;
     // Blocked flag and delete-confirm state for the selected
     // contact (kept in sync from Rust).
     in-out property <bool> selected-contact-blocked: false;
@@ -797,6 +816,15 @@ export component AppWindow inherits Window {
     // Rust (`app_lock_app`). `app-lock-locked` is the overlay;
     // it is deliberately separate from the store-passphrase
     // `locked` screen above.
+    // Screen security (Signal style): FLAG_SECURE toggle,
+    // Android only, wired by Rust (`screenshot_block` in
+    // ExtraSettings, applied live + at startup).
+    in-out property <bool> screenshot-block: false;
+    // Incognito keyboard (Signal style): ask the Android
+    // keyboard not to learn from typed text, Android only,
+    // wired by Rust (`incognito_keyboard` in ExtraSettings,
+    // applied live + at startup).
+    in-out property <bool> incognito-keyboard: false;
     in-out property <bool> app-lock-enabled: false;
     in-out property <bool> app-lock-has-pin: false;
     in-out property <int> app-lock-timeout-secs: 60;
@@ -810,6 +838,18 @@ export component AppWindow inherits Window {
     in-out property <string> app-lock-new-pin: "";
     in-out property <string> app-lock-confirm-pin: "";
     in-out property <int> app-lock-pin-length: 0;
+    // Registration lock (Signal style): PIN + lock toggle +
+    // reminders, wired by Rust (`registration_lock_app`).
+    in-out property <bool> reg-lock-enabled: false;
+    in-out property <bool> reg-lock-has-pin: false;
+    in-out property <bool> reg-lock-alphanumeric: false;
+    in-out property <bool> reg-lock-reminders: true;
+    in-out property <bool> reg-lock-reminder-due: false;
+    in-out property <string> reg-lock-status: "";
+    in-out property <string> reg-lock-current-pin: "";
+    in-out property <string> reg-lock-new-pin: "";
+    in-out property <string> reg-lock-confirm-pin: "";
+    in-out property <string> reg-lock-reminder-pin: "";
     in-out property <string> linked-devices-status: "";
     in-out property <[LinkedDeviceItem]> linked-devices: [];
     in-out property <string> link-primary-input: "";
@@ -840,6 +880,10 @@ export component AppWindow inherits Window {
     in-out property <string> backup-last-info: "";
     in-out property <string> backup-preview: "";
     in-out property <bool> backup-restore-pending: false;
+    // Registration lock on the pending backup's identity:
+    // restore demands the PIN (see registration_lock_app).
+    in-out property <bool> backup-reg-lock-required: false;
+    in-out property <string> backup-reg-lock-pin: "";
 
     // identity passphrase (settings): the new passphrase, and the
     // current one when the store is already protected.
@@ -950,6 +994,7 @@ export component AppWindow inherits Window {
     callback set-reply(string);
     callback clear-reply();
     callback pick-media();
+    callback set-view-once-next(bool);
     callback pick-voice();
     callback play-voice-message(string);
     callback open-message-file(string);
@@ -992,6 +1037,8 @@ export component AppWindow inherits Window {
     callback restart-app();
     callback verify-safety();
     callback confirm-safety-verified();
+    callback copy-safety-number();
+    callback unmark-safety-verified();
     callback copy-invite();
     // QR scanner + instant S.my-qr (Contacts page).
     callback start-qr-scan();
@@ -1019,11 +1066,15 @@ export component AppWindow inherits Window {
     callback font-scale-changed(float);
     callback reduced-motion-changed(bool);
     callback presence-privacy-changed(string);
+    callback read-receipts-changed(bool);
+    callback always-relay-calls-changed(bool);
     // Screen lock: enable/disable (disable verifies the
     // current PIN field in Rust), set/change PIN
     // (current, new, confirm), relock timeout seconds,
     // biometric toggle, PIN pad submit, biometric prompt,
     // lock right now.
+    callback screenshot-block-changed(bool);
+    callback incognito-keyboard-changed(bool);
     callback app-lock-enabled-changed(bool);
     callback app-lock-set-pin(string, string, string);
     callback app-lock-timeout-changed(int);
@@ -1032,6 +1083,14 @@ export component AppWindow inherits Window {
     callback app-lock-biometric-unlock();
     callback app-lock-now();
     callback app-lock-pin-backspace();
+    // Registration lock: toggle (disable verifies current
+    // PIN in Rust), set/change PIN (current, new, confirm,
+    // alphanumeric), reminders toggle, reminder verify/snooze.
+    callback reg-lock-enabled-changed(bool);
+    callback reg-lock-set-pin(string, string, string, bool);
+    callback reg-lock-reminders-changed(bool);
+    callback reg-lock-reminder-verify(string);
+    callback reg-lock-reminder-snooze();
     callback set-username(string);
     callback delete-username();
     callback username-privacy-changed(string);
@@ -1083,6 +1142,8 @@ export component AppWindow inherits Window {
     callback set-folder-filter(string);
     callback move-chat-to-folder(string, string);
     callback archive-chat(string);
+    callback rename-folder(string, string);
+    callback delete-folder(string);
     callback search-peer(string);
     callback open-found-peer();
     callback set-disappearing-timer(int);
@@ -1339,9 +1400,11 @@ export component AppWindow inherits Window {
                             edited => { root.search-chats(); }
                         }
                     } }
-                    // Folder tabs (Aether extra): All / folders /
-                    // Archived. Horizontally scrollable so a long
-                    // folder list still fits a 360px phone.
+                    // Folder tabs: All / smart folders (Unread,
+                    // Personal, Groups, Channels) / custom folders
+                    // with unread badges / Archived (only when it
+                    // holds something). Horizontally scrollable so
+                    // a long folder list still fits a 360px phone.
                     Flickable {
                         height: 40px;
                         HorizontalLayout {
@@ -1354,10 +1417,63 @@ export component AppWindow inherits Window {
                                 accessible-item-selected: folder-filter == "";
                                 accessible-action-default => { root.set-folder-filter(""); }
                                 HorizontalLayout {
-                                    padding-left: 12px; padding-right: 12px;
+                                    padding-left: 12px; padding-right: 12px; spacing: 6px;
                                     Text { text: S.all; font-size: 12px * Theme.font-scale; font-weight: 600; color: folder-filter == "" ? col-on-accent : col-text; vertical-alignment: center; }
                                 }
                                 TouchArea { clicked => { root.set-folder-filter(""); } }
+                            }
+                            if folder-unread-count > 0 || folder-filter == "__unread": Rectangle {
+                                height: 40px; background: folder-filter == "__unread" ? col-accent : transparent; border-radius: 20px;
+                                accessible-role: tab;
+                                accessible-label: S.folder-unread;
+                                accessible-item-selected: folder-filter == "__unread";
+                                accessible-action-default => { root.set-folder-filter("__unread"); }
+                                HorizontalLayout {
+                                    padding-left: 12px; padding-right: 12px; spacing: 6px;
+                                    Text { text: S.folder-unread; font-size: 12px * Theme.font-scale; font-weight: 600; color: folder-filter == "__unread" ? col-on-accent : col-text; vertical-alignment: center; }
+                                    if folder-unread-count > 0: Rectangle {
+                                        width: 20px; height: 20px; y: 10px; border-radius: 10px;
+                                        background: folder-filter == "__unread" ? col-on-accent : col-accent;
+                                        Text { text: folder-unread-text; font-size: 10px * Theme.font-scale; font-weight: 700; color: folder-filter == "__unread" ? col-accent : col-on-accent; horizontal-alignment: center; vertical-alignment: center; }
+                                    }
+                                }
+                                TouchArea { clicked => { root.set-folder-filter("__unread"); } }
+                            }
+                            Rectangle {
+                                height: 40px; background: folder-filter == "__personal" ? col-accent : transparent; border-radius: 20px;
+                                accessible-role: tab;
+                                accessible-label: S.folder-personal;
+                                accessible-item-selected: folder-filter == "__personal";
+                                accessible-action-default => { root.set-folder-filter("__personal"); }
+                                HorizontalLayout {
+                                    padding-left: 12px; padding-right: 12px; spacing: 6px;
+                                    Text { text: S.folder-personal; font-size: 12px * Theme.font-scale; font-weight: 600; color: folder-filter == "__personal" ? col-on-accent : col-text; vertical-alignment: center; }
+                                }
+                                TouchArea { clicked => { root.set-folder-filter("__personal"); } }
+                            }
+                            Rectangle {
+                                height: 40px; background: folder-filter == "__groups" ? col-accent : transparent; border-radius: 20px;
+                                accessible-role: tab;
+                                accessible-label: S.folder-groups;
+                                accessible-item-selected: folder-filter == "__groups";
+                                accessible-action-default => { root.set-folder-filter("__groups"); }
+                                HorizontalLayout {
+                                    padding-left: 12px; padding-right: 12px; spacing: 6px;
+                                    Text { text: S.folder-groups; font-size: 12px * Theme.font-scale; font-weight: 600; color: folder-filter == "__groups" ? col-on-accent : col-text; vertical-alignment: center; }
+                                }
+                                TouchArea { clicked => { root.set-folder-filter("__groups"); } }
+                            }
+                            Rectangle {
+                                height: 40px; background: folder-filter == "__channels" ? col-accent : transparent; border-radius: 20px;
+                                accessible-role: tab;
+                                accessible-label: S.folder-channels;
+                                accessible-item-selected: folder-filter == "__channels";
+                                accessible-action-default => { root.set-folder-filter("__channels"); }
+                                HorizontalLayout {
+                                    padding-left: 12px; padding-right: 12px; spacing: 6px;
+                                    Text { text: S.folder-channels; font-size: 12px * Theme.font-scale; font-weight: 600; color: folder-filter == "__channels" ? col-on-accent : col-text; vertical-alignment: center; }
+                                }
+                                TouchArea { clicked => { root.set-folder-filter("__channels"); } }
                             }
                             for folder in folders: Rectangle {
                                 height: 40px; background: folder-filter == folder.name ? col-accent : transparent; border-radius: 20px;
@@ -1366,23 +1482,63 @@ export component AppWindow inherits Window {
                                 accessible-item-selected: folder-filter == folder.name;
                                 accessible-action-default => { root.set-folder-filter(folder.name); }
                                 HorizontalLayout {
-                                    padding-left: 12px; padding-right: 12px;
+                                    padding-left: 12px; padding-right: 12px; spacing: 6px;
                                     Text { text: folder.name; font-size: 12px * Theme.font-scale; font-weight: 600; color: folder-filter == folder.name ? col-on-accent : col-text; vertical-alignment: center; }
+                                    if folder.unread > 0: Rectangle {
+                                        width: 20px; height: 20px; y: 10px; border-radius: 10px;
+                                        background: folder-filter == folder.name ? col-on-accent : col-accent;
+                                        Text { text: folder.unread-text; font-size: 10px * Theme.font-scale; font-weight: 700; color: folder-filter == folder.name ? col-accent : col-on-accent; horizontal-alignment: center; vertical-alignment: center; }
+                                    }
                                 }
                                 TouchArea { clicked => { root.set-folder-filter(folder.name); } }
                             }
-                            Rectangle {
+                            if folder-archived-count > 0 || folder-filter == "Archived": Rectangle {
                                 height: 40px; background: folder-filter == "Archived" ? col-accent : transparent; border-radius: 20px;
                                 accessible-role: tab;
                                 accessible-label: S.archived;
                                 accessible-item-selected: folder-filter == "Archived";
                                 accessible-action-default => { root.set-folder-filter("Archived"); }
                                 HorizontalLayout {
-                                    padding-left: 12px; padding-right: 12px;
+                                    padding-left: 12px; padding-right: 12px; spacing: 6px;
                                     Text { text: S.archived; font-size: 12px * Theme.font-scale; font-weight: 600; color: folder-filter == "Archived" ? col-on-accent : col-text; vertical-alignment: center; }
+                                    if folder-archived-count > 0: Rectangle {
+                                        width: 20px; height: 20px; y: 10px; border-radius: 10px;
+                                        background: folder-filter == "Archived" ? col-on-accent : col-accent;
+                                        Text { text: folder-archived-text; font-size: 10px * Theme.font-scale; font-weight: 700; color: folder-filter == "Archived" ? col-accent : col-on-accent; horizontal-alignment: center; vertical-alignment: center; }
+                                    }
                                 }
                                 TouchArea { clicked => { root.set-folder-filter("Archived"); } }
                             }
+                        }
+                    }
+                    // Manage the selected custom folder: rename or
+                    // delete it (chats survive a delete, unfiled).
+                    if folder-filter != "" && folder-filter != "Archived" && folder-filter != "__unread" && folder-filter != "__personal" && folder-filter != "__groups" && folder-filter != "__channels": HorizontalLayout {
+                        spacing: 6px; padding-left: 16px; padding-right: 16px; height: 36px;
+                        Rectangle {
+                            horizontal-stretch: 1; height: 36px; background: col-surface; border-width: 1px; border-color: folder-rename-field.has-focus ? col-accent : col-border; border-radius: 18px; min-width: 0px;
+                            Text { text: S.folder-rename-hint; x: 12px; font-size: 12px * Theme.font-scale; color: col-muted; visible: folder-rename-input == ""; height: parent.height; vertical-alignment: center; }
+                            folder-rename-field := TextInput {
+                                x: 12px; width: parent.width - 24px; height: parent.height; min-width: 0px;
+                                text <=> folder-rename-input; font-size: 12px * Theme.font-scale; color: col-text; vertical-alignment: center;
+                                selection-background-color: col-accent; selection-foreground-color: col-on-accent;
+                            }
+                        }
+                        Rectangle {
+                            width: 76px; height: 36px; background: col-btn; border-radius: 18px;
+                            Text { text: S.rename; font-size: 12px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; }
+                            TouchArea {
+                                accessible-role: button; accessible-label: S.rename;
+                                accessible-action-default => { root.rename-folder(folder-filter, folder-rename-input); folder-rename-input = ""; }
+                                clicked => { root.rename-folder(folder-filter, folder-rename-input); folder-rename-input = ""; } }
+                        }
+                        Rectangle {
+                            width: 96px; height: 36px; background: col-btn; border-radius: 18px;
+                            Text { text: S.delete-folder; font-size: 12px * Theme.font-scale; color: col-danger; horizontal-alignment: center; vertical-alignment: center; }
+                            TouchArea {
+                                accessible-role: button; accessible-label: S.delete-folder;
+                                accessible-action-default => { root.delete-folder(folder-filter); }
+                                clicked => { root.delete-folder(folder-filter); } }
                         }
                     }
                     // Signal stories row: "My story" tile (view
@@ -2880,6 +3036,16 @@ export component AppWindow inherits Window {
                     }
                     if attach-open: VerticalLayout {
                         spacing: 6px;
+                        Rectangle {
+                            height: 44px; background: view-once-next ? Theme.cobalt-soft : col-raised; border-radius: 8px;
+                            HorizontalLayout { height: parent.height; alignment: center; spacing: 6px; cross-axis-alignment: center; Icon { name: "eye"; size: 17px; tint: view-once-next ? col-accent-text : col-text2; } Text { text: S.view-once + (view-once-next ? " ✓" : ""); font-size: 12px * Theme.font-scale; color: col-text; vertical-alignment: center; } }
+                            TouchArea {
+                                accessible-role: switch;
+                                accessible-label: S.view-once;
+                                accessible-checked: view-once-next;
+                                accessible-action-default => { view-once-next = !view-once-next; root.set-view-once-next(view-once-next); } clicked => { view-once-next = !view-once-next; root.set-view-once-next(view-once-next); } }
+                        }
+                        if view-once-next: Text { text: S.view-once-note; font-size: 11px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         HorizontalLayout {
                             spacing: 6px;
                             Rectangle {
@@ -5213,9 +5379,9 @@ export component AppWindow inherits Window {
                                     accessible-role: switch;
                                     accessible-label: S.turn-relay-only;
                                     accessible-checked: turn-relay-only;
-                                    accessible-action-default => { turn-relay-only = !turn-relay-only; }
+                                    accessible-action-default => { turn-relay-only = !turn-relay-only; root.always-relay-calls-changed(turn-relay-only); }
                                     Rectangle { x: turn-relay-only ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
-                                    TouchArea { y: -8px; height: 48px; clicked => { turn-relay-only = !turn-relay-only; } }
+                                    TouchArea { y: -8px; height: 48px; clicked => { turn-relay-only = !turn-relay-only; root.always-relay-calls-changed(turn-relay-only); } }
                                 }
                             }
                         }
@@ -5339,12 +5505,33 @@ export component AppWindow inherits Window {
                                     accessible-role: switch;
                                     accessible-label: S.read-receipts;
                                     accessible-checked: read-receipts;
-                                    accessible-action-default => { read-receipts = !read-receipts; }
+                                    accessible-action-default => { read-receipts = !read-receipts; root.read-receipts-changed(read-receipts); }
                                     Rectangle { x: read-receipts ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
-                                    TouchArea { y: -8px; height: 48px; clicked => { read-receipts = !read-receipts; } }
+                                    TouchArea { y: -8px; height: 48px; clicked => { read-receipts = !read-receipts; root.read-receipts-changed(read-receipts); } }
                                 }
                             }
                         }
+                        Text { text: S.read-receipts-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        // Always relay calls (Signal privacy): same
+                        // turn-relay-only state as Network section,
+                        // persisted immediately by Rust.
+                        Rectangle {
+                            height: 56px; background: col-raised; border-radius: 12px;
+                            HorizontalLayout {
+                                padding-left: 12px; padding-right: 12px; spacing: 12px;
+                                Text { text: S.turn-relay-only; font-size: 15px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
+                                Rectangle {
+                                    width: 52px; height: 32px; background: turn-relay-only ? col-accent : col-raised; border-radius: 16px;
+                                    accessible-role: switch;
+                                    accessible-label: S.turn-relay-only;
+                                    accessible-checked: turn-relay-only;
+                                    accessible-action-default => { turn-relay-only = !turn-relay-only; root.always-relay-calls-changed(turn-relay-only); }
+                                    Rectangle { x: turn-relay-only ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
+                                    TouchArea { y: -8px; height: 48px; clicked => { turn-relay-only = !turn-relay-only; root.always-relay-calls-changed(turn-relay-only); } }
+                                }
+                            }
+                        }
+                        Text { text: S.turn-relay-only-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         Rectangle {
                             height: 56px; background: col-raised; border-radius: 12px;
                             HorizontalLayout {
@@ -5549,6 +5736,150 @@ export component AppWindow inherits Window {
                         }
                         Text { text: app-lock-biometric-available ? S.app-lock-biometric-note : S.app-lock-biometric-unavailable; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         if app-lock-status != "": Text { text: app-lock-status; font-size: 12px * Theme.font-scale; color: col-accent-text; wrap: word-wrap; }
+                        // Screen security (Signal style):
+                        // FLAG_SECURE blocks screenshots, screen
+                        // recording and the recents preview.
+                        // Android only — no dead toggle on
+                        // desktop. Persists immediately.
+                        if is-android: Rectangle {
+                            height: 56px; background: col-raised; border-radius: 12px;
+                            HorizontalLayout {
+                                padding-left: 12px; padding-right: 12px; spacing: 12px;
+                                Icon { name: "eye"; size: 20px; tint: col-text2; }
+                                Text { text: S.screenshot-block; font-size: 15px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
+                                Rectangle {
+                                    width: 52px; height: 32px; background: screenshot-block ? col-accent : col-raised; border-radius: 16px;
+                                    accessible-role: switch;
+                                    accessible-label: S.screenshot-block;
+                                    accessible-checked: screenshot-block;
+                                    accessible-action-default => { screenshot-block = !screenshot-block; root.screenshot-block-changed(screenshot-block); }
+                                    Rectangle { x: screenshot-block ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
+                                    TouchArea { y: -8px; height: 48px; clicked => { screenshot-block = !screenshot-block; root.screenshot-block-changed(screenshot-block); } }
+                                }
+                            }
+                        }
+                        if is-android: Text { text: S.screenshot-block-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        // Incognito keyboard (Signal style):
+                        // IME_FLAG_NO_PERSONALIZED_LEARNING via
+                        // the Java anchor view. Android only —
+                        // no dead toggle on desktop. Persists
+                        // immediately.
+                        if is-android: Rectangle {
+                            height: 56px; background: col-raised; border-radius: 12px;
+                            HorizontalLayout {
+                                padding-left: 12px; padding-right: 12px; spacing: 12px;
+                                Icon { name: "compose"; size: 20px; tint: col-text2; }
+                                Text { text: S.incognito-keyboard; font-size: 15px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
+                                Rectangle {
+                                    width: 52px; height: 32px; background: incognito-keyboard ? col-accent : col-raised; border-radius: 16px;
+                                    accessible-role: switch;
+                                    accessible-label: S.incognito-keyboard;
+                                    accessible-checked: incognito-keyboard;
+                                    accessible-action-default => { incognito-keyboard = !incognito-keyboard; root.incognito-keyboard-changed(incognito-keyboard); }
+                                    Rectangle { x: incognito-keyboard ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
+                                    TouchArea { y: -8px; height: 48px; clicked => { incognito-keyboard = !incognito-keyboard; root.incognito-keyboard-changed(incognito-keyboard); } }
+                                }
+                            }
+                        }
+                        if is-android: Text { text: S.incognito-keyboard-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        // Registration lock (Signal style): PIN
+                        // gates identity restore on a new device.
+                        Text { text: S.reg-lock-heading; font-size: 15px * Theme.font-scale; font-weight: 600; color: col-text; wrap: word-wrap; }
+                        Rectangle {
+                            height: 56px; background: col-raised; border-radius: 12px;
+                            HorizontalLayout {
+                                padding-left: 12px; padding-right: 12px; spacing: 12px;
+                                Icon { name: "shield"; size: 20px; tint: col-text2; }
+                                Text { text: S.reg-lock; font-size: 15px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
+                                Rectangle {
+                                    width: 52px; height: 32px; background: reg-lock-enabled ? col-accent : col-raised; border-radius: 16px;
+                                    accessible-role: switch;
+                                    accessible-label: S.reg-lock;
+                                    accessible-checked: reg-lock-enabled;
+                                    accessible-action-default => { reg-lock-enabled = !reg-lock-enabled; root.reg-lock-enabled-changed(reg-lock-enabled); }
+                                    Rectangle { x: reg-lock-enabled ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
+                                    TouchArea { y: -8px; height: 48px; clicked => { reg-lock-enabled = !reg-lock-enabled; root.reg-lock-enabled-changed(reg-lock-enabled); } }
+                                }
+                            }
+                        }
+                        Text { text: S.reg-lock-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        if reg-lock-has-pin: Rectangle {
+                            height: 48px; background: col-raised; border-radius: 12px;
+                            TextInput {
+                                x: 12px; width: parent.width - 24px; height: parent.height; min-width: 0px;
+                                text <=> reg-lock-current-pin;
+                                input-type: password;
+                                font-size: 14px * Theme.font-scale; color: col-text; vertical-alignment: center;
+                                selection-background-color: col-accent; selection-foreground-color: col-on-accent;
+                            }
+                            if reg-lock-current-pin == "": Text { x: 12px; text: S.reg-lock-current-pin; font-size: 13px * Theme.font-scale; color: col-muted; vertical-alignment: center; height: parent.height; }
+                        }
+                        Rectangle {
+                            height: 48px; background: col-raised; border-radius: 12px;
+                            TextInput {
+                                x: 12px; width: parent.width - 24px; height: parent.height; min-width: 0px;
+                                text <=> reg-lock-new-pin;
+                                input-type: password;
+                                font-size: 14px * Theme.font-scale; color: col-text; vertical-alignment: center;
+                                selection-background-color: col-accent; selection-foreground-color: col-on-accent;
+                            }
+                            if reg-lock-new-pin == "": Text { x: 12px; text: S.reg-lock-new-pin; font-size: 13px * Theme.font-scale; color: col-muted; vertical-alignment: center; height: parent.height; }
+                        }
+                        Rectangle {
+                            height: 48px; background: col-raised; border-radius: 12px;
+                            TextInput {
+                                x: 12px; width: parent.width - 24px; height: parent.height; min-width: 0px;
+                                text <=> reg-lock-confirm-pin;
+                                input-type: password;
+                                font-size: 14px * Theme.font-scale; color: col-text; vertical-alignment: center;
+                                selection-background-color: col-accent; selection-foreground-color: col-on-accent;
+                                accepted => { root.reg-lock-set-pin(reg-lock-current-pin, reg-lock-new-pin, reg-lock-confirm-pin, reg-lock-alphanumeric); }
+                            }
+                            if reg-lock-confirm-pin == "": Text { x: 12px; text: S.reg-lock-confirm-pin; font-size: 13px * Theme.font-scale; color: col-muted; vertical-alignment: center; height: parent.height; }
+                        }
+                        Rectangle {
+                            height: 56px; background: col-raised; border-radius: 12px;
+                            HorizontalLayout {
+                                padding-left: 12px; padding-right: 12px; spacing: 12px;
+                                Text { text: S.reg-lock-alphanumeric; font-size: 15px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
+                                Rectangle {
+                                    width: 52px; height: 32px; background: reg-lock-alphanumeric ? col-accent : col-raised; border-radius: 16px;
+                                    accessible-role: switch;
+                                    accessible-label: S.reg-lock-alphanumeric;
+                                    accessible-checked: reg-lock-alphanumeric;
+                                    accessible-action-default => { reg-lock-alphanumeric = !reg-lock-alphanumeric; }
+                                    Rectangle { x: reg-lock-alphanumeric ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
+                                    TouchArea { y: -8px; height: 48px; clicked => { reg-lock-alphanumeric = !reg-lock-alphanumeric; } }
+                                }
+                            }
+                        }
+                        Text { text: S.reg-lock-alphanumeric-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        Rectangle {
+                            height: 44px; background: col-accent; border-radius: 8px;
+                            Text { text: reg-lock-has-pin ? S.reg-lock-change-pin : S.reg-lock-set-pin; font-size: 13px * Theme.font-scale; font-weight: 600; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                            TouchArea {
+                                accessible-role: button;
+                                accessible-label: reg-lock-has-pin ? S.reg-lock-change-pin : S.reg-lock-set-pin;
+                                accessible-action-default => { root.reg-lock-set-pin(reg-lock-current-pin, reg-lock-new-pin, reg-lock-confirm-pin, reg-lock-alphanumeric); } clicked => { root.reg-lock-set-pin(reg-lock-current-pin, reg-lock-new-pin, reg-lock-confirm-pin, reg-lock-alphanumeric); } }
+                        }
+                        Rectangle {
+                            height: 56px; background: col-raised; border-radius: 12px;
+                            HorizontalLayout {
+                                padding-left: 12px; padding-right: 12px; spacing: 12px;
+                                Text { text: S.reg-lock-reminders; font-size: 15px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
+                                Rectangle {
+                                    width: 52px; height: 32px; background: reg-lock-reminders ? col-accent : col-raised; border-radius: 16px;
+                                    accessible-role: switch;
+                                    accessible-label: S.reg-lock-reminders;
+                                    accessible-checked: reg-lock-reminders;
+                                    accessible-action-default => { reg-lock-reminders = !reg-lock-reminders; root.reg-lock-reminders-changed(reg-lock-reminders); }
+                                    Rectangle { x: reg-lock-reminders ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
+                                    TouchArea { y: -8px; height: 48px; clicked => { reg-lock-reminders = !reg-lock-reminders; root.reg-lock-reminders-changed(reg-lock-reminders); } }
+                                }
+                            }
+                        }
+                        Text { text: S.reg-lock-reminders-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        if reg-lock-status != "": Text { text: reg-lock-status; font-size: 12px * Theme.font-scale; color: col-accent-text; wrap: word-wrap; }
                         // Presence privacy picker (Signal style):
                         // segmented control, persists immediately.
                         Text { text: S.presence-privacy; font-size: 15px * Theme.font-scale; color: col-text; wrap: word-wrap; }
@@ -5900,6 +6231,21 @@ export component AppWindow inherits Window {
                                 accessible-action-default => { root.verify-backup(); } clicked => { root.verify-backup(); } }
                         }
                         if backup-preview != "": Text { text: backup-preview; font-size: 12px * Theme.font-scale; color: col-amber; wrap: word-wrap; }
+                        if backup-restore-pending && backup-reg-lock-required: VerticalLayout {
+                            spacing: 8px;
+                            Text { text: S.reg-lock-restore-note; font-size: 12px * Theme.font-scale; color: col-amber; wrap: word-wrap; }
+                            Rectangle {
+                                height: 48px; background: col-raised; border-radius: 12px;
+                                TextInput {
+                                    x: 12px; width: parent.width - 24px; height: parent.height; min-width: 0px;
+                                    text <=> backup-reg-lock-pin;
+                                    input-type: password;
+                                    font-size: 14px * Theme.font-scale; color: col-text; vertical-alignment: center;
+                                    selection-background-color: col-accent; selection-foreground-color: col-on-accent;
+                                }
+                                if backup-reg-lock-pin == "": Text { x: 12px; text: S.reg-lock-restore-pin; font-size: 13px * Theme.font-scale; color: col-muted; vertical-alignment: center; height: parent.height; }
+                            }
+                        }
                         if backup-restore-pending: HorizontalLayout {
                             spacing: 8px;
                             Rectangle {
@@ -6896,6 +7242,86 @@ export component AppWindow inherits Window {
             }
         }
     }
+    // ---- Signal verify safety number screen ----
+    if safety-verify-visible: Rectangle {
+        width: root.width; height: root.height;
+        background: col-window;
+        Flickable {
+            width: parent.width; height: parent.height;
+            content-width: self.width;
+            VerticalLayout {
+                width: parent.width;
+                padding: 20px; spacing: 16px;
+                HorizontalLayout {
+                    spacing: 8px; cross-axis-alignment: center;
+                    Rectangle {
+                        width: 44px; height: 44px; border-radius: 22px; background: col-raised;
+                        Icon { name: "back"; size: 20px; tint: col-text; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+                        TouchArea {
+                            accessible-role: button; accessible-label: S.close;
+                            accessible-action-default => { safety-verify-visible = false; } clicked => { safety-verify-visible = false; } }
+                    }
+                    Text { text: S.verify-safety; font-size: 20px * Theme.font-scale; font-weight: 700; color: col-text; vertical-alignment: center; }
+                }
+                Text { text: safety-verify-name; font-size: 16px * Theme.font-scale; font-weight: 600; color: col-text; horizontal-alignment: center; wrap: word-wrap; }
+                if safety-verify-available: HorizontalLayout {
+                    alignment: center;
+                    Image { source: safety-verify-qr-image; width: 220px; height: 220px; }
+                }
+                if safety-verify-available: Text {
+                    text: safety-verify-number;
+                    font-size: 20px * Theme.font-scale; font-weight: 600; color: col-text;
+                    horizontal-alignment: center; wrap: word-wrap; letter-spacing: 1px;
+                }
+                if !safety-verify-available: Text {
+                    text: S.safety-unavailable;
+                    font-size: 14px * Theme.font-scale; color: col-text2;
+                    horizontal-alignment: center; wrap: word-wrap;
+                }
+                Text { text: S.verify-explain; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                if safety-verify-verified: HorizontalLayout {
+                    alignment: center;
+                    Rectangle {
+                        height: 32px; background: Theme.cobalt-soft; border-radius: 16px;
+                        HorizontalLayout { height: parent.height; alignment: center; spacing: 6px; cross-axis-alignment: center; padding-left: 14px; padding-right: 14px;
+                            Icon { name: "shield"; size: 16px; tint: col-accent-text; }
+                            Text { text: S.safety-verified-note; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-accent-text; vertical-alignment: center; wrap: word-wrap; } }
+                    }
+                }
+                if safety-verify-available && !safety-verify-verified: Rectangle {
+                    height: 52px; background: col-accent; border-radius: 26px;
+                    Text { text: S.mark-verified; font-size: 15px * Theme.font-scale; font-weight: 700; color: white; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                    TouchArea {
+                        accessible-role: button; accessible-label: S.mark-verified;
+                        accessible-action-default => { root.confirm-safety-verified(); } clicked => { root.confirm-safety-verified(); } }
+                }
+                if safety-verify-available && safety-verify-verified: Rectangle {
+                    height: 52px; background: col-raised; border-radius: 26px;
+                    Text { text: S.unmark-verified; font-size: 15px * Theme.font-scale; font-weight: 600; color: col-text; horizontal-alignment: center; vertical-alignment: center; }
+                    TouchArea {
+                        accessible-role: button; accessible-label: S.unmark-verified;
+                        accessible-action-default => { root.unmark-safety-verified(); } clicked => { root.unmark-safety-verified(); } }
+                }
+                if safety-verify-available: HorizontalLayout {
+                    spacing: 8px;
+                    Rectangle {
+                        horizontal-stretch: 1; min-width: 0px; height: 48px; background: col-raised; border-radius: 24px;
+                        Text { text: S.scan-their-qr; font-size: 14px * Theme.font-scale; font-weight: 600; color: col-text; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                        TouchArea {
+                            accessible-role: button; accessible-label: S.scan-their-qr;
+                            accessible-action-default => { safety-verify-visible = false; root.start-qr-scan(); } clicked => { safety-verify-visible = false; root.start-qr-scan(); } }
+                    }
+                    Rectangle {
+                        horizontal-stretch: 1; min-width: 0px; height: 48px; background: col-raised; border-radius: 24px;
+                        Text { text: S.copy-safety-number; font-size: 14px * Theme.font-scale; font-weight: 600; color: col-text; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                        TouchArea {
+                            accessible-role: button; accessible-label: S.copy-safety-number;
+                            accessible-action-default => { root.copy-safety-number(); } clicked => { root.copy-safety-number(); } }
+                    }
+                }
+            }
+        }
+    }
     // ---- Signal bottom sheets + shared-element overlay ----
     // Message actions (long-press / ⋯): reaction strip on top,
     // then full-width action rows — replaces the inline pill row
@@ -6926,7 +7352,7 @@ export component AppWindow inherits Window {
     // Chat actions (long-press / swipe-left): header + Archive.
     if sheet-chat-name != "": BottomSheet {
         width: root.width; height: root.height;
-        sheet-height: 148px;
+        sheet-height: folders.length > 0 ? 228px : 148px;
         closed => { sheet-chat-name = ""; }
         HorizontalLayout {
             padding-left: 20px; spacing: 12px;
@@ -6936,6 +7362,29 @@ export component AppWindow inherits Window {
             Text { text: sheet-chat-name; font-size: 17px * Theme.font-scale; font-weight: 600; color: col-text; vertical-alignment: center; overflow: elide; }
         }
         ActionRow { icon: "archive"; label: S.archive; clicked => { root.archive-chat(sheet-chat-name); sheet-chat-name = ""; } }
+        if folders.length > 0: Text { text: S.add-to-folder; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-muted; x: 20px; }
+        if folders.length > 0: Flickable {
+            height: 40px;
+            HorizontalLayout {
+                spacing: 6px; padding-left: 16px; padding-right: 16px;
+                for folder in folders: Rectangle {
+                    height: 36px; background: col-raised; border-radius: 18px;
+                    accessible-role: button; accessible-label: folder.name;
+                    accessible-action-default => { root.move-chat-to-folder(sheet-chat-name, folder.name); sheet-chat-name = ""; }
+                    HorizontalLayout { padding-left: 12px; padding-right: 12px;
+                        Text { text: folder.name; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-text; vertical-alignment: center; } }
+                    TouchArea { clicked => { root.move-chat-to-folder(sheet-chat-name, folder.name); sheet-chat-name = ""; } }
+                }
+                Rectangle {
+                    height: 36px; background: col-raised; border-radius: 18px;
+                    accessible-role: button; accessible-label: S.remove-from-folder;
+                    accessible-action-default => { root.move-chat-to-folder(sheet-chat-name, ""); sheet-chat-name = ""; }
+                    HorizontalLayout { padding-left: 12px; padding-right: 12px;
+                        Text { text: S.remove-from-folder; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-danger; vertical-alignment: center; } }
+                    TouchArea { clicked => { root.move-chat-to-folder(sheet-chat-name, ""); sheet-chat-name = ""; } }
+                }
+            }
+        }
     }
     // Shared-element avatar flight (row 52px -> header 40px).
     if shared-visible: Rectangle {
@@ -6946,6 +7395,67 @@ export component AppWindow inherits Window {
         animate width { duration: Theme.motion-slow; easing: cubic-bezier(0.2, 0, 0, 1); }
         animate height { duration: Theme.motion-slow; easing: cubic-bezier(0.2, 0, 0, 1); }
         Avatar { initial: shared-initial; color-index: shared-avatar-index; size: parent.width; }
+    }
+    // ---- Registration PIN reminder overlay (Signal style) ----
+    // Periodic "do you remember your PIN" prompt; verify or
+    // snooze, both reset the reminder clock in Rust. Never
+    // shown over the screen lock (that overlay is after this).
+    if reg-lock-reminder-due && !app-lock-locked: Rectangle {
+        width: root.width; height: root.height;
+        background: col-bg;
+        VerticalLayout {
+            alignment: center;
+            spacing: 14px;
+            padding: 24px;
+            HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 56px; height: 56px; background: col-accent; border-radius: 28px;
+                    Icon { name: "shield"; size: 26px; tint: white; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+                }
+            }
+            Text { text: S.reg-lock-reminder-title; font-size: 22px * Theme.font-scale; font-weight: 700; color: col-text; horizontal-alignment: center; wrap: word-wrap; }
+            Text { text: S.reg-lock-reminder-note; font-size: 13px * Theme.font-scale; color: col-text2; horizontal-alignment: center; wrap: word-wrap; }
+            Rectangle {
+                height: 48px; background: col-raised; border-radius: 12px;
+                TextInput {
+                    x: 12px; width: parent.width - 24px; height: parent.height; min-width: 0px;
+                    text <=> reg-lock-reminder-pin;
+                    input-type: password;
+                    font-size: 14px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-alignment: center;
+                    selection-background-color: col-accent; selection-foreground-color: col-on-accent;
+                    accepted => { root.reg-lock-reminder-verify(reg-lock-reminder-pin); }
+                }
+                if reg-lock-reminder-pin == "": Text { text: S.reg-lock-current-pin; font-size: 13px * Theme.font-scale; color: col-muted; horizontal-alignment: center; vertical-alignment: center; height: parent.height; width: parent.width; }
+            }
+            if reg-lock-status != "": Text {
+                text: reg-lock-status;
+                font-size: 13px * Theme.font-scale; color: col-danger;
+                horizontal-alignment: center; wrap: word-wrap;
+            }
+            HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 200px; height: 48px; background: col-accent; border-radius: 8px;
+                    Text { text: S.reg-lock-reminder-verify; color: col-on-accent; horizontal-alignment: center; vertical-alignment: center; }
+                    TouchArea {
+                        accessible-role: button;
+                        accessible-label: S.reg-lock-reminder-verify;
+                        accessible-action-default => { root.reg-lock-reminder-verify(reg-lock-reminder-pin); } clicked => { root.reg-lock-reminder-verify(reg-lock-reminder-pin); } }
+                }
+            }
+            HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 200px; height: 48px; background: transparent; border-radius: 8px;
+                    Text { text: S.reg-lock-reminder-later; color: col-accent-text; horizontal-alignment: center; vertical-alignment: center; }
+                    TouchArea {
+                        accessible-role: button;
+                        accessible-label: S.reg-lock-reminder-later;
+                        accessible-action-default => { root.reg-lock-reminder-snooze(); } clicked => { root.reg-lock-reminder-snooze(); } }
+                }
+            }
+        }
     }
     // ---- Screen lock overlay (Signal style PIN pad) ----
     // Topmost: covers chats, sheets and call UI while locked.
