@@ -1259,7 +1259,7 @@ pub(crate) fn deposit_sos(
         let payload = payload.clone();
         let recipient = recipient.clone();
         let message_id = sos_deposit_id(frame, &recipient);
-        let handle = state.runtime.handle();
+        let handle = state.runtime.handle().clone();
         handle.spawn(async move {
             deposit_sos_one(&state, message_id, &recipient, payload, expires_millis).await;
         });

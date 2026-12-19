@@ -180,6 +180,7 @@ impl GroupForkBook {
 
     /// Whether this book enforces joining-device pinning.
     #[must_use]
+    #[allow(dead_code)]
     pub fn is_pinned(&self) -> bool {
         self.pinned
     }
@@ -225,6 +226,7 @@ impl GroupForkBook {
 
     /// Devices of `identity_id` still ringing.
     #[must_use]
+    #[allow(dead_code)]
     pub fn ringing_devices(&self, identity_id: &str) -> Vec<String> {
         self.fork(identity_id).map_or_else(Vec::new, |fork| {
             fork.devices

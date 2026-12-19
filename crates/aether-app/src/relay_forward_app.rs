@@ -597,7 +597,15 @@ pub async fn handle_relay_frame(
                 guard
                     .sessions
                     .get(&session_hex)
-                    .filter(|session| session.bound && session.relay == from)
+                    .filter(|session| {
+                        session.bound
+                            && session.relay == from
+                            // The remote party is the responder iff
+                            // we initiated; a datagram claiming our
+                            // own direction is a reflection, never
+                            // the remote party's frame.
+                            && datagram.from_responder == session.we_initiated
+                    })
                     .map(|session| session.remote)
             };
             match remote {
@@ -666,42 +674,116 @@ async fn handle_client_control(
         RelayControl::Invite {
             session_id,
             initiator,
-            ..
+            granted_bytes_per_sec,
+            granted_session_bytes,
         } => {
             // Accept only with use-help consent and an
             // *accepted-contact* initiator: a relay session is
             // never forced on us, and a pending requester (who
             // has a contact row but was never accepted) must not
             // open one either — a row alone proves nothing.
+            // The sender must also be a relay we registered
+            // presence with (a client entry exists): a real relay
+            // can only invite us for a presence registration it
+            // holds, so an Invite from anyone else is forged —
+            // `initiator` is merely claimed inside the frame and
+            // accepting would let the forger pose as that contact
+            // for the session. Zero session ids/caps are never
+            // granted by a real relay either.
             let known = crate::peer_is_accepted_contact(state, &initiator.to_string());
-            if !consent.use_help || !known {
+            if !consent.use_help
+                || !known
+                || session_id.0 == [0u8; 16]
+                || granted_bytes_per_sec == 0
+                || granted_session_bytes == 0
+                || initiator == relay
+                || initiator.to_string() == state.local_peer_id
+            {
                 return false;
             }
-            if let Ok(mut guard) = state.relay_forward.lock() {
-                guard.sessions.insert(
-                    hex_encode(&session_id.0),
-                    RelaySession {
-                        relay,
-                        remote: initiator,
-                        we_initiated: false,
-                        bound: false,
-                        next_seq: 0,
-                        queued_payloads: Vec::new(),
-                        created_millis: now_millis(),
-                        message_id: None,
-                        outcome_recorded: false,
-                    },
-                );
+            let accept = {
+                let Ok(mut guard) = state.relay_forward.lock() else {
+                    return false;
+                };
+                // No client entry = we never registered presence
+                // with this sender, so it cannot be relaying an
+                // invite to us.
+                if !guard.clients.contains_key(&relay.to_string()) {
+                    return false;
+                }
+                // Never overwrite an existing session: a forged or
+                // replayed Invite reusing a live session id would
+                // drop its queued payloads and rebind the remote
+                // party. Only an identical still-pending invite
+                // may re-accept (relay retransmit).
+                match guard.sessions.get(&hex_encode(&session_id.0)) {
+                    Some(existing)
+                        if existing.relay != relay
+                            || existing.remote != initiator
+                            || existing.we_initiated
+                            || existing.bound =>
+                    {
+                        return false;
+                    }
+                    Some(_) => {}
+                    None => {
+                        guard.sessions.insert(
+                            hex_encode(&session_id.0),
+                            RelaySession {
+                                relay,
+                                remote: initiator,
+                                we_initiated: false,
+                                bound: false,
+                                next_seq: 0,
+                                queued_payloads: Vec::new(),
+                                created_millis: now_millis(),
+                                message_id: None,
+                                outcome_recorded: false,
+                            },
+                        );
+                    }
+                }
+                // accept_frame_for (not the static accept_frame)
+                // records the pending session on the client, so
+                // the relay's Bound is recognised as ours by
+                // on_control instead of ignored as a forgery.
+                guard
+                    .clients
+                    .get_mut(&relay.to_string())
+                    .map(|client| client.accept_frame_for(session_id))
+            };
+            if let Some(accept) = accept {
+                let _ = node.send_to(addr_for(state, relay), &accept).await;
             }
-            let accept = RelayClient::accept_frame(session_id);
-            let _ = node.send_to(addr_for(state, relay), &accept).await;
             false
         }
-        RelayControl::Bound { session_id, .. } => {
+        RelayControl::Bound {
+            session_id,
+            granted_bytes_per_sec,
+            granted_session_bytes,
+            ttl_secs,
+        } => {
+            // A real relay never grants zero caps/TTL.
+            if granted_bytes_per_sec == 0 || granted_session_bytes == 0 || ttl_secs == 0 {
+                return false;
+            }
             let (queued, bound_outcome): (Vec<Vec<u8>>, Option<(String, u64, Option<String>)>) = {
                 let Ok(mut guard) = state.relay_forward.lock() else {
                     return false;
                 };
+                // Sender check before any state change: only the
+                // relay this session was bound/accepted through
+                // may declare it Bound. Anyone else naming the
+                // session id must not mark the route live, flush
+                // queued payloads to themselves, or consume the
+                // client's pending-session expectation.
+                if !guard
+                    .sessions
+                    .get(&hex_encode(&session_id.0))
+                    .is_some_and(|session| session.relay == relay)
+                {
+                    return false;
+                }
                 if let Some(client) = guard.clients.get_mut(&relay.to_string()) {
                     client.on_control(&control, Instant::now());
                 }
@@ -750,7 +832,11 @@ async fn handle_client_control(
                     let Ok(mut guard) = state.relay_forward.lock() else {
                         break;
                     };
-                    let Some(session) = guard.sessions.get_mut(&hex_encode(&session_id.0)) else {
+                    let Some(session) = guard
+                        .sessions
+                        .get_mut(&hex_encode(&session_id.0))
+                        .filter(|session| session.relay == relay && session.bound)
+                    else {
                         break;
                     };
                     let datagram = SealedDatagram {
@@ -775,6 +861,19 @@ async fn handle_client_control(
                 let Ok(mut guard) = state.relay_forward.lock() else {
                     return false;
                 };
+                // Only the session's own relay may reject/close
+                // it: a forged Reject/Closed from anyone else
+                // naming the session id must not tear the session
+                // down or clear the client's bound caps. With no
+                // live session, on_control is still client-gated
+                // (it only acts on its own pending/bound session).
+                let sender_owns_session = match guard.sessions.get(&hex_encode(&session_id.0)) {
+                    Some(session) => session.relay == relay,
+                    None => true,
+                };
+                if !sender_owns_session {
+                    return false;
+                }
                 let removed = guard.sessions.remove(&hex_encode(&session_id.0));
                 if let Some(client) = guard.clients.get_mut(&relay.to_string()) {
                     client.on_control(&control, Instant::now());

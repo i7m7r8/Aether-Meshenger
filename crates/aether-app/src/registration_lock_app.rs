@@ -272,7 +272,7 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
             set_status(&app, &state_clone, en, bn);
             return;
         }
-        let apply = |app: &AppWindow, state: &Arc<AppState>, new_pin: String| {
+        let apply = move |app: &AppWindow, state: &Arc<AppState>, new_pin: String| {
             let weak = app.as_weak();
             let state = state.clone();
             std::thread::spawn(move || {

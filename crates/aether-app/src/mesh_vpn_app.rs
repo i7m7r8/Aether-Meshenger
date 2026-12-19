@@ -191,6 +191,7 @@ impl MeshVpnLoop {
     }
 
     /// Remove a peer route (keys zeroized in the core).
+    #[allow(dead_code)]
     pub fn remove_peer(&self, peer_id: &str) {
         if let Ok(mut inner) = self.inner.lock() {
             inner.core.remove_peer(peer_id);
@@ -223,6 +224,7 @@ impl MeshVpnLoop {
 
     /// Current counters (core + loop).
     #[must_use]
+    #[allow(dead_code)]
     pub fn stats(&self) -> VpnLoopStats {
         self.inner.lock().map_or_else(
             |_| VpnLoopStats::default(),

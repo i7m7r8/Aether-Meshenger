@@ -31,6 +31,7 @@ use std::sync::Arc;
 #[cfg(target_os = "android")]
 use std::sync::Mutex;
 
+#[cfg(target_os = "android")]
 use aether_crypto::SecretString;
 use aether_push::{
     IncomingCallLabels, IncomingCallRequest, LocalNotifier, MissedCallLabels, MissedCallRequest,
@@ -727,7 +728,7 @@ pub fn notify_missed_call(
             .unwrap_or_default()
             .into_iter()
             .find(|record| record.kind == "direct" && record.members.iter().any(|m| m == peer_id))
-            .filter_map(|record| record.id.parse::<Uuid>().ok())
+            .and_then(|record| record.id.parse::<Uuid>().ok())
     });
     let muted_or_profile = match (group_id, conversation_id) {
         (Some(group), _) => {

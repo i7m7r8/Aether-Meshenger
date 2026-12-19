@@ -103,6 +103,7 @@ impl EncryptedInnerKind {
             Self::Zip => CHAT_EXPORT_BUNDLE_FILE_NAME,
         }
     }
+    #[allow(dead_code)]
     fn mime(self) -> &'static str {
         match self {
             Self::Text => CHAT_EXPORT_MIME,

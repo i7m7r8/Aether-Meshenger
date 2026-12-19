@@ -82,6 +82,7 @@ pub fn candidate_kind(json: &str) -> &str {
 /// call is live or ended normally (hangup / decline are
 /// not failures and never show the diagnostics panel).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum FailureStage {
     /// Pre-call readiness gate refused the dial (no
     /// address, no session, permission, blocked, relay

@@ -141,6 +141,7 @@ pub enum GroupCallFrame {
 impl GroupCallFrame {
     /// Call id this frame belongs to.
     #[must_use]
+    #[allow(dead_code)]
     pub fn call_id(&self) -> Uuid {
         match self {
             Self::Invite { invite } => invite.call_id,
@@ -2115,7 +2116,7 @@ mod tests {
             9,
             zeroize::Zeroizing::new([9_u8; 32])
         ));
-        assert_eq!(manager.media_key(), Some(live_key));
+        assert_eq!(manager.media_key(), Some(live_key.clone()));
         // A non-host cannot rekey either call, and a stale
         // epoch for the waiting call is refused.
         assert!(!manager.install_media_key(
@@ -2936,7 +2937,7 @@ fn spawn_leg_ice_forwarder(
     call_id: Uuid,
 ) {
     let state = state.clone();
-    let handle = state.runtime.handle();
+    let handle = state.runtime.handle().clone();
     handle.spawn(async move {
         while let Some(signal) = receiver.recv().await {
             // ICE candidates carry IP addresses: hybrid-signed
@@ -4866,7 +4867,7 @@ pub fn poll_group_legs(state: &Arc<AppState>) -> bool {
     });
     if let Some(legs) = sweep {
         let state = state.clone();
-        let handle = state.runtime.handle();
+        let handle = state.runtime.handle().clone();
         handle.spawn(async move {
             let mut snapshots = Vec::with_capacity(legs.len());
             for (peer_id, pc) in legs {

@@ -53,6 +53,7 @@ pub(crate) enum OrgHint {
     /// This conversation was muted/unmuted to this state.
     Mute(Uuid, MuteState),
     /// This conversation was archived/unarchived.
+    #[allow(dead_code)]
     Archive(Uuid, bool),
     /// This folder was deleted or renamed away.
     FolderDeleted(String),
