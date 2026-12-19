@@ -426,10 +426,8 @@ mark-unread
 mark-verified
 max-video-quality-note
 me
-media-caption-add
 media-caption-no-preview
 media-caption-note
-media-caption-remove
 media-caption-replace
 media-caption-title
 media-quality
@@ -602,8 +600,6 @@ rename-set-label
 replay-video
 reply
 restart-aether-now
-restore-drill
-restore-drill-note
 roles-hint
 rule-manual
 safety-number
