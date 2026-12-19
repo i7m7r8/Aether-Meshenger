@@ -83,8 +83,10 @@ A peer-to-peer messenger where:
   - Add Contact from a real invite (endpoint id + direct
     addresses), parsed by the P2P known-peer cache.
   - Send text (ratchet-encrypted through the messaging session
-    and sent over P2P when the peer address is known, queued when
-    the peer is unreachable), replies, toggleable reactions, and
+    and sent over P2P while the peer is online; a short
+    2-minute in-session retry, then marked failed — Aether is
+    online-only, with no offline mailbox or store-and-forward),
+    replies, toggleable reactions, and
     full-text search across stored messages. Incoming frames are
     handled by a background node task that owns the P2P node.
   - Voice, file, image and video sending through a real file

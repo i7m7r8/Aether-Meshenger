@@ -7,7 +7,11 @@
 //! anywhere, and importing a proof changes no state: it is
 //! a verdict, not an action. In particular an imported
 //! proof never blocks a host or ends a call by itself; only
-//! gossip observed on this device does that.
+//! gossip observed on this device does that. The proof can
+//! be pasted or opened from a file (the `.json` bundle the
+//! banner's Share proof writes, or a saved copy of the
+//! share text) through the native file picker; both paths
+//! feed the exact same verification.
 //!
 //! Trust model, stated plainly in the result text:
 //! [`EquivocationProof::import_json`] proves the two signed
@@ -29,6 +33,9 @@
 //!   host unconfirmed** — the conflict is real for *some*
 //!   key; who that key belongs to must be confirmed
 //!   out-of-band (safety number) before accusing anyone.
+
+use std::io::Read;
+use std::path::Path;
 
 use aether_crypto::sig::HybridVerifyingKey;
 
@@ -196,6 +203,95 @@ pub fn empty_text(bn: bool) -> String {
     }
 }
 
+/// Largest proof file the picker import will read into
+/// memory. This is an anti-DoS read bound, not a feature
+/// cap: a bundle is two signed rosters of 64-char peer ids,
+/// so 16 MiB already covers a roster of well over a
+/// hundred thousand participants. Anything larger is
+/// refused whole, never truncated into a half-proof.
+pub const MAX_PROOF_FILE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Decode picked proof-file bytes into the text
+/// [`EquivocationProof::import_json`] consumes. Strict
+/// UTF-8 (both the JSON bundle and the share text are
+/// UTF-8 by construction); a binary file is refused with
+/// a localised reason instead of being lossy-decoded into
+/// something that merely fails later. A UTF-8 BOM, which
+/// some editors add when saving the share text, is
+/// stripped.
+pub fn decode_proof_file(bytes: &[u8], bn: bool) -> Result<String, String> {
+    if bytes.len() > MAX_PROOF_FILE_BYTES {
+        return Err(if bn {
+            format!(
+                "এই ফাইল প্রমাণ হিসেবে পড়ার পক্ষে খুব বড় ({} MiB-এর বেশি)। \
+                 আসল প্রমাণের ফাইল বেছে নিন।",
+                MAX_PROOF_FILE_BYTES / (1024 * 1024)
+            )
+        } else {
+            format!(
+                "This file is too large to read as a proof (over {} MiB). \
+                 Pick the actual proof file.",
+                MAX_PROOF_FILE_BYTES / (1024 * 1024)
+            )
+        });
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        if bn {
+            "এই ফাইল লেখা নয় (UTF-8 নয়), তাই এটি প্রমাণের ফাইল হতে পারে না।".to_string()
+        } else {
+            "This file is not text (not UTF-8), so it cannot be a proof file.".to_string()
+        }
+    })?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if text.trim().is_empty() {
+        return Err(if bn {
+            "এই ফাইল খালি — এতে কোনো প্রমাণ নেই।".to_string()
+        } else {
+            "This file is empty — it contains no proof.".to_string()
+        });
+    }
+    Ok(text.to_string())
+}
+
+/// Read a picked proof file with the
+/// [`MAX_PROOF_FILE_BYTES`] bound enforced while reading
+/// (a huge file is never fully loaded just to be refused),
+/// then [`decode_proof_file`]. Errors are localised and
+/// ready to show in the import card.
+pub fn read_proof_file(path: &Path, bn: bool) -> Result<String, String> {
+    let file = std::fs::File::open(path).map_err(|e| {
+        if bn {
+            format!("প্রমাণের ফাইল খোলা যায়নি: {e}")
+        } else {
+            format!("Could not open the proof file: {e}")
+        }
+    })?;
+    let mut bytes = Vec::new();
+    file.take(MAX_PROOF_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| {
+            if bn {
+                format!("প্রমাণের ফাইল পড়া যায়নি: {e}")
+            } else {
+                format!("Could not read the proof file: {e}")
+            }
+        })?;
+    decode_proof_file(&bytes, bn)
+}
+
+/// Localised wrapper for a file-picker failure (the picker
+/// itself could not open, or the picked file could not be
+/// staged). Cancelling the picker is not an error and
+/// never reaches this.
+#[must_use]
+pub fn file_picker_error_text(reason: &str, bn: bool) -> String {
+    if bn {
+        format!("প্রমাণের ফাইল খোলা যায়নি: {reason}")
+    } else {
+        format!("Could not open a proof file: {reason}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,6 +379,77 @@ mod tests {
         assert_eq!(report.trust, ImportTrust::ValidHostUnconfirmed);
         assert_eq!(report.trust.code(), "unconfirmed");
         assert!(report.text.contains("হোস্ট নিশ্চিত নয়"));
+    }
+
+    #[test]
+    fn proof_file_decode_accepts_bundle_and_share_text() {
+        let host = Identity::generate();
+        let proof = proof_from(&host);
+        let json = proof.export_json(&host.signing_public(), NOW).unwrap();
+        // The exact bytes Share proof writes verify as-is.
+        let decoded = decode_proof_file(json.as_bytes(), false).unwrap();
+        assert_eq!(decoded, json);
+        assert!(EquivocationProof::import_json(&decoded).is_ok());
+        // A saved copy of the human share text, BOM included
+        // (some editors add one), decodes to the same text.
+        let text = proof.share_text(true, &host.signing_public(), NOW).unwrap();
+        let mut bom = vec![0xEF, 0xBB, 0xBF];
+        bom.extend_from_slice(text.as_bytes());
+        assert_eq!(decode_proof_file(&bom, true).unwrap(), text);
+    }
+
+    #[test]
+    fn proof_file_decode_refuses_binary_empty_and_oversized() {
+        assert!(
+            decode_proof_file(&[0xFF, 0xFE, 0x00, 0x01], false)
+                .unwrap_err()
+                .contains("not text")
+        );
+        assert!(
+            decode_proof_file(&[0xFF, 0xFE], true)
+                .unwrap_err()
+                .contains("লেখা নয়")
+        );
+        assert!(
+            decode_proof_file(b"  \n", false)
+                .unwrap_err()
+                .contains("empty")
+        );
+        let oversized = vec![b'a'; MAX_PROOF_FILE_BYTES + 1];
+        assert!(
+            decode_proof_file(&oversized, false)
+                .unwrap_err()
+                .contains("too large")
+        );
+    }
+
+    #[test]
+    fn read_proof_file_round_trips_and_missing_file_is_localised() {
+        let host = Identity::generate();
+        let proof = proof_from(&host);
+        let json = proof.export_json(&host.signing_public(), NOW).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "aether-equivocation-proof-test-{}.json",
+            Uuid::now_v7().simple()
+        ));
+        std::fs::write(&path, &json).unwrap();
+        let read = read_proof_file(&path, false);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(read.unwrap(), json);
+
+        let missing = std::env::temp_dir().join("aether-equivocation-proof-no-such-file.json");
+        assert!(
+            read_proof_file(&missing, false)
+                .unwrap_err()
+                .contains("Could not open")
+        );
+        assert!(
+            read_proof_file(&missing, true)
+                .unwrap_err()
+                .contains("খোলা যায়নি")
+        );
+        assert!(file_picker_error_text("busy", false).contains("Could not open"));
+        assert!(file_picker_error_text("busy", true).contains("খোলা যায়নি"));
     }
 
     #[test]

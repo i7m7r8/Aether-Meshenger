@@ -270,6 +270,7 @@ dependencies = [
  "bytes",
  "chacha20poly1305",
  "cpal",
+ "ed25519-dalek",
  "flate2",
  "ndk 0.9.0",
  "ndk-sys 0.6.0+11769913",
