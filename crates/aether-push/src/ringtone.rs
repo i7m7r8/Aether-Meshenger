@@ -75,13 +75,14 @@ impl RingtoneController {
     /// is not missed silently by the app, only unheard.
     ///
     /// Already ringing: the tone is *not* restarted and the
-    /// [`RING_TIMEOUT`] clock is *not* reset — only the
+    /// `RING_TIMEOUT` clock is *not* reset — only the
     /// caller label follows the newest offer. A re-offer
     /// every few seconds (or a chain of superseding callers)
     /// used to restart the player and push the safety cap
     /// out on every frame, so the phone could ring without
     /// bound; now one continuous ring never exceeds the cap
     /// however many offers arrive during it.
+    #[must_use]
     pub fn start_ringing(&self, caller_name: &str) -> bool {
         if let Ok(mut guard) = self.ringing.lock()
             && let Some((caller, _since)) = guard.as_mut()
@@ -128,9 +129,10 @@ impl RingtoneController {
     }
 
     /// Stop the ringtone when it has rung past
-    /// [`RING_TIMEOUT`]. Returns `true` when it stopped one.
+    /// `RING_TIMEOUT`. Returns `true` when it stopped one.
     /// The app calls this from its once-a-second call poll, so a
     /// lost Hangup cannot ring forever.
+    #[must_use]
     pub fn stop_if_expired(&self) -> bool {
         let expired = self.ringing.lock().is_ok_and(|guard| {
             guard
@@ -187,8 +189,8 @@ mod tests {
     fn ringtone_restart_replaces_the_caller() {
         let player = Arc::new(RecordingPlayer::default());
         let controller = RingtoneController::new(player.clone());
-        controller.start_ringing("Alice");
-        controller.start_ringing("Bob");
+        let _ = controller.start_ringing("Alice");
+        let _ = controller.start_ringing("Bob");
         assert_eq!(controller.ringing_caller().as_deref(), Some("Bob"));
         // Flood guard: the second start neither restarted
         // the player nor reset the ring clock — one
@@ -196,7 +198,7 @@ mod tests {
         // arrive during it.
         assert_eq!(player.started.lock().unwrap().len(), 1);
         controller.stop_ringing();
-        controller.start_ringing("Carol");
+        let _ = controller.start_ringing("Carol");
         assert_eq!(player.started.lock().unwrap().len(), 2);
     }
 

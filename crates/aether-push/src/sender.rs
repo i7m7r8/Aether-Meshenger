@@ -773,7 +773,7 @@ mod tests {
         manager.set_peer_endpoint(
             "peer-up",
             PushEndpoint::UnifiedPush {
-                url: format!("http://{addr}/push/xyz"),
+                url: format!("http://{addr}/push/xyz").into(),
             },
         );
         let local = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";

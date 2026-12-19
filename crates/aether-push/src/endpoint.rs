@@ -215,7 +215,7 @@ impl PushEndpoint {
     }
 
     /// The wire form (base64url, no padding, of
-    /// [`Self::compact_string`]), for the DHT record user data,
+    /// `Self::compact_string`), for the DHT record user data,
     /// the invite push segment (see [`Self::to_invite_segment`]),
     /// and the contact record. Returns `None` when the endpoint
     /// is invalid or the wire form would exceed
@@ -424,7 +424,7 @@ mod tests {
     fn overlong_fcm_token_is_not_published() {
         let endpoint = PushEndpoint::Fcm {
             project_id: FCM_PROJECT.to_string(),
-            token: "x".repeat(300),
+            token: "x".repeat(300).into(),
         };
         assert_eq!(endpoint.to_user_data_string(), None);
     }
