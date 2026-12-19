@@ -816,7 +816,7 @@ mod tests {
                 let phase = f32::from(n) * 440.0 * 2.0 * std::f32::consts::PI / 48_000.0;
                 // Bounded to +/-12_000 by construction, so the
                 // float-to-int cast below cannot overflow.
-                #[allow(clippy::cast_possible_truncation)]
+                #[expect(clippy::cast_possible_truncation)]
                 let sample = (phase.sin() * 12_000.0) as i16;
                 [sample, sample]
             })
@@ -867,7 +867,7 @@ mod tests {
         let tone: Vec<i16> = (0i16..960)
             .flat_map(|n| {
                 let phase = f32::from(n) * 440.0 * 2.0 * std::f32::consts::PI / 48_000.0;
-                #[allow(clippy::cast_possible_truncation)]
+                #[expect(clippy::cast_possible_truncation)]
                 let sample = (phase.sin() * 12_000.0) as i16;
                 [sample, sample]
             })

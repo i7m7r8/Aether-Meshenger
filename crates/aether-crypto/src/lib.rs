@@ -61,6 +61,10 @@ pub use noise::{
 pub use persist::IdentityStore;
 pub use ratchet::{MAX_SKIPPED_KEYS, MultiDeviceRatchet, Ratchet, RatchetMessage};
 pub use sig::{HybridSignature, HybridSigningKeypair, HybridVerifyingKey};
+/// Secret buffers handed across this crate's API boundary are
+/// wrapped so they are wiped on drop; re-exported so callers
+/// need no direct `zeroize` dependency to name the type.
+pub use zeroize::Zeroizing;
 
 /// Errors returned by this crate.
 #[derive(Debug, thiserror::Error)]

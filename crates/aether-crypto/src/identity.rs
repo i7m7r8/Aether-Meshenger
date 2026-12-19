@@ -6,7 +6,7 @@
 //! comparing safety numbers out of band.
 
 use serde::{Deserialize, Serialize};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::hash::{fingerprint_hex, safety_number};
 use crate::kem::HybridKemKeypair;
@@ -99,7 +99,7 @@ impl Identity {
     /// Returns an error if the operation fails.
     pub fn encapsulate_to(
         public: &crate::kem::HybridKemPublicKey,
-    ) -> crate::Result<([u8; 32], Vec<u8>)> {
+    ) -> crate::Result<(Zeroizing<[u8; 32]>, Vec<u8>)> {
         HybridKemKeypair::encapsulate(public)
     }
 
@@ -108,7 +108,7 @@ impl Identity {
     /// # Errors
     ///
     /// Returns an error if the operation fails.
-    pub fn decapsulate(&self, ciphertext: &[u8]) -> crate::Result<[u8; 32]> {
+    pub fn decapsulate(&self, ciphertext: &[u8]) -> crate::Result<Zeroizing<[u8; 32]>> {
         self.kem.decapsulate(ciphertext)
     }
 
@@ -123,7 +123,7 @@ impl Identity {
     pub fn static_dh(
         &self,
         peer_public: &crate::kem::HybridKemPublicKey,
-    ) -> crate::Result<[u8; 32]> {
+    ) -> crate::Result<Zeroizing<[u8; 32]>> {
         self.kem.static_dh(peer_public)
     }
 
@@ -158,18 +158,15 @@ impl Identity {
     /// These bytes contain secret key material: store them encrypted
     /// (see [`crate::persist::IdentityStore`]) and never transmit them.
     #[must_use]
-    pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = IDENTITY_MAGIC.to_vec();
+    pub fn to_bytes(&self) -> Zeroizing<Vec<u8>> {
+        let mut out = Zeroizing::new(IDENTITY_MAGIC.to_vec());
         // Intermediate secret copies are wiped; `out` itself holds
         // the secrets by design — callers must encrypt it promptly
         // and wipe their copy (persist.rs does).
-        write_field(
-            &mut out,
-            &Zeroizing::new(self.signing.ed25519_secret_bytes()),
-        );
-        write_field(&mut out, &Zeroizing::new(self.signing.mldsa_secret_bytes()));
-        write_field(&mut out, &Zeroizing::new(self.kem.mlkem_secret_bytes()));
-        write_field(&mut out, &Zeroizing::new(self.kem.x25519_secret_bytes()));
+        write_field(&mut out, &*self.signing.ed25519_secret_bytes());
+        write_field(&mut out, &self.signing.mldsa_secret_bytes());
+        write_field(&mut out, &self.kem.mlkem_secret_bytes());
+        write_field(&mut out, &*self.kem.x25519_secret_bytes());
         out
     }
 
@@ -195,15 +192,15 @@ impl Identity {
                 "trailing bytes after identity".to_string(),
             ));
         }
-        let ed25519_secret: [u8; 32] = ed25519_field
+        let ed25519_secret: [u8; 32] = ed25519_field.as_slice()
             .try_into()
             .map_err(|_| CryptoError::InvalidInput("Ed25519 secret must be 32 bytes".into()))?;
-        let x25519_secret: [u8; 32] = x25519_field
+        let x25519_secret: [u8; 32] = x25519_field.as_slice()
             .try_into()
             .map_err(|_| CryptoError::InvalidInput("X25519 secret must be 32 bytes".into()))?;
         let signing =
-            HybridSigningKeypair::from_secret_bytes(ed25519_secret, mldsa_field.to_vec())?;
-        let kem = HybridKemKeypair::from_secret_bytes(mlkem_field.to_vec(), x25519_secret)?;
+            HybridSigningKeypair::from_secret_bytes(Zeroizing::new(ed25519_secret), mldsa_field)?;
+        let kem = HybridKemKeypair::from_secret_bytes(mlkem_field, Zeroizing::new(x25519_secret))?;
         Ok(Self { signing, kem })
     }
 
@@ -326,10 +323,10 @@ mod tests {
         let bytes = id.to_bytes();
         assert!(Identity::from_bytes(b"nonsense").is_err());
         assert!(Identity::from_bytes(&bytes[..20]).is_err());
-        let mut bad_magic = bytes.clone();
+        let mut bad_magic = (*bytes).clone();
         bad_magic[0] = b'X';
         assert!(Identity::from_bytes(&bad_magic).is_err());
-        let mut trailing = bytes.clone();
+        let mut trailing = (*bytes).clone();
         trailing.push(0);
         assert!(Identity::from_bytes(&trailing).is_err());
     }

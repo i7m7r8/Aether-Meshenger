@@ -46,7 +46,7 @@ const HEADER_LEN: usize = 40;
 /// plaintext header (40) + tag (16).
 const HEADER_CIPHERTEXT_LEN: usize = 12 + HEADER_LEN + 16;
 /// Maximum number of skipped message keys held per ratchet:
-/// 65_536. This is a memory/work bound, not a usage limit — a
+/// `65_536`. This is a memory/work bound, not a usage limit — a
 /// peer who was offline while a busy group sent tens of
 /// thousands of messages still decrypts the backlog arriving
 /// out of order, where the old 1000-key bound rejected it.
@@ -191,7 +191,7 @@ impl HeaderDirection {
 /// encrypted header). The sender's sending direction is the peer's
 /// receiving direction, so both sides derive the same key for a
 /// chain while the opposite direction's key stays distinct.
-fn header_key(root_key: &[u8; 32], direction: HeaderDirection) -> [u8; 32] {
+fn header_key(root_key: &[u8; 32], direction: HeaderDirection) -> Zeroizing<[u8; 32]> {
     derive_key(root_key, b"", direction.info())
 }
 
@@ -201,13 +201,13 @@ fn header_key(root_key: &[u8; 32], direction: HeaderDirection) -> [u8; 32] {
 /// key is `header_key(root_before_rotation, direction)`, so if the
 /// initial chain also used that derivation the first rotation would
 /// reuse the initial header key unchanged.
-fn initial_header_key(shared_secret: &[u8; 32], direction: HeaderDirection) -> [u8; 32] {
+fn initial_header_key(shared_secret: &[u8; 32], direction: HeaderDirection) -> Zeroizing<[u8; 32]> {
     derive_key(shared_secret, b"", direction.initial_info())
 }
 
 /// One symmetric-ratchet step: derive the message key for this step and
 /// the next chain key from `chain_key`.
-fn step_chain_keys(chain_key: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
+fn step_chain_keys(chain_key: &[u8; 32]) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
     (
         derive_key(chain_key, b"", b"aether ratchet message v1"),
         derive_key(chain_key, b"", b"aether ratchet chain v1"),
@@ -221,12 +221,12 @@ fn step_chain_keys(chain_key: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
 /// copy ever made is the private trial copy inside
 /// [`Ratchet::decrypt`], which is committed or discarded atomically.
 pub struct Ratchet {
-    root_key: [u8; 32],
-    sending_chain_key: Option<[u8; 32]>,
-    receiving_chain_key: Option<[u8; 32]>,
-    sending_header_key: Option<[u8; 32]>,
-    receiving_header_key: Option<[u8; 32]>,
-    previous_receiving_header_key: Option<[u8; 32]>,
+    root_key: Zeroizing<[u8; 32]>,
+    sending_chain_key: Option<Zeroizing<[u8; 32]>>,
+    receiving_chain_key: Option<Zeroizing<[u8; 32]>>,
+    sending_header_key: Option<Zeroizing<[u8; 32]>>,
+    receiving_header_key: Option<Zeroizing<[u8; 32]>>,
+    previous_receiving_header_key: Option<Zeroizing<[u8; 32]>>,
     send_number: u32,
     recv_number: u32,
     previous_chain_length: u32,
@@ -234,7 +234,7 @@ pub struct Ratchet {
     dh_public: [u8; 32],
     remote_public: Option<[u8; 32]>,
     previous_remote_public: Option<[u8; 32]>,
-    skipped_keys: HashMap<([u8; 32], u32), [u8; 32]>,
+    skipped_keys: HashMap<([u8; 32], u32), Zeroizing<[u8; 32]>>,
     skipped_order: VecDeque<([u8; 32], u32)>,
     initiator: bool,
 }
@@ -253,10 +253,11 @@ impl Drop for Ratchet {
             &mut self.sending_header_key,
             &mut self.receiving_header_key,
             &mut self.previous_receiving_header_key,
-        ] {
-            if let Some(key) = key {
-                key.zeroize();
-            }
+        ]
+        .into_iter()
+        .flatten()
+        {
+            key.zeroize();
         }
         for key in self.skipped_keys.values_mut() {
             key.zeroize();
@@ -281,13 +282,13 @@ impl Ratchet {
         );
         let (sending, receiving) = if initiator {
             (
-                derive_key(&root_key, b"", b"aether chain initiator->responder v1"),
-                derive_key(&root_key, b"", b"aether chain responder->initiator v1"),
+                derive_key(&*root_key, b"", b"aether chain initiator->responder v1"),
+                derive_key(&*root_key, b"", b"aether chain responder->initiator v1"),
             )
         } else {
             (
-                derive_key(&root_key, b"", b"aether chain responder->initiator v1"),
-                derive_key(&root_key, b"", b"aether chain initiator->responder v1"),
+                derive_key(&*root_key, b"", b"aether chain responder->initiator v1"),
+                derive_key(&*root_key, b"", b"aether chain initiator->responder v1"),
             )
         };
         let (sending_direction, receiving_direction) = if initiator {
@@ -366,12 +367,12 @@ impl Ratchet {
     /// it must never escape as a second live session.
     fn clone_state(&self) -> Self {
         Self {
-            root_key: self.root_key,
-            sending_chain_key: self.sending_chain_key,
-            receiving_chain_key: self.receiving_chain_key,
-            sending_header_key: self.sending_header_key,
-            receiving_header_key: self.receiving_header_key,
-            previous_receiving_header_key: self.previous_receiving_header_key,
+            root_key: self.root_key.clone(),
+            sending_chain_key: self.sending_chain_key.clone(),
+            receiving_chain_key: self.receiving_chain_key.clone(),
+            sending_header_key: self.sending_header_key.clone(),
+            receiving_header_key: self.receiving_header_key.clone(),
+            previous_receiving_header_key: self.previous_receiving_header_key.clone(),
             send_number: self.send_number,
             recv_number: self.recv_number,
             previous_chain_length: self.previous_chain_length,
@@ -464,7 +465,7 @@ impl Ratchet {
             b"aether ratchet root v1",
         );
         let info = self.sending_info();
-        self.sending_chain_key = Some(derive_key(&self.root_key, b"", info));
+        self.sending_chain_key = Some(derive_key(&*self.root_key, b"", info));
         self.sending_header_key = Some(new_header_key);
         // The peer finalises our previous sending chain up to this
         // length when it sees our new DH public key.
@@ -482,8 +483,8 @@ impl Ratchet {
             b"aether ratchet root v1",
         );
         let info = self.receiving_info();
-        self.receiving_chain_key = Some(derive_key(&self.root_key, b"", info));
-        self.previous_receiving_header_key = self.receiving_header_key;
+        self.receiving_chain_key = Some(derive_key(&*self.root_key, b"", info));
+        self.previous_receiving_header_key = self.receiving_header_key.take();
         self.receiving_header_key = Some(new_header_key);
         self.previous_remote_public = self.remote_public;
         self.remote_public = Some(remote_public);
@@ -496,7 +497,12 @@ impl Ratchet {
     /// (keys already taken); eviction skips those, and the order
     /// queue is compacted whenever stale entries dominate, so
     /// both structures stay proportional to live keys.
-    fn store_skipped_key(&mut self, dh_public: [u8; 32], message_number: u32, key: [u8; 32]) {
+    fn store_skipped_key(
+        &mut self,
+        dh_public: [u8; 32],
+        message_number: u32,
+        key: Zeroizing<[u8; 32]>,
+    ) {
         let id = (dh_public, message_number);
         if self.skipped_keys.contains_key(&id) {
             return;
@@ -524,7 +530,11 @@ impl Ratchet {
     ///
     /// Returns an error if no key was cached for this message (it was
     /// already delivered, or it was never cached).
-    fn take_skipped_key(&mut self, dh_public: [u8; 32], message_number: u32) -> Result<[u8; 32]> {
+    fn take_skipped_key(
+        &mut self,
+        dh_public: [u8; 32],
+        message_number: u32,
+    ) -> Result<Zeroizing<[u8; 32]>> {
         let id = (dh_public, message_number);
         // The id stays in `skipped_order` as a stale entry:
         // removing it eagerly would make every late delivery
@@ -544,9 +554,10 @@ impl Ratchet {
     ///
     /// Returns an error if there is no receiving chain key or the
     /// message number overflows.
-    fn advance_receiving(&mut self) -> Result<[u8; 32]> {
+    fn advance_receiving(&mut self) -> Result<Zeroizing<[u8; 32]>> {
         let chain_key = self
             .receiving_chain_key
+            .clone()
             .ok_or_else(|| CryptoError::Other("no receiving chain key".to_string()))?;
         let (message_key, next_chain) = step_chain_keys(&chain_key);
         self.receiving_chain_key = Some(next_chain);
@@ -565,7 +576,7 @@ impl Ratchet {
     ///
     /// Returns an error if the gap exceeds [`MAX_SKIPPED_KEYS`] or
     /// there is no receiving chain key.
-    fn step_receiving_to(&mut self, target: u32) -> Result<[u8; 32]> {
+    fn step_receiving_to(&mut self, target: u32) -> Result<Zeroizing<[u8; 32]>> {
         let gap = target.saturating_sub(self.recv_number);
         if gap > MAX_SKIPPED_KEYS {
             return Err(CryptoError::InvalidInput(format!(
@@ -575,7 +586,7 @@ impl Ratchet {
         let remote = self
             .remote_public
             .ok_or_else(|| CryptoError::Other("no remote public key".to_string()))?;
-        let mut key = [0u8; 32];
+        let mut key = Zeroizing::new([0u8; 32]);
         while self.recv_number <= target {
             let number = self.recv_number;
             let derived = self.advance_receiving()?;
@@ -624,7 +635,7 @@ impl Ratchet {
     ///
     /// Returns an error if the message was already delivered, the gap
     /// is too large, or there is no receiving chain key.
-    fn current_chain_message_key(&mut self, message_number: u32) -> Result<[u8; 32]> {
+    fn current_chain_message_key(&mut self, message_number: u32) -> Result<Zeroizing<[u8; 32]>> {
         match message_number.cmp(&self.recv_number) {
             std::cmp::Ordering::Less => {
                 let remote = self
@@ -652,15 +663,15 @@ impl Ratchet {
     ) -> Result<RatchetHeader> {
         let mut candidates: Vec<Zeroizing<[u8; 32]>> = Vec::new();
         for key in [
-            self.receiving_header_key,
-            self.previous_receiving_header_key,
+            self.receiving_header_key.clone(),
+            self.previous_receiving_header_key.clone(),
             Some(header_key(&self.root_key, self.receiving_direction())),
         ]
         .into_iter()
         .flatten()
         {
-            if !candidates.iter().any(|held| **held == key) {
-                candidates.push(Zeroizing::new(key));
+            if !candidates.iter().any(|held| **held == *key) {
+                candidates.push(key);
             }
         }
         for key in candidates {
@@ -684,9 +695,9 @@ impl Ratchet {
     pub fn encrypt(&mut self, plaintext: &[u8], associated_data: &[u8]) -> Result<RatchetMessage> {
         let chain_key = self
             .sending_chain_key
+            .clone()
             .ok_or_else(|| CryptoError::Other("no sending chain key".to_string()))?;
         let (message_key, next_chain) = step_chain_keys(&chain_key);
-        let message_key = Zeroizing::new(message_key);
         self.sending_chain_key = Some(next_chain);
         let header = RatchetHeader {
             dh_public: self.dh_public,
@@ -699,6 +710,7 @@ impl Ratchet {
             .ok_or_else(|| CryptoError::Other("ratchet message number overflow".to_string()))?;
         let header_key = self
             .sending_header_key
+            .clone()
             .ok_or_else(|| CryptoError::Other("no sending header key".to_string()))?;
         let encrypted_header = encrypt(&header_key, &header.to_bytes(), associated_data)?;
         let mut aad = encrypted_header.clone();
@@ -736,8 +748,7 @@ impl Ratchet {
             && let Some(message_key) = self
                 .skipped_keys
                 .get(&(header.dh_public, header.message_number))
-                .copied()
-                .map(Zeroizing::new)
+                .cloned()
         {
             let mut aad = message.encrypted_header.clone();
             aad.extend_from_slice(associated_data);
@@ -780,7 +791,7 @@ impl Ratchet {
                 "ratchet header names our own DH public key (reflected message)".into(),
             ));
         }
-        let message_key = Zeroizing::new(if Some(header.dh_public) == self.remote_public {
+        let message_key = if Some(header.dh_public) == self.remote_public {
             self.current_chain_message_key(header.message_number)?
         } else if Some(header.dh_public) == self.previous_remote_public {
             // Late message from the previous chain: its key was cached
@@ -792,7 +803,7 @@ impl Ratchet {
             self.finalize_receiving_chain(header.previous_chain_length)?;
             self.step_receiving_chain(header.dh_public);
             self.current_chain_message_key(header.message_number)?
-        });
+        };
         let mut aad = message.encrypted_header.clone();
         aad.extend_from_slice(associated_data);
         let padded = decrypt(&message_key, &message.ciphertext, &aad)?;
@@ -1170,7 +1181,7 @@ mod tests {
         assert_ne!(b.sending_header_key, b.receiving_header_key);
         assert_eq!(a.sending_header_key, b.receiving_header_key);
         assert_eq!(b.sending_header_key, a.receiving_header_key);
-        let alice_initial_sending = a.sending_header_key;
+        let alice_initial_sending = a.sending_header_key.clone();
         // Rotate Alice: her new sending header key must match the
         // receiving key Bob derives when he steps his chain, and
         // still differ from Alice's receiving key.

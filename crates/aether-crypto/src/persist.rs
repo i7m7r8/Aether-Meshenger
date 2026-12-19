@@ -72,7 +72,7 @@ const FILE_KEY_AAD: &[u8] = b"aether identity v1";
 #[derive(Clone, Copy)]
 // `Disabled` and `Scoped` are only constructed by the `#[cfg(test)]`
 // helpers below, so non-test builds would otherwise warn dead code.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(test), expect(dead_code))]
 enum KeychainScope<'a> {
     /// The production entry: service `"aether"`, account
     /// `"identity-key"`.
@@ -354,7 +354,7 @@ impl IdentityStore {
             Keychain::Unavailable => Self::passphrase_key(passphrase, &salt)?,
         });
         let identity = Identity::generate();
-        let ciphertext = encrypt(&key, &Zeroizing::new(identity.to_bytes()), FILE_KEY_AAD)?;
+        let ciphertext = encrypt(&key, &identity.to_bytes(), FILE_KEY_AAD)?;
         write_file(path, &salt, &ciphertext)?;
         Ok(identity)
     }
@@ -439,7 +439,7 @@ mod tests {
         let first = IdentityStore::load_or_create_passphrase_only(&dir, passphrase).unwrap();
         let second = IdentityStore::load_or_create_passphrase_only(&dir, passphrase).unwrap();
         assert_eq!(first.fingerprint(), second.fingerprint());
-        assert_eq!(first.to_bytes(), second.to_bytes());
+        assert_eq!(*first.to_bytes(), *second.to_bytes());
 
         // Reloading again still opens with the same passphrase: no
         // keychain entry is involved at any point, so there is
@@ -497,7 +497,7 @@ mod tests {
                 let second =
                     IdentityStore::load_or_create_scoped(&dir, None, &service, account).unwrap();
                 assert_eq!(first.fingerprint(), second.fingerprint());
-                assert_eq!(first.to_bytes(), second.to_bytes());
+                assert_eq!(*first.to_bytes(), *second.to_bytes());
                 // Deleting the entry must really remove it: a silent
                 // failure here used to leave a stale key behind for
                 // the next run to pick up.

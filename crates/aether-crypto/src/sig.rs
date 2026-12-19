@@ -158,16 +158,16 @@ impl HybridSigningKeypair {
 
     /// Ed25519 secret key bytes (store encrypted, never transmit).
     #[must_use]
-    pub fn ed25519_secret_bytes(&self) -> [u8; 32] {
-        self.ed25519.to_bytes()
+    pub fn ed25519_secret_bytes(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(self.ed25519.to_bytes())
     }
 
     /// ML-DSA secret material: the 32-byte seed (store encrypted,
     /// never transmit). The public key is re-derived from the seed on
     /// restore, so it is not stored separately.
     #[must_use]
-    pub fn mldsa_secret_bytes(&self) -> Vec<u8> {
-        self.mldsa.to_seed().to_vec()
+    pub fn mldsa_secret_bytes(&self) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(self.mldsa.to_seed().to_vec())
     }
 
     /// Restore a keypair from secret bytes produced by
@@ -179,11 +179,11 @@ impl HybridSigningKeypair {
     /// # Errors
     ///
     /// Returns an error if the ML-DSA seed has the wrong length.
-    #[allow(clippy::needless_pass_by_value)] // owned-buffer API kept for callers
-    pub fn from_secret_bytes(ed25519_secret: [u8; 32], mldsa_seed: Vec<u8>) -> Result<Self> {
-        // Wiped on every exit path, success or error.
-        let mldsa_seed = Zeroizing::new(mldsa_seed);
-        let ed25519_secret = Zeroizing::new(ed25519_secret);
+    #[expect(clippy::needless_pass_by_value)] // owned-buffer API kept for callers
+    pub fn from_secret_bytes(
+        ed25519_secret: Zeroizing<[u8; 32]>,
+        mldsa_seed: Zeroizing<Vec<u8>>,
+    ) -> Result<Self> {
         let seed = ml_dsa::Seed::try_from(mldsa_seed.as_slice()).map_err(|_| {
             CryptoError::InvalidInput(format!(
                 "ML-DSA secret seed must be {MLDSA_SEED_LEN} bytes, got {}",
@@ -311,7 +311,7 @@ mod tests {
         assert!(
             HybridSigningKeypair::from_secret_bytes(
                 kp.ed25519_secret_bytes(),
-                vec![0u8; 4032 + 1952]
+                Zeroizing::new(vec![0u8; 4032 + 1952])
             )
             .is_err()
         );

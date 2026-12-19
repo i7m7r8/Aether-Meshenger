@@ -45,10 +45,6 @@ export global S {
     out property <string> constellation-note: bn ? "প্রতিটি তারা কাছের নেটওয়ার্কে সত্যিই দেখা একটি পিয়ার। DHT পিয়ারদের আলাদা করে আঁকা হয় না — তাদের অবস্থান জানা নেই, ভুয়া অবস্থান দেখানো হয় না।" : "Each star is a peer really seen on your nearby network. DHT peers are not plotted individually — their position is unknown, and no fake position is shown.";
     out property <string> constellation-empty: bn ? "কাছে এখনো কোনো পিয়ার দেখা যায়নি। একই Wi-Fi-তে আরেকটি ফোনে Aether খুলুন।" : "No nearby peer seen yet. Open Aether on another phone on the same Wi-Fi.";
     out property <string> relay-map: bn ? "অনলাইন রিলে মানচিত্র" : "Online relay map";
-    out property <string> dht-storage: bn ? "DHT স্টোরেজ স্বাস্থ্য" : "DHT storage health";
-    out property <string> dht-storage-note: bn ? "অপেক্ষমাণ বার্তার কপি পাবলিক DHT নোডে থাকে। অ্যাপ অনলাইন থাকলে নিয়মিত যাচাই হয়; কপি হারালে বা মেয়াদ ঘনালে সঙ্গে সঙ্গে আবার সিড হয়।" : "Waiting-message copies live on public DHT nodes. While the app is online they are checked regularly; if a copy is lost or expiry nears, it is re-seeded instantly.";
-    out property <string> story-dht-health: bn ? "স্টোরি DHT স্বাস্থ্য" : "Story DHT health";
-    out property <string> story-dht-health-note: bn ? "অফলাইন দর্শকের জন্য স্টোরির এনক্রিপ্ট করা কপি পাবলিক DHT নোডে থাকে — কোনো সার্ভার নেই। এই ডিভাইস অনলাইন থাকলে কপি আবার সিড হয়; DHT-তে থাকা নিশ্চিত নয়, প্রাপক অনলাইন এলেই নিয়ে ack করে।" : "Encrypted story copies for offline audience members live on public DHT nodes — no server. While this device is online copies are re-seeded; DHT retention is best-effort, and the recipient fetches and acks when they come online.";
     out property <string> relay-map-empty: bn ? "কাছে এখনো কোনো লাইভ রিলে স্বেচ্ছাসেবী দেখা যায়নি। অনলাইন পিয়ার রিলে হতে সম্মত হলে এখানে দেখা যাবে — সংখ্যার কোনো সীমা নেই। অফলাইন মেইলবক্স নেই।" : "No live relay volunteer seen nearby yet. Online peers who consented to relay appear here — there is no limit on how many. There is no offline mailbox.";
     out property <string> relay-map-note: bn ? "প্রতিটি সারি সাম্প্রতিক লাইভ এনকাউন্টারের ভিত্তিতে। রিলে শুধু দুই পিয়ারই অনলাইন থাকলে সাহায্য করে; অফলাইন বার্তা জমা থাকে না। অবস্থান ভৌগোলিক নয় — কোনো লোকেশন সংগ্রহ করা হয় না।" : "Each row is a recent live encounter. A relay helps only while both peers are online; nothing is stored for later delivery. Positions are not geographic — no location is collected.";
     out property <string> constellation-open: bn ? "সংযোগ নক্ষত্রমণ্ডল খুলুন" : "Open connection constellation";
@@ -60,7 +56,7 @@ export global S {
     // Collaborative canvas / shared whiteboard
     out property <string> whiteboard: bn ? "শেয়ার্ড হোয়াইটবোর্ড" : "Shared whiteboard";
     out property <string> whiteboard-open: bn ? "শেয়ার্ড হোয়াইটবোর্ড খুলুন" : "Open shared whiteboard";
-    out property <string> whiteboard-note: bn ? "সবাই একই বোর্ডে আঁকতে পারেন — স্ট্রোক এন্ড-টু-এন্ড এনক্রিপ্টেড হয়ে সরাসরি সদস্যদের কাছে যায়, কোনো সার্ভার নেই। অফলাইন সদস্য পরের বার বোর্ড খুললেই সব পেয়ে যাবেন। স্ট্রোকের কোনো সীমা নেই।" : "Everyone draws on the same board — strokes go end-to-end encrypted straight to members, no server. A member who was offline catches up next time either side opens the board. No stroke or text limit.";
+    out property <string> whiteboard-note: bn ? "সবাই একই বোর্ডে আঁকতে পারেন — স্ট্রোক এন্ড-টু-এন্ড এনক্রিপ্টেড হয়ে সরাসরি সদস্যদের কাছে যায়, কোনো সার্ভার নেই। অফলাইন সদস্য পরের বার বোর্ড খুললেই সব পেয়ে যাবেন। স্ট্রোক, লেখা বা ছবির কোনো সীমা নেই।" : "Everyone draws on the same board — strokes go end-to-end encrypted straight to members, no server. A member who was offline catches up next time either side opens the board. No stroke, text or image limit.";
     out property <string> whiteboard-undo: bn ? "আমার শেষ স্ট্রোক মুছুন" : "Undo my last stroke";
     out property <string> whiteboard-clear: bn ? "সবার জন্য মুছুন" : "Clear for everyone";
     out property <string> whiteboard-clear-confirm: bn ? "নিশ্চিত? আবার চাপুন" : "Sure? Tap again";
@@ -71,13 +67,15 @@ export global S {
     out property <string> whiteboard-export-share: bn ? "ছবি শেয়ার করুন" : "Share image";
     out property <string> whiteboard-export-svg: bn ? "SVG সেভ করুন" : "Save SVG";
     out property <string> whiteboard-import-svg: bn ? "SVG আমদানি করুন" : "Import SVG";
+    out property <string> whiteboard-add-image: bn ? "ছবি যোগ করুন" : "Add image";
+    out property <string> whiteboard-image: bn ? "বোর্ডের ছবি" : "Board image";
     out property <string> whiteboard-pen: bn ? "কলম" : "Pen";
     out property <string> whiteboard-text-tool: bn ? "লেখা" : "Text";
     out property <string> whiteboard-text-hint: bn ? "বোর্ডে বসানোর লেখা লিখুন" : "Type text to place on the board";
     out property <string> whiteboard-text-place: bn ? "লেখা বসানোর জায়গা — বোর্ডে চাপ দিন" : "Text placement — tap the board";
     out property <string> whiteboard-text-size: bn ? "লেখার আকার" : "Text size";
     out property <string> whiteboard-move: bn ? "সরান" : "Move";
-    out property <string> whiteboard-move-hint: bn ? "নিজের লেখা টেনে সরান, বোতামে আকার বদলান" : "Drag your own label to move it; buttons resize it";
+    out property <string> whiteboard-move-hint: bn ? "নিজের লেখা, আকৃতি বা ছবি টেনে সরান, বোতামে আকার বদলান" : "Drag your own label, shape or image to move it; buttons resize it";
     out property <string> whiteboard-label-smaller: bn ? "ছোট" : "Smaller";
     out property <string> whiteboard-label-bigger: bn ? "বড়" : "Bigger";
     out property <string> whiteboard-shapes: bn ? "আকৃতি" : "Shapes";
@@ -299,6 +297,13 @@ export global S {
     out property <string> a11y-max-video-quality: bn ? "সর্বোচ্চ ভিডিও মান" : "Maximum video quality";
     out property <string> a11y-profile-start: bn ? "প্রোফাইল শুরুর সময়" : "Profile start time";
     out property <string> a11y-profile-end: bn ? "প্রোফাইল শেষের সময়" : "Profile end time";
+    out property <string> a11y-qr-code: bn ? "QR কোড — অন্য ফোন দিয়ে স্ক্যান করার জন্য" : "QR code, for another phone to scan";
+    out property <string> a11y-photo: bn ? "ছবি" : "Photo";
+    out property <string> a11y-video: bn ? "ভিডিও" : "Video";
+    out property <string> a11y-remote-video: bn ? "অপর প্রান্তের ভিডিও" : "Remote video";
+    out property <string> a11y-local-preview: bn ? "আপনার ক্যামেরার প্রিভিউ" : "Your camera preview";
+    out property <string> a11y-download-progress: bn ? "ডাউনলোডের অগ্রগতি" : "Download progress";
+    out property <string> a11y-playback-progress: bn ? "চালানোর অগ্রগতি" : "Playback progress";
     // Accessibility settings (Appearance): font scaling +
     // reduced motion, persisted in ExtraSettings.
     out property <string> font-size-label: bn ? "লেখার আকার" : "Font size";
@@ -318,6 +323,9 @@ export global S {
     out property <string> call-connected: bn ? "সংযুক্ত" : "Connected";
     out property <string> call-ended: bn ? "কল শেষ" : "Ended";
     out property <string> call-failed: bn ? "কল ব্যর্থ" : "Failed";
+    out property <string> call-diagnostics: bn ? "কেন কলটি যুক্ত হলো না" : "Why the call didn't connect";
+    out property <string> call-diagnostics-copy: bn ? "ডায়াগনস্টিক রিপোর্ট কপি করুন" : "Copy diagnostics report";
+    out property <string> call-diagnostics-note: bn ? "রিপোর্টে পিয়ার আইডি বা IP থাকে না।" : "The report contains no peer id or IP.";
     out property <string> incoming-hint: bn ? "উত্তর দিতে গ্রহণ করুন, অথবা কেটে দিতে প্রত্যাখ্যান করুন। আপনি বেছে না নেওয়া পর্যন্ত কল ধরা হবে না।" : "Accept to answer, or decline to hang up. The call is not answered until you choose.";
     out property <string> peer-sharing-screen: bn ? "পিয়ার স্ক্রিন শেয়ার করছেন" : "Peer is sharing their screen";
     out property <string> peer-sharing-waiting: bn ? "পিয়ার স্ক্রিন শেয়ার করছেন — ভিডিওর অপেক্ষায়…" : "Peer is sharing their screen — waiting for video…";

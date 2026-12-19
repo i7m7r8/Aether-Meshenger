@@ -270,10 +270,10 @@ impl JitterBuffer {
             .highest_sequence
             .is_none_or(|highest| extended > highest);
         if is_forward {
-            #[allow(clippy::cast_possible_wrap)] // monotonic ms fits i64 for any call
+            #[expect(clippy::cast_possible_wrap)] // monotonic ms fits i64 for any call
             let transit = arrival_ms as i64 - extended * 20;
             if let Some(previous) = self.previous_transit_ms {
-                #[allow(clippy::cast_precision_loss)] // ms differences are small
+                #[expect(clippy::cast_precision_loss)] // ms differences are small
                 let delta = (transit - previous).abs() as f32;
                 self.jitter_ms += (delta - self.jitter_ms) / 16.0;
                 self.adapt_target();
@@ -312,7 +312,7 @@ impl JitterBuffer {
     /// shrinks one frame per second of calm (delay that
     /// yo-yos is more audible than delay that lingers).
     fn adapt_target(&mut self) {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let wanted = ((40.0 + 2.0 * self.jitter_ms) / 20.0).ceil() as usize;
         let wanted = wanted.clamp(MIN_TARGET_FRAMES, MAX_TARGET_FRAMES);
         if wanted > self.target_frames {
@@ -392,7 +392,6 @@ impl JitterBuffer {
             self.next_sequence = Some(next + 1);
             self.consecutive_conceal = 0;
             self.stats.played = self.stats.played.saturating_add(1);
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let sequence = (next & 0xFFFF) as u16;
             return Playout::Frame { sequence, payload };
         }
@@ -410,7 +409,6 @@ impl JitterBuffer {
         self.consecutive_conceal = self.consecutive_conceal.saturating_add(1);
         self.stats.concealed = self.stats.concealed.saturating_add(1);
         self.next_sequence = Some(next + 1);
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let sequence = (next & 0xFFFF) as u16;
         let next_payload = self.packets.get(&(next + 1)).cloned();
         Playout::Conceal {
@@ -463,10 +461,10 @@ pub fn apply_gain_ramp(pcm: &mut [i16], from_gain: f32, to_gain: f32) {
     if (from - 1.0).abs() < f32::EPSILON && (to - 1.0).abs() < f32::EPSILON {
         return;
     }
-    #[allow(clippy::cast_precision_loss)] // frame lengths are ~1920
+    #[expect(clippy::cast_precision_loss)] // frame lengths are ~1920
     let len = pcm.len().max(1) as f32;
     for (index, sample) in pcm.iter_mut().enumerate() {
-        #[allow(clippy::cast_precision_loss)]
+        #[expect(clippy::cast_precision_loss)]
         let t = index as f32 / len;
         let gain = from + (to - from) * t;
         let scaled = f32::from(*sample) * gain;
@@ -487,7 +485,7 @@ fn soft_clip_f32(scaled: f32) -> i16 {
     } else {
         x.signum() * (0.8 + 0.2 * ((magnitude - 0.8) / 0.2).tanh())
     };
-    #[allow(clippy::cast_possible_truncation)] // |y| <= 1, scaled to i16
+    #[expect(clippy::cast_possible_truncation)] // |y| <= 1, scaled to i16
     let sample = (y.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i32;
     i16::try_from(sample.clamp(i32::from(i16::MIN), i32::from(i16::MAX))).unwrap_or(0)
 }
@@ -680,7 +678,7 @@ fn rms(pcm: &[i16]) -> f32 {
         return 0.0;
     }
     let sum: f64 = pcm.iter().map(|s| f64::from(*s).powi(2)).sum();
-    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    #[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
     let value = (sum / pcm.len() as f64).sqrt() as f32;
     value
 }
@@ -692,7 +690,7 @@ fn correlate(mic: &[f32], reference: &[f32]) -> (f32, f32) {
     if n == 0 {
         return (0.0, 0.0);
     }
-    #[allow(clippy::cast_precision_loss)]
+    #[expect(clippy::cast_precision_loss)]
     let count = n as f32;
     let mic_mean = mic[..n].iter().sum::<f32>() / count;
     let ref_mean = reference[..n].iter().sum::<f32>() / count;
@@ -928,16 +926,16 @@ mod tests {
                 envelope_state = envelope_state
                     .wrapping_mul(1_664_525)
                     .wrapping_add(1_013_904_223);
-                #[allow(clippy::cast_precision_loss)]
+                #[expect(clippy::cast_precision_loss)]
                 let raw = ((envelope_state >> 16) & 0xFF) as f32 / 255.0;
                 let envelope = 0.2 + 0.8 * (0.5 * previous_envelope + 0.5 * raw);
                 previous_envelope = envelope;
                 (0..960)
                     .flat_map(|_| {
                         state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                        #[allow(clippy::cast_possible_wrap, clippy::cast_precision_loss)]
+                        #[expect(clippy::cast_possible_wrap, clippy::cast_precision_loss)]
                         let noise = ((state >> 16) as i32 - 32_768) as f32 / 32_768.0;
-                        #[allow(clippy::cast_possible_truncation)]
+                        #[expect(clippy::cast_possible_truncation)]
                         let sample = (noise * envelope * 20_000.0) as i16;
                         [sample, sample]
                     })

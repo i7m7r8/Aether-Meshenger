@@ -333,6 +333,8 @@ struct CanvasStrokeItem {
     width: float,
     // Closed shape with painted area (shapes tool).
     filled: bool,
+    // Selected with the move tool (shapes only): halo.
+    selected: bool,
 }
 
 // One whiteboard text label: typed text at a normalised
@@ -345,6 +347,21 @@ struct CanvasTextItem {
     y: float,
     size: float,
     selected: bool,
+}
+
+// One whiteboard inserted image (backdrop layer under
+// the drawing): decoded picture when every piece has
+// arrived and verified, otherwise a labelled progress
+// placeholder. Geometry is normalised 0..10000.
+struct CanvasImageItem {
+    image: image,
+    has-image: bool,
+    x: float,
+    y: float,
+    width: float,
+    height: float,
+    selected: bool,
+    label: string,
 }
 
 // One dictionary-helper gloss row (Rust fills from the
@@ -678,6 +695,10 @@ export component AppWindow inherits Window {
     in-out property <string> current-chat-kind: "";
     in-out property <string> current-chat-members-text: "";
     in-out property <string> current-chat-safety: "";
+    // Unacknowledged safety-number change warning for the open
+    // direct chat (Rust `safety_change_app`, EN/BN built in
+    // Rust). "" hides the banner; tapping it opens verify.
+    in-out property <string> current-chat-safety-changed: "";
     in-out property <bool> current-chat-verified: false;
     in-out property <string> current-chat-path: "";
     // Honest messaging security line (Rust
@@ -938,6 +959,12 @@ export component AppWindow inherits Window {
     in-out property <string> contacts-error: "";
     in-out property <string> groups-error: "";
     in-out property <string> call-error: "";
+    // Failure diagnostics panel (Rust `call_diagnostics_app`):
+    // stage code + localised summary, set only after a
+    // recorded 1:1 failure — never on a normal hangup or
+    // decline. Empty hides the panel.
+    in-out property <string> call-diagnostics-code: "";
+    in-out property <string> call-diagnostics-text: "";
     in-out property <string> settings-error: "";
     in-out property <string> busy-text: "";
     in-out property <string> relay-warning: "";
@@ -975,6 +1002,9 @@ export component AppWindow inherits Window {
     in-out property <string> safety-verify-number: "";
     in-out property <bool> safety-verify-available: false;
     in-out property <bool> safety-verify-verified: false;
+    // Safety-number change warning on the verify screen (""
+    // when the number never changed).
+    in-out property <string> safety-verify-changed: "";
     in-out property <image> safety-verify-qr-image;
     // Blocked flag and delete-confirm state for the selected
     // contact (kept in sync from Rust).
@@ -1029,8 +1059,9 @@ export component AppWindow inherits Window {
     in-out property <bool> canvas-visible: false;
     in-out property <[CanvasStrokeItem]> canvas-strokes: [];
     in-out property <[CanvasTextItem]> canvas-texts: [];
-    // 0 = pen, 1 = text tool, 2 = move/resize label,
-    // 3 = shapes tool.
+    in-out property <[CanvasImageItem]> canvas-images: [];
+    // 0 = pen, 1 = text tool, 2 = move/resize label or
+    // shape, 3 = shapes tool.
     in-out property <int> canvas-tool: 0;
     // Shape kind chip: 0 line, 1 rectangle, 2 ellipse,
     // 3 arrow, 4 triangle; filled paints closed shapes.
@@ -1045,11 +1076,9 @@ export component AppWindow inherits Window {
     // Online relay map section inside the constellation overlay:
     // carried/waiting summary + nearby helper rows from Rust.
     in-out property <string> relay-summary: "";
-    in-out property <string> dht-storage-health: "";
     // Story DHT health line (queued/published/retry/re-seed
     // state of story deposits) from Rust's encrypted outbox;
     // measured counts only, never invented replication.
-    in-out property <string> story-dht-health: "";
     // DHT storage health line (replication / re-seed state)
     // from Rust's seed keeper; never invented counts.
     in-out property <[RelayHelperItem]> relay-helpers: [];
@@ -1514,6 +1543,7 @@ export component AppWindow inherits Window {
     callback toggle-camera();
     callback toggle-screen-share();
     callback toggle-speakerphone();
+    callback copy-call-diagnostics();
     callback save-settings(string, bool, bool, bool, string, string, bool, string, string, string, bool, bool, bool);
     callback register-push();
     callback unregister-push();
@@ -1587,6 +1617,9 @@ export component AppWindow inherits Window {
     callback canvas-export(string);
     // SVG import: pick a file, its strokes join the board.
     callback canvas-import-svg();
+    // Add image: pick a photo, it joins the board as the
+    // backdrop layer (metadata stripped before sending).
+    callback canvas-add-image();
     // Theme / language (Appearance in Settings): persist
     // immediately in Rust, never via the Save button.
     callback theme-changed(bool);
@@ -1859,6 +1892,7 @@ export component AppWindow inherits Window {
                         min-width: 0px;
                         text <=> unlock-passphrase;
                         input-type: password;
+                        accessible-id: "aether-password";
                         accessible-label: S.passphrase-label;
                         font-size: 14px * Theme.font-scale;
                         color: col-text;
@@ -2761,6 +2795,26 @@ export component AppWindow inherits Window {
                             clicked => { root.verify-safety(); }
                         }
                     }
+                    // Safety-number change banner: persistent until
+                    // the new number is re-verified out of band.
+                    if current-chat-safety-changed != "": Rectangle {
+                        background: col-amber-bg;
+                        accessible-role: button;
+                        accessible-label: current-chat-safety-changed;
+                        accessible-action-default => { root.verify-safety(); }
+                        HorizontalLayout {
+                            padding-left: 14px; padding-right: 14px; padding-top: 8px; padding-bottom: 8px;
+                            spacing: 8px; cross-axis-alignment: center;
+                            Icon { name: "alert"; size: 18px; tint: col-danger; }
+                            Text {
+                                text: current-chat-safety-changed;
+                                font-size: 13px * Theme.font-scale; font-weight: 600;
+                                color: col-danger; wrap: word-wrap;
+                                horizontal-stretch: 1; min-width: 0px;
+                            }
+                        }
+                        TouchArea { clicked => { root.verify-safety(); } }
+                    }
                     // Header ⋯ menu: profile / group info, safety
                     // verification (direct chats), disappearing
                     // messages. Group admin actions (promote /
@@ -2978,7 +3032,6 @@ export component AppWindow inherits Window {
                                         accessible-enabled: selection-has-text;
                                         accessible-role: button;
                                         accessible-label: S.copy-selected;
-                                        accessible-enabled: selection-has-text;
                                         accessible-action-default => { if (selection-has-text) { selection-delete-armed = false; root.copy-selected-messages(); } } clicked => { selection-delete-armed = false; root.copy-selected-messages(); } }
                                 }
                                 Rectangle {
@@ -3318,6 +3371,7 @@ export component AppWindow inherits Window {
                                         width: is-narrow ? 180px : 220px;
                                         height: is-narrow ? 130px : 160px;
                                         Image {
+                                            accessible-role: none;
                                             source: msg.image;
                                             width: parent.width;
                                             height: parent.height;
@@ -3359,6 +3413,7 @@ export component AppWindow inherits Window {
                                             background: col-video;
                                             clip: true;
                                             if msg.video-note-has-image: Image {
+                                                accessible-role: none;
                                                 source: msg.video-note-image;
                                                 width: 160px; height: 160px;
                                                 image-fit: cover;
@@ -3378,6 +3433,11 @@ export component AppWindow inherits Window {
                                             }
                                         }
                                         if msg.video-note-progress >= 0.0: Rectangle {
+                                            accessible-role: progress-indicator;
+                                            accessible-label: S.a11y-playback-progress;
+                                            accessible-value: Math.round(msg.video-note-progress * 100) + "%";
+                                            accessible-value-minimum: 0;
+                                            accessible-value-maximum: 100;
                                             width: 160px; height: 4px;
                                             background: msg.is-mine ? col-on-dark-2 : col-raised; border-radius: 2px;
                                             Rectangle { width: parent.width * msg.video-note-progress; height: 4px; background: msg.is-mine ? col-on-accent : col-accent; border-radius: 2px; }
@@ -3480,6 +3540,11 @@ export component AppWindow inherits Window {
                                         wrap: word-wrap;
                                     }
                                     if msg.download-progress >= 0.0: Rectangle {
+                                        accessible-role: progress-indicator;
+                                        accessible-label: S.a11y-download-progress;
+                                        accessible-value: Math.round(msg.download-progress * 100) + "%";
+                                        accessible-value-minimum: 0;
+                                        accessible-value-maximum: 100;
                                         height: 6px;
                                         background: msg.is-mine ? col-on-dark-2 : col-raised;
                                         border-radius: 3px;
@@ -3843,7 +3908,7 @@ export component AppWindow inherits Window {
                                 spacing: 8px;
                                 height: parent.height;
                                 padding-left: 6px;
-                                if item.has-image: Image { source: item.image; width: 32px; height: 32px; image-fit: contain; }
+                                if item.has-image: Image { accessible-role: none; source: item.image; width: 32px; height: 32px; image-fit: contain; }
                                 Text { text: item.label; font-size: 13px * Theme.font-scale; color: col-text; vertical-alignment: center; }
                             }
                             TouchArea {
@@ -3864,7 +3929,7 @@ export component AppWindow inherits Window {
                                 spacing: 8px;
                                 height: parent.height;
                                 padding-left: 6px;
-                                if item.has-image: Image { source: item.image; width: 32px; height: 32px; image-fit: contain; }
+                                if item.has-image: Image { accessible-role: none; source: item.image; width: 32px; height: 32px; image-fit: contain; }
                                 Text { text: item.label; font-size: 13px * Theme.font-scale; color: col-text; vertical-alignment: center; }
                             }
                             TouchArea {
@@ -4157,9 +4222,9 @@ export component AppWindow inherits Window {
                                         accessible-action-default => { root.remove-saved-trail(trail.id); } clicked => { root.remove-saved-trail(trail.id); } }
                                 }
                             }
-                            if trail.has-map: Image { source: trail.map; width: parent.width; height: parent.width / 2; image-fit: contain; accessible-label: trail.map-note; }
+                            if trail.has-map: Image { accessible-role: image; source: trail.map; width: parent.width; height: parent.width / 2; image-fit: contain; accessible-label: trail.map-note; }
                             if trail.has-map: Text { text: trail.map-note; font-size: 10px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
-                            if trail.has-profile: Image { source: trail.profile; width: parent.width; height: parent.width / 4; image-fit: contain; accessible-label: S.elevation-profile + ". " + trail.profile-note; }
+                            if trail.has-profile: Image { accessible-role: image; source: trail.profile; width: parent.width; height: parent.width / 4; image-fit: contain; accessible-label: S.elevation-profile + ". " + trail.profile-note; }
                             if trail.has-profile: Text { text: trail.profile-note; font-size: 10px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                             HorizontalLayout {
                                 spacing: 6px;
@@ -4895,8 +4960,8 @@ export component AppWindow inherits Window {
                                 TouchArea {
                                     accessible-role: button;
                                     accessible-label: qr-scanning ? S.scanning : S.scan-qr;
-                                    accessible-action-default => { root.start-qr-scan(); } enabled: !qr-scanning; clicked => { root.start-qr-scan(); } }
                                     accessible-enabled: !qr-scanning;
+                                    accessible-action-default => { root.start-qr-scan(); } enabled: !qr-scanning; clicked => { root.start-qr-scan(); } }
                             }
                             Rectangle {
                                 horizontal-stretch: 1; min-width: 0px; height: 48px; background: col-btn; border-radius: 8px;
@@ -4911,7 +4976,7 @@ export component AppWindow inherits Window {
                             spacing: 8px;
                             Rectangle {
                                 height: 240px; background: col-camera; border-radius: 12px;
-                                Image { source: qr-scan-preview-image; width: parent.width; height: parent.height; image-fit: contain; }
+                                Image { accessible-role: none; source: qr-scan-preview-image; width: parent.width; height: parent.height; image-fit: contain; }
                             }
                             if qr-scan-status != "": Text {
                                 text: qr-scan-status;
@@ -4979,7 +5044,7 @@ export component AppWindow inherits Window {
                                 alignment: center;
                                 Rectangle {
                                     width: 240px; height: 240px; background: col-qr; border-radius: 12px;
-                                    Image { source: invite-qr-image; width: parent.width; height: parent.height; image-fit: contain; }
+                                    Image { accessible-role: image; accessible-label: S.a11y-qr-code; source: invite-qr-image; width: parent.width; height: parent.height; image-fit: contain; }
                                 }
                             }
                             Text { text: invite-text; font-size: 11px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
@@ -5964,6 +6029,8 @@ export component AppWindow inherits Window {
                                 }
                             }
                             if call-state-label != "": Text {
+                                accessible-role: text;
+                                accessible-live-region: assertive;
                                 text: call-state-label;
                                 font-size: 13px * Theme.font-scale;
                                 font-weight: 700;
@@ -6091,12 +6158,14 @@ export component AppWindow inherits Window {
                             height: parent.height;
                             background: col-camera;
                             if call-remote-video-live && !call-video-swapped: Image {
+                                accessible-role: image; accessible-label: S.a11y-remote-video;
                                 source: call-remote-video-image;
                                 image-fit: cover;
                                 width: parent.width;
                                 height: parent.height;
                             }
                             if call-video-swapped && !call-camera-off: Image {
+                                accessible-role: image; accessible-label: S.a11y-local-preview;
                                 source: call-local-preview-image;
                                 image-fit: cover;
                                 width: parent.width;
@@ -6336,12 +6405,14 @@ export component AppWindow inherits Window {
                             clip: true;
                             animate border-width { duration: Theme.motion-fast; }
                             if !call-video-swapped: Image {
+                                accessible-role: image; accessible-label: S.a11y-local-preview;
                                 source: call-local-preview-image;
                                 image-fit: cover;
                                 width: parent.width;
                                 height: parent.height;
                             }
                             if call-video-swapped && call-remote-video-live: Image {
+                                accessible-role: image; accessible-label: S.a11y-remote-video;
                                 source: call-remote-video-image;
                                 image-fit: cover;
                                 width: parent.width;
@@ -6408,6 +6479,7 @@ export component AppWindow inherits Window {
                                 animate height { duration: Theme.motion; easing: cubic-bezier(0.2, 0, 0, 1); }
                                 animate border-width { duration: Theme.motion-fast; }
                                 if tile.live: Image {
+                                    accessible-role: image; accessible-label: S.a11y-remote-video + " " + tile.name;
                                     source: tile.image;
                                     image-fit: cover;
                                     width: parent.width;
@@ -6675,6 +6747,62 @@ export component AppWindow inherits Window {
                                     width: parent.width;
                                     wrap: word-wrap;
                                     horizontal-alignment: center;
+                                }
+                                // Failure diagnostics: why it did
+                                // not connect, from measured facts
+                                // (stage, candidate types), plus a
+                                // copyable report with no peer id
+                                // or IP. Only after a failure.
+                                if call-diagnostics-text != "": Rectangle {
+                                    width: parent.width;
+                                    background: col-scrim;
+                                    border-radius: 12px;
+                                    VerticalLayout {
+                                        padding: 12px;
+                                        spacing: 6px;
+                                        Text {
+                                            text: S.call-diagnostics;
+                                            font-size: 13px * Theme.font-scale;
+                                            font-weight: 700;
+                                            color: white;
+                                            wrap: word-wrap;
+                                        }
+                                        Text {
+                                            text: call-diagnostics-text;
+                                            accessible-role: text;
+                                            accessible-live-region: polite;
+                                            accessible-label: call-diagnostics-text;
+                                            font-size: 12px * Theme.font-scale;
+                                            color: col-on-dark-2;
+                                            wrap: word-wrap;
+                                        }
+                                        Text {
+                                            text: S.call-diagnostics-note;
+                                            font-size: 11px * Theme.font-scale;
+                                            color: col-on-dark-2;
+                                            wrap: word-wrap;
+                                        }
+                                        Rectangle {
+                                            height: 44px;
+                                            border-radius: 22px;
+                                            background: col-accent;
+                                            Text {
+                                                text: S.call-diagnostics-copy;
+                                                font-size: 13px * Theme.font-scale;
+                                                font-weight: 700;
+                                                color: col-on-accent;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                                wrap: word-wrap;
+                                            }
+                                            TouchArea {
+                                                accessible-role: button;
+                                                accessible-label: S.call-diagnostics-copy;
+                                                accessible-action-default => { root.copy-call-diagnostics(); }
+                                                clicked => { root.copy-call-diagnostics(); }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -7126,6 +7254,7 @@ export component AppWindow inherits Window {
                                 selection-background-color: col-accent;
                                 selection-foreground-color: col-on-accent;
                                 input-type: password;
+                                accessible-id: "aether-password";
                             }
                         }
                         Rectangle {
@@ -7570,6 +7699,7 @@ export component AppWindow inherits Window {
                                 x: 12px; width: parent.width - 24px; height: parent.height; min-width: 0px;
                                 text <=> app-lock-current-pin;
                                 input-type: password;
+                                accessible-id: "aether-password";
                                 accessible-label: S.app-lock-current-pin;
                                 font-size: 14px * Theme.font-scale; color: col-text; vertical-alignment: center;
                                 selection-background-color: col-accent; selection-foreground-color: col-on-accent;
@@ -7582,6 +7712,7 @@ export component AppWindow inherits Window {
                                 x: 12px; width: parent.width - 24px; height: parent.height; min-width: 0px;
                                 text <=> app-lock-new-pin;
                                 input-type: password;
+                                accessible-id: "aether-password";
                                 accessible-label: S.app-lock-new-pin;
                                 font-size: 14px * Theme.font-scale; color: col-text; vertical-alignment: center;
                                 selection-background-color: col-accent; selection-foreground-color: col-on-accent;
@@ -7594,6 +7725,7 @@ export component AppWindow inherits Window {
                                 x: 12px; width: parent.width - 24px; height: parent.height; min-width: 0px;
                                 text <=> app-lock-confirm-pin;
                                 input-type: password;
+                                accessible-id: "aether-password";
                                 accessible-label: S.app-lock-confirm-pin;
                                 font-size: 14px * Theme.font-scale; color: col-text; vertical-alignment: center;
                                 selection-background-color: col-accent; selection-foreground-color: col-on-accent;
@@ -7822,6 +7954,7 @@ export component AppWindow inherits Window {
                                 x: 12px; width: parent.width - 24px; height: parent.height; min-width: 0px;
                                 text <=> reg-lock-current-pin;
                                 input-type: password;
+                                accessible-id: "aether-password";
                                 accessible-label: S.reg-lock-current-pin;
                                 font-size: 14px * Theme.font-scale; color: col-text; vertical-alignment: center;
                                 selection-background-color: col-accent; selection-foreground-color: col-on-accent;
@@ -7834,6 +7967,7 @@ export component AppWindow inherits Window {
                                 x: 12px; width: parent.width - 24px; height: parent.height; min-width: 0px;
                                 text <=> reg-lock-new-pin;
                                 input-type: password;
+                                accessible-id: "aether-password";
                                 accessible-label: S.reg-lock-new-pin;
                                 font-size: 14px * Theme.font-scale; color: col-text; vertical-alignment: center;
                                 selection-background-color: col-accent; selection-foreground-color: col-on-accent;
@@ -7846,6 +7980,7 @@ export component AppWindow inherits Window {
                                 x: 12px; width: parent.width - 24px; height: parent.height; min-width: 0px;
                                 text <=> reg-lock-confirm-pin;
                                 input-type: password;
+                                accessible-id: "aether-password";
                                 accessible-label: S.reg-lock-confirm-pin;
                                 font-size: 14px * Theme.font-scale; color: col-text; vertical-alignment: center;
                                 selection-background-color: col-accent; selection-foreground-color: col-on-accent;
@@ -7979,7 +8114,7 @@ export component AppWindow inherits Window {
                             Text { text: username-link; font-size: 11px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                             HorizontalLayout {
                                 alignment: center;
-                                Image { source: username-qr-image; width: 180px; height: 180px; image-fit: contain; }
+                                Image { accessible-role: image; accessible-label: S.a11y-qr-code; source: username-qr-image; width: 180px; height: 180px; image-fit: contain; }
                             }
                             Rectangle {
                                 height: 44px; background: col-accent-strong; border-radius: 12px;
@@ -8170,6 +8305,7 @@ export component AppWindow inherits Window {
                         Text { text: is-android ? (screenshot-block ? S.qr-copy-warning-on : S.qr-copy-warning-off) : S.qr-copy-warning-desktop; font-size: 12px * Theme.font-scale; color: col-danger; wrap: word-wrap; }
                         Text { text: S.clipboard-honesty-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         if invite-text != "": Image {
+                            accessible-role: image; accessible-label: S.a11y-qr-code;
                             source: invite-qr-image;
                             width: 200px;
                             height: 200px;
@@ -8276,6 +8412,7 @@ export component AppWindow inherits Window {
                                 selection-background-color: col-accent;
                                 selection-foreground-color: col-on-accent;
                                 input-type: password;
+                                accessible-id: "aether-password";
                             }
                         }
                         Text { text: S.backup-confirm-label; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; }
@@ -8296,6 +8433,7 @@ export component AppWindow inherits Window {
                                 selection-background-color: col-accent;
                                 selection-foreground-color: col-on-accent;
                                 input-type: password;
+                                accessible-id: "aether-password";
                             }
                         }
                         Text { text: S.backup-note-v2; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
@@ -8337,6 +8475,7 @@ export component AppWindow inherits Window {
                                     x: 12px; width: parent.width - 24px; height: parent.height; min-width: 0px;
                                     text <=> backup-reg-lock-pin;
                                     input-type: password;
+                                    accessible-id: "aether-password";
                                     accessible-label: S.reg-lock-restore-pin;
                                     font-size: 14px * Theme.font-scale; color: col-text; vertical-alignment: center;
                                     selection-background-color: col-accent; selection-foreground-color: col-on-accent;
@@ -8403,6 +8542,7 @@ export component AppWindow inherits Window {
                                 selection-background-color: col-accent;
                                 selection-foreground-color: col-on-accent;
                                 input-type: password;
+                                accessible-id: "aether-password";
                             }
                         }
                         Text { text: S.new-passphrase-label; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; }
@@ -8423,6 +8563,7 @@ export component AppWindow inherits Window {
                                 selection-background-color: col-accent;
                                 selection-foreground-color: col-on-accent;
                                 input-type: password;
+                                accessible-id: "aether-password";
                             }
                         }
                         Rectangle {
@@ -8870,6 +9011,7 @@ export component AppWindow inherits Window {
                                     background: col-raised;
                                     clip: true;
                                     if tile.has-image: Image {
+                                        accessible-role: none;
                                         source: tile.image;
                                         width: parent.width; height: parent.height;
                                         image-fit: cover;
@@ -8998,11 +9140,13 @@ export component AppWindow inherits Window {
                 background: black;
                 clip: true;
                 if media-viewer-has-image: Image {
+                    accessible-role: image; accessible-label: S.a11y-photo;
                     source: media-viewer-image;
                     width: parent.width; height: parent.height;
                     image-fit: contain;
                 }
                 if media-viewer-is-video && player-has-frame: Image {
+                    accessible-role: image; accessible-label: S.a11y-video;
                     source: player-frame;
                     width: parent.width; height: parent.height;
                     image-fit: contain;
@@ -9117,11 +9261,13 @@ export component AppWindow inherits Window {
                 border-radius: 16px;
                 clip: true;
                 if story-viewer-has-image: Image {
+                    accessible-role: image; accessible-label: S.a11y-photo;
                     source: story-viewer-image;
                     width: parent.width; height: parent.height;
                     image-fit: cover;
                 }
                 if story-viewer-is-video && player-has-frame: Image {
+                    accessible-role: image; accessible-label: S.a11y-video;
                     source: player-frame;
                     width: parent.width; height: parent.height;
                     image-fit: contain;
@@ -9383,9 +9529,24 @@ export component AppWindow inherits Window {
                     Text { text: S.verify-safety; font-size: 20px * Theme.font-scale; font-weight: 700; color: col-text; vertical-alignment: center; }
                 }
                 Text { text: safety-verify-name; font-size: 16px * Theme.font-scale; font-weight: 600; color: col-text; horizontal-alignment: center; wrap: word-wrap; }
+                if safety-verify-changed != "": Rectangle {
+                    background: col-amber-bg; border-radius: 12px;
+                    HorizontalLayout {
+                        padding: 12px; spacing: 8px; cross-axis-alignment: center;
+                        Icon { name: "alert"; size: 18px; tint: col-danger; }
+                        Text {
+                            text: safety-verify-changed;
+                            font-size: 13px * Theme.font-scale; font-weight: 600;
+                            color: col-danger; wrap: word-wrap;
+                            horizontal-stretch: 1; min-width: 0px;
+                            accessible-role: text;
+                            accessible-live-region: assertive;
+                        }
+                    }
+                }
                 if safety-verify-available: HorizontalLayout {
                     alignment: center;
-                    Image { source: safety-verify-qr-image; width: 220px; height: 220px; }
+                    Image { accessible-role: image; accessible-label: S.a11y-qr-code; source: safety-verify-qr-image; width: 220px; height: 220px; }
                 }
                 if safety-verify-available: Text {
                     text: safety-verify-number;
@@ -9544,12 +9705,6 @@ export component AppWindow inherits Window {
                 // ---- Online relay map (no offline mailbox) ----
                 Text { text: S.relay-map; font-size: 17px * Theme.font-scale; font-weight: 700; color: col-text; wrap: word-wrap; }
                 Text { text: relay-summary; font-size: 14px * Theme.font-scale; color: col-text; wrap: word-wrap; }
-                Text { text: S.dht-storage; font-size: 17px * Theme.font-scale; font-weight: 700; color: col-text; wrap: word-wrap; }
-                Text { text: dht-storage-health; font-size: 14px * Theme.font-scale; color: col-text; wrap: word-wrap; accessible-role: text; accessible-label: S.dht-storage + ". " + dht-storage-health; }
-                Text { text: S.dht-storage-note; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
-                Text { text: S.story-dht-health; font-size: 17px * Theme.font-scale; font-weight: 700; color: col-text; wrap: word-wrap; }
-                Text { text: story-dht-health; font-size: 14px * Theme.font-scale; color: col-text; wrap: word-wrap; accessible-role: text; accessible-label: S.story-dht-health + ". " + story-dht-health; }
-                Text { text: S.story-dht-health-note; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                 if relay-helpers.length == 0: Text { text: S.relay-map-empty; font-size: 14px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                 for helper in relay-helpers: Rectangle {
                     height: 64px; border-radius: 12px; background: col-surface;
@@ -9625,13 +9780,54 @@ export component AppWindow inherits Window {
                 clip: true;
                 accessible-role: image;
                 accessible-label: S.whiteboard-draw + ". " + canvas-status;
+                for item in canvas-images: Rectangle {
+                    x: item.x * parent.width / 10000;
+                    y: item.y * parent.height / 10000;
+                    width: item.width * parent.width / 10000;
+                    height: item.height * parent.height / 10000;
+                    background: item.has-image ? transparent : col-raised;
+                    border-width: item.selected ? 3px : item.has-image ? 0px : 1px;
+                    border-color: item.selected ? #2C6BED : col-hairline;
+                    border-radius: 8px;
+                    clip: true;
+                    accessible-role: image;
+                    accessible-label: S.whiteboard-image + (item.label != "" ? ". " + item.label : "");
+                    if item.has-image: Image {
+                        width: parent.width; height: parent.height;
+                        source: item.image;
+                        image-fit: fill;
+                        accessible-role: none;
+                    }
+                    if item.label != "": Text {
+                        width: parent.width; height: parent.height;
+                        text: item.label;
+                        font-size: 13px * Theme.font-scale;
+                        color: col-text2;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                        accessible-role: text;
+                        accessible-live-region: polite;
+                    }
+                }
                 for stroke in canvas-strokes: Path {
                     width: parent.width; height: parent.height;
                     viewbox-x: 0; viewbox-y: 0; viewbox-width: 10000; viewbox-height: 10000;
                     commands: stroke.commands;
-                    stroke: stroke.color;
+                    // Selected shape: wider translucent halo
+                    // under the outline (same path, drawn
+                    // first by the duplicate Path below).
+                    stroke: stroke.selected ? #2C6BED66 : stroke.color;
                     // Width is normalised (10000 = board width);
                     // stroke-width itself is element-space.
+                    stroke-width: (stroke.selected ? stroke.width * 3 : stroke.width) * parent.width / 10000;
+                    fill: stroke.filled ? stroke.color : transparent;
+                }
+                for stroke in canvas-strokes: Path {
+                    width: parent.width; height: parent.height;
+                    viewbox-x: 0; viewbox-y: 0; viewbox-width: 10000; viewbox-height: 10000;
+                    commands: stroke.selected ? stroke.commands : "";
+                    stroke: stroke.color;
                     stroke-width: stroke.width * parent.width / 10000;
                     fill: stroke.filled ? stroke.color : transparent;
                 }
@@ -9836,14 +10032,25 @@ export component AppWindow inherits Window {
                         accessible-action-default => { root.canvas-export(action.kind); } clicked => { root.canvas-export(action.kind); } }
                 }
             }
-            // SVG import: a picked drawing's strokes join
-            // this board as the importer's own strokes.
-            Rectangle {
-                height: 44px; background: col-raised; border-radius: 22px;
-                Text { text: S.whiteboard-import-svg; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
-                TouchArea {
-                    accessible-role: button; accessible-label: S.whiteboard-import-svg;
-                    accessible-action-default => { root.canvas-import-svg(); } clicked => { root.canvas-import-svg(); } }
+            // Add image (backdrop photo, metadata stripped)
+            // and SVG import (a picked drawing's strokes join
+            // this board as the importer's own strokes).
+            HorizontalLayout {
+                spacing: 8px;
+                Rectangle {
+                    horizontal-stretch: 1; height: 44px; background: col-raised; border-radius: 22px;
+                    Text { text: S.whiteboard-add-image; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                    TouchArea {
+                        accessible-role: button; accessible-label: S.whiteboard-add-image;
+                        accessible-action-default => { root.canvas-add-image(); } clicked => { root.canvas-add-image(); } }
+                }
+                Rectangle {
+                    horizontal-stretch: 1; height: 44px; background: col-raised; border-radius: 22px;
+                    Text { text: S.whiteboard-import-svg; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                    TouchArea {
+                        accessible-role: button; accessible-label: S.whiteboard-import-svg;
+                        accessible-action-default => { root.canvas-import-svg(); } clicked => { root.canvas-import-svg(); } }
+                }
             }
             Text { text: S.whiteboard-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
         }
@@ -10362,6 +10569,7 @@ export component AppWindow inherits Window {
                     x: 12px; width: parent.width - 24px; height: parent.height; min-width: 0px;
                     text <=> reg-lock-reminder-pin;
                     input-type: password;
+                    accessible-id: "aether-password";
                     accessible-label: S.reg-lock-current-pin;
                     font-size: 14px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-alignment: center;
                     selection-background-color: col-accent; selection-foreground-color: col-on-accent;
@@ -10421,6 +10629,8 @@ export component AppWindow inherits Window {
                     text: sos-banner-text;
                     font-size: 14px * Theme.font-scale; font-weight: 700;
                     color: col-text; wrap: word-wrap; horizontal-stretch: 1; min-width: 0px;
+                    accessible-role: text;
+                    accessible-live-region: assertive;
                     accessible-label: sos-banner-text;
                 }
             }
@@ -10469,6 +10679,8 @@ export component AppWindow inherits Window {
             Text {
                 text: equivocation-warning;
                 font-size: 13px * Theme.font-scale; color: col-text; wrap: word-wrap;
+                accessible-role: text;
+                accessible-live-region: assertive;
                 accessible-label: equivocation-warning;
             }
             Text {

@@ -18,7 +18,7 @@ use ml_kem::kem::{Ciphertext, Decapsulate, Encapsulate, Kem, Key, KeyExport};
 use ml_kem::ml_kem_768::{DecapsulationKey, EncapsulationKey};
 use ml_kem::{MlKem768, Seed};
 use x25519_dalek::{PublicKey as X25519PublicKey, SharedSecret, StaticSecret};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::{CryptoError, Result, blake3_hex};
 
@@ -129,16 +129,16 @@ impl HybridKemKeypair {
     /// never transmit). The public key is re-derived from the seed on
     /// restore, so it is not stored separately.
     #[must_use]
-    pub fn mlkem_secret_bytes(&self) -> Vec<u8> {
+    pub fn mlkem_secret_bytes(&self) -> Zeroizing<Vec<u8>> {
         // Keypairs are always generated/restored from a seed, so
         // `to_seed` is always `Some`; default is unreachable.
-        self.mlkem_secret.to_seed().unwrap_or_default().to_vec()
+        Zeroizing::new(self.mlkem_secret.to_seed().unwrap_or_default().to_vec())
     }
 
     /// `X25519` secret key bytes (store encrypted, never transmit).
     #[must_use]
-    pub fn x25519_secret_bytes(&self) -> [u8; 32] {
-        self.x25519_secret.to_bytes()
+    pub fn x25519_secret_bytes(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(self.x25519_secret.to_bytes())
     }
 
     /// This side's `X25519` static secret, used as the Noise IK static
@@ -163,12 +163,12 @@ impl HybridKemKeypair {
     /// # Errors
     ///
     /// Returns an error for a low-order peer public key.
-    pub fn static_dh(&self, peer_public: &HybridKemPublicKey) -> Result<[u8; 32]> {
+    pub fn static_dh(&self, peer_public: &HybridKemPublicKey) -> Result<Zeroizing<[u8; 32]>> {
         let shared = self
             .x25519_secret
             .diffie_hellman(&X25519PublicKey::from(peer_public.x25519));
         check_contributory(&shared)?;
-        Ok(*shared.as_bytes())
+        Ok(Zeroizing::new(*shared.as_bytes()))
     }
 
     /// Restore a keypair from secret bytes produced by
@@ -180,11 +180,11 @@ impl HybridKemKeypair {
     /// # Errors
     ///
     /// Returns an error if either input has the wrong length.
-    #[allow(clippy::needless_pass_by_value)] // owned-buffer API kept for callers
-    pub fn from_secret_bytes(mlkem_seed: Vec<u8>, x25519_secret: [u8; 32]) -> Result<Self> {
-        // Wiped on every exit path, success or error.
-        let mlkem_seed = Zeroizing::new(mlkem_seed);
-        let x25519_secret = Zeroizing::new(x25519_secret);
+    #[expect(clippy::needless_pass_by_value)] // owned-buffer API kept for callers
+    pub fn from_secret_bytes(
+        mlkem_seed: Zeroizing<Vec<u8>>,
+        x25519_secret: Zeroizing<[u8; 32]>,
+    ) -> Result<Self> {
         let seed = Seed::try_from(mlkem_seed.as_slice()).map_err(|_| {
             CryptoError::InvalidInput(format!(
                 "ML-KEM secret seed must be {MLKEM_SEED_LEN} bytes, got {}",
@@ -209,7 +209,7 @@ impl HybridKemKeypair {
     ///
     /// Returns an error if the ML-KEM public key is invalid or the
     /// `X25519` half is a low-order point (non-contributory DH).
-    pub fn encapsulate(public: &HybridKemPublicKey) -> Result<([u8; 32], Vec<u8>)> {
+    pub fn encapsulate(public: &HybridKemPublicKey) -> Result<(Zeroizing<[u8; 32]>, Vec<u8>)> {
         let encapsulation_key = public.encapsulation_key()?;
         let (mlkem_ct, mlkem_ss) = encapsulation_key.encapsulate();
         let ephemeral = x25519_dalek::EphemeralSecret::random();
@@ -229,7 +229,7 @@ impl HybridKemKeypair {
     ///
     /// Returns an error if the ciphertext has the wrong length or the
     /// ephemeral `X25519` half is a low-order point.
-    pub fn decapsulate(&self, ciphertext: &[u8]) -> Result<[u8; 32]> {
+    pub fn decapsulate(&self, ciphertext: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
         if ciphertext.len() != MLKEM_CIPHERTEXT_LEN + 32 {
             return Err(CryptoError::InvalidInput(format!(
                 "hybrid KEM ciphertext must be {} bytes, got {}",
@@ -270,13 +270,18 @@ fn check_contributory(shared: &SharedSecret) -> Result<()> {
 
 /// Hybrid combiner: domain-separated, bound to the ML-KEM public key
 /// and the full hybrid ciphertext (audit M1).
-fn combine(mlkem_ss: &[u8], x_ss: &[u8], mlkem_public: &[u8], ciphertext: &[u8]) -> [u8; 32] {
+fn combine(
+    mlkem_ss: &[u8],
+    x_ss: &[u8],
+    mlkem_public: &[u8],
+    ciphertext: &[u8],
+) -> Zeroizing<[u8; 32]> {
     let mut hasher = blake3::Hasher::new_derive_key("aether hybrid kem v2");
     for part in [mlkem_ss, x_ss, mlkem_public, ciphertext] {
         hasher.update(&u64::try_from(part.len()).unwrap_or(u64::MAX).to_le_bytes());
         hasher.update(part);
     }
-    *hasher.finalize().as_bytes()
+    Zeroizing::new(*hasher.finalize().as_bytes())
 }
 
 /// Fingerprint helper used by `identity.rs`.
@@ -323,8 +328,20 @@ mod tests {
         let ss2 = restored.decapsulate(&ct).unwrap();
         assert_eq!(ss1, ss2);
         // Old expanded (2400-byte) secrets and junk are rejected.
-        assert!(HybridKemKeypair::from_secret_bytes(vec![0u8; 2400], [0u8; 32]).is_err());
-        assert!(HybridKemKeypair::from_secret_bytes(vec![0u8; 10], [0u8; 32]).is_err());
+        assert!(
+            HybridKemKeypair::from_secret_bytes(
+                Zeroizing::new(vec![0u8; 2400]),
+                Zeroizing::new([0u8; 32])
+            )
+            .is_err()
+        );
+        assert!(
+            HybridKemKeypair::from_secret_bytes(
+                Zeroizing::new(vec![0u8; 10]),
+                Zeroizing::new([0u8; 32])
+            )
+            .is_err()
+        );
     }
 
     #[test]

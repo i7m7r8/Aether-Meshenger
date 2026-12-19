@@ -5,6 +5,7 @@ use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use hkdf::Hkdf;
 use rand::{TryRng, rngs::SysRng};
 use sha2::Sha256;
+use zeroize::Zeroizing;
 
 use crate::CryptoError;
 
@@ -16,11 +17,11 @@ pub type AeadError = CryptoError;
 /// `salt` may be empty; `info` binds the key to its purpose
 /// (for example `b"aether message key v1"`).
 #[must_use]
-pub fn derive_key(ikm: &[u8], salt: &[u8], info: &[u8]) -> [u8; 32] {
+pub fn derive_key(ikm: &[u8], salt: &[u8], info: &[u8]) -> Zeroizing<[u8; 32]> {
     let hk = Hkdf::<Sha256>::new(Some(salt), ikm);
-    let mut out = [0u8; 32];
+    let mut out = Zeroizing::new([0u8; 32]);
     // `expand` only fails for an over-long output; 32 bytes cannot fail.
-    let _ = hk.expand(info, &mut out);
+    let _ = hk.expand(info, &mut *out);
     out
 }
 

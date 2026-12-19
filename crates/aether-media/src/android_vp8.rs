@@ -631,7 +631,7 @@ impl Vp8Encoder {
     /// when no colour format configures.
     // `u32::is_multiple_of` needs Rust 1.87; the workspace MSRV
     // is 1.80, so the remainder check stays.
-    #[allow(clippy::manual_is_multiple_of)]
+    #[expect(clippy::manual_is_multiple_of)]
     pub fn new(width: u32, height: u32, fps: u32, bitrate_bps: u32) -> Result<Self, Vp8Error> {
         if width == 0 || height == 0 {
             return Err(Vp8Error::InvalidInput(
@@ -1289,7 +1289,7 @@ impl Vp8Encoder {
     /// rate / bitrate.
     // `u32::is_multiple_of` needs Rust 1.87; the workspace MSRV
     // is 1.80, so the remainder check stays.
-    #[allow(clippy::manual_is_multiple_of)]
+    #[expect(clippy::manual_is_multiple_of)]
     pub fn new(width: u32, height: u32, fps: u32, bitrate_bps: u32) -> Result<Self, Vp8Error> {
         if width == 0 || height == 0 {
             return Err(Vp8Error::InvalidInput(

@@ -6,6 +6,19 @@ pub fn blake3_hex(data: &[u8]) -> String {
     blake3::hash(data).to_hex().to_string()
 }
 
+/// Keyed BLAKE3 hash of `data`, hex-encoded (64 chars).
+///
+/// For index keys over small, guessable inputs (the store's
+/// substring-search trigrams): a plain hash of a 3-character
+/// string is dictionary-reversible by anyone holding the
+/// database file, and overlapping trigrams would reconstruct
+/// the text. Keying the hash with a store-derived subkey
+/// means the index reveals nothing without that key.
+#[must_use]
+pub fn blake3_keyed_hex(key: &[u8; 32], data: &[u8]) -> String {
+    blake3::keyed_hash(key, data).to_hex().to_string()
+}
+
 /// BLAKE3 hash of everything readable from `reader`,
 /// hex-encoded, streamed in 64 KiB blocks so hashing a
 /// multi-gigabyte file never buffers it in RAM.
@@ -14,7 +27,7 @@ pub fn blake3_hex(data: &[u8]) -> String {
 /// Returns the reader's I/O error unchanged.
 pub fn blake3_hex_reader(mut reader: impl std::io::Read) -> std::io::Result<String> {
     let mut hasher = Blake3Hasher::new();
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = vec![0u8; 64 * 1024].into_boxed_slice();
     loop {
         let read = reader.read(&mut buf)?;
         if read == 0 {
@@ -120,6 +133,15 @@ mod tests {
         assert_eq!(fingerprint_hex(b"hello"), fingerprint_hex(b"hello"));
         assert_eq!(fingerprint_hex(b"hello").len(), 64);
         assert_ne!(fingerprint_hex(b"hello"), fingerprint_hex(b"world"));
+    }
+
+    #[test]
+    fn keyed_hash_depends_on_key_and_is_not_the_plain_hash() {
+        let a = blake3_keyed_hex(&[1u8; 32], b"hel");
+        assert_eq!(a, blake3_keyed_hex(&[1u8; 32], b"hel"));
+        assert_eq!(a.len(), 64);
+        assert_ne!(a, blake3_keyed_hex(&[2u8; 32], b"hel"));
+        assert_ne!(a, blake3_hex(b"hel"));
     }
 
     #[test]
