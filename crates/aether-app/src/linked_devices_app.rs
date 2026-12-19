@@ -30,8 +30,7 @@ use aether_crypto::hash::blake3_hex;
 use aether_crypto::sig::HybridVerifyingKey;
 use aether_messaging::envelope::CustomFrame;
 use aether_messaging::linked_devices::{
-    DeviceRecord, LinkRefusal, LinkedDeviceBook, LinkedDeviceFrame, MAX_LINKED_DEVICES,
-    SignedDeviceList, SyncDedupe,
+    DeviceRecord, LinkRefusal, LinkedDeviceBook, LinkedDeviceFrame, SignedDeviceList, SyncDedupe,
 };
 use aether_store::records::MessageRecord;
 use rand::{TryRng, rngs::SysRng};
@@ -101,7 +100,7 @@ pub fn status_text(state: &AppState) -> (String, String) {
         .as_ref()
         .is_some_and(|p| p.requesting.is_some());
     let en = format!(
-        "{count} of {MAX_LINKED_DEVICES} devices linked{}. No server: a new device links only with the code shown here plus your approval, and peers learn the signed list from you.",
+        "{count} devices linked, no fixed limit{}. No server: a new device links only with the code shown here plus your approval, and peers learn the signed list from you.",
         if pending {
             " · a device is waiting for your approval"
         } else {
@@ -109,7 +108,7 @@ pub fn status_text(state: &AppState) -> (String, String) {
         }
     );
     let bn = format!(
-        "{MAX_LINKED_DEVICES}টির মধ্যে {count}টি ডিভাইস লিংক করা{}। কোনো সার্ভার নেই: নতুন ডিভাইস শুধু এখানে দেখানো কোড ও আপনার অনুমোদনেই লিংক হবে, আর স্বাক্ষরিত তালিকা যোগাযোগরা আপনার কাছ থেকেই জানবে।",
+        "{count}টি ডিভাইস লিংক করা, কোনো নির্দিষ্ট সীমা নেই{}। কোনো সার্ভার নেই: নতুন ডিভাইস শুধু এখানে দেখানো কোড ও আপনার অনুমোদনেই লিংক হবে, আর স্বাক্ষরিত তালিকা যোগাযোগরা আপনার কাছ থেকেই জানবে।",
         if pending {
             " · একটি ডিভাইস আপনার অনুমোদনের অপেক্ষায়"
         } else {

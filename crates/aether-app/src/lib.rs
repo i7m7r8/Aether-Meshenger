@@ -256,8 +256,6 @@ pub mod update;
 
 slint::include_modules!();
 
-/// Maximum text message size: 64 KiB.
-pub const MAX_TEXT_BYTES: usize = 64 * 1024;
 /// How long a DHT lookup triggered from the app (add-by-ID,
 /// dial-by-ID, call-by-ID) may take before it reports "not found
 /// right now". Shorter than the p2p crate's 20 s default: the
@@ -273,34 +271,24 @@ const DHT_APP_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 /// The dial itself is unaffected — it still resolves through
 /// iroh's address lookup while connecting.
 const DHT_LOOKUP_NEGATIVE_TTL: Duration = Duration::from_secs(60);
-/// Maximum attached file size: 100 MiB.
-pub const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
 /// File transfer chunk size: 64 KiB per frame.
 pub const FILE_CHUNK_BYTES: usize = 64 * 1024;
 /// Backup file format version.
 pub const BACKUP_VERSION: u32 = 3;
 /// Identity file format version.
 const IDENTITY_FILE_VERSION: u32 = 2;
-/// Retry budget for a pending reaction delivery or a pending
-/// per-member group delivery: 6 attempts over ~25 minutes
-/// (5 s, 15 s, 45 s, 2 min, 5 min, 15 min), then the row is
-/// failed, never retried again, and surfaced honestly instead
-/// of silently pretending the peer saw it.
-const MAX_DELIVERY_ATTEMPTS: u32 = 6;
 /// Backoff (millis) before attempt `n` (0-based) of a pending
-/// reaction / group delivery.
+/// reaction / group delivery. Delivery retries indefinitely
+/// (Jami-like: a peer offline for a month still gets the
+/// reaction / group copy when they return); only the interval
+/// is capped, at the last table entry (15 minutes), so a
+/// permanently-offline peer costs one dial per quarter hour,
+/// never a spin and never a silent give-up.
 const DELIVERY_BACKOFF_MILLIS: [u64; 6] = [5_000, 15_000, 45_000, 120_000, 300_000, 900_000];
 /// How often the node task retries due pending reactions and
 /// group deliveries (millis). The loop itself polls every ~50 ms;
 /// this throttle keeps the retry scan cheap.
 const RETRY_FLUSH_INTERVAL_MILLIS: u64 = 5_000;
-/// How long a pending group delivery lives when its member never
-/// gets a dialable address (millis): a day, then it is dropped.
-/// Attempts only count dial failures; a member with no address
-/// at all does not burn attempts, so without this cap the row
-/// would live forever.
-const PENDING_GROUP_DELIVERY_TTL_MILLIS: u64 = 24 * 60 * 60 * 1000;
-
 /// Backoff (millis) before retry attempt `attempts` (0-based).
 /// Past the table the last delay repeats, so a caller that keeps
 /// retrying never spins.
@@ -1454,8 +1442,8 @@ fn localise_ui_text(message: &str) -> String {
         "Importing backup…" => Some("ব্যাকআপ আমদানি হচ্ছে…"),
         "Finishing voice note…" => Some("ভয়েস নোট শেষ হচ্ছে…"),
         "Finishing video note…" => Some("ভিডিও নোট শেষ হচ্ছে…"),
-        "Recording… 0:00 / 10:00" => Some("রেকর্ড হচ্ছে… 0:00 / 10:00"),
-        "Recording video note… 0:00 / 1:00" => Some("ভিডিও নোট রেকর্ড হচ্ছে… 0:00 / 1:00"),
+        "Recording… 00:00" => Some("রেকর্ড হচ্ছে… 00:00"),
+        "Recording video note… 00:00" => Some("ভিডিও নোট রেকর্ড হচ্ছে… 00:00"),
         "Recording voice note — tap Voice again to stop & send" => {
             Some("ভয়েস নোট রেকর্ড হচ্ছে — থামাতে ও পাঠাতে আবার Voice ট্যাপ করুন")
         }
@@ -2118,18 +2106,6 @@ fn localise_ui_text(message: &str) -> String {
             "",
         ),
         (
-            "message is ",
-            "মেসেজ ",
-            " bytes, over the 64 KiB limit",
-            " বাইট, 64 KiB সীমার বেশি",
-        ),
-        (
-            "file is ",
-            "ফাইল ",
-            " bytes, over the 100 MiB limit",
-            " বাইট, 100 MiB সীমার বেশি",
-        ),
-        (
             "no public identity exchanged for peer ",
             "পিয়ারের সঙ্গে public identity বিনিময় হয়নি: ",
             " yet",
@@ -2627,32 +2603,10 @@ pub fn invite_text_for(addr: &iroh::EndpointAddr, identity_fingerprint: Option<&
 }
 
 // ---------------------------------------------------------------------------
-// Limits and chunking
+// Chunking (text and file size are unlimited for legitimate
+// use; the wire fragments/chunks them, memory and disk are the
+// only bounds, exactly as in Jami)
 // ---------------------------------------------------------------------------
-
-/// Reject text messages over 64 KiB.
-///
-/// # Errors
-///
-/// Returns an error when the text is too large.
-pub fn validate_text_message(text: &str) -> anyhow::Result<()> {
-    if text.len() > MAX_TEXT_BYTES {
-        anyhow::bail!("message is {} bytes, over the 64 KiB limit", text.len());
-    }
-    Ok(())
-}
-
-/// Reject files over 100 MiB.
-///
-/// # Errors
-///
-/// Returns an error when the file is too large.
-pub fn validate_file_size(size: u64) -> anyhow::Result<()> {
-    if size > MAX_FILE_BYTES {
-        anyhow::bail!("file is {size} bytes, over the 100 MiB limit");
-    }
-    Ok(())
-}
 
 /// Number of 64 KiB chunks needed for `total` bytes.
 #[must_use]
@@ -4833,14 +4787,13 @@ fn queue_text_locally(
 ///
 /// # Errors
 ///
-/// Returns an error when the group is unknown, the message is too
-/// large, or encryption / persistence fails.
+/// Returns an error when the group is unknown or encryption /
+/// persistence fails. Text size is unlimited.
 pub fn send_group_text_message(
     state: &AppState,
     conversation_id: Uuid,
     text: &str,
 ) -> anyhow::Result<()> {
-    validate_text_message(text)?;
     // Channels are admin-only: a subscriber's composer never
     // sends. Legacy groups (no GroupRecord) stay open to all
     // members — roles were never tracked for them.
@@ -5369,14 +5322,9 @@ fn handle_group_message_frame(
     }
     let sender = inner.sender;
     let text = inner.text;
-    // Receiver-side size cap, mirroring the composer's
-    // 64 KiB text limit: a modified client must not store
-    // multi-megabyte "text" rows (the frame cap alone is
-    // 16 MiB) into history and the search index.
-    if text.len() > MAX_TEXT_BYTES {
-        warn!("group message text over the 64 KiB limit dropped");
-        return None;
-    }
+    // No receiver-side text-size cap: a long legitimate group
+    // message is stored whole. Flood/rate guards upstream
+    // bound noise; size alone is never a rejection reason.
     // Receiver-side channel enforcement: a subscriber's post to
     // a channel is dropped here, even if the sender's own check
     // was bypassed (e.g. an older build). Groups are open to all
@@ -7926,30 +7874,32 @@ fn wire_profile(app: &AppWindow, state: &Arc<AppState>) {
 /// (see the Slint row, which switches on `kind`). Replies quote
 /// the sender's name and a snippet, never a UUID; senders show
 /// the contact display name; reactions are their own field.
-/// Message ids whose reactions failed permanently (retry budget
-/// spent), so the message list can mark them "not delivered"
-/// instead of letting the user assume the peer got them.
-fn permanently_failed_reaction_message_ids(state: &AppState) -> HashSet<String> {
+/// Message ids whose reactions are still undelivered after at
+/// least one failed attempt (retrying indefinitely with capped
+/// backoff), so the message list can mark them "not delivered"
+/// instead of letting the user assume the peer got them. The
+/// marker clears when a retry finally lands.
+fn undelivered_reaction_message_ids(state: &AppState) -> HashSet<String> {
     state
         .store
         .list_pending_reactions()
         .map(|pending| {
             pending
                 .into_iter()
-                .filter(|record| record.attempts >= MAX_DELIVERY_ATTEMPTS)
+                .filter(|record| record.attempts >= 1)
                 .map(|record| record.message_id)
                 .collect()
         })
         .unwrap_or_default()
 }
 
-/// Reaction emojis for a message ("❤ 👍"), with a marker when a
-/// reaction failed permanently (its retry budget is spent, so the
-/// peer never got it).
+/// Reaction emojis for a message ("❤ 👍"), with a marker while a
+/// reaction is still undelivered (retrying; the peer has not
+/// got it yet).
 fn reactions_text_for(
     state: &AppState,
     record: &MessageRecord,
-    failed_reactions: &HashSet<String>,
+    undelivered_reactions: &HashSet<String>,
 ) -> String {
     let mut reactions = if let Ok(message_id) = Uuid::parse_str(&record.id) {
         state
@@ -7967,7 +7917,7 @@ fn reactions_text_for(
     } else {
         String::new()
     };
-    if failed_reactions.contains(&record.id) {
+    if undelivered_reactions.contains(&record.id) {
         if !reactions.is_empty() {
             reactions.push(' ');
         }
@@ -8059,7 +8009,7 @@ fn poll_items_for(
 fn message_item_for(
     state: &AppState,
     record: &MessageRecord,
-    failed_reactions: &HashSet<String>,
+    undelivered_reactions: &HashSet<String>,
     playing_id: Option<&str>,
     video_note_playing_id: Option<&str>,
     date_label: String,
@@ -8090,7 +8040,7 @@ fn message_item_for(
         .reply_to
         .as_deref()
         .map_or_else(String::new, |reply_to| reply_quote_for(state, reply_to));
-    let reactions = reactions_text_for(state, record, failed_reactions);
+    let reactions = reactions_text_for(state, record, undelivered_reactions);
     let image = message_image(state, record);
     let has_image = image.size().width > 0 && image.size().height > 0;
     let voice_playing = playing_id == Some(record.id.as_str());
@@ -8244,10 +8194,10 @@ fn refresh_messages_inner(app: &AppWindow, state: &AppState, cascade: bool) {
     else {
         return;
     };
-    // Reactions that failed permanently (retry budget spent):
-    // marked in the list, so the user sees the peer never got
-    // them instead of assuming they did.
-    let failed_reactions = permanently_failed_reaction_message_ids(state);
+    // Reactions still undelivered (retrying indefinitely):
+    // marked in the list, so the user sees the peer has not got
+    // them yet instead of assuming they did.
+    let undelivered_reactions = undelivered_reaction_message_ids(state);
     let playing_id = state
         .voice_playing
         .lock()
@@ -8268,7 +8218,7 @@ fn refresh_messages_inner(app: &AppWindow, state: &AppState, cascade: bool) {
             message_item_for(
                 state,
                 &record,
-                &failed_reactions,
+                &undelivered_reactions,
                 playing_id.as_deref(),
                 video_note_playing_id.as_deref(),
                 label,
@@ -8829,7 +8779,7 @@ fn sync_call_ui(app: &AppWindow, state: &AppState) {
     }));
     let (roster, limit, equivocation) = group_call_app::group_call_ui_text(state);
     app.set_group_call_roster(SharedString::from(roster));
-    app.set_group_call_limit(SharedString::from(limit));
+    app.set_group_call_capacity(SharedString::from(limit));
     // Global banner, set on every sync so a latched warning
     // appears the moment the proof lands (CallUpdate) and
     // clears only via the dismiss callback.
@@ -9357,9 +9307,8 @@ fn touch_conversation(state: &AppState, conversation_id: Uuid) {
 /// # Errors
 ///
 /// Returns an error when there is no current conversation, the
-/// message is too large, the peer is unknown, or persistence fails.
+/// peer is unknown, or persistence fails. Text size is unlimited.
 pub fn send_text_message(state: &AppState, text: &str) -> anyhow::Result<()> {
-    validate_text_message(text)?;
     let Some(conversation_id) = state
         .current_conversation
         .lock()
@@ -9415,14 +9364,13 @@ pub fn send_text_message(state: &AppState, text: &str) -> anyhow::Result<()> {
 ///
 /// # Errors
 ///
-/// Returns an error when the message is too large, the peer is
-/// unknown, or persistence fails.
+/// Returns an error when the peer is unknown or persistence
+/// fails. Text size is unlimited.
 pub(crate) fn send_text_to_conversation(
     state: &AppState,
     conversation_id: Uuid,
     text: &str,
 ) -> anyhow::Result<()> {
-    validate_text_message(text)?;
     // Disappearing messages: the conversation's timer, if on,
     // gives this message its expiry — assigned before the send,
     // so the stored record and the wire copy agree.
@@ -9840,11 +9788,13 @@ pub(crate) fn strip_outgoing_media<'a>(
     kind: &str,
     bytes: &'a [u8],
 ) -> anyhow::Result<std::borrow::Cow<'a, [u8]>> {
-    if !strip_media_metadata_enabled(state) || matches!(kind, "voice" | "video-note" | "sticker") {
+    if !strip_media_metadata_enabled(state)
+        || matches!(kind, "voice" | "video-note" | "video_note" | "sticker")
+    {
         return Ok(std::borrow::Cow::Borrowed(bytes));
     }
     let outcome = aether_media::strip_media_metadata(bytes)
-        .map_err(|e| anyhow::anyhow!("could not strip media metadata ({e}); not sent"))?;
+        .map_err(|e| anyhow::anyhow!("could not strip media metadata ({e})"))?;
     if outcome.changed() {
         info!(
             "stripped {} metadata block(s) from outgoing {}",
@@ -9855,6 +9805,95 @@ pub(crate) fn strip_outgoing_media<'a>(
     Ok(outcome.bytes)
 }
 
+/// Forward a message, stripping media metadata first when
+/// the setting is on.
+///
+/// `forward::forward_message` reuses the original `media_id`,
+/// and the offline flush sends that file's bytes as-is — so
+/// forwarding a *received* photo (whose sender may not have
+/// stripped anything) used to hand the next chat the original
+/// GPS/time/device metadata even with stripping on. When the
+/// bytes would change, the forwarded copy gets its own media
+/// record pointing at a stripped copy in the data dir; the
+/// original message and file are untouched. A recognised but
+/// malformed container refuses the forward entirely, before
+/// any queued copy exists that the flush could send.
+fn forward_message_stripped(
+    state: &AppState,
+    message_id: Uuid,
+    target: Uuid,
+) -> anyhow::Result<()> {
+    // Prepare the stripped replacement media record first, so
+    // a failure here cannot leave a queued forward pointing
+    // at the unstripped original.
+    let mut replacement_media_id: Option<String> = None;
+    if strip_media_metadata_enabled(state)
+        && let Some(record) = state.store.get_message(&message_id.to_string())?
+        && let Some(media_id) = &record.media_id
+        && let Some(media) = state.store.get_media(media_id)?
+        && let Some(path) = &media.local_path
+        && let Ok(bytes) = std::fs::read(path)
+    {
+        let stripped = strip_outgoing_media(state, &record.kind, &bytes)
+            .map_err(|e| anyhow::anyhow!("{e}; not forwarded"))?;
+        if matches!(stripped, std::borrow::Cow::Owned(_)) {
+            let dir = state.data_dir.join("media-sent");
+            std::fs::create_dir_all(&dir)?;
+            let safe_name = media
+                .file_name
+                .as_deref()
+                .and_then(|name| Path::new(name).file_name())
+                .map(|name| name.to_string_lossy().into_owned())
+                .filter(|name| !name.is_empty() && !name.starts_with('.'))
+                .unwrap_or_else(|| "media".to_string());
+            let copy = dir.join(format!("{}-{safe_name}", Uuid::now_v7()));
+            std::fs::write(&copy, stripped.as_ref())?;
+            let new_media_id = Uuid::now_v7().to_string();
+            state.store.put_media(&MediaRecord {
+                id: new_media_id.clone(),
+                kind: media.kind.clone(),
+                file_name: media.file_name.clone(),
+                mime_type: media.mime_type.clone(),
+                size_bytes: u64::try_from(stripped.len()).unwrap_or(u64::MAX),
+                blake3_hex: aether_crypto::blake3_hex(stripped.as_ref()),
+                local_path: Some(copy.to_string_lossy().into_owned()),
+            })?;
+            info!("stripped media metadata before forward");
+            replacement_media_id = Some(new_media_id);
+        }
+    }
+    let forwarded = aether_messaging::forward::forward_message(
+        &state.store,
+        &state.local_peer_id,
+        message_id,
+        target,
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if let Some(new_media_id) = replacement_media_id {
+        // Point the queued copy at the stripped media. If
+        // that update fails, delete the copy rather than let
+        // the flush send the unstripped original.
+        let updated = state
+            .store
+            .get_message(&forwarded.id.to_string())
+            .map_err(anyhow::Error::from)
+            .and_then(|record| {
+                let mut record =
+                    record.ok_or_else(|| anyhow::anyhow!("forwarded message vanished"))?;
+                record.media_id = Some(new_media_id);
+                state
+                    .store
+                    .put_message(&record)
+                    .map_err(anyhow::Error::from)
+            });
+        if let Err(e) = updated {
+            let _ = state.store.delete_message(&forwarded.id.to_string());
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
 /// Send a file, sticker or GIF: validate the size, store the media
 /// record and message, then transfer the bytes in 64 KiB chunks
 /// over P2P when the peer is reachable (each chunk is sent as a
@@ -9862,8 +9901,8 @@ pub(crate) fn strip_outgoing_media<'a>(
 ///
 /// # Errors
 ///
-/// Returns an error when the file cannot be read, is too large, or
-/// persistence fails.
+/// Returns an error when the file cannot be read or persistence
+/// fails. File size is unlimited.
 pub fn send_media_message(state: &AppState, path: &Path, kind: &str) -> anyhow::Result<()> {
     let bytes = std::fs::read(path)?;
     let file_name = path
@@ -9880,7 +9919,7 @@ pub fn send_media_message(state: &AppState, path: &Path, kind: &str) -> anyhow::
     )
 }
 
-/// Send already-read media bytes: validate the size, store the media
+/// Send already-read media bytes: store the media
 /// record and message, then transfer the bytes in 64 KiB chunks
 /// over P2P when the peer is reachable.
 ///
@@ -9890,7 +9929,7 @@ pub fn send_media_message(state: &AppState, path: &Path, kind: &str) -> anyhow::
 ///
 /// # Errors
 ///
-/// Returns an error when the bytes are too large or persistence fails.
+/// Returns an error when persistence fails. File size is unlimited.
 pub fn send_media_bytes(
     state: &AppState,
     file_name: &str,
@@ -9925,7 +9964,7 @@ pub fn send_media_bytes(
 ///
 /// # Errors
 ///
-/// Returns an error when the bytes are too large or persistence fails.
+/// Returns an error when persistence fails. File size is unlimited.
 pub fn send_media_bytes_to(
     state: &AppState,
     conversation_id: Uuid,
@@ -9956,14 +9995,13 @@ pub fn send_media_bytes_to(
         local_path = Some(path.to_string_lossy().into_owned());
     }
     let bytes: &[u8] = stripped.as_ref();
-    validate_file_size(u64::try_from(bytes.len()).unwrap_or(u64::MAX))?;
     if is_group_conversation(state, conversation_id) {
         anyhow::bail!(
             "media messages in groups are not wired yet — send text, or share media in a 1:1 chat"
         );
     }
     // Consume the composer toggle only now that the send is
-    // known-valid (size + not a group): a rejected send must
+    // known-valid (not a group): a rejected send must
     // not silently eat the armed view-once intent. Callers
     // that are not the composer (scheduled, voice/video
     // notes) pass `false` and never consume it.
@@ -12693,18 +12731,18 @@ async fn handle_incoming_frame(
         if let Ok(header) = serde_json::from_slice::<FileHeader>(&plain) {
             if header.kind == "file-header" {
                 let transfer_id = header.transfer_id;
-                // Admission first (transfer-id count caps +
-                // shape): a refused header must not create
-                // the placeholder message row, or fresh ids
-                // would still grow the store without bound.
-                // The declared size must fit the app file cap
-                // and agree with the chunk count, exactly as
-                // a legitimate sender computes both.
+                // Admission first (peer binding + shape): a
+                // refused header must not create the
+                // placeholder message row. File size itself
+                // is unlimited; the declared size must merely
+                // agree with the chunk count, exactly as a
+                // legitimate sender computes both (the u32
+                // chunk count is the wire shape: ~256 TiB at
+                // 64 KiB per chunk).
                 let expected_chunks =
                     u32::try_from(header.size_bytes.div_ceil(FILE_CHUNK_BYTES as u64).max(1))
                         .unwrap_or(u32::MAX);
-                if header.size_bytes > MAX_FILE_BYTES
-                    || header.total_chunks != expected_chunks
+                if header.total_chunks != expected_chunks
                     || Uuid::parse_str(&header.conversation_id).is_err()
                 {
                     warn!(
@@ -14247,11 +14285,13 @@ fn scheduled_send_is_transient(error: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
-/// Auto-retry cadence + cap for a transient scheduled-send
-/// failure: every 5 minutes, at most 288 attempts (24 h),
-/// then the row fails honestly for a manual Send-now.
+/// Auto-retry cadence for a transient scheduled-send failure:
+/// every 5 minutes, indefinitely (only the interval is fixed;
+/// there is no attempt budget — a peer offline for a month
+/// still gets the scheduled message when they return).
+/// Permanent failures (media gone, unknown kind, no post
+/// permission) still fail at once with the reason shown.
 const SCHEDULED_RETRY_DELAY_MILLIS: u64 = 5 * 60_000;
-const SCHEDULED_MAX_AUTO_RETRIES: u32 = 288;
 
 /// Attempts already spent, encoded as the `retry:N:` prefix
 /// of `last_error` (the row has no attempts column; the
@@ -14282,12 +14322,13 @@ async fn send_scheduled_if_due(state: &Arc<AppState>, node: &Node) -> usize {
                 let message = e.to_string();
                 let attempts = scheduled_retry_attempts(record.last_error.as_deref());
                 let mut updated = record.clone();
-                if scheduled_send_is_transient(&message) && attempts < SCHEDULED_MAX_AUTO_RETRIES {
+                if scheduled_send_is_transient(&message) {
                     // Stay pending, next attempt in 5 minutes.
                     updated.status = "pending".to_string();
                     updated.send_at_millis =
                         now_millis().saturating_add(SCHEDULED_RETRY_DELAY_MILLIS);
-                    updated.last_error = Some(format!("retry:{}:{message}", attempts + 1));
+                    updated.last_error =
+                        Some(format!("retry:{}:{message}", attempts.saturating_add(1)));
                 } else {
                     updated.status = "failed".to_string();
                     updated.last_error = Some(message);
@@ -14673,6 +14714,7 @@ async fn node_task(
                     // it with backoff (see
                     // `note_reaction_send_failed`) instead of
                     // leaving the reaction local-only.
+                    let reaction_started = std::time::Instant::now();
                     match state
                         .session
                         .send_reaction_via_node(
@@ -14689,10 +14731,20 @@ async fn node_task(
                             let _ = state
                                 .store
                                 .remove_pending_reaction(&message_id.to_string(), &emoji);
+                            record_reaction_hop(
+                                &state,
+                                message_id,
+                                &addr.id.to_string(),
+                                aether_messaging::route_hops::HopOutcome::Sent,
+                                Some(
+                                    u64::try_from(reaction_started.elapsed().as_millis())
+                                        .unwrap_or(u64::MAX),
+                                ),
+                            );
                         }
                         Err(e) => {
                             warn!("reaction to {message_id} could not be sent: {e}");
-                            note_reaction_send_failed(
+                            let _first_failure = note_reaction_send_failed(
                                 &state,
                                 conversation_id,
                                 message_id,
@@ -14700,6 +14752,16 @@ async fn node_task(
                                 &emoji,
                                 added,
                                 &e.to_string(),
+                            );
+                            record_reaction_hop(
+                                &state,
+                                message_id,
+                                &addr.id.to_string(),
+                                aether_messaging::route_hops::HopOutcome::Failed,
+                                Some(
+                                    u64::try_from(reaction_started.elapsed().as_millis())
+                                        .unwrap_or(u64::MAX),
+                                ),
                             );
                         }
                     }
@@ -14915,7 +14977,7 @@ async fn node_task(
         // Retry due pending reaction deliveries and pending
         // per-member group deliveries (throttled to once per
         // `RETRY_FLUSH_INTERVAL_MILLIS`): a delivery or a
-        // permanent failure refreshes the message list, so a
+        // first failure refreshes the message list, so a
         // newly failed reaction shows its "not delivered"
         // marker (see `refresh_messages`).
         if retry_flush_due(&state)
@@ -15057,8 +15119,8 @@ async fn node_task(
             });
         }
         // Voice-note timer: while a recording runs, show the
-        // elapsed time against the 10-minute limit (updated here,
-        // once a second, from the poll loop).
+        // elapsed time (no duration limit; updated here, once a
+        // second, from the poll loop).
         let recording_text = state
             .voice_recording
             .lock()
@@ -15066,8 +15128,7 @@ async fn node_task(
             .and_then(|guard| {
                 guard.as_ref().map(|recording| {
                     let elapsed = now_millis().saturating_sub(recording.started_millis) / 1000;
-                    let elapsed = elapsed.min(MAX_VOICE_SECONDS);
-                    format!("Recording… {}:{:02} / 10:00", elapsed / 60, elapsed % 60)
+                    format!("Recording… {}", format_call_duration(elapsed))
                 })
             })
             .unwrap_or_default();
@@ -15080,8 +15141,8 @@ async fn node_task(
                 }
             });
         }
-        // Video-note timer: the same once-a-second elapsed display
-        // against the 60-second cap.
+        // Video-note timer: the same once-a-second elapsed
+        // display, with no duration limit.
         let video_note_text = state
             .video_note_recording
             .lock()
@@ -15089,12 +15150,7 @@ async fn node_task(
             .and_then(|guard| {
                 guard.as_ref().map(|recording| {
                     let elapsed = now_millis().saturating_sub(recording.started_millis) / 1000;
-                    let elapsed = elapsed.min(aether_media::VIDEO_NOTE_MAX_SECONDS);
-                    format!(
-                        "Recording video note… {}:{:02} / 1:00",
-                        elapsed / 60,
-                        elapsed % 60
-                    )
+                    format!("Recording video note… {}", format_call_duration(elapsed))
                 })
             })
             .unwrap_or_default();
@@ -16038,6 +16094,32 @@ fn post_qr_scan_preview(weak: &Weak<AppWindow>, frame: &aether_media::VideoFrame
     });
 }
 
+/// Record one reaction delivery attempt on the message's
+/// hop record, where the attempt really ended: queued in
+/// the pending-delivery store, sent, failed (retry
+/// scheduled) or expired (retry budget spent). The journey
+/// sheet renders the lifecycle instead of the reaction
+/// silently staying local-only.
+fn record_reaction_hop(
+    state: &AppState,
+    message_id: Uuid,
+    peer_id: &str,
+    outcome: aether_messaging::route_hops::HopOutcome,
+    latency_millis: Option<u64>,
+) {
+    route_hops_app::record_many(
+        state,
+        &message_id.to_string(),
+        [route_hops_app::HopInput {
+            route: aether_messaging::delivery_planner::RouteKind::Direct,
+            outcome,
+            scope: aether_messaging::route_hops::HopScope::Reaction,
+            peer_id: Some(peer_id.to_string()),
+            latency_millis,
+        }],
+    );
+}
+
 /// Record a pending reaction delivery (see
 /// [`PendingReactionRecord`]): the reaction was applied locally
 /// and must still reach the peer. Upsert: toggling the same
@@ -16067,27 +16149,17 @@ fn enqueue_pending_reaction(
     }
 }
 
-/// Schedule the next retry of a failed pending reaction, or mark
-/// it failed when the retry budget is spent. Returns `true` when
-/// the row just failed permanently (the caller refreshes the
-/// message list, so the "not delivered" marker appears).
+/// Schedule the next retry of a failed pending reaction.
+/// Retries indefinitely; only the backoff interval is capped
+/// (see [`delivery_backoff_millis`]). Returns `true` when this
+/// was the first failure (the caller refreshes the message
+/// list, so the "not delivered" marker appears).
 fn schedule_reaction_retry(state: &AppState, pending: &PendingReactionRecord, error: &str) -> bool {
     let mut next = pending.clone();
     next.last_error = Some(error.to_string());
-    if next.attempts + 1 >= MAX_DELIVERY_ATTEMPTS {
-        next.attempts = MAX_DELIVERY_ATTEMPTS;
-        next.next_retry_millis = u64::MAX;
-        warn!(
-            "reaction {} to {} failed permanently after {} attempts ({error}); it stays local-only",
-            next.emoji, next.message_id, next.attempts
-        );
-        if state.store.put_pending_reaction(&next).is_err() {
-            warn!("could not persist failed reaction for {}", next.message_id);
-        }
-        return true;
-    }
+    let first_failure = next.attempts == 0;
     let delay = delivery_backoff_millis(next.attempts);
-    next.attempts += 1;
+    next.attempts = next.attempts.saturating_add(1);
     next.next_retry_millis = now_millis().saturating_add(delay);
     if let Err(e) = state.store.put_pending_reaction(&next) {
         warn!(
@@ -16095,14 +16167,14 @@ fn schedule_reaction_retry(state: &AppState, pending: &PendingReactionRecord, er
             next.message_id
         );
     }
-    false
+    first_failure
 }
 
 /// Note a failed reaction send from the node task: reschedule
 /// the pending row queued by [`toggle_reaction`], or re-queue
 /// from the frame when the row is gone (a newer toggle removed
-/// it, or the send predates the queue). Returns `true` when the
-/// row just failed permanently.
+/// it, or the send predates the queue). Returns `true` on the
+/// first failure (the "not delivered" marker appears).
 fn note_reaction_send_failed(
     state: &AppState,
     conversation_id: Uuid,
@@ -16132,11 +16204,13 @@ fn note_reaction_send_failed(
 }
 
 /// Retry due pending reaction deliveries. A row is due when its
-/// `next_retry_millis` has passed and its retry budget is not
-/// spent. A peer with no dialable address yet does not burn an
-/// attempt — the row waits for the next tick. Returns `true`
-/// when at least one reaction was delivered or failed
-/// permanently (the caller refreshes the message list).
+/// `next_retry_millis` has passed; retries never expire. A peer
+/// with no dialable address yet does not burn an attempt — the
+/// row waits for the next tick. Legacy rows parked at
+/// `next_retry_millis == u64::MAX` by the old give-up budget are
+/// due immediately, so they revive instead of staying dead.
+/// Returns `true` when at least one reaction was delivered or
+/// first failed (the caller refreshes the message list).
 async fn flush_pending_reactions(state: &Arc<AppState>, node: &Node) -> bool {
     let Ok(pending) = state.store.list_pending_reactions() else {
         return false;
@@ -16144,7 +16218,7 @@ async fn flush_pending_reactions(state: &Arc<AppState>, node: &Node) -> bool {
     let now = now_millis();
     let mut changed = false;
     for record in pending {
-        if record.attempts >= MAX_DELIVERY_ATTEMPTS || record.next_retry_millis > now {
+        if record.next_retry_millis > now && record.next_retry_millis != u64::MAX {
             continue;
         }
         let Some(addr) = state.peer_addr(&record.peer_id) else {
@@ -16162,6 +16236,7 @@ async fn flush_pending_reactions(state: &Arc<AppState>, node: &Node) -> bool {
                 .remove_pending_reaction(&record.message_id, &record.emoji);
             continue;
         };
+        let reaction_started = std::time::Instant::now();
         match state
             .session
             .send_reaction_via_node(
@@ -16182,10 +16257,25 @@ async fn flush_pending_reactions(state: &Arc<AppState>, node: &Node) -> bool {
                 let _ = state
                     .store
                     .remove_pending_reaction(&record.message_id, &record.emoji);
+                record_reaction_hop(
+                    state,
+                    message_id,
+                    &record.peer_id,
+                    aether_messaging::route_hops::HopOutcome::Sent,
+                    Some(u64::try_from(reaction_started.elapsed().as_millis()).unwrap_or(u64::MAX)),
+                );
                 changed = true;
             }
             Err(e) => {
-                if schedule_reaction_retry(state, &record, &e.to_string()) {
+                let first_failure = schedule_reaction_retry(state, &record, &e.to_string());
+                record_reaction_hop(
+                    state,
+                    message_id,
+                    &record.peer_id,
+                    aether_messaging::route_hops::HopOutcome::Failed,
+                    Some(u64::try_from(reaction_started.elapsed().as_millis()).unwrap_or(u64::MAX)),
+                );
+                if first_failure {
                     changed = true;
                 }
             }
@@ -16221,9 +16311,11 @@ fn enqueue_pending_group_delivery(
     }
 }
 
-/// Schedule the next retry of a failed pending group delivery,
-/// or drop the row when the retry budget is spent. Returns `true`
-/// when the row was dropped as permanently failed.
+/// Schedule the next retry of a failed pending group delivery.
+/// Retries indefinitely (a member offline for weeks still gets
+/// their copy); only the backoff interval is capped. Always
+/// returns `false` — nothing failed permanently; the bool is
+/// kept for the caller's refresh bookkeeping.
 fn schedule_group_delivery_retry(
     state: &AppState,
     pending: &PendingGroupDeliveryRecord,
@@ -16231,25 +16323,8 @@ fn schedule_group_delivery_retry(
 ) -> bool {
     let mut next = pending.clone();
     next.last_error = Some(error.to_string());
-    if next.attempts + 1 >= MAX_DELIVERY_ATTEMPTS {
-        warn!(
-            "group message {} to {} failed permanently after {MAX_DELIVERY_ATTEMPTS} attempts ({error}); the member never received it",
-            next.message_id, next.member_id
-        );
-        if state
-            .store
-            .remove_pending_group_delivery(&next.group_id, &next.message_id, &next.member_id)
-            .is_err()
-        {
-            warn!(
-                "could not remove failed group delivery for {}",
-                next.member_id
-            );
-        }
-        return true;
-    }
     let delay = delivery_backoff_millis(next.attempts);
-    next.attempts += 1;
+    next.attempts = next.attempts.saturating_add(1);
     next.next_retry_millis = now_millis().saturating_add(delay);
     if let Err(e) = state.store.put_pending_group_delivery(&next) {
         warn!(
@@ -16260,9 +16335,9 @@ fn schedule_group_delivery_retry(
     false
 }
 
-/// Retry due pending per-member group deliveries. A delivery is
-/// dropped (not retried) when the group is gone, the member left,
-/// or the row is older than [`PENDING_GROUP_DELIVERY_TTL_MILLIS`].
+/// Retry due pending per-member group deliveries, indefinitely.
+/// A delivery is dropped (not retried) only when it can never
+/// legitimately land: the group is gone or the member left.
 /// While the member is still waiting for the group key
 /// (`pending_group_keys`), the retry is deferred without burning
 /// an attempt — a message they cannot decrypt is worse than a
@@ -16275,7 +16350,7 @@ async fn flush_pending_group_deliveries(state: &Arc<AppState>, node: &Node) -> b
     let now = now_millis();
     let mut changed = false;
     for record in pending {
-        if record.attempts >= MAX_DELIVERY_ATTEMPTS || record.next_retry_millis > now {
+        if record.next_retry_millis > now {
             continue;
         }
         let drop_row = |state: &AppState, record: &PendingGroupDeliveryRecord| {
@@ -16285,28 +16360,6 @@ async fn flush_pending_group_deliveries(state: &Arc<AppState>, node: &Node) -> b
                 &record.member_id,
             );
         };
-        if now.saturating_sub(record.created_millis) > PENDING_GROUP_DELIVERY_TTL_MILLIS {
-            warn!(
-                "dropping undelivered group message {} for {} (older than a day)",
-                record.message_id, record.member_id
-            );
-            // Hop record: this member's copy expired queued —
-            // the journey must not keep implying it may land.
-            route_hops_app::record_many(
-                state,
-                &record.message_id,
-                [route_hops_app::HopInput {
-                    route: aether_messaging::delivery_planner::RouteKind::Direct,
-                    outcome: aether_messaging::route_hops::HopOutcome::Expired,
-                    scope: aether_messaging::route_hops::HopScope::GroupMember,
-                    peer_id: Some(record.member_id.clone()),
-                    latency_millis: None,
-                }],
-            );
-            drop_row(state, &record);
-            changed = true;
-            continue;
-        }
         let Ok(group_id) = Uuid::parse_str(&record.group_id) else {
             drop_row(state, &record);
             continue;
@@ -16359,13 +16412,10 @@ async fn flush_pending_group_deliveries(state: &Arc<AppState>, node: &Node) -> b
         let retry_started = std::time::Instant::now();
         let retry_result = node.send_to(addr, &bytes).await;
         // Hop record: this member's retry, as it ended. A
-        // permanently failed copy (retry budget spent) reads
-        // Expired; a rescheduled one reads Failed.
+        // failed copy is rescheduled (never expires), so it
+        // reads Failed, not Expired.
         let retry_outcome = match &retry_result {
             Ok(()) => aether_messaging::route_hops::HopOutcome::Sent,
-            Err(_) if record.attempts + 1 >= MAX_DELIVERY_ATTEMPTS => {
-                aether_messaging::route_hops::HopOutcome::Expired
-            }
             Err(_) => aether_messaging::route_hops::HopOutcome::Failed,
         };
         route_hops_app::record_many(
@@ -16433,6 +16483,16 @@ pub fn toggle_reaction(state: &AppState, message_id: Uuid, emoji: &str) -> anyho
                     &peer_id,
                     emoji,
                     added,
+                );
+                // Hop record: the reaction is in the real
+                // pending-delivery queue from here, whether
+                // the immediate send below lands or not.
+                record_reaction_hop(
+                    state,
+                    message_id,
+                    &peer_id,
+                    aether_messaging::route_hops::HopOutcome::Queued,
+                    None,
                 );
                 if let Some(addr) = state.peer_addr(&peer_id) {
                     if state
@@ -17393,12 +17453,10 @@ fn wire_telegram_forward(app: &AppWindow, state: &Arc<AppState>) {
         // The forwarded message is stored Queued; the node
         // task's offline flush sends it when the peer is
         // reachable, exactly like any other queued message.
-        match aether_messaging::forward::forward_message(
-            &state_clone.store,
-            &state_clone.local_peer_id,
-            id,
-            target,
-        ) {
+        // Media metadata is stripped first when the setting
+        // is on — forwarding must not leak the original
+        // sender's GPS/time/device tags to the next chat.
+        match forward_message_stripped(&state_clone, id, target) {
             Ok(_) => {
                 clear_error(&weak);
                 if let Ok(mut forwarding) = state_clone.forwarding_message_id.lock() {
@@ -18909,9 +18967,8 @@ fn send_asset(weak: &Weak<AppWindow>, state: &Arc<AppState>, subdir: &str, name:
 // Voice notes: record (microphone -> Opus) and playback
 // ---------------------------------------------------------------------------
 
-/// Maximum voice-note length: 10 minutes (Telegram parity;
-/// the old 2-minute cap cut real voice messages short).
-const MAX_VOICE_SECONDS: u64 = 600;
+// Voice notes have no duration limit: recording runs until
+// the user stops it (memory/disk are the only bounds).
 
 /// Start recording a voice note in the current chat, or stop the
 /// recording in progress and send it. This is the Voice button's
@@ -18975,7 +19032,7 @@ pub fn toggle_voice_record(weak: &Weak<AppWindow>, state: &Arc<AppState>) {
     }
     if let Some(app) = weak.upgrade() {
         app.set_voice_recording(true);
-        app.set_voice_recording_text(SharedString::from(localise_ui("Recording… 0:00 / 10:00")));
+        app.set_voice_recording_text(SharedString::from(localise_ui("Recording… 00:00")));
         app.set_busy_text(SharedString::from(localise_ui(
             "Recording voice note — tap Voice again to stop & send",
         )));
@@ -19005,7 +19062,6 @@ fn record_voice_note(
     mut device: AudioDevice,
     stop: Arc<AtomicBool>,
 ) {
-    let started = now_millis();
     let channels_in = device.input_channels();
     let rate_in = device.input_sample_rate();
     let mut opus = match OpusAudio::with_channels(if channels_in == 1 {
@@ -19030,9 +19086,7 @@ fn record_voice_note(
     // `write_voice_waveform_sidecar`).
     let mut frame_peaks: Vec<u8> = Vec::new();
     let mut last_action_millis = now_millis();
-    while !stop.load(Ordering::SeqCst)
-        && now_millis().saturating_sub(started) < MAX_VOICE_SECONDS * 1000
-    {
+    while !stop.load(Ordering::SeqCst) {
         // Keep "recording voice…" alive past the peer's 6 s
         // TTL on a long note (throttled inside the sender).
         let now = now_millis();
@@ -19166,7 +19220,7 @@ fn finish_recording_ui(
 
 /// Start recording a video note in the current chat, or stop the
 /// recording in progress and send it. Mirrors the Voice button:
-/// tap once to record from the camera (square VP8, 60 s cap),
+/// tap once to record from the camera (square VP8, no duration limit),
 /// tap again to stop and send the note as a video-note message.
 ///
 /// # Errors
@@ -19209,7 +19263,7 @@ pub fn toggle_video_note_record(weak: &Weak<AppWindow>, state: &Arc<AppState>) {
     if let Some(app) = weak.upgrade() {
         app.set_video_note_recording(true);
         app.set_video_note_recording_text(SharedString::from(localise_ui(
-            "Recording video note… 0:00 / 1:00",
+            "Recording video note… 00:00",
         )));
         app.set_busy_text(SharedString::from(localise_ui(
             "Recording video note — tap Note again to stop & send",
@@ -19223,7 +19277,7 @@ pub fn toggle_video_note_record(weak: &Weak<AppWindow>, state: &Arc<AppState>) {
 }
 
 /// Capture thread for one video note: drive the camera through
-/// `VideoNoteRecorder` (square-cropped VP8, 60 s cap) until the
+/// `VideoNoteRecorder` (square-cropped VP8, no duration limit) until the
 /// stop flag is set, then send the finished note as a `video_note`
 /// media message in the (then-current) chat.
 //
@@ -19284,10 +19338,6 @@ fn record_video_note(
             last_action_millis = now;
         }
         if stop.load(Ordering::SeqCst) {
-            break;
-        }
-        if now_millis().saturating_sub(started) > (aether_media::VIDEO_NOTE_MAX_SECONDS + 5) * 1000
-        {
             break;
         }
         match recorder.record_frame() {
