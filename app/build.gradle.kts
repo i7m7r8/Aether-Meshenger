@@ -216,14 +216,6 @@ tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach 
   }
 }
 
-// Zero-warning gate: Kotlin warnings fail the build (local kotlinc audit
-// 2026-12-19: 0 warnings in main sources).
-tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
-  compilerOptions {
-    // -Werror re-added after warning capture below identifies CI warnings
-  }
-}
-
 // Serialize KSP tasks: debug/release/unit-test KSP all write the Room
 // schema to the same directory; running them in parallel races and
 // kspReleaseKotlin reads a half-written/empty schema JSON
@@ -239,31 +231,3 @@ kspTaskNames.zipWithNext().forEach { (before, after) ->
     mustRunAfter(before)
   }
 }
-
-// Capture in-process Kotlin compiler stderr so warnings surface as
-// annotations (CI log download is admin-only).
-val kotlinWarnFile = layout.buildDirectory.file("kotlin-warnings.txt").get().asFile
-var savedErr: java.io.PrintStream? = null
-tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
-  doFirst {
-    kotlinWarnFile.parentFile.mkdirs()
-    savedErr = System.err
-    System.setErr(java.io.PrintStream(
-      java.io.FileOutputStream(kotlinWarnFile, true), true, "UTF-8"))
-  }
-  doLast {
-    savedErr?.let { System.setErr(it) }
-  }
-}
-gradle.taskGraph.addTaskExecutionListener(object : org.gradle.api.execution.TaskExecutionListener {
-  override fun beforeExecute(task: org.gradle.api.Task) {}
-  override fun afterExecute(task: org.gradle.api.Task, state: org.gradle.api.tasks.TaskState) {
-    savedErr?.let { System.setErr(it) }
-    if (task.name.contains("compile") && kotlinWarnFile.exists()) {
-      kotlinWarnFile.readLines().filter { it.contains("warning:") || it.contains("error:") }
-        .take(40).forEach { line ->
-          println("::error::KWARN " + line.replace("%", "%%").take(900))
-        }
-    }
-  }
-})
