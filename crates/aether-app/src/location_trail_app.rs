@@ -52,6 +52,7 @@ use crate::{
 /// Only while a share is live; stopping/expiring ends the loop.
 const UPDATE_INTERVAL: Duration = Duration::from_secs(30);
 /// Default arrival-alert radius from the panel, metres.
+#[allow(dead_code)]
 pub(crate) const ARRIVAL_RADIUS_M: f64 = 250.0;
 
 /// Encrypted-store key for the receiver-only geofence book.
@@ -2364,7 +2365,7 @@ mod tests {
         // Honest refusals: unparseable, below GPS minimum,
         // unknown trigger — in the user's language.
         assert!(parse_geofence_editor("", 250, "abc", 2, false).is_err());
-        let err = parse_geofence_editor("", 250, "10", 2, true).unwrap_err();
+        let err = parse_geofence_editor("", 250, "10", 2, true).err().unwrap();
         assert!(err.contains("২৫") || err.contains("25"), "{err}");
         assert!(parse_geofence_editor("", 250, "", 9, false).is_err());
         assert_eq!(radius_text(250.0, false), "250 m");

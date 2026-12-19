@@ -247,6 +247,7 @@ impl EquivocationProof {
     /// this stays one line, no emoji (icons are drawn, not
     /// typed, in this UI).
     #[must_use]
+    #[allow(dead_code)]
     pub fn warning_text(&self) -> String {
         let (a, b) = self.commitment_pair();
         format!("host sent different rosters for this call ({a} vs {b})")
@@ -518,6 +519,7 @@ pub struct RosterGossipBook {
 impl RosterGossipBook {
     /// Empty book.
     #[must_use]
+    #[allow(dead_code)]
     pub fn new() -> Self {
         Self::default()
     }
@@ -542,6 +544,7 @@ impl RosterGossipBook {
             .is_some_and(|(retain_until, _)| *retain_until > now_millis)
     }
 
+    #[allow(dead_code)]
     pub fn observe(
         &mut self,
         invite: SignedGroupInvite,

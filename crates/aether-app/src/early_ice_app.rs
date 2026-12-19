@@ -119,6 +119,7 @@ impl EarlyIceBuffer {
 
     /// Whether nothing is held for `peer_id`.
     #[must_use]
+    #[allow(dead_code)]
     pub fn is_empty(&self, peer_id: &str) -> bool {
         self.len(peer_id) == 0
     }

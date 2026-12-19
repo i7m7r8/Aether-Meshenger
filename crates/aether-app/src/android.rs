@@ -112,8 +112,9 @@
 //! to solve it.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 #[cfg(target_os = "android")]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 /// Android package name, matching `android/AndroidManifest.xml`.
 pub const PACKAGE_NAME: &str = "com.aethermesh.p2p.qzkxvm";
@@ -3862,7 +3863,9 @@ pub fn android_main(app: slint::android::AndroidApp) {
     set_android_app(app.clone());
     match resolve_android_data_dir(&app) {
         Some(data_dir) => {
-            std::env::set_var("AETHER_DATA_DIR", &data_dir);
+            // Safety: android_main runs before run_app spawns
+            // any thread that could read the environment.
+            unsafe { std::env::set_var("AETHER_DATA_DIR", &data_dir) };
             eprintln!("aether: Android data directory {}", data_dir.display());
         }
         None => {
@@ -4150,7 +4153,6 @@ mod tests {
         );
     }
 
-    #[test]
     #[test]
     fn flag_secure_matches_android_constant() {
         // WindowManager.LayoutParams.FLAG_SECURE = 0x2000; a

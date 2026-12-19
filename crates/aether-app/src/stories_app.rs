@@ -790,6 +790,7 @@ fn safe_story_ext(file_name: &str, fallback: &str) -> String {
 ///
 /// Returns an error when stories are hidden, the file is not
 /// a photo/video, it is empty, or a photo does not decode.
+#[allow(dead_code)]
 pub fn post_media_story(state: &AppState, path: &Path, caption: &str) -> anyhow::Result<usize> {
     post_media_story_trim(state, path, caption, None)
 }
@@ -1302,7 +1303,7 @@ pub(crate) fn play_video_path_on_played(
     render_player(app, &control);
     let weak = app.as_weak();
     let _ = state;
-    let mut on_played = on_played;
+    let on_played = on_played;
     std::thread::spawn(move || {
         let fail = |control: &Arc<PlayerControl>, weak: &Weak<AppWindow>, msg: String| {
             if let Ok(mut player) = control.player.lock() {

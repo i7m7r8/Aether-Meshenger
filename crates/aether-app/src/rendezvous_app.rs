@@ -77,6 +77,7 @@ struct BundleResponseFrame {
 
 /// A fetched, verified peer bundle, held until the next
 /// session initiation consumes it.
+#[allow(dead_code)]
 struct FetchedBundle {
     bundle: PrekeyBundle,
     fetched_at_millis: u64,
@@ -122,6 +123,7 @@ impl RendezvousState {
     }
 
     #[must_use]
+    #[allow(dead_code)]
     pub fn status(&self) -> &str {
         &self.status
     }

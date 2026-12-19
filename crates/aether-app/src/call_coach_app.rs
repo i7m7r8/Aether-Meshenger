@@ -153,6 +153,7 @@ pub struct CallCoach {
 }
 
 impl CallCoach {
+    #[allow(dead_code)]
     pub fn reset(&mut self) {
         *self = Self::default();
     }

@@ -275,7 +275,7 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
         let forwardable: Vec<String> = selected_records(&state_clone, &ids)
             .into_iter()
             .filter(|record| !aether_messaging::delete::is_deleted(record))
-            .map(|record| record.id)
+            .map(|record| record.id.clone())
             .collect();
         if forwardable.is_empty() {
             show_error(&weak, "nothing selected can be forwarded");
