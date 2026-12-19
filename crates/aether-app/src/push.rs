@@ -556,6 +556,20 @@ pub fn notify_for_incoming_message(
         blocked,
     }) {
         aether_push::NotificationDecision::Show => {
+            // Flood guard: bound how often the shade may
+            // alert (per peer + global), coalescing the
+            // rest into silent count updates. The message
+            // is already stored and receipted; only the
+            // noise is rate-limited.
+            let alert = crate::message_flood_app::decide_message_alert(
+                peer_id,
+                &conversation_id.to_string(),
+                crate::now_millis(),
+            );
+            if alert == crate::message_flood_app::MessageAlert::Suppress {
+                info!("push: notification for {conversation_id} coalesced by flood guard");
+                return;
+            }
             let sender_name = crate::display_name_for(state, peer_id);
             let record = crate::conversation_record(state, conversation_id);
             let is_group = group_title.is_some()
@@ -575,6 +589,7 @@ pub fn notify_for_incoming_message(
                 is_group,
                 unread_count: record.map_or(1, |r| r.unread_count.max(1)),
                 allow_reply: !is_channel,
+                silent_update: alert == crate::message_flood_app::MessageAlert::SilentUpdate,
                 labels: NotificationLabels {
                     reply: crate::tr(state, "Reply", "উত্তর দিন").to_string(),
                     reply_hint: crate::tr(state, "Reply…", "উত্তর লিখুন…").to_string(),
@@ -895,7 +910,7 @@ pub fn show_conversation_notification(request: &NotificationRequest) -> bool {
             env.call_static_method(
                 class,
                 jni::jni_str!("showConversationNotification"),
-                jni::jni_sig!("(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZZILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Z"),
+                jni::jni_sig!("(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZZZILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Z"),
                 &[
                     jni::objects::JValue::Object(activity.as_ref()),
                     jni::objects::JValue::Object(title.as_ref()),
@@ -904,6 +919,7 @@ pub fn show_conversation_notification(request: &NotificationRequest) -> bool {
                     jni::objects::JValue::Object(sender_name.as_ref()),
                     jni::objects::JValue::Bool(request.is_group),
                     jni::objects::JValue::Bool(request.allow_reply),
+                    jni::objects::JValue::Bool(request.silent_update),
                     jni::objects::JValue::Int(
                         i32::try_from(request.unread_count).unwrap_or(i32::MAX),
                     ),

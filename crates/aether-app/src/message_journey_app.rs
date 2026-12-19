@@ -13,8 +13,9 @@
 //!   moment a message left this device is not stored).
 //! - Route hops come from the per-message hop record
 //!   (`route_hops_app`): direct flush, relay bind, custody
-//!   deposit/receipt/expiry, media chunk transfers and
-//!   per-member group fan-out as they really ended. A carrier
+//!   deposit/receipt/expiry, media chunk transfers,
+//!   per-member group fan-out and edit/delete/reaction
+//!   fan-out as they really ended. A carrier
 //!   receipt is never presented as delivery, and a message
 //!   with no hop record says so instead of reconstructing a
 //!   path. A custody deposit still waiting for a carrier is
@@ -250,6 +251,50 @@ fn hop_label(hop: &HopView, bn: bool) -> (String, &'static str) {
         (HopScope::GroupMember, HopOutcome::Expired) => Some((
             "Group copy for member expired undelivered",
             "সদস্যের গ্রুপ কপি না পৌঁছে মেয়াদ শেষ হয়েছে",
+            "failed",
+        )),
+        // Edit/delete/reaction fan-out: "the edit reached
+        // Bob but the delete never did" is exactly what the
+        // journey must be able to say. Sent is the frame
+        // handed to that peer, never proof they applied it.
+        (HopScope::Edit, HopOutcome::Sent) => Some((
+            "Edit frame sent to peer",
+            "এডিট ফ্রেম পিয়ারের কাছে পাঠানো হয়েছে",
+            "done",
+        )),
+        (HopScope::Edit, HopOutcome::Failed) => Some((
+            "Edit frame could not reach peer",
+            "এডিট ফ্রেম পিয়ারের কাছে পৌঁছাতে পারেনি",
+            "failed",
+        )),
+        (HopScope::Delete, HopOutcome::Sent) => Some((
+            "Delete frame sent to peer",
+            "ডিলিট ফ্রেম পিয়ারের কাছে পাঠানো হয়েছে",
+            "done",
+        )),
+        (HopScope::Delete, HopOutcome::Failed) => Some((
+            "Delete frame could not reach peer",
+            "ডিলিট ফ্রেম পিয়ারের কাছে পৌঁছাতে পারেনি",
+            "failed",
+        )),
+        (HopScope::Reaction, HopOutcome::Queued) => Some((
+            "Reaction queued for peer",
+            "পিয়ারের জন্য রিঅ্যাকশন কিউতে আছে",
+            "current",
+        )),
+        (HopScope::Reaction, HopOutcome::Sent) => Some((
+            "Reaction sent to peer",
+            "রিঅ্যাকশন পিয়ারের কাছে পাঠানো হয়েছে",
+            "done",
+        )),
+        (HopScope::Reaction, HopOutcome::Failed) => Some((
+            "Reaction to peer failed, will retry",
+            "পিয়ারের কাছে রিঅ্যাকশন ব্যর্থ হয়েছে, আবার চেষ্টা হবে",
+            "failed",
+        )),
+        (HopScope::Reaction, HopOutcome::Expired) => Some((
+            "Reaction for peer expired undelivered",
+            "পিয়ারের রিঅ্যাকশন না পৌঁছে মেয়াদ শেষ হয়েছে",
             "failed",
         )),
         _ => None,
@@ -908,5 +953,50 @@ mod tests {
         let steps = build_steps(&input);
         assert!(steps.iter().any(|step| step.label.contains("মিডিয়া")));
         assert!(steps.iter().any(|step| step.label.contains("গ্রুপ কপি")));
+    }
+
+    #[test]
+    fn edit_delete_reaction_hops_name_what_moved() {
+        let mut input = base();
+        let hop = |scope, outcome, peer: &str, at| HopView {
+            route: RouteKind::Direct,
+            outcome,
+            scope,
+            peer_name: peer.to_string(),
+            at_millis: at,
+            latency_millis: None,
+        };
+        input.hops = vec![
+            hop(HopScope::Edit, HopOutcome::Sent, "Bob", 1_010_000),
+            hop(HopScope::Edit, HopOutcome::Failed, "Carol", 1_011_000),
+            hop(HopScope::Delete, HopOutcome::Sent, "Bob", 1_012_000),
+            hop(HopScope::Delete, HopOutcome::Failed, "Carol", 1_013_000),
+            hop(HopScope::Reaction, HopOutcome::Queued, "Bob", 1_014_000),
+            hop(HopScope::Reaction, HopOutcome::Expired, "Bob", 1_015_000),
+        ];
+        let steps = build_steps(&input);
+        // The exact story this exists for: Bob got the edit
+        // and the delete, Carol got neither.
+        assert!(steps.iter().any(|step| {
+            step.label == "Edit frame sent to peer" && step.detail.contains("Bob")
+        }));
+        assert!(steps.iter().any(|step| {
+            step.label == "Delete frame could not reach peer"
+                && step.detail.contains("Carol")
+                && step.state == "failed"
+        }));
+        assert!(
+            steps
+                .iter()
+                .any(|step| step.label == "Reaction queued for peer" && step.state == "current")
+        );
+        assert!(steps.iter().any(|step| {
+            step.label == "Reaction for peer expired undelivered" && step.state == "failed"
+        }));
+        input.bn = true;
+        let steps = build_steps(&input);
+        assert!(steps.iter().any(|step| step.label.contains("এডিট ফ্রেম")));
+        assert!(steps.iter().any(|step| step.label.contains("ডিলিট ফ্রেম")));
+        assert!(steps.iter().any(|step| step.label.contains("রিঅ্যাকশন")));
     }
 }

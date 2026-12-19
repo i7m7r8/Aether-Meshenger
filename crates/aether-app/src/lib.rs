@@ -164,6 +164,11 @@ mod delivery_planner_app;
 /// Ephemeral identity rooms (`src/ephemeral_room_app.rs`):
 /// one-time QR invites that die on expiry/redemption.
 mod ephemeral_room_app;
+/// In-flight incoming file-transfer pool
+/// (`src/file_transfer_app.rs`): per-peer + global
+/// transfer-id count caps, idle expiry, peer binding, so
+/// fresh transfer ids cannot grow RAM/store without bound.
+mod file_transfer_app;
 /// Group-call app wiring (`src/group_call_app.rs`): manager,
 /// invite fan-out frames, per-leg PeerConnection registry.
 mod group_call_app;
@@ -191,6 +196,12 @@ mod media_viewer_app;
 /// Mesh VPN TUN fd loop (`src/mesh_vpn_app.rs`).
 #[allow(unsafe_code)] // dup(2) of the service-owned TUN fd
 mod mesh_vpn_app;
+/// Incoming-message notification flood guard
+/// (`src/message_flood_app.rs`): per-peer + global alert
+/// budget with silent coalesced updates, so message floods
+/// (or an offline backlog) cannot keep the phone buzzing.
+/// Messages themselves are never dropped by it.
+mod message_flood_app;
 /// Message journey (`src/message_journey_app.rs`): honest
 /// delivery-path timeline for one message — recorded events
 /// only, no invented times or routes.
@@ -200,6 +211,10 @@ mod message_journey_app;
 /// (manual/scheduled, allowed exceptions) and per-chat mute
 /// presets over the encrypted store.
 mod notification_profiles_app;
+/// Queued-media chunk resend (`src/queued_media_app.rs`):
+/// small queued media resends header + chunks on flush,
+/// not envelope-only; bare bytes persist at send time.
+mod queued_media_app;
 /// Read-receipt privacy (`src/read_receipts_app.rs`): Signal
 /// toggle, reciprocity, receipts on open not on arrival.
 mod read_receipts_app;
@@ -1184,6 +1199,15 @@ pub struct ExtraSettings {
     /// mute is the notification control, archive is not.
     #[serde(default)]
     pub keep_chats_archived: bool,
+    /// Strip media metadata (EXIF GPS/time/device, video
+    /// location/tags, ID3, …) from photos/videos/audio on
+    /// send, story post, share and export. On by default —
+    /// Signal always strips; turning it off sends the
+    /// original file exactly as picked. Orientation is
+    /// preserved alone so photos don't turn sideways
+    /// (`aether_media::metadata_strip`).
+    #[serde(default = "default_strip_media_metadata")]
+    pub strip_media_metadata: bool,
     /// Spatial audio rooms: group-call voices seated on a
     /// stereo arc (see aether-media `spatial`). Off by
     /// default; headphones territory, the call-panel note
@@ -1232,6 +1256,10 @@ fn default_presence_privacy() -> String {
 
 fn default_story_privacy() -> String {
     "contacts".to_string()
+}
+
+fn default_strip_media_metadata() -> bool {
+    true
 }
 
 fn default_story_view_receipts() -> bool {
@@ -1490,15 +1518,11 @@ fn localise_ui_text(message: &str) -> String {
             Some("১ মিনিট থেকে ১ বছরের মধ্যে সময় নির্ধারণ করুন")
         }
         "scheduled message no longer exists" => Some("নির্ধারিত বার্তাটি আর নেই"),
-        "invalid message: scheduled message no longer exists" => {
-            Some("নির্ধারিত বার্তাটি আর নেই")
-        }
+        "invalid message: scheduled message no longer exists" => Some("নির্ধারিত বার্তাটি আর নেই"),
         "invalid message: scheduled time is more than a year ahead" => {
             Some("নির্ধারিত সময় এক বছরের বেশি পরে")
         }
-        "invalid message: scheduled text must not be empty" => {
-            Some("নির্ধারিত বার্তা খালি হতে পারে না")
-        }
+        "invalid message: scheduled text must not be empty" => Some("নির্ধারিত বার্তা খালি হতে পারে না"),
         "invalid message: only a scheduled text message can be edited" => {
             Some("শুধু নির্ধারিত টেক্সট বার্তা সম্পাদনা করা যায়")
         }
@@ -1984,6 +2008,12 @@ fn localise_ui_text(message: &str) -> String {
         ("DHT unavailable — ", "DHT পাওয়া যাচ্ছে না — ", "", ""),
         ("Found peer ", "পিয়ার পাওয়া গেছে ", "…", "…"),
         ("Opened ", "খোলা হয়েছে ", "", ""),
+        (
+            "Share sheet opened for ",
+            "Share sheet খুলেছে: ",
+            " — nothing is sent until you pick an app.",
+            " — অ্যাপ না বাছলে কিছুই পাঠানো হবে না।",
+        ),
         ("Shared ", "শেয়ার হয়েছে ", "", ""),
         ("Saved to ", "সংরক্ষিত: ", "", ""),
         ("Saved GIF ", "GIF সংরক্ষিত ", "", ""),
@@ -2429,6 +2459,7 @@ impl Default for ExtraSettings {
             screenshot_block: false,
             incognito_keyboard: false,
             keep_chats_archived: false,
+            strip_media_metadata: true,
             spatial_audio: false,
             cover_traffic: 0,
         }
@@ -3243,6 +3274,14 @@ struct FileHeader {
     total_chunks: u32,
     /// BLAKE3 hash of the file bytes, hex.
     blake3_hex: String,
+    /// View-once photo/video: recipient may open it once.
+    /// `serde(default)` so headers from older builds parse.
+    #[serde(default)]
+    view_once: bool,
+    /// Disappearing-message expiry (millis), when the
+    /// conversation timer was on at send time.
+    #[serde(default)]
+    expires_at_millis: Option<u64>,
 }
 
 /// Messages loaded per history page. Opening a conversation
@@ -3410,11 +3449,12 @@ pub struct AppState {
     /// every send. The dial itself is unaffected — it still
     /// resolves through iroh's address lookup while connecting.
     dht_lookup_negative: Mutex<HashMap<String, std::time::Instant>>,
-    /// In-progress incoming file transfers: transfer id ->
-    /// (reassembler, header if it has arrived yet). Chunks can
-    /// arrive before the header (separate streams), so the header
-    /// is optional until it shows up.
-    reassemblers: Mutex<HashMap<Uuid, (Reassembler, Option<FileHeader>)>>,
+    /// In-progress incoming file transfers, bounded by
+    /// `file_transfer_app` (per-peer + global transfer-id
+    /// caps, idle expiry). Chunks can arrive before the
+    /// header (separate streams), so the header is optional
+    /// until it shows up.
+    reassemblers: Mutex<file_transfer_app::TransferPool<FileHeader>>,
     /// Voice-note recording in progress, if any (stop flag + start
     /// time). The capture thread owns the microphone and encodes
     /// Opus frames until the flag is set.
@@ -5329,6 +5369,14 @@ fn handle_group_message_frame(
     }
     let sender = inner.sender;
     let text = inner.text;
+    // Receiver-side size cap, mirroring the composer's
+    // 64 KiB text limit: a modified client must not store
+    // multi-megabyte "text" rows (the frame cap alone is
+    // 16 MiB) into history and the search index.
+    if text.len() > MAX_TEXT_BYTES {
+        warn!("group message text over the 64 KiB limit dropped");
+        return None;
+    }
     // Receiver-side channel enforcement: a subscriber's post to
     // a channel is dropped here, even if the sender's own check
     // was bypassed (e.g. an older build). Groups are open to all
@@ -8779,9 +8827,13 @@ fn sync_call_ui(app: &AppWindow, state: &AppState) {
         }
         (None, None) => String::new(),
     }));
-    let (roster, limit) = group_call_app::group_call_ui_text(state);
+    let (roster, limit, equivocation) = group_call_app::group_call_ui_text(state);
     app.set_group_call_roster(SharedString::from(roster));
     app.set_group_call_limit(SharedString::from(limit));
+    // Global banner, set on every sync so a latched warning
+    // appears the moment the proof lands (CallUpdate) and
+    // clears only via the dismiss callback.
+    app.set_equivocation_warning(SharedString::from(equivocation));
     if let Some(offer) = state.pending_call_offer.lock().ok().and_then(|guard| {
         guard
             .as_ref()
@@ -9473,7 +9525,13 @@ fn send_message_edit(
         conversation_id,
         frame,
     );
-    fan_out_envelope(state, conversation_id, &envelope);
+    fan_out_envelope_with_hops(
+        state,
+        conversation_id,
+        &envelope,
+        message_id,
+        aether_messaging::route_hops::HopScope::Edit,
+    );
     Ok(())
 }
 
@@ -9498,7 +9556,13 @@ fn send_message_delete(
         conversation_id,
         frame,
     );
-    fan_out_envelope(state, conversation_id, &envelope);
+    fan_out_envelope_with_hops(
+        state,
+        conversation_id,
+        &envelope,
+        message_id,
+        aether_messaging::route_hops::HopScope::Delete,
+    );
     Ok(())
 }
 
@@ -9511,20 +9575,69 @@ fn fan_out_envelope(
     conversation_id: Uuid,
     envelope: &aether_messaging::envelope::Envelope,
 ) {
+    let _ = fan_out_envelope_hops(
+        state,
+        conversation_id,
+        envelope,
+        aether_messaging::route_hops::HopScope::Message,
+    );
+}
+
+/// [`fan_out_envelope`] for a frame that belongs to one
+/// message (edit, delete): every recipient copy's real
+/// outcome is recorded on that message's hop record, in
+/// one encrypted-store write, so the journey sheet can say
+/// who the frame reached and who it never did. These
+/// frames have no retry queue, so an undeliverable copy
+/// records `Failed` — never a `Queued` implying a later
+/// flush that does not exist.
+fn fan_out_envelope_with_hops(
+    state: &AppState,
+    conversation_id: Uuid,
+    envelope: &aether_messaging::envelope::Envelope,
+    message_id: &str,
+    scope: aether_messaging::route_hops::HopScope,
+) {
+    let hops = fan_out_envelope_hops(state, conversation_id, envelope, scope);
+    route_hops_app::record_many(state, message_id, hops);
+}
+
+/// Fan one envelope out and report each copy's outcome as
+/// a hop. A recipient list that cannot even be resolved
+/// is one `Failed` hop with no peer — the frame reached
+/// nobody, and the record says so instead of staying
+/// silent.
+fn fan_out_envelope_hops(
+    state: &AppState,
+    conversation_id: Uuid,
+    envelope: &aether_messaging::envelope::Envelope,
+    scope: aether_messaging::route_hops::HopScope,
+) -> Vec<route_hops_app::HopInput> {
+    let failed_no_peer = || {
+        vec![route_hops_app::HopInput {
+            route: aether_messaging::delivery_planner::RouteKind::Direct,
+            outcome: aether_messaging::route_hops::HopOutcome::Failed,
+            scope,
+            peer_id: None,
+            latency_millis: None,
+        }]
+    };
     if is_group_conversation(state, conversation_id) {
         let Ok(members) = state.session.group_members(conversation_id) else {
-            return;
+            return failed_no_peer();
         };
+        let mut hops = Vec::new();
         for member in members {
             if member == state.local_peer_id {
                 continue;
             }
-            send_envelope_to_peer(state, &member, envelope);
+            hops.extend(send_envelope_to_peer_hops(state, &member, envelope, scope));
         }
-        return;
+        return hops;
     }
-    if let Ok(peer_id) = state.session.peer_of_conversation(conversation_id) {
-        send_envelope_to_peer(state, &peer_id, envelope);
+    match state.session.peer_of_conversation(conversation_id) {
+        Ok(peer_id) => send_envelope_to_peer_hops(state, &peer_id, envelope, scope),
+        Err(_) => failed_no_peer(),
     }
 }
 
@@ -9535,21 +9648,51 @@ fn send_envelope_to_peer(
     peer_id: &str,
     envelope: &aether_messaging::envelope::Envelope,
 ) {
+    let _ = send_envelope_to_peer_hops(
+        state,
+        peer_id,
+        envelope,
+        aether_messaging::route_hops::HopScope::Message,
+    );
+}
+
+/// [`send_envelope_to_peer`] reporting each device copy's
+/// outcome: `Sent` only when the node task confirmed the
+/// frame went out, `Failed` for no address, no session or
+/// an unconfirmed send. The hop's peer is the device the
+/// copy was aimed at (primary or linked).
+fn send_envelope_to_peer_hops(
+    state: &AppState,
+    peer_id: &str,
+    envelope: &aether_messaging::envelope::Envelope,
+    scope: aether_messaging::route_hops::HopScope,
+) -> Vec<route_hops_app::HopInput> {
     // Per-device fan-out: one ratchet-encrypted copy per
     // known device of this peer (primary + linked devices
     // from its signed list). A device with no session or
     // address is skipped, never faked.
+    let mut hops = Vec::new();
     for device_id in linked_devices_app::peer_device_ids(state, peer_id) {
-        let Some(addr) = state.peer_addr(&device_id) else {
-            continue;
-        };
-        if let Ok(bytes) = state
-            .session
-            .encrypt_envelope_for_peer(&device_id, envelope)
-        {
-            state.send_envelope(&addr, &bytes);
-        }
+        let started = std::time::Instant::now();
+        let sent = state.peer_addr(&device_id).is_some_and(|addr| {
+            state
+                .session
+                .encrypt_envelope_for_peer(&device_id, envelope)
+                .is_ok_and(|bytes| state.send_envelope(&addr, &bytes))
+        });
+        hops.push(route_hops_app::HopInput {
+            route: aether_messaging::delivery_planner::RouteKind::Direct,
+            outcome: if sent {
+                aether_messaging::route_hops::HopOutcome::Sent
+            } else {
+                aether_messaging::route_hops::HopOutcome::Failed
+            },
+            scope,
+            peer_id: Some(device_id),
+            latency_millis: Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
+        });
     }
+    hops
 }
 
 /// Create a poll in a conversation and fan the create frame out
@@ -9677,6 +9820,41 @@ fn kind_for_path(path: &Path) -> &'static str {
     }
 }
 
+/// Whether outgoing media metadata stripping is on
+/// (Settings → Messages & privacy, default on). Fail-closed:
+/// an unreadable settings lock strips.
+pub(crate) fn strip_media_metadata_enabled(state: &AppState) -> bool {
+    state.extra_settings.lock().map_or_else(
+        |_| default_strip_media_metadata(),
+        |guard| guard.strip_media_metadata,
+    )
+}
+
+/// Strip metadata from outgoing bytes when the setting is on.
+/// Generated kinds (voice/video notes, stickers) carry no
+/// camera metadata and pass untouched. A recognised but
+/// malformed container is an error — the send is refused
+/// rather than leaking the original file.
+pub(crate) fn strip_outgoing_media<'a>(
+    state: &AppState,
+    kind: &str,
+    bytes: &'a [u8],
+) -> anyhow::Result<std::borrow::Cow<'a, [u8]>> {
+    if !strip_media_metadata_enabled(state) || matches!(kind, "voice" | "video-note" | "sticker") {
+        return Ok(std::borrow::Cow::Borrowed(bytes));
+    }
+    let outcome = aether_media::strip_media_metadata(bytes)
+        .map_err(|e| anyhow::anyhow!("could not strip media metadata ({e}); not sent"))?;
+    if outcome.changed() {
+        info!(
+            "stripped {} metadata block(s) from outgoing {}",
+            outcome.removed_blocks,
+            outcome.format.unwrap_or("media")
+        );
+    }
+    Ok(outcome.bytes)
+}
+
 /// Send a file, sticker or GIF: validate the size, store the media
 /// record and message, then transfer the bytes in 64 KiB chunks
 /// over P2P when the peer is reachable (each chunk is sent as a
@@ -9728,7 +9906,16 @@ pub fn send_media_bytes(
     else {
         anyhow::bail!("add a contact first, then send media");
     };
-    send_media_bytes_to(state, conversation_id, file_name, bytes, kind, local_path)
+    let view_once = view_once_app::armed_for(kind);
+    send_media_bytes_to(
+        state,
+        conversation_id,
+        file_name,
+        bytes,
+        kind,
+        local_path,
+        view_once,
+    )
 }
 
 /// Send already-read media bytes into one conversation (the
@@ -9746,15 +9933,55 @@ pub fn send_media_bytes_to(
     bytes: &[u8],
     kind: &str,
     local_path: Option<String>,
+    view_once: bool,
 ) -> anyhow::Result<()> {
+    // Privacy: strip EXIF/GPS/tags before anything is hashed,
+    // stored or sent, so the record, the wire bytes and any
+    // later resend/share all carry the stripped copy — never
+    // the original. The stripped bytes are written into the
+    // app data dir and become the record's local file (the
+    // picked original stays untouched in the gallery).
+    let stripped = strip_outgoing_media(state, kind, bytes)?;
+    let mut local_path = local_path;
+    if matches!(stripped, std::borrow::Cow::Owned(_)) {
+        let dir = state.data_dir.join("media-sent");
+        std::fs::create_dir_all(&dir)?;
+        let safe_name = Path::new(file_name)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty() && !name.starts_with('.'))
+            .unwrap_or_else(|| "media".to_string());
+        let path = dir.join(format!("{}-{safe_name}", Uuid::now_v7()));
+        std::fs::write(&path, stripped.as_ref())?;
+        local_path = Some(path.to_string_lossy().into_owned());
+    }
+    let bytes: &[u8] = stripped.as_ref();
     validate_file_size(u64::try_from(bytes.len()).unwrap_or(u64::MAX))?;
     if is_group_conversation(state, conversation_id) {
         anyhow::bail!(
             "media messages in groups are not wired yet — send text, or share media in a 1:1 chat"
         );
     }
+    // Consume the composer toggle only now that the send is
+    // known-valid (size + not a group): a rejected send must
+    // not silently eat the armed view-once intent. Callers
+    // that are not the composer (scheduled, voice/video
+    // notes) pass `false` and never consume it.
+    let view_once = view_once && view_once_app::take_view_once_for(kind);
+    let expires_at_millis =
+        aether_messaging::disappearing::timer_for(&state.store, &conversation_id.to_string())
+            .ok()
+            .flatten()
+            .and_then(|secs| aether_messaging::disappearing::expiry_for(now_millis(), Some(secs)));
     let hash = aether_crypto::blake3_hex(bytes);
     let media_id = Uuid::now_v7().to_string();
+    // Bare bytes with no on-disk path (shipped sticker/GIF
+    // asset, voice note whose first write failed) persist
+    // under the data dir now, so if this send queues, the
+    // offline flush has bytes to resend chunks from.
+    let local_path = local_path.or_else(|| {
+        queued_media_app::persist_outgoing_bytes(&state.data_dir, &media_id, file_name, bytes)
+    });
     state.store.put_media(&MediaRecord {
         id: media_id.clone(),
         kind: kind.to_string(),
@@ -9765,8 +9992,12 @@ pub fn send_media_bytes_to(
         local_path,
     })?;
     let total_chunks = chunk_count(bytes.len(), FILE_CHUNK_BYTES);
+    // Message id == transfer id: the recipient's row, the
+    // view-once book entry and the opened receipt all key
+    // off this one id on both sides.
+    let message_id = Uuid::now_v7();
     let record = MessageRecord {
-        id: Uuid::now_v7().to_string(),
+        id: message_id.to_string(),
         conversation_id: conversation_id.to_string(),
         sender_id: state.local_peer_id.clone(),
         kind: kind.to_string(),
@@ -9777,9 +10008,17 @@ pub fn send_media_bytes_to(
         status: "queued".to_string(),
         edited_millis: None,
         forwarded_from: None,
-        expires_at_millis: None,
+        expires_at_millis,
     };
     state.store.put_message(&record)?;
+    if view_once {
+        view_once_app::register_outgoing(
+            state,
+            &record.id,
+            conversation_id,
+            Some(media_id.clone()),
+        );
+    }
     touch_conversation(state, conversation_id);
     // Battery/network bulk deferral: a large transfer under
     // saver/critical/metered conditions stays queued (the
@@ -9823,7 +10062,17 @@ pub fn send_media_bytes_to(
         send_composer_action_to(state, conversation_id, action, true);
     }
     let media_started = std::time::Instant::now();
-    let sent = send_chunks(state, conversation_id, bytes, file_name, kind, &hash);
+    let sent = send_chunks(
+        state,
+        conversation_id,
+        bytes,
+        file_name,
+        kind,
+        &hash,
+        message_id,
+        view_once,
+        expires_at_millis,
+    );
     if let Some(action) = action {
         send_composer_action_to(state, conversation_id, action, false);
     }
@@ -9881,6 +10130,7 @@ pub(crate) fn seal_frame(state: &AppState, peer_id: &str, plain: &[u8]) -> Optio
 /// first, then one sealed chunk frame per chunk. Returns `true`
 /// only when every frame was accepted by the transport. Without a
 /// ratchet session nothing is sent (never plaintext fallback).
+#[allow(clippy::too_many_arguments)] // one transfer's full identity; a struct would just rename them
 fn send_chunks(
     state: &AppState,
     conversation_id: Uuid,
@@ -9888,6 +10138,9 @@ fn send_chunks(
     file_name: &str,
     kind: &str,
     hash: &str,
+    transfer_id: Uuid,
+    view_once: bool,
+    expires_at_millis: Option<u64>,
 ) -> bool {
     let Some(peer) = state
         .session
@@ -9900,8 +10153,18 @@ fn send_chunks(
     let Some(addr) = state.peer_addr(&peer) else {
         return false;
     };
-    let Some(frames) = chunk_frames(state, &peer, conversation_id, bytes, file_name, kind, hash)
-    else {
+    let Some(frames) = chunk_frames(
+        state,
+        &peer,
+        conversation_id,
+        bytes,
+        file_name,
+        kind,
+        hash,
+        transfer_id,
+        view_once,
+        expires_at_millis,
+    ) else {
         return false;
     };
     // A large transfer outlives the peer's 6 s action TTL:
@@ -9927,9 +10190,10 @@ fn send_chunks(
 }
 
 /// Async twin of [`send_chunks`] for the node task (the
-/// offline-queue flush resending a bulk-deferred transfer
-/// once conditions lift): same frames, awaited sends, no
+/// offline-queue flush resending a queued transfer's
+/// chunks, small or bulk): same frames, awaited sends, no
 /// `block_on` inside the runtime.
+#[allow(clippy::too_many_arguments)] // mirrors send_chunks
 async fn send_chunks_async(
     state: &AppState,
     addr: &iroh::EndpointAddr,
@@ -9939,6 +10203,9 @@ async fn send_chunks_async(
     file_name: &str,
     kind: &str,
     hash: &str,
+    transfer_id: Uuid,
+    view_once: bool,
+    expires_at_millis: Option<u64>,
 ) -> bool {
     let Some(frames) = chunk_frames(
         state,
@@ -9948,6 +10215,9 @@ async fn send_chunks_async(
         file_name,
         kind,
         hash,
+        transfer_id,
+        view_once,
+        expires_at_millis,
     ) else {
         return false;
     };
@@ -9962,6 +10232,7 @@ async fn send_chunks_async(
 /// Header + chunk frames for one media transfer, in send
 /// order, each ratchet-sealed for `peer_id`. `None` when a frame
 /// cannot be serialised or no session exists for the peer.
+#[allow(clippy::too_many_arguments)] // mirrors send_chunks
 fn chunk_frames(
     state: &AppState,
     peer_id: &str,
@@ -9970,11 +10241,16 @@ fn chunk_frames(
     file_name: &str,
     kind: &str,
     hash: &str,
+    transfer_id: Uuid,
+    view_once: bool,
+    expires_at_millis: Option<u64>,
 ) -> Option<Vec<Vec<u8>>> {
-    let chunks = FileTransfer::chunk(bytes);
-    let transfer_id = chunks
-        .first()
-        .map_or_else(Uuid::now_v7, |chunk| chunk.transfer_id);
+    // Re-key every chunk to the message id so header, chunks,
+    // both sides' message rows and the view-once book agree.
+    let mut chunks = FileTransfer::chunk(bytes);
+    for chunk in &mut chunks {
+        chunk.transfer_id = transfer_id;
+    }
     let header = FileHeader {
         kind: "file-header".to_string(),
         transfer_id,
@@ -9984,6 +10260,8 @@ fn chunk_frames(
         size_bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
         total_chunks: u32::try_from(chunks.len()).unwrap_or(u32::MAX),
         blake3_hex: hash.to_string(),
+        view_once,
+        expires_at_millis,
     };
     let mut plain = Vec::with_capacity(chunks.len() + 1);
     plain.push(serde_json::to_vec(&header).ok()?);
@@ -10660,7 +10938,7 @@ fn startup_with_key(data_dir: PathBuf, store_key: [u8; 32]) -> anyhow::Result<St
         extra_settings: Mutex::new(extra),
         dht_status: Mutex::new(dht_status),
         dht_lookup_negative: Mutex::new(HashMap::new()),
-        reassemblers: Mutex::new(HashMap::new()),
+        reassemblers: Mutex::new(file_transfer_app::TransferPool::new()),
         voice_recording: Mutex::new(None),
         qr_scan: Mutex::new(None),
         voice_playing: Mutex::new(None),
@@ -11231,26 +11509,43 @@ async fn flush_queued_messages_forced(
         if !forced && !delivery_planner_app::may_flush_now(state, &peer_id) {
             continue;
         }
-        // Battery/network bulk deferral: a queued bulk media
-        // transfer waits for better conditions instead of
-        // waking the radio for megabytes on a saver/metered
-        // schedule. Text and small media flush as before.
+        // Queued media resends header + chunks before the
+        // envelope at every size — small media used to flush
+        // envelope-only and be marked sent while the
+        // recipient never got a chunk. Battery/network
+        // deferral still holds bulk transfers for better
+        // conditions; media with no local bytes stays queued.
         let media = record
             .media_id
             .as_ref()
             .and_then(|id| state.store.get_media(id).ok().flatten());
         let bulk_size = media.as_ref().map_or(0, |m| m.size_bytes);
-        if bulk_size >= battery_node::BULK_TRANSFER_THRESHOLD_BYTES {
-            if !forced && state.bulk_deferred(bulk_size) {
-                info!(
-                    "queued bulk message {} ({bulk_size} bytes) deferred by battery/network policy",
-                    record.id
-                );
-                continue;
-            }
-            // Deferral lifted (or the peer was simply offline):
-            // the chunks never went out, so send them now from
-            // the local file before the envelope. Without the
+        let media_action = queued_media_app::queued_media_action(
+            record.media_id.is_some(),
+            media.as_ref().map(|m| m.local_path.is_some()),
+            bulk_size,
+            battery_node::BULK_TRANSFER_THRESHOLD_BYTES,
+            state.bulk_deferred(bulk_size),
+            forced,
+        );
+        if media_action == queued_media_app::QueuedMediaAction::DeferBulk {
+            info!(
+                "queued bulk message {} ({bulk_size} bytes) deferred by battery/network policy",
+                record.id
+            );
+            continue;
+        }
+        if media_action == queued_media_app::QueuedMediaAction::LeaveQueuedMissingBytes {
+            warn!(
+                "queued media message {} has no local bytes to resend chunks from; leaving queued",
+                record.id
+            );
+            continue;
+        }
+        if media_action == queued_media_app::QueuedMediaAction::ResendChunks {
+            // The chunks never went out (peer offline, or bulk
+            // deferral just lifted): send them now from the
+            // local file before the envelope. Without the
             // bytes there is nothing honest to mark sent.
             let media_flush_started = std::time::Instant::now();
             let resent = match media
@@ -11276,14 +11571,14 @@ async fn flush_queued_messages_forced(
                     }
                     Ok(_) => {
                         warn!(
-                            "queued bulk message {}: local file hash mismatch; leaving queued",
+                            "queued media message {}: local file hash mismatch; leaving queued",
                             record.id
                         );
                         false
                     }
                     Err(e) => {
                         warn!(
-                            "queued bulk message {}: local file unreadable ({e}); leaving queued",
+                            "queued media message {}: local file unreadable ({e}); leaving queued",
                             record.id
                         );
                         false
@@ -11291,7 +11586,7 @@ async fn flush_queued_messages_forced(
                 },
                 None => {
                     warn!(
-                        "queued bulk message {}: no local file to resend chunks from; leaving queued",
+                        "queued media message {}: no local file to resend chunks from; leaving queued",
                         record.id
                     );
                     false
@@ -12398,13 +12693,52 @@ async fn handle_incoming_frame(
         if let Ok(header) = serde_json::from_slice::<FileHeader>(&plain) {
             if header.kind == "file-header" {
                 let transfer_id = header.transfer_id;
-                ensure_download_placeholder(state, &frame.peer, &header);
-                if let Ok(mut guard) = state.reassemblers.lock() {
-                    let entry = guard.entry(transfer_id).or_insert_with(|| {
-                        (Reassembler::new(transfer_id, header.total_chunks), None)
-                    });
-                    entry.1 = Some(header);
+                // Admission first (transfer-id count caps +
+                // shape): a refused header must not create
+                // the placeholder message row, or fresh ids
+                // would still grow the store without bound.
+                // The declared size must fit the app file cap
+                // and agree with the chunk count, exactly as
+                // a legitimate sender computes both.
+                let expected_chunks =
+                    u32::try_from(header.size_bytes.div_ceil(FILE_CHUNK_BYTES as u64).max(1))
+                        .unwrap_or(u32::MAX);
+                if header.size_bytes > MAX_FILE_BYTES
+                    || header.total_chunks != expected_chunks
+                    || Uuid::parse_str(&header.conversation_id).is_err()
+                {
+                    warn!(
+                        "file header {} rejected: size/chunk-count mismatch",
+                        transfer_id
+                    );
+                    return FrameOutcome::Ignored;
                 }
+                let admitted = state.reassemblers.lock().map(|mut guard| {
+                    guard.admit_header(
+                        &frame.peer.to_string(),
+                        transfer_id,
+                        header.total_chunks,
+                        header.clone(),
+                        std::time::Instant::now(),
+                    )
+                });
+                match admitted {
+                    Ok(Ok(pruned)) => {
+                        if !pruned.is_empty() {
+                            if let Ok(mut downloads) = state.downloads.lock() {
+                                for id in &pruned {
+                                    downloads.remove(id);
+                                }
+                            }
+                        }
+                    }
+                    Ok(Err(reject)) => {
+                        warn!("file header {} refused: {}", transfer_id, reject.as_str());
+                        return FrameOutcome::Ignored;
+                    }
+                    Err(_) => return FrameOutcome::Ignored,
+                }
+                ensure_download_placeholder(state, &frame.peer, &header);
                 // Finalized or placeholder row created: either
                 // way only this conversation changed.
                 let _ = try_finalize_transfer(state, &frame.peer, transfer_id);
@@ -13499,23 +13833,35 @@ fn send_typing_frame(state: &AppState, conversation_id: Uuid, action: TypingActi
 fn handle_chunk_frame(state: &AppState, peer: &iroh::EndpointId, chunk: Chunk) -> bool {
     let transfer_id = chunk.transfer_id;
     let total = chunk.total;
-    let (done_bytes, total_bytes) = {
+    let (done_bytes, total_bytes, pruned) = {
         let Ok(mut guard) = state.reassemblers.lock() else {
             return false;
         };
-        let (reassembler, header) = guard
-            .entry(transfer_id)
-            .or_insert_with(|| (Reassembler::new(transfer_id, total), None));
-        if reassembler.accept(chunk).is_err() {
-            return false;
-        }
-        let done = reassembler.received_bytes();
-        let total_bytes = header.as_ref().map_or_else(
-            || u64::from(total) * FILE_CHUNK_BYTES as u64,
-            |header| header.size_bytes,
-        );
-        (done, total_bytes)
+        // Pool admission bounds distinct transfer ids per
+        // peer and globally; an admitted transfer always
+        // continues. Refusals are silent here (a flooding
+        // peer must not flood the log either).
+        let outcome = match guard.accept_chunk(&peer.to_string(), chunk, std::time::Instant::now())
+        {
+            Ok(outcome) => outcome,
+            Err(_) => return false,
+        };
+        let total_bytes = guard
+            .get_mut(&transfer_id)
+            .and_then(|flight| flight.header.as_ref())
+            .map_or_else(
+                || u64::from(total) * FILE_CHUNK_BYTES as u64,
+                |header| header.size_bytes,
+            );
+        (outcome.received_bytes, total_bytes, outcome.pruned)
     };
+    if !pruned.is_empty() {
+        if let Ok(mut downloads) = state.downloads.lock() {
+            for id in &pruned {
+                downloads.remove(id);
+            }
+        }
+    }
     // Download progress for the in-progress row: the message id
     // is the transfer id (see `ensure_download_placeholder`), so
     // `refresh_messages` can attach this to its row. The UI
@@ -13594,17 +13940,17 @@ fn try_finalize_transfer(state: &AppState, peer: &iroh::EndpointId, transfer_id:
         let Ok(mut guard) = state.reassemblers.lock() else {
             return false;
         };
-        let Some((reassembler, header)) = guard.get_mut(&transfer_id) else {
+        let Some(flight) = guard.get_mut(&transfer_id) else {
             return false;
         };
-        if !reassembler.is_complete() {
+        if !flight.reassembler.is_complete() {
             return false;
         }
-        let Some(header) = header.clone() else {
+        let Some(header) = flight.header.clone() else {
             // All chunks are in but the header has not arrived yet.
             return false;
         };
-        let Ok(bytes) = reassembler.reassemble() else {
+        let Ok(bytes) = flight.reassembler.reassemble() else {
             guard.remove(&transfer_id);
             return false;
         };
@@ -13870,6 +14216,7 @@ async fn send_scheduled_record(
                 &bytes,
                 &record.kind,
                 Some(path.clone()),
+                false,
             )
         }
         kind => anyhow::bail!("unknown scheduled message kind {kind}"),
@@ -13935,9 +14282,7 @@ async fn send_scheduled_if_due(state: &Arc<AppState>, node: &Node) -> usize {
                 let message = e.to_string();
                 let attempts = scheduled_retry_attempts(record.last_error.as_deref());
                 let mut updated = record.clone();
-                if scheduled_send_is_transient(&message)
-                    && attempts < SCHEDULED_MAX_AUTO_RETRIES
-                {
+                if scheduled_send_is_transient(&message) && attempts < SCHEDULED_MAX_AUTO_RETRIES {
                     // Stay pending, next attempt in 5 minutes.
                     updated.status = "pending".to_string();
                     updated.send_at_millis =
@@ -16617,7 +16962,9 @@ fn wire_media_pick(app: &AppWindow, state: &Arc<AppState>) {
             Ok(name) => {
                 clear_error(&weak);
                 if let Some(app) = weak.upgrade() {
-                    app.set_status_text(SharedString::from(localise_ui(format!("Shared {name}"))));
+                    app.set_status_text(SharedString::from(localise_ui(format!(
+                        "Share sheet opened for {name} — nothing is sent until you pick an app."
+                    ))));
                 }
             }
             Err(e) => {
@@ -16915,7 +17262,10 @@ fn wire_telegram_message_delete(app: &AppWindow, state: &Arc<AppState>) {
         };
         match send_message_delete(&state_clone, conversation_id, id.as_str()) {
             Ok(()) => {
-                route_hops_app::forget(&state_clone, id.as_str());
+                // The tombstone keeps its hop record: the
+                // body is wiped, and the delete fan-out hops
+                // just recorded are the only evidence of who
+                // received the delete (journey sheet).
                 clear_error(&weak);
                 if let Some(app) = weak.upgrade() {
                     refresh_messages(&app, &state_clone);
@@ -17218,8 +17568,8 @@ fn wire_telegram_schedule(app: &AppWindow, state: &Arc<AppState>) {
     // abandoning the edit loses nothing.
     let weak = app.as_weak();
     let state_clone = state.clone();
-    app.on_edit_scheduled(move |id| {
-        match state_clone.store.get_scheduled_message(id.as_str()) {
+    app.on_edit_scheduled(
+        move |id| match state_clone.store.get_scheduled_message(id.as_str()) {
             Ok(Some(record)) => {
                 clear_error(&weak);
                 if let Some(app) = weak.upgrade() {
@@ -17230,8 +17580,8 @@ fn wire_telegram_schedule(app: &AppWindow, state: &Arc<AppState>) {
             }
             Ok(None) => show_error(&weak, "scheduled message no longer exists"),
             Err(e) => show_error(&weak, &e.to_string()),
-        }
-    });
+        },
+    );
 
     // Send-now: re-arm a failed (or pending) row to due; the
     // node loop's next flush sends it through the live path.
@@ -18507,6 +18857,11 @@ fn pick_and_send(weak: &Weak<AppWindow>, state: &Arc<AppState>, force_kind: Opti
             clear_busy(&weak_for_done);
             match result {
                 Ok(true) => {
+                    // The send consumed the view-once toggle
+                    // (or not, for ineligible kinds): mirror
+                    // the real armed state so the tray
+                    // never lies.
+                    app.set_view_once_next(view_once_app::armed());
                     clear_error(&weak_for_done);
                     refresh_chats(app, &state_for_done);
                     refresh_messages(app, &state_for_done);
@@ -18744,8 +19099,15 @@ fn record_voice_note(
     };
     // The note goes to the chat recording started in, even if
     // the user switched chats mid-recording.
-    let send_result =
-        send_media_bytes_to(state, conversation_id, &name, &bytes, "voice", stored_path);
+    let send_result = send_media_bytes_to(
+        state,
+        conversation_id,
+        &name,
+        &bytes,
+        "voice",
+        stored_path,
+        false,
+    );
     send_composer_action_to(state, conversation_id, TypingAction::RecordingVoice, false);
     match send_result {
         Ok(()) => {
@@ -18958,6 +19320,7 @@ fn record_video_note(
                 &bytes,
                 aether_media::VIDEO_NOTE_KIND,
                 stored_path,
+                false,
             );
             send_composer_action_to(
                 state,
@@ -19490,6 +19853,9 @@ pub fn open_message_file(state: &AppState, message_id: &str) -> anyhow::Result<S
 /// attachment, or the share sheet cannot be shown.
 pub fn share_message_file(state: &AppState, message_id: &str) -> anyhow::Result<String> {
     let (path, mime) = message_file_for_sharing(state, message_id)?;
+    // Sharing hands the file to another app/person: strip
+    // metadata first (same setting as sending).
+    let path = stripped_share_copy(state, &path)?;
     #[cfg(target_os = "android")]
     {
         crate::android::share_received_file(&state.data_dir, &path, &mime)
@@ -19519,6 +19885,8 @@ pub fn share_message_file(state: &AppState, message_id: &str) -> anyhow::Result<
 /// attachment, or the export fails.
 pub fn export_message_file(state: &AppState, message_id: &str) -> anyhow::Result<String> {
     let (path, mime) = message_file_for_sharing(state, message_id)?;
+    // Exporting to shared storage is a share: strip first.
+    let path = stripped_share_copy(state, &path)?;
     #[cfg(target_os = "android")]
     {
         return crate::android::export_received_file(&path, &mime).map_err(anyhow::Error::msg);
@@ -19528,6 +19896,37 @@ pub fn export_message_file(state: &AppState, message_id: &str) -> anyhow::Result
         let _ = (path, mime);
         anyhow::bail!("export is only available on Android");
     }
+}
+
+/// A metadata-stripped copy of `path` for share/export, or
+/// `path` itself when stripping is off or nothing changed.
+/// The copy lives in the app data dir; the stored original
+/// is never modified. Malformed recognised media errors
+/// (fail closed) instead of sharing the original.
+fn stripped_share_copy(state: &AppState, path: &Path) -> anyhow::Result<PathBuf> {
+    if !strip_media_metadata_enabled(state) {
+        return Ok(path.to_path_buf());
+    }
+    let bytes = std::fs::read(path)?;
+    let outcome = aether_media::strip_media_metadata(&bytes)
+        .map_err(|e| anyhow::anyhow!("could not strip media metadata ({e}); not shared"))?;
+    if !outcome.changed() {
+        return Ok(path.to_path_buf());
+    }
+    let dir = state.data_dir.join("media-shared");
+    std::fs::create_dir_all(&dir)?;
+    let safe_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty() && !name.starts_with('.'))
+        .unwrap_or_else(|| "media".to_string());
+    let copy = dir.join(format!("{}-{safe_name}", Uuid::now_v7()));
+    std::fs::write(&copy, outcome.bytes.as_ref())?;
+    info!(
+        "stripped {} metadata block(s) before share/export",
+        outcome.removed_blocks
+    );
+    Ok(copy)
 }
 
 /// The local file attached to a message, with the MIME type to
@@ -21106,6 +21505,24 @@ fn wire_theme_settings(app: &AppWindow, state: &Arc<AppState>) {
         }
     });
 
+    // Strip media metadata (privacy, Settings -> Messages &
+    // privacy): persist at once; the next send/share honours
+    // it via `strip_outgoing_media`.
+    let state_clone = state.clone();
+    app.on_strip_media_metadata_changed(move |strip| {
+        let mut extra = state_clone
+            .extra_settings
+            .lock()
+            .map_or_else(|_| ExtraSettings::default(), |guard| guard.clone());
+        extra.strip_media_metadata = strip;
+        if let Err(e) = save_extra_settings(&state_clone.store, &state_clone.data_dir, &extra) {
+            warn!("failed to save strip-media-metadata: {e}");
+        }
+        if let Ok(mut guard) = state_clone.extra_settings.lock() {
+            *guard = extra;
+        }
+    });
+
     // Cover traffic (innovation, Settings -> Messages &
     // privacy): persist at once; the node tick honours the
     // new level from the next housekeeping pass.
@@ -21542,6 +21959,20 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
     // must not require (or wait for) a settings save.
     let weak = app.as_weak();
     let state_clone = state.clone();
+    // Dismiss the equivocation banner: clears the latch in
+    // the group-call manager (the proof itself stays in the
+    // gossip book, so that call remains refused).
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_dismiss_equivocation_warning(move || {
+        if let Ok(mut manager) = state_clone.group_call.lock() {
+            manager.dismiss_equivocation_warning();
+        }
+        if let Some(app) = weak.upgrade() {
+            app.set_equivocation_warning(SharedString::from(""));
+        }
+    });
+
     app.on_dismiss_dht_notice(move || {
         let mut extra = state_clone
             .extra_settings
@@ -22726,6 +23157,12 @@ fn save_settings(state: &AppState, form: &SettingsForm<'_>) -> anyhow::Result<()
             .extra_settings
             .lock()
             .is_ok_and(|guard| guard.keep_chats_archived),
+        strip_media_metadata: state
+            .extra_settings
+            .lock()
+            .map_or_else(default_strip_media_metadata, |guard| {
+                guard.strip_media_metadata
+            }),
         cover_traffic: state
             .extra_settings
             .lock()
@@ -22930,6 +23367,7 @@ fn init_app(app: &AppWindow, startup: Startup) {
     // no-personalized-learning flag.
     apply_incognito_keyboard(extra.incognito_keyboard);
     app.set_keep_chats_archived(extra.keep_chats_archived);
+    app.set_strip_media_metadata(extra.strip_media_metadata);
     app.set_cover_traffic(i32::from(extra.cover_traffic.min(2)));
     app.set_peer_relay_volunteer(extra.peer_relay_volunteer);
     app.set_custody_carry(extra.custody_carry);
@@ -23404,6 +23842,7 @@ mod tests {
             screenshot_block: true,
             incognito_keyboard: true,
             keep_chats_archived: true,
+            strip_media_metadata: false,
             spatial_audio: true,
             cover_traffic: 2,
         };
@@ -23433,6 +23872,9 @@ mod tests {
         // No `keep_chats_archived` key either: off, like Signal
         // (a new message un-archives the chat).
         assert!(!parsed.keep_chats_archived);
+        // No `strip_media_metadata` key either: on (privacy
+        // default — old settings must not start leaking GPS).
+        assert!(parsed.strip_media_metadata);
         // No `cover_traffic` key either: off by default.
         assert_eq!(parsed.cover_traffic, 0);
         // Settings saved before the DHT toggle existed have no
@@ -24456,10 +24898,16 @@ mod tests {
 
     #[test]
     fn scheduled_transient_retry_classification() {
-        assert!(scheduled_send_is_transient("peer is not reachable right now"));
+        assert!(scheduled_send_is_transient(
+            "peer is not reachable right now"
+        ));
         assert!(scheduled_send_is_transient("dial timed out"));
-        assert!(!scheduled_send_is_transient("scheduled media is gone from the store"));
-        assert!(!scheduled_send_is_transient("channel posting is admin-only"));
+        assert!(!scheduled_send_is_transient(
+            "scheduled media is gone from the store"
+        ));
+        assert!(!scheduled_send_is_transient(
+            "channel posting is admin-only"
+        ));
         assert_eq!(scheduled_retry_attempts(None), 0);
         assert_eq!(scheduled_retry_attempts(Some("retry:3:peer offline")), 3);
         assert_eq!(scheduled_retry_attempts(Some("plain failure")), 0);
@@ -25052,7 +25500,7 @@ mod tests {
             extra_settings: Mutex::new(ExtraSettings::default()),
             dht_status: Mutex::new(DhtStatus::Disabled.message()),
             dht_lookup_negative: Mutex::new(HashMap::new()),
-            reassemblers: Mutex::new(HashMap::new()),
+            reassemblers: Mutex::new(file_transfer_app::TransferPool::new()),
             voice_recording: Mutex::new(None),
             qr_scan: Mutex::new(None),
             voice_playing: Mutex::new(None),
@@ -25459,7 +25907,7 @@ mod tests {
         {
             let mut guard = state.reassemblers.lock().unwrap();
             let entry = guard.get_mut(&transfer_id).unwrap();
-            entry.1 = Some(FileHeader {
+            entry.header = Some(FileHeader {
                 kind: "file-header".to_string(),
                 transfer_id,
                 file_name: "test.bin".to_string(),
@@ -25545,7 +25993,7 @@ mod tests {
         {
             let mut guard = state.reassemblers.lock().unwrap();
             let entry = guard.get_mut(&transfer_id).unwrap();
-            entry.1 = Some(header);
+            entry.header = Some(header);
         }
         assert!(try_finalize_transfer(&state, &peer, transfer_id));
         // Same row, updated in place: delivered, media attached,
