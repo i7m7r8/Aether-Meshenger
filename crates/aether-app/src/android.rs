@@ -3659,6 +3659,132 @@ pub fn poll_biometric_result() -> i32 {
     0
 }
 
+/// Start `org.aether.MultiPickActivity`; false when a pick
+/// is already in flight or the activity cannot start.
+#[cfg(target_os = "android")]
+fn multi_pick_request() -> bool {
+    let (Some(app), Some(vm)) = (android_app(), android_app().and_then(|a| java_vm(&a))) else {
+        return false;
+    };
+    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
+        // Safety: live activity reference, borrowed for this frame.
+        let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+        let class = env.find_class(jni::jni_str!("org/aether/MultiPickActivity"))?;
+        env.call_static_method(
+            class,
+            jni::jni_str!("request"),
+            jni::jni_sig!("(Landroid/app/Activity;)Z"),
+            &[jni::objects::JValue::Object(activity.as_ref())],
+        )?
+        .z()
+    });
+    outcome.unwrap_or(false)
+}
+
+/// Poll `MultiPickActivity` state: 0 pending, 1 done,
+/// 2 cancelled, 3 error; -1 when the VM is unreachable.
+#[cfg(target_os = "android")]
+fn multi_pick_state() -> i32 {
+    let Some(vm) = android_app().and_then(|a| java_vm(&a)) else {
+        return -1;
+    };
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<i32> {
+        let class = env.find_class(jni::jni_str!("org/aether/MultiPickActivity"))?;
+        env.call_static_method(class, jni::jni_str!("pollState"), jni::jni_sig!("()I"), &[])?
+            .i()
+    });
+    outcome.unwrap_or(-1)
+}
+
+/// Take a `String` result from `MultiPickActivity`
+/// (`takePathsJoined` / `takeError`), clearing it Java-side.
+#[cfg(target_os = "android")]
+fn multi_pick_take_string(method: &'static jni::strings::JNIStr) -> Option<String> {
+    let vm = android_app().and_then(|a| java_vm(&a))?;
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<String> {
+        let class = env.find_class(jni::jni_str!("org/aether/MultiPickActivity"))?;
+        let value = env
+            .call_static_method(class, method, jni::jni_sig!("()Ljava/lang/String;"), &[])?
+            .l()?;
+        env.cast_local::<jni::objects::JString>(value)?
+            .try_to_string(env)
+    });
+    outcome.ok()
+}
+
+/// Acknowledge a cancelled multi-pick, clearing it Java-side.
+#[cfg(target_os = "android")]
+fn multi_pick_take_cancelled() {
+    let Some(vm) = android_app().and_then(|a| java_vm(&a)) else {
+        return;
+    };
+    let _ = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        let class = env.find_class(jni::jni_str!("org/aether/MultiPickActivity"))?;
+        env.call_static_method(
+            class,
+            jni::jni_str!("takeCancelled"),
+            jni::jni_sig!("()V"),
+            &[],
+        )?
+        .v()?;
+        Ok(())
+    });
+}
+
+/// Open the Android system document picker with
+/// `EXTRA_ALLOW_MULTIPLE` (via `org.aether.MultiPickActivity`)
+/// and block until the user finishes, returning the picked
+/// files as temp copies in the app cache dir — the caller
+/// owns them and must delete them once staged. `Ok(None)`
+/// means the user cancelled. Count and size are unlimited;
+/// the Java side stream-copies in 64 KiB blocks. The picker
+/// result arrives on the Java side, so blocking this worker
+/// thread cannot deadlock the dialog (same shape as the
+/// robius single-file bridge).
+#[cfg(target_os = "android")]
+pub fn pick_multiple_files_blocking() -> Result<Option<Vec<PathBuf>>, String> {
+    if !multi_pick_request() {
+        return Err("could not open the file picker".to_string());
+    }
+    loop {
+        // 0 pending, 1 done, 2 cancelled, 3 error (see
+        // MultiPickActivity). A missing VM mid-pick is an
+        // error, never a fabricated cancel.
+        match multi_pick_state() {
+            0 => std::thread::sleep(std::time::Duration::from_millis(100)),
+            1 => {
+                let joined = multi_pick_take_string(jni::jni_str!("takePathsJoined"))
+                    .ok_or_else(|| "could not read the picked files".to_string())?;
+                let paths: Vec<PathBuf> = joined
+                    .lines()
+                    .filter(|line| !line.is_empty())
+                    .map(PathBuf::from)
+                    .collect();
+                return Ok(Some(paths));
+            }
+            2 => {
+                multi_pick_take_cancelled();
+                return Ok(None);
+            }
+            3 => {
+                let message = multi_pick_take_string(jni::jni_str!("takeError"))
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or_else(|| "file picker failed".to_string());
+                return Err(message);
+            }
+            _ => return Err("the file picker closed without answering".to_string()),
+        }
+    }
+}
+
+/// Desktop: no Android picker; the native multi-select in
+/// `pick_files_to_send` is the path there.
+#[cfg(not(target_os = "android"))]
+pub fn pick_multiple_files_blocking() -> Result<Option<Vec<PathBuf>>, String> {
+    Err("multi-select picker is Android-only".to_string())
+}
+
 /// Android activity entry point.
 ///
 /// Prepares the Android environment (data directory, Slint backend,

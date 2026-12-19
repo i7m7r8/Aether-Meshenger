@@ -149,6 +149,10 @@ mod attachment_privacy_app;
 /// native save dialog + direct streaming to the chosen
 /// path on desktop, Downloads copy by path on mobile.
 mod backup_drill_app;
+/// Backup reminder schedule (`src/backup_reminder_app.rs`):
+/// off | weekly | two-weekly | monthly | quarterly,
+/// anchored on the last export, snoozable a day.
+mod backup_reminder_app;
 mod backup_save_app;
 /// Streaming backup format v4 (`src/backup_stream_app.rs`):
 /// chunked-AEAD record stream, media raw and row-by-row, so
@@ -1447,6 +1451,23 @@ pub struct ExtraSettings {
     /// backup's claimed counts.
     #[serde(default)]
     pub last_drill_counts_matched: bool,
+    /// Backup reminder interval in days (Settings ->
+    /// Backup & security): 0 = off | 7 | 14 | 30
+    /// (default) | 90. Anchored on the last export;
+    /// never backed up is due immediately (see
+    /// `backup_reminder_app`).
+    #[serde(default = "default_backup_reminder_days")]
+    pub backup_reminder_days: u32,
+    /// "Remind me tomorrow" snooze deadline (millis),
+    /// 0 = not snoozed. Cleared by an export or a
+    /// schedule change.
+    #[serde(default)]
+    pub backup_reminder_snoozed_until_millis: u64,
+    /// Due instant the reminder notification already
+    /// fired for (millis), -1 = none. One notification
+    /// per due instant; reset by an export.
+    #[serde(default = "default_backup_reminder_notified_for")]
+    pub backup_reminder_notified_for_millis: i64,
     /// Accessibility font scale percent (Settings ->
     /// Appearance): 85 | 100 | 115 | 130. Multiplies every
     /// Slint font-size via `Theme.font-scale`.
@@ -1599,6 +1620,9 @@ fn font_scale_percent_of(scale: f32) -> u32 {
         s if (s - 0.85).abs() < 0.01 => 85,
         s if (s - 1.15).abs() < 0.01 => 115,
         s if (s - 1.3).abs() < 0.01 => 130,
+        s if (s - 1.5).abs() < 0.01 => 150,
+        s if (s - 1.75).abs() < 0.01 => 175,
+        s if (s - 2.0).abs() < 0.01 => 200,
         _ => 100,
     }
 }
@@ -1617,6 +1641,14 @@ fn default_media_send_quality() -> String {
 
 fn default_clipboard_clear_secs() -> u32 {
     clipboard_app::DEFAULT_CLEAR_SECS
+}
+
+fn default_backup_reminder_days() -> u32 {
+    backup_reminder_app::DEFAULT_REMINDER_DAYS
+}
+
+fn default_backup_reminder_notified_for() -> i64 {
+    -1
 }
 
 fn default_strip_media_metadata() -> bool {
@@ -2845,6 +2877,9 @@ impl Default for ExtraSettings {
             last_backup_bytes: 0,
             last_drill_at_millis: 0,
             last_drill_counts_matched: false,
+            backup_reminder_days: default_backup_reminder_days(),
+            backup_reminder_snoozed_until_millis: 0,
+            backup_reminder_notified_for_millis: default_backup_reminder_notified_for(),
             font_scale_percent: default_font_scale_percent(),
             reduced_motion: false,
             username: String::new(),
@@ -18935,6 +18970,7 @@ fn send_scheduled_media_record(
     let meta = MediaSendMeta {
         caption: (!record.body.trim().is_empty()).then(|| record.body.clone()),
         reply_to: record.reply_to.clone(),
+        album: None,
     };
     send_media_path_to(
         state,
@@ -19593,6 +19629,10 @@ async fn poll_call_and_mdns(state: &Arc<AppState>, node: &Node) -> (bool, bool) 
     if unread_reminder_app::tick(state) {
         messages_changed = true;
     }
+    // Backup reminder schedule: one notification per
+    // due instant (throttled inside; overdue catches up
+    // after launch).
+    backup_reminder_app::tick(state);
     // SOS location updates: while my alert is live, a fresh
     // signed fix about once a minute (throttled inside; the
     // GPS wait runs on a worker, never here).
@@ -25127,37 +25167,58 @@ fn pick_file_to_send(
 
 /// Files chosen for an album pick, with their handles kept
 /// alive: on Android each pick is a cache temp copy deleted
-/// when its `LocalFile` drops, so staging must finish
-/// before this value does.
+/// when this value drops, so staging must finish before
+/// it does.
 pub(crate) enum PickedFiles {
     /// Desktop multi-select: real paths, nothing to clean.
     Paths(Vec<PathBuf>),
-    /// Single-file picker platforms (Android): temp-copy
-    /// handles that must outlive staging.
+    /// Single-file picker platforms: temp-copy handles
+    /// that must outlive staging.
     Local(Vec<robius_file_picker::LocalFile>),
+    /// Android multi-select (`MultiPickActivity`): temp
+    /// copies in the app cache dir, deleted on drop once
+    /// staging has copied them.
+    TempPaths(Vec<PathBuf>),
+}
+
+impl Drop for PickedFiles {
+    fn drop(&mut self) {
+        if let Self::TempPaths(paths) = self {
+            for path in paths.iter() {
+                let _ = std::fs::remove_file(path);
+            }
+            // The per-pick cache directory, once empty.
+            if let Some(dir) = paths.first().and_then(|path| path.parent()) {
+                let _ = std::fs::remove_dir(dir);
+            }
+        }
+    }
 }
 
 impl PickedFiles {
     pub(crate) fn paths(&self) -> Vec<PathBuf> {
         match self {
-            Self::Paths(paths) => paths.clone(),
+            Self::Paths(paths) | Self::TempPaths(paths) => paths.clone(),
             Self::Local(files) => files.iter().map(|file| file.path().to_path_buf()).collect(),
         }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
         match self {
-            Self::Paths(paths) => paths.is_empty(),
+            Self::Paths(paths) | Self::TempPaths(paths) => paths.is_empty(),
             Self::Local(files) => files.is_empty(),
         }
     }
 }
 
 /// Open the native picker for an album: desktop multi-
-/// selects natively (`rfd::pick_files`, unlimited); other
-/// platforms use the single-file system picker and the
-/// caption sheet's Add more appends further picks, one
-/// tap each. Empty = the user cancelled.
+/// selects natively (`rfd::pick_files`, unlimited) and
+/// Android multi-selects through the system document
+/// picker with `EXTRA_ALLOW_MULTIPLE`
+/// (`org.aether.MultiPickActivity`, unlimited); other
+/// platforms use the single-file system picker, and the
+/// caption sheet's Add more appends further picks on
+/// every platform. Empty = the user cancelled.
 pub(crate) fn pick_files_to_send() -> anyhow::Result<PickedFiles> {
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     {
@@ -25167,7 +25228,21 @@ pub(crate) fn pick_files_to_send() -> anyhow::Result<PickedFiles> {
             .unwrap_or_default();
         Ok(PickedFiles::Paths(paths))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "android")]
+    {
+        match crate::android::pick_multiple_files_blocking()
+            .map_err(|e| anyhow::anyhow!("file picker failed: {e}"))?
+        {
+            Some(paths) => Ok(PickedFiles::TempPaths(paths)),
+            None => Ok(PickedFiles::TempPaths(Vec::new())),
+        }
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "android"
+    )))]
     {
         match pick_file_to_send(None)? {
             Some(local) => Ok(PickedFiles::Local(vec![local])),
@@ -29674,12 +29749,48 @@ fn refresh_last_backup_info(app: &AppWindow, state: &AppState) {
             )
         }
     };
+    let reminder = backup_reminder_app::status_line(&extra, bn, now_millis());
+    let text = if reminder.is_empty() {
+        text
+    } else {
+        format!("{text} {reminder}")
+    };
     app.set_backup_last_info(SharedString::from(text));
+    app.set_backup_reminder_days(
+        i32::try_from(backup_reminder_app::normalize_days(
+            extra.backup_reminder_days,
+        ))
+        .unwrap_or(30),
+    );
+    app.set_backup_reminder_due(backup_reminder_app::is_due(&extra, now_millis()));
 }
 
 /// Wire backup export / import callbacks.
 fn wire_backup(app: &AppWindow, state: &Arc<AppState>) {
     refresh_last_backup_info(app, state);
+    // Backup reminder schedule pick: persist at once,
+    // repaint the status line (a shorter interval may
+    // already be due).
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_backup_reminder_days_changed(move |days| {
+        backup_reminder_app::set_schedule(
+            &state_clone,
+            u32::try_from(days).unwrap_or(backup_reminder_app::DEFAULT_REMINDER_DAYS),
+        );
+        if let Some(app) = weak.upgrade() {
+            refresh_last_backup_info(&app, &state_clone);
+        }
+    });
+    // "Remind me tomorrow" on the due banner.
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_backup_reminder_snooze(move || {
+        backup_reminder_app::snooze(&state_clone);
+        if let Some(app) = weak.upgrade() {
+            refresh_last_backup_info(&app, &state_clone);
+        }
+    });
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_export_backup(move || {
@@ -29744,6 +29855,7 @@ fn wire_backup(app: &AppWindow, state: &Arc<AppState>) {
                         if let Ok(mut guard) = state_for_done.extra_settings.lock() {
                             guard.last_backup_at_millis = now_millis();
                             guard.last_backup_bytes = len;
+                            backup_reminder_app::note_backup_exported(&mut guard);
                             let snapshot = guard.clone();
                             let _ = save_extra_settings(
                                 &state_for_done.store,
@@ -30896,6 +31008,32 @@ fn save_settings(state: &AppState, form: &SettingsForm<'_>) -> anyhow::Result<()
             .extra_settings
             .lock()
             .map_or(0, |guard| guard.last_backup_bytes),
+        last_drill_at_millis: state
+            .extra_settings
+            .lock()
+            .map_or(0, |guard| guard.last_drill_at_millis),
+        last_drill_counts_matched: state
+            .extra_settings
+            .lock()
+            .is_ok_and(|guard| guard.last_drill_counts_matched),
+        // Backup reminder schedule persists on its own
+        // callbacks; a save must not reset it.
+        backup_reminder_days: state
+            .extra_settings
+            .lock()
+            .map_or_else(default_backup_reminder_days, |guard| {
+                backup_reminder_app::normalize_days(guard.backup_reminder_days)
+            }),
+        backup_reminder_snoozed_until_millis: state
+            .extra_settings
+            .lock()
+            .map_or(0, |guard| guard.backup_reminder_snoozed_until_millis),
+        backup_reminder_notified_for_millis: state
+            .extra_settings
+            .lock()
+            .map_or_else(default_backup_reminder_notified_for, |guard| {
+                guard.backup_reminder_notified_for_millis
+            }),
         // Accessibility persists on its own callbacks too.
         font_scale_percent: state.extra_settings.lock().map_or_else(
             |_| default_font_scale_percent(),
@@ -31162,7 +31300,11 @@ fn init_app(app: &AppWindow, startup: Startup) {
         "contacts"
     }));
     app.set_story_view_receipts(extra.story_view_receipts);
-    app.set_font_scale(extra.font_scale_percent as f32 / 100.0);
+    // Snap stored value too: a corrupt/foreign percent must
+    // never restore a wild scale that breaks the layout.
+    app.set_font_scale(
+        font_scale_percent_of(extra.font_scale_percent as f32 / 100.0) as f32 / 100.0,
+    );
     app.set_reduced_motion(extra.reduced_motion);
     app.set_screenshot_block(extra.screenshot_block);
     // Apply before the first frame the user can capture:
@@ -31696,6 +31838,75 @@ mod tests {
     }
 
     #[test]
+    fn restore_drill_restores_into_scratch_and_wipes_it() {
+        let dir = temp_dir();
+        let store = test_store(dir.path(), "drill-src.redb");
+        let identity = PersistedIdentity::from_identity(&Identity::generate());
+        let photo = dir.path().join("photo.jpg");
+        std::fs::write(&photo, b"drill-photo-bytes").unwrap();
+        store
+            .put_media(&aether_store::MediaRecord {
+                id: "media-drill".to_string(),
+                kind: "image".to_string(),
+                file_name: Some("photo.jpg".to_string()),
+                mime_type: Some("image/jpeg".to_string()),
+                size_bytes: 17,
+                blake3_hex: aether_crypto::blake3_hex(b"drill-photo-bytes"),
+                local_path: Some(photo.to_string_lossy().into_owned()),
+            })
+            .unwrap();
+        let bytes = export_backup_bytes(
+            &store,
+            &identity,
+            &ExtraSettings::default(),
+            "correct horse battery",
+        )
+        .unwrap();
+        let path = dir.path().join("backup.yzbak");
+        std::fs::write(&path, &bytes).unwrap();
+        let identity_hash = aether_crypto::blake3_hex(identity.to_hex().as_bytes());
+        let report = backup_drill_app::run_restore_drill(
+            &path,
+            "correct horse battery",
+            dir.path(),
+            &identity_hash,
+        )
+        .unwrap();
+        assert!(report.streaming);
+        assert!(report.counts_match(), "{report:?}");
+        assert_eq!(report.media_files_on_disk, 1);
+        assert!(report.media_bytes_on_disk >= 17);
+        assert!(report.identity_matches_current);
+        assert!(report.scratch_wiped);
+        // No decrypted scratch copy may linger.
+        let drill_root = dir.path().join("backup-drill");
+        let leftovers = std::fs::read_dir(&drill_root)
+            .map(|entries| entries.count())
+            .unwrap_or(0);
+        assert_eq!(leftovers, 0);
+        // A different current identity is flagged, not hidden.
+        let other = PersistedIdentity::from_identity(&Identity::generate());
+        let other_hash = aether_crypto::blake3_hex(other.to_hex().as_bytes());
+        let report = backup_drill_app::run_restore_drill(
+            &path,
+            "correct horse battery",
+            dir.path(),
+            &other_hash,
+        )
+        .unwrap();
+        assert!(!report.identity_matches_current);
+        // Wrong passphrase fails and still wipes the scratch.
+        assert!(
+            backup_drill_app::run_restore_drill(&path, "wrong", dir.path(), &identity_hash)
+                .is_err()
+        );
+        let leftovers = std::fs::read_dir(&drill_root)
+            .map(|entries| entries.count())
+            .unwrap_or(0);
+        assert_eq!(leftovers, 0);
+    }
+
+    #[test]
     fn extra_settings_round_trip() {
         let dir = temp_dir();
         let settings = ExtraSettings {
@@ -31714,6 +31925,9 @@ mod tests {
             last_backup_bytes: 456,
             last_drill_at_millis: 789,
             last_drill_counts_matched: true,
+            backup_reminder_days: 14,
+            backup_reminder_snoozed_until_millis: 456_789,
+            backup_reminder_notified_for_millis: 123_456,
             font_scale_percent: 115,
             reduced_motion: true,
             username: "imran.42".to_string(),
