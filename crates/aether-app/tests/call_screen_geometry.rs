@@ -116,21 +116,24 @@ fn set_connected_call(app: &AppWindow, video: bool, remote_live: bool) {
 
 /// The bottom control strip (narrow 360x800): the overlaid bar
 /// starts around y 640 (status line + 2x2 grid + padding). The
-/// End call button is red; the strip must paint edge to edge.
+/// End call button is red; Signal-style controls are centred pills.
 fn assert_controls_visible(counts: &Counts) {
     assert!(
         counts.red > 500,
         "End call button should paint in the bottom strip, got {} red pixels",
         counts.red
     );
+    // Signal-style centred pill controls over a translucent scrim:
+    // the painted controls are centred, not edge-to-edge. They must
+    // span most of the 360px width and sit roughly symmetrically.
     assert!(
-        counts.min_x <= 20,
-        "bottom controls should reach the left edge, leftmost painted x is {}",
+        counts.min_x <= 80,
+        "bottom controls should start near the left, leftmost painted x is {}",
         counts.min_x
     );
     assert!(
-        counts.max_x >= 340,
-        "bottom controls should reach the right edge, rightmost painted x is {}",
+        counts.max_x >= 280,
+        "bottom controls should reach near the right, rightmost painted x is {}",
         counts.max_x
     );
 }
