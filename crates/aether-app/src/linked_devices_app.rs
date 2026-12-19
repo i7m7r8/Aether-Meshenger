@@ -401,32 +401,38 @@ pub fn broadcast_device_list(state: &AppState, list: &SignedDeviceList) {
     }
 }
 
-/// Self-sync a sent text message to own linked devices.
-pub fn sync_sent_to_own_devices(
-    state: &AppState,
-    conversation_id: Uuid,
-    message_id: &str,
-    body: &str,
-    sent_at_millis: u64,
-) {
-    let devices = own_other_devices(state);
-    if devices.is_empty() {
-        return;
-    }
-    let frame = LinkedDeviceFrame::SyncSent {
-        conversation_id: conversation_id.to_string(),
-        message_id: message_id.to_string(),
-        body: body.to_string(),
-        sent_at_millis,
-    };
-    let Ok(custom) = frame.to_custom_frame() else {
-        return;
-    };
-    for device_id in devices {
-        if let Some(sync_conversation) = conversation_for(state, &device_id) {
-            send_custom(state, &device_id, sync_conversation, custom.clone());
-        }
-    }
+/// Self-sync a sent text message to own linked devices,
+/// carrying the stored record's reply reference, expiry and
+/// forwarded attribution — a disappearing message must
+/// expire on every own device, not only the sending one.
+pub fn sync_sent_to_own_devices(state: &AppState, record: &MessageRecord) {
+    sync_frame_to_own_devices(
+        state,
+        &LinkedDeviceFrame::SyncSent {
+            conversation_id: record.conversation_id.clone(),
+            message_id: record.id.clone(),
+            body: record.body.clone(),
+            sent_at_millis: record.sent_millis,
+            reply_to: record.reply_to.clone(),
+            expires_at_millis: record.expires_at_millis,
+            forwarded_from: record.forwarded_from.clone(),
+        },
+    );
+}
+
+/// Self-sync a conversation read to own linked devices, so
+/// reading on the phone clears the badge (and, on receipt,
+/// the notification) on the tablet too. The receiver
+/// applies it through a no-echo path, so devices cannot
+/// ping-pong SyncRead frames forever.
+pub fn sync_read_to_own_devices(state: &AppState, conversation_id: Uuid) {
+    sync_frame_to_own_devices(
+        state,
+        &LinkedDeviceFrame::SyncRead {
+            conversation_id: conversation_id.to_string(),
+            read_up_to_millis: now_millis(),
+        },
+    );
 }
 
 /// Send one self-sync frame to every own other device.
@@ -855,8 +861,17 @@ pub fn handle_frame(
                     refresh_ui(state, weak);
                 }
             } else {
-                // A peer's list: verify against the peer identity
-                // we exchanged; unknown identity = cannot trust.
+                // A peer's list: accepted contacts only. A
+                // pending/unknown peer must not plant a device
+                // inventory (or reaction aliases) here; our own
+                // list and the code-gated link request above are
+                // the only exemptions.
+                if !crate::peer_is_accepted_contact(state, peer) {
+                    warn!("device list from {peer} dropped: not an accepted contact");
+                    return true;
+                }
+                // Verify against the peer identity we exchanged;
+                // unknown identity = cannot trust.
                 let Some(public) = state.peer_public_identity(peer) else {
                     warn!("device list from {peer}: no exchanged identity; dropped");
                     return true;
@@ -883,6 +898,9 @@ pub fn handle_frame(
             message_id,
             body,
             sent_at_millis,
+            reply_to,
+            expires_at_millis,
+            forwarded_from,
         } => {
             if !own_other_devices(state).iter().any(|id| id == peer) {
                 warn!("sync-sent from non-own device {peer}; dropped");
@@ -904,13 +922,13 @@ pub fn handle_frame(
                 sender_id: state.local_peer_id.clone(),
                 kind: "text".to_string(),
                 body,
-                reply_to: None,
+                reply_to,
                 media_id: None,
                 sent_millis: sent_at_millis,
                 status: "sent".to_string(),
                 edited_millis: None,
-                forwarded_from: None,
-                expires_at_millis: None,
+                forwarded_from,
+                expires_at_millis,
             };
             // Insert-only: a re-delivered copy must never
             // clobber a body an edit already updated here.
@@ -978,7 +996,9 @@ pub fn handle_frame(
             }
             let _ = read_up_to_millis;
             if let Ok(id) = Uuid::parse_str(&conversation_id) {
-                crate::mark_conversation_read(state, id);
+                // No-echo path: applying a SyncRead must not
+                // send another SyncRead back.
+                crate::mark_conversation_read_from_sync(state, id);
                 refresh_ui(state, weak);
             }
         }

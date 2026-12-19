@@ -86,7 +86,7 @@
 // Single-letter bindings (`a`/`b`/`c`/`v`/`w`/`x`/`y`/`z`) mirror
 // libc++'s `__murmur2_or_cityhash` exactly, so the port stays
 // comparable line-for-line with the reference header.
-#![allow(clippy::many_single_char_names)]
+#![expect(clippy::many_single_char_names)]
 
 /// The four `CityHash64` primes (`__k0`..`__k3` in libc++).
 const K0: u64 = 0xc3a5_c85c_97cb_3127;
@@ -136,7 +136,7 @@ fn load32(data: &[u8], offset: usize) -> u32 {
 }
 
 /// `__hash_len_0_to_16`.
-#[allow(clippy::cast_possible_truncation)]
+#[expect(clippy::cast_possible_truncation)]
 // The `len as u32` shift below is safe: this branch only runs for
 // 9..=16-byte inputs, so the value always fits in a `u32`.
 fn hash_len_0_to_16(data: &[u8], len: usize) -> u64 {
