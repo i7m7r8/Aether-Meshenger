@@ -49,6 +49,36 @@ missing_docs = "allow"
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 nursery = { level = "allow", priority = -1 }
+# Selectively promoted nursery lints (2026-12-19,
+# docs/audit/nursery-lints.md): each is verified clean across
+# the tree (pattern absent, or its sites fixed in the same
+# change), so `-D warnings` in CI keeps it at zero. The rest
+# of nursery stays allowed for now: missing_const_for_fn and
+# too_long_first_doc_paragraph are high-churn style lints with
+# hundreds of sites, and the remaining lints still need a
+# full-workspace count before promotion. Individual entries
+# override the group above (group priority is -1).
+as_ptr_cast_mut = "warn"
+clear_with_drain = "warn"
+coerce_container_to_any = "warn"
+debug_assert_with_mut_call = "warn"
+empty_enums = "warn"
+equatable_if_let = "warn"
+fallible_impl_from = "warn"
+iter_on_empty_collections = "warn"
+iter_on_single_items = "warn"
+iter_with_drain = "warn"
+path_buf_push_overwrite = "warn"
+read_zero_byte_vec = "warn"
+set_contains_or_insert = "warn"
+single_option_map = "warn"
+trailing_empty_array = "warn"
+transmute_undefined_repr = "warn"
+trivial_regex = "warn"
+uninhabited_references = "warn"
+unused_peekable = "warn"
+volatile_composites = "warn"
+while_float = "warn"
 
 [profile.dev]
 opt-level = 0

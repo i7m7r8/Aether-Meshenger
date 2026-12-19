@@ -33,7 +33,7 @@ use crate::{Result, Store, StoreError};
 /// both are local user data in the encrypted store, bounded
 /// only by the device's storage. (The former
 /// `MAX_EMOJI_PER_SET` / `MAX_SET_NAME_CHARS` caps are gone.)
-
+///
 /// Unix millis now (0 when the clock is unavailable — never
 /// panics, so a broken clock cannot break set creation).
 fn now_millis() -> u64 {

@@ -269,6 +269,7 @@ dependencies = [
 name = "aether-media"
 version = "2.0.0"
 dependencies = [
+ "aether-crypto",
  "aether-store",
  "async-trait",
  "blake3",
@@ -344,6 +345,7 @@ dependencies = [
 name = "aether-push"
 version = "2.0.0"
 dependencies = [
+ "aether-crypto",
  "base64 0.23.1",
  "flate2",
  "reqwest",

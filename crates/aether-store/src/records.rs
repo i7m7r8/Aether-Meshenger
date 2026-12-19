@@ -4,6 +4,7 @@
 //! wire types and converts to/from these records, so storage can evolve
 //! without changing the protocol.
 
+use aether_crypto::SecretString;
 use serde::{Deserialize, Serialize};
 
 /// A reaction to a message.
@@ -392,7 +393,7 @@ pub struct SettingsRecord {
     pub turn_username: String,
     /// TURN credential / password (empty = none configured).
     #[serde(default)]
-    pub turn_credential: String,
+    pub turn_credential: SecretString,
     /// Force relay-only ICE candidates when a TURN server is set.
     #[serde(default)]
     pub turn_relay_only: bool,
@@ -438,7 +439,7 @@ impl Default for SettingsRecord {
             use_n0_relay: false,
             turn_url: String::new(),
             turn_username: String::new(),
-            turn_credential: String::new(),
+            turn_credential: SecretString::default(),
             turn_relay_only: false,
             read_receipts: true,
             typing_indicators: true,
@@ -475,7 +476,7 @@ mod tests {
         let settings = SettingsRecord {
             turn_url: "turn:turn.example.org:3478".to_string(),
             turn_username: "ada".to_string(),
-            turn_credential: "secret".to_string(),
+            turn_credential: "secret".into(),
             turn_relay_only: true,
             ..SettingsRecord::default()
         };

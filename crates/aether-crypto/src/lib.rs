@@ -47,6 +47,7 @@ pub mod noise;
 pub mod padding;
 pub mod persist;
 pub mod ratchet;
+pub mod secret_string;
 pub mod sig;
 
 pub use aead::{AeadError, decrypt, derive_key, encrypt};
@@ -60,6 +61,7 @@ pub use noise::{
 };
 pub use persist::IdentityStore;
 pub use ratchet::{MAX_SKIPPED_KEYS, MultiDeviceRatchet, Ratchet, RatchetMessage};
+pub use secret_string::SecretString;
 pub use sig::{HybridSignature, HybridSigningKeypair, HybridVerifyingKey};
 /// Secret buffers handed across this crate's API boundary are
 /// wrapped so they are wiped on drop; re-exported so callers
