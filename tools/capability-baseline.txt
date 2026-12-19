@@ -73,6 +73,7 @@ unread_reminder_sync
 username
 view_once
 whiteboard
+whiteboard_crop_aspect
 whiteboard_freeform_crop
 whiteboard_image
 whiteboard_image_crop

@@ -81,12 +81,22 @@ starting with segmented controls and attach tray.
   with checked state, segmented controls tabs). Chat-row and
   message GestureAreas labelled too (name+unread+preview /
   message text + options; default action = tap / long-press).
-- ~~Dynamic type / font scaling~~ DONE 2026-12-19 (in-app):
-  Settings -> Appearance font size Small/Default/Large/Extra
-  large (0.85/1/1.15/1.3), persisted in ExtraSettings,
-  `Theme.font-scale` multiplies all 530 font-sizes. Still not
-  following the Android system font scale (Slint exposes no
-  such value); the in-app control is the honest substitute.
+- ~~Dynamic type / font scaling~~ DONE 2026-12-19 (in-app),
+  extended same day to large type: Settings -> Appearance
+  font size 85/100/115/130/150/175/200% (two chip rows,
+  percent labels, EN+BN accessible names), persisted in
+  ExtraSettings (stored value re-snapped on restore, so a
+  corrupt percent cannot restore a wild scale).
+  `Theme.font-scale` multiplies every font-size;
+  `Theme.layout-scale` (= max(1, font-scale)) grows
+  text-bearing fixed rows/bars (chat/search/contact rows,
+  settings rows, segmented tracks, touch token) so 2.0x
+  labels are not clipped by 1.0x geometry. Icons/avatars
+  deliberately do not grow. Still not following the
+  Android system font scale (Slint exposes no such value);
+  the in-app control is the honest substitute. Device
+  proof owed: 200% BN at 360px — settings chips, chat
+  rows, composer, sheets scroll without clipped text.
 - ~~Reduced motion~~ DONE 2026-12-19 (in-app): Settings ->
   Appearance toggle, persisted; `Theme.motion*` tokens zero
   every animate duration, typing dots still, bottom-sheet

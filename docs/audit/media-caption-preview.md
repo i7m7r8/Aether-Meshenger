@@ -60,6 +60,9 @@ did not).
 
 - One file per pick (the picker is single-file); no
   multi-select album, no in-sheet trim/crop/filter.
+  (Superseded: multi-pick album with per-item captions
+  landed in `media-album.md`; trim/crop/filter still
+  absent.)
 - The staged copy is app-private plaintext like the
   story-draft staged medium and `media-sent/` copies; it
   is deleted on send/cancel/replace, but a process kill

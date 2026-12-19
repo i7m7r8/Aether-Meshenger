@@ -138,7 +138,27 @@ push.
   flat items into rows (`asset_rows`) and publishes the
   true total beside them, exactly like the emoji sheet.
   The GIF cell's accessible label is now the visible label
-  (`bounce`), not the file name (`bounce.gif`). Honest
+  (`bounce`), not the file name (`bounce.gif`). The
+  installed-pack list above the sticker grid (pack-list
+  slice, 2026-12-19) was the remaining unbounded piece of
+  the picker: one 40 px row per installed pack in the
+  composer column, so many packs pushed the grid (and the
+  composer) off screen, and its Uninstall buttons all
+  announced the bare word "Uninstall". It is now a bounded
+  virtualised `ListView` (three 48 px rows visible, then
+  it scrolls inside the picker; no pack-count cap — the
+  model still carries every installed pack). Each row's
+  name/detail text declares `accessible-item-index` /
+  `-count` against the full `sticker-packs` model, so
+  TalkBack announces "item N of M" with the true N after
+  scrolling, including the bundled pack's row (which has
+  no Uninstall button to carry the declaration); each
+  Uninstall button's label now names its pack
+  ("Uninstall <pack name>", localised verb + pack name).
+  Import/Uninstall touch targets grew (36→40 px and
+  30→36 px tall). No Rust or Java change: the model and
+  callbacks are unchanged, and the bridge already serves
+  one-dimensional collection info generically. Honest
   limits: nesting is inferred from geometry + tree order
   (`ElementHandle` exposes no parent), so a sheet over a
   page nests under that page and swipe still walks the
@@ -154,7 +174,13 @@ push.
   mode, EN + BN; sticker cells announce row/column of 4
   and GIF cells of 3, a many-sticker pack scrolls inside
   the picker with the true row after scrolling, and the
-  last short row keeps the column range honest.
+  last short row keeps the column range honest; with many
+  packs installed the pack list scrolls inside its bounded
+  three-row window (grid and composer stay on screen),
+  each pack row announces "item N of M" with the true N
+  after scrolling (bundled pack included), Uninstall
+  announces its pack's name, and two-finger scroll on a
+  pack row scrolls the pack list, not the grid below.
 - **Polling, not events**: 300 ms while an accessibility
   service is enabled. The Android backend has no repaint hook
   to subscribe to; bounds can lag one poll during scroll.

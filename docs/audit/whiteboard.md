@@ -516,9 +516,21 @@ no shared canvas; Jami has no group whiteboard.
   fans exactly one op on pointer-up (cancel discards).
   Capability `whiteboard_freeform_crop` advertised.
   Buttons remain for stepped/accessible cropping.
-- Honest limits: no aspect-ratio presets yet (handles
-  are freeform; the wire window is arbitrary permille);
-  the window
+- Aspect presets (2026-12-19): move-tool chips
+  1:1 / 4:3 / 3:4 / 16:9 / 9:16 (`canvas-crop-aspect`,
+  EN+BN accessible label). Core
+  `CANVAS_IMAGE_CROP_ASPECT_PRESETS` +
+  `aspect_image_crop` fits the largest window of that
+  pixel ratio *inside* the current window, centred on
+  its centre — a preset never re-includes cropped-away
+  content; crop-out/handle drag expands afterwards.
+  Permille edges are per-axis, so the app passes the
+  decoded source pixel size from the paint cache; an
+  image not decoded yet says so instead of guessing a
+  ratio. Same crop op/register, author-only,
+  already-at-ratio sends no frame. Capability
+  `whiteboard_crop_aspect` advertised.
+- Honest limits: the window
   stretches over the placement box, so a tight crop
   upscales; animated GIF/WebP crop applies to the first
   frame on screen/PNG like every other render here.
@@ -545,4 +557,8 @@ no shared canvas; Jami has no group whiteboard.
   TalkBack crop buttons; freeform: each corner/edge
   handle drags only its edges, edge tracks finger on a
   tight crop and on a rotated image, cancel discards,
-  peer image shows no handles, BN handle labels.
+  peer image shows no handles, BN handle labels;
+  aspect: each preset on landscape + portrait own
+  image, preset inside a tight crop never expands,
+  already-at-ratio status, peer image unaffected,
+  BN 360px preset row, TalkBack preset chips.

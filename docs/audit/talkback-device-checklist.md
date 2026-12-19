@@ -172,7 +172,14 @@ acceptance test for the bridge when it exists.
   announce chosen value; sticker/GIF picker grids announce
   cell label plus grid row/column (stickers of 4, GIFs of 3;
   thumbnail decorative), and a pack with many stickers
-  scrolls inside the bounded picker.
+  scrolls inside the bounded picker; the installed-pack
+  list above the grid is bounded to three visible rows and
+  scrolls inside the picker however many packs are
+  installed, each pack row announces name + sticker count
+  plus "item N of M" with the true position after
+  scrolling (bundled pack included), Uninstall announces
+  its pack's name, and two-finger scroll on a pack row
+  scrolls the pack list rather than the sticker grid.
 
 ### Contacts / QR / invite
 - Add-contact, search-by-ID field label; **shown QR codes**

@@ -94,6 +94,14 @@ backup-imported-restart
 backup-note-v2
 backup-passphrase-label
 backup-passphrase-note
+backup-reminder
+backup-reminder-2weeks
+backup-reminder-monthly
+backup-reminder-note
+backup-reminder-off
+backup-reminder-quarterly
+backup-reminder-snooze
+backup-reminder-weekly
 backup-security-heading
 bearer-clipboard-note
 block
@@ -326,7 +334,9 @@ folder-rule
 folder-unread
 font-default
 font-extra-large
+font-huge
 font-large
+font-maximum
 font-size-label
 font-size-note
 font-small
@@ -426,8 +436,10 @@ mark-unread
 mark-verified
 max-video-quality-note
 me
+media-caption-add
 media-caption-no-preview
 media-caption-note
+media-caption-remove
 media-caption-replace
 media-caption-title
 media-quality
@@ -600,6 +612,8 @@ rename-set-label
 replay-video
 reply
 restart-aether-now
+restore-drill
+restore-drill-note
 roles-hint
 rule-manual
 safety-number
@@ -842,6 +856,7 @@ whiteboard-add-image
 whiteboard-clear
 whiteboard-clear-confirm
 whiteboard-color
+whiteboard-crop-aspect
 whiteboard-crop-handle
 whiteboard-crop-in
 whiteboard-crop-out
