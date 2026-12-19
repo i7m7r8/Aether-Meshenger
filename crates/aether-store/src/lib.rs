@@ -1,4 +1,4 @@
-#![allow(clippy::result_large_err)]
+#![expect(clippy::result_large_err)]
 //! Local-first encrypted storage for aether.
 //!
 //! `clippy::result_large_err` is allowed crate-wide: the error type

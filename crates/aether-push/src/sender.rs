@@ -17,7 +17,7 @@
 //! at most that two endpoint ids talked, never what they said.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use uuid::Uuid;
@@ -52,7 +52,7 @@ pub const WAKE_PING_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 /// `notification_decision_matrix` test), so an enum per fact
 /// would only rename the bools. The pedantic
 /// `struct_excessive_bools` lint is allowed for this struct.
-#[allow(clippy::struct_excessive_bools)]
+#[expect(clippy::struct_excessive_bools)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NotificationContext {
     /// The Settings notifications toggle.
@@ -132,6 +132,15 @@ pub enum WakeOutcome {
 /// file persister for tests and migration.
 pub type PushStatePersister = Arc<dyn Fn(&PushState) -> Result<(), PushError> + Send + Sync>;
 
+/// One local-notification operation for the serial worker.
+enum NotifyOp {
+    Request(NotificationRequest),
+    MissedCall(MissedCallRequest),
+    CancelConversation(String),
+    CancelMissedCall(String),
+    CancelAllMissedCalls,
+}
+
 /// The push manager: our registration, peers' endpoints, the
 /// local notifier, the ringtone controller, and the throttled
 /// wake sender. Everything is internally synchronised; the app
@@ -152,7 +161,13 @@ pub struct PushManager {
     /// throttle interval depends on the outcome.
     last_ping: Mutex<HashMap<String, (Instant, bool)>>,
     http: reqwest::Client,
-    notifier: Arc<dyn LocalNotifier>,
+    /// Serialised local-notification operations. Every
+    /// notify/cancel used to spawn its own thread, so a
+    /// cancel issued after a notify (chat opened right after
+    /// a message landed) could run first and the stale
+    /// notification then reappeared in the shade. One worker
+    /// thread applies operations in call order.
+    notify_tx: mpsc::Sender<NotifyOp>,
     ringtone: RingtoneController,
 }
 
@@ -200,13 +215,38 @@ impl PushManager {
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+        let (notify_tx, notify_rx) = mpsc::channel::<NotifyOp>();
+        std::thread::spawn(move || {
+            while let Ok(op) = notify_rx.recv() {
+                // A panicking platform backend must not kill
+                // the worker and silently drop every later
+                // notification.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match op {
+                    NotifyOp::Request(request) => {
+                        let _ = notifier.notify_request(&request);
+                    }
+                    NotifyOp::MissedCall(request) => {
+                        let _ = notifier.notify_missed_call(&request);
+                    }
+                    NotifyOp::CancelConversation(id) => {
+                        let _ = notifier.cancel_conversation(&id);
+                    }
+                    NotifyOp::CancelMissedCall(key) => {
+                        let _ = notifier.cancel_missed_call(&key);
+                    }
+                    NotifyOp::CancelAllMissedCalls => {
+                        let _ = notifier.cancel_all_missed_calls();
+                    }
+                }));
+            }
+        });
         Self {
             persist,
             state: Mutex::new(state),
             peers: Mutex::new(HashMap::new()),
             last_ping: Mutex::new(HashMap::new()),
             http,
-            notifier,
+            notify_tx,
             ringtone: RingtoneController::new(ringtone_player),
         }
     }
@@ -399,9 +439,10 @@ impl PushManager {
     }
 
     /// Show a message notification through the platform notifier.
-    /// Fire-and-forget on a short-lived thread: the notifier may
-    /// spawn a process (`notify-send`) or attach a JNI thread,
-    /// and the caller (the node task) must never block on it.
+    /// Queued on the serial notification worker: the notifier
+    /// may spawn a process (`notify-send`) or attach a JNI
+    /// thread, and the caller (the node task) must never block
+    /// on it — but notify/cancel order is preserved.
     /// `title` is the sender / group name, `body` the generic
     /// "New message" line — never message content.
     pub fn notify_message(&self, title: &str, body: &str, conversation_id: Uuid) {
@@ -416,48 +457,34 @@ impl PushManager {
     /// grouped, Reply / Mark-as-read actions). Same threading
     /// rule as [`Self::notify_message`]: never block the caller.
     pub fn notify_request(&self, request: NotificationRequest) {
-        let notifier = Arc::clone(&self.notifier);
-        std::thread::spawn(move || {
-            let _ = notifier.notify_request(&request);
-        });
+        let _ = self.notify_tx.send(NotifyOp::Request(request));
     }
 
     /// Show a missed-call notification (Call back / Message
     /// actions on Android). Same threading rule as
     /// [`Self::notify_message`]: never block the caller.
     pub fn notify_missed_call(&self, request: MissedCallRequest) {
-        let notifier = Arc::clone(&self.notifier);
-        std::thread::spawn(move || {
-            let _ = notifier.notify_missed_call(&request);
-        });
+        let _ = self.notify_tx.send(NotifyOp::MissedCall(request));
     }
 
     /// Cancel one caller / group's missed-call notification
     /// (called back, record deleted, call completed).
     pub fn cancel_missed_call(&self, key: String) {
-        let notifier = Arc::clone(&self.notifier);
-        std::thread::spawn(move || {
-            let _ = notifier.cancel_missed_call(&key);
-        });
+        let _ = self.notify_tx.send(NotifyOp::CancelMissedCall(key));
     }
 
     /// Cancel every missed-call notification (Calls tab
     /// opened, history cleared).
     pub fn cancel_all_missed_calls(&self) {
-        let notifier = Arc::clone(&self.notifier);
-        std::thread::spawn(move || {
-            let _ = notifier.cancel_all_missed_calls();
-        });
+        let _ = self.notify_tx.send(NotifyOp::CancelAllMissedCalls);
     }
 
     /// Cancel one conversation's notification (chat opened,
     /// marked read from the shade, or replied to).
     pub fn cancel_notification(&self, conversation_id: Uuid) {
-        let notifier = Arc::clone(&self.notifier);
-        let conversation_id = conversation_id.to_string();
-        std::thread::spawn(move || {
-            let _ = notifier.cancel_conversation(&conversation_id);
-        });
+        let _ = self
+            .notify_tx
+            .send(NotifyOp::CancelConversation(conversation_id.to_string()));
     }
 
     /// Wake a peer whose messages are queued: POST the opaque
@@ -577,6 +604,52 @@ mod tests {
             NotificationDecision::Suppress("conversation is open")
         );
         assert_eq!(decide_notification(show), NotificationDecision::Show);
+    }
+
+    #[test]
+    fn notification_operations_apply_in_call_order() {
+        // Notify-then-cancel must never reorder: with the old
+        // thread-per-operation design the cancel could win and
+        // the stale notification reappeared afterwards.
+        #[derive(Default)]
+        struct Recording(Mutex<Vec<String>>);
+        impl LocalNotifier for Recording {
+            fn notify_request(&self, request: &NotificationRequest) -> bool {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(format!("notify:{}", request.conversation_id));
+                true
+            }
+            fn cancel_conversation(&self, conversation_id: &str) -> bool {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(format!("cancel:{conversation_id}"));
+                true
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let recording = Arc::new(Recording::default());
+        let manager = PushManager::new(dir.path(), recording.clone(), Arc::new(NoopRingtone));
+        let conversation = Uuid::now_v7();
+        for _ in 0..50 {
+            manager.notify_message("Aku", "New message", conversation);
+            manager.cancel_notification(conversation);
+        }
+        // Wait for the serial worker to drain (bounded).
+        for _ in 0..200 {
+            if recording.0.lock().unwrap().len() == 100 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let ops = recording.0.lock().unwrap();
+        assert_eq!(ops.len(), 100);
+        for pair in ops.chunks(2) {
+            assert!(pair[0].starts_with("notify:"), "{pair:?}");
+            assert!(pair[1].starts_with("cancel:"), "{pair:?}");
+        }
     }
 
     #[test]

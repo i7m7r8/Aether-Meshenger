@@ -2251,7 +2251,7 @@ impl RelayService {
         }]
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn bind(
         &mut self,
         initiator: EndpointId,

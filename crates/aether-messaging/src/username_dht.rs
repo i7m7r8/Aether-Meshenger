@@ -153,7 +153,7 @@ impl UsernameClaim {
         let mut out = Vec::with_capacity(6 + 1 + 1 + name.len() + 32 + 32 + 16);
         out.extend_from_slice(CLAIM_MAGIC);
         out.push(USERNAME_CLAIM_VERSION);
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(clippy::cast_possible_truncation)]
         out.push(name.len() as u8);
         out.extend_from_slice(name.as_bytes());
         out.extend_from_slice(&decode_fingerprint(&self.fingerprint).unwrap_or([0u8; 32]));

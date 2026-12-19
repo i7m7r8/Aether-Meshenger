@@ -235,7 +235,7 @@ pub struct Node {
 pub const MAX_POOLED_CONNECTIONS: usize = 512;
 
 impl Node {
-    #[allow(clippy::too_many_lines)] // one linear bind sequence: STUN, canonical, fallback, DHT attach
+    #[expect(clippy::too_many_lines)] // one linear bind sequence: STUN, canonical, fallback, DHT attach
     async fn bind(mode: NodeMode, secret: Option<SecretKey>) -> Result<Self> {
         let (handler, receiver) = AetherProtocol::new(128);
         // STUN before bind (DHT mode only): probe from the

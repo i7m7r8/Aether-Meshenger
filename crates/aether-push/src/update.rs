@@ -768,7 +768,7 @@ pub fn apply_delta(old: &[u8], patch_gzip: &[u8]) -> Result<Vec<u8>, UpdateError
 }
 
 /// CRC-32 (IEEE, as in the gzip trailer).
-#[allow(clippy::cast_possible_truncation)] // table index i < 256, in const context
+#[expect(clippy::cast_possible_truncation)] // table index i < 256, in const context
 fn crc32(bytes: &[u8]) -> u32 {
     const TABLE: [u32; 256] = {
         let mut table = [0u32; 256];

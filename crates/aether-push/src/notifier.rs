@@ -35,6 +35,49 @@ impl Default for NotificationLabels {
     }
 }
 
+/// What a local notification is for. Kinds never share a
+/// platform tag / channel / group: before this, a contact
+/// request, SOS alert or geofence alert reused the message
+/// notification for the same conversation (or the empty-id
+/// slot) and silently replaced it, and cancelling the chat
+/// notification cancelled the alert too.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum NotificationKind {
+    /// Ordinary incoming message (grouped, Reply actions).
+    #[default]
+    Message,
+    /// Contact request awaiting accept (no Reply).
+    ContactRequest,
+    /// Emergency SOS alert / cancellation (high priority).
+    Sos,
+    /// Live-location geofence arrival / departure.
+    Geofence,
+}
+
+impl NotificationKind {
+    /// Stable wire / JNI code.
+    #[must_use]
+    pub const fn code(self) -> i32 {
+        match self {
+            Self::Message => 0,
+            Self::ContactRequest => 1,
+            Self::Sos => 2,
+            Self::Geofence => 3,
+        }
+    }
+
+    /// Short stable tag prefix, distinct per kind.
+    #[must_use]
+    pub const fn tag_prefix(self) -> &'static str {
+        match self {
+            Self::Message => "message:",
+            Self::ContactRequest => "contact:",
+            Self::Sos => "sos:",
+            Self::Geofence => "geofence:",
+        }
+    }
+}
+
 /// One message notification to show, Signal-style: one
 /// notification per conversation (replaced, not stacked, as more
 /// messages arrive), grouped under a summary, with Reply /
@@ -46,6 +89,8 @@ impl Default for NotificationLabels {
 /// the group name and `sender_name` the member who wrote.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotificationRequest {
+    /// What this notification is for (tag/channel separation).
+    pub kind: NotificationKind,
     /// Conversation title: sender name (1:1) or group title.
     pub title: String,
     /// Generic body line, never message content.
@@ -77,7 +122,21 @@ impl NotificationRequest {
     /// kept for contact requests and simple callers).
     #[must_use]
     pub fn plain(title: &str, body: &str, conversation_id: &str) -> Self {
+        Self::plain_with_kind(NotificationKind::Message, title, body, conversation_id)
+    }
+
+    /// A plain notification of an explicit kind (contact
+    /// request / SOS / geofence): no actions, and never
+    /// merged into the conversation's message notification.
+    #[must_use]
+    pub fn plain_with_kind(
+        kind: NotificationKind,
+        title: &str,
+        body: &str,
+        conversation_id: &str,
+    ) -> Self {
         Self {
+            kind,
             title: title.to_string(),
             body: body.to_string(),
             conversation_id: conversation_id.to_string(),
@@ -277,12 +336,19 @@ impl LocalNotifier for CommandNotifier {
             } else {
                 request.body.clone()
             };
-            std::process::Command::new("notify-send")
-                .arg("--app-name=aether")
-                .arg(format!(
-                    "--replace-id={}",
-                    Self::replace_id(&request.conversation_id)
+            let mut command = std::process::Command::new("notify-send");
+            command.arg("--app-name=aether").arg(format!(
+                "--replace-id={}",
+                Self::replace_id(&format!(
+                    "{}{}",
+                    request.kind.tag_prefix(),
+                    request.conversation_id
                 ))
+            ));
+            if request.kind == NotificationKind::Sos {
+                command.arg("--urgency=critical");
+            }
+            command
                 .arg(&request.title)
                 .arg(body)
                 .output()
@@ -375,6 +441,7 @@ mod tests {
     #[test]
     fn plain_request_has_no_reply_action() {
         let request = NotificationRequest::plain("Aku", "New message", "conv-1");
+        assert_eq!(request.kind, NotificationKind::Message);
         assert!(!request.allow_reply);
         assert_eq!(request.sender_name, "Aku");
         assert_eq!(request.unread_count, 1);

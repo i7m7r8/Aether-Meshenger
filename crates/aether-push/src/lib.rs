@@ -70,7 +70,7 @@ pub use fcm::{
 };
 pub use notifier::{
     CommandNotifier, LocalNotifier, MissedCallLabels, MissedCallRequest, NoopNotifier,
-    NotificationLabels, NotificationRequest, missed_call_key,
+    NotificationKind, NotificationLabels, NotificationRequest, missed_call_key,
 };
 pub use ringtone::{NoopRingtone, RingtoneController, RingtonePlayer};
 pub use sender::{

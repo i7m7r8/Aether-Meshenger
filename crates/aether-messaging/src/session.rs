@@ -761,6 +761,17 @@ impl MessagingSession {
             .ok_or_else(|| crate::MessagingError::Invalid(format!("unknown group {group_id}")))
     }
 
+    /// Current key epoch of a group, if a session is held.
+    /// Lets the app refuse a replayed older group-key frame
+    /// instead of silently downgrading the group key.
+    #[must_use]
+    pub fn group_epoch(&self, group_id: Uuid) -> Option<u32> {
+        self.groups
+            .lock()
+            .ok()
+            .and_then(|groups| groups.get(&group_id).map(|group| group.epoch))
+    }
+
     /// Encrypt a group message under the group's current key.
     /// Returns `(epoch, ciphertext)`; the AAD binds the group id.
     ///
@@ -966,16 +977,27 @@ impl MessagingSession {
         sender_id: &str,
         key: [u8; 32],
     ) -> Result<()> {
+        let mut groups = self.groups.lock().map_err(|e| lock_error(&e))?;
+        // Never downgrade: a replayed key frame from an older
+        // epoch (e.g. from a since-removed member) must not
+        // replace the current key. Same-epoch re-distribution
+        // is the normal recovery path and stays allowed; the
+        // app layer gates *who* may distribute at all.
+        if groups
+            .get(&group_id)
+            .is_some_and(|existing| epoch < existing.epoch)
+        {
+            return Err(crate::MessagingError::Invalid(format!(
+                "group key epoch {epoch} is older than the installed epoch"
+            )));
+        }
         let mut group = GroupSession::new(
             group_id,
             vec![self.local_peer_id.clone(), sender_id.to_string()],
         );
         group.epoch = epoch;
         group.group_key = key;
-        self.groups
-            .lock()
-            .map_err(|e| lock_error(&e))?
-            .insert(group_id, group);
+        groups.insert(group_id, group);
         Ok(())
     }
 
@@ -1256,7 +1278,7 @@ impl MessagingSession {
     /// the handshake step fails.
     // The owned-frame signature is contractual (callers hand over a
     // frame they no longer need); taking it by value is intentional.
-    #[allow(clippy::needless_pass_by_value)]
+    #[expect(clippy::needless_pass_by_value)]
     pub fn handle_handshake_frame(
         &self,
         frame: IncomingFrame,
@@ -1293,7 +1315,7 @@ impl MessagingSession {
     /// there is no ratchet session for the sending peer.
     // The owned-frame signature is contractual (callers hand over a
     // frame they no longer need); taking it by value is intentional.
-    #[allow(clippy::needless_pass_by_value)]
+    #[expect(clippy::needless_pass_by_value)]
     pub fn handle_frame(&self, frame: IncomingFrame) -> Result<HandledFrame> {
         if HandshakeFrame::is_handshake_frame(&frame.payload) {
             return Err(crate::MessagingError::Invalid(format!(
@@ -2876,7 +2898,7 @@ mod tests {
     #[tokio::test]
     // End-to-end test: long by nature (two nodes, handshake,
     // encrypted message, receipt round-trip).
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     async fn e2e_encrypted_text_and_receipt_over_two_nodes() {
         let (store_a, path_a) = temp_store("e2e-a");
         let (store_b, path_b) = temp_store("e2e-b");

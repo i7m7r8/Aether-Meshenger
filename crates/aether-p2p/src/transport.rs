@@ -20,7 +20,6 @@ use std::time::Duration;
 
 use iroh::endpoint::{AckFrequencyConfig, QuicTransportConfig, VarInt};
 
-#[cfg(test)]
 use crate::protocol::MAX_STREAMS_PER_CONNECTION;
 
 /// Incoming bidirectional streams per connection. Matches

@@ -261,6 +261,32 @@ impl CanvasTextTransform {
     }
 }
 
+/// A move/resize that arrived before its shape. Held on
+/// the board and applied when the shape lands (author
+/// must match), so transform-before-shape delivery
+/// converges instead of dropping the move.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanvasShapeTransform {
+    /// Author peer id (must equal the shape author).
+    pub author: String,
+    /// New drag start corner, normalised coordinates.
+    pub start: CanvasPoint,
+    /// New drag end corner, normalised coordinates.
+    pub end: CanvasPoint,
+    /// Unix millis the transform was made (LWW key).
+    pub transform_millis: u64,
+}
+
+impl CanvasShapeTransform {
+    /// Deterministic ordering key: newest wins; equal
+    /// millis break by (start, end) so two members
+    /// applying concurrent transforms in opposite orders
+    /// still land on the same shape geometry.
+    fn key(&self) -> (u64, CanvasPoint, CanvasPoint) {
+        (self.transform_millis, self.start, self.end)
+    }
+}
+
 /// Geometric shape kinds the shapes tool can place. The
 /// drag's start/end corners define the geometry: line and
 /// arrow keep direction, rectangle/ellipse/triangle use
@@ -333,6 +359,14 @@ pub struct CanvasShape {
     pub end: CanvasPoint,
     /// Unix millis the shape was placed (render order).
     pub started_millis: u64,
+    /// Unix millis of the newest applied move/resize
+    /// (0 = never moved). Last-writer-wins key with a
+    /// deterministic (start, end) tie-break, so concurrent
+    /// transforms converge on every member. Defaulted so
+    /// boards/snapshots from before the move tool still
+    /// load.
+    #[serde(default)]
+    pub transform_millis: u64,
 }
 
 impl CanvasShape {
@@ -410,14 +444,14 @@ pub fn shape_outline_polylines(
             vec![vec![[apex_x, y0], [x1, y1], [x0, y1], [apex_x, y0]]]
         }
         CanvasShapeKind::Ellipse => {
-            #[allow(clippy::cast_precision_loss)]
+            #[expect(clippy::cast_precision_loss)]
             let (cx, cy) = (f64::from(x0 + x1) / 2.0, f64::from(y0 + y1) / 2.0);
-            #[allow(clippy::cast_precision_loss)]
+            #[expect(clippy::cast_precision_loss)]
             let (rx, ry) = (f64::from(x1 - x0) / 2.0, f64::from(y1 - y0) / 2.0);
             let mut points: Vec<CanvasPoint> = (0..48)
                 .map(|step| {
                     let angle = f64::from(step) * std::f64::consts::TAU / 48.0;
-                    #[allow(clippy::cast_possible_truncation)]
+                    #[expect(clippy::cast_possible_truncation)]
                     [
                         (cx + rx * angle.cos()).round() as i32,
                         (cy + ry * angle.sin()).round() as i32,
@@ -441,7 +475,7 @@ pub fn shape_outline_polylines(
             let head = (length / 4.0).min(700.0).max(80.0);
             let angle = dy.atan2(dx);
             let barb = |offset: f64| {
-                #[allow(clippy::cast_possible_truncation)]
+                #[expect(clippy::cast_possible_truncation)]
                 [
                     (f64::from(end[0]) + head * (angle + offset).cos()).round() as i32,
                     (f64::from(end[1]) + head * (angle + offset).sin()).round() as i32,
@@ -476,6 +510,149 @@ pub fn shape_path_commands(kind: CanvasShapeKind, start: CanvasPoint, end: Canva
         out.push_str(" Z");
     }
     out
+}
+
+/// Squared distance from `point` to the nearest point of
+/// a shape, normalised units². A filled closed shape
+/// contains its interior (distance 0 inside); an unfilled
+/// shape is hit near its outline only, so a tap inside a
+/// big empty rectangle still reaches items under it.
+/// Hit-testing for the move tool only — never on the wire.
+#[must_use]
+pub fn shape_hit_distance_sq(
+    kind: CanvasShapeKind,
+    filled: bool,
+    start: CanvasPoint,
+    end: CanvasPoint,
+    point: CanvasPoint,
+) -> i64 {
+    if filled && kind.is_closed() && shape_contains_point(kind, start, end, point) {
+        return 0;
+    }
+    shape_outline_polylines(kind, start, end)
+        .iter()
+        .flat_map(|line| line.windows(2))
+        .map(|pair| segment_distance_sq(pair[0], pair[1], point))
+        .min()
+        .unwrap_or(i64::MAX)
+}
+
+/// Whether `point` lies inside a closed shape's area
+/// (bounding box for rectangle, ellipse equation,
+/// half-planes for the triangle).
+fn shape_contains_point(
+    kind: CanvasShapeKind,
+    start: CanvasPoint,
+    end: CanvasPoint,
+    point: CanvasPoint,
+) -> bool {
+    let (x0, x1) = (start[0].min(end[0]), start[0].max(end[0]));
+    let (y0, y1) = (start[1].min(end[1]), start[1].max(end[1]));
+    if !(x0..=x1).contains(&point[0]) || !(y0..=y1).contains(&point[1]) {
+        return false;
+    }
+    match kind {
+        CanvasShapeKind::Rectangle => true,
+        CanvasShapeKind::Ellipse => {
+            let (cx, cy) = (f64::from(x0 + x1) / 2.0, f64::from(y0 + y1) / 2.0);
+            let (rx, ry) = (f64::from(x1 - x0) / 2.0, f64::from(y1 - y0) / 2.0);
+            if rx <= 0.0 || ry <= 0.0 {
+                return false;
+            }
+            let nx = (f64::from(point[0]) - cx) / rx;
+            let ny = (f64::from(point[1]) - cy) / ry;
+            nx * nx + ny * ny <= 1.0
+        }
+        CanvasShapeKind::Triangle => {
+            // Apex centred on the top edge; at height y the
+            // half-width grows linearly from 0 to (x1-x0)/2.
+            let apex_x = f64::from(x0 + x1) / 2.0;
+            let fraction = if y1 > y0 {
+                f64::from(point[1] - y0) / f64::from(y1 - y0)
+            } else {
+                0.0
+            };
+            (f64::from(point[0]) - apex_x).abs() <= f64::from(x1 - x0) / 2.0 * fraction
+        }
+        CanvasShapeKind::Line | CanvasShapeKind::Arrow => false,
+    }
+}
+
+/// Squared distance from `point` to segment `a`–`b`.
+fn segment_distance_sq(a: CanvasPoint, b: CanvasPoint, point: CanvasPoint) -> i64 {
+    let (abx, aby) = (f64::from(b[0] - a[0]), f64::from(b[1] - a[1]));
+    let length_sq = abx * abx + aby * aby;
+    let t = if length_sq <= 0.0 {
+        0.0
+    } else {
+        (((f64::from(point[0] - a[0])) * abx + (f64::from(point[1] - a[1])) * aby) / length_sq)
+            .clamp(0.0, 1.0)
+    };
+    let dx = f64::from(point[0]) - (f64::from(a[0]) + t * abx);
+    let dy = f64::from(point[1]) - (f64::from(a[1]) + t * aby);
+    #[expect(clippy::cast_possible_truncation)]
+    let distance = (dx * dx + dy * dy).round() as i64;
+    distance
+}
+
+/// Move a shape by `(dx, dy)`, clamped so the whole
+/// bounding box stays on the board: size and drag
+/// direction (an arrow keeps pointing the same way) are
+/// preserved, the shape slides along the edge instead of
+/// leaving the board or shrinking.
+#[must_use]
+pub fn moved_shape_geometry(
+    start: CanvasPoint,
+    end: CanvasPoint,
+    dx: i32,
+    dy: i32,
+) -> (CanvasPoint, CanvasPoint) {
+    let (min_x, max_x) = (start[0].min(end[0]), start[0].max(end[0]));
+    let (min_y, max_y) = (start[1].min(end[1]), start[1].max(end[1]));
+    let dx = dx.clamp(-min_x, CANVAS_COORD_MAX - max_x);
+    let dy = dy.clamp(-min_y, CANVAS_COORD_MAX - max_y);
+    ([start[0] + dx, start[1] + dy], [end[0] + dx, end[1] + dy])
+}
+
+/// Resize a shape by `numerator / denominator` about its
+/// centre, clamped to the board. Returns the original
+/// geometry when the step would make the shape
+/// degenerate (shrunk to nothing) or change nothing
+/// (already board-filling), so callers send no op then.
+#[must_use]
+pub fn resized_shape_geometry(
+    kind: CanvasShapeKind,
+    start: CanvasPoint,
+    end: CanvasPoint,
+    numerator: i32,
+    denominator: i32,
+) -> (CanvasPoint, CanvasPoint) {
+    if numerator <= 0 || denominator <= 0 {
+        return (start, end);
+    }
+    let scale = |corner: CanvasPoint, centre: [f64; 2]| {
+        let scaled = |value: i32, centre: f64| {
+            #[expect(clippy::cast_possible_truncation)]
+            let out = (centre
+                + (f64::from(value) - centre) * f64::from(numerator) / f64::from(denominator))
+            .round() as i32;
+            out.clamp(0, CANVAS_COORD_MAX)
+        };
+        [scaled(corner[0], centre[0]), scaled(corner[1], centre[1])]
+    };
+    let centre = [
+        f64::from(start[0] + end[0]) / 2.0,
+        f64::from(start[1] + end[1]) / 2.0,
+    ];
+    let (new_start, new_end) = (scale(start, centre), scale(end, centre));
+    // Width is not part of a transform; geometry_ok with a
+    // nominal width checks corners + non-degeneracy only.
+    if (new_start, new_end) == (start, end)
+        || !canvas_shape_geometry_ok(kind, 1, new_start, new_end)
+    {
+        return (start, end);
+    }
+    (new_start, new_end)
 }
 
 /// One whiteboard operation on the wire.
@@ -570,6 +747,27 @@ pub enum CanvasOp {
         end: CanvasPoint,
         /// Unix millis the shape was placed.
         started_millis: u64,
+    },
+    /// Move and/or resize one shape (author only).
+    /// Carries the full new corners, so one frame is the
+    /// whole transform; last-writer-wins by
+    /// `transform_millis` with a deterministic tie-break.
+    /// Kind/colour/width/filled never change here.
+    ShapeTransform {
+        /// Conversation the board belongs to.
+        conversation_id: Uuid,
+        /// Shape id.
+        shape_id: Uuid,
+        /// Author peer id (must equal the frame sender).
+        author: String,
+        /// Epoch the shape lives in.
+        epoch: u64,
+        /// New drag start corner, normalised coordinates.
+        start: CanvasPoint,
+        /// New drag end corner, normalised coordinates.
+        end: CanvasPoint,
+        /// Unix millis the transform was made.
+        transform_millis: u64,
     },
     /// Erase one stroke, text label or shape (author only).
     Erase {
@@ -672,6 +870,9 @@ impl CanvasOp {
             | Self::Shape {
                 conversation_id, ..
             }
+            | Self::ShapeTransform {
+                conversation_id, ..
+            }
             | Self::Erase {
                 conversation_id, ..
             }
@@ -699,6 +900,7 @@ impl CanvasOp {
             | Self::TextPiece { author, .. }
             | Self::TextTransform { author, .. }
             | Self::Shape { author, .. }
+            | Self::ShapeTransform { author, .. }
             | Self::Erase { author, .. }
             | Self::Clear { author, .. }
             | Self::SyncRequest { author, .. }
@@ -750,6 +952,9 @@ pub enum CanvasOutcome {
     TextTransformed,
     /// A shape was placed.
     ShapeApplied,
+    /// A shape move/resize was applied (or held pending
+    /// its shape).
+    ShapeTransformed,
     /// The stroke was erased (tombstone recorded).
     Erased,
     /// The board cleared to a newer epoch.
@@ -796,6 +1001,11 @@ pub struct CanvasBoard {
     /// cleared with the epoch and on erase.
     #[serde(default)]
     pub pending_transforms: HashMap<Uuid, CanvasTextTransform>,
+    /// Moves/resizes waiting for their shape to arrive,
+    /// by shape id. Defaulted for pre-move saved boards;
+    /// cleared with the epoch and on erase.
+    #[serde(default)]
+    pub pending_shape_transforms: HashMap<Uuid, CanvasShapeTransform>,
 }
 
 impl CanvasBoard {
@@ -1117,7 +1327,24 @@ impl CanvasBoard {
                 start: *start,
                 end: *end,
                 started_millis: *started_millis,
+                transform_millis: 0,
             }),
+            CanvasOp::ShapeTransform {
+                shape_id,
+                author,
+                epoch,
+                start,
+                end,
+                transform_millis,
+                ..
+            } => self.apply_shape_transform(
+                *shape_id,
+                author,
+                *epoch,
+                *start,
+                *end,
+                *transform_millis,
+            ),
             CanvasOp::Erase {
                 stroke_id, author, ..
             } => {
@@ -1145,6 +1372,7 @@ impl CanvasBoard {
                 self.texts.remove(stroke_id);
                 self.shapes.remove(stroke_id);
                 self.pending_transforms.remove(stroke_id);
+                self.pending_shape_transforms.remove(stroke_id);
                 if self.tombstones.insert(*stroke_id) {
                     CanvasOutcome::Erased
                 } else {
@@ -1161,6 +1389,7 @@ impl CanvasBoard {
                 self.shapes.clear();
                 self.tombstones.clear();
                 self.pending_transforms.clear();
+                self.pending_shape_transforms.clear();
                 CanvasOutcome::Cleared
             }
             CanvasOp::SyncRequest { .. } => CanvasOutcome::SyncRequested,
@@ -1190,7 +1419,7 @@ impl CanvasBoard {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn apply_segment(
         &mut self,
         stroke_id: Uuid,
@@ -1225,6 +1454,7 @@ impl CanvasBoard {
             self.shapes.clear();
             self.tombstones.clear();
             self.pending_transforms.clear();
+            self.pending_shape_transforms.clear();
         }
         if self.tombstones.contains(&stroke_id) {
             return CanvasOutcome::Duplicate;
@@ -1251,7 +1481,7 @@ impl CanvasBoard {
         CanvasOutcome::SegmentApplied
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn apply_text_piece(
         &mut self,
         text_id: Uuid,
@@ -1283,6 +1513,7 @@ impl CanvasBoard {
             self.shapes.clear();
             self.tombstones.clear();
             self.pending_transforms.clear();
+            self.pending_shape_transforms.clear();
         }
         if self.tombstones.contains(&text_id) {
             return CanvasOutcome::Duplicate;
@@ -1343,6 +1574,7 @@ impl CanvasBoard {
             self.shapes.clear();
             self.tombstones.clear();
             self.pending_transforms.clear();
+            self.pending_shape_transforms.clear();
         }
         if self.tombstones.contains(&text_id) {
             return CanvasOutcome::Duplicate;
@@ -1406,6 +1638,7 @@ impl CanvasBoard {
             self.shapes.clear();
             self.tombstones.clear();
             self.pending_transforms.clear();
+            self.pending_shape_transforms.clear();
         }
         for id in tombstones {
             self.tombstones.insert(*id);
@@ -1413,6 +1646,7 @@ impl CanvasBoard {
             self.texts.remove(id);
             self.shapes.remove(id);
             self.pending_transforms.remove(id);
+            self.pending_shape_transforms.remove(id);
         }
         for incoming in strokes {
             if incoming.epoch != self.epoch || self.tombstones.contains(&incoming.id) {
@@ -1511,11 +1745,52 @@ impl CanvasBoard {
             {
                 continue;
             }
-            // First copy wins; a same-id shape by someone
-            // else never overwrites the author's shape.
-            self.shapes
-                .entry(incoming.id)
-                .or_insert_with(|| incoming.clone());
+            match self.shapes.get_mut(&incoming.id) {
+                Some(existing) => {
+                    // Identity (kind/colour/width/filled)
+                    // first-copy-wins; geometry is
+                    // last-writer-wins so a snapshot carries
+                    // a move the requester missed and never
+                    // rewinds a newer one. A same-id shape
+                    // by someone else changes nothing.
+                    if existing.author == incoming.author {
+                        let incoming_key =
+                            (incoming.transform_millis, incoming.start, incoming.end);
+                        let existing_key =
+                            (existing.transform_millis, existing.start, existing.end);
+                        if incoming_key > existing_key
+                            && canvas_shape_geometry_ok(
+                                existing.kind,
+                                existing.width,
+                                incoming.start,
+                                incoming.end,
+                            )
+                        {
+                            existing.start = incoming.start;
+                            existing.end = incoming.end;
+                            existing.transform_millis = incoming.transform_millis;
+                        }
+                    }
+                }
+                None => {
+                    let mut shape = incoming.clone();
+                    if let Some(pending) = self.pending_shape_transforms.remove(&incoming.id)
+                        && pending.author == shape.author
+                        && pending.key() > (shape.transform_millis, shape.start, shape.end)
+                        && canvas_shape_geometry_ok(
+                            shape.kind,
+                            shape.width,
+                            pending.start,
+                            pending.end,
+                        )
+                    {
+                        shape.start = pending.start;
+                        shape.end = pending.end;
+                        shape.transform_millis = pending.transform_millis;
+                    }
+                    self.shapes.insert(incoming.id, shape);
+                }
+            }
         }
         CanvasOutcome::SnapshotMerged
     }
@@ -1536,6 +1811,7 @@ impl CanvasBoard {
             self.shapes.clear();
             self.tombstones.clear();
             self.pending_transforms.clear();
+            self.pending_shape_transforms.clear();
         }
         if self.tombstones.contains(&shape.id)
             || self.strokes.contains_key(&shape.id)
@@ -1545,10 +1821,100 @@ impl CanvasBoard {
         }
         match self.shapes.get(&shape.id) {
             Some(existing) if existing.author != shape.author => CanvasOutcome::NotAuthor,
+            // Duplicate placement never rewinds geometry a
+            // transform already moved.
             Some(_) => CanvasOutcome::Duplicate,
             None => {
+                let mut shape = shape;
+                if let Some(pending) = self.pending_shape_transforms.remove(&shape.id)
+                    && pending.author == shape.author
+                    && canvas_shape_geometry_ok(shape.kind, shape.width, pending.start, pending.end)
+                {
+                    shape.start = pending.start;
+                    shape.end = pending.end;
+                    shape.transform_millis = pending.transform_millis;
+                }
                 self.shapes.insert(shape.id, shape);
                 CanvasOutcome::ShapeApplied
+            }
+        }
+    }
+
+    fn apply_shape_transform(
+        &mut self,
+        shape_id: Uuid,
+        author: &str,
+        epoch: u64,
+        start: CanvasPoint,
+        end: CanvasPoint,
+        transform_millis: u64,
+    ) -> CanvasOutcome {
+        // Corners on the board and not a single point; the
+        // stricter closed-shape rule is checked against
+        // the shape's kind when it is known (here, or when
+        // a pending transform lands).
+        if [start, end].iter().any(|[x, y]| {
+            !(0..=CANVAS_COORD_MAX).contains(x) || !(0..=CANVAS_COORD_MAX).contains(y)
+        }) || start == end
+        {
+            return CanvasOutcome::Invalid;
+        }
+        if epoch < self.epoch {
+            return CanvasOutcome::StaleEpoch;
+        }
+        if epoch > self.epoch {
+            self.epoch = epoch;
+            self.strokes.clear();
+            self.texts.clear();
+            self.shapes.clear();
+            self.tombstones.clear();
+            self.pending_transforms.clear();
+            self.pending_shape_transforms.clear();
+        }
+        if self.tombstones.contains(&shape_id) {
+            return CanvasOutcome::Duplicate;
+        }
+        let incoming = CanvasShapeTransform {
+            author: author.to_string(),
+            start,
+            end,
+            transform_millis,
+        };
+        match self.shapes.get_mut(&shape_id) {
+            Some(shape) => {
+                if shape.author != author {
+                    return CanvasOutcome::NotAuthor;
+                }
+                if !canvas_shape_geometry_ok(shape.kind, shape.width, start, end) {
+                    return CanvasOutcome::Invalid;
+                }
+                let current = CanvasShapeTransform {
+                    author: shape.author.clone(),
+                    start: shape.start,
+                    end: shape.end,
+                    transform_millis: shape.transform_millis,
+                };
+                if incoming.key() <= current.key() {
+                    return CanvasOutcome::Duplicate;
+                }
+                shape.start = start;
+                shape.end = end;
+                shape.transform_millis = transform_millis;
+                CanvasOutcome::ShapeTransformed
+            }
+            None => {
+                // Shape still in flight: hold the newest
+                // transform; author and closed-shape
+                // geometry are re-checked when it lands, so
+                // a foreign/degenerate pending transform
+                // never applies.
+                match self.pending_shape_transforms.get(&shape_id) {
+                    Some(existing) if existing.key() >= incoming.key() => CanvasOutcome::Duplicate,
+                    _ => {
+                        self.pending_shape_transforms.insert(shape_id, incoming);
+                        CanvasOutcome::ShapeTransformed
+                    }
+                }
             }
         }
     }
@@ -1590,7 +1956,7 @@ impl CanvasBook {
 /// Split a finished stroke's points into segment ops.
 /// Unlimited length: more points, more segments.
 #[must_use]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn segment_ops(
     conversation_id: Uuid,
     stroke_id: Uuid,
@@ -1623,7 +1989,7 @@ pub fn segment_ops(
 /// character boundaries, so Bengali conjuncts and emoji
 /// are never torn mid-codepoint.
 #[must_use]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn text_ops(
     conversation_id: Uuid,
     text_id: Uuid,
@@ -1679,7 +2045,7 @@ pub fn text_transform_op(
 
 /// Build one shape-placement op (whole shape, one frame).
 #[must_use]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn shape_op(
     conversation_id: Uuid,
     shape_id: Uuid,
@@ -1705,6 +2071,29 @@ pub fn shape_op(
         start,
         end,
         started_millis,
+    }
+}
+
+/// Build one move/resize op for a shape (full new
+/// corners; author-only, last-writer-wins).
+#[must_use]
+pub fn shape_transform_op(
+    conversation_id: Uuid,
+    shape_id: Uuid,
+    author: &str,
+    epoch: u64,
+    start: CanvasPoint,
+    end: CanvasPoint,
+    transform_millis: u64,
+) -> CanvasOp {
+    CanvasOp::ShapeTransform {
+        conversation_id,
+        shape_id,
+        author: author.to_string(),
+        epoch,
+        start,
+        end,
+        transform_millis,
     }
 }
 
@@ -2419,7 +2808,7 @@ mod tests {
         // frames) and converge in any order.
         let mut alice = CanvasBoard::default();
         for index in 0..600u64 {
-            #[allow(clippy::cast_possible_truncation)]
+            #[expect(clippy::cast_possible_truncation)]
             let x = (index % 90) as i32 * 100;
             let op = shape_op(
                 Uuid::nil(),
@@ -2469,6 +2858,171 @@ mod tests {
         assert_eq!(
             CanvasOp::from_custom_frame(&frame).expect("parse"),
             Some(op)
+        );
+    }
+
+    #[test]
+    fn shape_move_resize_lww_pending_and_author_only() {
+        let id = Uuid::new_v4();
+        let place = shape_op(
+            Uuid::nil(),
+            id,
+            "alice",
+            0,
+            CanvasShapeKind::Rectangle,
+            0x2C_6BED,
+            60,
+            false,
+            [1000, 1000],
+            [3000, 2000],
+            1000,
+        );
+        // Transform before the shape: held, then applied.
+        let mut board = CanvasBoard::default();
+        let mv = shape_transform_op(
+            Uuid::nil(),
+            id,
+            "alice",
+            0,
+            [4000, 4000],
+            [6000, 5000],
+            5000,
+        );
+        assert_eq!(board.apply("alice", &mv), CanvasOutcome::ShapeTransformed);
+        assert_eq!(board.apply("alice", &mv), CanvasOutcome::Duplicate);
+        assert_eq!(board.apply("alice", &place), CanvasOutcome::ShapeApplied);
+        let shape = board.ordered_shapes()[0];
+        assert_eq!((shape.start, shape.end), ([4000, 4000], [6000, 5000]));
+        // Duplicate placement does not rewind the move.
+        assert_eq!(board.apply("alice", &place), CanvasOutcome::Duplicate);
+        assert_eq!(board.ordered_shapes()[0].start, [4000, 4000]);
+        // Older transform cannot rewind; newer resize wins.
+        let old = shape_transform_op(Uuid::nil(), id, "alice", 0, [0, 0], [1000, 1000], 4000);
+        assert_eq!(board.apply("alice", &old), CanvasOutcome::Duplicate);
+        let resize = shape_transform_op(
+            Uuid::nil(),
+            id,
+            "alice",
+            0,
+            [3500, 3500],
+            [6500, 5500],
+            6000,
+        );
+        assert_eq!(
+            board.apply("alice", &resize),
+            CanvasOutcome::ShapeTransformed
+        );
+        assert_eq!(board.ordered_shapes()[0].end, [6500, 5500]);
+        // Foreign move refused; degenerate/off-board refused.
+        let foreign = shape_transform_op(Uuid::nil(), id, "bob", 0, [0, 0], [1000, 1000], 7000);
+        assert_eq!(board.apply("bob", &foreign), CanvasOutcome::NotAuthor);
+        let flat = shape_transform_op(Uuid::nil(), id, "alice", 0, [0, 5000], [9000, 5000], 7000);
+        assert_eq!(board.apply("alice", &flat), CanvasOutcome::Invalid);
+        let off = shape_transform_op(Uuid::nil(), id, "alice", 0, [0, 0], [10_001, 1000], 7000);
+        assert_eq!(board.apply("alice", &off), CanvasOutcome::Invalid);
+        // Concurrent same-millis transforms converge either order.
+        let a = shape_transform_op(
+            Uuid::nil(),
+            id,
+            "alice",
+            0,
+            [1000, 1000],
+            [2000, 2000],
+            8000,
+        );
+        let b = shape_transform_op(
+            Uuid::nil(),
+            id,
+            "alice",
+            0,
+            [2000, 1000],
+            [3000, 2000],
+            8000,
+        );
+        let mut one = board.clone();
+        let mut two = board.clone();
+        one.apply("alice", &a);
+        one.apply("alice", &b);
+        two.apply("alice", &b);
+        two.apply("alice", &a);
+        assert_eq!(one.ordered_shapes()[0].start, two.ordered_shapes()[0].start);
+        // Snapshot carries geometry and never rewinds newer.
+        let mut fresh = CanvasBoard::default();
+        for op in one.snapshot_ops(Uuid::nil(), "alice") {
+            fresh.apply("alice", &op);
+        }
+        assert_eq!(fresh.ordered_shapes()[0].start, [2000, 1000]);
+        for op in board.snapshot_ops(Uuid::nil(), "alice") {
+            one.apply("alice", &op);
+        }
+        assert_eq!(one.ordered_shapes()[0].start, [2000, 1000]);
+        // Erased shape: late transform is a duplicate, and
+        // a foreign pending transform never lands.
+        board.apply(
+            "alice",
+            &CanvasOp::Erase {
+                conversation_id: Uuid::nil(),
+                stroke_id: id,
+                author: "alice".to_string(),
+            },
+        );
+        assert_eq!(board.apply("alice", &resize), CanvasOutcome::Duplicate);
+        let mut board = CanvasBoard::default();
+        let foreign_pending =
+            shape_transform_op(Uuid::nil(), id, "bob", 0, [0, 0], [9000, 9000], 9000);
+        board.apply("bob", &foreign_pending);
+        board.apply("alice", &place);
+        assert_eq!(board.ordered_shapes()[0].start, [1000, 1000]);
+        // Wire round-trip.
+        let frame = mv.to_custom_frame().expect("serialise");
+        assert_eq!(
+            CanvasOp::from_custom_frame(&frame).expect("parse"),
+            Some(mv)
+        );
+    }
+
+    #[test]
+    fn shape_geometry_helpers_hit_move_resize() {
+        // Filled rectangle contains its interior; unfilled
+        // is outline-only so taps pass through the middle.
+        let rect = (CanvasShapeKind::Rectangle, [1000, 1000], [5000, 5000]);
+        assert_eq!(
+            shape_hit_distance_sq(rect.0, true, rect.1, rect.2, [3000, 3000]),
+            0
+        );
+        assert!(shape_hit_distance_sq(rect.0, false, rect.1, rect.2, [3000, 3000]) > 0);
+        assert_eq!(
+            shape_hit_distance_sq(rect.0, false, rect.1, rect.2, [1000, 3000]),
+            0
+        );
+        // Ellipse corner of the box is outside the shape.
+        assert!(
+            shape_hit_distance_sq(
+                CanvasShapeKind::Ellipse,
+                true,
+                [1000, 1000],
+                [5000, 5000],
+                [1100, 1100]
+            ) > 0
+        );
+        // Move clamps at the board edge, size/direction kept.
+        assert_eq!(
+            moved_shape_geometry([8000, 9000], [6000, 7000], 5000, -9000),
+            ([10_000, 2000], [8000, 0])
+        );
+        // Resize scales about the centre; board-filling and
+        // shrink-to-nothing steps are no-ops.
+        assert_eq!(
+            resized_shape_geometry(CanvasShapeKind::Rectangle, [4000, 4000], [6000, 6000], 5, 4),
+            ([3750, 3750], [6250, 6250])
+        );
+        assert_eq!(
+            resized_shape_geometry(CanvasShapeKind::Rectangle, [0, 0], [10_000, 10_000], 5, 4),
+            ([0, 0], [10_000, 10_000])
+        );
+        assert_eq!(
+            resized_shape_geometry(CanvasShapeKind::Line, [5000, 5000], [5001, 5000], 1, 100),
+            ([5000, 5000], [5001, 5000])
         );
     }
 }

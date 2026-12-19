@@ -96,6 +96,12 @@ const MAX_FUTURE_SKEW_MILLIS: u64 = 5 * 60 * 1_000;
 pub const SOS_MAX_NEW_PER_ORIGIN_PER_HOUR: usize = 60;
 /// Longest note carried in an alert. Frame sanity only.
 pub const SOS_MAX_NOTE_CHARS: usize = usize::MAX;
+/// Largest accuracy radius an SOS location may claim, in
+/// metres — the same ceiling as live-location shares
+/// (`MAX_LOCATION_ACCURACY_METERS`). A crafted alert claiming
+/// ±0 m (a perfect position) or an absurd radius is rejected
+/// on receipt, not just never produced by an honest sender.
+pub const SOS_MAX_ACCURACY_METERS: u32 = 100_000;
 
 const ALERT_DOMAIN: &[u8] = b"aether sos alert v1";
 const CANCEL_DOMAIN: &[u8] = b"aether sos cancel v1";
@@ -220,6 +226,15 @@ impl SosLocation {
                 "sos accuracy must be positive".into(),
             ));
         }
+        if accuracy_meters > SOS_MAX_ACCURACY_METERS as f64 {
+            // Same ceiling as live-location shares: beyond
+            // this the reading is useless (and likely a bad
+            // fix), so it is refused instead of broadcast as
+            // a position.
+            return Err(MessagingError::Invalid(
+                "sos accuracy beyond usable maximum".into(),
+            ));
+        }
         Ok(Self {
             lat_e7: (lat * 10_000_000.0).round() as i32,
             lon_e7: (lon * 10_000_000.0).round() as i32,
@@ -246,6 +261,14 @@ impl SosLocation {
             || !(-1_800_000_000..=1_800_000_000).contains(&self.lon_e7)
         {
             return Err(MessagingError::Invalid("sos location out of range".into()));
+        }
+        if self.accuracy_meters == 0 || self.accuracy_meters > SOS_MAX_ACCURACY_METERS {
+            // Receiver-side mirror of `from_fix`: a signed but
+            // crafted alert must not claim a perfect position
+            // (±0 m) or a meaningless radius.
+            return Err(MessagingError::Invalid(
+                "sos accuracy implausible".into(),
+            ));
         }
         Ok(())
     }
@@ -288,7 +311,7 @@ pub struct SosAlert {
 impl SosAlert {
     /// Create and sign a fresh alert.
     #[must_use]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn new_signed(
         identity: &Identity,
         origin_peer_id: String,
@@ -608,7 +631,7 @@ pub struct SosAck {
 impl SosAck {
     /// Create and sign an ack.
     #[must_use]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn new_signed(
         identity: &Identity,
         alert_id: Uuid,
@@ -1059,6 +1082,39 @@ mod tests {
         let mut long = signed.clone();
         long.expires_millis = long.issued_millis + SOS_MAX_TTL_MILLIS + 1;
         assert!(long.validate(now).is_err());
+    }
+
+    #[test]
+    fn sos_location_accuracy_is_bounded_both_ways() {
+        // Honest sender: accuracy ceils, never understates.
+        let loc = SosLocation::from_fix(23.8103, 90.4125, 12.2).unwrap();
+        assert_eq!(loc.accuracy_meters, 13);
+        // Zero / negative / non-finite / absurd accuracy and
+        // out-of-range coordinates are refused, never clamped.
+        assert!(SosLocation::from_fix(23.8, 90.4, 0.0).is_err());
+        assert!(SosLocation::from_fix(23.8, 90.4, -5.0).is_err());
+        assert!(SosLocation::from_fix(23.8, 90.4, f64::NAN).is_err());
+        assert!(SosLocation::from_fix(23.8, 90.4, 200_000.0).is_err());
+        assert!(SosLocation::from_fix(91.0, 90.4, 10.0).is_err());
+        assert!(SosLocation::from_fix(23.8, 181.0, 10.0).is_err());
+
+        // Receiver: a crafted signed alert claiming ±0 m or
+        // an absurd radius fails validation even though the
+        // signature itself is genuine.
+        let identity = Identity::generate();
+        let now = 1_800_000_000_000;
+        for bad_accuracy in [0, SOS_MAX_ACCURACY_METERS + 1, u32::MAX] {
+            let mut crafted = alert(&identity, now);
+            crafted.location = Some(SosLocation {
+                lat_e7: 238_103_000,
+                lon_e7: 904_125_000,
+                accuracy_meters: bad_accuracy,
+            });
+            crafted.signature_hex =
+                to_hex(&identity.sign(&crafted.signing_bytes()).to_bytes());
+            crafted.verify(None).unwrap();
+            assert!(crafted.validate(now).is_err(), "accuracy {bad_accuracy}");
+        }
     }
 
     #[test]

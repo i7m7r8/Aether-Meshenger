@@ -125,7 +125,7 @@ pub enum HopScope {
 
 impl HopScope {
     // `&self` is required by serde's `skip_serializing_if`.
-    #[allow(clippy::trivially_copy_pass_by_ref)]
+    #[expect(clippy::trivially_copy_pass_by_ref)]
     fn is_message(&self) -> bool {
         matches!(self, Self::Message)
     }

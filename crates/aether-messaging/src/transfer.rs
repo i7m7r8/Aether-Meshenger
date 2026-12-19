@@ -81,7 +81,7 @@ impl TransferProgress {
     /// The `u64` → `f64` casts lose sub-byte precision only past
     /// 2^53 bytes — far above any real file — and this is a
     /// progress display, so the casts are allowed deliberately.
-    #[allow(clippy::cast_precision_loss)]
+    #[expect(clippy::cast_precision_loss)]
     #[must_use]
     pub fn fraction(&self) -> f64 {
         if self.total_bytes == 0 {
@@ -94,7 +94,7 @@ impl TransferProgress {
     /// Whole percent completed, 0–100. The value is clamped to
     /// 0..=100 before the cast, so it cannot truncate or go
     /// negative.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     #[must_use]
     pub fn percent(&self) -> u8 {
         (self.fraction() * 100.0).round().clamp(0.0, 100.0) as u8
@@ -1052,7 +1052,7 @@ mod tests {
     #[test]
     // End-to-end test: long by nature (send → delivered → read →
     // search → pagination in one store).
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     fn receipts_search_and_pagination_end_to_end() {
         use crate::types::Message;
         use aether_store::{Store, records::MessageRecord};

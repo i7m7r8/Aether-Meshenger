@@ -373,7 +373,7 @@ pub struct MediaRecord {
 }
 
 /// App settings.
-#[allow(clippy::struct_excessive_bools)]
+#[expect(clippy::struct_excessive_bools)]
 // The booleans are independent user settings, not a state machine;
 // an enum per toggle would be noise.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
