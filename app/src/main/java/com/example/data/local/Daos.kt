@@ -38,6 +38,32 @@ interface PeerDao {
 
     @Query("DELETE FROM peers WHERE nodeId = :nodeId")
     suspend fun deletePeer(nodeId: String)
+
+    @Query("UPDATE peers SET blocked = :blocked WHERE nodeId = :nodeId")
+    suspend fun setBlocked(nodeId: String, blocked: Boolean)
+
+    /** Targeted profile update (never REPLACE: a stale copy must not
+     *  clobber endpoint/blocked/verified fields). LWW by updatedAt. */
+    @Query(
+        "UPDATE peers SET displayName = :name, bio = :bio, " +
+            "username = :username, profilePhotoUri = :photoUri, " +
+            "profileUpdatedAt = :updatedAt WHERE nodeId = :nodeId " +
+            "AND profileUpdatedAt <= :updatedAt"
+    )
+    suspend fun updateProfile(
+        nodeId: String, name: String, bio: String, username: String,
+        photoUri: String, updatedAt: Long
+    ): Int
+
+    @Query("SELECT * FROM peers WHERE username = :username LIMIT 1")
+    suspend fun getPeerByUsername(username: String): PeerEntity?
+
+    @Query(
+        "SELECT * FROM peers WHERE username LIKE '%' || :query || '%' OR " +
+            "displayName LIKE '%' || :query || '%' OR nodeId LIKE :query || '%' " +
+            "ORDER BY isOnline DESC LIMIT 50"
+    )
+    suspend fun searchPeers(query: String): List<PeerEntity>
 }
 
 @Dao
@@ -65,6 +91,27 @@ interface ChatDao {
 
     @Query("DELETE FROM chats WHERE chatId = :chatId")
     suspend fun deleteChat(chatId: String)
+
+    @Query("UPDATE chats SET archived = :archived WHERE chatId = :chatId")
+    suspend fun setArchived(chatId: String, archived: Boolean)
+
+    @Query("UPDATE chats SET isPinned = :pinned WHERE chatId = :chatId")
+    suspend fun setPinned(chatId: String, pinned: Boolean)
+
+    @Query("UPDATE chats SET isMuted = :muted, mutedUntilMs = :untilMs WHERE chatId = :chatId")
+    suspend fun setMuted(chatId: String, muted: Boolean, untilMs: Long)
+
+    @Query("UPDATE chats SET draft = :draft WHERE chatId = :chatId")
+    suspend fun setDraft(chatId: String, draft: String)
+
+    @Query("UPDATE chats SET customFolder = :folder WHERE chatId = :chatId")
+    suspend fun setCustomFolder(chatId: String, folder: String)
+
+    @Query("UPDATE chats SET notificationsEnabled = :enabled WHERE chatId = :chatId")
+    suspend fun setNotificationsEnabled(chatId: String, enabled: Boolean)
+
+    @Query("UPDATE chats SET selfDestructSeconds = :seconds WHERE chatId = :chatId")
+    suspend fun setSelfDestruct(chatId: String, seconds: Int)
 }
 
 @Dao
@@ -114,6 +161,40 @@ interface MessageDao {
     suspend fun updateReplyPreviews(messageId: String, preview: String?)
     @Query("SELECT * FROM messages WHERE chatId = :chatId AND hiddenForMe = 0 ORDER BY blockIndex DESC LIMIT 1")
     suspend fun getLatestVisibleMessage(chatId: String): MessageEntity?
+
+    @Query(
+        "SELECT * FROM messages WHERE hiddenForMe = 0 AND deletedAt = 0 AND " +
+            "content LIKE '%' || :query || '%' ORDER BY timestamp DESC LIMIT 100"
+    )
+    suspend fun searchMessages(query: String): List<MessageEntity>
+
+    @Query("DELETE FROM messages WHERE chatId = :chatId")
+    suspend fun deleteMessagesForChat(chatId: String)
+
+    @Query(
+        "SELECT * FROM messages WHERE scheduledAtMs > 0 AND scheduledAtMs <= :now " +
+            "AND deliveryStatus = 'SCHEDULED' ORDER BY scheduledAtMs ASC LIMIT 50"
+    )
+    suspend fun getDueScheduled(now: Long): List<MessageEntity>
+
+    @Query("UPDATE messages SET scheduledAtMs = 0 WHERE messageId = :messageId")
+    suspend fun clearScheduled(messageId: String)
+
+    @Query("DELETE FROM messages WHERE expiresAt IS NOT NULL AND expiresAt <= :now")
+    suspend fun deleteExpired(now: Long): Int
+
+    @Query("UPDATE messages SET content = :content WHERE messageId = :messageId")
+    suspend fun updateContent(messageId: String, content: String)
+
+    /** Atomic claim: only one dispatcher wins a SCHEDULED row. */
+    @Query(
+        "UPDATE messages SET deliveryStatus = :status, scheduledAtMs = 0, " +
+            "timestamp = :timestamp WHERE messageId = :messageId " +
+            "AND deliveryStatus = 'SCHEDULED'"
+    )
+    suspend fun markScheduledDispatching(
+        messageId: String, status: String, timestamp: Long
+    ): Int
 }
 
 @Dao
@@ -124,8 +205,20 @@ interface PendingMessageOpDao {
     suspend fun getForMessage(messageId: String): List<PendingMessageOpEntity>
     @Query("DELETE FROM pending_message_ops WHERE messageId = :messageId")
     suspend fun deleteForMessage(messageId: String)
+
+    @Query("DELETE FROM pending_message_ops WHERE opId = :opId")
+    suspend fun deleteOp(opId: String)
     @Query("DELETE FROM pending_message_ops WHERE createdAt < :cutoff")
     suspend fun deleteOlderThan(cutoff: Long)
+
+    @Query("SELECT COUNT(*) FROM pending_message_ops")
+    suspend fun countAll(): Int
+
+    @Query(
+        "DELETE FROM pending_message_ops WHERE opId IN " +
+            "(SELECT opId FROM pending_message_ops ORDER BY createdAt ASC LIMIT :count)"
+    )
+    suspend fun deleteOldest(count: Int)
     @Query("DELETE FROM pending_message_ops")
     suspend fun deleteAll()
 }
@@ -256,4 +349,13 @@ interface GroupMemberDao {
 
     @Query("DELETE FROM group_members WHERE chatId = :chatId AND peerNodeId = :peerNodeId")
     suspend fun remove(chatId: String, peerNodeId: String)
+
+    @Query("UPDATE group_members SET role = :role WHERE chatId = :chatId AND peerNodeId = :peerNodeId")
+    suspend fun setRole(chatId: String, peerNodeId: String, role: String)
+
+    @Query("SELECT * FROM group_members WHERE chatId = :chatId AND peerNodeId = :peerNodeId LIMIT 1")
+    suspend fun getMember(chatId: String, peerNodeId: String): GroupMemberEntity?
+
+    @Query("DELETE FROM group_members WHERE chatId = :chatId")
+    suspend fun deleteForChat(chatId: String)
 }

@@ -47,6 +47,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
@@ -99,6 +100,19 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
      *  CallScreen renderers to uncompose (see disposeCallEngine). */
     @Volatile private var pendingDisposeEngine: WebRtcCallEngine? = null
     private val _callEglContext = MutableStateFlow<org.webrtc.EglBase.Context?>(null)
+    /** All UI launches go through here: failures surface as snackbar
+     *  + diagnostic instead of crashing the process. */
+    private fun launchUi(block: suspend () -> Unit) {
+        viewModelScope.launch(
+            CoroutineExceptionHandler { _, e ->
+                if (e !is CancellationException) {
+                    _snackbarEvents.tryEmit("Error: ${e.message}")
+                    repo.p2pEngine.recordSendDiagnostic("ui launch failed: ${e.message}")
+                }
+            }
+        ) { block() }
+    }
+
     val callEglContext: StateFlow<org.webrtc.EglBase.Context?> = _callEglContext.asStateFlow()
     private val _localVideoTrack = MutableStateFlow<org.webrtc.VideoTrack?>(null)
     val localVideoTrack: StateFlow<org.webrtc.VideoTrack?> = _localVideoTrack.asStateFlow()
@@ -113,6 +127,22 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     @Volatile private var callIsOutgoing: Boolean = false
     @Volatile private var callRestartAttempts: Int = 0
     @Volatile private var restartInFlight: Boolean = false
+    /** Pre-accept ICE buffered per callId (callee P0 fix). */
+    private val preAcceptIce = java.util.concurrent.ConcurrentHashMap<String, MutableList<String>>()
+    private val iceBatchBuffer = mutableListOf<String>()
+    private var iceBatchJob: kotlinx.coroutines.Job? = null
+    private var disconnectedTimerJob: kotlinx.coroutines.Job? = null
+    private val _pendingDeepLink = MutableStateFlow<ParsedPeerQr?>(null)
+    /** Deep-link contact awaiting user confirmation (C5). */
+    val pendingDeepLink: StateFlow<ParsedPeerQr?> = _pendingDeepLink.asStateFlow()
+
+    fun confirmDeepLink(onOpenChat: (String) -> Unit) {
+        val parsed = _pendingDeepLink.value ?: return
+        _pendingDeepLink.value = null
+        onQrPeerScanned(parsed, onOpenChat)
+    }
+
+    fun dismissDeepLink() { _pendingDeepLink.value = null }
     /** Bumped on every call start/end; listener callbacks tagged with an
      *  older generation (stale engine) are dropped. */
     @Volatile private var callGeneration: Int = 0
@@ -181,7 +211,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
         // EGL/ADM/factory throw — must become a diagnosable call error,
         // never an app crash. Catch Throwable: Errors are not Exceptions.
         val engine = try {
-            WebRtcCallEngine(app, wantVideo = wantVideo)
+            WebRtcCallEngine(app, wantVideo = wantVideo, target4k = settings.value.videoCall4kTarget)
         } catch (t: Throwable) {
             android.util.Log.e("AetherCall", "Call engine creation failed", t)
             _snackbarEvents.tryEmit(
@@ -219,24 +249,31 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     val identity: StateFlow<LocalIdentityEntity?> = repo.identityFlow
+        .catch { emit(null) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
     val peers: StateFlow<List<PeerEntity>> = repo.peersFlow
+        .catch { emit(emptyList()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val allChats: StateFlow<List<ChatEntity>> = repo.chatsFlow
+        .catch { emit(emptyList()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val swarmFiles: StateFlow<List<SwarmFileEntity>> = repo.swarmFilesFlow
+        .catch { emit(emptyList()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val contactRequests: StateFlow<List<ContactRequestEntity>> = repo.contactRequestsFlow
+        .catch { emit(emptyList()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val pendingIncomingRequests: StateFlow<List<ContactRequestEntity>> = repo.pendingIncomingRequestsFlow
+        .catch { emit(emptyList()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val settings: StateFlow<SecurityAndNetworkSettings> = settingsRepo.settingsFlow
+        .catch { emit(SecurityAndNetworkSettings()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), SecurityAndNetworkSettings())
 
     val downloads: StateFlow<List<MultiChunkDownloadItem>> = downloader.downloads
@@ -249,8 +286,11 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     val incomingCall: StateFlow<IncomingCallInvite?> = repo.incomingCall
     /** peerNodeId -> queued reason code for chat UI. */
     val queuedReasons: StateFlow<Map<String, String>> = repo.queuedReasons
+    val typingByChat = repo.typingByChat
+    val ledgerWarning: StateFlow<String?> = repo.ledgerWarning
     /** Persisted outbox (DB-derived banner/diagnostics). */
     val outboxEntries: StateFlow<List<OutboxEntity>> = repo.outboxFlow
+        .catch { emit(emptyList()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val keyChangeWarning: StateFlow<String?> = repo.keyChangeWarning
     val notificationWarning: StateFlow<String?> = repo.notificationWarning
@@ -259,7 +299,8 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     fun bundleSignature(): String = repo.bundleSignature()
     fun dhtDiagnosticsLine(): String =
         repo.p2pEngine.globalTransport.mainlineDht.status.value.diagnosticsLine() +
-            "\n" + repo.p2pEngine.telemetry.value.natDiagnosticsLine()
+            "\n" + repo.p2pEngine.telemetry.value.natDiagnosticsLine() +
+            "\n" + repo.p2pEngine.receiverDiagnosticsLine()
 
     /** Shared diagnostics builder (same as repository). */
     fun diagnosticsFor(peerNodeId: String?): OutboxDiagnostics? {
@@ -284,19 +325,41 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
+    private val _showArchived = MutableStateFlow(false)
+    val showArchived: StateFlow<Boolean> = _showArchived.asStateFlow()
+    private val _customFolderFilter = MutableStateFlow<String?>(null)
+    val customFolderFilter: StateFlow<String?> = _customFolderFilter.asStateFlow()
+
+    fun setShowArchived(show: Boolean) { _showArchived.value = show }
+    fun setCustomFolderFilter(folder: String?) {
+        _customFolderFilter.value = folder?.takeIf { it.isNotBlank() }
+    }
+
     val filteredChats: StateFlow<List<ChatEntity>> = combine(
-        allChats,
-        _selectedFolder,
-        _searchQuery
-    ) { chats, folder, query ->
+        allChats, _selectedFolder, _searchQuery, _showArchived, _customFolderFilter
+    ) { chats, folder, query, archived, custom ->
         chats.filter { chat ->
-            val matchesFolder = folder == ChatFolder.ALL || chat.folder == folder
+            val matchesArchived = if (archived) chat.archived else !chat.archived
+            val matchesFolder = custom?.let { chat.customFolder == it }
+                ?: (folder == ChatFolder.ALL || chat.folder == folder)
             val matchesQuery = query.isBlank() ||
                 chat.title.contains(query, ignoreCase = true) ||
                 chat.lastMessagePreview.contains(query, ignoreCase = true)
-            matchesFolder && matchesQuery
-        }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+            matchesArchived && matchesFolder && matchesQuery
+        }.sortedWith(
+            compareByDescending<ChatEntity> { it.isPinned }
+                .thenByDescending { it.lastMessageTime }
+        )
+    }.catch { emit(emptyList()) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val _messageSearchResults =
+        MutableStateFlow<List<MessageEntity>>(emptyList())
+    val messageSearchResults: StateFlow<List<MessageEntity>> =
+        _messageSearchResults.asStateFlow()
+    private val _peerSearchResults = MutableStateFlow<List<PeerEntity>>(emptyList())
+    val peerSearchResults: StateFlow<List<PeerEntity>> =
+        _peerSearchResults.asStateFlow()
 
     private val _activeChatId = MutableStateFlow<String?>(null)
     val activeChatId: StateFlow<String?> = _activeChatId.asStateFlow()
@@ -360,13 +423,27 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
                     if (isStale()) return@launchCall
                     val current = _callOverlay.value
                     if (!current.isActive) return@launchCall
-                    repo.sendCallPayload(
-                        current.peerNodeId,
-                        org.json.JSONObject()
-                            .put("kind", "call").put("action", "ICE")
-                            .put("callId", current.callId)
-                            .put("candidate", candidateJson)
-                    )
+                    // Batch ICE for 250ms into one ICE_BATCH frame.
+                    synchronized(iceBatchBuffer) { iceBatchBuffer.add(candidateJson) }
+                    if (iceBatchJob?.isActive == true) return@launchCall
+                    iceBatchJob = launchCall {
+                        delay(250L)
+                        val batch = synchronized(iceBatchBuffer) {
+                            val copy = iceBatchBuffer.toList()
+                            iceBatchBuffer.clear()
+                            copy
+                        }
+                        if (batch.isEmpty() || isStale()) return@launchCall
+                        val cur = _callOverlay.value
+                        if (!cur.isActive) return@launchCall
+                        repo.sendCallPayload(
+                            cur.peerNodeId,
+                            org.json.JSONObject()
+                                .put("kind", "call").put("action", "ICE_BATCH")
+                                .put("callId", cur.callId)
+                                .put("candidates", org.json.JSONArray(batch))
+                        )
+                    }
                 }
             }
 
@@ -375,7 +452,31 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
                     if (isStale()) return@launchCall
                     val current = _callOverlay.value
                     if (!current.isActive) return@launchCall
-                    if (state.equals("CONNECTED", true)) restartInFlight = false
+                    if (state.equals("CONNECTED", true)) {
+                        restartInFlight = false
+                        disconnectedTimerJob?.cancel()
+                        launchCall {
+                            delay(5_000L)
+                            if (_callOverlay.value.connectionState
+                                    .equals("CONNECTED", true)
+                            ) {
+                                callRestartAttempts = 0
+                            }
+                        }
+                    }
+                    if (state.equals("DISCONNECTED", true)) {
+                        disconnectedTimerJob?.cancel()
+                        disconnectedTimerJob = launchCall {
+                            delay(4_000L)
+                            val cur = _callOverlay.value
+                            if (cur.isActive &&
+                                cur.connectionState.equals("DISCONNECTED", true) &&
+                                callRestartAttempts < MAX_CALL_RESTARTS
+                            ) {
+                                restartCallIce(reason = "disconnected timer")
+                            }
+                        }
+                    }
                     _callOverlay.value = current.copy(
                         connectionState = state,
                         isConnected = state.equals("CONNECTED", true) || current.isConnected &&
@@ -384,7 +485,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
                     // Single FAILED driver (engine no longer also forwards
                     // ICE FAILED): restart or surface, exactly once.
                     if (state.equals("FAILED", true)) {
-                        if (callIsOutgoing && callRestartAttempts < MAX_CALL_RESTARTS) {
+                        if (callRestartAttempts < MAX_CALL_RESTARTS) {
                             restartCallIce(reason = "ICE failed")
                         } else {
                             _snackbarEvents.tryEmit(
@@ -416,7 +517,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     init {
         // Auto update check on launch (throttled to 6h inside the manager)
         // and periodically while the app stays alive.
-        viewModelScope.launch {
+        launchUi {
             delay(3_000)
             while (true) {
                 app.updateManager.maybeAutoCheck(
@@ -433,7 +534,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
                 repo.clearIncomingCallState()
             }
         }
-        viewModelScope.launch {
+        launchUi {
             repo.callSignalingWarning.collect { warning ->
                 val current = _callOverlay.value
                 if (current.isActive) {
@@ -442,7 +543,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
                 if (!warning.isNullOrBlank()) _snackbarEvents.tryEmit(warning)
             }
         }
-        viewModelScope.launch {
+        launchUi {
             repo.bootstrapError.collect { error ->
                 if (!error.isNullOrBlank()) _snackbarEvents.tryEmit(error)
             }
@@ -468,6 +569,17 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
                     is RemoteCallSignal.Ice -> {
                         if (current.isActive && current.peerNodeId == signal.peerNodeId) {
                             runCatching { callEngine?.addRemoteIceCandidate(signal.candidateJson) }
+                        } else {
+                            // Ringing / pre-accept: buffer per callId,
+                            // never drop (callee P0).
+                            val invite = incomingCall.value
+                            if (invite != null && invite.peerNodeId == signal.peerNodeId) {
+                                val key = invite.callId.ifBlank { signal.peerNodeId }
+                                synchronized(preAcceptIce) {
+                                    val list = preAcceptIce.getOrPut(key) { mutableListOf() }
+                                    if (list.size < 64) list.add(signal.candidateJson)
+                                }
+                            }
                         }
                     }
                     is RemoteCallSignal.Offer -> {
@@ -516,11 +628,12 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     init {
         viewModelScope.launch(callExceptionHandler) {
             repo.networkChanged.collect {
+                // No foreground network-change restart: ICE
+                // DISCONNECTED/FAILED timers drive recovery; an
+                // immediate restart corrupts a healthy call.
                 val current = _callOverlay.value
-                if (current.isActive && callIsOutgoing &&
-                    callRestartAttempts < MAX_CALL_RESTARTS
-                ) {
-                    restartCallIce(reason = "network changed")
+                if (current.isActive) {
+                    runCatching { repo.prepareCallRoute(current.peerNodeId) }
                 }
             }
         }
@@ -593,6 +706,15 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun updateSearchQuery(query: String) {
+        launchUi {
+            if (query.trim().length >= 2) {
+                _messageSearchResults.value = repo.searchMessages(query)
+                _peerSearchResults.value = repo.searchPeers(query)
+            } else {
+                _messageSearchResults.value = emptyList()
+                _peerSearchResults.value = emptyList()
+            }
+        }
         _searchQuery.value = query
     }
 
@@ -601,7 +723,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
         _chainVerification.value = null
         syncVisibilityToRepo()
         if (chatId != null) {
-            viewModelScope.launch { repo.clearChatUnread(chatId) }
+            launchUi { repo.clearChatUnread(chatId) }
         }
     }
 
@@ -626,7 +748,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     fun onNotificationPermissionGranted() {
         repo.startNodeBackgroundServiceIfPermitted()
         // Repost PENDING incoming notifications now permission exists.
-        viewModelScope.launch { repo.repostPendingContactNotifications() }
+        launchUi { repo.repostPendingContactNotifications() }
     }
 
     fun openQrScanner(open: Boolean) {
@@ -643,7 +765,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
 
     fun onQrPeerScanned(parsed: ParsedPeerQr, onOpenChat: (String) -> Unit) {
         _showQrScanner.value = false
-        viewModelScope.launch {
+        launchUi {
             val paranoid = settings.value.torParanoidMode
             val chatId = repo.addPeerFromQr(parsed, paranoid)
             if (chatId.isBlank()) {
@@ -664,7 +786,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
         port: Int,
         peerNodeId: String
     ) {
-        viewModelScope.launch {
+        launchUi {
             val (ok, msg) = repo.sendContactRequest(alias, hostOrOnion, port, peerNodeId)
             _snackbarEvents.tryEmit(msg)
             if (ok) {
@@ -674,7 +796,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun acceptContactRequest(requestId: String, onOpenChat: (String) -> Unit = {}) {
-        viewModelScope.launch {
+        launchUi {
             val chatId = repo.acceptContactRequest(requestId)
             if (chatId != null) {
                 _snackbarEvents.tryEmit("Contact accepted")
@@ -684,14 +806,14 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun declineContactRequest(requestId: String) {
-        viewModelScope.launch {
+        launchUi {
             repo.declineContactRequest(requestId)
             _snackbarEvents.tryEmit("Contact request declined")
         }
     }
 
     fun deleteContactRequest(requestId: String) {
-        viewModelScope.launch {
+        launchUi {
             repo.deleteContactRequest(requestId)
         }
     }
@@ -699,23 +821,26 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     fun sendTextMessage(
         chatId: String,
         text: String,
-        replyTo: MessageEntity? = null
+        replyTo: MessageEntity? = null,
+        scheduledAtMs: Long = 0L
     ) {
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
-        viewModelScope.launch {
+        launchUi {
             repo.sendMessage(
                 chatId = chatId,
                 content = trimmed,
                 messageType = MessageType.TEXT,
                 replyToMessageId = replyTo?.messageId,
-                replyToPreview = replyTo?.content?.take(60)
+                replyToPreview = replyTo?.content?.take(60),
+                scheduledAtMs = scheduledAtMs
             )
+            repo.setChatDraft(chatId, "")
         }
     }
 
     fun sendVoiceNote(chatId: String, filePath: String, durationSec: Int) {
-        viewModelScope.launch {
+        launchUi {
             repo.sendMessage(
                 chatId = chatId,
                 content = "Encrypted Voice Note (${durationSec}s)",
@@ -728,7 +853,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun shareMediaOrFile(uri: Uri, chatId: String?, isImage: Boolean) {
-        viewModelScope.launch {
+        launchUi {
             val result = repo.shareUriToSwarmAndChat(uri, chatId, isImage)
             if (result != null) {
                 _snackbarEvents.tryEmit("Chunked ${result.totalPieces} SHA-256 pieces -> ${result.cid.take(14)}...")
@@ -739,31 +864,31 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun toggleReaction(message: MessageEntity, emoji: String) {
-        viewModelScope.launch { repo.toggleReaction(message, emoji) }
+        launchUi { repo.toggleReaction(message, emoji) }
     }
 
     fun togglePinMessage(message: MessageEntity) {
-        viewModelScope.launch { repo.togglePinMessage(message) }
+        launchUi { repo.togglePinMessage(message) }
     }
 
     fun editMessage(message: MessageEntity, newContent: String) {
-        viewModelScope.launch {
+        launchUi {
             repo.editMessage(message, newContent)?.let { _snackbarEvents.tryEmit(it) }
         }
     }
 
     fun deleteMessageForEveryone(message: MessageEntity) {
-        viewModelScope.launch {
+        launchUi {
             repo.deleteMessageForEveryone(message)?.let { _snackbarEvents.tryEmit(it) }
         }
     }
 
     fun deleteMessageForMe(message: MessageEntity) {
-        viewModelScope.launch { repo.deleteMessageForMe(message) }
+        launchUi { repo.deleteMessageForMe(message) }
     }
 
     fun setSelfDestruct(chatId: String, seconds: Int) {
-        viewModelScope.launch {
+        launchUi {
             repo.setChatSelfDestruct(chatId, seconds)
             val label = if (seconds == 0) "Off" else "${seconds}s"
             _snackbarEvents.tryEmit("Self-destruct timer: $label")
@@ -771,7 +896,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun verifyBlockchain(chatId: String) {
-        viewModelScope.launch {
+        launchUi {
             val result = repo.verifyChatBlockchain(chatId)
             _chainVerification.value = result
         }
@@ -784,14 +909,14 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
         memberNodeIds: List<String> = emptyList(),
         onCreated: (String) -> Unit
     ) {
-        viewModelScope.launch {
+        launchUi {
             val chatId = repo.createConversation(title, type, selfDestructSeconds, memberNodeIds)
             onCreated(chatId)
         }
     }
 
     fun addDirectPeer(name: String, ip: String, port: Int, nodeId: String, onCreated: (String) -> Unit) {
-        viewModelScope.launch {
+        launchUi {
             val chatId = repo.addDirectPeer(name, ip, port, nodeId)
             if (chatId.isBlank()) {
                 _snackbarEvents.tryEmit("Invalid peer node ID (must be 40 hex characters)")
@@ -808,19 +933,19 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun toggleSwarmPause(file: SwarmFileEntity) {
-        viewModelScope.launch { repo.toggleSwarmPause(file) }
+        launchUi { repo.toggleSwarmPause(file) }
     }
 
     fun toggleSwarmPin(file: SwarmFileEntity) {
-        viewModelScope.launch { repo.toggleSwarmPin(file) }
+        launchUi { repo.toggleSwarmPin(file) }
     }
 
     fun deleteSwarmFile(cid: String) {
-        viewModelScope.launch { repo.deleteSwarmFile(cid) }
+        launchUi { repo.deleteSwarmFile(cid) }
     }
 
     fun verifySwarmFile(file: SwarmFileEntity) {
-        viewModelScope.launch {
+        launchUi {
             val (ok, pieces) = repo.verifySwarmFile(file)
             _snackbarEvents.tryEmit(
                 if (ok) "SHA-256 Merkle verified ($pieces/${file.totalPieces} pieces match CID)"
@@ -830,16 +955,19 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun togglePeerVerified(peer: PeerEntity) {
-        viewModelScope.launch { repo.togglePeerVerified(peer) }
+        launchUi { repo.togglePeerVerified(peer) }
     }
 
     fun emitSnackbar(message: String) {
         _snackbarEvents.tryEmit(message)
     }
 
-    fun updateIdentityProfile(name: String, bio: String) {
-        viewModelScope.launch {
-            repo.updateIdentityProfile(name, bio)
+    fun updateIdentityProfile(
+        name: String, bio: String,
+        username: String? = null, profilePhotoUri: String? = null
+    ) {
+        launchUi {
+            repo.updateIdentityProfile(name, bio, username, profilePhotoUri)
             _snackbarEvents.tryEmit("Node profile saved locally")
         }
     }
@@ -847,7 +975,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     fun rotateQuantumKeys() {
         // Explicit user action = confirmed regeneration (guard in repo
         // refuses unconfirmed regeneration over a stored identity).
-        viewModelScope.launch {
+        launchUi {
             val done = repo.regenerateIdentity(confirmed = true)
             _snackbarEvents.tryEmit(
                 if (done) {
@@ -865,6 +993,14 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
         headers: Map<String, String> = emptyMap(),
         chunkCount: Int = 6
     ) {
+        if (settings.value.torParanoidMode) {
+            _snackbarEvents.tryEmit("Downloads are blocked in Tor paranoid mode")
+            return
+        }
+        if (!url.startsWith("https://")) {
+            _snackbarEvents.tryEmit("Only https downloads are allowed")
+            return
+        }
         downloader.enqueueDownload(
             url = url,
             suggestedName = title,
@@ -888,7 +1024,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
 
     // Embedded Optional Tor Controls
     fun setPreloadTorDaemon(enabled: Boolean) {
-        viewModelScope.launch {
+        launchUi {
             settingsRepo.setPreloadTorDaemon(enabled)
             if (enabled) {
                 repo.torManager.preloadAndStart(p2pTelemetry.value.listenPort)
@@ -906,7 +1042,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setTorParanoidMode(enabled: Boolean) {
-        viewModelScope.launch {
+        launchUi {
             settingsRepo.setTorParanoidMode(enabled)
             if (enabled) {
                 repo.torManager.preloadAndStart(p2pTelemetry.value.listenPort)
@@ -921,7 +1057,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setTorSocksBridge(enabled: Boolean) {
-        viewModelScope.launch {
+        launchUi {
             settingsRepo.setTorSocksBridge(enabled)
             if (enabled) {
                 repo.torManager.preloadAndStart(p2pTelemetry.value.listenPort)
@@ -930,39 +1066,144 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setTorCircuitHops(hops: Int) {
-        viewModelScope.launch { settingsRepo.setTorCircuitHops(hops) }
+        launchUi { settingsRepo.setTorCircuitHops(hops) }
     }
 
     fun setScreenshotProtection(enabled: Boolean) {
-        viewModelScope.launch { settingsRepo.setScreenshotProtection(enabled) }
+        launchUi { settingsRepo.setScreenshotProtection(enabled) }
     }
 
     fun setStripExif(enabled: Boolean) {
-        viewModelScope.launch { settingsRepo.setStripExifMetadata(enabled) }
+        launchUi { settingsRepo.setStripExifMetadata(enabled) }
     }
 
     fun setVpnKillSwitch(enabled: Boolean) {
-        viewModelScope.launch { settingsRepo.setVpnKillSwitch(enabled) }
+        launchUi { settingsRepo.setVpnKillSwitch(enabled) }
     }
 
     fun setVpnSplitTunnel(enabled: Boolean) {
-        viewModelScope.launch { settingsRepo.setVpnSplitTunnelLan(enabled) }
+        launchUi { settingsRepo.setVpnSplitTunnelLan(enabled) }
     }
 
     fun setVideo4kTarget(enabled: Boolean) {
-        viewModelScope.launch { settingsRepo.setVideoCall4kTarget(enabled) }
+        launchUi { settingsRepo.setVideoCall4kTarget(enabled) }
     }
 
     fun setAutoSeedSwarm(enabled: Boolean) {
-        viewModelScope.launch { settingsRepo.setAutoSeedSwarm(enabled) }
+        launchUi { settingsRepo.setAutoSeedSwarm(enabled) }
     }
 
     fun setSharePresence(enabled: Boolean) {
-        viewModelScope.launch { settingsRepo.setSharePresence(enabled) }
+        launchUi { settingsRepo.setSharePresence(enabled) }
     }
 
     fun setAutoUpdateCheck(enabled: Boolean) {
-        viewModelScope.launch { settingsRepo.setAutoUpdateCheck(enabled) }
+        launchUi { settingsRepo.setAutoUpdateCheck(enabled) }
+    }
+
+    // ---- v1.2.0 feature passthroughs ----
+    fun sendTyping(chatId: String, isTyping: Boolean) {
+        launchUi { repo.sendTyping(chatId, isTyping) }
+    }
+    fun setChatArchived(chatId: String, archived: Boolean) =
+        launchUi { repo.setChatArchived(chatId, archived) }
+    fun setChatPinned(chatId: String, pinned: Boolean) =
+        launchUi { repo.setChatPinned(chatId, pinned) }
+    fun setChatMuted(chatId: String, muted: Boolean, untilMs: Long = 0L) =
+        launchUi { repo.setChatMuted(chatId, muted, untilMs) }
+    fun setChatDraft(chatId: String, draft: String) =
+        launchUi { repo.setChatDraft(chatId, draft) }
+    fun setChatCustomFolder(chatId: String, folder: String) =
+        launchUi { repo.setChatCustomFolder(chatId, folder) }
+    fun setChatNotifications(chatId: String, enabled: Boolean) =
+        launchUi { repo.setChatNotifications(chatId, enabled) }
+    fun deleteChatLocal(chatId: String) =
+        launchUi { repo.deleteChatLocal(chatId) }
+    fun leaveChat(chatId: String) = launchUi { repo.leaveChat(chatId) }
+    fun setPeerBlocked(peerNodeId: String, blocked: Boolean) =
+        launchUi { repo.setPeerBlocked(peerNodeId, blocked) }
+    fun forwardMessage(message: MessageEntity, targetChatId: String) =
+        launchUi { repo.forwardMessage(message, targetChatId) }
+    fun createPoll(chatId: String, question: String, options: List<String>) =
+        launchUi { repo.createPoll(chatId, question, options) }
+    fun votePoll(message: MessageEntity, optionIndex: Int) =
+        launchUi { repo.votePoll(message, optionIndex) }
+    fun sendSticker(chatId: String, emoji: String) =
+        launchUi { repo.sendSticker(chatId, emoji) }
+    fun exportChat(chatId: String, onDone: (String) -> Unit) {
+        launchUi { onDone(repo.exportChat(chatId)) }
+    }
+    fun storageStats(onDone: (String) -> Unit) {
+        launchUi {
+            val st = withContext(Dispatchers.IO) { repo.storageStats() }
+            onDone(
+                "cache=${st.cacheBytes / 1024}KiB media=${st.mediaBytes / 1024}KiB " +
+                    "partial=${st.partialBytes / 1024}KiB"
+            )
+        }
+    }
+    fun clearCache() {
+        launchUi {
+            val freed = withContext(Dispatchers.IO) { repo.clearCache() }
+            _snackbarEvents.tryEmit("Cache cleared: ${freed / 1024} KiB")
+        }
+    }
+    fun groupAdminAction(
+        chatId: String, action: String, targetNodeId: String? = null,
+        title: String? = null
+    ) = launchUi { repo.groupAdminAction(chatId, action, targetNodeId, title) }
+    fun observeGroupMembers(chatId: String) = repo.observeGroupMembers(chatId)
+    fun requestLedgerCrossCheck(chatId: String) =
+        launchUi { repo.requestLedgerCrossCheck(chatId) }
+    fun retryMediaDownload(messageId: String) =
+        launchUi { repo.retryMediaDownload(messageId) }
+    fun sasCodeForPeer(peer: PeerEntity, onDone: (String?) -> Unit) {
+        launchUi { onDone(repo.sasCodeForPeer(peer)) }
+    }
+    fun confirmSas(peer: PeerEntity, code: String) {
+        launchUi {
+            val ok = repo.confirmSas(peer, code)
+            _snackbarEvents.tryEmit(
+                if (ok) "SAS verified" else "SAS code does not match"
+            )
+        }
+    }
+    fun setTypingIndicators(enabled: Boolean) =
+        launchUi { settingsRepo.setTypingIndicators(enabled) }
+    fun setThemeMode(mode: String) =
+        launchUi { settingsRepo.setThemeMode(mode) }
+    fun setFontScalePercent(percent: Int) =
+        launchUi { settingsRepo.setFontScalePercent(percent) }
+    fun setChatWallpaper(wallpaper: String) =
+        launchUi { settingsRepo.setChatWallpaper(wallpaper) }
+    fun setAutoDownloadMedia(enabled: Boolean) =
+        launchUi { settingsRepo.setAutoDownloadMedia(enabled) }
+    fun setLanDiscovery(enabled: Boolean) =
+        launchUi { settingsRepo.setLanDiscoveryEnabled(enabled) }
+    fun resetDataUsage() = launchUi { settingsRepo.resetDataUsage() }
+
+    /** Torrent streamer entry point (magnet / infohash). */
+    fun playTorrentMagnet(magnetOrHash: String) {
+        if (settings.value.torParanoidMode) {
+            _snackbarEvents.tryEmit("Torrent streaming is blocked in Tor paranoid mode")
+            return
+        }
+        val input = magnetOrHash.trim()
+        val hash = Regex("(?i)(?:btih:)?([0-9a-f]{40})").find(input)
+            ?.groupValues?.get(1)?.lowercase()
+        if (hash == null) {
+            _snackbarEvents.tryEmit("Invalid magnet link / infohash")
+            return
+        }
+        val title = Regex("(?i)[?&]dn=([^&]+)").find(input)?.groupValues?.get(1)
+            ?.let { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrNull() }
+            ?: "Torrent ${hash.take(8)}"
+        launchUi {
+            val url = withContext(Dispatchers.IO) {
+                torrentServer.prepareStreamUrl(hash, title, null)
+            }
+            openVlcPlayer(url, title)
+        }
     }
 
     fun checkForUpdates() {
@@ -979,6 +1220,10 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
 
     // Mesh VPN Control
     fun startMeshVpnService() {
+        if (settings.value.torParanoidMode) {
+            _snackbarEvents.tryEmit("Mesh VPN is blocked in Tor paranoid mode")
+            return
+        }
         val s = settings.value
         val intent = Intent(app, AetherMeshVpnService::class.java).apply {
             action = AetherMeshVpnService.ACTION_START
@@ -1011,6 +1256,12 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     // Dispatchers.Default; the looper stays free to promote the FGS.
     fun startCall(chat: ChatEntity, isVideo: Boolean, isScreenShare: Boolean = false) {
         if (_callOverlay.value.isActive) return
+        if (settings.value.torParanoidMode) {
+            _snackbarEvents.tryEmit(
+                "Calls are blocked in Tor paranoid mode (WebRTC would leak your IP)"
+            )
+            return
+        }
         val peerNodeId = chat.peerNodeId
         if (peerNodeId.isNullOrBlank() || chat.type != ChatType.DIRECT) {
             _snackbarEvents.tryEmit("Calls are 1:1 with a direct contact")
@@ -1121,6 +1372,17 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
                 val current = _callOverlay.value
                 if (!current.isActive || current.callId != callId) return@launchCall
                 if (callAnswered && current.isConnected) return@launchCall
+                if (!callAnswered) {
+                    // Still ringing: restarting corrupts the invite
+                    // SDP the callee is about to answer. Wait longer.
+                    if (callRestartAttempts >= MAX_CALL_RESTARTS) {
+                        _snackbarEvents.tryEmit("No answer")
+                        endCallInternal(sendSignal = true, logContent = "No answer")
+                        return@launchCall
+                    }
+                    callRestartAttempts++
+                    continue
+                }
                 if (callRestartAttempts >= MAX_CALL_RESTARTS) {
                     _snackbarEvents.tryEmit(
                         "Call did not connect after retries (peer offline or NAT blocks direct media)"
@@ -1207,6 +1469,12 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
                 abortCallSetup()
                 return@launchCall
             }
+            val buffered = synchronized(preAcceptIce) {
+                preAcceptIce.remove(callId) ?: preAcceptIce.remove(invite.peerNodeId)
+            }
+            buffered?.forEach { candidate ->
+                runCatching { engine.addRemoteIceCandidate(candidate) }
+            }
             if (offer.isNullOrBlank()) {
                 repo.sendCallPayload(
                     invite.peerNodeId,
@@ -1248,8 +1516,9 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
         if (data != null && data.scheme == "aethermesh") {
             val parsed = com.example.p2p.QrContactCodec.parseContactUri(data.toString())
             if (parsed != null) {
+                // Confirmation sheet with fingerprint before adding.
                 onSelectChatsTab()
-                onQrPeerScanned(parsed) { chatId -> openChat(chatId) }
+                _pendingDeepLink.value = parsed
             }
             intent.data = null
         }
@@ -1260,9 +1529,14 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
         intent.removeExtra(CallNotificationManager.EXTRA_CALL_ACTION)
         when (action) {
             CallNotificationManager.ACTION_ANSWER -> {
+                // Only a matching live incoming call may be answered
+                // from intent extras (exported activity, C5).
                 val invite = incomingCall.value?.takeIf { it.peerNodeId == peerNodeId }
-                    ?: IncomingCallInvite(peerNodeId = peerNodeId, peerName = peerName, isVideo = isVideo)
-                acceptIncomingCall(invite, asVideo = isVideo)
+                if (invite != null) {
+                    acceptIncomingCall(invite, asVideo = isVideo)
+                } else {
+                    _snackbarEvents.tryEmit("No live incoming call to answer")
+                }
             }
             CallNotificationManager.ACTION_DECLINE,
             CallNotificationManager.ACTION_HANGUP -> {
@@ -1455,6 +1729,10 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     override fun onCleared() {
+        com.example.media.CallActionHooks.onHangupRequested = null
+        iceBatchJob?.cancel()
+        disconnectedTimerJob?.cancel()
+        preAcceptIce.clear()
         disposeCallEngine()
         runCatching { callEngine?.dispose() }
         callEngine = null
@@ -1464,7 +1742,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
 
     companion object {
         private const val MAX_CALL_RESTARTS = 3
-        private const val CALL_ANSWER_TIMEOUT_MS = 15_000L
+        private const val CALL_ANSWER_TIMEOUT_MS = 30_000L
         private const val RESTART_GUARD_TIMEOUT_MS = 10_000L
         private const val SCREEN_SHARE_PROMOTION_TIMEOUT_MS = 4_000L
     }

@@ -112,6 +112,7 @@ import com.example.data.local.MessageEntity
 import com.example.data.local.MessageType
 import com.example.data.repository.OutboxDiagnostics
 import com.example.media.VoiceNoteRecorder
+import com.example.p2p.FeaturePolicy
 import com.example.p2p.FileChunker
 import com.example.ui.components.DateSeparatorChip
 import com.example.p2p.PresencePolicy
@@ -159,8 +160,32 @@ fun ChatDetailScreen(
     onDeleteForEveryone: (MessageEntity) -> Unit = {},
     onDeleteForMe: (MessageEntity) -> Unit = {},
     dhtDiagnostic: String = "",
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    typingNames: List<String> = emptyList(),
+    allChats: List<ChatEntity> = emptyList(),
+    wallpaper: String = "none",
+    fontScalePercent: Int = 100,
+    ledgerWarning: String? = null,
+    groupMembers: List<com.example.data.local.GroupMemberEntity> = emptyList(),
+    peerNames: Map<String, String> = emptyMap(),
+    onTyping: (Boolean) -> Unit = {},
+    onDraftChange: (String) -> Unit = {},
+    onSendScheduled: (String, Long) -> Unit = { _, _ -> },
+    onSendSticker: (String) -> Unit = {},
+    onCreatePoll: (String, List<String>) -> Unit = { _, _ -> },
+    onVotePoll: (MessageEntity, Int) -> Unit = { _, _ -> },
+    onForward: (MessageEntity, String) -> Unit = { _, _ -> },
+    onExportChat: () -> Unit = {},
+    onLedgerCrossCheck: () -> Unit = {},
+    onRetryMedia: (MessageEntity) -> Unit = {},
+    onGroupAdmin: (String, String?) -> Unit = { _, _ -> }
 ) {
+    var showStickerPicker by remember { mutableStateOf(false) }
+    var showPollDialog by remember { mutableStateOf(false) }
+    var showScheduleMenu by remember { mutableStateOf(false) }
+    var showMembersSheet by remember { mutableStateOf(false) }
+    var forwardTarget by remember { mutableStateOf<MessageEntity?>(null) }
+    val clipboard = LocalClipboardManager.current
     if (showBackButton) {
         BackHandler(onBack = onBack)
     }
@@ -171,7 +196,7 @@ fun ChatDetailScreen(
     val listState = rememberLazyListState()
 
     // Draft and reply target survive rotation / process recreation, per chat.
-    var draftText by rememberSaveable(chat.chatId) { mutableStateOf("") }
+    var draftText by rememberSaveable(chat.chatId) { mutableStateOf(chat.draft) }
     var replyTargetId by rememberSaveable(chat.chatId) { mutableStateOf<String?>(null) }
     val replyTarget = remember(messages, replyTargetId) {
         messages.firstOrNull { it.messageId == replyTargetId }
@@ -289,6 +314,15 @@ fun ChatDetailScreen(
                                 null
                             }
                             val subtitle = when {
+                                typingNames.isNotEmpty() ->
+                                    if (typingNames.size == 1) {
+                                        stringResource(
+                                            R.string.typing_indicator_named,
+                                            typingNames.first()
+                                        )
+                                    } else {
+                                        stringResource(R.string.typing_indicator)
+                                    }
                                 chat.type == ChatType.VAULT ->
                                     stringResource(R.string.chat_saved_messages)
                                 (chat.type == ChatType.GROUP || chat.type == ChatType.CHANNEL) &&
@@ -361,6 +395,31 @@ fun ChatDetailScreen(
                                     onStartScreenShare()
                                 },
                                 modifier = Modifier.testTag("screen_share_button")
+                            )
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.export_chat)) },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    onExportChat()
+                                }
+                            )
+                            if (chat.type == ChatType.GROUP ||
+                                chat.type == ChatType.CHANNEL
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.group_members)) },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        showMembersSheet = true
+                                    }
+                                )
+                            }
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.ledger_cross_check)) },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    onLedgerCrossCheck()
+                                }
                             )
                             HorizontalDivider()
                             DropdownMenuItem(
@@ -646,6 +705,27 @@ fun ChatDetailScreen(
                                 modifier = Modifier.testTag("attach_photo_button")
                             )
                             DropdownMenuItem(
+                                text = { Text(stringResource(R.string.sticker_picker)) },
+                                onClick = {
+                                    showAttachMenu = false
+                                    showStickerPicker = true
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.poll_create)) },
+                                onClick = {
+                                    showAttachMenu = false
+                                    showPollDialog = true
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.schedule_message)) },
+                                onClick = {
+                                    showAttachMenu = false
+                                    showScheduleMenu = true
+                                }
+                            )
+                            DropdownMenuItem(
                                 text = { Text(stringResource(R.string.chat_attach_file)) },
                                 leadingIcon = { Icon(Icons.Filled.AttachFile, contentDescription = null) },
                                 onClick = {
@@ -658,7 +738,11 @@ fun ChatDetailScreen(
                     }
                     OutlinedTextField(
                         value = draftText,
-                        onValueChange = { draftText = it },
+                        onValueChange = {
+                            draftText = it
+                            onDraftChange(it)
+                            onTyping(it.isNotBlank())
+                        },
                         placeholder = {
                             Text(
                                 stringResource(
@@ -700,6 +784,8 @@ fun ChatDetailScreen(
                                         onSendText(draftText, replyTarget)
                                     }
                                     draftText = ""
+                                    onDraftChange("")
+                                    onTyping(false)
                                     replyTargetId = null
                                 },
                                 modifier = Modifier
@@ -874,6 +960,8 @@ fun ChatDetailScreen(
                                     onToggleReaction = { emoji -> onToggleReaction(msg, emoji) },
                                     onOpenImage = { uri -> previewImageUri = uri },
                                     onPlayVideo = onPlayVideoInVlc,
+                                    onVotePoll = { idx -> onVotePoll(msg, idx) },
+                                    onRetryMedia = { onRetryMedia(msg) },
                                     onToggleVoicePlay = { path ->
                                         val cleanPath = path.removePrefix("file://")
                                         val started = voiceRecorder.togglePlayback(cleanPath) {
@@ -1006,6 +1094,24 @@ fun ChatDetailScreen(
                 }
                 Button(
                     onClick = {
+                        clipboard.setText(AnnotatedString(targetMsg.content))
+                        selectedMessageForActions = null
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(stringResource(R.string.msg_copy))
+                }
+                Button(
+                    onClick = {
+                        forwardTarget = targetMsg
+                        selectedMessageForActions = null
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(stringResource(R.string.msg_forward))
+                }
+                Button(
+                    onClick = {
                         onTogglePin(targetMsg)
                         selectedMessageForActions = null
                     },
@@ -1026,6 +1132,202 @@ fun ChatDetailScreen(
                 Spacer(Modifier.height(16.dp))
             }
         }
+    }
+
+    if (showStickerPicker) {
+        ModalBottomSheet(onDismissRequest = { showStickerPicker = false }) {
+            Column(Modifier.padding(18.dp)) {
+                Text(
+                    stringResource(R.string.sticker_picker),
+                    style = MaterialTheme.typography.titleMedium
+                )
+                FeaturePolicy.STICKER_PACK.chunked(4).forEach { row ->
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceEvenly
+                    ) {
+                        row.forEach { emoji ->
+                            Text(
+                                emoji,
+                                style = MaterialTheme.typography.headlineMedium,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .clickable {
+                                        onSendSticker(emoji)
+                                        showStickerPicker = false
+                                    }
+                                    .padding(10.dp)
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
+            }
+        }
+    }
+    if (showPollDialog) {
+        var question by rememberSaveable { mutableStateOf("") }
+        var optionsText by rememberSaveable { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showPollDialog = false },
+            title = { Text(stringResource(R.string.poll_create)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = question,
+                        onValueChange = { question = it },
+                        label = { Text(stringResource(R.string.poll_question)) },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = optionsText,
+                        onValueChange = { optionsText = it },
+                        label = {
+                            Text(
+                                stringResource(R.string.poll_option, 1) +
+                                    " / " + stringResource(R.string.poll_option, 2)
+                            )
+                        },
+                        placeholder = { Text("Yes\nNo") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val options = optionsText.lines()
+                        .map { it.trim() }.filter { it.isNotBlank() }
+                    if (question.isNotBlank() && options.size >= 2) {
+                        onCreatePoll(question.trim(), options)
+                    }
+                    showPollDialog = false
+                }) { Text(stringResource(R.string.action_create)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPollDialog = false }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            }
+        )
+    }
+    if (showScheduleMenu) {
+        ModalBottomSheet(onDismissRequest = { showScheduleMenu = false }) {
+            Column(Modifier.padding(18.dp)) {
+                Text(
+                    stringResource(R.string.schedule_message),
+                    style = MaterialTheme.typography.titleMedium
+                )
+                TextButton(onClick = {
+                    if (draftText.isNotBlank()) {
+                        onSendScheduled(
+                            draftText,
+                            System.currentTimeMillis() + 3_600_000L
+                        )
+                        draftText = ""
+                        onDraftChange("")
+                    }
+                    showScheduleMenu = false
+                }) { Text(stringResource(R.string.schedule_in_1h)) }
+                TextButton(onClick = {
+                    if (draftText.isNotBlank()) {
+                        val cal = java.util.Calendar.getInstance().apply {
+                            add(java.util.Calendar.DAY_OF_YEAR, 1)
+                            set(java.util.Calendar.HOUR_OF_DAY, 9)
+                            set(java.util.Calendar.MINUTE, 0)
+                            set(java.util.Calendar.SECOND, 0)
+                        }
+                        onSendScheduled(draftText, cal.timeInMillis)
+                        draftText = ""
+                        onDraftChange("")
+                    }
+                    showScheduleMenu = false
+                }) { Text(stringResource(R.string.schedule_tomorrow)) }
+                Spacer(Modifier.height(16.dp))
+            }
+        }
+    }
+    forwardTarget?.let { target ->
+        ModalBottomSheet(onDismissRequest = { forwardTarget = null }) {
+            Column(Modifier.padding(18.dp)) {
+                Text(
+                    stringResource(R.string.forward_to),
+                    style = MaterialTheme.typography.titleMedium
+                )
+                allChats.filter { !it.archived }.forEach { dest ->
+                    TextButton(
+                        onClick = {
+                            onForward(target, dest.chatId)
+                            forwardTarget = null
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text(dest.title) }
+                }
+                Spacer(Modifier.height(16.dp))
+            }
+        }
+    }
+    if (showMembersSheet) {
+        ModalBottomSheet(onDismissRequest = { showMembersSheet = false }) {
+            Column(
+                Modifier.padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    stringResource(R.string.group_members),
+                    style = MaterialTheme.typography.titleMedium
+                )
+                if (chat.type == ChatType.CHANNEL) {
+                    Text(
+                        stringResource(R.string.channel_admins_only),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = scheme.onSurfaceVariant
+                    )
+                }
+                groupMembers.forEach { member ->
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                peerNames[member.peerNodeId]
+                                    ?: member.peerNodeId.take(12),
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                            Text(
+                                member.role,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = scheme.onSurfaceVariant
+                            )
+                        }
+                        if (member.role == "member") {
+                            TextButton(onClick = {
+                                onGroupAdmin("promote", member.peerNodeId)
+                            }) { Text(stringResource(R.string.group_make_admin)) }
+                        }
+                        if (member.role == "admin") {
+                            TextButton(onClick = {
+                                onGroupAdmin("demote", member.peerNodeId)
+                            }) { Text(stringResource(R.string.group_remove_admin)) }
+                        }
+                        if (member.role != "owner") {
+                            TextButton(onClick = {
+                                onGroupAdmin("remove", member.peerNodeId)
+                            }) { Text(stringResource(R.string.group_remove_member)) }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
+            }
+        }
+    }
+    if (!ledgerWarning.isNullOrBlank()) {
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text(stringResource(R.string.ledger_cross_check)) },
+            text = { Text(ledgerWarning) },
+            confirmButton = {}
+        )
     }
 
     deleteConfirmTarget?.let { target ->
@@ -1165,6 +1467,8 @@ private fun MessageBubble(
     onToggleReaction: (String) -> Unit,
     onOpenImage: (String) -> Unit,
     onPlayVideo: (String, String) -> Unit,
+    onVotePoll: (Int) -> Unit = {},
+    onRetryMedia: () -> Unit = {},
     onToggleVoicePlay: (String) -> Unit
 ) {
     val scheme = MaterialTheme.colorScheme
@@ -1259,6 +1563,24 @@ private fun MessageBubble(
                     )
                 }
 
+                if (message.forwardedFrom.isNotBlank()) {
+                    Text(
+                        text = stringResource(
+                            R.string.msg_forwarded_from, message.forwardedFrom
+                        ),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = metaColor
+                    )
+                }
+                if (message.deliveryStatus == "SCHEDULED" ||
+                    message.scheduledAtMs > 0L
+                ) {
+                    Text(
+                        text = stringResource(R.string.msg_scheduled),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = metaColor
+                    )
+                }
                 if (!message.replyToPreview.isNullOrBlank()) {
                     Surface(
                         color = insetColor,
@@ -1485,35 +1807,102 @@ private fun MessageBubble(
                         }
                     }
                     else -> {
-                        Text(
-                            text = message.content,
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = contentColor
-                        )
+                        val poll = remember(message.content) {
+                            runCatching { org.json.JSONObject(message.content) }
+                                .getOrNull()
+                                ?.takeIf { it.optString("kind") == "poll" }
+                        }
+                        when {
+                            FeaturePolicy.isStickerPayload(message.content) -> {
+                                Text(
+                                    text = message.content.removePrefix("sticker:"),
+                                    style = MaterialTheme.typography.displayMedium
+                                )
+                            }
+                            poll != null -> {
+                                val options = poll.optJSONArray("options")
+                                val votesObj = poll.optJSONObject("votes")
+                                val votes = mutableMapOf<String, Int>()
+                                votesObj?.keys()?.forEach { key ->
+                                    votes[key] = votesObj.optInt(key, -1)
+                                }
+                                val tally = FeaturePolicy.pollTally(
+                                    votes, options?.length() ?: 0
+                                )
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        poll.optString("question"),
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = contentColor
+                                    )
+                                    for (i in 0 until (options?.length() ?: 0)) {
+                                        Surface(
+                                            color = insetColor,
+                                            shape = RoundedCornerShape(10.dp),
+                                            modifier = Modifier.fillMaxWidth()
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .clickable { onVotePoll(i) }
+                                        ) {
+                                            Row(
+                                                Modifier.padding(10.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    options?.optString(i) ?: "",
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    color = contentColor,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                Text(
+                                                    stringResource(
+                                                        R.string.poll_votes,
+                                                        tally.getOrElse(i) { 0 }
+                                                    ),
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = metaColor
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            else -> {
+                                Text(
+                                    text = message.content,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    color = contentColor
+                                )
+                            }
+                        }
+                        if (message.attachmentUri.isNullOrBlank() &&
+                            message.attachmentCid != null
+                        ) {
+                            TextButton(onClick = onRetryMedia) {
+                                Text(stringResource(R.string.media_retry_download))
+                            }
+                        }
                     }
                 }
 
                 if (message.reactions.isNotBlank()) {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        message.reactions.split(",").forEach { pair ->
-                            val parts = pair.split(":")
-                            if (parts.size == 2) {
+                        FeaturePolicy.reactionCounts(message.reactions)
+                            .forEach { (emoji, count) ->
                                 Surface(
                                     shape = RoundedCornerShape(50),
                                     color = insetColor,
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(50))
-                                        .clickable { onToggleReaction(parts[0]) }
+                                        .clickable { onToggleReaction(emoji) }
                                 ) {
                                     Text(
-                                        text = "${parts[0]} ${parts[1]}",
+                                        text = "$emoji $count",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = contentColor,
                                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                                     )
                                 }
                             }
-                        }
                     }
                 }
 

@@ -12,8 +12,8 @@ android {
     applicationId = "com.aethermesh.p2p.qzkxvm"
     minSdk = 24
     targetSdk = 36
-    versionCode = 11
-    versionName = "1.1.9"
+    versionCode = 12
+    versionName = "1.2.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
@@ -94,6 +94,10 @@ android {
   }
 }
 
+
+ksp {
+  arg("room.schemaLocation", "$projectDir/schemas")
+}
 
 // Some unused dependencies are commented out below instead of being removed.
 // This makes it easy to add them back in the future if needed.

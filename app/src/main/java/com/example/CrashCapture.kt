@@ -56,7 +56,11 @@ object CrashCapture {
                     versionCode = BuildConfig.VERSION_CODE,
                     timestampMs = System.currentTimeMillis()
                 )
-                File(appContext.filesDir, CRASH_FILE).writeText(text)
+                java.io.FileOutputStream(File(appContext.filesDir, CRASH_FILE)).use { out ->
+                    out.write(text.toByteArray(Charsets.UTF_8))
+                    out.flush()
+                    runCatching { out.fd.sync() }
+                }
             }
             // Preserve the original death behaviour exactly.
             if (previous != null) {

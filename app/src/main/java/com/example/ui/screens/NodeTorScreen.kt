@@ -81,7 +81,7 @@ fun NodeTorScreen(
     globalEndpoint: GlobalEndpointInfo,
     torState: TorDaemonState,
     settings: SecurityAndNetworkSettings,
-    onUpdateProfile: (String, String) -> Unit,
+    onUpdateProfile: (String, String, String?) -> Unit,
     onRotateKeys: () -> Unit,
     onRefreshGlobalNat: () -> Unit,
     onOpenMyQrCard: () -> Unit,
@@ -100,8 +100,18 @@ fun NodeTorScreen(
     onCheckForUpdates: () -> Unit,
     installedVersionName: String,
     onShowMessage: (String) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onToggleTyping: (Boolean) -> Unit = {},
+    onSetThemeMode: (String) -> Unit = {},
+    onSetFontScale: (Int) -> Unit = {},
+    onSetWallpaper: (String) -> Unit = {},
+    onToggleAutoDownload: (Boolean) -> Unit = {},
+    onToggleLanDiscovery: (Boolean) -> Unit = {},
+    onClearCache: () -> Unit = {},
+    onStorageStats: ((String) -> Unit) -> Unit = {},
+    onResetDataUsage: () -> Unit = {}
 ) {
+    var storageLine by rememberSaveable { mutableStateOf("") }
     val scheme = MaterialTheme.colorScheme
     @Suppress("DEPRECATION")
     val clipboard = LocalClipboardManager.current
@@ -153,6 +163,13 @@ fun NodeTorScreen(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                        if (!identity?.username.isNullOrBlank()) {
+                            Text(
+                                text = "@" + (identity?.username ?: ""),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = scheme.secondary
+                            )
+                        }
                         if (!identity?.bio.isNullOrBlank()) {
                             Text(
                                 text = identity?.bio ?: "",
@@ -414,6 +431,11 @@ fun NodeTorScreen(
                     ),
                     style = MaterialTheme.typography.bodyMedium
                 )
+                Text(
+                    p2pTelemetry.receiverDiagnosticsLine(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = scheme.onSurfaceVariant
+                )
                 if (p2pTelemetry.lastSendDiagnostic.isNotBlank()) {
                     Text(
                         p2pTelemetry.lastSendDiagnostic,
@@ -569,6 +591,11 @@ fun NodeTorScreen(
                     stringResource(R.string.tor_circuit_length),
                     style = MaterialTheme.typography.titleSmall
                 )
+                Text(
+                    stringResource(R.string.tor_hops_desc),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = scheme.onSurfaceVariant
+                )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf(3, 4, 5).forEach { hops ->
                         FilterChip(
@@ -648,6 +675,96 @@ fun NodeTorScreen(
             }
         }
 
+        item {
+            SettingsSection(title = stringResource(R.string.settings_theme)) {
+                ToggleRow(
+                    title = stringResource(R.string.settings_typing),
+                    subtitle = stringResource(R.string.settings_typing_desc),
+                    checked = settings.typingIndicators,
+                    onCheckedChange = onToggleTyping
+                )
+                HorizontalDivider(color = scheme.outlineVariant)
+                ToggleRow(
+                    title = stringResource(R.string.settings_lan_discovery),
+                    subtitle = stringResource(R.string.settings_lan_discovery),
+                    checked = settings.lanDiscoveryEnabled,
+                    onCheckedChange = onToggleLanDiscovery
+                )
+                HorizontalDivider(color = scheme.outlineVariant)
+                ToggleRow(
+                    title = stringResource(R.string.settings_auto_download),
+                    subtitle = stringResource(R.string.settings_auto_download),
+                    checked = settings.autoDownloadMedia,
+                    onCheckedChange = onToggleAutoDownload
+                )
+                Text(
+                    stringResource(R.string.settings_theme),
+                    style = MaterialTheme.typography.titleSmall
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("system", "light", "dark").forEach { mode ->
+                        FilterChip(
+                            selected = settings.themeMode == mode,
+                            onClick = { onSetThemeMode(mode) },
+                            label = { Text(mode) }
+                        )
+                    }
+                }
+                Text(
+                    stringResource(R.string.settings_font_size) +
+                        " ${settings.fontScalePercent}%",
+                    style = MaterialTheme.typography.titleSmall
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(85, 100, 115, 130).forEach { pct ->
+                        FilterChip(
+                            selected = settings.fontScalePercent == pct,
+                            onClick = { onSetFontScale(pct) },
+                            label = { Text("$pct%") }
+                        )
+                    }
+                }
+                Text(
+                    stringResource(R.string.settings_wallpaper),
+                    style = MaterialTheme.typography.titleSmall
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf("none", "dots", "gradient").forEach { wp ->
+                        FilterChip(
+                            selected = settings.chatWallpaper == wp,
+                            onClick = { onSetWallpaper(wp) },
+                            label = { Text(wp) }
+                        )
+                    }
+                }
+                HorizontalDivider(color = scheme.outlineVariant)
+                Text(
+                    stringResource(R.string.settings_storage),
+                    style = MaterialTheme.typography.titleSmall
+                )
+                if (storageLine.isNotBlank()) {
+                    Text(storageLine, style = MaterialTheme.typography.bodySmall)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = {
+                        onStorageStats { storageLine = it }
+                    }) { Text(stringResource(R.string.settings_storage)) }
+                    OutlinedButton(onClick = onClearCache) {
+                        Text(stringResource(R.string.settings_clear_cache))
+                    }
+                }
+                Text(
+                    stringResource(R.string.settings_data_usage) +
+                        ": ↑${settings.dataUsageTxBytes / 1024}KiB " +
+                        "↓${settings.dataUsageRxBytes / 1024}KiB",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                OutlinedButton(onClick = onResetDataUsage) {
+                    Text(stringResource(R.string.settings_reset_usage))
+                }
+            }
+        }
+
         // App updates (GitHub Releases, delta download)
         item {
         SettingsSection(title = stringResource(R.string.update_section_title)) {
@@ -680,6 +797,9 @@ fun NodeTorScreen(
             mutableStateOf(identity?.displayName ?: "")
         }
         var bio by rememberSaveable(identity?.bio) { mutableStateOf(identity?.bio ?: "") }
+        var username by rememberSaveable(identity?.username) {
+            mutableStateOf(identity?.username ?: "")
+        }
         AlertDialog(
             onDismissRequest = { showEditDialog = false },
             title = { Text(stringResource(R.string.profile_edit_title)) },
@@ -693,6 +813,13 @@ fun NodeTorScreen(
                         modifier = Modifier.fillMaxWidth()
                     )
                     OutlinedTextField(
+                        value = username,
+                        onValueChange = { username = it },
+                        label = { Text(stringResource(R.string.profile_username)) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
                         value = bio,
                         onValueChange = { bio = it },
                         label = { Text(stringResource(R.string.profile_bio)) },
@@ -702,7 +829,7 @@ fun NodeTorScreen(
             },
             confirmButton = {
                 Button(onClick = {
-                    onUpdateProfile(name, bio)
+                    onUpdateProfile(name, bio, username)
                     showEditDialog = false
                 }) { Text(stringResource(R.string.action_save)) }
             },

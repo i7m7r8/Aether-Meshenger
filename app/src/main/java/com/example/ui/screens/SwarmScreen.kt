@@ -81,6 +81,7 @@ fun SwarmScreen(
     onTogglePin: (SwarmFileEntity) -> Unit,
     onVerifyFile: (SwarmFileEntity) -> Unit,
     onDeleteFile: (String) -> Unit,
+    onPlayTorrentMagnet: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val scheme = MaterialTheme.colorScheme
@@ -91,6 +92,8 @@ fun SwarmScreen(
     }
 
     var showUrlDownloadDialog by rememberSaveable { mutableStateOf(false) }
+    var showMagnetDialog by rememberSaveable { mutableStateOf(false) }
+    var magnetText by rememberSaveable { mutableStateOf("") }
 
     // All counts below are computed from the lists passed in — local state,
     // labelled as such. No seeder/rate numbers are shown for shared files.
@@ -115,6 +118,17 @@ fun SwarmScreen(
                     Icon(
                         Icons.Filled.CloudDownload,
                         contentDescription = stringResource(R.string.files_add_from_url)
+                    )
+                }
+                FloatingActionButton(
+                    onClick = { showMagnetDialog = true },
+                    containerColor = scheme.secondaryContainer,
+                    contentColor = scheme.onSecondaryContainer,
+                    modifier = Modifier.testTag("add_magnet_fab")
+                ) {
+                    Icon(
+                        Icons.Filled.PlayCircle,
+                        contentDescription = "Torrent magnet"
                     )
                 }
                 FloatingActionButton(
@@ -287,6 +301,31 @@ fun SwarmScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showUrlDownloadDialog = false }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            }
+        )
+    }
+    if (showMagnetDialog) {
+        AlertDialog(
+            onDismissRequest = { showMagnetDialog = false },
+            title = { Text("Torrent magnet") },
+            text = {
+                OutlinedTextField(
+                    value = magnetText,
+                    onValueChange = { magnetText = it },
+                    label = { Text("magnet:?xt=urn:btih:…") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(onClick = {
+                    onPlayTorrentMagnet(magnetText)
+                    showMagnetDialog = false
+                }) { Text(stringResource(R.string.download_play)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showMagnetDialog = false }) {
                     Text(stringResource(R.string.action_cancel))
                 }
             }

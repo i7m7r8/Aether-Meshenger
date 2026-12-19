@@ -2,7 +2,9 @@ package com.example.ui.screens
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -53,6 +55,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -80,6 +83,7 @@ import com.example.data.local.ContactRequestDirection
 import com.example.data.local.ContactRequestEntity
 import com.example.data.local.ContactRequestStatus
 import com.example.data.local.LocalIdentityEntity
+import com.example.data.local.MessageEntity
 import com.example.data.local.PeerEntity
 import com.example.p2p.PresencePolicy
 import com.example.ui.components.rememberNowMs
@@ -111,7 +115,7 @@ fun ChatsScreen(
     onSelectFolder: (ChatFolder) -> Unit,
     onSearchQueryChange: (String) -> Unit,
     onOpenChat: (String) -> Unit,
-    onCreateConversation: (String, ChatType, Int) -> Unit,
+    onCreateConversation: (String, ChatType, Int, List<String>) -> Unit,
     onAddDirectPeer: (String, String, Int, String) -> Unit,
     onSendContactRequest: (String, String, Int, String) -> Unit,
     onAcceptContactRequest: (String) -> Unit,
@@ -120,8 +124,22 @@ fun ChatsScreen(
     onOpenRequestsSheet: (Boolean) -> Unit,
     onOpenQrScanner: () -> Unit,
     onOpenMyQrCard: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    typingChatIds: Set<String> = emptySet(),
+    showArchived: Boolean = false,
+    onSetShowArchived: (Boolean) -> Unit = {},
+    messageSearchResults: List<MessageEntity> = emptyList(),
+    peerSearchResults: List<PeerEntity> = emptyList(),
+    onChatPin: (ChatEntity, Boolean) -> Unit = { _, _ -> },
+    onChatMute: (ChatEntity, Boolean) -> Unit = { _, _ -> },
+    onChatArchive: (ChatEntity, Boolean) -> Unit = { _, _ -> },
+    onChatDelete: (ChatEntity) -> Unit = {},
+    onChatLeave: (ChatEntity) -> Unit = {},
+    onChatBlock: (ChatEntity, Boolean) -> Unit = { _, _ -> },
+    onChatNotifications: (ChatEntity, Boolean) -> Unit = { _, _ -> },
+    onChatFolder: (ChatEntity, String) -> Unit = { _, _ -> }
 ) {
+    var longPressChat by rememberSaveable { mutableStateOf<String?>(null) }
     val scheme = MaterialTheme.colorScheme
     val nowMs = rememberNowMs()
     var showNewDialog by rememberSaveable { mutableStateOf(false) }
@@ -354,9 +372,18 @@ fun ChatsScreen(
                 }
             }
 
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = showArchived,
+                    onClick = { onSetShowArchived(!showArchived) },
+                    label = { Text(stringResource(R.string.chats_archived)) }
+                )
+            }
             Spacer(modifier = Modifier.height(6.dp))
 
-            if (chats.isEmpty() && pendingIncomingRequests.isEmpty()) {
+            if (chats.isEmpty() && pendingIncomingRequests.isEmpty() &&
+                messageSearchResults.isEmpty() && peerSearchResults.isEmpty()
+            ) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -433,6 +460,35 @@ fun ChatsScreen(
                         }
                     }
 
+                    if (searchQuery.isNotBlank() && peerSearchResults.isNotEmpty()) {
+                        item(key = "search_peers_header") {
+                            Text(
+                                stringResource(R.string.search_peers_section),
+                                style = MaterialTheme.typography.titleSmall,
+                                modifier = Modifier.padding(vertical = 6.dp)
+                            )
+                        }
+                        items(peerSearchResults, key = { "peer_${it.nodeId}" }) { peer ->
+                            Surface(
+                                modifier = Modifier.fillMaxWidth()
+                                    .clickable {
+                                        chats.firstOrNull { it.peerNodeId == peer.nodeId }
+                                            ?.let { onOpenChat(it.chatId) }
+                                    }
+                                    .padding(vertical = 8.dp),
+                                color = Color.Transparent
+                            ) {
+                                Text(
+                                    if (peer.username.isNotBlank()) {
+                                        "${peer.displayName} @${peer.username}"
+                                    } else {
+                                        peer.displayName
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                            }
+                        }
+                    }
                     items(chats, key = { it.chatId }) { chat ->
                         ChatRowItem(
                             chat = chat,
@@ -442,8 +498,42 @@ fun ChatsScreen(
                                 }
                             } ?: false,
                             isSelected = chat.chatId == selectedChatId,
-                            onClick = { onOpenChat(chat.chatId) }
+                            isTyping = chat.chatId in typingChatIds,
+                            onClick = { onOpenChat(chat.chatId) },
+                            onLongClick = { longPressChat = chat.chatId }
                         )
+                    }
+                    if (searchQuery.isNotBlank() && messageSearchResults.isNotEmpty()) {
+                        item(key = "search_messages_header") {
+                            Text(
+                                stringResource(R.string.search_messages_section),
+                                style = MaterialTheme.typography.titleSmall,
+                                modifier = Modifier.padding(vertical = 6.dp)
+                            )
+                        }
+                        items(messageSearchResults, key = { "msg_${it.messageId}" }) { msg ->
+                            Surface(
+                                modifier = Modifier.fillMaxWidth()
+                                    .clickable { onOpenChat(msg.chatId) }
+                                    .padding(vertical = 8.dp),
+                                color = Color.Transparent
+                            ) {
+                                Column {
+                                    Text(
+                                        chats.firstOrNull { it.chatId == msg.chatId }
+                                            ?.title ?: msg.senderName,
+                                        style = MaterialTheme.typography.titleSmall
+                                    )
+                                    Text(
+                                        msg.content,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = scheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -453,10 +543,11 @@ fun ChatsScreen(
     if (showNewDialog) {
         NewConversationDialog(
             initialMode = dialogInitialMode,
+            peers = peers,
             onDismiss = { showNewDialog = false },
-            onCreateConversation = { title, type, ttl ->
+            onCreateConversation = { title, type, ttl, members ->
                 showNewDialog = false
-                onCreateConversation(title, type, ttl)
+                onCreateConversation(title, type, ttl, members)
             },
             onSendContactRequest = { alias, host, port, nodeId ->
                 showNewDialog = false
@@ -471,6 +562,34 @@ fun ChatsScreen(
                 onOpenQrScanner()
             }
         )
+    }
+
+    longPressChat?.let { chatId ->
+        val chat = chats.firstOrNull { it.chatId == chatId }
+        if (chat != null) {
+            ChatActionsSheet(
+                chat = chat,
+                peerBlocked = peers.firstOrNull { it.nodeId == chat.peerNodeId }
+                    ?.blocked == true,
+                onDismiss = { longPressChat = null },
+                onPin = { onChatPin(chat, !chat.isPinned); longPressChat = null },
+                onMute = {
+                    onChatMute(chat, chat.mutedUntilMs <= System.currentTimeMillis())
+                    longPressChat = null
+                },
+                onArchive = { onChatArchive(chat, !chat.archived); longPressChat = null },
+                onDelete = { onChatDelete(chat); longPressChat = null },
+                onLeave = { onChatLeave(chat); longPressChat = null },
+                onBlock = { blocked -> onChatBlock(chat, blocked); longPressChat = null },
+                onNotifications = {
+                    onChatNotifications(chat, !chat.notificationsEnabled)
+                    longPressChat = null
+                },
+                onFolder = { folder -> onChatFolder(chat, folder); longPressChat = null }
+            )
+        } else {
+            longPressChat = null
+        }
     }
 
     if (showRequestsSheet) {
@@ -492,12 +611,15 @@ fun ChatsScreen(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ChatRowItem(
     chat: ChatEntity,
     peerOnline: Boolean,
     isSelected: Boolean,
-    onClick: () -> Unit
+    isTyping: Boolean = false,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit = {}
 ) {
     val scheme = MaterialTheme.colorScheme
     val unreadDescription = if (chat.unreadCount > 0) {
@@ -509,7 +631,7 @@ private fun ChatRowItem(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
-            .clickable(onClick = onClick)
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
             .testTag("chat_item_${chat.chatId}")
             .then(
                 if (unreadDescription != null) {
@@ -577,7 +699,12 @@ private fun ChatRowItem(
                 // ChatEntity carries no last-message sender/delivery state, so
                 // no delivery tick is shown rather than a fake one.
                 Text(
-                    text = chat.lastMessagePreview,
+                    text = when {
+                        isTyping -> stringResource(R.string.typing_indicator)
+                        chat.draft.isNotBlank() ->
+                            stringResource(R.string.chat_draft_prefix, chat.draft)
+                        else -> chat.lastMessagePreview
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = if (chat.unreadCount > 0) FontWeight.SemiBold else FontWeight.Normal,
                     color = if (chat.unreadCount > 0) scheme.onSurface else scheme.onSurfaceVariant,
@@ -759,8 +886,9 @@ private fun ContactRequestsModalSheet(
 @Composable
 private fun NewConversationDialog(
     initialMode: Int = 0,
+    peers: List<PeerEntity> = emptyList(),
     onDismiss: () -> Unit,
-    onCreateConversation: (String, ChatType, Int) -> Unit,
+    onCreateConversation: (String, ChatType, Int, List<String>) -> Unit,
     onSendContactRequest: (String, String, Int, String) -> Unit,
     onAddPeer: (String, String, Int, String) -> Unit,
     onScanQrInstead: () -> Unit
@@ -772,6 +900,7 @@ private fun NewConversationDialog(
     val selectedType = ChatType.valueOf(selectedTypeName)
     var ttlSeconds by rememberSaveable { mutableIntStateOf(30) }
 
+    var selectedMembers by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
     var peerHost by rememberSaveable { mutableStateOf("") }
     var peerPort by rememberSaveable { mutableStateOf("42420") }
     var peerNodeId by rememberSaveable { mutableStateOf("") }
@@ -851,6 +980,43 @@ private fun NewConversationDialog(
                                 onClick = { selectedTypeName = type.name },
                                 label = { Text(stringResource(labelRes)) }
                             )
+                        }
+                    }
+                    Text(
+                        stringResource(
+                            if (selectedType == ChatType.SECRET) {
+                                R.string.new_select_peer
+                            } else {
+                                R.string.new_select_members
+                            }
+                        ),
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                    peers.filter { !it.blocked }.take(30).forEach { peer ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth().clickable {
+                                selectedMembers = if (selectedType == ChatType.SECRET) {
+                                    listOf(peer.nodeId)
+                                } else if (peer.nodeId in selectedMembers) {
+                                    selectedMembers - peer.nodeId
+                                } else {
+                                    selectedMembers + peer.nodeId
+                                }
+                            }
+                        ) {
+                            Checkbox(
+                                checked = peer.nodeId in selectedMembers,
+                                onCheckedChange = { checked ->
+                                    selectedMembers = when {
+                                        selectedType == ChatType.SECRET ->
+                                            if (checked) listOf(peer.nodeId) else emptyList()
+                                        checked -> selectedMembers + peer.nodeId
+                                        else -> selectedMembers - peer.nodeId
+                                    }
+                                }
+                            )
+                            Text(peer.displayName, style = MaterialTheme.typography.bodyMedium)
                         }
                     }
                     if (selectedType == ChatType.SECRET) {
@@ -947,7 +1113,8 @@ private fun NewConversationDialog(
                         0 -> onCreateConversation(
                             title,
                             selectedType,
-                            if (selectedType == ChatType.SECRET) ttlSeconds else 0
+                            if (selectedType == ChatType.SECRET) ttlSeconds else 0,
+                            selectedMembers
                         )
                         1 -> onSendContactRequest(title, peerHost, portNum, peerNodeId)
                         else -> onAddPeer(title, peerHost, portNum, peerNodeId)
@@ -970,4 +1137,90 @@ private fun NewConversationDialog(
             TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_cancel)) }
         }
     )
+}
+
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ChatActionsSheet(
+    chat: ChatEntity,
+    peerBlocked: Boolean,
+    onDismiss: () -> Unit,
+    onPin: () -> Unit,
+    onMute: () -> Unit,
+    onArchive: () -> Unit,
+    onDelete: () -> Unit,
+    onLeave: () -> Unit,
+    onBlock: (Boolean) -> Unit,
+    onNotifications: () -> Unit,
+    onFolder: (String) -> Unit
+) {
+    var folderName by rememberSaveable { mutableStateOf(chat.customFolder) }
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Text(chat.title, style = MaterialTheme.typography.titleMedium)
+            TextButton(onClick = onPin) {
+                Text(stringResource(
+                    if (chat.isPinned) R.string.chat_action_unpin
+                    else R.string.chat_action_pin
+                ))
+            }
+            TextButton(onClick = onMute) {
+                Text(stringResource(
+                    if (chat.mutedUntilMs > System.currentTimeMillis()) {
+                        R.string.chat_action_unmute
+                    } else {
+                        R.string.chat_action_mute
+                    }
+                ))
+            }
+            TextButton(onClick = onArchive) {
+                Text(stringResource(
+                    if (chat.archived) R.string.chat_action_unarchive
+                    else R.string.chat_action_archive
+                ))
+            }
+            TextButton(onClick = onNotifications) {
+                Text(
+                    stringResource(R.string.chat_action_notifications) +
+                        if (chat.notificationsEnabled) " ✓" else ""
+                )
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = folderName,
+                    onValueChange = { folderName = it },
+                    label = { Text(stringResource(R.string.chat_action_folder)) },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(onClick = { onFolder(folderName.trim()) }) {
+                    Text(stringResource(R.string.action_create))
+                }
+            }
+            if (chat.type == ChatType.GROUP || chat.type == ChatType.CHANNEL) {
+                TextButton(onClick = onLeave) {
+                    Text(stringResource(R.string.chat_action_leave))
+                }
+            }
+            if (chat.peerNodeId != null) {
+                TextButton(onClick = { onBlock(!peerBlocked) }) {
+                    Text(stringResource(
+                        if (peerBlocked) R.string.chat_action_unblock
+                        else R.string.chat_action_block
+                    ))
+                }
+            }
+            TextButton(onClick = onDelete) {
+                Text(
+                    stringResource(R.string.chat_action_delete),
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+            Spacer(Modifier.height(12.dp))
+        }
+    }
 }

@@ -69,7 +69,7 @@ object CallNotificationManager {
                 setSound(null, null)
                 enableVibration(true)
                 vibrationPattern = longArrayOf(0, 600, 300, 600)
-                lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
+                lockscreenVisibility = android.app.Notification.VISIBILITY_PRIVATE
             }
             nm.createNotificationChannel(incomingChannel)
         }
@@ -98,7 +98,7 @@ object CallNotificationManager {
                 setSound(notifSound, audioAttrs)
                 enableVibration(true)
                 vibrationPattern = longArrayOf(0, 220, 120, 220)
-                lockscreenVisibility = android.app.Notification.VISIBILITY_PUBLIC
+                lockscreenVisibility = android.app.Notification.VISIBILITY_PRIVATE
             }
             nm.createNotificationChannel(contactChannel)
         }
@@ -351,7 +351,7 @@ object CallNotificationManager {
             .setFullScreenIntent(contentIntent, true)
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setCategory(NotificationCompat.CATEGORY_CALL)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setOngoing(true)
             .setAutoCancel(false)
             .addPerson(caller)

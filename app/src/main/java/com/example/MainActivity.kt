@@ -62,7 +62,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -130,13 +133,29 @@ class MainActivity : ComponentActivity() {
             }
 
             AetherMeshTheme(
+                darkTheme = when (settings.themeMode) {
+                    "dark" -> true
+                    "light" -> false
+                    else -> androidx.compose.foundation.isSystemInDarkTheme()
+                },
                 torModeActive = settings.torParanoidMode
             ) {
-                AetherMeshRoot(
-                    vm = vm,
-                    initialIntent = intent,
-                    onRegisterSelectChatsTab = { cb -> selectChatsTabCallback = cb }
-                )
+                val density = LocalDensity.current
+                CompositionLocalProvider(
+                    LocalDensity provides Density(
+                        density = density.density,
+                        fontScale = density.fontScale *
+                            settings.fontScalePercent / 100f
+                    )
+                ) {
+                    AetherMeshRoot(
+                        vm = vm,
+                        initialIntent = intent,
+                        onRegisterSelectChatsTab = { cb ->
+                            selectChatsTabCallback = cb
+                        }
+                    )
+                }
             }
         }
     }
@@ -192,6 +211,15 @@ private fun AetherMeshRoot(
     val showQrScanner by vm.showQrScanner.collectAsStateWithLifecycle()
     val showMyQrSheet by vm.showMyQrSheet.collectAsStateWithLifecycle()
     val updateState by vm.updateState.collectAsStateWithLifecycle()
+    val typingByChat by vm.typingByChat.collectAsStateWithLifecycle()
+    val showArchived by vm.showArchived.collectAsStateWithLifecycle()
+    val messageSearchResults by vm.messageSearchResults.collectAsStateWithLifecycle()
+    val peerSearchResults by vm.peerSearchResults.collectAsStateWithLifecycle()
+    val pendingDeepLink by vm.pendingDeepLink.collectAsStateWithLifecycle()
+    val ledgerWarning by vm.ledgerWarning.collectAsStateWithLifecycle()
+    val groupMembers by remember(activeChatId) {
+        vm.observeGroupMembers(activeChatId ?: "")
+    }.collectAsStateWithLifecycle(initialValue = emptyList())
 
     var currentTab by rememberSaveable { mutableStateOf(RootTab.CHATS) }
     val snackbarHostState = remember { SnackbarHostState() }
@@ -271,6 +299,40 @@ private fun AetherMeshRoot(
         onDownload = { vm.downloadAndInstallUpdate(it) },
         onDismiss = { vm.dismissUpdate() }
     )
+
+    pendingDeepLink?.let { parsed ->
+        AlertDialog(
+            onDismissRequest = { vm.dismissDeepLink() },
+            title = { Text(stringResource(R.string.deep_link_title)) },
+            text = {
+                Column {
+                    Text(parsed.displayName)
+                    Text(parsed.nodeId.take(16))
+                    if (parsed.fingerprint.isNotBlank()) {
+                        Text(
+                            stringResource(
+                                R.string.deep_link_fingerprint,
+                                parsed.fingerprint
+                            )
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    vm.confirmDeepLink { chatId ->
+                        currentTab = RootTab.CHATS
+                        vm.openChat(chatId)
+                    }
+                }) { Text(stringResource(R.string.action_create)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { vm.dismissDeepLink() }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            }
+        )
+    }
 
     LaunchedEffect(notificationWarning) {
         notificationWarning?.let { msg ->
@@ -469,7 +531,43 @@ private fun AetherMeshRoot(
                 onEditMessage = vm::editMessage,
                 onDeleteForEveryone = vm::deleteMessageForEveryone,
                 onDeleteForMe = vm::deleteMessageForMe,
-                dhtDiagnostic = vm.dhtDiagnosticsLine()
+                dhtDiagnostic = vm.dhtDiagnosticsLine(),
+                typingNames = typingByChat[chat.chatId]?.values?.map { t ->
+                    peers.firstOrNull { it.nodeId == t.peerNodeId }?.displayName
+                        ?: t.peerNodeId.take(8)
+                } ?: emptyList(),
+                allChats = allChats,
+                wallpaper = settings.chatWallpaper,
+                fontScalePercent = settings.fontScalePercent,
+                ledgerWarning = ledgerWarning,
+                groupMembers = groupMembers,
+                peerNames = peers.associate { it.nodeId to it.displayName },
+                onTyping = { typing -> vm.sendTyping(chat.chatId, typing) },
+                onDraftChange = { draft -> vm.setChatDraft(chat.chatId, draft) },
+                onSendScheduled = { text, at ->
+                    vm.sendTextMessage(chat.chatId, text, null, at)
+                },
+                onSendSticker = { emoji -> vm.sendSticker(chat.chatId, emoji) },
+                onCreatePoll = { q, opts -> vm.createPoll(chat.chatId, q, opts) },
+                onVotePoll = vm::votePoll,
+                onForward = vm::forwardMessage,
+                onExportChat = {
+                    vm.exportChat(chat.chatId) { text ->
+                        val send = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_SUBJECT, chat.title)
+                            putExtra(Intent.EXTRA_TEXT, text)
+                        }
+                        runCatching {
+                            context.startActivity(Intent.createChooser(send, null))
+                        }
+                    }
+                },
+                onLedgerCrossCheck = { vm.requestLedgerCrossCheck(chat.chatId) },
+                onRetryMedia = { msg -> vm.retryMediaDownload(msg.messageId) },
+                onGroupAdmin = { action, target ->
+                    vm.groupAdminAction(chat.chatId, action, target)
+                }
             )
         } else {
             Scaffold(
@@ -580,8 +678,8 @@ private fun AetherMeshRoot(
                                             onSelectFolder = vm::selectFolder,
                                             onSearchQueryChange = vm::updateSearchQuery,
                                             onOpenChat = vm::openChat,
-                                            onCreateConversation = { title, type, ttl ->
-                                                vm.createConversation(title, type, ttl) { vm.openChat(it) }
+                                            onCreateConversation = { title, type, ttl, members ->
+                                                vm.createConversation(title, type, ttl, members) { vm.openChat(it) }
                                             },
                                             onAddDirectPeer = { name, ip, port, nodeId ->
                                                 vm.addDirectPeer(name, ip, port, nodeId) { vm.openChat(it) }
@@ -595,6 +693,25 @@ private fun AetherMeshRoot(
                                             onOpenRequestsSheet = vm::openRequestsSheet,
                                             onOpenQrScanner = { vm.openQrScanner(true) },
                                             onOpenMyQrCard = { vm.openMyQrSheet(true) },
+                                            typingChatIds = typingByChat.keys,
+                                            showArchived = showArchived,
+                                            onSetShowArchived = vm::setShowArchived,
+                                            messageSearchResults = messageSearchResults,
+                                            peerSearchResults = peerSearchResults,
+                                            onChatPin = { c, v -> vm.setChatPinned(c.chatId, v) },
+                                            onChatMute = { c, v -> vm.setChatMuted(c.chatId, v) },
+                                            onChatArchive = { c, v -> vm.setChatArchived(c.chatId, v) },
+                                            onChatDelete = { c -> vm.deleteChatLocal(c.chatId) },
+                                            onChatLeave = { c -> vm.leaveChat(c.chatId) },
+                                            onChatBlock = { c, v ->
+                                                c.peerNodeId?.let { vm.setPeerBlocked(it, v) }
+                                            },
+                                            onChatNotifications = { c, v ->
+                                                vm.setChatNotifications(c.chatId, v)
+                                            },
+                                            onChatFolder = { c, f ->
+                                                vm.setChatCustomFolder(c.chatId, f)
+                                            },
                                             modifier = Modifier.weight(0.44f)
                                         )
                                         VerticalDivider(color = ObsidianOutline)
@@ -630,7 +747,43 @@ private fun AetherMeshRoot(
                                                     onEditMessage = vm::editMessage,
                                                     onDeleteForEveryone = vm::deleteMessageForEveryone,
                                                     onDeleteForMe = vm::deleteMessageForMe,
-                                                    dhtDiagnostic = vm.dhtDiagnosticsLine()
+                                                    dhtDiagnostic = vm.dhtDiagnosticsLine(),
+                                                    typingNames = typingByChat[chat.chatId]?.values?.map { t ->
+                                                        peers.firstOrNull { it.nodeId == t.peerNodeId }?.displayName
+                                                            ?: t.peerNodeId.take(8)
+                                                    } ?: emptyList(),
+                                                    allChats = allChats,
+                                                    wallpaper = settings.chatWallpaper,
+                                                    fontScalePercent = settings.fontScalePercent,
+                                                    ledgerWarning = ledgerWarning,
+                                                    groupMembers = groupMembers,
+                                                    peerNames = peers.associate { it.nodeId to it.displayName },
+                                                    onTyping = { typing -> vm.sendTyping(chat.chatId, typing) },
+                                                    onDraftChange = { draft -> vm.setChatDraft(chat.chatId, draft) },
+                                                    onSendScheduled = { text, at ->
+                                                        vm.sendTextMessage(chat.chatId, text, null, at)
+                                                    },
+                                                    onSendSticker = { emoji -> vm.sendSticker(chat.chatId, emoji) },
+                                                    onCreatePoll = { q, opts -> vm.createPoll(chat.chatId, q, opts) },
+                                                    onVotePoll = vm::votePoll,
+                                                    onForward = vm::forwardMessage,
+                                                    onExportChat = {
+                                                        vm.exportChat(chat.chatId) { text ->
+                                                            val send = Intent(Intent.ACTION_SEND).apply {
+                                                                type = "text/plain"
+                                                                putExtra(Intent.EXTRA_SUBJECT, chat.title)
+                                                                putExtra(Intent.EXTRA_TEXT, text)
+                                                            }
+                                                            runCatching {
+                                                                context.startActivity(Intent.createChooser(send, null))
+                                                            }
+                                                        }
+                                                    },
+                                                    onLedgerCrossCheck = { vm.requestLedgerCrossCheck(chat.chatId) },
+                                                    onRetryMedia = { msg -> vm.retryMediaDownload(msg.messageId) },
+                                                    onGroupAdmin = { action, target ->
+                                                        vm.groupAdminAction(chat.chatId, action, target)
+                                                    }
                                                 )
                                             } else {
                                                 Box(
@@ -665,8 +818,8 @@ private fun AetherMeshRoot(
                                         onSelectFolder = vm::selectFolder,
                                         onSearchQueryChange = vm::updateSearchQuery,
                                         onOpenChat = vm::openChat,
-                                        onCreateConversation = { title, type, ttl ->
-                                            vm.createConversation(title, type, ttl) { vm.openChat(it) }
+                                        onCreateConversation = { title, type, ttl, members ->
+                                            vm.createConversation(title, type, ttl, members) { vm.openChat(it) }
                                         },
                                         onAddDirectPeer = { name, ip, port, nodeId ->
                                             vm.addDirectPeer(name, ip, port, nodeId) { vm.openChat(it) }
@@ -679,7 +832,26 @@ private fun AetherMeshRoot(
                                         onDeleteContactRequest = vm::deleteContactRequest,
                                         onOpenRequestsSheet = vm::openRequestsSheet,
                                         onOpenQrScanner = { vm.openQrScanner(true) },
-                                        onOpenMyQrCard = { vm.openMyQrSheet(true) }
+                                        onOpenMyQrCard = { vm.openMyQrSheet(true) },
+                                        typingChatIds = typingByChat.keys,
+                                        showArchived = showArchived,
+                                        onSetShowArchived = vm::setShowArchived,
+                                        messageSearchResults = messageSearchResults,
+                                        peerSearchResults = peerSearchResults,
+                                        onChatPin = { c, v -> vm.setChatPinned(c.chatId, v) },
+                                        onChatMute = { c, v -> vm.setChatMuted(c.chatId, v) },
+                                        onChatArchive = { c, v -> vm.setChatArchived(c.chatId, v) },
+                                        onChatDelete = { c -> vm.deleteChatLocal(c.chatId) },
+                                        onChatLeave = { c -> vm.leaveChat(c.chatId) },
+                                        onChatBlock = { c, v ->
+                                            c.peerNodeId?.let { vm.setPeerBlocked(it, v) }
+                                        },
+                                        onChatNotifications = { c, v ->
+                                            vm.setChatNotifications(c.chatId, v)
+                                        },
+                                        onChatFolder = { c, f ->
+                                            vm.setChatCustomFolder(c.chatId, f)
+                                        }
                                     )
                                 }
                             }
@@ -698,7 +870,8 @@ private fun AetherMeshRoot(
                                     onTogglePause = vm::toggleSwarmPause,
                                     onTogglePin = vm::toggleSwarmPin,
                                     onVerifyFile = vm::verifySwarmFile,
-                                    onDeleteFile = vm::deleteSwarmFile
+                                    onDeleteFile = vm::deleteSwarmFile,
+                                    onPlayTorrentMagnet = vm::playTorrentMagnet
                                 )
                             }
                             RootTab.MESH_VPN -> {
@@ -725,7 +898,7 @@ private fun AetherMeshRoot(
                                     globalEndpoint = globalEndpoint,
                                     torState = torState,
                                     settings = settings,
-                                    onUpdateProfile = vm::updateIdentityProfile,
+                                    onUpdateProfile = { n, b, u -> vm.updateIdentityProfile(n, b, u) },
                                     onRotateKeys = vm::rotateQuantumKeys,
                                     onRefreshGlobalNat = vm::refreshGlobalNat,
                                     onOpenMyQrCard = { vm.openMyQrSheet(true) },
@@ -743,7 +916,16 @@ private fun AetherMeshRoot(
                                     onToggleAutoUpdate = vm::setAutoUpdateCheck,
                                     onCheckForUpdates = vm::checkForUpdates,
                                     installedVersionName = vm.installedVersionName,
-                                    onShowMessage = vm::emitSnackbar
+                                    onShowMessage = vm::emitSnackbar,
+                                    onToggleTyping = vm::setTypingIndicators,
+                                    onSetThemeMode = vm::setThemeMode,
+                                    onSetFontScale = vm::setFontScalePercent,
+                                    onSetWallpaper = vm::setChatWallpaper,
+                                    onToggleAutoDownload = vm::setAutoDownloadMedia,
+                                    onToggleLanDiscovery = vm::setLanDiscovery,
+                                    onClearCache = vm::clearCache,
+                                    onStorageStats = vm::storageStats,
+                                    onResetDataUsage = vm::resetDataUsage
                                 )
                             }
                         }

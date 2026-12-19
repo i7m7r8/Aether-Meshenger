@@ -33,14 +33,16 @@ class AetherTypeConverters {
 
     @TypeConverter
     fun toContactRequestDirection(value: String): ContactRequestDirection =
-        ContactRequestDirection.valueOf(value)
+        runCatching { ContactRequestDirection.valueOf(value) }
+            .getOrDefault(ContactRequestDirection.INCOMING)
 
     @TypeConverter
     fun fromContactRequestStatus(value: ContactRequestStatus): String = value.name
 
     @TypeConverter
     fun toContactRequestStatus(value: String): ContactRequestStatus =
-        ContactRequestStatus.valueOf(value)
+        runCatching { ContactRequestStatus.valueOf(value) }
+            .getOrDefault(ContactRequestStatus.PENDING)
 }
 
 @Database(
@@ -56,8 +58,8 @@ class AetherTypeConverters {
         GroupMemberEntity::class,
         PendingMessageOpEntity::class
     ],
-    version = 6,
-    exportSchema = false
+    version = 7,
+    exportSchema = true
 )
 @TypeConverters(AetherTypeConverters::class)
 abstract class AppDatabase : RoomDatabase() {
@@ -162,6 +164,30 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE local_identity ADD COLUMN username TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE local_identity ADD COLUMN profilePhotoUri TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE peers ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE peers ADD COLUMN username TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE peers ADD COLUMN bio TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE peers ADD COLUMN profilePhotoUri TEXT NOT NULL DEFAULT ''")
+            db.execSQL("ALTER TABLE peers ADD COLUMN profileUpdatedAt INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE chats ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE chats ADD COLUMN draft TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE chats ADD COLUMN mutedUntilMs INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE chats ADD COLUMN customFolder TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE chats ADD COLUMN notificationsEnabled INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE messages ADD COLUMN forwardedFrom TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE messages ADD COLUMN scheduledAtMs INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE group_members ADD COLUMN role TEXT NOT NULL DEFAULT 'member'")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_messages_chatId ON messages(chatId)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_pending_message_ops_messageId ON pending_message_ops(messageId)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_contact_requests_peerNodeId ON contact_requests(peerNodeId)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_outbox_peer_nextRetry ON outbox(peerNodeId, nextRetryAt)")
+            }
+        }
+
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -169,7 +195,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "aethermesh_vault.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
                     .build()
                     .also { INSTANCE = it }
             }

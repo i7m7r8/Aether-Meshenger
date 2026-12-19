@@ -51,11 +51,11 @@ object EndpointPolicy {
     }
 
     fun isUsablePublicIp(ip: String?): Boolean =
-        !ip.isNullOrBlank() && !isPrivateIp(ip) && !ip.endsWith(".onion", true)
+        FeaturePolicy.isStrictIpv4(ip) && !isPrivateIp(ip)
 
     fun isUsableLanIp(ip: String?): Boolean =
-        !ip.isNullOrBlank() && isPrivateIp(ip) && !ip.startsWith("127.") &&
-            !ip.endsWith(".onion", true)
+        FeaturePolicy.isStrictIpv4(ip) && isPrivateIp(ip) &&
+            !ip!!.startsWith("127.")
 
     /** RFC1918 only: QR LAN hint must be a WiFi/Ethernet address, never
      *  CGNAT (100.64/10, carrier) or link-local. */
@@ -380,6 +380,14 @@ object EndpointPolicy {
                 it.lanIp?.let { ip -> known.add(ip to LISTEN_PORT) }
             }
         }
+        // DHT values are unauthenticated: anyone can announce an
+        // endpoint under a peer's infohash, and stale announces linger
+        // ~30 min. Endpoints on an IP we already associate with this
+        // peer (authenticated/public) outrank foreign IPs regardless
+        // of votes; foreign endpoints stay as later fallbacks.
+        val knownIps = setOfNotNull(
+            candidate?.lastAuthenticatedIp, candidate?.publicIp
+        ).filter { isUsablePublicIp(it) }.toSet()
         val ranked = resolved
             .filter { (ip, port) -> ip.isNotBlank() && port in 1..65535 }
             .map { normalizeLanPair(it.first, it.second) }
@@ -387,6 +395,7 @@ object EndpointPolicy {
             .sortedWith(
                 compareBy<Pair<String, Int>> { if (it in demoted) 1 else 0 }
                     .thenBy { (ip, port) -> if (isPoisonPublicPair(ip, port)) 1 else 0 }
+                    .thenByDescending { it.first in knownIps }
                     .thenByDescending { votes[it] ?: 0 }
                     .thenByDescending { it in known }
             )
@@ -414,6 +423,53 @@ object EndpointPolicy {
             }
         }
         return firstWave + overflow
+    }
+
+    /**
+     * NAT hairpin candidates for AP-isolation / same-router peers:
+     * when the peer is on our LAN subnet (or shares our public IP)
+     * but LAN unicast/broadcast is blocked by AP isolation, the
+     * router's public IP at the listen port may loop back to the
+     * peer (UPnP mapping / NAT loopback). This is the poison shape
+     * as a stored pair, so it is only ever an extra race attempt,
+     * never persisted as the peer route.
+     */
+    fun hairpinEndpoints(
+        candidate: PeerEndpointCandidate?,
+        primaryHost: String?,
+        myPublicIp: String?,
+        localLanIp: String?
+    ): List<Pair<String, Int>> {
+        val lanIps = listOfNotNull(candidate?.lanIp, primaryHost)
+            .filter { isUsableLanIp(it) }
+        val sameLan = lanIps.any { sameSubnet(it, localLanIp) }
+        val peerPublicIp = candidate?.publicIp?.takeIf { isUsablePublicIp(it) }
+        val samePublic = peerPublicIp != null && peerPublicIp == myPublicIp
+        if (!sameLan && !samePublic) return emptyList()
+        val ips = linkedSetOf<String>()
+        peerPublicIp?.let { ips.add(it) }
+        myPublicIp?.takeIf { isUsablePublicIp(it) }?.let { ips.add(it) }
+        return ips.map { it to LISTEN_PORT }
+    }
+
+    /** A DHT-resolved endpoint is unverified until an authenticated
+     *  HELLO_ACK from the peer proves it. SECURE frames must not be
+     *  sprayed at foreign/stale DHT values without that proof;
+     *  endpoints already known/authenticated for this peer skip it. */
+    fun dhtEndpointNeedsHello(
+        endpoint: Pair<String, Int>,
+        candidate: PeerEndpointCandidate?
+    ): Boolean {
+        if (candidate == null) return true
+        val known = setOfNotNull(
+            candidate.lastAuthenticatedIp?.takeIf {
+                candidate.lastAuthenticatedPort > 0
+            }?.let { normalizeLanPair(it, candidate.lastAuthenticatedPort) },
+            candidate.publicIp?.takeIf { candidate.publicPort > 0 }
+                ?.let { it to candidate.publicPort },
+            candidate.lanIp?.let { it to LISTEN_PORT }
+        )
+        return endpoint !in known
     }
 
     /** Punch targets for a candidate: authenticated first, then LAN,

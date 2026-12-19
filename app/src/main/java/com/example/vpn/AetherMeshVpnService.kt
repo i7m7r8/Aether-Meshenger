@@ -3,6 +3,7 @@ package com.example.vpn
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.VpnService
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -274,9 +275,8 @@ class AetherMeshVpnService : VpnService() {
                 intent?.getStringExtra(EXTRA_OWN_NODE_ID)
                     ?.takeIf { it.isNotBlank() }
                     ?.let { setOwnNodeId(it) }
-                // EXTRA_TOR_MODE / EXTRA_KILL_SWITCH / EXTRA_SPLIT_LAN are
-                // accepted for compatibility and deliberately ignored:
-                // this VPN has no Tor routing and no kill switch.
+                killSwitchRef = intent?.getBooleanExtra(EXTRA_KILL_SWITCH, false) == true
+                splitLanRef = intent?.getBooleanExtra(EXTRA_SPLIT_LAN, false) == true
                 if (startVpnTunnel()) START_STICKY else START_NOT_STICKY
             }
         }
@@ -325,6 +325,27 @@ class AetherMeshVpnService : VpnService() {
                 .addRoute(MeshAddressing.MESH_NETWORK, MeshAddressing.MESH_PREFIX_LENGTH)
                 .setMtu(MTU)
                 .setBlocking(true)
+            if (killSwitchRef) {
+                // Kill switch: capture all IPv4; non-mesh packets are
+                // dropped + counted in handleOutbound instead of
+                // leaking outside the mesh.
+                builder.addRoute("0.0.0.0", 0)
+                if (splitLanRef && Build.VERSION.SDK_INT >= 31) {
+                    // Split-LAN: private ranges bypass the TUN.
+                    listOf(
+                        "10.0.0.0" to 8, "172.16.0.0" to 12,
+                        "192.168.0.0" to 16, "169.254.0.0" to 16
+                    ).forEach { (addr, prefix) ->
+                        runCatching {
+                            builder.excludeRoute(
+                                android.net.IpPrefix(
+                                    java.net.InetAddress.getByName(addr), prefix
+                                )
+                            )
+                        }
+                    }
+                }
+            }
             // No DNS server is advertised: this VPN resolves nothing and
             // must not blackhole the device's DNS.
             try {
@@ -493,6 +514,8 @@ class AetherMeshVpnService : VpnService() {
 
         @Volatile
         private var ownNodeIdRef: String? = null
+        @Volatile private var killSwitchRef: Boolean = false
+        @Volatile private var splitLanRef: Boolean = false
 
         /** Immutable snapshots, swapped atomically; safe to read from any thread. */
         @Volatile
@@ -711,8 +734,12 @@ class AetherMeshVpnService : VpnService() {
                 virtualIp = ownIp,
                 packetsEncrypted = txPacketsRef.get(),
                 packetsDroppedKillSwitch = packetsDroppedRef.get(),
-                activeExitMode = "Mesh-only (10.66.0.0/16)",
-                killSwitchActive = false
+                activeExitMode = if (killSwitchRef) {
+                    "Kill switch (non-mesh dropped)"
+                } else {
+                    "Mesh-only (10.66.0.0/16)"
+                },
+                killSwitchActive = running && killSwitchRef
             )
         }
     }

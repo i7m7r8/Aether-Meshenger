@@ -179,14 +179,27 @@ class UpdateManager(private val context: Context) {
             if (conn.responseCode !in 200..299) {
                 throw IllegalStateException("GitHub returned HTTP ${conn.responseCode}")
             }
-            return conn.inputStream.bufferedReader().use { it.readText() }
+            return conn.inputStream.bufferedReader().use {
+                it.readText().take(1_048_576)
+            }
         } finally {
             conn.disconnect()
         }
     }
 
     private fun open(url: String): HttpURLConnection {
-        val conn = URL(url).openConnection() as HttpURLConnection
+        // HTTPS-only + GitHub host allowlist (manifest is unsigned;
+        // APK hash + signing-cert pin below are the trust anchor).
+        val parsed = URL(url)
+        require(parsed.protocol == "https") { "Update URL must be https" }
+        require(
+            parsed.host in setOf(
+                "api.github.com", "github.com",
+                "objects.githubusercontent.com",
+                "release-assets.githubusercontent.com"
+            )
+        ) { "Update host not allowed: ${parsed.host}" }
+        val conn = parsed.openConnection() as HttpURLConnection
         conn.connectTimeout = 20_000
         conn.readTimeout = 60_000
         conn.instanceFollowRedirects = true
@@ -211,6 +224,9 @@ class UpdateManager(private val context: Context) {
                         if (n <= 0) break
                         out.write(buffer, 0, n)
                         read += n
+                        require(read <= 300L * 1024 * 1024) {
+                            "Update download exceeds size cap"
+                        }
                         if (total > 0) onProgress((read * 100 / total).toInt())
                     }
                 }
@@ -225,7 +241,13 @@ class UpdateManager(private val context: Context) {
     private fun obtainApk(update: AvailableUpdate): File {
         val dir = File(context.cacheDir, "updates").apply { mkdirs() }
         val asset = update.asset
-        val outApk = File(dir, asset.fileName)
+        val safeName = asset.fileName.substringAfterLast('/')
+            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+            .takeIf { it.endsWith(".apk") } ?: "update.apk"
+        val outApk = File(dir, safeName)
+        require(outApk.canonicalFile.parentFile == dir.canonicalFile) {
+            "Bad update filename"
+        }
 
         val canDelta = asset.deltaUrl != null &&
             asset.deltaFromVersionCode == installedVersionCode() &&

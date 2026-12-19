@@ -199,6 +199,39 @@ class GlobalP2pTransport {
     @Volatile
     private var onAudioPacketReceived: ((senderNodeId: String, pcmBytes: ByteArray) -> Unit)? = null
 
+    // Receiver forensics at the datagram layer (below the engine):
+    // proves whether packets reach the socket at all.
+    private val rxCounters =
+        ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>()
+    @Volatile private var lastDatagramType: String = ""
+    @Volatile private var lastDatagramFrom: String = ""
+    @Volatile private var lastDatagramAtMs: Long = 0L
+    @Volatile private var lastDatagramDrop: String = ""
+    @Volatile private var upnpControlUrl: String? = null
+    @Volatile private var upnpMappedInternalPort: Int = 0
+
+    private fun noteDatagram(type: String, from: String, drop: String? = null) {
+        rxCounters.computeIfAbsent(type) {
+            java.util.concurrent.atomic.AtomicLong(0)
+        }.incrementAndGet()
+        lastDatagramType = type
+        lastDatagramFrom = from
+        lastDatagramAtMs = System.currentTimeMillis()
+        if (drop != null) lastDatagramDrop = "$drop type=$type from=$from"
+    }
+
+    fun receiverDiagnosticsLine(): String {
+        val counters = rxCounters.entries.sortedBy { it.key }
+            .joinToString(",") { "${it.key}=${it.value.get()}" }
+        val sock = udpSocket
+        return "udp lastType=${lastDatagramType.ifBlank { "none" }} " +
+            "from=${lastDatagramFrom.ifBlank { "-" }} at=$lastDatagramAtMs " +
+            "bind=${sock?.localAddress?.hostAddress ?: "-"}:${sock?.localPort ?: 0} " +
+            "closed=${sock?.isClosed ?: true} " +
+            "lastDrop=${lastDatagramDrop.ifBlank { "none" }} " +
+            "counters=${counters.ifBlank { "none" }}"
+    }
+
     init {
         startDhtStatusCollector()
     }
@@ -297,7 +330,7 @@ class GlobalP2pTransport {
             reuseAddress = true
             receiveBufferSize = 524_288
             sendBufferSize = 524_288
-            bind(InetSocketAddress(port))
+            bind(InetSocketAddress("0.0.0.0", port))
         }
         // v1.1.9: retry the preferred port before falling back — a
         // transient holder (previous process/socket teardown) must not
@@ -359,6 +392,10 @@ class GlobalP2pTransport {
             data[4] == 0x21.toByte() && data[5] == 0x12.toByte() &&
             data[6] == 0xA4.toByte() && data[7] == 0x42.toByte()
         ) {
+            noteDatagram(
+                "STUN", "$senderIp:$senderPort",
+                if (clearnetAllowed) null else "clearnet-gated"
+            )
             if (clearnetAllowed) handleStunPacket(data, len, senderIp)
             return
         }
@@ -381,17 +418,29 @@ class GlobalP2pTransport {
         if (data[0].toInt().toChar() == 'd' &&
             mainlineDht.onIncomingUdpPacket(data, len, senderIp, senderPort)
         ) {
+            noteDatagram("DHT_KRPC", "$senderIp:$senderPort")
             return
         }
 
         // 4. AetherMesh text protocol frame.
         val text = String(data, 0, len, Charsets.UTF_8).trim()
-        if (text.isEmpty()) return
+        if (text.isEmpty()) {
+            noteDatagram("empty", "$senderIp:$senderPort", "empty-datagram")
+            return
+        }
+        val datagramType = when {
+            text.startsWith("A2|") -> text.split("|").getOrNull(1) ?: "A2"
+            else -> text.substringBefore("|").take(16)
+        }
+        noteDatagram(datagramType, "$senderIp:$senderPort")
         when {
             text.startsWith("PUNCH|") || text.startsWith("PUNCH_ACK|") -> {
                 // Hole-punch frames are clearnet rendezvous: in paranoid mode
                 // they get no reply and teach us nothing.
-                if (!clearnetAllowed) return
+                if (!clearnetAllowed) {
+                    noteDatagram(datagramType, "$senderIp:$senderPort", "clearnet-gated")
+                    return
+                }
                 parsePunchFrame(text)?.let { frame ->
                     if (frame.isAck) {
                         onPunchAckReceived(frame, senderIp, senderPort)
@@ -401,11 +450,17 @@ class GlobalP2pTransport {
                 }
             }
             text.startsWith("DHT_SYNC|") -> {
-                if (!clearnetAllowed) return
+                if (!clearnetAllowed) {
+                    noteDatagram(datagramType, "$senderIp:$senderPort", "clearnet-gated")
+                    return
+                }
                 // Strip any third-party display names / public keys an older
                 // or hostile peer gossips before the engine sees the frame;
                 // only nodeId + endpoint hints may pass, still unverified.
-                val sanitized = sanitizeDhtSyncFrame(text) ?: return
+                val sanitized = sanitizeDhtSyncFrame(text) ?: run {
+                    noteDatagram(datagramType, "$senderIp:$senderPort", "dht-sync-sanitize")
+                    return
+                }
                 forwardTextFrame(sanitized, senderIp, senderPort)
             }
             else -> forwardTextFrame(text, senderIp, senderPort)
@@ -826,7 +881,9 @@ class GlobalP2pTransport {
                 onionAddress = null,
                 publicKeyHex = "", // PUNCH is unauthenticated: no identity claim
                 verified = false,
-                reachable = true,
+                // H4: PUNCH is unauthenticated — hint only, never
+                // reachable proof and never moves a verified endpoint.
+                reachable = false,
                 lastPunchAckMs = now
             )
         )
@@ -839,18 +896,8 @@ class GlobalP2pTransport {
             lastPunchAckSentAtMs[senderKey] = now
             sendUdpText(senderIp, senderPort, buildPunchAckFrame(localNodeId, listenPort))
         }
-        // Simultaneous open: if the peer advertised a different public
-        // endpoint than its source, punch that too (rate-limited).
-        // Poison advertised pairs are already filtered above, and the
-        // source pair is the alternative that makes skipping safe.
-        if (advertisedPublicIp != null && advertisedPublicPort > 0 &&
-            (advertisedPublicIp != senderIp || advertisedPublicPort != senderPort)
-        ) {
-            startPunchBurst(
-                advertisedPublicIp, advertisedPublicPort, localNodeId, listenPort,
-                rateLimitMs = PUNCH_BURST_RATE_LIMIT_MS
-            )
-        }
+        // H4: never punch an unauthenticated advertised endpoint.
+
     }
 
     /** Incoming PUNCH_ACK: our burst got through; the endpoint is reachable. */
@@ -874,7 +921,9 @@ class GlobalP2pTransport {
                 onionAddress = null,
                 publicKeyHex = "", // PUNCH is unauthenticated: no identity claim
                 verified = false,
-                reachable = true,
+                // H4: PUNCH is unauthenticated — hint only, never
+                // reachable proof and never moves a verified endpoint.
+                reachable = false,
                 lastPunchAckMs = now
             )
         )
@@ -1055,11 +1104,20 @@ class GlobalP2pTransport {
             }
         }
         val descUrl = locationUrl ?: return null
+        // H7 SSRF guard: gateway description must be on a private LAN
+        // host, http only, bounded response.
+        val parsedDesc = runCatching { URL(descUrl) }.getOrNull() ?: return null
+        if (parsedDesc.protocol != "http" ||
+            !EndpointPolicy.isUsableLanIp(parsedDesc.host)
+        ) {
+            Log.w(TAG, "UPnP LOCATION rejected (non-LAN): ${parsedDesc.host}")
+            return null
+        }
         val descXml = (URL(descUrl).openConnection() as HttpURLConnection).run {
             connectTimeout = 2_000
             readTimeout = 2_000
             try {
-                inputStream.bufferedReader().use { it.readText() }
+                inputStream.bufferedReader().use { it.readText().take(65_536) }
             } finally {
                 disconnect()
             }
@@ -1071,6 +1129,14 @@ class GlobalP2pTransport {
 
         val baseUrl = URL(descUrl)
         val controlUrl = URL(baseUrl, controlPath)
+        if (controlUrl.protocol != "http" ||
+            !EndpointPolicy.isUsableLanIp(controlUrl.host)
+        ) {
+            Log.w(TAG, "UPnP control URL rejected: ${controlUrl.host}")
+            return null
+        }
+        upnpControlUrl = controlUrl.toString()
+        upnpMappedInternalPort = internalPort
         val localIp = resolveLocalLanIp() ?: return null
 
         listOf("TCP", "UDP").forEach { proto ->
@@ -1123,6 +1189,42 @@ class GlobalP2pTransport {
      * scope, socket, and collectors, so shutdown/start cycles are clean.
      */
     fun shutdown() {
+        // Best-effort UPnP DeletePortMapping so the router hole does
+        // not outlive the app (lease also expires in 1h).
+        val control = upnpControlUrl
+        val mappedPort = upnpMappedInternalPort
+        if (control != null && mappedPort > 0) {
+            Thread {
+                runCatching {
+                    listOf("TCP", "UDP").forEach { proto ->
+                        val body = "<?xml version=\"1.0\"?>" +
+                            "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\">" +
+                            "<s:Body><u:DeletePortMapping " +
+                            "xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\">" +
+                            "<NewRemoteHost></NewRemoteHost>" +
+                            "<NewExternalPort>$mappedPort</NewExternalPort>" +
+                            "<NewProtocol>$proto</NewProtocol>" +
+                            "</u:DeletePortMapping></s:Body></s:Envelope>"
+                        val conn = (URL(control).openConnection() as HttpURLConnection).apply {
+                            requestMethod = "POST"
+                            doOutput = true
+                            connectTimeout = 1_500
+                            readTimeout = 1_500
+                            setRequestProperty("Content-Type", "text/xml; charset=\"utf-8\"")
+                            setRequestProperty(
+                                "SOAPAction",
+                                "\"urn:schemas-upnp-org:service:WANIPConnection:1#DeletePortMapping\""
+                            )
+                        }
+                        conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                        conn.responseCode
+                        conn.disconnect()
+                    }
+                }
+            }.start()
+            upnpControlUrl = null
+            upnpMappedInternalPort = 0
+        }
         keepAliveJob?.cancel()
         receiveJob?.cancel()
         dhtStatusJob?.cancel()

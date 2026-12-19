@@ -7,12 +7,21 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
+import java.io.IOException
 
-private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "aether_settings")
+private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "aether_settings",
+    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() }
+)
 
 data class SecurityAndNetworkSettings(
     val preloadTorDaemon: Boolean = false,
@@ -29,7 +38,17 @@ data class SecurityAndNetworkSettings(
     /** Share online/last-seen presence with contacts (Signal-style). */
     val sharePresence: Boolean = true,
     /** Automatically check GitHub Releases for app updates. */
-    val autoUpdateCheck: Boolean = true
+    val autoUpdateCheck: Boolean = true,
+    /** Send/receive typing indicators (privacy toggle). */
+    val typingIndicators: Boolean = true,
+    /** system | light | dark */
+    val themeMode: String = "system",
+    val fontScalePercent: Int = 100,
+    /** none | dots | gradient */
+    val chatWallpaper: String = "none",
+    val autoDownloadMedia: Boolean = true,
+    val dataUsageTxBytes: Long = 0L,
+    val dataUsageRxBytes: Long = 0L
 )
 
 class SettingsRepository(private val context: Context) {
@@ -50,9 +69,20 @@ class SettingsRepository(private val context: Context) {
         val AUTO_UPDATE = booleanPreferencesKey("auto_update_check")
         /** v1.1.7 one-time sticky-Tor migration marker. */
         val TOR_SOCKS_MIGRATED_V117 = booleanPreferencesKey("tor_socks_migrated_v117")
+        val TYPING = booleanPreferencesKey("typing_indicators")
+        val THEME_MODE = stringPreferencesKey("theme_mode")
+        val FONT_SCALE = intPreferencesKey("font_scale_percent")
+        val WALLPAPER = stringPreferencesKey("chat_wallpaper")
+        val AUTO_DOWNLOAD = booleanPreferencesKey("auto_download_media")
+        val DATA_TX = longPreferencesKey("data_usage_tx_bytes")
+        val DATA_RX = longPreferencesKey("data_usage_rx_bytes")
     }
 
-    val settingsFlow: Flow<SecurityAndNetworkSettings> = context.dataStore.data.map { prefs ->
+    val settingsFlow: Flow<SecurityAndNetworkSettings> = context.dataStore.data
+        .catch { e ->
+            if (e is IOException) emit(emptyPreferences()) else throw e
+        }
+        .map { prefs ->
         val paranoid = prefs[Keys.TOR_PARANOID] ?: false
         val torMigrated = prefs[Keys.TOR_SOCKS_MIGRATED_V117] ?: false
         SecurityAndNetworkSettings(
@@ -75,7 +105,14 @@ class SettingsRepository(private val context: Context) {
             autoSeedSwarm = prefs[Keys.AUTO_SEED] ?: true,
             lanDiscoveryEnabled = if (paranoid) false else (prefs[Keys.LAN_DISCOVERY] ?: true),
             sharePresence = prefs[Keys.SHARE_PRESENCE] ?: true,
-            autoUpdateCheck = prefs[Keys.AUTO_UPDATE] ?: true
+            autoUpdateCheck = prefs[Keys.AUTO_UPDATE] ?: true,
+            typingIndicators = prefs[Keys.TYPING] ?: true,
+            themeMode = prefs[Keys.THEME_MODE] ?: "system",
+            fontScalePercent = (prefs[Keys.FONT_SCALE] ?: 100).coerceIn(80, 140),
+            chatWallpaper = prefs[Keys.WALLPAPER] ?: "none",
+            autoDownloadMedia = prefs[Keys.AUTO_DOWNLOAD] ?: true,
+            dataUsageTxBytes = prefs[Keys.DATA_TX] ?: 0L,
+            dataUsageRxBytes = prefs[Keys.DATA_RX] ?: 0L
         )
     }
 
@@ -175,5 +212,46 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setAutoUpdateCheck(enabled: Boolean) {
         context.dataStore.edit { it[Keys.AUTO_UPDATE] = enabled }
+    }
+
+    suspend fun setTypingIndicators(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.TYPING] = enabled }
+    }
+
+    suspend fun setThemeMode(mode: String) {
+        context.dataStore.edit {
+            it[Keys.THEME_MODE] = mode.takeIf { m -> m in setOf("system", "light", "dark") }
+                ?: "system"
+        }
+    }
+
+    suspend fun setFontScalePercent(percent: Int) {
+        context.dataStore.edit { it[Keys.FONT_SCALE] = percent.coerceIn(80, 140) }
+    }
+
+    suspend fun setChatWallpaper(wallpaper: String) {
+        context.dataStore.edit {
+            it[Keys.WALLPAPER] =
+                wallpaper.takeIf { w -> w in setOf("none", "dots", "gradient") } ?: "none"
+        }
+    }
+
+    suspend fun setAutoDownloadMedia(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.AUTO_DOWNLOAD] = enabled }
+    }
+
+    suspend fun addDataUsage(txBytes: Long, rxBytes: Long) {
+        if (txBytes <= 0 && rxBytes <= 0) return
+        context.dataStore.edit {
+            it[Keys.DATA_TX] = (it[Keys.DATA_TX] ?: 0L) + txBytes.coerceAtLeast(0)
+            it[Keys.DATA_RX] = (it[Keys.DATA_RX] ?: 0L) + rxBytes.coerceAtLeast(0)
+        }
+    }
+
+    suspend fun resetDataUsage() {
+        context.dataStore.edit {
+            it[Keys.DATA_TX] = 0L
+            it[Keys.DATA_RX] = 0L
+        }
     }
 }

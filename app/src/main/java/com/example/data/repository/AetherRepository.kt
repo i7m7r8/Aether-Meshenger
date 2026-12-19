@@ -54,6 +54,7 @@ import com.example.p2p.DecryptFailurePolicy
 import com.example.p2p.ContactPolicy
 import com.example.p2p.MessageOpsPolicy
 import com.example.p2p.TorPolicy
+import com.example.p2p.FeaturePolicy
 import com.example.data.local.PendingMessageOpEntity
 import com.example.tor.EmbeddedTorManager
 import com.example.tor.TorDaemonState
@@ -125,6 +126,433 @@ data class OutboxDiagnostics(
             "parked=$parked endpoint=$endpoint lastDiagnostic=$lastDiagnostic\n" +
             (if (dhtLine.isNotBlank()) "$dhtLine\n" else "") +
             rowDetails.joinToString("\n")
+
+    // ---------- v1.2.0 features ----------
+
+    suspend fun sendTyping(chatId: String, isTyping: Boolean) {
+        val settings = settingsRepository.settingsFlow.first()
+        if (!settings.typingIndicators) return
+        val now = System.currentTimeMillis()
+        val last = lastTypingSentMs[chatId] ?: 0L
+        if (isTyping && !FeaturePolicy.typingShouldSend(last, now, true)) return
+        lastTypingSentMs[chatId] = now
+        val chat = db.chatDao().getChat(chatId) ?: return
+        val me = db.identityDao().getIdentity() ?: return
+        when (chat.type) {
+            ChatType.DIRECT, ChatType.SECRET -> {
+                val peerId = chat.peerNodeId ?: return
+                val peer = db.peerDao().getPeer(peerId) ?: return
+                if (peer.blocked) return
+                p2pEngine.sendTyping(
+                    peerId,
+                    if (settings.torParanoidMode) peer.onionAddress else peer.ipAddress,
+                    peer.port, chatId, isTyping
+                )
+            }
+            ChatType.GROUP, ChatType.CHANNEL -> {
+                db.groupMemberDao().getMembers(chatId)
+                    .map { it.peerNodeId }
+                    .filter { it != me.nodeId }
+                    .forEach { memberId ->
+                        val peer = db.peerDao().getPeer(memberId) ?: return@forEach
+                        if (!peer.blocked) {
+                            p2pEngine.sendTyping(
+                                memberId,
+                                if (settings.torParanoidMode) {
+                                    peer.onionAddress
+                                } else {
+                                    peer.ipAddress
+                                },
+                                peer.port, chatId, isTyping
+                            )
+                        }
+                    }
+            }
+            ChatType.VAULT -> Unit
+        }
+    }
+
+    suspend fun dispatchDueScheduledMessages() {
+        val due = db.messageDao().getDueScheduled(System.currentTimeMillis())
+        val me = db.identityDao().getIdentity() ?: return
+        due.forEach { message ->
+            val chat = db.chatDao().getChat(message.chatId) ?: return@forEach
+            val now = System.currentTimeMillis()
+            val claimed = db.messageDao().markScheduledDispatching(
+                message.messageId, "SENDING", now
+            )
+            if (claimed != 1) return@forEach
+            val kind = when {
+                FeaturePolicy.isStickerPayload(message.content) -> "sticker"
+                runCatching { JSONObject(message.content) }.getOrNull()
+                    ?.optString("kind") == "poll" -> "poll"
+                else -> "msg"
+            }
+            val payload = JSONObject()
+                .put("kind", kind)
+                .put("messageId", message.messageId)
+                .put("content", message.content)
+                .put("type", message.messageType.name)
+                .put("ts", now)
+                .put("expiresInSec", chat.selfDestructSeconds)
+            if (message.replyToMessageId != null) {
+                payload.put("replyToId", message.replyToMessageId)
+            }
+            if (message.replyToPreview != null) {
+                payload.put("replyPreview", message.replyToPreview)
+            }
+            if (message.forwardedFrom.isNotBlank()) {
+                payload.put("forwardedFrom", message.forwardedFrom)
+            }
+            when (chat.type) {
+                ChatType.DIRECT, ChatType.SECRET -> {
+                    val peer = chat.peerNodeId?.let { db.peerDao().getPeer(it) }
+                    if (peer == null || peer.blocked) {
+                        db.messageDao().updateDeliveryStatus(message.messageId, "FAILED")
+                    } else {
+                        scope.launch {
+                            sendSecurePayload(peer, payload, message.messageId)
+                        }
+                    }
+                }
+                ChatType.GROUP, ChatType.CHANNEL -> {
+                    val members = db.groupMemberDao().getMembers(chat.chatId)
+                        .map { it.peerNodeId }.filter { it != me.nodeId }
+                    val peers = members.mapNotNull { db.peerDao().getPeer(it) }
+                        .filter { !it.blocked }
+                    if (peers.isEmpty()) {
+                        db.messageDao().updateDeliveryStatus(message.messageId, "FAILED")
+                    } else {
+                        val groupPayload = JSONObject(payload.toString())
+                            .put("groupChatId", chat.chatId)
+                            .put("groupTitle", chat.title)
+                            .put("groupType", chat.type.name)
+                            .put("groupMembers", JSONArray(members + me.nodeId))
+                        peers.forEach { peer ->
+                            scope.launch {
+                                sendSecurePayload(peer, groupPayload, message.messageId)
+                            }
+                        }
+                    }
+                }
+                ChatType.VAULT -> db.messageDao().updateDeliveryStatus(
+                    message.messageId, "SENT"
+                )
+            }
+        }
+    }
+
+    suspend fun searchMessages(query: String): List<MessageEntity> {
+        val clean = query.trim().replace("%", "").replace("_", "")
+            .replace("\\", "")
+        if (clean.length < 2) return emptyList()
+        return db.messageDao().searchMessages(clean)
+    }
+
+    suspend fun searchPeers(query: String): List<PeerEntity> {
+        val clean = query.trim().removePrefix("@")
+            .replace("%", "").replace("_", "")
+        if (clean.isBlank()) return emptyList()
+        return db.peerDao().searchPeers(clean.lowercase())
+    }
+
+    suspend fun setChatArchived(chatId: String, archived: Boolean) =
+        db.chatDao().setArchived(chatId, archived)
+
+    suspend fun setChatPinned(chatId: String, pinned: Boolean) =
+        db.chatDao().setPinned(chatId, pinned)
+
+    /** mutedUntilMs is the single source of truth; isMuted is kept
+     *  synced only as a display cache. Indefinite mute = MAX_VALUE. */
+    suspend fun setChatMuted(chatId: String, muted: Boolean, untilMs: Long = 0L) =
+        db.chatDao().setMuted(
+            chatId, muted,
+            if (!muted) 0L else if (untilMs > 0L) untilMs else Long.MAX_VALUE
+        )
+
+    suspend fun setChatDraft(chatId: String, draft: String) =
+        db.chatDao().setDraft(chatId, draft.take(4_000))
+
+    suspend fun setChatCustomFolder(chatId: String, folder: String) =
+        db.chatDao().setCustomFolder(chatId, folder.trim().take(40))
+
+    suspend fun setChatNotifications(chatId: String, enabled: Boolean) =
+        db.chatDao().setNotificationsEnabled(chatId, enabled)
+
+    suspend fun deleteChatLocal(chatId: String) {
+        db.messageDao().deleteMessagesForChat(chatId)
+        db.groupMemberDao().deleteForChat(chatId)
+        db.chatDao().deleteChat(chatId)
+    }
+
+    suspend fun leaveChat(chatId: String) {
+        val chat = db.chatDao().getChat(chatId) ?: return
+        val me = db.identityDao().getIdentity() ?: return
+        if (chat.type == ChatType.GROUP || chat.type == ChatType.CHANNEL) {
+            fanOutMessageOp(
+                chat,
+                JSONObject().put("kind", "group_admin")
+                    .put("action", "leave").put("targetNodeId", me.nodeId)
+            )
+            db.groupMemberDao().remove(chatId, me.nodeId)
+        }
+        db.chatDao().setArchived(chatId, true)
+    }
+
+    suspend fun setPeerBlocked(peerNodeId: String, blocked: Boolean) {
+        if (db.peerDao().getPeer(peerNodeId) == null) {
+            // Stub row so blocking an unknown nodeId sticks.
+            db.peerDao().upsertPeer(
+                PeerEntity(
+                    nodeId = peerNodeId,
+                    displayName = "Peer ${peerNodeId.take(6)}",
+                    onionAddress = "", ipAddress = "", port = 0,
+                    meshVirtualIp = "", publicKeyHex = peerNodeId,
+                    latencyMs = 0, isOnline = false, isVerified = false,
+                    hopCount = 0, lastSeenAt = 0L,
+                    avatarColorHex = 0xFF607D8B, blocked = blocked
+                )
+            )
+        } else {
+            db.peerDao().setBlocked(peerNodeId, blocked)
+        }
+        if (blocked) {
+            _typingByChat.update { current ->
+                current.mapValues { (_, peers) -> peers - peerNodeId }
+                    .filterValues { it.isNotEmpty() }
+            }
+            if (_incomingCall.value?.peerNodeId == peerNodeId) {
+                clearIncomingCallState()
+            }
+        }
+    }
+
+    suspend fun forwardMessage(message: MessageEntity, targetChatId: String) {
+        val poll = runCatching { JSONObject(message.content) }.getOrNull()
+        val content = if (poll?.optString("kind") == "poll") {
+            JSONObject()
+                .put("kind", "poll")
+                .put("question", poll.optString("question"))
+                .put("options", poll.optJSONArray("options") ?: JSONArray())
+                .put("votes", JSONObject())
+                .toString()
+        } else {
+            message.content
+        }
+        sendMessage(
+            chatId = targetChatId,
+            content = content,
+            messageType = message.messageType,
+            attachmentUri = message.attachmentUri,
+            attachmentName = message.attachmentName,
+            attachmentCid = message.attachmentCid,
+            attachmentSizeBytes = message.attachmentSizeBytes,
+            voiceDurationSec = message.voiceDurationSec,
+            forwardedFrom = message.senderName,
+            wireKind = when {
+                poll?.optString("kind") == "poll" -> "poll"
+                FeaturePolicy.isStickerPayload(message.content) -> "sticker"
+                else -> "msg"
+            }
+        )
+    }
+
+    suspend fun createPoll(chatId: String, question: String, options: List<String>) {
+        val cleanOptions = options.map { it.trim() }.filter { it.isNotBlank() }
+            .take(10)
+        if (question.isBlank() || cleanOptions.size < 2) return
+        val content = JSONObject()
+            .put("kind", "poll")
+            .put("question", question.trim().take(300))
+            .put("options", JSONArray(cleanOptions))
+            .put("votes", JSONObject())
+            .toString()
+        sendMessage(
+            chatId = chatId, content = content,
+            messageType = MessageType.TEXT, wireKind = "poll"
+        )
+    }
+
+    suspend fun votePoll(message: MessageEntity, optionIndex: Int) {
+        val current = db.messageDao().getMessage(message.messageId) ?: return
+        val poll = runCatching { JSONObject(current.content) }.getOrNull() ?: return
+        if (poll.optString("kind") != "poll") return
+        val options = poll.optJSONArray("options") ?: return
+        if (optionIndex !in 0 until options.length()) return
+        val me = db.identityDao().getIdentity() ?: return
+        val votes = poll.optJSONObject("votes") ?: JSONObject()
+        votes.put(me.nodeId.take(16), optionIndex)
+        poll.put("votes", votes)
+        db.messageDao().updateContent(current.messageId, poll.toString())
+        val chat = db.chatDao().getChat(current.chatId) ?: return
+        scope.launch {
+            fanOutMessageOp(
+                chat,
+                JSONObject().put("kind", "poll_vote")
+                    .put("messageId", current.messageId)
+                    .put("optionIndex", optionIndex)
+            )
+        }
+    }
+
+    suspend fun sendSticker(chatId: String, emoji: String) {
+        if (emoji !in FeaturePolicy.STICKER_PACK) return
+        sendMessage(
+            chatId = chatId, content = "sticker:$emoji",
+            messageType = MessageType.TEXT, wireKind = "sticker"
+        )
+    }
+
+    suspend fun exportChat(chatId: String): String {
+        val chat = db.chatDao().getChat(chatId) ?: return ""
+        val messages = db.messageDao().getMessagesForChatOnce(chatId)
+        val format = java.text.SimpleDateFormat(
+            "yyyy-MM-dd HH:mm", java.util.Locale.US
+        )
+        return buildString {
+            appendLine("AetherMesh chat export: ${chat.title}")
+            appendLine("Exported: ${format.format(java.util.Date())}")
+            appendLine()
+            messages.filter { !it.hiddenForMe }.forEach { message ->
+                val body = when {
+                    message.deletedAt > 0 -> "[deleted]"
+                    FeaturePolicy.isStickerPayload(message.content) ->
+                        message.content.removePrefix("sticker:")
+                    else -> previewFor(message)
+                }
+                appendLine(
+                    "[${format.format(java.util.Date(message.timestamp))}] " +
+                        "${message.senderName}: $body"
+                )
+            }
+        }
+    }
+
+    data class StorageStats(
+        val cacheBytes: Long,
+        val mediaBytes: Long,
+        val partialBytes: Long
+    )
+
+    private fun directoryBytes(dir: File?): Long {
+        if (dir == null || !dir.exists()) return 0L
+        return dir.walkTopDown().filter { it.isFile }
+            .sumOf { runCatching { it.length() }.getOrDefault(0L) }
+    }
+
+    fun storageStats(): StorageStats {
+        val mediaDir = File(context.filesDir, "chat_media")
+        val partial = mediaDir.listFiles()
+            ?.filter { it.name.endsWith(".part") }
+            ?.sumOf { it.length() } ?: 0L
+        return StorageStats(
+            cacheBytes = directoryBytes(context.cacheDir),
+            mediaBytes = directoryBytes(mediaDir),
+            partialBytes = partial
+        )
+    }
+
+    fun clearCache(): Long {
+        val before = storageStats()
+        context.cacheDir?.listFiles()?.forEach { it.deleteRecursively() }
+        File(context.filesDir, "chat_media").listFiles()
+            ?.filter { it.name.endsWith(".part") }
+            ?.forEach { it.delete() }
+        val after = storageStats()
+        return (before.cacheBytes + before.partialBytes -
+            after.cacheBytes - after.partialBytes).coerceAtLeast(0L)
+    }
+
+    fun observeGroupMembers(chatId: String): Flow<List<GroupMemberEntity>> =
+        db.groupMemberDao().observeMembers(chatId)
+
+    suspend fun groupAdminAction(
+        chatId: String, action: String, targetNodeId: String? = null,
+        title: String? = null
+    ): String? {
+        val chat = db.chatDao().getChat(chatId) ?: return "Chat not found"
+        val me = db.identityDao().getIdentity() ?: return "No identity"
+        val myRole = groupRole(chatId, me.nodeId)
+        if (myRole !in setOf("owner", "admin")) {
+            return "Only group admins can do that"
+        }
+        when (action) {
+            "add" -> {
+                if (targetNodeId.isNullOrBlank()) return "No member selected"
+                db.groupMemberDao().upsert(
+                    GroupMemberEntity(chatId, targetNodeId, role = "member")
+                )
+                val members = db.groupMemberDao().getMembers(chatId)
+                val roles = JSONObject()
+                members.forEach { roles.put(it.peerNodeId, it.role) }
+                val peer = db.peerDao().getPeer(targetNodeId)
+                if (peer != null) {
+                    scope.launch {
+                        sendSecurePayload(
+                            peer,
+                            JSONObject().put("kind", "group_invite")
+                                .put("chatId", chatId).put("title", chat.title)
+                                .put("type", chat.type.name)
+                                .put(
+                                    "members",
+                                    JSONArray(members.map { it.peerNodeId })
+                                )
+                                .put("roles", roles)
+                        )
+                    }
+                }
+            }
+            "remove" -> {
+                if (targetNodeId.isNullOrBlank()) return "No member selected"
+                if (groupRole(chatId, targetNodeId) == "owner") {
+                    return "The owner cannot be removed"
+                }
+                db.groupMemberDao().remove(chatId, targetNodeId)
+            }
+            "promote" -> {
+                if (targetNodeId.isNullOrBlank()) return "No member selected"
+                db.groupMemberDao().setRole(chatId, targetNodeId, "admin")
+            }
+            "demote" -> {
+                if (targetNodeId.isNullOrBlank()) return "No member selected"
+                if (groupRole(chatId, targetNodeId) == "owner") {
+                    return "The owner cannot be demoted"
+                }
+                db.groupMemberDao().setRole(chatId, targetNodeId, "member")
+            }
+            "title" -> {
+                val clean = title?.trim()?.take(80).orEmpty()
+                if (clean.isBlank()) return "Title is empty"
+                db.chatDao().upsertChat(chat.copy(title = clean))
+            }
+            else -> return "Unknown action"
+        }
+        refreshGroupMemberCount(chatId)
+        scope.launch {
+            fanOutMessageOp(
+                chat,
+                JSONObject().put("kind", "group_admin")
+                    .put("action", action)
+                    .put("targetNodeId", targetNodeId ?: "")
+                    .put("title", title ?: "")
+            )
+        }
+        return null
+    }
+
+    suspend fun requestLedgerCrossCheck(chatId: String) {
+        val chat = db.chatDao().getChat(chatId) ?: return
+        _ledgerWarning.value = null
+        fanOutMessageOp(
+            chat,
+            JSONObject().put("kind", "ledger_head")
+                .put("chatId", chatId)
+                .put("head", chat.chainHeadHash)
+                .put("height", chat.blockHeight)
+                .put("request", true)
+        )
+    }
+
 
     companion object {
         /** The ONE diagnostics builder (repository + UI share it):
@@ -223,6 +651,25 @@ class AetherRepository(
     private val _callSignalingWarning = MutableStateFlow<String?>(null)
     /** Set when call signaling was not ACKed (short-TTL queued). */
     val callSignalingWarning: StateFlow<String?> = _callSignalingWarning.asStateFlow()
+
+    data class TypingState(
+        val peerNodeId: String,
+        val chatId: String,
+        val receivedAtMs: Long
+    )
+
+    private val _typingByChat =
+        MutableStateFlow<Map<String, Map<String, TypingState>>>(emptyMap())
+    /** chatId -> peerNodeId -> live typing (group-safe, 5s expiry). */
+    val typingByChat: StateFlow<Map<String, Map<String, TypingState>>> =
+        _typingByChat.asStateFlow()
+
+    /** Serializes reaction/poll JSON read-modify-write. */
+    private val messageOpMutex = kotlinx.coroutines.sync.Mutex()
+    private val lastTypingSentMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    private val _ledgerWarning = MutableStateFlow<String?>(null)
+    val ledgerWarning: StateFlow<String?> = _ledgerWarning.asStateFlow()
 
     private fun setQueuedReason(peerNodeId: String, reason: String?) {
         _queuedReasons.update { cur ->
@@ -398,11 +845,56 @@ class AetherRepository(
         p2pEngine.setSecureFrameHandler { event -> handleSecureFrame(event) }
         p2pEngine.setContactFrameHandler { event -> handleContactEvent(event) }
         p2pEngine.setLanDiscoveryHandler { peerNodeId -> retryOutboxNow(peerNodeId) }
+        p2pEngine.setTypingHandler { senderNodeId, remoteChatId, isTyping ->
+            scope.launch {
+                runCatching {
+                    val settings = settingsRepository.settingsFlow.first()
+                    if (!settings.typingIndicators) return@runCatching
+                    val sender = db.peerDao().getPeer(senderNodeId)
+                    if (sender?.blocked == true) return@runCatching
+                    val chats = db.chatDao().observeAllChats().first()
+                    val resolvedChatId = chats.firstOrNull {
+                        it.chatId == remoteChatId &&
+                            (it.type == ChatType.GROUP || it.type == ChatType.CHANNEL)
+                    }?.chatId ?: chats.firstOrNull {
+                        it.peerNodeId == senderNodeId &&
+                            (it.type == ChatType.DIRECT || it.type == ChatType.SECRET)
+                    }?.chatId ?: return@runCatching
+                    _typingByChat.update { current ->
+                        val peers = current[resolvedChatId] ?: emptyMap()
+                        val next = if (isTyping) {
+                            peers + (senderNodeId to TypingState(
+                                senderNodeId, resolvedChatId,
+                                System.currentTimeMillis()
+                            ))
+                        } else {
+                            peers - senderNodeId
+                        }
+                        if (next.isEmpty()) current - resolvedChatId
+                        else current + (resolvedChatId to next)
+                    }
+                }
+            }
+        }
         observeP2pEvents()
-        scope.launch { runCatching { observeTorAndSettingsSync() }
-            .onFailure { _bootstrapError.value = "Settings/Tor sync failed: ${it.message}" } }
-        scope.launch { runCatching { observePeersForVpn() }
-            .onFailure { _bootstrapError.value = "VPN peer sync failed: ${it.message}" } }
+        scope.launch {
+            while (isActive) {
+                runCatching { observeTorAndSettingsSync() }
+                    .onFailure {
+                        _bootstrapError.value = "Settings/Tor sync failed: ${it.message}"
+                    }
+                delay(5_000)
+            }
+        }
+        scope.launch {
+            while (isActive) {
+                runCatching { observePeersForVpn() }
+                    .onFailure {
+                        _bootstrapError.value = "VPN peer sync failed: ${it.message}"
+                    }
+                delay(5_000)
+            }
+        }
         scope.launch {
             // Bootstrap with retry; each stage inside is guarded and the
             // failure is surfaced instead of silently dying.
@@ -423,7 +915,32 @@ class AetherRepository(
         }
         scope.launch {
             while (isActive) {
-                runCatching { db.messageDao().deleteExpiredMessages(System.currentTimeMillis()) }
+                runCatching {
+                    db.messageDao().deleteExpiredMessages(System.currentTimeMillis())
+                    db.pendingMessageOpDao().deleteOlderThan(
+                        System.currentTimeMillis() - FeaturePolicy.PENDING_OP_TTL_MS
+                    )
+                    val pendingCount = db.pendingMessageOpDao().countAll()
+                    if (pendingCount > FeaturePolicy.MAX_PENDING_OPS) {
+                        db.pendingMessageOpDao().deleteOldest(
+                            pendingCount - FeaturePolicy.MAX_PENDING_OPS
+                        )
+                    }
+                }
+                delay(60_000)
+            }
+        }
+        scope.launch {
+            while (isActive) {
+                runCatching { dispatchDueScheduledMessages() }
+                val now = System.currentTimeMillis()
+                _typingByChat.update { current ->
+                    current.mapValues { (_, peers) ->
+                        peers.filterValues {
+                            FeaturePolicy.typingActive(it.receivedAtMs, now)
+                        }
+                    }.filterValues { it.isNotEmpty() }
+                }
                 delay(5_000)
             }
         }
@@ -499,10 +1016,10 @@ class AetherRepository(
             val ct = cipher.doFinal(plain.toByteArray(Charsets.UTF_8))
             "ks1." + Base64.encodeToString(iv, Base64.NO_WRAP) + "." +
                 Base64.encodeToString(ct, Base64.NO_WRAP)
-        }.getOrElse {
-            // Keystore unavailable (rare OEM issue): store obfuscated rather
-            // than lose the identity; documented limit, still device-local.
-            "raw1." + Base64.encodeToString(plain.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        }.getOrElse { e ->
+            // H1 fail-closed: never write a plaintext-equivalent raw1
+            // secret. Callers surface the failure instead.
+            throw IllegalStateException("Android Keystore unavailable; refusing plaintext secret storage", e)
         }
     }
 
@@ -510,8 +1027,7 @@ class AetherRepository(
         if (wrapped.isBlank()) return null
         return runCatching {
             when {
-                wrapped.startsWith("raw1.") ->
-                    String(Base64.decode(wrapped.removePrefix("raw1."), Base64.NO_WRAP), Charsets.UTF_8)
+                wrapped.startsWith("raw1.") -> null // legacy plaintext: migration path only
                 wrapped.startsWith("ks1.") -> {
                     val parts = wrapped.split(".")
                     val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
@@ -569,9 +1085,31 @@ class AetherRepository(
                 p2pEngine.recordSendDiagnostic("poison sweep failed: ${it.message}")
             }
         var identity = db.identityDao().getIdentity()
-        val existingMaterial = identity?.let {
-            unwrapPrivateBundle(it.privateKeyBundleWrapped)
-                ?.let { plain -> runCatching { IdentityKeyMaterial.decodePrivateBundle(plain) }.getOrNull() }
+        val existingMaterial = identity?.let { row ->
+            val plain = unwrapPrivateBundle(row.privateKeyBundleWrapped)
+                ?: row.privateKeyBundleWrapped.takeIf { it.startsWith("raw1.") }?.let { raw ->
+                    // One-time migration: decode legacy raw1, immediately
+                    // re-wrap with Keystore, overwrite the row. If the
+                    // re-wrap fails, fail closed below (no silent regen).
+                    runCatching {
+                        String(
+                            Base64.decode(raw.removePrefix("raw1."), Base64.NO_WRAP),
+                            Charsets.UTF_8
+                        )
+                    }.getOrNull()?.also { decoded ->
+                        val rewrapped = wrapPrivateBundle(decoded)
+                        db.identityDao().saveIdentity(
+                            row.copy(privateKeyBundleWrapped = rewrapped)
+                        )
+                        identity = row.copy(privateKeyBundleWrapped = rewrapped)
+                        p2pEngine.recordSendDiagnostic(
+                            "legacy raw1 identity secret migrated to Keystore wrap"
+                        )
+                    }
+                }
+            plain?.let {
+                runCatching { IdentityKeyMaterial.decodePrivateBundle(it) }.getOrNull()
+            }
         }
         if (identity != null && existingMaterial == null &&
             identity.privateKeyBundleWrapped.isNotBlank()
@@ -645,14 +1183,38 @@ class AetherRepository(
         val material = identityMaterial ?: return
         sessionManager = SecureSessionManager(material, me.nodeId)
         db.ratchetSessionDao().observeAllSessions().first().forEach { row ->
-            runCatching { sessionManager?.importState(row.peerNodeId, row.sessionStateJson) }
+            runCatching {
+                val plainState = if (row.sessionStateJson.startsWith("ks1.")) {
+                    unwrapPrivateBundle(row.sessionStateJson)
+                } else {
+                    row.sessionStateJson // legacy plaintext, rewritten below
+                }
+                if (!plainState.isNullOrBlank()) {
+                    sessionManager?.importState(row.peerNodeId, plainState)
+                    if (!row.sessionStateJson.startsWith("ks1.")) {
+                        persistSession(row.peerNodeId, row.decryptFailures)
+                    }
+                } else {
+                    p2pEngine.recordSendDiagnostic(
+                        "ratchet state unwrap failed peer=${row.peerNodeId.take(8)}; session skipped"
+                    )
+                }
+            }
         }
         p2pEngine.setIdentityMaterial(material)
         p2pEngine.setSwarmPieceProvider { requesterNodeId, cid, pieceIndex ->
             val settings = settingsRepository.settingsFlow.first()
             val file = db.swarmFileDao().getFile(cid)
-            val requesterKnown = db.peerDao().getPeer(requesterNodeId) != null
-            if (file == null || file.isPaused || !file.isSeeding || !settings.autoSeedSwarm || !requesterKnown) {
+            val requester = db.peerDao().getPeer(requesterNodeId)
+            val requesterAccepted = db.contactRequestDao()
+                .getRequestByPeer(requesterNodeId)?.status ==
+                ContactRequestStatus.ACCEPTED
+            if (file == null || file.isPaused || !file.isSeeding ||
+                !settings.autoSeedSwarm || requester == null || requester.blocked ||
+                !requesterAccepted || settings.torParanoidMode ||
+                pieceIndex !in 0 until file.totalPieces ||
+                file.totalPieces > 100_000 || file.pieceSizeBytes > 4 * 1024 * 1024
+            ) {
                 null
             } else {
                 val bytes = FileChunker.readPieceBytes(context, file.localUri, pieceIndex, file.pieceSizeBytes)
@@ -818,8 +1380,7 @@ class AetherRepository(
 
     private fun isPrivateIp(ip: String): Boolean = EndpointPolicy.isPrivateIp(ip)
 
-    private fun observeTorAndSettingsSync() {
-        scope.launch {
+    private suspend fun observeTorAndSettingsSync() {
             combine(settingsRepository.settingsFlow, torManager.state) { s, t -> s to t }
                 .collect { (settings, torState) ->
                     if ((settings.preloadTorDaemon || settings.torParanoidMode) &&
@@ -846,16 +1407,19 @@ class AetherRepository(
                         }
                     }
                 }
-        }
     }
 
-    private fun observePeersForVpn() {
-        scope.launch {
+    private suspend fun observePeersForVpn() {
             db.peerDao().observeAllPeers().collect { peers ->
                 val material = identityMaterial ?: return@collect
                 val me = db.identityDao().getIdentity() ?: return@collect
                 AetherMeshVpnService.setOwnNodeId(me.nodeId)
-                val routes = peers.mapNotNull { peer ->
+                val acceptedIds = db.contactRequestDao().observeAllRequests().first()
+                    .filter { it.status == ContactRequestStatus.ACCEPTED }
+                    .map { it.peerNodeId }.toSet()
+                val routes = peers.filter {
+                    !it.blocked && (it.nodeId in acceptedIds || acceptedIds.isEmpty())
+                }.mapNotNull { peer ->
                     val keys = PeerPublicKeys.decode(peer.publicBundle) ?: return@mapNotNull null
                     MeshPeerRoute(
                         peerNodeId = peer.nodeId,
@@ -889,7 +1453,6 @@ class AetherRepository(
                     }
                 }
             }
-        }
     }
 
     // ---------- secure send / outbox ----------
@@ -903,10 +1466,16 @@ class AetherRepository(
     private suspend fun persistSession(peerNodeId: String, decryptFailures: Int? = null) {
         val state = sessionManager?.exportState(peerNodeId) ?: return
         val existing = db.ratchetSessionDao().getSession(peerNodeId)
+        val wrapped = runCatching { wrapPrivateBundle(state) }.getOrElse {
+            p2pEngine.recordSendDiagnostic(
+                "ratchet state not persisted (Keystore wrap failed) peer=${peerNodeId.take(8)}"
+            )
+            return
+        }
         db.ratchetSessionDao().upsertSession(
             RatchetSessionEntity(
                 peerNodeId = peerNodeId,
-                sessionStateJson = state,
+                sessionStateJson = wrapped,
                 decryptFailures = decryptFailures ?: existing?.decryptFailures ?: 0
             )
         )
@@ -1074,6 +1643,11 @@ class AetherRepository(
                 "sign failed peer=${peer.nodeId} type=SECURE; queued"
             )
             return false
+        }
+        scope.launch {
+            runCatching {
+                settingsRepository.addDataUsage(frame.length.toLong(), 0L)
+            }
         }
         val settings = settingsRepository.settingsFlow.first()
         val host = if (settings.torParanoidMode) peer.onionAddress else peer.ipAddress
@@ -2035,7 +2609,11 @@ class AetherRepository(
             hopCount = 1,
             lastSeenAt = System.currentTimeMillis(),
             avatarColorHex = existing?.avatarColorHex ?: avatarColorFor(nodeId),
-            publicBundle = publicBundle.ifBlank { existing?.publicBundle ?: "" }
+            publicBundle = publicBundle.ifBlank { existing?.publicBundle ?: "" },
+            blocked = existing?.blocked ?: false,
+            username = existing?.username ?: "",
+            bio = existing?.bio ?: "",
+            profilePhotoUri = existing?.profilePhotoUri ?: ""
         )
         db.peerDao().upsertPeer(peer)
         registerPeerCandidate(peer)
@@ -2087,6 +2665,12 @@ class AetherRepository(
         val keys = PeerPublicKeys.decode(event.senderPublicBundle) ?: return false
         if (IdentityCrypto.nodeIdFor(keys.ed25519Public) != event.senderNodeId) return false
         val peer = db.peerDao().getPeer(event.senderNodeId)
+        if (peer?.blocked == true) {
+            p2pEngine.recordSendDiagnostic(
+                "SECURE dropped: blocked peer=${event.senderNodeId.take(8)}"
+            )
+            return true // ACK-drop so a blocked sender does not retry-loop
+        }
         // Only accept secure payloads from known contacts (or a pending
         // outgoing request we initiated). Unknown senders must go through
         // the contact-request flow first.
@@ -2235,6 +2819,11 @@ class AetherRepository(
         if (plaintext == null) return false
         val payload = runCatching { JSONObject(String(plaintext, Charsets.UTF_8)) }.getOrNull()
             ?: return false
+        scope.launch {
+            runCatching {
+                settingsRepository.addDataUsage(0L, event.envelopeBase64.length.toLong())
+            }
+        }
         val senderPeer = peer ?: upsertPeerFromContact(
             event.senderNodeId, "Peer ${event.senderNodeId.take(6)}",
             event.remoteIp,
@@ -2271,7 +2860,7 @@ class AetherRepository(
                 )
                 scope.launch { retryOutbox(forcePeerNodeId = event.senderNodeId) }
             }
-            "msg", "media" -> handleIncomingMessage(senderPeer, payload)
+            "msg", "media", "poll", "sticker" -> handleIncomingMessage(senderPeer, payload)
             "receipt" -> {
                 val messageId = payload.optString("messageId")
                 val status = payload.optString("status")
@@ -2286,19 +2875,46 @@ class AetherRepository(
                 val messageId = payload.optString("messageId")
                 val emoji = payload.optString("emoji")
                 val msg = db.messageDao().getMessage(messageId)
-                if (msg != null && emoji.isNotBlank()) {
-                    db.messageDao().updateReactions(messageId, mergeReaction(msg.reactions, emoji))
+                if (msg != null && emoji.isNotBlank() &&
+                    canActOnMessage(senderPeer, msg, payload)
+                ) {
+                    // Authenticated sender is the userKey; a claimed
+                    // userKey in the payload is spoofable and ignored.
+                    val userKey = senderPeer.nodeId.take(16)
+                    val added = payload.optBoolean("added", true)
+                    messageOpMutex.lock()
+                    try {
+                        val fresh = db.messageDao().getMessage(messageId) ?: msg
+                        val entries = FeaturePolicy
+                            .parseReactionEntries(fresh.reactions).toMutableList()
+                        val entry = "$emoji|$userKey"
+                        if (added && entry !in entries) entries.add(entry)
+                        if (!added) entries.remove(entry)
+                        db.messageDao().updateReactions(
+                            messageId, entries.joinToString(";")
+                        )
+                    } finally {
+                        messageOpMutex.unlock()
+                    }
                 }
             }
             "pin" -> {
                 val messageId = payload.optString("messageId")
-                if (messageId.isNotBlank()) {
-                    db.messageDao().updatePinned(messageId, payload.optBoolean("pinned", true))
+                val msg = db.messageDao().getMessage(messageId)
+                if (msg != null && canActOnMessage(senderPeer, msg, payload)) {
+                    db.messageDao().updatePinned(
+                        messageId, payload.optBoolean("pinned", true)
+                    )
                 }
             }
             "edit" -> handleMessageEdit(senderPeer, payload)
             "delete" -> handleMessageDelete(senderPeer, payload)
             "group_invite" -> handleGroupInvite(senderPeer, payload)
+            "group_admin" -> handleGroupAdmin(senderPeer, payload)
+            "ttl" -> handleTtlSync(senderPeer, payload)
+            "profile" -> handleProfileSync(senderPeer, payload)
+            "poll_vote" -> handlePollVote(senderPeer, payload)
+            "ledger_head" -> handleLedgerHead(senderPeer, payload)
             "call" -> handleCallPayload(senderPeer, payload)
         }
         // Inbound SECURE is proof of a live route: flush our queued
@@ -2307,14 +2923,210 @@ class AetherRepository(
         return true
     }
 
-    private fun mergeReaction(existing: String, emoji: String): String {
-        val map = linkedMapOf<String, Int>()
-        existing.split(",").filter { it.isNotBlank() }.forEach { part ->
-            val bits = part.split(":")
-            if (bits.size == 2) map[bits[0]] = bits[1].toIntOrNull() ?: 1
+    private fun mergeReaction(existing: String, emoji: String): String =
+        FeaturePolicy.toggleReaction(existing, emoji, "legacy").first
+
+    private suspend fun isGroupMember(chatId: String, nodeId: String): Boolean =
+        db.groupMemberDao().getMember(chatId, nodeId) != null
+
+    private suspend fun groupRole(chatId: String, nodeId: String): String? =
+        db.groupMemberDao().getMember(chatId, nodeId)?.role
+
+    /** H8: message ops are scoped to a chat the sender belongs to. */
+    private suspend fun canActOnMessage(
+        sender: PeerEntity, message: MessageEntity, payload: JSONObject
+    ): Boolean {
+        val claimedChat = payload.optString("groupChatId").takeIf { it.isNotBlank() }
+        if (claimedChat != null && claimedChat != message.chatId) return false
+        val chat = db.chatDao().getChat(message.chatId) ?: return false
+        return when (chat.type) {
+            ChatType.DIRECT, ChatType.SECRET -> chat.peerNodeId == sender.nodeId
+            ChatType.GROUP, ChatType.CHANNEL -> isGroupMember(chat.chatId, sender.nodeId)
+            ChatType.VAULT -> false
         }
-        map[emoji] = (map[emoji] ?: 0) + 1
-        return map.entries.joinToString(",") { "${it.key}:${it.value}" }
+    }
+
+    private suspend fun handleTtlSync(sender: PeerEntity, payload: JSONObject) {
+        val seconds = payload.optInt("seconds", -1)
+        if (seconds !in 0..(30 * 24 * 60 * 60)) return
+        val chatId = payload.optString("groupChatId").takeIf { it.isNotBlank() }
+            ?: payload.optString("chatId").takeIf { it.isNotBlank() }
+        val chat = if (chatId != null) {
+            db.chatDao().getChat(chatId)
+        } else {
+            db.chatDao().observeAllChats().first().firstOrNull {
+                it.peerNodeId == sender.nodeId &&
+                    (it.type == ChatType.DIRECT || it.type == ChatType.SECRET)
+            }
+        } ?: return
+        val authorized = when (chat.type) {
+            ChatType.DIRECT, ChatType.SECRET -> chat.peerNodeId == sender.nodeId
+            ChatType.GROUP, ChatType.CHANNEL ->
+                groupRole(chat.chatId, sender.nodeId) in setOf("owner", "admin")
+            ChatType.VAULT -> false
+        }
+        if (authorized) db.chatDao().setSelfDestruct(chat.chatId, seconds)
+    }
+
+    private suspend fun handleProfileSync(sender: PeerEntity, payload: JSONObject) {
+        val name = payload.optString("displayName").trim().take(80)
+        val bio = payload.optString("bio").trim().take(300)
+        val username = payload.optString("username").trim().lowercase()
+            .removePrefix("@").take(32)
+        var photoUri = sender.profilePhotoUri
+        val photoB64 = payload.optString("photoB64").takeIf { it.isNotBlank() }
+        if (photoB64 != null && photoB64.length <= 180_000) {
+            val bytes = runCatching {
+                QuantumCryptoEngine.decodeBase64(photoB64)
+            }.getOrNull()
+            if (bytes != null && bytes.size <= 128 * 1024) {
+                val dir = File(context.filesDir, "profile_photos").apply { mkdirs() }
+                val out = File(
+                    dir, FeaturePolicy.safeFileStem(sender.nodeId) + ".jpg"
+                )
+                val canonicalDir = dir.canonicalFile
+                if (out.canonicalFile.parentFile == canonicalDir) {
+                    out.writeBytes(bytes)
+                    photoUri = out.absolutePath
+                }
+            }
+        }
+        val updatedAt = payload.optLong("profileUpdatedAt", 0L)
+            .takeIf { it > 0L } ?: System.currentTimeMillis()
+        if (updatedAt < sender.profileUpdatedAt) return
+        db.peerDao().updateProfile(
+            sender.nodeId,
+            name.ifBlank { sender.displayName },
+            bio, username, photoUri, updatedAt
+        )
+        val direct = db.chatDao().getChat(directChatId(sender.nodeId))
+        if (direct != null && name.isNotBlank()) {
+            db.chatDao().upsertChat(direct.copy(title = name))
+        }
+    }
+
+    private suspend fun handlePollVote(sender: PeerEntity, payload: JSONObject) {
+        val messageId = payload.optString("messageId").takeIf { it.isNotBlank() }
+            ?: return
+        val optionIndex = payload.optInt("optionIndex", -1)
+        if (optionIndex < 0) return
+        val message = db.messageDao().getMessage(messageId) ?: return
+        if (!canActOnMessage(sender, message, payload)) return
+        val poll = runCatching { JSONObject(message.content) }.getOrNull() ?: return
+        if (poll.optString("kind") != "poll") return
+        val options = poll.optJSONArray("options") ?: return
+        if (optionIndex >= options.length()) return
+        messageOpMutex.lock()
+        try {
+            val fresh = db.messageDao().getMessage(messageId) ?: return
+            val freshPoll = runCatching { JSONObject(fresh.content) }
+                .getOrNull() ?: return
+            if (freshPoll.optString("kind") != "poll") return
+            val votes = freshPoll.optJSONObject("votes") ?: JSONObject()
+            votes.put(sender.nodeId.take(16), optionIndex)
+            freshPoll.put("votes", votes)
+            db.messageDao().updateContent(messageId, freshPoll.toString())
+        } finally {
+            messageOpMutex.unlock()
+        }
+    }
+
+    private suspend fun handleGroupAdmin(sender: PeerEntity, payload: JSONObject) {
+        val chatId = payload.optString("groupChatId").takeIf { it.isNotBlank() }
+            ?: payload.optString("chatId").takeIf { it.isNotBlank() } ?: return
+        val chat = db.chatDao().getChat(chatId) ?: return
+        if (chat.type != ChatType.GROUP && chat.type != ChatType.CHANNEL) return
+        val action = payload.optString("action")
+        val target = payload.optString("targetNodeId").takeIf { it.isNotBlank() }
+        val senderRole = groupRole(chatId, sender.nodeId)
+        if (action == "leave") {
+            if (target == sender.nodeId) {
+                db.groupMemberDao().remove(chatId, sender.nodeId)
+                refreshGroupMemberCount(chatId)
+            }
+            return
+        }
+        if (senderRole !in setOf("owner", "admin")) return
+        when (action) {
+            "add" -> if (target != null && NodeIdPolicy.isValidNodeId(target)) {
+                db.groupMemberDao().upsert(GroupMemberEntity(chatId, target))
+                refreshGroupMemberCount(chatId)
+            }
+            "remove" -> if (target != null &&
+                groupRole(chatId, target) != "owner"
+            ) {
+                db.groupMemberDao().remove(chatId, target)
+                refreshGroupMemberCount(chatId)
+            }
+            "promote" -> if (target != null) {
+                db.groupMemberDao().setRole(chatId, target, "admin")
+            }
+            "demote" -> if (target != null &&
+                groupRole(chatId, target) != "owner"
+            ) {
+                db.groupMemberDao().setRole(chatId, target, "member")
+            }
+            "title" -> {
+                val title = payload.optString("title").trim().take(80)
+                if (title.isNotBlank()) {
+                    db.chatDao().upsertChat(chat.copy(title = title))
+                }
+            }
+        }
+    }
+
+    private suspend fun refreshGroupMemberCount(chatId: String) {
+        val chat = db.chatDao().getChat(chatId) ?: return
+        val count = db.groupMemberDao().getMembers(chatId).size
+        db.chatDao().upsertChat(chat.copy(memberCount = count.coerceAtLeast(1)))
+    }
+
+    private suspend fun handleLedgerHead(sender: PeerEntity, payload: JSONObject) {
+        val chatId = payload.optString("chatId").takeIf { it.isNotBlank() } ?: return
+        val chat = db.chatDao().getChat(chatId) ?: return
+        val authorized = when (chat.type) {
+            ChatType.DIRECT, ChatType.SECRET -> chat.peerNodeId == sender.nodeId
+            ChatType.GROUP, ChatType.CHANNEL -> isGroupMember(chatId, sender.nodeId)
+            ChatType.VAULT -> false
+        }
+        if (!authorized) return
+        val remoteHead = payload.optString("head")
+        val remoteHeight = payload.optLong("height", -1L)
+        if (remoteHeight == chat.blockHeight &&
+            remoteHead.isNotBlank() && remoteHead != chat.chainHeadHash
+        ) {
+            _ledgerWarning.value =
+                "Ledger mismatch in ${chat.title}: same height, different chain head. " +
+                    "Verify the conversation before trusting history."
+            p2pEngine.recordSendDiagnostic(
+                "ledger mismatch chat=${chatId.take(12)} height=$remoteHeight"
+            )
+        } else {
+            p2pEngine.recordSendDiagnostic(
+                "ledger cross-check ok chat=${chatId.take(12)} " +
+                    "localHeight=${chat.blockHeight} remoteHeight=$remoteHeight"
+            )
+        }
+        if (payload.optBoolean("request", false)) {
+            scope.launch {
+                runCatching {
+                    sendSecurePayload(
+                        sender,
+                        JSONObject().put("kind", "ledger_head")
+                            .put("chatId", chatId)
+                            .put("head", chat.chainHeadHash)
+                            .put("height", chat.blockHeight)
+                            .put("request", false)
+                    )
+                }
+            }
+        }
+    }
+
+    private fun emitCallSignal(signal: RemoteCallSignal) {
+        if (!emitCallSignal(signal)) {
+            p2pEngine.recordSendDiagnostic("call signal buffer full; signal dropped")
+        }
     }
 
     private suspend fun handleGroupInvite(sender: PeerEntity, payload: JSONObject) {
@@ -2345,13 +3157,30 @@ class AetherRepository(
                 )
             )
         }
+        val roles = payload.optJSONObject("roles")
         for (i in 0 until members.length()) {
             val memberId = members.optString(i)
-            if (memberId.isNotBlank()) {
-                db.groupMemberDao().upsert(GroupMemberEntity(chatId, memberId))
+            if (memberId.isNotBlank() && NodeIdPolicy.isValidNodeId(memberId)) {
+                val existingRole = groupRole(chatId, memberId)
+                val claimed = roles?.optString(memberId)
+                    ?.takeIf { it in setOf("owner", "admin", "member") }
+                // Never let an invite silently demote a known owner/admin.
+                val role = when {
+                    existingRole == "owner" || existingRole == "admin" -> existingRole
+                    memberId == sender.nodeId -> claimed ?: "owner"
+                    else -> claimed ?: "member"
+                }
+                db.groupMemberDao().upsert(
+                    GroupMemberEntity(chatId, memberId, role = role)
+                )
             }
         }
-        db.groupMemberDao().upsert(GroupMemberEntity(chatId, sender.nodeId))
+        if (groupRole(chatId, sender.nodeId) == null) {
+            db.groupMemberDao().upsert(
+                GroupMemberEntity(chatId, sender.nodeId, role = "owner")
+            )
+        }
+        refreshGroupMemberCount(chatId)
     }
 
     private suspend fun handleCallPayload(sender: PeerEntity, payload: JSONObject) {
@@ -2366,7 +3195,7 @@ class AetherRepository(
                 if (action == "OFFER" && payload.optBoolean("restart", false)) {
                     // ICE-restart re-offer for a call already in progress:
                     // route to the call engine, no new incoming-call UI.
-                    _remoteCallSignals.tryEmit(
+                    emitCallSignal(
                         RemoteCallSignal.Offer(sender.nodeId, callId, payload.optString("sdp"), isVideo)
                     )
                     return
@@ -2383,30 +3212,43 @@ class AetherRepository(
                     context, sender.nodeId, sender.displayName, isVideo
                 )
                 if (action == "OFFER") {
-                    _remoteCallSignals.tryEmit(
+                    emitCallSignal(
                         RemoteCallSignal.Offer(sender.nodeId, callId, payload.optString("sdp"), isVideo)
                     )
                 }
             }
-            "ACCEPT" -> _remoteCallSignals.tryEmit(RemoteCallSignal.Accepted(sender.nodeId, isVideo))
-            "ANSWER" -> _remoteCallSignals.tryEmit(
+            "ACCEPT" -> emitCallSignal(RemoteCallSignal.Accepted(sender.nodeId, isVideo))
+            "ANSWER" -> emitCallSignal(
                 RemoteCallSignal.Answer(sender.nodeId, callId, payload.optString("sdp"))
             )
-            "ICE" -> _remoteCallSignals.tryEmit(
+            "ICE" -> emitCallSignal(
                 RemoteCallSignal.Ice(sender.nodeId, callId, payload.optString("candidate"))
             )
+            "ICE_BATCH" -> {
+                val candidates = payload.optJSONArray("candidates") ?: JSONArray()
+                for (i in 0 until candidates.length()) {
+                    val candidate = candidates.optString(i)
+                    if (candidate.isNotBlank()) {
+                        emitCallSignal(
+                            RemoteCallSignal.Ice(sender.nodeId, callId, candidate)
+                        )
+                    }
+                }
+            }
             "END" -> {
                 if (_incomingCall.value?.peerNodeId == sender.nodeId) {
                     _incomingCall.value = null
                     CallNotificationManager.dismissAll(context)
                 }
-                _remoteCallSignals.tryEmit(RemoteCallSignal.Ended(sender.nodeId))
+                emitCallSignal(RemoteCallSignal.Ended(sender.nodeId))
             }
         }
     }
 
     private suspend fun handleIncomingMessage(sender: PeerEntity, payload: JSONObject) {
-        val messageId = payload.optString("messageId").takeIf { it.isNotBlank() } ?: return
+        val messageId = payload.optString("messageId").takeIf {
+            it.matches(Regex("[A-Za-z0-9_-]{8,128}"))
+        } ?: return
         if (db.messageDao().getMessage(messageId) != null) {
             // Duplicate (retry after lost ACK): re-send delivery receipt
             // async so ACK-after-decrypt is not delayed by the receipt.
@@ -2438,6 +3280,28 @@ class AetherRepository(
             ensureDirectChat(sender)
         } ?: return
 
+        if (chat.type == ChatType.GROUP || chat.type == ChatType.CHANNEL) {
+            if (!isGroupMember(chat.chatId, sender.nodeId)) {
+                p2pEngine.recordSendDiagnostic(
+                    "group message dropped: sender not a member chat=${chat.chatId.take(12)}"
+                )
+                return
+            }
+            if (chat.type == ChatType.CHANNEL) {
+                val members = db.groupMemberDao().getMembers(chat.chatId)
+                val hasPrivileged = members.any { it.role in setOf("owner", "admin") }
+                val senderRole = members.firstOrNull {
+                    it.peerNodeId == sender.nodeId
+                }?.role
+                if (hasPrivileged && senderRole !in setOf("owner", "admin")) {
+                    p2pEngine.recordSendDiagnostic(
+                        "channel post dropped: sender is not owner/admin"
+                    )
+                    return
+                }
+            }
+        }
+
         val isMedia = payload.optString("kind") == "media"
         val type = runCatching { MessageType.valueOf(payload.optString("type", "TEXT")) }
             .getOrDefault(MessageType.TEXT)
@@ -2449,13 +3313,18 @@ class AetherRepository(
             content = payload.optString("caption")
             val fileName = sanitizeFileName(payload.optString("fileName", "media.bin"))
             val dataB64 = payload.optString("dataB64").takeIf { it.isNotBlank() }
-            if (dataB64 != null) {
+            if (dataB64 != null && dataB64.length <= 4_000_000) {
                 val bytes = runCatching { QuantumCryptoEngine.decodeBase64(dataB64) }.getOrNull()
-                if (bytes != null) {
+                if (bytes != null && bytes.size <= 3_000_000) {
                     val dir = File(context.filesDir, "chat_media").apply { mkdirs() }
-                    val out = File(dir, "${messageId.take(24)}_$fileName")
-                    out.writeBytes(bytes)
-                    attachmentUri = out.absolutePath
+                    val out = File(
+                        dir,
+                        FeaturePolicy.safeFileStem(messageId) + "_" + fileName
+                    )
+                    if (out.canonicalFile.parentFile == dir.canonicalFile) {
+                        out.writeBytes(bytes)
+                        attachmentUri = out.absolutePath
+                    }
                 }
             }
         }
@@ -2487,7 +3356,8 @@ class AetherRepository(
             blockIndex = nextIndex,
             prevBlockHash = prevHash,
             blockHash = blockHash,
-            deliveryStatus = "DELIVERED"
+            deliveryStatus = "DELIVERED",
+            forwardedFrom = payload.optString("forwardedFrom").take(80)
         )
         db.messageDao().insertMessage(message)
         applyPendingMessageOps(sender, messageId)
@@ -2501,7 +3371,11 @@ class AetherRepository(
                 blockHeight = nextIndex + 1
             )
         )
-        if (!isForegroundChat && !chat.isMuted) {
+        val mutedNow = chat.mutedUntilMs > System.currentTimeMillis() ||
+            (chat.isMuted && chat.mutedUntilMs == 0L)
+        if (!isForegroundChat && !mutedNow && chat.notificationsEnabled &&
+            !sender.blocked
+        ) {
             CallNotificationManager.showMessageNotification(
                 context, chat.chatId, sender.displayName, previewFor(message)
             )
@@ -2519,7 +3393,23 @@ class AetherRepository(
         // Large media: pull pieces from sender with per-piece hash verification.
         val cid = payload.optString("cid").takeIf { it.isNotBlank() }
         if (isMedia && attachmentUri == null && cid != null) {
-            scope.launch { pullMediaPieces(sender, message, payload) }
+            val settings = settingsRepository.settingsFlow.first()
+            if (settings.autoDownloadMedia) {
+                scope.launch { pullMediaPieces(sender, message, payload) }
+            } else {
+                // Keep resumable metadata for a manual download tap.
+                db.pendingMessageOpDao().upsert(
+                    PendingMessageOpEntity(
+                        opId = "media:$messageId", messageId = messageId,
+                        senderNodeId = sender.nodeId, kind = "media_meta",
+                        content = payload.toString().take(200_000),
+                        opAt = System.currentTimeMillis()
+                    )
+                )
+                p2pEngine.recordSendDiagnostic(
+                    "media download deferred (auto-download off) msg=${messageId.take(8)}"
+                )
+            }
         }
     }
 
@@ -2529,7 +3419,19 @@ class AetherRepository(
         } else previewForVisible(message)
 
     private fun previewForVisible(message: MessageEntity): String = when (message.messageType) {
-        MessageType.TEXT -> message.content.take(80)
+        MessageType.TEXT -> when {
+            FeaturePolicy.isStickerPayload(message.content) ->
+                message.content.removePrefix("sticker:")
+            message.content.startsWith("{") -> {
+                val poll = runCatching { JSONObject(message.content) }.getOrNull()
+                if (poll?.optString("kind") == "poll") {
+                    "Poll: " + poll.optString("question").take(70)
+                } else {
+                    message.content.take(80)
+                }
+            }
+            else -> message.content.take(80)
+        }
         MessageType.VOICE -> "Voice message"
         MessageType.IMAGE -> "Photo"
         MessageType.VIDEO -> "Video"
@@ -2539,22 +3441,71 @@ class AetherRepository(
     }
 
     private fun sanitizeFileName(name: String): String =
-        name.replace(Regex("[^A-Za-z0-9._-]"), "_").take(80).ifBlank { "media.bin" }
+        FeaturePolicy.sanitizeFileName(name)
 
     private suspend fun pullMediaPieces(sender: PeerEntity, message: MessageEntity, payload: JSONObject) {
         val cid = payload.optString("cid")
         val totalSize = payload.optLong("totalSize", 0L)
         val pieceSize = payload.optInt("pieceSize", 256 * 1024)
+            .coerceIn(16 * 1024, 4 * 1024 * 1024)
         val hashesJson = payload.optJSONArray("pieceHashes") ?: JSONArray()
+        if (cid.isBlank() || totalSize < 0 || totalSize > 2L * 1024 * 1024 * 1024) {
+            p2pEngine.recordSendDiagnostic("media pull rejected: bad cid/size")
+            return
+        }
         val totalPieces = if (hashesJson.length() > 0) hashesJson.length()
         else ((totalSize + pieceSize - 1) / pieceSize).toInt().coerceAtLeast(1)
+        if (totalPieces > 100_000) {
+            p2pEngine.recordSendDiagnostic("media pull rejected: too many pieces")
+            return
+        }
         val settings = settingsRepository.settingsFlow.first()
         val dir = File(context.filesDir, "chat_media").apply { mkdirs() }
-        val out = File(dir, "${message.messageId.take(24)}_${sanitizeFileName(message.attachmentName ?: "media.bin")}")
+        val out = File(
+            dir,
+            FeaturePolicy.safeFileStem(message.messageId) + "_" +
+                sanitizeFileName(message.attachmentName ?: "media.bin")
+        )
+        if (out.canonicalFile.parentFile != dir.canonicalFile) return
         val tmp = File(dir, out.name + ".part")
+        val startedAt = System.currentTimeMillis()
+        var downloadedThisRun = 0L
         try {
-            tmp.outputStream().use { sink ->
-                for (index in 0 until totalPieces) {
+            // Resume: verify the existing .part prefix piece-by-piece and
+            // truncate at the first bad/short piece instead of restarting.
+            var resumePiece = 0
+            if (tmp.exists() && tmp.length() > 0) {
+                val existing = tmp.readBytes()
+                var offset = 0
+                while (resumePiece < totalPieces) {
+                    val expectedLen = if (resumePiece == totalPieces - 1 &&
+                        totalSize > 0
+                    ) {
+                        (totalSize - resumePiece.toLong() * pieceSize)
+                            .toInt().coerceIn(0, pieceSize)
+                    } else {
+                        pieceSize
+                    }
+                    if (offset + expectedLen > existing.size) break
+                    val pieceBytes = existing.copyOfRange(offset, offset + expectedLen)
+                    val expectedHash = hashesJson.optString(resumePiece)
+                    if (expectedHash.isNotBlank() &&
+                        QuantumCryptoEngine.sha256(pieceBytes).toHex() != expectedHash
+                    ) {
+                        break
+                    }
+                    offset += expectedLen
+                    resumePiece++
+                }
+                java.io.RandomAccessFile(tmp, "rw").use { it.setLength(offset.toLong()) }
+                if (resumePiece > 0) {
+                    p2pEngine.recordSendDiagnostic(
+                        "media pull resuming at piece $resumePiece/$totalPieces"
+                    )
+                }
+            }
+            java.io.FileOutputStream(tmp, true).use { sink ->
+                for (index in resumePiece until totalPieces) {
                     var piece: ByteArray? = null
                     var attempts = 0
                     while (piece == null && attempts < 4) {
@@ -2566,6 +3517,7 @@ class AetherRepository(
                             pieceIndex = index,
                             useTorSocks = settings.torSocksBridge || settings.torParanoidMode
                         )
+                        if (piece != null && piece.size > pieceSize) piece = null
                         val expectedHash = hashesJson.optString(index)
                         if (piece != null && expectedHash.isNotBlank()) {
                             val actual = QuantumCryptoEngine.sha256(piece).toHex()
@@ -2573,15 +3525,51 @@ class AetherRepository(
                         }
                         if (piece == null) delay(1_000)
                     }
-                    val bytes = piece ?: throw IllegalStateException("Piece $index unavailable")
+                    val bytes = piece ?: throw IllegalStateException(
+                        "Piece $index unavailable"
+                    )
                     sink.write(bytes)
+                    downloadedThisRun += bytes.size
+                    val elapsedSec = ((System.currentTimeMillis() - startedAt) / 1000)
+                        .coerceAtLeast(1)
+                    db.swarmFileDao().upsertFile(
+                        SwarmFileEntity(
+                            cid = cid,
+                            fileName = message.attachmentName ?: out.name,
+                            mimeType = "application/octet-stream",
+                            totalSizeBytes = totalSize,
+                            pieceSizeBytes = pieceSize,
+                            totalPieces = totalPieces,
+                            completedPieces = index + 1,
+                            pieceBitmap = "1".repeat(index + 1) +
+                                "0".repeat((totalPieces - index - 1).coerceAtLeast(0)),
+                            seedersCount = 1,
+                            leechersCount = 1,
+                            uploadRateKbps = 0,
+                            downloadRateKbps = (downloadedThisRun / elapsedSec / 1024)
+                                .toInt(),
+                            isSeeding = false,
+                            isPaused = false,
+                            isPinnedLocal = false,
+                            localUri = Uri.fromFile(tmp).toString(),
+                            chatId = message.chatId,
+                            createdAt = System.currentTimeMillis()
+                        )
+                    )
                 }
             }
             if (totalSize > 0 && tmp.length() != totalSize) {
                 throw IllegalStateException("Size mismatch")
             }
-            tmp.renameTo(out)
+            if (out.exists()) out.delete()
+            if (!tmp.renameTo(out)) {
+                tmp.copyTo(out, overwrite = true)
+                tmp.delete()
+            }
             db.messageDao().updateMessageAttachment(message.messageId, out.absolutePath)
+            db.pendingMessageOpDao().deleteForMessage(message.messageId)
+            val elapsedSec = ((System.currentTimeMillis() - startedAt) / 1000)
+                .coerceAtLeast(1)
             db.swarmFileDao().upsertFile(
                 SwarmFileEntity(
                     cid = cid,
@@ -2595,7 +3583,7 @@ class AetherRepository(
                     seedersCount = 1,
                     leechersCount = 0,
                     uploadRateKbps = 0,
-                    downloadRateKbps = 0,
+                    downloadRateKbps = (downloadedThisRun / elapsedSec / 1024).toInt(),
                     isSeeding = settings.autoSeedSwarm,
                     isPaused = false,
                     isPinnedLocal = false,
@@ -2604,9 +3592,33 @@ class AetherRepository(
                     createdAt = System.currentTimeMillis()
                 )
             )
-        } catch (_: Exception) {
-            tmp.delete()
+        } catch (e: Exception) {
+            // Keep .part + metadata: the next attempt resumes. Surface it.
+            db.pendingMessageOpDao().upsert(
+                PendingMessageOpEntity(
+                    opId = "media:${message.messageId}",
+                    messageId = message.messageId,
+                    senderNodeId = sender.nodeId, kind = "media_meta",
+                    content = payload.toString().take(200_000),
+                    opAt = System.currentTimeMillis()
+                )
+            )
+            p2pEngine.recordSendDiagnostic(
+                "media pull incomplete msg=${message.messageId.take(8)} " +
+                    "kept .part for resume: ${e.message}"
+            )
         }
+    }
+
+    /** Manual/resume download for a deferred or interrupted media message. */
+    suspend fun retryMediaDownload(messageId: String): Boolean {
+        val message = db.messageDao().getMessage(messageId) ?: return false
+        val op = db.pendingMessageOpDao().getForMessage(messageId)
+            .firstOrNull { it.kind == "media_meta" } ?: return false
+        val sender = db.peerDao().getPeer(op.senderNodeId) ?: return false
+        val payload = runCatching { JSONObject(op.content) }.getOrNull() ?: return false
+        scope.launch { pullMediaPieces(sender, message, payload) }
+        return true
     }
 
     // ---------- contacts / identity management ----------
@@ -2632,10 +3644,24 @@ class AetherRepository(
             _qrRejection.value = "QR rejected: identity key does not match node ID"
             return ""
         }
+        if (keys != null && parsed.bundleSig.isBlank()) {
+            // Bundle carries X25519/ML-KEM keys: bsig is mandatory,
+            // otherwise anyone can substitute those keys in a QR.
+            _qrRejection.value = "QR rejected: identity bundle is unsigned"
+            return ""
+        }
         if (parsed.bundleSig.isNotBlank() &&
             !IdentityCrypto.verifyBundleSignature(parsed.publicKeyHex, parsed.bundleSig)
         ) {
             _qrRejection.value = "QR rejected: signed identity bundle failed verification"
+            return ""
+        }
+        if (keys != null && parsed.fingerprint.isNotBlank() &&
+            !IdentityCrypto.fingerprint(keys).equals(
+                parsed.fingerprint.trim(), ignoreCase = true
+            )
+        ) {
+            _qrRejection.value = "QR rejected: fingerprint does not match bundle"
             return ""
         }
         // Bundle-less QR (legacy aether://): add by nodeId+endpoint and
@@ -2702,7 +3728,8 @@ class AetherRepository(
                     },
                     onionAddress = parsed.onionAddress.takeIf { it.endsWith(".onion") },
                     publicKeyHex = parsed.publicKeyHex,
-                    verified = true
+                    // QR scan is not SAS verification.
+                    verified = false
                 )
             )
         }
@@ -2859,11 +3886,43 @@ class AetherRepository(
     private suspend fun sendContactFrame(peer: PeerEntity, type: String, requestId: String): Boolean =
         sendContactFrameWithReason(peer, type, requestId) == null
 
-    suspend fun updateIdentityProfile(displayName: String, bio: String) {
+    suspend fun updateIdentityProfile(
+        displayName: String,
+        bio: String,
+        username: String? = null,
+        profilePhotoUri: String? = null
+    ) {
         val current = db.identityDao().getIdentity() ?: return
-        val updated = current.copy(displayName = displayName, bio = bio)
+        val cleanUsername = (username ?: current.username).trim().lowercase()
+            .removePrefix("@").filter { it.isLetterOrDigit() || it == '_' }
+            .take(32)
+        val updated = current.copy(
+            displayName = displayName.trim().take(80).ifBlank { current.displayName },
+            bio = bio.trim().take(300),
+            username = cleanUsername,
+            profilePhotoUri = profilePhotoUri ?: current.profilePhotoUri
+        )
         db.identityDao().saveIdentity(updated)
         p2pEngine.setLocalIdentity(updated)
+        // Propagate to accepted contacts over pairwise ratchet channels.
+        val photoBytes = readAttachmentBytesCapped(updated.profilePhotoUri, 96 * 1024)
+        val payload = JSONObject()
+            .put("kind", "profile")
+            .put("displayName", updated.displayName)
+            .put("bio", updated.bio)
+            .put("username", updated.username)
+            .put("profileUpdatedAt", System.currentTimeMillis())
+        if (photoBytes != null) {
+            payload.put("photoB64", QuantumCryptoEngine.encodeBase64(photoBytes))
+        }
+        val acceptedIds = db.contactRequestDao().observeAllRequests().first()
+            .filter { it.status == ContactRequestStatus.ACCEPTED }
+            .map { it.peerNodeId }.toSet()
+        db.peerDao().observeAllPeers().first()
+            .filter { it.nodeId in acceptedIds && !it.blocked }
+            .forEach { peer ->
+                scope.launch { sendSecurePayload(peer, payload, messageId = null) }
+            }
     }
 
     /**
@@ -2993,20 +4052,52 @@ class AetherRepository(
         selfDestructSeconds: Int,
         memberNodeIds: List<String> = emptyList()
     ): String {
-        val chatId = "chat_${UUID.randomUUID().toString().take(12)}"
+        val me0 = db.identityDao().getIdentity()
+        val distinctMembers = memberNodeIds.distinct()
+            .filter { it != me0?.nodeId && NodeIdPolicy.isValidNodeId(it) }
+        val directPeerId = if (type == ChatType.DIRECT || type == ChatType.SECRET) {
+            distinctMembers.firstOrNull()
+        } else {
+            null
+        }
+        if ((type == ChatType.DIRECT || type == ChatType.SECRET) &&
+            directPeerId == null
+        ) {
+            // A secret/direct room without a peer is a dead room; refuse
+            // to create it instead of faking a conversation.
+            return ""
+        }
+        val chatId = if (type == ChatType.SECRET) {
+            "secret_${directPeerId!!.take(16)}"
+        } else if (type == ChatType.DIRECT) {
+            directChatId(directPeerId!!)
+        } else {
+            "chat_${UUID.randomUUID().toString().take(12)}"
+        }
+        if (type == ChatType.DIRECT || type == ChatType.SECRET) {
+            db.chatDao().getChat(chatId)?.let { return it.chatId }
+        }
         val folder = when (type) {
             ChatType.GROUP -> ChatFolder.GROUPS
             ChatType.CHANNEL -> ChatFolder.CHANNELS
             ChatType.VAULT -> ChatFolder.VAULT
             else -> ChatFolder.DIRECT
         }
+        val directPeer = directPeerId?.let { db.peerDao().getPeer(it) }
         db.chatDao().upsertChat(
             ChatEntity(
                 chatId = chatId,
-                title = title.ifBlank { "Conversation" },
-                subtitle = if (type == ChatType.CHANNEL) "Channel" else "Group • end-to-end encrypted",
+                title = title.ifBlank {
+                    directPeer?.displayName ?: "Conversation"
+                },
+                subtitle = when (type) {
+                    ChatType.CHANNEL -> "Channel • only admins post"
+                    ChatType.SECRET -> "Secret chat • end-to-end encrypted"
+                    ChatType.DIRECT -> "End-to-end encrypted"
+                    else -> "Group • end-to-end encrypted"
+                },
                 type = type,
-                peerNodeId = null,
+                peerNodeId = directPeerId,
                 folder = folder,
                 lastMessagePreview = "",
                 lastMessageTime = System.currentTimeMillis(),
@@ -3016,25 +4107,41 @@ class AetherRepository(
                 selfDestructSeconds = selfDestructSeconds,
                 chainHeadHash = QuantumCryptoEngine.GENESIS_PREV_HASH,
                 blockHeight = 0L,
-                memberCount = memberNodeIds.size + 1,
+                memberCount = distinctMembers.size + 1,
                 avatarColorHex = avatarColorFor(chatId)
             )
         )
         val me = db.identityDao().getIdentity()
-        val allMembers = (memberNodeIds + listOfNotNull(me?.nodeId)).distinct()
-        memberNodeIds.forEach { memberId ->
-            db.groupMemberDao().upsert(GroupMemberEntity(chatId, memberId))
-        }
-        // Invite members over their pairwise ratchet channels.
-        val invite = JSONObject()
-            .put("kind", "group_invite")
-            .put("chatId", chatId)
-            .put("title", title)
-            .put("type", type.name)
-            .put("members", JSONArray(allMembers))
-        memberNodeIds.forEach { memberId ->
-            val peer = db.peerDao().getPeer(memberId)
-            if (peer != null) scope.launch { sendSecurePayload(peer, invite) }
+        if (type == ChatType.GROUP || type == ChatType.CHANNEL) {
+            val allMembers = (distinctMembers + listOfNotNull(me?.nodeId)).distinct()
+            me?.nodeId?.let { myId ->
+                db.groupMemberDao().upsert(
+                    GroupMemberEntity(chatId, myId, role = "owner")
+                )
+            }
+            distinctMembers.forEach { memberId ->
+                db.groupMemberDao().upsert(
+                    GroupMemberEntity(chatId, memberId, role = "member")
+                )
+            }
+            val roles = JSONObject()
+            allMembers.forEach { memberId ->
+                roles.put(memberId, if (memberId == me?.nodeId) "owner" else "member")
+            }
+            // Invite members over their pairwise ratchet channels.
+            val invite = JSONObject()
+                .put("kind", "group_invite")
+                .put("chatId", chatId)
+                .put("title", title)
+                .put("type", type.name)
+                .put("members", JSONArray(allMembers))
+                .put("roles", roles)
+            distinctMembers.forEach { memberId ->
+                val peer = db.peerDao().getPeer(memberId)
+                if (peer != null && !peer.blocked) {
+                    scope.launch { sendSecurePayload(peer, invite) }
+                }
+            }
         }
         return chatId
     }
@@ -3051,7 +4158,10 @@ class AetherRepository(
         attachmentSizeBytes: Long = 0L,
         voiceDurationSec: Int = 0,
         replyToMessageId: String? = null,
-        replyToPreview: String? = null
+        replyToPreview: String? = null,
+        forwardedFrom: String = "",
+        scheduledAtMs: Long = 0L,
+        wireKind: String = "msg"
     ) {
         val identity = db.identityDao().getIdentity() ?: return
         val chat = db.chatDao().getChat(chatId) ?: return
@@ -3066,6 +4176,29 @@ class AetherRepository(
         )
         val isLocalOnly = chat.type == ChatType.VAULT || messageType == MessageType.SYSTEM ||
             messageType == MessageType.CALL_LOG
+        val isScheduled = scheduledAtMs > now + 1_000 && !isLocalOnly
+        var localFailure: String? = null
+        if (chat.type == ChatType.CHANNEL) {
+            val members = db.groupMemberDao().getMembers(chatId)
+            val hasPrivileged = members.any { it.role in setOf("owner", "admin") }
+            val myRole = members.firstOrNull {
+                it.peerNodeId == identity.nodeId
+            }?.role
+            if (hasPrivileged && myRole !in setOf("owner", "admin")) {
+                localFailure = "FAILED"
+            }
+        }
+        if ((chat.type == ChatType.DIRECT || chat.type == ChatType.SECRET) &&
+            chat.peerNodeId != null && chat.peerNodeId != identity.nodeId
+        ) {
+            val peer = db.peerDao().getPeer(chat.peerNodeId)
+            if (peer == null || peer.blocked) localFailure = "FAILED"
+        }
+        if (chat.type == ChatType.GROUP || chat.type == ChatType.CHANNEL) {
+            val others = db.groupMemberDao().getMembers(chatId)
+                .map { it.peerNodeId }.filter { it != identity.nodeId }
+            if (others.isEmpty()) localFailure = "FAILED"
+        }
         val message = MessageEntity(
             messageId = messageId,
             chatId = chatId,
@@ -3086,7 +4219,14 @@ class AetherRepository(
             blockIndex = nextIndex,
             prevBlockHash = prevHash,
             blockHash = blockHash,
-            deliveryStatus = if (isLocalOnly) "SENT" else "SENDING"
+            deliveryStatus = when {
+                localFailure != null -> localFailure
+                isScheduled -> "SCHEDULED"
+                isLocalOnly -> "SENT"
+                else -> "SENDING"
+            },
+            forwardedFrom = forwardedFrom.take(80),
+            scheduledAtMs = if (isScheduled) scheduledAtMs else 0L
         )
         db.messageDao().insertMessage(message)
         db.chatDao().upsertChat(
@@ -3097,13 +4237,13 @@ class AetherRepository(
                 blockHeight = nextIndex + 1
             )
         )
-        if (isLocalOnly) return
+        if (isLocalOnly || isScheduled || localFailure != null) return
 
         val isMedia = messageType in listOf(
             MessageType.VOICE, MessageType.IMAGE, MessageType.VIDEO, MessageType.FILE
         )
         val payload = JSONObject()
-            .put("kind", if (isMedia) "media" else "msg")
+            .put("kind", if (isMedia) "media" else wireKind)
             .put("messageId", messageId)
             .put("content", content)
             .put("type", messageType.name)
@@ -3111,6 +4251,9 @@ class AetherRepository(
             .put("expiresInSec", chat.selfDestructSeconds)
         if (replyToMessageId != null) payload.put("replyToId", replyToMessageId)
         if (replyToPreview != null) payload.put("replyPreview", replyToPreview)
+        if (forwardedFrom.isNotBlank()) {
+            payload.put("forwardedFrom", forwardedFrom.take(80))
+        }
         if (isMedia) {
             payload.put("mediaType", messageType.name)
             payload.put("fileName", attachmentName ?: "media.bin")
@@ -3139,7 +4282,10 @@ class AetherRepository(
 
         when (chat.type) {
             ChatType.DIRECT, ChatType.SECRET -> {
-                val peerNodeId = chat.peerNodeId ?: return
+                val peerNodeId = chat.peerNodeId ?: run {
+                    db.messageDao().updateDeliveryStatus(messageId, "FAILED")
+                    return
+                }
                 if (peerNodeId == identity.nodeId) {
                     db.messageDao().updateDeliveryStatus(messageId, "SENT")
                     return
@@ -3156,7 +4302,8 @@ class AetherRepository(
                     .map { it.peerNodeId }
                     .filter { it != identity.nodeId }
                 if (members.isEmpty()) {
-                    db.messageDao().updateDeliveryStatus(messageId, "SENT")
+                    // Empty room: honest FAILED, never fake SENT.
+                    db.messageDao().updateDeliveryStatus(messageId, "FAILED")
                     return
                 }
                 val groupPayload = JSONObject(payload.toString())
@@ -3164,15 +4311,14 @@ class AetherRepository(
                     .put("groupTitle", chat.title)
                     .put("groupType", chat.type.name)
                     .put("groupMembers", JSONArray(members + identity.nodeId))
-                var anySent = false
-                members.forEach { memberId ->
-                    val peer = db.peerDao().getPeer(memberId) ?: return@forEach
-                    scope.launch {
-                        if (sendSecurePayload(peer, groupPayload, messageId)) anySent = true
-                    }
+                val memberPeers = members.mapNotNull { db.peerDao().getPeer(it) }
+                    .filter { !it.blocked }
+                if (memberPeers.isEmpty()) {
+                    db.messageDao().updateDeliveryStatus(messageId, "FAILED")
+                    return
                 }
-                if (!anySent) {
-                    // Status stays SENDING until a member ACKs / outbox drains.
+                memberPeers.forEach { peer ->
+                    scope.launch { sendSecurePayload(peer, groupPayload, messageId) }
                 }
             }
             ChatType.VAULT -> Unit
@@ -3462,6 +4608,7 @@ class AetherRepository(
     private suspend fun sendCallPayloadInternal(peerNodeId: String?, payload: JSONObject) {
         if (peerNodeId.isNullOrBlank()) return
         val peer = db.peerDao().getPeer(peerNodeId) ?: return
+        if (peer.blocked) return
         if (!payload.has("kind")) payload.put("kind", "call")
         val action = payload.optString("action")
         if (action == "END" || action.isBlank()) {
@@ -3495,8 +4642,9 @@ class AetherRepository(
             }
             attempt++
             if (attempt < CALL_SIGNAL_ATTEMPTS) {
-                runCatching { p2pEngine.refreshGlobalNat() }
-                delay(ReconnectPolicy.backoffMs(attempt, peerNodeId.hashCode()))
+                if (attempt == 2) runCatching { p2pEngine.refreshGlobalNat() }
+                // Fast profile: sub-second backoff, ~4s total budget.
+                delay(250L * attempt + (peerNodeId.hashCode() and 0x7F))
             }
         }
         // Short-TTL queue instead of dropping: a sighting/outbox pass
@@ -3635,6 +4783,7 @@ class AetherRepository(
                 target?.let { refreshChatPreview(it.chatId) }
             }
             MessageOpsPolicy.Decision.PENDING_UNKNOWN -> {
+                trimPendingOps()
                 db.pendingMessageOpDao().upsert(
                     PendingMessageOpEntity(
                         opId = "edit:$messageId:$editedAt", messageId = messageId,
@@ -3671,6 +4820,7 @@ class AetherRepository(
                 target?.let { refreshChatPreview(it.chatId) }
             }
             MessageOpsPolicy.Decision.PENDING_UNKNOWN -> {
+                trimPendingOps()
                 db.pendingMessageOpDao().upsert(
                     PendingMessageOpEntity(
                         opId = "delete:$messageId:$deletedAt", messageId = messageId,
@@ -3705,42 +4855,63 @@ class AetherRepository(
                 )
             }
         }
-        db.pendingMessageOpDao().deleteForMessage(messageId)
+        ops.filter { it.kind == "edit" || it.kind == "delete" }
+            .forEach { db.pendingMessageOpDao().deleteOp(it.opId) }
+    }
+
+    private suspend fun trimPendingOps() {
+        val count = db.pendingMessageOpDao().countAll()
+        if (count >= FeaturePolicy.MAX_PENDING_OPS) {
+            db.pendingMessageOpDao().deleteOldest(
+                count - FeaturePolicy.MAX_PENDING_OPS + 1
+            )
+        }
     }
 
     suspend fun toggleReaction(message: MessageEntity, emoji: String) {
-        val merged = mergeReaction(message.reactions, emoji)
-        db.messageDao().updateReactions(message.messageId, merged)
-        val chat = db.chatDao().getChat(message.chatId) ?: return
-        val peerNodeId = chat.peerNodeId ?: return
-        val peer = db.peerDao().getPeer(peerNodeId) ?: return
+        val current = db.messageDao().getMessage(message.messageId) ?: message
+        val me = db.identityDao().getIdentity() ?: return
+        val userKey = me.nodeId.take(16)
+        val (merged, added) = FeaturePolicy.toggleReaction(
+            current.reactions, emoji, userKey
+        )
+        db.messageDao().updateReactions(current.messageId, merged)
+        val chat = db.chatDao().getChat(current.chatId) ?: return
         scope.launch {
-            sendSecurePayload(
-                peer,
+            fanOutMessageOp(
+                chat,
                 JSONObject().put("kind", "reaction")
-                    .put("messageId", message.messageId).put("emoji", emoji)
+                    .put("messageId", current.messageId).put("emoji", emoji)
+                    .put("userKey", userKey).put("added", added)
             )
         }
     }
 
     suspend fun togglePinMessage(message: MessageEntity) {
-        val pinned = !message.isPinned
-        db.messageDao().updatePinned(message.messageId, pinned)
-        val chat = db.chatDao().getChat(message.chatId) ?: return
-        val peerNodeId = chat.peerNodeId ?: return
-        val peer = db.peerDao().getPeer(peerNodeId) ?: return
+        val current = db.messageDao().getMessage(message.messageId) ?: message
+        val pinned = !current.isPinned
+        db.messageDao().updatePinned(current.messageId, pinned)
+        val chat = db.chatDao().getChat(current.chatId) ?: return
         scope.launch {
-            sendSecurePayload(
-                peer,
+            fanOutMessageOp(
+                chat,
                 JSONObject().put("kind", "pin")
-                    .put("messageId", message.messageId).put("pinned", pinned)
+                    .put("messageId", current.messageId).put("pinned", pinned)
             )
         }
     }
 
     suspend fun setChatSelfDestruct(chatId: String, seconds: Int) {
         val chat = db.chatDao().getChat(chatId) ?: return
-        db.chatDao().upsertChat(chat.copy(selfDestructSeconds = seconds))
+        val clean = seconds.coerceIn(0, 30 * 24 * 60 * 60)
+        db.chatDao().setSelfDestruct(chatId, clean)
+        scope.launch {
+            fanOutMessageOp(
+                chat,
+                JSONObject().put("kind", "ttl")
+                    .put("chatId", chatId).put("seconds", clean)
+            )
+        }
     }
 
     suspend fun clearChatUnread(chatId: String) {
@@ -3856,11 +5027,33 @@ class AetherRepository(
         FileChunker.verifySwarmIntegrity(context, file)
 
     suspend fun togglePeerVerified(peer: PeerEntity) {
-        db.peerDao().setVerified(peer.nodeId, !peer.isVerified)
+        // Verified is earned by SAS comparison, never flipped manually.
+        // Un-verifying remains allowed.
+        if (peer.isVerified) {
+            db.peerDao().setVerified(peer.nodeId, false)
+        } else {
+            p2pEngine.recordSendDiagnostic(
+                "verified badge refused without SAS confirm peer=${peer.nodeId.take(8)}"
+            )
+        }
+    }
+
+    suspend fun sasCodeForPeer(peer: PeerEntity): String? {
+        val me = db.identityDao().getIdentity() ?: return null
+        if (me.publicBundle.isBlank() || peer.publicBundle.isBlank()) return null
+        return FeaturePolicy.sasCode(me.publicBundle, peer.publicBundle)
+    }
+
+    suspend fun confirmSas(peer: PeerEntity, enteredCode: String): Boolean {
+        val expected = sasCodeForPeer(peer) ?: return false
+        val clean = enteredCode.trim().uppercase().replace(" ", "")
+        val ok = clean == expected.replace("-", "") || clean == expected
+        if (ok) db.peerDao().setVerified(peer.nodeId, true)
+        return ok
     }
 
     companion object {
-        private const val CALL_SIGNAL_ATTEMPTS = 3
+        private const val CALL_SIGNAL_ATTEMPTS = 4
         private const val CALL_SIGNAL_TTL_MS = 60_000L
         private const val DECRYPT_TOO_FAR_RESET_THRESHOLD = 3
         private const val KEYSTORE_ALIAS = "aethermesh_identity_wrap"

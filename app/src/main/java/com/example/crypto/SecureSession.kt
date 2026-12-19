@@ -415,7 +415,7 @@ class SecureSessionManager(
         val dh1 = IdentityCrypto.x25519(ephPriv, peerKeys.x25519Public)
         val dh2 = IdentityCrypto.x25519(local.x25519Private, peerKeys.x25519Public)
         val (mlkemCt, mlkemSecret) = IdentityCrypto.mlkemEncapsulate(peerKeys.mlkemPublicEncoded)
-        val root0 = pqxdhRoot(peerNodeId, dh1, dh2, mlkemSecret)
+        val root0 = pqxdhRoot(peerNodeId, peerKeys, dh1, dh2, mlkemSecret)
 
         // First DH-ratchet step against the peer's static X25519 key.
         val (ratchetPriv, _) = IdentityCrypto.generateX25519KeyPair()
@@ -448,7 +448,7 @@ class SecureSessionManager(
         val dh1 = IdentityCrypto.x25519(local.x25519Private, init.ephPub)
         val dh2 = IdentityCrypto.x25519(local.x25519Private, peerKeys.x25519Public)
         val mlkemSecret = IdentityCrypto.mlkemDecapsulate(local.mlkemPrivateEncoded, init.mlkemCiphertext)
-        val root0 = pqxdhRoot(peerNodeId, dh1, dh2, mlkemSecret)
+        val root0 = pqxdhRoot(peerNodeId, peerKeys, dh1, dh2, mlkemSecret)
         // Receiving chain is derived in decryptInSession's DH-ratchet step
         // (peerRatchetPub starts null, myRatchetPriv null => static key).
         return SessionState(
@@ -470,16 +470,34 @@ class SecureSessionManager(
 
     private fun pqxdhRoot(
         peerNodeId: String,
+        peerKeys: PeerPublicKeys,
         dh1: ByteArray,
         dh2: ByteArray,
         mlkemSecret: ByteArray
     ): ByteArray {
-        val (lower, higher) =
-            if (localNodeId < peerNodeId) localNodeId to peerNodeId else peerNodeId to localNodeId
+        // v3: bind both full bundle hashes (Ed+X+ML-KEM) into HKDF
+        // info so a substituted X25519/ML-KEM key cannot produce a
+        // session both sides accept. Both phones must run v1.2+.
+        fun bundleHash(keys: PeerPublicKeys): String =
+            CryptoEncoding.toHex(
+                IdentityCrypto.sha256(
+                    keys.ed25519Public + keys.x25519Public +
+                        keys.mlkemPublicEncoded
+                )
+            )
+        val localHash = bundleHash(local.publicBundle())
+        val peerHash = bundleHash(peerKeys)
+        val (lower, higher, lowerHash, higherHash) =
+            if (localNodeId < peerNodeId) {
+                listOf(localNodeId, peerNodeId, localHash, peerHash)
+            } else {
+                listOf(peerNodeId, localNodeId, peerHash, localHash)
+            }
         return IdentityCrypto.hkdfSha256(
             ikm = dh1 + dh2 + mlkemSecret,
             salt = null,
-            info = "AetherMesh-PQXDH-v2|$lower|$higher".toByteArray(Charsets.UTF_8),
+            info = "AetherMesh-PQXDH-v3|$lower|$higher|$lowerHash|$higherHash"
+                .toByteArray(Charsets.UTF_8),
             length = 32
         )
     }

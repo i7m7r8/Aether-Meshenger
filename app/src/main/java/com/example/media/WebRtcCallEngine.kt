@@ -78,7 +78,12 @@ import org.webrtc.audio.JavaAudioDeviceModule
  * else may call getMediaProjection with the same result data — the engine's
  * [ScreenCapturerAndroid] is the sole consumer.
  */
-class WebRtcCallEngine(context: Context, private val wantVideo: Boolean = true) {
+class WebRtcCallEngine(
+    context: Context,
+    private val wantVideo: Boolean = true,
+    /** 4K toggle: higher capture/bitrate ceiling when on. */
+    private val target4k: Boolean = false
+) {
 
     interface Listener {
         fun onLocalIceCandidate(candidateJson: String)
@@ -197,6 +202,10 @@ class WebRtcCallEngine(context: Context, private val wantVideo: Boolean = true) 
     /** Remote ICE candidates received before the remote description was set. */
     private val pendingRemoteCandidates = mutableListOf<IceCandidate>()
     private var remoteDescriptionSet = false
+    /** Local TCP candidates held until ICE restart (faster first
+     *  connect; TCP only as the restart fallback). */
+    private val heldTcpCandidates = mutableListOf<String>()
+    @Volatile private var iceRestarted = false
 
     init {
         CrashCapture.markStage(appContext, "engine-init")
@@ -338,10 +347,8 @@ class WebRtcCallEngine(context: Context, private val wantVideo: Boolean = true) 
             // on a single endpoint answering.
             val iceServers = listOf(
                 PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
-                PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer(),
                 PeerConnection.IceServer.builder("stun:stun.cloudflare.com:3478").createIceServer(),
-                PeerConnection.IceServer.builder("stun:stun.nextcloud.com:443").createIceServer(),
-                PeerConnection.IceServer.builder("stun:stun.sipgate.net:3478").createIceServer()
+                PeerConnection.IceServer.builder("stun:stun.nextcloud.com:443").createIceServer()
             )
             val config = PeerConnection.RTCConfiguration(iceServers).apply {
                 sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
@@ -496,6 +503,9 @@ class WebRtcCallEngine(context: Context, private val wantVideo: Boolean = true) 
      * [handleRestartOffer]; media tracks/senders are untouched.
      */
     fun createRestartOffer(onSdp: (String) -> Unit, onFailure: () -> Unit = {}) {
+        iceRestarted = true
+        synchronized(lock) { remoteDescriptionSet = false }
+        flushHeldTcpCandidates()
         val pc = synchronized(lock) { peerConnection } ?: run {
             listener?.onError("ICE restart before call started")
             runCatching { onFailure() }
@@ -527,6 +537,9 @@ class WebRtcCallEngine(context: Context, private val wantVideo: Boolean = true) 
 
     /** ICE restart (callee side): answer a restart offer on the live PC. */
     fun handleRestartOffer(remoteOfferSdp: String, onSdp: (String) -> Unit) {
+        iceRestarted = true
+        synchronized(lock) { remoteDescriptionSet = false }
+        flushHeldTcpCandidates()
         val pc = synchronized(lock) { peerConnection } ?: run {
             listener?.onError("Restart offer before call started")
             return
@@ -603,6 +616,51 @@ class WebRtcCallEngine(context: Context, private val wantVideo: Boolean = true) 
             }
             pc.addIceCandidate(candidate)
         }
+    }
+
+    private fun flushHeldTcpCandidates() {
+        val held = synchronized(heldTcpCandidates) {
+            val copy = heldTcpCandidates.toList()
+            heldTcpCandidates.clear()
+            copy
+        }
+        held.forEach { listener?.onLocalIceCandidate(it) }
+    }
+
+    /** getStats telemetry summary (selected pair RTT/bitrate). */
+    fun requestStats(onSummary: (String) -> Unit) {
+        val pc = synchronized(lock) { peerConnection } ?: return
+        runCatching {
+            pc.getStats { report ->
+                val summary = report.statsMap.values
+                    .filter { it.type == "candidate-pair" }
+                    .joinToString(";") { stat ->
+                        val rtt = stat.members["currentRoundTripTime"]
+                        val sent = stat.members["bytesSent"]
+                        val recv = stat.members["bytesReceived"]
+                        "pair rtt=$rtt sent=$sent recv=$recv"
+                    }
+                if (summary.isNotBlank()) onSummary(summary)
+            }
+        }
+    }
+
+    private fun applyBitrateCaps(screen: Boolean) {
+        val sender = videoSender ?: return
+        runCatching {
+            val params = sender.parameters
+            val capBps = when {
+                screen && target4k -> 2_500_000
+                screen -> 1_800_000
+                target4k -> 1_800_000
+                else -> 1_200_000
+            }
+            params.encodings.forEach { encoding ->
+                encoding.maxBitrateBps = capBps
+                encoding.maxFramerate = if (screen) SCREEN_FPS else CAMERA_FPS
+            }
+            sender.setParameters(params)
+        }.onFailure { Log.w(TAG, "bitrate cap failed: ${it.message}") }
     }
 
     private fun onRemoteDescriptionSet() {
@@ -690,7 +748,12 @@ class WebRtcCallEngine(context: Context, private val wantVideo: Boolean = true) 
                 cameraHelper = helper
                 cameraCapturer?.initialize(helper, appContext, source.capturerObserver)
             }
-            cameraCapturer?.startCapture(CAMERA_WIDTH, CAMERA_HEIGHT, CAMERA_FPS)
+            cameraCapturer?.startCapture(
+                if (target4k) 1920 else CAMERA_WIDTH,
+                if (target4k) 1080 else CAMERA_HEIGHT,
+                CAMERA_FPS
+            )
+            applyBitrateCaps(screen = false)
             cameraCapturing = true
             return true
         } catch (t: Throwable) {
@@ -884,9 +947,11 @@ class WebRtcCallEngine(context: Context, private val wantVideo: Boolean = true) 
         }
         var width = rawWidth.coerceAtLeast(2)
         var height = rawHeight.coerceAtLeast(2)
-        if (width > MAX_SCREEN_WIDTH) {
-            height = (height.toLong() * MAX_SCREEN_WIDTH / width).toInt()
-            width = MAX_SCREEN_WIDTH
+        val maxLongEdge = if (target4k) 1600 else 1280
+        val longEdge = maxOf(width, height)
+        if (longEdge > maxLongEdge) {
+            width = (width.toLong() * maxLongEdge / longEdge).toInt()
+            height = (height.toLong() * maxLongEdge / longEdge).toInt()
         }
         // H.264/VP8 encoders want even dimensions.
         width -= width % 2
@@ -1030,8 +1095,15 @@ class WebRtcCallEngine(context: Context, private val wantVideo: Boolean = true) 
                 put("sdpMid", candidate.sdpMid ?: JSONObject.NULL)
                 put("sdpMLineIndex", candidate.sdpMLineIndex)
                 put("candidate", candidate.sdp)
+            }.toString()
+            val isTcp = candidate.sdp.contains(" tcp ", ignoreCase = true)
+            if (isTcp && !iceRestarted) {
+                synchronized(heldTcpCandidates) {
+                    if (heldTcpCandidates.size < 32) heldTcpCandidates.add(json)
+                }
+                return
             }
-            listener?.onLocalIceCandidate(json.toString())
+            listener?.onLocalIceCandidate(json)
         }
 
         override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>) {

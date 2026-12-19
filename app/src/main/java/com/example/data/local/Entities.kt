@@ -2,6 +2,7 @@ package com.example.data.local
 
 import androidx.room.ColumnInfo
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 
 @Entity(tableName = "local_identity")
@@ -19,7 +20,9 @@ data class LocalIdentityEntity(
     /** PeerPublicKeys.encode() bundle: Ed25519 + X25519 + ML-KEM-768 public keys. */
     @ColumnInfo(defaultValue = "''") val publicBundle: String = "",
     /** IdentityKeyMaterial private bundle, wrapped with Android Keystore AES-GCM. */
-    @ColumnInfo(defaultValue = "''") val privateKeyBundleWrapped: String = ""
+    @ColumnInfo(defaultValue = "''") val privateKeyBundleWrapped: String = "",
+    @ColumnInfo(defaultValue = "''") val username: String = "",
+    @ColumnInfo(defaultValue = "''") val profilePhotoUri: String = ""
 )
 
 @Entity(tableName = "peers")
@@ -38,7 +41,12 @@ data class PeerEntity(
     val lastSeenAt: Long,
     val avatarColorHex: Long,
     /** PeerPublicKeys.encode() bundle; empty for legacy peers without real keys. */
-    @ColumnInfo(defaultValue = "''") val publicBundle: String = ""
+    @ColumnInfo(defaultValue = "''") val publicBundle: String = "",
+    @ColumnInfo(defaultValue = "0") val blocked: Boolean = false,
+    @ColumnInfo(defaultValue = "''") val username: String = "",
+    @ColumnInfo(defaultValue = "''") val bio: String = "",
+    @ColumnInfo(defaultValue = "''") val profilePhotoUri: String = "",
+    @ColumnInfo(defaultValue = "0") val profileUpdatedAt: Long = 0L
 )
 
 enum class ChatType {
@@ -66,14 +74,22 @@ data class ChatEntity(
     val chainHeadHash: String,
     val blockHeight: Long,
     val memberCount: Int,
-    val avatarColorHex: Long
+    val avatarColorHex: Long,
+    @ColumnInfo(defaultValue = "0") val archived: Boolean = false,
+    @ColumnInfo(defaultValue = "''") val draft: String = "",
+    @ColumnInfo(defaultValue = "0") val mutedUntilMs: Long = 0L,
+    @ColumnInfo(defaultValue = "''") val customFolder: String = "",
+    @ColumnInfo(defaultValue = "1") val notificationsEnabled: Boolean = true
 )
 
 enum class MessageType {
     TEXT, VOICE, IMAGE, VIDEO, FILE, CALL_LOG, SYSTEM
 }
 
-@Entity(tableName = "messages")
+@Entity(
+    tableName = "messages",
+    indices = [Index(value = ["chatId"], name = "index_messages_chatId")]
+)
 data class MessageEntity(
     @PrimaryKey val messageId: String,
     val chatId: String,
@@ -101,11 +117,16 @@ data class MessageEntity(
     @ColumnInfo(defaultValue = "'SENT'") val deliveryStatus: String = "SENT",
     @ColumnInfo(defaultValue = "0") val editedAt: Long = 0L,
     @ColumnInfo(defaultValue = "0") val deletedAt: Long = 0L,
-    @ColumnInfo(defaultValue = "0") val hiddenForMe: Boolean = false
+    @ColumnInfo(defaultValue = "0") val hiddenForMe: Boolean = false,
+    @ColumnInfo(defaultValue = "''") val forwardedFrom: String = "",
+    @ColumnInfo(defaultValue = "0") val scheduledAtMs: Long = 0L
 )
 
 /** Edit/delete op received before its original message (applied on arrival). */
-@Entity(tableName = "pending_message_ops")
+@Entity(
+    tableName = "pending_message_ops",
+    indices = [Index(value = ["messageId"], name = "index_pending_message_ops_messageId")]
+)
 data class PendingMessageOpEntity(
     @PrimaryKey val opId: String,
     val messageId: String,
@@ -146,7 +167,10 @@ enum class ContactRequestStatus {
     PENDING, ACCEPTED, DECLINED
 }
 
-@Entity(tableName = "contact_requests")
+@Entity(
+    tableName = "contact_requests",
+    indices = [Index(value = ["peerNodeId"], name = "index_contact_requests_peerNodeId")]
+)
 data class ContactRequestEntity(
     @PrimaryKey val requestId: String,
     val peerNodeId: String,
@@ -182,7 +206,10 @@ data class RatchetSessionEntity(
 
 
 /** Persistent offline queue: secure envelopes waiting for the peer to reappear (DHT/LAN/Tor). */
-@Entity(tableName = "outbox")
+@Entity(
+    tableName = "outbox",
+    indices = [Index(value = ["peerNodeId", "nextRetryAt"], name = "index_outbox_peer_nextRetry")]
+)
 data class OutboxEntity(
     @PrimaryKey val outboxId: String,
     val peerNodeId: String,
@@ -201,5 +228,7 @@ data class OutboxEntity(
 data class GroupMemberEntity(
     val chatId: String,
     val peerNodeId: String,
-    val addedAt: Long = System.currentTimeMillis()
+    val addedAt: Long = System.currentTimeMillis(),
+    /** owner | admin | member (channel: only owner/admin post). */
+    @ColumnInfo(defaultValue = "'member'") val role: String = "member"
 )
