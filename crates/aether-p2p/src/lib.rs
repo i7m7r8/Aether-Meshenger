@@ -62,7 +62,11 @@ pub use identity::{
 };
 pub use iroh::{EndpointAddr, EndpointId};
 pub use node::{Node, NodeMode};
-pub use protocol::{ALPN, AetherProtocol, HANDSHAKE_FRAME_MAGIC, HandshakeFrame, IncomingFrame};
+pub use protocol::{
+    ALPN, AetherProtocol, CONNECTION_IDLE_TIMEOUT, HANDSHAKE_FRAME_MAGIC, HandshakeFrame,
+    IncomingFrame, MAX_INBOUND_CONNECTIONS, MAX_INBOUND_CONNECTIONS_PER_PEER, MAX_INBOUND_STREAMS,
+    MAX_OBSERVED_PEERS, MAX_STREAMS_PER_CONNECTION,
+};
 pub use relay::{
     FallbackPlanner, MAX_RELAY_DATAGRAM_BYTES, MAX_RELAY_PLAINTEXT_BYTES, NatKind,
     RELAY_PROTOCOL_VERSION, RelayAction, RelayAudience, RelayCandidate, RelayCapability,

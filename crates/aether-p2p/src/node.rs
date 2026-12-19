@@ -694,6 +694,14 @@ impl Node {
         self.dial_gate.limit()
     }
 
+    /// Inbound connections currently admitted under the
+    /// global/per-peer caps (diagnostics; see
+    /// `crate::protocol::MAX_INBOUND_CONNECTIONS`).
+    #[must_use]
+    pub fn inbound_connections(&self) -> usize {
+        self.handler.inbound_connections()
+    }
+
     /// Outbound dials in flight right now (diagnostics).
     #[must_use]
     pub fn dials_in_flight(&self) -> usize {

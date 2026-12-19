@@ -44,13 +44,31 @@ could not be claimed at all once the pending deposit was dropped.
   fan-out, not one per member. Journey labels name what
   moved EN/BN ("Media transfer failed", "Group copy queued
   for member" + member name).
+- Edit/delete/reaction scopes (2026-12-19 follow-up):
+  `HopScope::{Edit, Delete, Reaction}`. Edit/delete frames
+  fan out through `fan_out_envelope_with_hops` — one hop per
+  recipient device (1:1 peer, group member, linked device),
+  `Sent` only on node-confirmed send, `Failed` for no
+  address/session or unconfirmed send; these frames have no
+  retry queue, so nothing records a fake `Queued`. A
+  recipient list that cannot be resolved is one peer-less
+  `Failed` hop. Reactions record their real
+  pending-delivery lifecycle: `Queued` at toggle,
+  `Sent`/`Failed`/`Expired` (retry budget spent) from both
+  the immediate node send and `flush_pending_reactions`,
+  with measured latency. Journey labels EN/BN name the frame
+  ("Delete frame could not reach peer" + name).
 - UI: message-journey sheet renders hops oldest-first EN/BN
   with time, latency and peer/carrier name; dropped-earlier
   and no-record states are explicit; carrier acceptance is
   worded as not delivery; the redundant "Left this device"
   step is skipped when real hops exist.
-- Privacy: hop record is dropped on delete-for-everyone and
-  on disappearing-message sweep.
+- Privacy: hop record is dropped on disappearing-message
+  sweep. Delete-for-everyone now *keeps* the tombstone's
+  record (body wiped): the delete fan-out hops are the only
+  evidence of who received the delete, and the journey sheet
+  on the tombstone is where that answer lives. The record
+  is still local-only, encrypted, capped and pruned.
 
 ## Honest limits
 
@@ -59,8 +77,14 @@ could not be claimed at all once the pending deposit was dropped.
   the rest in `dropped_earlier` (the journey says earlier
   attempts were not kept). Media in groups is still not
   wired at all, so there is no group-media hop to record.
-  Edit/delete/reaction/poll fan-out hops are not recorded —
-  only the message's own copies.
+  Edit/delete/reaction hops share the same 32-hop cap.
+  Poll/pin/live-location fan-out hops are not recorded.
+  Group reactions still only reach the first remote member
+  (`toggle_reaction` uses `peer_of_conversation`; the
+  pending-reaction store key is message+emoji with no peer),
+  so a group reaction records exactly one peer's lifecycle —
+  the record now makes that limit visible instead of hiding
+  it; fixing the fan-out needs a store-key migration.
 - Incoming messages have no hop record on this device (the
   sender's path is theirs to record).
 - Compile/test not locally proven (parallel-agent build-lock

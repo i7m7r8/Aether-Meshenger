@@ -21,11 +21,11 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use iroh::{
     EndpointId, TransportAddr,
-    endpoint::Connection,
+    endpoint::{Connection, VarInt},
     protocol::{AcceptError, ProtocolHandler},
 };
 use tokio::sync::mpsc;
@@ -36,6 +36,31 @@ use crate::{MAX_FRAME_BYTES, P2pError, Result};
 
 /// Max concurrent bidirectional streams accepted per connection.
 pub const MAX_STREAMS_PER_CONNECTION: usize = 32;
+/// Max simultaneous inbound connections across all peers.
+/// Endpoint ids are free to mint, so without a global cap any
+/// stranger who learns our endpoint id (it is published in the
+/// DHT by design) could pin unbounded accept tasks, stream
+/// tasks and frame buffers. 64 is far above a phone's real
+/// contact concurrency (each send is a short-lived connection)
+/// while bounding worst-case task/memory use.
+pub const MAX_INBOUND_CONNECTIONS: usize = 64;
+/// Max simultaneous inbound connections from one endpoint id.
+/// Legitimate overlap is simultaneous dial + a reconnect or
+/// two; 4 leaves headroom without letting one peer fill the
+/// global budget.
+pub const MAX_INBOUND_CONNECTIONS_PER_PEER: usize = 4;
+/// Max concurrent inbound stream tasks across all connections
+/// (per-connection cap alone multiplies by connection count).
+pub const MAX_INBOUND_STREAMS: usize = 128;
+/// Peers kept in the observed-address map. The map is keyed by
+/// unauthenticated-at-admission endpoint id, so it must evict
+/// (least recently observed first) instead of growing forever.
+pub const MAX_OBSERVED_PEERS: usize = 512;
+/// An admitted connection that opens no stream for this long
+/// (and has none active) is closed, freeing its admission
+/// slot. Every legitimate sender opens a stream immediately;
+/// a connection held open streamless is a slow-loris slot pin.
+pub const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// A frame that does not fully arrive within this window is a
 /// slow-loris; the stream is dropped.
 pub const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -44,6 +69,68 @@ const MAX_OBSERVED_PER_PEER: usize = 4;
 
 /// ALPN identifying the aether protocol.
 pub const ALPN: &[u8] = b"aether/1";
+
+/// Inbound connection admission: global + per-peer caps with
+/// RAII permits. Rejection is immediate (the newest connection
+/// is closed, established ones are never evicted), so a flood
+/// cannot displace conversations already in progress, and a
+/// legitimate peer whose send is rejected still has its
+/// outbox retry — the same honest-failure path as a dead
+/// endpoint, never a silent drop of an accepted frame.
+#[derive(Debug, Default)]
+struct Admission {
+    state: Mutex<AdmissionState>,
+}
+
+#[derive(Debug, Default)]
+struct AdmissionState {
+    total: usize,
+    per_peer: HashMap<EndpointId, usize>,
+}
+
+/// RAII admission slot; dropping it readmits the next peer.
+#[derive(Debug)]
+struct AdmissionPermit {
+    admission: Arc<Admission>,
+    peer: EndpointId,
+}
+
+impl Admission {
+    fn try_admit(self: &Arc<Self>, peer: EndpointId) -> Option<AdmissionPermit> {
+        let mut state = self.state.lock().ok()?;
+        if state.total >= MAX_INBOUND_CONNECTIONS {
+            return None;
+        }
+        let count = state.per_peer.get(&peer).copied().unwrap_or(0);
+        if count >= MAX_INBOUND_CONNECTIONS_PER_PEER {
+            return None;
+        }
+        state.total += 1;
+        state.per_peer.insert(peer, count + 1);
+        Some(AdmissionPermit {
+            admission: Arc::clone(self),
+            peer,
+        })
+    }
+
+    fn in_use(&self) -> usize {
+        self.state.lock().map_or(0, |state| state.total)
+    }
+}
+
+impl Drop for AdmissionPermit {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.admission.state.lock() {
+            state.total = state.total.saturating_sub(1);
+            if let Some(count) = state.per_peer.get_mut(&self.peer) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    state.per_peer.remove(&self.peer);
+                }
+            }
+        }
+    }
+}
 
 /// Magic prefix of every handshake frame payload (see
 /// [`HandshakeFrame`]). A ratchet-encrypted message frame starts with
@@ -151,9 +238,13 @@ pub struct AetherProtocol {
     /// address as the NAT presented it — dialing it back is the
     /// serverless hole-punch path, and it updates the route on
     /// every incoming connection (accept = route learned).
-    observed: Arc<Mutex<HashMap<EndpointId, Vec<SocketAddr>>>>,
+    observed: Arc<Mutex<HashMap<EndpointId, (Instant, Vec<SocketAddr>)>>>,
     /// Fragment reassembly state (bounded; see `crate::fragment`).
     fragments: Arc<Mutex<ReassemblyPool<EndpointId>>>,
+    /// Inbound connection admission caps (see [`Admission`]).
+    admission: Arc<Admission>,
+    /// Global inbound stream-task cap.
+    stream_permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl AetherProtocol {
@@ -166,6 +257,8 @@ impl AetherProtocol {
                 sender,
                 observed: Arc::new(Mutex::new(HashMap::new())),
                 fragments: Arc::new(Mutex::new(ReassemblyPool::new())),
+                admission: Arc::new(Admission::default()),
+                stream_permits: Arc::new(tokio::sync::Semaphore::new(MAX_INBOUND_STREAMS)),
             },
             receiver,
         )
@@ -177,7 +270,11 @@ impl AetherProtocol {
     pub fn observed_addrs(&self, peer: &EndpointId) -> Vec<SocketAddr> {
         self.observed.lock().map_or_else(
             |_| Vec::new(),
-            |map| map.get(peer).cloned().unwrap_or_default(),
+            |map| {
+                map.get(peer)
+                    .map(|(_, addrs)| addrs.clone())
+                    .unwrap_or_default()
+            },
         )
     }
 
@@ -190,17 +287,44 @@ impl AetherProtocol {
                 _ => None,
             })
             .collect();
+        self.note_observed_addrs(peer, addrs);
+    }
+
+    fn note_observed_addrs(&self, peer: EndpointId, addrs: Vec<SocketAddr>) {
         if addrs.is_empty() {
             return;
         }
         if let Ok(mut map) = self.observed.lock() {
-            let entry = map.entry(peer).or_default();
+            // Bound the map: a new peer at capacity evicts the
+            // least recently observed entry, never a fresh route.
+            if !map.contains_key(&peer) && map.len() >= MAX_OBSERVED_PEERS {
+                if let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, (seen, _))| *seen)
+                    .map(|(id, _)| *id)
+                {
+                    map.remove(&oldest);
+                }
+            }
+            let entry = &mut map
+                .entry(peer)
+                .or_insert_with(|| (Instant::now(), Vec::new()))
+                .1;
             for addr in addrs {
                 entry.retain(|a| *a != addr);
                 entry.insert(0, addr);
             }
             entry.truncate(MAX_OBSERVED_PER_PEER);
+            if let Some((seen, _)) = map.get_mut(&peer) {
+                *seen = Instant::now();
+            }
         }
+    }
+
+    /// Inbound connections currently admitted (diagnostics).
+    #[must_use]
+    pub fn inbound_connections(&self) -> usize {
+        self.admission.in_use()
     }
 
     /// Deliver a frame into the same channel the transport uses, as
@@ -217,23 +341,52 @@ impl AetherProtocol {
 impl ProtocolHandler for AetherProtocol {
     async fn accept(&self, connection: Connection) -> std::result::Result<(), AcceptError> {
         let peer = connection.remote_id();
+        // Admission before any per-connection state: over the
+        // global or per-peer cap the newest connection is
+        // closed at once and learns no route into our maps.
+        let Some(_admission) = self.admission.try_admit(peer) else {
+            warn!(
+                "inbound connection from {peer} rejected: admission limit                  ({MAX_INBOUND_CONNECTIONS} total / {MAX_INBOUND_CONNECTIONS_PER_PEER} per peer)"
+            );
+            connection.close(VarInt::from_u32(1), b"admission limit");
+            return Ok(());
+        };
         self.note_observed(peer, &connection);
         // Multi-stream: one connection, many streams (connection
-        // reuse / simultaneous dial both need this). Bounded so a
-        // peer cannot pin unbounded tasks.
+        // reuse / simultaneous dial both need this). Bounded per
+        // connection and globally so a peer cannot pin unbounded
+        // tasks; excess streams are refused individually, the
+        // connection and its in-flight streams survive.
         let semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_STREAMS_PER_CONNECTION));
         loop {
-            let Ok(permit) = semaphore.clone().try_acquire_owned() else {
-                warn!("peer {peer} exceeded {MAX_STREAMS_PER_CONNECTION} streams; closing");
-                break;
+            let accepted =
+                tokio::time::timeout(CONNECTION_IDLE_TIMEOUT, connection.accept_bi()).await;
+            let (mut send, mut recv) = match accepted {
+                Ok(Ok(streams)) => streams,
+                Ok(Err(_)) => break,
+                Err(_) => {
+                    // Idle: close only when no stream is active,
+                    // so a long transfer on one stream is never
+                    // cut for opening no new stream.
+                    if semaphore.available_permits() >= MAX_STREAMS_PER_CONNECTION {
+                        connection.close(VarInt::from_u32(2), b"idle");
+                        break;
+                    }
+                    continue;
+                }
             };
-            let Ok((mut send, mut recv)) = connection.accept_bi().await else {
-                break;
+            let (Ok(permit), Ok(global_permit)) = (
+                semaphore.clone().try_acquire_owned(),
+                self.stream_permits.clone().try_acquire_owned(),
+            ) else {
+                warn!("peer {peer} stream refused: stream limit reached");
+                continue;
             };
             self.note_observed(peer, &connection);
             let handler = self.clone();
             tokio::spawn(async move {
                 let _permit = permit;
+                let _global_permit = global_permit;
                 loop {
                     let Ok(Some(frame)) = read_frame(&mut recv).await else {
                         break;
@@ -391,6 +544,73 @@ mod tests {
         let mut no_payload = HANDSHAKE_FRAME_MAGIC.to_vec();
         no_payload.push(1);
         assert!(HandshakeFrame::from_bytes(&no_payload).is_err());
+    }
+
+    fn peer_id(byte: u8) -> EndpointId {
+        // EndpointId is an Ed25519 public key; arbitrary bytes
+        // may not be a valid point, so derive from a secret.
+        iroh::SecretKey::from_bytes(&[byte; 32]).public()
+    }
+
+    #[test]
+    fn admission_caps_per_peer_and_releases_on_drop() {
+        let admission = Arc::new(Admission::default());
+        let peer = peer_id(1);
+        let mut permits = Vec::new();
+        for _ in 0..MAX_INBOUND_CONNECTIONS_PER_PEER {
+            permits.push(admission.try_admit(peer).expect("within per-peer cap"));
+        }
+        assert!(admission.try_admit(peer).is_none(), "per-peer cap holds");
+        assert!(
+            admission.try_admit(peer_id(2)).is_some(),
+            "other peer admitted"
+        );
+        assert_eq!(admission.in_use(), MAX_INBOUND_CONNECTIONS_PER_PEER + 1);
+        permits.pop();
+        assert!(admission.try_admit(peer).is_some(), "dropped slot readmits");
+    }
+
+    #[test]
+    fn admission_caps_globally_across_peers() {
+        let admission = Arc::new(Admission::default());
+        let mut permits = Vec::new();
+        // Fill the global budget with distinct peers, each under
+        // the per-peer cap: minting fresh ids must not help.
+        for byte in 0..u8::try_from(MAX_INBOUND_CONNECTIONS).unwrap() {
+            permits.push(
+                admission
+                    .try_admit(peer_id(byte.wrapping_add(1)))
+                    .expect("within global cap"),
+            );
+        }
+        assert!(
+            admission.try_admit(peer_id(200)).is_none(),
+            "global cap holds"
+        );
+        permits.clear();
+        assert_eq!(admission.in_use(), 0);
+        assert!(admission.try_admit(peer_id(200)).is_some());
+    }
+
+    #[test]
+    fn observed_map_evicts_oldest_at_capacity() {
+        let (handler, _receiver) = AetherProtocol::new(8);
+        let addr: SocketAddr = "192.0.2.1:42420".parse().unwrap();
+        for i in 0..MAX_OBSERVED_PEERS {
+            let byte = u8::try_from(i % 251 + 1).unwrap();
+            // Distinct ids via secret bytes are limited to 256;
+            // vary two bytes for uniqueness.
+            let mut seed = [0u8; 32];
+            seed[0] = byte;
+            seed[1] = u8::try_from(i / 251).unwrap();
+            let peer = iroh::SecretKey::from_bytes(&seed).public();
+            handler.note_observed_addrs(peer, vec![addr]);
+        }
+        let extra = peer_id(77);
+        handler.note_observed_addrs(extra, vec![addr]);
+        let map = handler.observed.lock().unwrap();
+        assert_eq!(map.len(), MAX_OBSERVED_PEERS, "map stays bounded");
+        assert!(map.contains_key(&extra), "newest route kept");
     }
 
     #[tokio::test]

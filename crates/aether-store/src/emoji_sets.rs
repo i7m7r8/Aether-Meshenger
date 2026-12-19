@@ -12,7 +12,7 @@
 //! * the built-in set (`"builtin"`, the six default emoji) always
 //!   exists, is listed first, and can never be deleted or renamed;
 //! * a set has a non-empty name (at most [`MAX_SET_NAME_CHARS`]
-//!   characters) and 1–[`MAX_EMOJI_PER_SET`] emoji;
+//!   characters) and at least one emoji (no fixed count limit);
 //! * set names are unique (case-insensitive, ignoring surrounding
 //!   whitespace);
 //! * deleting the active set falls the picker back to the
@@ -29,8 +29,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::records::{BUILTIN_EMOJI, BUILTIN_EMOJI_SET_ID, BUILTIN_EMOJI_SET_NAME, EmojiSetRecord};
 use crate::{Result, Store, StoreError};
 
-/// Most emoji one set may hold.
-pub const MAX_EMOJI_PER_SET: usize = 12;
+/// Emoji per set have no fixed count limit.
 
 /// Most characters in a set name.
 pub const MAX_SET_NAME_CHARS: usize = 32;
@@ -133,18 +132,13 @@ fn validate_set_name(store: &Store, name: &str, exclude_set_id: Option<&str>) ->
     Ok(name.to_string())
 }
 
-/// Validate an emoji list: at least one emoji, at most
-/// [`MAX_EMOJI_PER_SET`].
+/// Validate an emoji list: at least one emoji, no fixed
+/// count limit.
 fn validate_emoji(emoji: &[String]) -> Result<()> {
     if emoji.is_empty() {
         return Err(StoreError::Invalid(
             "Emoji set must contain at least one emoji.".to_string(),
         ));
-    }
-    if emoji.len() > MAX_EMOJI_PER_SET {
-        return Err(StoreError::Invalid(format!(
-            "Emoji set holds at most {MAX_EMOJI_PER_SET} emoji."
-        )));
     }
     Ok(())
 }
@@ -322,12 +316,12 @@ mod tests {
         assert!(create_emoji_set(&store, "  Party  ", "😍").is_err());
         // A name over the length limit is rejected.
         assert!(create_emoji_set(&store, &"x".repeat(MAX_SET_NAME_CHARS + 1), "🔥").is_err());
-        // A list over the limit is rejected.
-        let many = (0..=MAX_EMOJI_PER_SET)
+        // No fixed emoji-per-set limit.
+        let many = (0..64)
             .map(|i| format!("e{i}"))
             .collect::<Vec<_>>()
             .join(" ");
-        assert!(create_emoji_set(&store, "Too many", &many).is_err());
+        assert!(create_emoji_set(&store, "Many", &many).is_ok());
     }
 
     #[test]
