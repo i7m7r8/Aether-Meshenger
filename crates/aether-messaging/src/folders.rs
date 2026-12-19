@@ -43,9 +43,8 @@ use crate::{MessagingError, Result};
 /// "Family & close friends", short enough for a folder tab.
 pub const FOLDER_NAME_MAX_LEN: usize = 32;
 
-/// Maximum number of custom folders. Telegram caps at 10; 32 is
-/// generous for a tab strip that must fit a 360px phone.
-pub const FOLDER_MAX_COUNT: usize = 32;
+/// Custom folders have no fixed count limit (Jami-style);
+/// the tab strip scrolls, storage is the only bound.
 
 /// App-state key the folder table persists under (encrypted
 /// store, like every other app-state blob).
@@ -462,17 +461,11 @@ fn sync_legacy_label(store: &Store, table: &FolderTable, conversation_id: &str) 
 
 /// Ensure a folder exists in the table (creating it unpinned,
 /// manual, at the end of the unpinned group), returning its
-/// canonical name. Enforces [`FOLDER_MAX_COUNT`] for new
-/// folders only.
+/// canonical name.
 fn ensure_folder(table: &mut FolderTable, name: &str) -> Result<String> {
     let validated = validate_folder_name(name)?;
     if let Some(existing) = table.get(&validated) {
         return Ok(existing.name.clone());
-    }
-    if table.folders.len() >= FOLDER_MAX_COUNT {
-        return Err(MessagingError::Invalid(format!(
-            "at most {FOLDER_MAX_COUNT} folders"
-        )));
     }
     let order = u32::try_from(table.folders.iter().filter(|folder| !folder.pinned).count())
         .unwrap_or(u32::MAX);
@@ -486,8 +479,7 @@ fn ensure_folder(table: &mut FolderTable, name: &str) -> Result<String> {
 ///
 /// # Errors
 ///
-/// Returns an error for an invalid name or when the folder cap
-/// is reached.
+/// Returns an error for an invalid name.
 pub fn create_folder(store: &Store, name: &str) -> Result<String> {
     let mut table = load_folder_table(store)?;
     let canonical = ensure_folder(&mut table, name)?;

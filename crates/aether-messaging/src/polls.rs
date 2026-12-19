@@ -40,8 +40,8 @@ use crate::{MessagingError, Result, now_millis};
 
 /// Minimum number of options in a poll.
 pub const MIN_POLL_OPTIONS: usize = 2;
-/// Maximum number of options in a poll.
-pub const MAX_POLL_OPTIONS: usize = 10;
+/// Poll options have no fixed count limit; the frame-size
+/// bound is the only ceiling.
 /// Maximum question length, in characters.
 pub const MAX_POLL_QUESTION_CHARS: usize = 300;
 /// Maximum option length, in characters.
@@ -147,11 +147,6 @@ fn checked_question_and_options(
     if cleaned.len() < MIN_POLL_OPTIONS {
         return Err(MessagingError::Invalid(format!(
             "a poll needs at least {MIN_POLL_OPTIONS} options"
-        )));
-    }
-    if cleaned.len() > MAX_POLL_OPTIONS {
-        return Err(MessagingError::Invalid(format!(
-            "a poll has at most {MAX_POLL_OPTIONS} options"
         )));
     }
     if cleaned
@@ -628,13 +623,11 @@ mod tests {
                 .contains("distinct"),
             "duplicate options"
         );
-        let eleven: Vec<String> = (0..11).map(|i| format!("opt {i}")).collect();
+        // No fixed option-count limit.
+        let many: Vec<String> = (0..64).map(|i| format!("opt {i}")).collect();
         assert!(
-            create_poll(&store, "alice", conv, "Q?", &eleven, false)
-                .unwrap_err()
-                .to_string()
-                .contains("at most 10"),
-            "eleven options"
+            create_poll(&store, "alice", conv, "Q?", &many, false).is_ok(),
+            "many options"
         );
         // Blank options are dropped, so two blanks + one real
         // option is still too few.
@@ -650,7 +643,11 @@ mod tests {
             .is_err(),
             "blank options dropped"
         );
-        assert_eq!(store.list_messages().unwrap().len(), 0);
+        assert_eq!(
+            store.list_messages().unwrap().len(),
+            1,
+            "only the many-option poll landed"
+        );
         cleanup(&path);
     }
 

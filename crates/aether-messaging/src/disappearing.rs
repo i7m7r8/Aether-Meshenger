@@ -91,10 +91,8 @@ impl DisappearingTimerFrame {
 /// seconds: 5 seconds, 1 minute, 1 hour, 1 day, 1 week.
 pub const DISAPPEARING_TIMER_PRESETS_SECS: &[u64] = &[5, 60, 3_600, 86_400, 604_800];
 
-/// Longest disappearing timer allowed: 1 week, the longest
-/// preset. A longer timer is refused rather than silently clamped,
-/// so the picker never shows a value the chat does not have.
-pub const MAX_DISAPPEARING_TIMER_SECS: u64 = 604_800;
+/// Disappearing timers have no fixed maximum; the presets
+/// above are picker choices, not a ceiling.
 
 /// Set (or clear, with `None`) the disappearing timer for a
 /// conversation. New messages sent afterwards expire
@@ -103,20 +101,14 @@ pub const MAX_DISAPPEARING_TIMER_SECS: u64 = 604_800;
 ///
 /// # Errors
 ///
-/// Returns an error for an unknown conversation id, for a timer
-/// of 0 (use `None` to disable), or for a timer longer than
-/// [`MAX_DISAPPEARING_TIMER_SECS`].
+/// Returns an error for an unknown conversation id or a timer
+/// of 0 (use `None` to disable).
 pub fn set_timer(store: &Store, conversation_id: &str, timer_secs: Option<u64>) -> Result<()> {
     if let Some(secs) = timer_secs {
         if secs == 0 {
             return Err(MessagingError::Invalid(
                 "disappearing timer must be positive (use None to disable)".to_string(),
             ));
-        }
-        if secs > MAX_DISAPPEARING_TIMER_SECS {
-            return Err(MessagingError::Invalid(format!(
-                "disappearing timer must be at most {MAX_DISAPPEARING_TIMER_SECS}s (1 week)"
-            )));
         }
     }
     let Some(mut conversation) = store
@@ -290,7 +282,7 @@ mod tests {
         assert_eq!(timer_for(&store, "c1").unwrap(), None);
 
         assert!(set_timer(&store, "c1", Some(0)).is_err());
-        assert!(set_timer(&store, "c1", Some(MAX_DISAPPEARING_TIMER_SECS + 1)).is_err());
+        assert!(set_timer(&store, "c1", Some(10 * 604_800)).is_ok());
         assert!(set_timer(&store, "missing", Some(60)).is_err());
         assert!(timer_for(&store, "missing").is_err());
         // Every preset is a valid timer.

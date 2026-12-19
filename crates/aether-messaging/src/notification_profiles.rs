@@ -29,9 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{MessagingError, Result};
 
-/// Most profiles a user may keep (Signal has no documented
-/// cap; this only stops unbounded growth of the stored book).
-pub const MAX_PROFILES: usize = 20;
+/// Notification profiles have no fixed count limit.
 /// Longest profile name, in characters.
 pub const MAX_PROFILE_NAME_CHARS: usize = 40;
 /// Day bits: Monday is bit 0 … Sunday is bit 6.
@@ -238,15 +236,9 @@ impl NotificationProfileBook {
     ///
     /// # Errors
     ///
-    /// Returns an error for an invalid/duplicate name or when
-    /// [`MAX_PROFILES`] is reached.
+    /// Returns an error for an invalid/duplicate name.
     pub fn create(&mut self, id: String, name: &str) -> Result<()> {
         let name = validate_profile_name(name)?;
-        if self.profiles.len() >= MAX_PROFILES {
-            return Err(MessagingError::Invalid(format!(
-                "at most {MAX_PROFILES} notification profiles"
-            )));
-        }
         if self
             .profiles
             .iter()

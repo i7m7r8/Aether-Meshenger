@@ -31,19 +31,14 @@ const SCHEDULED_KINDS: [&str; 8] = [
     "sticker",
 ];
 
-/// Most scheduled messages one conversation may hold
-/// (pending + failed). Bounds local storage and stops a
-/// runaway composer from queueing thousands of sends.
-pub const MAX_SCHEDULED_PER_CONVERSATION: usize = 100;
+/// Scheduled messages per conversation and scheduling
+/// horizon have no fixed limits (Jami-style); local storage
+/// is the only bound.
 
-/// Furthest ahead a message may be scheduled (366 days).
-/// Beyond that the send time is almost certainly a typo, and
-/// a peer/device change would make the message a surprise.
-pub const MAX_SCHEDULE_HORIZON_MILLIS: u64 = 366 * 24 * 60 * 60 * 1000;
-
-/// Largest scheduled body, matching the 64 KiB text limit the
-/// composer enforces for an immediate send.
-pub const MAX_SCHEDULED_BODY_BYTES: usize = 64 * 1024;
+/// Largest scheduled body: the 1 MiB text safety bound the
+/// composer enforces for an immediate send, so a scheduled
+/// send can never produce a message the receiver drops.
+pub const MAX_SCHEDULED_BODY_BYTES: usize = 1024 * 1024;
 
 /// What one run of the due-message driver did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -114,18 +109,8 @@ pub fn schedule_message(
     }
     if body.len() > MAX_SCHEDULED_BODY_BYTES {
         return Err(MessagingError::Invalid(format!(
-            "scheduled message is {} bytes, over the 64 KiB limit",
+            "scheduled message is {} bytes, over the 1 MiB safety bound",
             body.len()
-        )));
-    }
-    if send_at_millis > now_millis().saturating_add(MAX_SCHEDULE_HORIZON_MILLIS) {
-        return Err(MessagingError::Invalid(
-            "scheduled time is more than a year ahead".to_string(),
-        ));
-    }
-    if list_scheduled_for(store, conversation_id)?.len() >= MAX_SCHEDULED_PER_CONVERSATION {
-        return Err(MessagingError::Invalid(format!(
-            "this chat already has {MAX_SCHEDULED_PER_CONVERSATION} scheduled messages"
         )));
     }
     // A media kind without stored media can never send; fail
@@ -240,11 +225,6 @@ pub fn reschedule_scheduled(store: &Store, id: &str, send_at_millis: u64) -> Res
             "send_at_millis must not be zero".to_string(),
         ));
     }
-    if send_at_millis > now_millis().saturating_add(MAX_SCHEDULE_HORIZON_MILLIS) {
-        return Err(MessagingError::Invalid(
-            "scheduled time is more than a year ahead".to_string(),
-        ));
-    }
     let Some(mut record) = store.get_scheduled_message(id)? else {
         return Ok(false);
     };
@@ -263,7 +243,7 @@ pub fn reschedule_scheduled(store: &Store, id: &str, send_at_millis: u64) -> Res
 /// # Errors
 ///
 /// Returns an error when the row is not text, the new body is
-/// empty or over the 64 KiB limit, or the store itself fails.
+/// empty or over the 1 MiB safety bound, or the store itself fails.
 pub fn edit_scheduled_text(store: &Store, id: &str, body: &str) -> Result<bool> {
     let Some(mut record) = store.get_scheduled_message(id)? else {
         return Ok(false);
@@ -280,7 +260,7 @@ pub fn edit_scheduled_text(store: &Store, id: &str, body: &str) -> Result<bool> 
     }
     if body.len() > MAX_SCHEDULED_BODY_BYTES {
         return Err(MessagingError::Invalid(format!(
-            "scheduled message is {} bytes, over the 64 KiB limit",
+            "scheduled message is {} bytes, over the 1 MiB safety bound",
             body.len()
         )));
     }
@@ -421,10 +401,10 @@ mod tests {
         assert!(
             schedule_message(&store, conv, "image", "", Some("media-1".into()), None, 100).is_ok()
         );
-        // More than a year ahead is a typo, not a schedule.
-        let far = now_millis() + MAX_SCHEDULE_HORIZON_MILLIS + 1;
-        assert!(schedule_message(&store, conv, "text", "hi", None, None, far).is_err());
-        // Over the 64 KiB text limit.
+        // No fixed scheduling horizon.
+        let far = now_millis() + 10 * 366 * 24 * 60 * 60 * 1000;
+        assert!(schedule_message(&store, conv, "text", "hi", None, None, far).is_ok());
+        // Over the 1 MiB body safety bound.
         let big = "x".repeat(MAX_SCHEDULED_BODY_BYTES + 1);
         assert!(schedule_message(&store, conv, "text", &big, None, None, 100).is_err());
         assert!(
@@ -517,14 +497,14 @@ mod tests {
     }
 
     #[test]
-    fn per_conversation_cap_is_enforced() {
-        let (store, path) = temp_store("cap");
+    fn per_conversation_scheduled_have_no_fixed_limit() {
+        let (store, path) = temp_store("nocap");
         let conv = Uuid::now_v7();
         put_conversation(&store, conv);
-        for _ in 0..MAX_SCHEDULED_PER_CONVERSATION {
+        for _ in 0..150 {
             schedule_message(&store, conv, "text", "hi", None, None, 100).unwrap();
         }
-        assert!(schedule_message(&store, conv, "text", "one more", None, None, 100).is_err());
+        assert_eq!(list_scheduled_for(&store, conv).unwrap().len(), 150);
         cleanup(&path);
     }
 

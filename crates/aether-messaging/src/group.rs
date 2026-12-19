@@ -54,7 +54,6 @@ use crate::{MessagingError, Result, now_millis};
 /// 200-member group in twenty batches.
 pub const KEY_DISTRIBUTION_BATCH_SIZE: usize = 10;
 
-
 /// Default member-list page size for the UI: one screen of members
 /// at a time.
 pub const MEMBER_PAGE_SIZE: usize = 50;
@@ -614,11 +613,10 @@ mod tests {
     }
 
     #[test]
-    fn member_cap_validation() {
+    fn member_count_has_no_fixed_limit() {
         assert!(validate_member_count(0).is_ok());
-        assert!(validate_member_count(PRACTICAL_MEMBER_CAP).is_ok());
-        let err = validate_member_count(PRACTICAL_MEMBER_CAP + 1).unwrap_err();
-        assert!(err.to_string().contains("200 members"));
+        assert!(validate_member_count(200).is_ok());
+        assert!(validate_member_count(100_000).is_ok());
     }
 
     #[test]

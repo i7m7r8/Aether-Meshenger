@@ -2,7 +2,9 @@
 //! square video, play it back, and frame the VP8 packets for the
 //! media transfer path.
 //!
-//! A video note is a square VP8 stream, at most 60 seconds, recorded
+//! A video note is a square VP8 stream of any length the user
+//! chooses to record (no fixed duration cap; bounded only by
+//! device storage/memory), recorded
 //! from the front camera through the existing [`VideoCapture`] API
 //! and encoded with the existing VP8 encoder — the pure-Rust
 //! [`crate::vp8::Vp8Encoder`] on desktop, the `MediaCodec` hardware
@@ -54,13 +56,20 @@ pub const VIDEO_NOTE_SIZE: u32 = 480;
 /// Frame rate of a video note.
 pub const VIDEO_NOTE_FPS: u32 = 30;
 
-/// Maximum video-note length in seconds: 60 seconds.
-pub const VIDEO_NOTE_MAX_SECONDS: u64 = 60;
+/// Legacy sentinel kept for source compatibility: video
+/// notes have **no fixed duration cap** — the recorder runs
+/// until the user stops it (bounded only by storage/memory).
+/// One year of seconds, chosen so legacy arithmetic such as
+/// `(VIDEO_NOTE_MAX_SECONDS + 5) * 1000` cannot overflow and
+/// any UI auto-stop keyed on it never fires in practice. Do
+/// not use it as a recording limit or progress denominator.
+pub const VIDEO_NOTE_MAX_SECONDS: u64 = 365 * 24 * 60 * 60;
 
-/// Maximum video-note length in frames.
+/// Legacy frame-count counterpart of
+/// [`VIDEO_NOTE_MAX_SECONDS`]; not enforced anywhere.
 #[allow(clippy::cast_possible_truncation)]
-// Small constants (60 s at 30 fps = 1_800 frames): the `as`
-// casts cannot truncate.
+// 31_536_000 s at 30 fps = 946_080_000 frames, which fits
+// even a 32-bit usize: the `as` casts cannot truncate.
 pub const VIDEO_NOTE_MAX_FRAMES: usize = VIDEO_NOTE_MAX_SECONDS as usize * VIDEO_NOTE_FPS as usize;
 
 /// Magic bytes at the start of a framed video-note file.
@@ -456,10 +465,10 @@ impl VideoNoteRecorder {
         })
     }
 
-    /// Capture and encode one camera frame. Returns `Ok(true)`
-    /// while recording may continue, or `Ok(false)` when the
-    /// 60-second cap ([`VIDEO_NOTE_MAX_FRAMES`]) is reached — the
-    /// caller should then call [`Self::finish`]. When the camera
+    /// Capture and encode one camera frame. Always returns
+    /// `Ok(true)` on success: there is no duration cap, so
+    /// recording continues until the caller calls
+    /// [`Self::finish`]. When the camera
     /// has no frame ready yet this returns `Ok(true)` without
     /// recording anything; the caller should wait briefly and
     /// retry rather than busy-looping.
@@ -469,9 +478,6 @@ impl VideoNoteRecorder {
     /// Returns [`MediaError::CaptureUnavailable`] when the camera
     /// fails, and [`MediaError::Media`] when VP8 encoding fails.
     pub fn record_frame(&mut self) -> Result<bool> {
-        if self.frames.len() >= VIDEO_NOTE_MAX_FRAMES {
-            return Ok(false);
-        }
         let Some(frame) = self.capture.next_frame().map_err(|error| match error {
             CaptureError::Unavailable(why) | CaptureError::Device(why) => {
                 MediaError::CaptureUnavailable(why)
@@ -483,7 +489,7 @@ impl VideoNoteRecorder {
         let cropped = square_crop(&frame)?;
         let size = cropped.width;
         self.encode_frame(&cropped, size)?;
-        Ok(self.frames.len() < VIDEO_NOTE_MAX_FRAMES)
+        Ok(true)
     }
 
     /// Encode one square-cropped frame, creating the encoder for
@@ -1163,9 +1169,23 @@ mod tests {
     }
 
     #[test]
-    fn recorder_stops_at_sixty_second_cap() {
-        assert_eq!(VIDEO_NOTE_MAX_SECONDS, 60);
-        assert_eq!(VIDEO_NOTE_MAX_FRAMES, 1800);
+    fn no_fixed_duration_cap() {
+        // Legacy sentinels are effectively unreachable, and a
+        // note far past the old 60 s / 1800-frame cap builds,
+        // frames, and parses back whole.
+        assert!(VIDEO_NOTE_MAX_SECONDS > 60);
+        assert!(VIDEO_NOTE_MAX_FRAMES > 1800);
+        let frames: Vec<VideoNoteFrame> = (0..100_000)
+            .map(|i| VideoNoteFrame {
+                data: vec![0x9d, 0x01, 0x2a, 1],
+                keyframe: i == 0,
+            })
+            .collect();
+        let note = VideoNote::from_frames(frames, 480, VIDEO_NOTE_FPS).unwrap();
+        assert_eq!(note.frame_count(), 100_000);
+        assert!(note.duration_millis() > 60_000);
+        let parsed = VideoNote::from_bytes(&note.to_bytes()).unwrap();
+        assert_eq!(parsed.frame_count(), 100_000);
     }
 
     #[test]

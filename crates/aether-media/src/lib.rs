@@ -56,9 +56,11 @@
 //!   sequence numbers, target delay follows measured
 //!   jitter), Opus FEC/PLC concealment, per-peer volume,
 //!   residual echo suppression on the mic path.
-//! - Group calls (`group_call.rs`): honest full mesh, capped
-//!   at 4 participants for video / 8 for audio, active-speaker
-//!   tiles. Never "unlimited" — there is no SFU/server.
+//! - Group calls (`group_call.rs` + `relay_tree.rs`): no
+//!   participant cap and no SFU server — participants form
+//!   a deterministic relay tree, forward streams along tree
+//!   edges, and adapt quality to device/network as the
+//!   roster grows, Jami-style.
 //! - Spatial audio rooms (`spatial.rs`): group-call
 //!   participants seated on a stereo arc (equal-power
 //!   pan + interaural delay), rendered in the mixer.
@@ -82,6 +84,7 @@ pub mod mesh_budget;
 pub mod metadata_strip;
 pub mod pipeline;
 pub mod player;
+pub mod relay_tree;
 pub mod rotation;
 pub mod spatial;
 pub mod stickers;
@@ -151,8 +154,7 @@ pub use gifs::{
 };
 pub use group_call::{
     AUDIO_STREAM_BITRATE_BPS, GroupCallEvent, GroupCallKind, GroupCallSession, GroupCallSignal,
-    LegState, MAX_GROUP_AUDIO_PARTICIPANTS, MAX_GROUP_VIDEO_PARTICIPANTS, Participant,
-    SPEAKER_HOLD_MILLIS, SPEAKING_LEVEL_THRESHOLD, VIDEO_STREAM_BITRATE_BPS,
+    LegState, Participant, SPEAKER_HOLD_MILLIS, SPEAKING_LEVEL_THRESHOLD, VIDEO_STREAM_BITRATE_BPS,
 };
 pub use group_mix::{AudioMixer, MIXER_QUEUE_FRAMES, TileStore, rms_level};
 pub use mesh_budget::{
@@ -166,6 +168,9 @@ pub use pipeline::{
     should_drop_frame,
 };
 pub use player::{CONTROLS_HIDE_AFTER_MILLIS, PlayerState, VideoPlayer};
+pub use relay_tree::{
+    DEFAULT_RELAY_FANOUT, MAX_RELAY_FANOUT, MIN_RELAY_FANOUT, RelayCapacity, RelayTree,
+};
 pub use rotation::{
     apply_orientation_rgba, exif_orientation, mp4_rotation_degrees, rotate_rgba_degrees,
 };

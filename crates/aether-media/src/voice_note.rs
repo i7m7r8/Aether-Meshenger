@@ -62,13 +62,19 @@ use crate::audio::{MicSource, OpusAudio, SpeakerSink, create_mic, create_speaker
 use crate::pipeline::{opus_frame_20ms, resample_from_48k_stereo, resample_to_48k_stereo};
 use crate::{MediaError, Result};
 
-/// Maximum voice-note length in seconds: 10 minutes.
-pub const MAX_VOICE_NOTE_SECONDS: u64 = 600;
+/// Legacy sentinel kept for source compatibility: voice
+/// notes have **no fixed duration cap** — the recorder runs
+/// until the user stops it (bounded only by storage/memory).
+/// One year of seconds, so legacy arithmetic on it cannot
+/// overflow and any UI auto-stop keyed on it never fires in
+/// practice. Do not use it as a recording limit.
+pub const MAX_VOICE_NOTE_SECONDS: u64 = 365 * 24 * 60 * 60;
 
-/// Maximum voice-note length in 20 ms frames.
+/// Legacy frame-count counterpart of
+/// [`MAX_VOICE_NOTE_SECONDS`]; not enforced anywhere.
 #[allow(clippy::cast_possible_truncation)]
-// Small constants (600 s * 1000 ms / 20 ms = 30_000 frames):
-// the `as` casts cannot truncate.
+// 31_536_000 s * 1000 ms / 20 ms = 1_576_800_000 frames,
+// which fits even a 32-bit usize: the casts cannot truncate.
 pub const MAX_VOICE_NOTE_FRAMES: usize =
     MAX_VOICE_NOTE_SECONDS as usize * 1000 / VOICE_FRAME_MILLIS as usize;
 
@@ -328,10 +334,10 @@ impl VoiceNoteRecorder {
         })
     }
 
-    /// Capture and encode one 20 ms frame. Returns `Ok(true)`
-    /// while recording may continue, or `Ok(false)` when the
-    /// 10-minute cap ([`MAX_VOICE_NOTE_FRAMES`]) is reached — the
-    /// caller should then call [`Self::finish`]. A frame that
+    /// Capture and encode one 20 ms frame. Always returns
+    /// `Ok(true)` on success: there is no duration cap, so
+    /// recording continues until the caller calls
+    /// [`Self::finish`]. A frame that
     /// arrives while the microphone is momentarily silent still
     /// encodes (Opus encodes silence as a tiny packet); only a
     /// capture error ends the loop early, as an `Err`.
@@ -342,9 +348,6 @@ impl VoiceNoteRecorder {
     /// microphone stops delivering frames, and
     /// [`MediaError::Media`] when Opus encoding fails.
     pub fn record_frame(&mut self) -> Result<bool> {
-        if self.packets.len() >= MAX_VOICE_NOTE_FRAMES {
-            return Ok(false);
-        }
         let frame = self.mic.capture_frame()?;
         let rate_in = self.mic.input_sample_rate();
         let channels_in = self.mic.input_channels();
@@ -363,7 +366,7 @@ impl VoiceNoteRecorder {
             .encode_pcm(&pcm)
             .map_err(|e| MediaError::Media(e.to_string()))?;
         self.packets.push(packet);
-        Ok(self.packets.len() < MAX_VOICE_NOTE_FRAMES)
+        Ok(true)
     }
 
     /// Frames recorded so far.
@@ -874,9 +877,16 @@ mod tests {
     }
 
     #[test]
-    fn max_length_constants() {
-        assert_eq!(MAX_VOICE_NOTE_SECONDS, 600);
-        assert_eq!(MAX_VOICE_NOTE_FRAMES, 30_000);
+    fn no_fixed_duration_cap() {
+        // Legacy sentinels are effectively unreachable, and a
+        // note far past the old 10-minute / 30_000-frame cap
+        // builds and frames whole.
+        assert!(MAX_VOICE_NOTE_SECONDS > 600);
+        assert!(MAX_VOICE_NOTE_FRAMES > 30_000);
+        let packets = vec![vec![0xf8, 0xff, 0xfe]; 200_000];
+        let note = VoiceNote::from_packets(packets, 2, Vec::new()).unwrap();
+        assert_eq!(note.frame_count(), 200_000);
+        assert!(note.duration_millis() > 600_000);
         assert_eq!(WAVEFORM_BUCKET_SAMPLES, 9600);
     }
 }

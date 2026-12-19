@@ -37,10 +37,13 @@ pub const CONTACT_DECLINE_KIND: &str = "contact_decline";
 /// `CustomFrame.kind` for blocking (also sent on block-after-accept).
 pub const CONTACT_BLOCK_KIND: &str = "contact_block";
 
-/// Max display-name length carried in a request.
-pub const MAX_CONTACT_NAME_CHARS: usize = 64;
-/// Max greeting length carried in a request.
-pub const MAX_CONTACT_GREETING_CHARS: usize = 280;
+/// Display-name safety bound (chars) for a contact request.
+/// Contacts have no count limit; this only stops a peer
+/// flooding the contact list UI/store with megabyte "names"
+/// (truncation, never rejection of the contact).
+pub const MAX_CONTACT_NAME_CHARS: usize = 256;
+/// Greeting safety bound (chars), same anti-flood rationale.
+pub const MAX_CONTACT_GREETING_CHARS: usize = 4096;
 
 /// What a [`ContactFrame`] does.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]

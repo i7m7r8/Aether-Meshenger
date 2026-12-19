@@ -1,7 +1,9 @@
 //! Linked devices, Signal-style, with no server.
 //!
-//! Model: one identity (hybrid signing key) owns up to
-//! [`MAX_LINKED_DEVICES`] devices. The primary device holds the
+//! Model: one identity (hybrid signing key) owns any number
+//! of devices (no fixed limit, Jami-style; each added device
+//! costs one more fan-out copy per message). The primary
+//! device holds the
 //! identity secret and signs the device list
 //! ([`SignedDeviceList`]); every other device is a separate
 //! endpoint with its own ratchet sessions
@@ -44,8 +46,6 @@ use crate::{MessagingError, Result};
 
 /// `CustomFrame.kind` for linked-device frames.
 pub const LINKED_DEVICE_KIND: &str = "linked_device";
-/// Signal caps linked devices at five; so do we.
-pub const MAX_LINKED_DEVICES: usize = 5;
 /// A link code stays valid this long.
 pub const LINK_CODE_TTL_MILLIS: u64 = 5 * 60 * 1_000;
 /// Wrong-code attempts before the pending link is burned.
@@ -128,17 +128,15 @@ impl SignedDeviceList {
         .map_err(|e| MessagingError::Invalid(format!("device list verification failed: {e}")))
     }
 
-    /// Structural sanity: 1..=cap devices, exactly one primary,
+    /// Structural sanity: at least one device (no fixed count
+    /// limit), exactly one primary,
     /// no duplicate ids. Checked before any list is applied.
     #[must_use]
     pub fn is_sane(&self) -> bool {
-        !self.devices.is_empty()
-            && self.devices.len() <= MAX_LINKED_DEVICES
-            && self.devices.iter().filter(|d| d.primary).count() == 1
-            && {
-                let mut seen = BTreeSet::new();
-                self.devices.iter().all(|d| seen.insert(&d.device_id))
-            }
+        !self.devices.is_empty() && self.devices.iter().filter(|d| d.primary).count() == 1 && {
+            let mut seen = BTreeSet::new();
+            self.devices.iter().all(|d| seen.insert(&d.device_id))
+        }
     }
 }
 
@@ -220,7 +218,8 @@ pub enum LinkRefusal {
     NoPendingLink,
     /// Code hash did not match.
     WrongCode,
-    /// Already at [`MAX_LINKED_DEVICES`].
+    /// Legacy refusal kept for wire/API compatibility; no
+    /// fixed device limit exists, so this is never returned.
     DeviceCapReached,
     /// Device id already linked.
     AlreadyLinked,
@@ -260,15 +259,11 @@ impl LinkedDeviceBook {
     /// as 8 decimal digits worth of entropy via `code`.
     ///
     /// # Errors
-    /// [`LinkRefusal::DeviceCapReached`] at the cap.
     pub fn begin_link(
         &mut self,
         code: &str,
         now_millis: u64,
     ) -> std::result::Result<(), LinkRefusal> {
-        if self.list.devices.len() >= MAX_LINKED_DEVICES {
-            return Err(LinkRefusal::DeviceCapReached);
-        }
         self.pending = Some(PendingLink {
             code_hash: blake3_hex(code.as_bytes()),
             expires_at_millis: now_millis + LINK_CODE_TTL_MILLIS,
@@ -319,7 +314,7 @@ impl LinkedDeviceBook {
     /// Primary approves the parked device: new signed list.
     ///
     /// # Errors
-    /// [`LinkRefusal::NothingToApprove`] / cap.
+    /// [`LinkRefusal::NothingToApprove`].
     pub fn approve_link(
         &mut self,
         identity: &Identity,
@@ -333,9 +328,6 @@ impl LinkedDeviceBook {
         };
         if now_millis > pending.expires_at_millis {
             return Err(LinkRefusal::NoPendingLink);
-        }
-        if self.list.devices.len() >= MAX_LINKED_DEVICES {
-            return Err(LinkRefusal::DeviceCapReached);
         }
         device.primary = false;
         device.linked_at_millis = now_millis;

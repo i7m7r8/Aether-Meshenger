@@ -94,21 +94,21 @@ pub use cover::{
 pub use delete::{DeleteScope, delete_for_everyone, delete_for_me};
 pub use disappearing::{
     DISAPPEARING_TIMER_FRAME_KIND, DISAPPEARING_TIMER_PRESETS_SECS, DisappearingTimerFrame,
-    MAX_DISAPPEARING_TIMER_SECS, assign_expiry, expired_message_ids, expiry_for, is_expired,
-    set_timer, sweep_expired, timer_for,
+    assign_expiry, expired_message_ids, expiry_for, is_expired, set_timer, sweep_expired,
+    timer_for,
 };
-pub use edit::{EDIT_WINDOW_MILLIS, can_edit, within_edit_window};
+pub use edit::{can_edit, within_edit_window};
 pub use envelope::{Envelope, ReactionFrame, decrypt_envelope, encrypt_envelope, envelope_aad};
 pub use ephemeral_room::{
     DEFAULT_ROOM_TTL_MILLIS, EPHEMERAL_ROOM_PREFIX, EPHEMERAL_ROOM_REDEEM_KIND, EphemeralRoomBook,
     EphemeralRoomError, EphemeralRoomInvite, EphemeralRoomOutcome, EphemeralRoomRecord,
-    EphemeralRoomRedeemFrame, EphemeralRoomState, MAX_EPHEMERAL_ROOMS, MAX_ROOM_TTL_MILLIS,
-    MIN_ROOM_TTL_MILLIS, ROOM_TTL_PRESETS_MILLIS, is_room_ttl_preset, room_pseudonym,
+    EphemeralRoomRedeemFrame, EphemeralRoomState, MAX_ROOM_TTL_MILLIS, MIN_ROOM_TTL_MILLIS,
+    ROOM_TTL_PRESETS_MILLIS, is_room_ttl_preset, room_pseudonym,
 };
 pub use folders::{
-    FILTER_CHANNELS, FILTER_GROUPS, FILTER_PERSONAL, FILTER_UNREAD, FOLDER_MAX_COUNT,
-    FOLDER_NAME_MAX_LEN, FOLDER_TABLE_KEY, FolderDef, FolderRules, FolderSummary, FolderTable,
-    add_to_folder, archive_conversation, create_folder, delete_folder, list_archived, list_folders,
+    FILTER_CHANNELS, FILTER_GROUPS, FILTER_PERSONAL, FILTER_UNREAD, FOLDER_NAME_MAX_LEN,
+    FOLDER_TABLE_KEY, FolderDef, FolderRules, FolderSummary, FolderTable, add_to_folder,
+    archive_conversation, create_folder, delete_folder, list_archived, list_folders,
     load_folder_table, matches_filter, matches_filter_in_table, move_conversation, move_folder_to,
     remove_from_folder, rename_folder, reorder_folder, save_folder_table, set_folder_pinned,
     set_folder_rules, validate_folder_name,
@@ -125,9 +125,9 @@ pub use media::{
 pub use mute::{MuteBook, MuteDuration, MuteState};
 pub use notification_profiles::{NotificationProfile, NotificationProfileBook};
 pub use polls::{
-    MAX_POLL_OPTION_CHARS, MAX_POLL_OPTIONS, MAX_POLL_QUESTION_CHARS, MIN_POLL_OPTIONS,
-    PollOutcome, apply_remote_close, apply_remote_poll_create, apply_remote_vote, cast_vote,
-    close_poll, create_poll, percentages, tally, total_ballots, voter_choices,
+    MAX_POLL_OPTION_CHARS, MAX_POLL_QUESTION_CHARS, MIN_POLL_OPTIONS, PollOutcome,
+    apply_remote_close, apply_remote_poll_create, apply_remote_vote, cast_vote, close_poll,
+    create_poll, percentages, tally, total_ballots, voter_choices,
 };
 pub use prekey_dht::{
     AdvertisementLookup, PREKEY_ADVERTISEMENT_VERSION, PrekeyAdvertisement, PrekeyDhtError,
@@ -167,14 +167,13 @@ pub use store_forward::{
     SealedEnvelope, StoreForwardError, delivery_tag, delivery_tag_epoch, delivery_tags_for,
 };
 pub use stories::{
-    MAX_STORIES_PER_AUTHOR, MAX_STORY_MEDIA_TOTAL_BYTES, MAX_STORY_PHOTO_BYTES,
-    MAX_STORY_TEXT_CHARS, MAX_STORY_VIDEO_BYTES, STORY_COLOR_COUNT, STORY_KIND,
-    STORY_MAX_FUTURE_SKEW_MILLIS, STORY_TTL_MILLIS, Story, StoryAction, StoryBook, StoryFrame,
-    StoryMedia, StoryMediaKind, StoryOutcome, StoryPrivacy, StoryRing,
+    MAX_STORY_MEDIA_TOTAL_BYTES, MAX_STORY_PHOTO_BYTES, MAX_STORY_VIDEO_BYTES, STORY_COLOR_COUNT,
+    STORY_KIND, STORY_MAX_FUTURE_SKEW_MILLIS, STORY_TTL_MILLIS, Story, StoryAction, StoryBook,
+    StoryFrame, StoryMedia, StoryMediaKind, StoryOutcome, StoryPrivacy, StoryRing,
 };
 pub use transfer::{
-    CHUNK_SIZE, Chunk, DownloadState, FileTransfer, MAX_CHUNKS, MAX_FILE_BYTES, Reassembler,
-    ResumeState, TransferProgress, chunk_media, reassemble_media,
+    CHUNK_SIZE, Chunk, DownloadState, FileTransfer, Reassembler, ResumeState, TransferProgress,
+    chunk_media, reassemble_media,
 };
 pub use types::{
     Conversation, ConversationKind, DeliveryStatus, Group, Message, MessageKind, Receipt,

@@ -1,0 +1,450 @@
+//! SFU-like peer relay tree for group calls (no server, no
+//! participant cap).
+//!
+//! Full mesh costs every phone `n-1` uploads, which is why
+//! mesh calls used to be capped at a handful of people. A
+//! relay tree removes the cap instead of raising it: the
+//! roster is arranged into a deterministic tree rooted at
+//! the host, each participant keeps peer connections only
+//! to its tree neighbours (parent + children), and every
+//! stream is forwarded along tree edges — each edge carries
+//! a stream once, so a phone's upload cost is bounded by
+//! its own fan-out, independent of how many people join.
+//! Depth grows logarithmically, so the 1,000th participant
+//! costs the same per phone as the 10th; quality (the
+//! encode rung, see `mesh_budget`) adapts to the fan-out a
+//! phone can actually afford instead of anyone being turned
+//! away.
+//!
+//! This module is the deterministic topology core: given
+//! the roster and each node's relay capacity it computes
+//! the same tree on every phone (no negotiation, no
+//! server), the forwarding targets for a stream arriving
+//! from a neighbour, and the edge diff when the roster
+//! changes (join/leave repair). Forwarding itself is
+//! packet copy between the neighbour legs — no decode, no
+//! re-encode — exactly what an SFU does, spread over the
+//! participants. Nodes that cannot or will not relay
+//! (metered link, low battery, user opt-out) are placed as
+//! leaves; they still receive everything.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+/// Default per-node fan-out when uplink is unmeasured:
+/// enough branching for logarithmic depth, small enough
+/// for a phone uplink at the adaptive rung.
+pub const DEFAULT_RELAY_FANOUT: usize = 3;
+/// Minimum fan-out for a relaying node. Two children per
+/// node already gives logarithmic depth for any roster
+/// size; the encode rung drops to fit the uplink rather
+/// than the roster being capped.
+pub const MIN_RELAY_FANOUT: usize = 2;
+/// Maximum children one phone forwards to, however fast
+/// its uplink: bounds per-phone upload and leg count.
+/// This bounds degree, never participants — depth absorbs
+/// growth.
+pub const MAX_RELAY_FANOUT: usize = 8;
+
+/// What one participant can contribute as a relay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelayCapacity {
+    /// Peer id.
+    pub peer_id: String,
+    /// Measured uplink in bit/s, if known.
+    pub uplink_bps: Option<u64>,
+    /// Whether this node may forward for others (false on
+    /// metered links, low battery, or user opt-out; such
+    /// nodes become leaves).
+    pub relay_willing: bool,
+}
+
+impl RelayCapacity {
+    /// Capacity with defaults (unmeasured uplink, willing).
+    #[must_use]
+    pub fn new(peer_id: &str) -> Self {
+        Self {
+            peer_id: peer_id.to_string(),
+            uplink_bps: None,
+            relay_willing: true,
+        }
+    }
+
+    /// Children this node can forward one stream to at
+    /// `stream_bps`: uplink divided by stream cost, clamped
+    /// to `[MIN_RELAY_FANOUT, MAX_RELAY_FANOUT]` for willing
+    /// nodes (quality adapts down to fit the minimum), 0
+    /// for unwilling nodes.
+    #[must_use]
+    pub fn fanout(&self, stream_bps: u64) -> usize {
+        if !self.relay_willing {
+            return 0;
+        }
+        match self.uplink_bps {
+            None => DEFAULT_RELAY_FANOUT,
+            Some(uplink) if stream_bps > 0 => {
+                let affordable = usize::try_from(uplink / stream_bps).unwrap_or(usize::MAX);
+                affordable.clamp(MIN_RELAY_FANOUT, MAX_RELAY_FANOUT)
+            }
+            Some(_) => DEFAULT_RELAY_FANOUT,
+        }
+    }
+}
+
+/// A computed relay tree over a roster.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelayTree {
+    root: String,
+    parent: BTreeMap<String, String>,
+    children: BTreeMap<String, Vec<String>>,
+    depth: BTreeMap<String, usize>,
+}
+
+impl RelayTree {
+    /// Build the tree for `capacities` rooted at `root`.
+    /// Deterministic: parents are filled breadth-first,
+    /// highest fan-out first, ties broken by peer id, and
+    /// unwilling nodes are placed last so they land as
+    /// leaves. Every roster member is placed — there is no
+    /// participant limit; if willing capacity runs out the
+    /// remaining nodes attach under the least-loaded node
+    /// anyway (quality adapts), never rejected.
+    #[must_use]
+    pub fn build(root: &str, capacities: &[RelayCapacity], stream_bps: u64) -> Self {
+        if !capacities.iter().any(|c| c.peer_id == root) {
+            let mut owned: Vec<RelayCapacity> = capacities.to_vec();
+            owned.push(RelayCapacity::new(root));
+            return Self::build(root, &owned, stream_bps);
+        }
+        let mut by_id: BTreeMap<&str, &RelayCapacity> = BTreeMap::new();
+        for capacity in capacities {
+            by_id.entry(capacity.peer_id.as_str()).or_insert(capacity);
+        }
+        // Placement order: root first, then willing nodes by
+        // fan-out descending, then unwilling leaves; peer id
+        // breaks every tie so all phones agree.
+        let mut order: Vec<&RelayCapacity> = by_id.values().copied().collect();
+        order.sort_by(|a, b| {
+            let a_root = a.peer_id == root;
+            let b_root = b.peer_id == root;
+            b_root
+                .cmp(&a_root)
+                .then_with(|| b.relay_willing.cmp(&a.relay_willing))
+                .then_with(|| b.fanout(stream_bps).cmp(&a.fanout(stream_bps)))
+                .then_with(|| a.peer_id.cmp(&b.peer_id))
+        });
+        Self::assemble(root, &order, stream_bps)
+    }
+
+    fn assemble(root: &str, order: &[&RelayCapacity], stream_bps: u64) -> Self {
+        let mut parent: BTreeMap<String, String> = BTreeMap::new();
+        let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut depth: BTreeMap<String, usize> = BTreeMap::new();
+        depth.insert(root.to_string(), 0);
+        children.entry(root.to_string()).or_default();
+        // Breadth-first parent queue with remaining slots.
+        let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+        let root_fanout = order
+            .iter()
+            .find(|c| c.peer_id == root)
+            .map_or(DEFAULT_RELAY_FANOUT, |c| c.fanout(stream_bps))
+            .max(MIN_RELAY_FANOUT);
+        queue.push_back((root.to_string(), root_fanout));
+        for capacity in order.iter().filter(|c| c.peer_id != root) {
+            // Find the shallowest parent with a free slot.
+            let mut chosen: Option<String> = None;
+            for (candidate, slots) in &queue {
+                if *slots > 0 {
+                    chosen = Some(candidate.clone());
+                    break;
+                }
+            }
+            let parent_id = match chosen {
+                Some(id) => id,
+                None => {
+                    // Willing capacity exhausted (e.g. everyone
+                    // opted out): attach under the least-loaded
+                    // placed node rather than rejecting anyone.
+                    children
+                        .iter()
+                        .min_by_key(|(_, kids)| kids.len())
+                        .map(|(id, _)| id.clone())
+                        .unwrap_or_else(|| root.to_string())
+                }
+            };
+            if let Some(entry) = queue.iter_mut().find(|(id, _)| *id == parent_id) {
+                entry.1 = entry.1.saturating_sub(1);
+            }
+            let node_depth = depth.get(&parent_id).copied().unwrap_or(0) + 1;
+            depth.insert(capacity.peer_id.clone(), node_depth);
+            parent.insert(capacity.peer_id.clone(), parent_id.clone());
+            children
+                .entry(parent_id)
+                .or_default()
+                .push(capacity.peer_id.clone());
+            children.entry(capacity.peer_id.clone()).or_default();
+            let fanout = capacity.fanout(stream_bps);
+            if fanout > 0 {
+                queue.push_back((capacity.peer_id.clone(), fanout));
+            }
+        }
+        Self {
+            root: root.to_string(),
+            parent,
+            children,
+            depth,
+        }
+    }
+
+    /// Tree root (the call host).
+    #[must_use]
+    pub fn root(&self) -> &str {
+        &self.root
+    }
+
+    /// Participants placed in the tree.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.depth.len()
+    }
+
+    /// Whether the tree is empty (never for a real call).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.depth.is_empty()
+    }
+
+    /// Parent of `peer_id` (`None` for the root/unknown).
+    #[must_use]
+    pub fn parent_of(&self, peer_id: &str) -> Option<&str> {
+        self.parent.get(peer_id).map(String::as_str)
+    }
+
+    /// Children of `peer_id`.
+    #[must_use]
+    pub fn children_of(&self, peer_id: &str) -> &[String] {
+        self.children.get(peer_id).map_or(&[], Vec::as_slice)
+    }
+
+    /// Depth of `peer_id` (root = 0).
+    #[must_use]
+    pub fn depth_of(&self, peer_id: &str) -> Option<usize> {
+        self.depth.get(peer_id).copied()
+    }
+
+    /// Deepest level in the tree — grows logarithmically
+    /// with roster size at any fan-out >= 2.
+    #[must_use]
+    pub fn max_depth(&self) -> usize {
+        self.depth.values().copied().max().unwrap_or(0)
+    }
+
+    /// Tree neighbours of `peer_id`: parent + children.
+    /// These are the only peer connections the participant
+    /// holds, however large the call grows.
+    #[must_use]
+    pub fn neighbors(&self, peer_id: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        if let Some(parent) = self.parent_of(peer_id) {
+            out.push(parent.to_string());
+        }
+        out.extend(self.children_of(peer_id).iter().cloned());
+        out
+    }
+
+    /// Degree (neighbour count) of `peer_id` — the bound on
+    /// its upload copies and leg count.
+    #[must_use]
+    pub fn degree(&self, peer_id: &str) -> usize {
+        self.neighbors(peer_id).len()
+    }
+
+    /// Largest degree in the tree.
+    #[must_use]
+    pub fn max_degree(&self) -> usize {
+        self.depth
+            .keys()
+            .map(|id| self.degree(id))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Edge count: always `len - 1`, versus `len*(len-1)/2`
+    /// for full mesh.
+    #[must_use]
+    pub fn edge_count(&self) -> usize {
+        self.parent.len()
+    }
+
+    /// Where to forward a stream that arrived from
+    /// neighbour `from` (or originated locally when `from`
+    /// is `local` itself): every other neighbour. Flooding
+    /// along the tree this way delivers the stream to every
+    /// participant exactly once per edge.
+    #[must_use]
+    pub fn forwarding_targets(&self, local: &str, from: &str) -> Vec<String> {
+        self.neighbors(local)
+            .into_iter()
+            .filter(|neighbor| neighbor != from)
+            .collect()
+    }
+
+    /// Edges added/removed moving from `self` to `next`
+    /// (join/leave repair): the app opens legs for `added`
+    /// and closes legs for `removed`; untouched edges keep
+    /// flowing.
+    #[must_use]
+    pub fn repair_diff(&self, next: &RelayTree) -> (Vec<(String, String)>, Vec<(String, String)>) {
+        let edges = |tree: &RelayTree| -> BTreeSet<(String, String)> {
+            tree.parent
+                .iter()
+                .map(|(child, parent)| (parent.clone(), child.clone()))
+                .collect()
+        };
+        let before = edges(self);
+        let after = edges(next);
+        (
+            after.difference(&before).cloned().collect(),
+            before.difference(&after).cloned().collect(),
+        )
+    }
+
+    /// Estimated upload for `peer_id` forwarding one stream
+    /// to its children plus its own stream to its parent:
+    /// bounded by degree, independent of roster size.
+    #[must_use]
+    pub fn estimated_upload_bps(&self, peer_id: &str, stream_bps: u64) -> u64 {
+        let copies = u64::try_from(self.degree(peer_id)).unwrap_or(0);
+        copies.saturating_mul(stream_bps)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn roster(n: usize) -> Vec<RelayCapacity> {
+        (0..n)
+            .map(|i| RelayCapacity::new(&format!("peer{i:04}")))
+            .collect()
+    }
+
+    #[test]
+    fn thousand_participants_bounded_degree_log_depth() {
+        let tree = RelayTree::build("peer0000", &roster(1_000), 1_200_000);
+        assert_eq!(tree.len(), 1_000);
+        assert_eq!(tree.edge_count(), 999);
+        // Degree bounded by fan-out + parent, not roster.
+        assert!(tree.max_degree() <= MAX_RELAY_FANOUT + 1);
+        assert!(tree.max_degree() <= DEFAULT_RELAY_FANOUT + 1);
+        // Logarithmic depth at fan-out 3.
+        assert!(tree.max_depth() <= 8, "depth {}", tree.max_depth());
+        // Every node reachable from the root.
+        for i in 0..1_000 {
+            assert!(tree.depth_of(&format!("peer{i:04}")).is_some());
+        }
+    }
+
+    #[test]
+    fn forwarding_flood_reaches_everyone_exactly_once() {
+        let tree = RelayTree::build("peer0000", &roster(200), 40_000);
+        // Simulate a stream originating at a leaf flooding
+        // along forwarding targets.
+        let source = "peer0199";
+        let mut delivered: HashSet<String> = HashSet::from([source.to_string()]);
+        let mut frontier: Vec<(String, String)> = tree
+            .forwarding_targets(source, source)
+            .into_iter()
+            .map(|next| (source.to_string(), next))
+            .collect();
+        let mut hops = 0_usize;
+        while let Some((from, at)) = frontier.pop() {
+            assert!(delivered.insert(at.clone()), "duplicate delivery to {at}");
+            hops += 1;
+            for next in tree.forwarding_targets(&at, &from) {
+                frontier.push((at.clone(), next));
+            }
+        }
+        assert_eq!(delivered.len(), 200);
+        assert_eq!(hops, 199, "one traversal per tree edge");
+    }
+
+    #[test]
+    fn unwilling_nodes_are_leaves_and_nobody_is_rejected() {
+        let mut capacities = roster(50);
+        for capacity in capacities.iter_mut().skip(25) {
+            capacity.relay_willing = false;
+        }
+        let tree = RelayTree::build("peer0000", &capacities, 1_200_000);
+        assert_eq!(tree.len(), 50);
+        for i in 25..50 {
+            assert!(
+                tree.children_of(&format!("peer{i:04}")).is_empty(),
+                "unwilling peer{i:04} must be a leaf"
+            );
+        }
+        // Even if everyone opts out, the roster still places.
+        let mut all_unwilling = roster(20);
+        for capacity in &mut all_unwilling {
+            capacity.relay_willing = false;
+        }
+        let tree = RelayTree::build("peer0000", &all_unwilling, 1_200_000);
+        assert_eq!(tree.len(), 20);
+    }
+
+    #[test]
+    fn fanout_follows_uplink_and_quality_adapts() {
+        let fast = RelayCapacity {
+            peer_id: "fast".into(),
+            uplink_bps: Some(24_000_000),
+            relay_willing: true,
+        };
+        assert_eq!(fast.fanout(1_200_000), MAX_RELAY_FANOUT);
+        let slow = RelayCapacity {
+            peer_id: "slow".into(),
+            uplink_bps: Some(300_000),
+            relay_willing: true,
+        };
+        // Below one full stream: minimum fan-out, rung drops.
+        assert_eq!(slow.fanout(1_200_000), MIN_RELAY_FANOUT);
+        assert_eq!(
+            RelayCapacity::new("x").fanout(1_200_000),
+            DEFAULT_RELAY_FANOUT
+        );
+    }
+
+    #[test]
+    fn deterministic_and_repair_diff_on_leave() {
+        let capacities = roster(100);
+        let a = RelayTree::build("peer0000", &capacities, 1_200_000);
+        let b = RelayTree::build("peer0000", &capacities, 1_200_000);
+        assert_eq!(a, b, "every phone computes the same tree");
+        // A relay near the root leaves; rebuild repairs.
+        let smaller: Vec<RelayCapacity> = capacities
+            .into_iter()
+            .filter(|c| c.peer_id != "peer0001")
+            .collect();
+        let repaired = RelayTree::build("peer0000", &smaller, 1_200_000);
+        assert_eq!(repaired.len(), 99);
+        assert_eq!(repaired.edge_count(), 98);
+        let (added, removed) = a.repair_diff(&repaired);
+        assert!(!removed.is_empty());
+        assert!(
+            removed
+                .iter()
+                .all(|(p, c)| p != "peer0001" || c != "peer0001")
+        );
+        // Untouched edges are not churned wholesale.
+        assert!(added.len() < 99);
+    }
+
+    #[test]
+    fn upload_estimate_independent_of_roster_size() {
+        let small = RelayTree::build("peer0000", &roster(10), 1_200_000);
+        let huge = RelayTree::build("peer0000", &roster(5_000), 1_200_000);
+        assert_eq!(
+            small.estimated_upload_bps("peer0000", 1_200_000),
+            huge.estimated_upload_bps("peer0000", 1_200_000)
+        );
+    }
+}

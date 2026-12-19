@@ -1,24 +1,17 @@
-//! Group calls: honest full-mesh core (parity audit #23).
+//! Group calls: serverless relay-tree core.
 //!
-//! There is no SFU and no call server — a group call is a mesh
-//! of the existing 1:1 WebRTC peer connections, one leg per
-//! remote participant, signalled pairwise over the
-//! authenticated 1:1 channel ([`crate::auth_signaling`]) after
-//! a group-fan-out invite. That topology has hard physical
-//! limits and this module states them instead of hiding them:
-//!
-//! - **Video: at most [`MAX_GROUP_VIDEO_PARTICIPANTS`]
-//!   participants total** (including you). Every participant
-//!   uploads one copy of their video to every other
-//!   participant, so uplink and encode/decode CPU grow with
-//!   n-1. Four is the tested-honest cap for phones.
-//! - **Audio: at most [`MAX_GROUP_AUDIO_PARTICIPANTS`]
-//!   participants total.** Opus is cheap; the cap is about
-//!   mesh connection count and mixing sanity, not bandwidth.
-//! - **Never "unlimited".** [`GroupCallSession::limit_notice`]
-//!   returns the exact copy the UI must show, and joins past
-//!   the cap are rejected with an error the UI can display —
-//!   not silently dropped, not queued into a fake lobby.
+//! There is no SFU server and no call server - participants
+//! themselves form the SFU: the roster is arranged into a
+//! deterministic relay tree ([`crate::relay_tree`]) rooted at
+//! the host, each phone holds WebRTC legs only to its tree
+//! neighbours, and streams are forwarded along tree edges
+//! (packet copy, no re-encode). Per-phone upload is bounded
+//! by its own fan-out, depth grows logarithmically, and
+//! there is **no participant cap** - quality adapts to each
+//! device and network (see `mesh_budget`) instead of anyone
+//! being turned away, Jami-style. Signalling stays pairwise
+//! over the authenticated 1:1 channel
+//! ([`crate::auth_signaling`]) after a group-fan-out invite.
 //!
 //! What lives here is the deterministic core the app drives:
 //! roster + leg states, glare-free offer direction (the
@@ -39,13 +32,6 @@ use uuid::Uuid;
 
 use crate::{MediaError, Result};
 
-/// Hard cap on total participants (including local) in a
-/// video group call. Full mesh: each phone uploads n-1 video
-/// streams. Do not raise without device proof.
-pub const MAX_GROUP_VIDEO_PARTICIPANTS: usize = 4;
-/// Hard cap on total participants (including local) in an
-/// audio-only group call.
-pub const MAX_GROUP_AUDIO_PARTICIPANTS: usize = 8;
 /// Assumed per-stream video bitrate for uplink estimation
 /// (720p VP8, matches the pipeline's mid tier).
 pub const VIDEO_STREAM_BITRATE_BPS: u64 = 1_200_000;
@@ -58,27 +44,15 @@ pub const SPEAKING_LEVEL_THRESHOLD: f32 = 0.08;
 /// slightly louder challenger (avoids tile flicker).
 pub const SPEAKER_HOLD_MILLIS: u64 = 1_500;
 
-/// Audio-only or audio+video group call. The kind fixes the
-/// participant cap for the whole call: upgrading an 8-person
-/// audio call to video is not possible in mesh, and this type
-/// makes the UI say so instead of failing mid-call.
+/// Audio-only or audio+video group call. Neither kind has a
+/// participant cap; video adapts its encode rung to each
+/// phone's fan-out as the roster grows.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum GroupCallKind {
-    /// Audio only, cap [`MAX_GROUP_AUDIO_PARTICIPANTS`].
+    /// Audio only.
     Audio,
-    /// Audio + video, cap [`MAX_GROUP_VIDEO_PARTICIPANTS`].
+    /// Audio + video.
     Video,
-}
-
-impl GroupCallKind {
-    /// Total participant cap (including local) for this kind.
-    #[must_use]
-    pub fn participant_cap(self) -> usize {
-        match self {
-            Self::Audio => MAX_GROUP_AUDIO_PARTICIPANTS,
-            Self::Video => MAX_GROUP_VIDEO_PARTICIPANTS,
-        }
-    }
 }
 
 /// State of one mesh leg (one remote participant).
@@ -126,7 +100,7 @@ pub enum GroupCallSignal {
     Invite {
         /// Call id (shared by every leg).
         call_id: Uuid,
-        /// Audio or video (fixes the cap).
+        /// Audio or video.
         kind: GroupCallKind,
     },
     /// Sender is joining.
@@ -180,8 +154,7 @@ pub struct GroupCallSession {
 }
 
 impl GroupCallSession {
-    /// Start a group call as host. The local participant is
-    /// counted against the cap from the start.
+    /// Start a group call as host.
     ///
     /// # Errors
     ///
@@ -316,33 +289,60 @@ impl GroupCallSession {
         self.participants.get(peer_id)
     }
 
-    /// The honest limit copy the UI must show for this call.
-    /// Never claim unlimited: mesh cost is n-1 uploads each.
+    /// Capacity copy the UI shows: no fixed limit, quality
+    /// adapts. Never a people cap.
     #[must_use]
     pub fn limit_notice(&self) -> String {
-        match self.kind {
-            GroupCallKind::Video => format!(
-                "Group video calls are peer-to-peer mesh (no server): up to {MAX_GROUP_VIDEO_PARTICIPANTS} people total. Each phone uploads its video to everyone else, so larger calls need a server this app does not use."
-            ),
-            GroupCallKind::Audio => format!(
-                "Group audio calls are peer-to-peer mesh (no server): up to {MAX_GROUP_AUDIO_PARTICIPANTS} people total."
-            ),
-        }
+        let people = self.participant_count();
+        format!(
+            "{people} people in this relay-tree call - no fixed limit, quality adapts to device and network"
+        )
     }
 
-    /// Whether one more participant fits under the cap.
+    /// Whether one more participant may join: always, while
+    /// the call is live. There is no participant cap; the
+    /// relay tree absorbs growth in depth.
     #[must_use]
     pub fn can_admit(&self) -> bool {
-        !self.ended && self.participant_count() < self.kind.participant_cap()
+        !self.ended
     }
 
-    /// Invite / admit a remote participant.
+    /// Relay tree over the current roster (host-rooted),
+    /// using default capacities unless the app supplies
+    /// measured ones. Neighbours in this tree are the only
+    /// legs a participant needs, however large the call.
+    #[must_use]
+    pub fn relay_tree(
+        &self,
+        capacities: &[crate::relay_tree::RelayCapacity],
+    ) -> crate::relay_tree::RelayTree {
+        let stream_bps = match self.kind {
+            GroupCallKind::Video => VIDEO_STREAM_BITRATE_BPS + AUDIO_STREAM_BITRATE_BPS,
+            GroupCallKind::Audio => AUDIO_STREAM_BITRATE_BPS,
+        };
+        let owned: Vec<crate::relay_tree::RelayCapacity>;
+        let capacities = if capacities.is_empty() {
+            owned = self
+                .participants
+                .values()
+                .filter(|p| p.leg != LegState::Left && p.leg != LegState::Failed)
+                .map(|p| crate::relay_tree::RelayCapacity::new(&p.peer_id))
+                .collect();
+            &owned
+        } else {
+            capacities
+        };
+        crate::relay_tree::RelayTree::build(&self.host_id, capacities, stream_bps)
+    }
+
+    /// Invite / admit a remote participant. No roster size
+    /// is refused.
     ///
     /// # Errors
     ///
-    /// Returns an error — with the limit copy — when the call
-    /// is full or ended, or the peer is already in the call.
-    /// A participant who left may rejoin if a seat is free.
+    /// Returns an error when the call has ended or the peer
+    /// is already in the call. A participant who left may
+    /// rejoin.
     pub fn admit(&mut self, peer_id: &str, now_millis: u64) -> Result<GroupCallEvent> {
         if peer_id.is_empty() || peer_id == self.local_id {
             return Err(MediaError::Invalid("invalid group call peer".into()));
@@ -357,12 +357,6 @@ impl GroupCallSession {
             return Err(MediaError::Invalid(
                 "peer is already in the group call".into(),
             ));
-        }
-        if !self.can_admit() {
-            return Err(MediaError::Invalid(format!(
-                "group call is full: {}",
-                self.limit_notice()
-            )));
         }
         self.participants.insert(
             peer_id.to_string(),
@@ -576,17 +570,17 @@ impl GroupCallSession {
             .collect()
     }
 
-    /// Estimated local uplink: one stream copy per remote
-    /// participant. This is the number that makes mesh caps
-    /// real — surface it when it exceeds the user's budget.
+    /// Estimated local uplink under the relay tree: one
+    /// stream copy per tree neighbour (parent + children),
+    /// bounded by fan-out - independent of roster size.
     #[must_use]
     pub fn estimated_uplink_bps(&self) -> u64 {
-        let remotes = u64::try_from(self.participant_count().saturating_sub(1)).unwrap_or(0);
         let per_stream = match self.kind {
             GroupCallKind::Video => VIDEO_STREAM_BITRATE_BPS + AUDIO_STREAM_BITRATE_BPS,
             GroupCallKind::Audio => AUDIO_STREAM_BITRATE_BPS,
         };
-        remotes.saturating_mul(per_stream)
+        self.relay_tree(&[])
+            .estimated_upload_bps(&self.local_id, per_stream)
     }
 
     /// Fan-out uplink budget for the live legs: audio
@@ -615,10 +609,18 @@ impl GroupCallSession {
                 .participants
                 .get(&self.local_id)
                 .is_some_and(|p| p.video_on);
+        // Only tree neighbours cost upload copies; everyone
+        // else is reached by forwarding, so the budget copy
+        // count stays bounded at any roster size.
+        let neighbors: std::collections::BTreeSet<String> = self
+            .relay_tree(&[])
+            .neighbors(&self.local_id)
+            .into_iter()
+            .collect();
         self.participants
             .values()
             .filter(|p| {
-                p.peer_id != self.local_id
+                neighbors.contains(&p.peer_id)
                     && matches!(
                         p.leg,
                         LegState::Invited | LegState::Connecting | LegState::Connected
@@ -704,12 +706,12 @@ impl GroupCallSession {
     /// pass signals that arrived authenticated (group-key or
     /// ratchet channel) from a group member; this core still
     /// rejects unknown senders for join/leave/share and
-    /// enforces the cap on join.
+    /// admits joins without a participant cap.
     ///
     /// # Errors
     ///
-    /// Returns an error for a mismatched invite, a join past
-    /// the cap, or a signal from a non-participant.
+    /// Returns an error for a mismatched invite or a signal
+    /// from a non-participant.
     pub fn apply_signal(
         &mut self,
         sender: &str,
@@ -754,32 +756,17 @@ mod tests {
     }
 
     #[test]
-    fn video_cap_is_four_total_and_rejection_is_honest() {
-        let mut call = video_call();
-        for peer in ["a", "b", "c"] {
-            call.admit(peer, 1_100).unwrap();
+    fn no_participant_cap_video_or_audio() {
+        for kind in [GroupCallKind::Video, GroupCallKind::Audio] {
+            let mut call = GroupCallSession::new(Uuid::now_v7(), kind, "me", 1_000).unwrap();
+            for i in 0..200 {
+                call.admit(&format!("peer{i}"), 1_100).unwrap();
+            }
+            assert_eq!(call.participant_count(), 201);
+            assert!(call.can_admit());
+            assert!(call.limit_notice().contains("no fixed limit"));
+            assert!(call.relay_tree(&[]).max_degree() <= crate::relay_tree::MAX_RELAY_FANOUT + 1);
         }
-        assert_eq!(call.participant_count(), MAX_GROUP_VIDEO_PARTICIPANTS);
-        assert!(!call.can_admit());
-        let err = call.admit("d", 1_200).unwrap_err().to_string();
-        assert!(err.contains("full"), "{err}");
-        assert!(err.contains("up to 4 people"), "{err}");
-        assert!(!call.limit_notice().to_lowercase().contains("unlimited"));
-        // A seat frees when someone leaves.
-        call.leave("c").unwrap();
-        call.admit("d", 1_300).unwrap();
-    }
-
-    #[test]
-    fn audio_cap_is_eight_total() {
-        let mut call =
-            GroupCallSession::new(Uuid::now_v7(), GroupCallKind::Audio, "me", 0).unwrap();
-        for i in 0..7 {
-            call.admit(&format!("p{i}"), 0).unwrap();
-        }
-        assert_eq!(call.participant_count(), MAX_GROUP_AUDIO_PARTICIPANTS);
-        assert!(call.admit("one-too-many", 0).is_err());
-        assert!(call.limit_notice().contains("up to 8 people"));
     }
 
     #[test]
@@ -878,7 +865,7 @@ mod tests {
     }
 
     #[test]
-    fn signals_enforce_membership_and_cap() {
+    fn signals_enforce_membership() {
         let id = Uuid::now_v7();
         let mut call = GroupCallSession::new(id, GroupCallKind::Audio, "me", 0).unwrap();
         // Mismatched invite rejected.

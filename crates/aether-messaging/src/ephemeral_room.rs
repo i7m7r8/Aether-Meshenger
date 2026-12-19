@@ -66,8 +66,8 @@ pub const ROOM_TTL_PRESETS_MILLIS: [u64; 5] = [
 pub fn is_room_ttl_preset(ttl_millis: u64) -> bool {
     ROOM_TTL_PRESETS_MILLIS.contains(&ttl_millis)
 }
-/// Live rooms kept per issuer; expired ones prune first.
-pub const MAX_EPHEMERAL_ROOMS: usize = 64;
+/// Live rooms per issuer have no fixed count limit; expired
+/// ones prune first and storage is the only bound.
 /// Bound on the inner invite carried inside a room invite.
 pub const MAX_INNER_INVITE_CHARS: usize = 2_048;
 /// Bound on the whole QR text accepted by the parser.
@@ -87,7 +87,8 @@ pub enum EphemeralRoomError {
     BadTtl,
     /// Inner invite empty or oversize.
     BadInnerInvite,
-    /// Issuer book is full of live rooms.
+    /// Legacy error kept for API compatibility; live rooms
+    /// have no fixed count limit, so this is never returned.
     TooManyRooms,
 }
 
@@ -285,9 +286,8 @@ impl EphemeralRoomBook {
     /// in clear; the book keeps only its hash.
     ///
     /// # Errors
-    /// [`EphemeralRoomError::BadTtl`],
-    /// [`EphemeralRoomError::BadInnerInvite`] or
-    /// [`EphemeralRoomError::TooManyRooms`].
+    /// [`EphemeralRoomError::BadTtl`] or
+    /// [`EphemeralRoomError::BadInnerInvite`].
     ///
     /// # Panics
     /// Panics if the OS random source is unavailable.
@@ -305,9 +305,6 @@ impl EphemeralRoomBook {
             return Err(EphemeralRoomError::BadInnerInvite);
         }
         self.prune(now_millis);
-        if self.rooms.len() >= MAX_EPHEMERAL_ROOMS {
-            return Err(EphemeralRoomError::TooManyRooms);
-        }
         let mut token = [0_u8; TOKEN_BYTES];
         SysRng
             .try_fill_bytes(&mut token)

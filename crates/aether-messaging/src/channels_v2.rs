@@ -18,9 +18,9 @@
 //!   anyone with the link may *request* to join; there is no server
 //!   directory, no global search index, no guaranteed history for
 //!   late joiners (history = whatever an admin peer replays).
-//! - Subscriber cap = group cap (`PRACTICAL_MEMBER_CAP = 200`):
-//!   every post fans out per subscriber over 1:1 ratchets.
-//!   Never claim Telegram-scale/unlimited.
+//! - No fixed subscriber limit (Jami-style): every post fans
+//!   out per subscriber over 1:1 ratchets, so reach adapts to
+//!   members' devices and networks instead of a hard cap.
 //! - View counts are self-reported by subscribers (signed receipt),
 //!   deduplicated per peer; they are not server-verified.
 
@@ -30,13 +30,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::envelope::CustomFrame;
-use crate::group::PRACTICAL_MEMBER_CAP;
 use crate::{MessagingError, Result};
 
 /// Join-link prefix; the link string is what QR codes encode.
 pub const CHANNEL_LINK_PREFIX: &str = "aether://channel/";
-/// Subscriber cap (= group cap; per-subscriber fan-out).
-pub const MAX_CHANNEL_SUBSCRIBERS: usize = PRACTICAL_MEMBER_CAP;
 /// `CustomFrame.kind`: admin invites a peer to the channel.
 pub const CHANNEL_INVITE_KIND: &str = "channel_invite";
 /// `CustomFrame.kind`: peer asks to join (carries link secret).
@@ -193,9 +190,6 @@ impl ChannelState {
         if self.subscribers.contains(peer) {
             return JoinOutcome::Joined;
         }
-        if self.subscribers.len() >= MAX_CHANNEL_SUBSCRIBERS {
-            return JoinOutcome::Rejected("channel is full (200 subscriber limit)");
-        }
         let needs_approval = !self.invited.contains(peer)
             && (self.meta().visibility == ChannelVisibility::Private
                 || self.meta().join_policy == JoinPolicy::Approval);
@@ -217,8 +211,8 @@ impl ChannelState {
     ///
     /// # Errors
     ///
-    /// Returns an error when the caller is not an admin, the
-    /// peer is banned, or the channel is full.
+    /// Returns an error when the caller is not an admin or the
+    /// peer is banned.
     pub fn invite(&mut self, caller: &str, peer: &str) -> Result<ChannelFrame> {
         if !self.is_admin(caller) {
             return Err(MessagingError::Invalid(
@@ -228,11 +222,6 @@ impl ChannelState {
         if self.banned.contains(peer) {
             return Err(MessagingError::Invalid(
                 "peer is banned from this channel".into(),
-            ));
-        }
-        if !self.subscribers.contains(peer) && self.subscribers.len() >= MAX_CHANNEL_SUBSCRIBERS {
-            return Err(MessagingError::Invalid(
-                "channel is full (200 subscriber limit)".into(),
             ));
         }
         self.invited.insert(peer.to_string());
@@ -336,9 +325,6 @@ impl ChannelState {
         if !self.is_admin(caller) || !self.pending_join.contains(peer) {
             return false;
         }
-        if self.subscribers.len() >= MAX_CHANNEL_SUBSCRIBERS {
-            return false; // request stays pending, never silently lost
-        }
         self.pending_join.remove(peer);
         self.invited.remove(peer);
         self.subscribers.insert(peer.to_string());
@@ -381,7 +367,7 @@ impl ChannelState {
             None
         }
     }
-    /// Subscriber count (admins + owner included), cap-honest.
+    /// Subscriber count (admins + owner included).
     #[must_use]
     pub fn subscriber_count(&self) -> usize {
         self.subscribers.len()

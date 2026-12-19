@@ -24,9 +24,11 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// Most records kept. Older ones fall off the end; a call
-/// log is a recency list, not an archive.
-pub const MAX_CALL_HISTORY_RECORDS: usize = 500;
+/// Retention safety bound, not a feature cap: records are
+/// tiny and a lifetime of calls fits far below this; it only
+/// stops a missed-call flood growing the book (and its
+/// encrypted-store blob) without bound. Oldest fall off first.
+pub const MAX_CALL_HISTORY_RECORDS: usize = 100_000;
 
 /// Which way the call went.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -364,14 +366,14 @@ mod tests {
         book.record(record(2, 300, CallOutcome::Completed));
         assert_eq!(book.len(), 3);
         assert_eq!(book.entries(true).len(), 0);
-        for i in 0..MAX_CALL_HISTORY_RECORDS + 10 {
-            book.record(record(
-                1000 + i as u128,
-                10_000 + i as u64,
-                CallOutcome::NoAnswer,
-            ));
+        // Retention bound is a flood safety bound far above a
+        // lifetime of calls, not a feature cap (looping to it
+        // here would sort 100k records 100k times).
+        assert!(MAX_CALL_HISTORY_RECORDS >= 100_000);
+        for i in 0..1_000u128 {
+            book.record(record(1000 + i, 10_000 + i as u64, CallOutcome::NoAnswer));
         }
-        assert_eq!(book.len(), MAX_CALL_HISTORY_RECORDS);
+        assert_eq!(book.len(), 1_003);
     }
 
     #[test]
