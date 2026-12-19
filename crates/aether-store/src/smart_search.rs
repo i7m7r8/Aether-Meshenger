@@ -315,31 +315,146 @@ fn apply_raw_token(parsed: &mut ParsedQuery, raw: &str) {
     }
 }
 
-/// Bounded Levenshtein check: is `a` within `max` edits of
-/// `b`? Character-based, with early exit. This is typo
-/// tolerance, not understanding.
-fn within_edit_distance(a: &str, b: &str, max: usize) -> bool {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
-    if a.len().abs_diff(b.len()) > max {
+/// Typo budget for a query term of `term_chars` characters:
+/// short terms get none (one edit is likely a different word
+/// entirely), medium terms one edit, long terms two. This is
+/// typo tolerance, not understanding.
+pub(crate) const fn typo_max_edits(term_chars: usize) -> usize {
+    match term_chars {
+        0..=4 => 0,
+        5..=8 => 1,
+        _ => 2,
+    }
+}
+
+/// Longest token (in characters) the store's typo index
+/// carries deletion variants for. Variant count grows
+/// quadratically with token length (a 24-char token has 301
+/// variants), so unbounded tokens — pasted hashes, base64
+/// runs — would blow up the index. A query term longer than
+/// [`TYPO_INDEX_MAX_TERM_CHARS`] could typo-match a token
+/// past this bound, so such queries fall back to the scan:
+/// the bound limits the index, never the search.
+pub(crate) const TYPO_INDEX_MAX_TOKEN_CHARS: usize = 24;
+
+/// Longest query term the typo index can answer exactly:
+/// a term within its two-edit budget of an unindexed token
+/// (longer than [`TYPO_INDEX_MAX_TOKEN_CHARS`]) must be
+/// longer than this, so longer terms use the scan fallback.
+pub(crate) const TYPO_INDEX_MAX_TERM_CHARS: usize = TYPO_INDEX_MAX_TOKEN_CHARS - 2;
+
+/// Every string obtainable from `chars` by deleting up to
+/// `max_deletions` characters, the string itself included,
+/// deduplicated and sorted. Deleting characters from a
+/// Bengali token can split a conjunct or orphan a vowel
+/// sign; that is fine — variants are only ever compared for
+/// equality with variants generated the same way, never
+/// displayed or re-tokenised.
+fn deletion_variants(chars: &[char], max_deletions: usize) -> Vec<String> {
+    let mut variants: HashSet<String> = HashSet::new();
+    variants.insert(chars.iter().collect());
+    if max_deletions >= 1 {
+        for skip in 0..chars.len() {
+            variants.insert(
+                chars
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| *index != skip)
+                    .map(|(_, c)| c)
+                    .collect(),
+            );
+        }
+    }
+    if max_deletions >= 2 {
+        for first in 0..chars.len() {
+            for second in (first + 1)..chars.len() {
+                variants.insert(
+                    chars
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, _)| *index != first && *index != second)
+                        .map(|(_, c)| c)
+                        .collect(),
+                );
+            }
+        }
+    }
+    let mut variants: Vec<String> = variants.into_iter().collect();
+    variants.sort();
+    variants
+}
+
+/// Deletion variants the store indexes for one body token,
+/// or empty when the token can never typo-match: shorter
+/// than 4 characters (the shortest typo term is 5, one edit
+/// away) or longer than [`TYPO_INDEX_MAX_TOKEN_CHARS`].
+/// Tokens of 4–6 characters only ever meet a one-edit term,
+/// so they carry one-deletion variants; longer tokens can
+/// meet a two-edit term and carry two-deletion variants.
+pub(crate) fn typo_index_variants(token: &str) -> Vec<String> {
+    let chars: Vec<char> = token.chars().collect();
+    match chars.len() {
+        4..=6 => deletion_variants(&chars, 1),
+        7..=TYPO_INDEX_MAX_TOKEN_CHARS => deletion_variants(&chars, 2),
+        _ => Vec::new(),
+    }
+}
+
+/// Deletion variants a query term looks up in the typo
+/// index: up to its edit budget. The deletion-variant
+/// theorem (SymSpell): two strings within `k` edits share
+/// a string obtainable by deleting at most `k` characters
+/// from each — delete the edited positions from both sides.
+/// So the union of these variants' posting lists nominates
+/// every message holding a typo-matching token, and ranking
+/// verifies each candidate with the real edit distance.
+pub(crate) fn typo_query_variants(term: &str) -> Vec<String> {
+    let chars: Vec<char> = term.chars().collect();
+    deletion_variants(&chars, typo_max_edits(chars.len()))
+}
+
+/// Bounded Levenshtein check: is `token` within `max` edits
+/// of the query term `term_chars`? Character-based, banded
+/// (only DP cells within `max` of the diagonal can stay
+/// within budget), with the length check before any
+/// allocation — the old version collected both strings into
+/// `Vec<char>` for every token of every message before
+/// rejecting on length.
+fn within_edit_distance(term_chars: &[char], token: &str, max: usize) -> bool {
+    let token_len = token.chars().count();
+    if term_chars.len().abs_diff(token_len) > max {
         return false;
     }
-    let mut previous: Vec<usize> = (0..=b.len()).collect();
-    let mut current = vec![0_usize; b.len() + 1];
-    for (i, ca) in a.iter().enumerate() {
-        current[0] = i + 1;
+    let token_chars: Vec<char> = token.chars().collect();
+    let inf = max + 1;
+    let mut previous: Vec<usize> = (0..=token_len).map(|j| j.min(inf)).collect();
+    let mut current = vec![inf; token_len + 1];
+    for (i, term_char) in term_chars.iter().enumerate() {
+        let i = i + 1;
+        current[0] = i.min(inf);
+        let lo = i.saturating_sub(max).max(1);
+        let hi = (i + max).min(token_len);
+        if lo > 1 {
+            current[lo - 1] = inf;
+        }
         let mut row_min = current[0];
-        for (j, cb) in b.iter().enumerate() {
-            let substitute = previous[j] + usize::from(ca != cb);
-            current[j + 1] = substitute.min(previous[j + 1] + 1).min(current[j] + 1);
-            row_min = row_min.min(current[j + 1]);
+        for j in lo..=hi {
+            let substitute = previous[j - 1] + usize::from(*term_char != token_chars[j - 1]);
+            current[j] = substitute
+                .min(previous[j] + 1)
+                .min(current[j - 1] + 1)
+                .min(inf);
+            row_min = row_min.min(current[j]);
+        }
+        if hi < token_len {
+            current[hi + 1] = inf;
         }
         if row_min > max {
             return false;
         }
         std::mem::swap(&mut previous, &mut current);
     }
-    previous[b.len()] <= max
+    previous[token_len] <= max
 }
 
 /// How a query term matched a field, best first.
@@ -362,50 +477,60 @@ impl MatchKind {
     }
 }
 
-fn best_match(term: &str, tokens: &[String]) -> Option<MatchKind> {
-    let term_chars = term.chars().count();
-    let mut best: Option<MatchKind> = None;
-    for token in tokens {
-        let kind = if token == term {
-            Some(MatchKind::Exact)
-        } else if term_chars >= 3 && token.starts_with(term) {
-            Some(MatchKind::Prefix)
-        } else if term_chars >= 3 && token.contains(term) {
-            Some(MatchKind::Substring)
-        } else {
-            None
-        };
-        if let Some(kind) = kind {
-            best = Some(best.map_or(kind, |b: MatchKind| b.max(kind)));
-            if best == Some(MatchKind::Exact) {
-                return best;
+/// How one query term matches each distinct token in the
+/// candidate vocabulary, computed once per query.
+///
+/// The old scoring ran `best_match` per message per term:
+/// prefix/substring scans over every token, and — for every
+/// message with no cleaner match — a Levenshtein DP against
+/// every token, duplicates included, so a word repeated in
+/// a thousand messages paid the DP a thousand times.
+/// Matching is a pure function of (term, token), so it is
+/// computed once per distinct token and scoring a message
+/// is a hash lookup per distinct token it holds. Results
+/// are identical: a field's best kind is the maximum over
+/// its tokens either way, and a token whose only match is
+/// fuzzy still yields to any cleaner token in the field.
+struct TermMatcher<'a> {
+    kind_by_token: HashMap<&'a str, MatchKind>,
+}
+
+impl<'a> TermMatcher<'a> {
+    fn new(term: &str, vocabulary: impl Iterator<Item = &'a str>) -> Self {
+        let term_chars: Vec<char> = term.chars().collect();
+        let max_edits = typo_max_edits(term_chars.len());
+        let mut kind_by_token = HashMap::new();
+        for token in vocabulary {
+            let kind = if token == term {
+                Some(MatchKind::Exact)
+            } else if term_chars.len() >= 3 && token.starts_with(term) {
+                Some(MatchKind::Prefix)
+            } else if term_chars.len() >= 3 && token.contains(term) {
+                Some(MatchKind::Substring)
+            } else if max_edits > 0 && within_edit_distance(&term_chars, token, max_edits) {
+                Some(MatchKind::Fuzzy)
+            } else {
+                None
+            };
+            if let Some(kind) = kind {
+                kind_by_token.insert(token, kind);
             }
         }
+        Self { kind_by_token }
     }
-    if best.is_none() {
-        // Typo tolerance only when nothing cleaner matched,
-        // and only for terms long enough that one edit is
-        // unlikely to be a different word entirely.
-        let max_edits = match term_chars {
-            0..=4 => 0,
-            5..=8 => 1,
-            _ => 2,
-        };
-        if max_edits > 0
-            && tokens
-                .iter()
-                .any(|token| within_edit_distance(term, token, max_edits))
-        {
-            best = Some(MatchKind::Fuzzy);
-        }
+
+    /// Best match kind over a field's distinct tokens.
+    fn best_in<'t>(&self, tokens: impl Iterator<Item = &'t str>) -> Option<MatchKind> {
+        tokens
+            .filter_map(|token| self.kind_by_token.get(token).copied())
+            .max()
     }
-    best
 }
 
 /// Rarity weight from document frequency: a term in one
 /// document is a strong signal; a term in most documents is
 /// nearly stopword noise.
-fn rarity_weight(document_frequency: usize, document_count: usize) -> i64 {
+pub(crate) fn rarity_weight(document_frequency: usize, document_count: usize) -> i64 {
     if document_frequency <= 1 || document_count == 0 {
         return 4;
     }
@@ -447,33 +572,49 @@ struct Ranked {
 }
 
 /// A candidate with its fields tokenised once, shared by the
-/// document-frequency pass and scoring.
+/// document-frequency pass and scoring. Distinct-token sets
+/// borrow the token strings: exclusions, rarity and term
+/// matching are set lookups, not per-message token scans.
 struct TokenizedCandidate<'a> {
     candidate: &'a Candidate<'a>,
     title_tokens: Vec<String>,
     body_tokens: Vec<String>,
 }
 
+impl TokenizedCandidate<'_> {
+    fn title_set(&self) -> HashSet<&str> {
+        self.title_tokens.iter().map(String::as_str).collect()
+    }
+
+    fn body_set(&self) -> HashSet<&str> {
+        self.body_tokens.iter().map(String::as_str).collect()
+    }
+}
+
+/// Per-query scoring inputs computed once, not per message:
+/// phrase needles, one [`TermMatcher`] per term over the
+/// distinct vocabulary, and rarity weights.
+struct QueryScoring<'a> {
+    phrase_needles: Vec<String>,
+    matchers: Vec<TermMatcher<'a>>,
+    rarity: HashMap<String, i64>,
+}
+
 fn score_candidate(
     parsed: &ParsedQuery,
+    scoring: &QueryScoring<'_>,
     tokenized: &TokenizedCandidate<'_>,
-    rarity: &HashMap<String, i64>,
     now_millis: u64,
 ) -> Option<(ScoreBreakdown, Vec<String>)> {
     let candidate = tokenized.candidate;
-    let title_tokens = &tokenized.title_tokens;
-    let body_tokens = &tokenized.body_tokens;
+    let title_set = tokenized.title_set();
+    let body_set = tokenized.body_set();
 
     // Exclusions are exact-token and absolute.
-    let token_set: HashSet<&str> = title_tokens
-        .iter()
-        .chain(body_tokens.iter())
-        .map(String::as_str)
-        .collect();
     if parsed
         .excluded_terms
         .iter()
-        .any(|term| token_set.contains(term.as_str()))
+        .any(|term| title_set.contains(term.as_str()) || body_set.contains(term.as_str()))
     {
         return None;
     }
@@ -483,35 +624,32 @@ fn score_candidate(
     let units = parsed.terms.len() + parsed.phrases.len();
     let mut matched_units = 0_usize;
 
-    let normalized_title = title_tokens.join(" ");
-    let normalized_body = body_tokens.join(" ");
-    for phrase in &parsed.phrases {
-        let needle = phrase.join(" ");
-        let points = if normalized_title.contains(&needle) {
-            800
-        } else if normalized_body.contains(&needle) {
-            500
-        } else {
-            0
-        };
-        if points > 0 {
-            breakdown.phrase += points + 100 * i64::try_from(phrase.len()).unwrap_or(0);
-            matched_units += 1;
-            matched_terms.push(needle);
+    if !parsed.phrases.is_empty() {
+        // Normalised fields are only built for phrase queries;
+        // the old code joined every message's tokens on every
+        // search, phrase or not.
+        let normalized_title = tokenized.title_tokens.join(" ");
+        let normalized_body = tokenized.body_tokens.join(" ");
+        for (phrase, needle) in parsed.phrases.iter().zip(&scoring.phrase_needles) {
+            let points = if normalized_title.contains(needle.as_str()) {
+                800
+            } else if normalized_body.contains(needle.as_str()) {
+                500
+            } else {
+                0
+            };
+            if points > 0 {
+                breakdown.phrase += points + 100 * i64::try_from(phrase.len()).unwrap_or(0);
+                matched_units += 1;
+                matched_terms.push(needle.clone());
+            }
         }
     }
 
-    let body_counts: HashMap<&str, usize> =
-        body_tokens
-            .iter()
-            .fold(HashMap::new(), |mut counts, token| {
-                *counts.entry(token.as_str()).or_insert(0) += 1;
-                counts
-            });
-    for term in &parsed.terms {
-        let weight = rarity.get(term).copied().unwrap_or(1);
-        let title_match = best_match(term, title_tokens);
-        let body_match = best_match(term, body_tokens);
+    for (term, matcher) in parsed.terms.iter().zip(&scoring.matchers) {
+        let weight = scoring.rarity.get(term).copied().unwrap_or(1);
+        let title_match = matcher.best_in(title_set.iter().copied());
+        let body_match = matcher.best_in(body_set.iter().copied());
         let best_points = [
             title_match.map(|kind| kind.points() * 3),
             body_match.map(MatchKind::points),
@@ -520,9 +658,16 @@ fn score_candidate(
         .flatten()
         .max();
         if let Some(points) = best_points {
-            let frequency_bonus = body_counts.get(term.as_str()).map_or(0, |count| {
-                i64::try_from(count.saturating_sub(1).min(4)).unwrap_or(0) * 10
-            });
+            // Frequency bonus counts exact body occurrences of
+            // this term only — no per-message count map over
+            // every token.
+            let count = tokenized
+                .body_tokens
+                .iter()
+                .filter(|token| *token == term)
+                .take(5)
+                .count();
+            let frequency_bonus = i64::try_from(count.saturating_sub(1).min(4)).unwrap_or(0) * 10;
             breakdown.terms += weight * points + frequency_bonus;
             matched_units += 1;
             matched_terms.push(term.clone());
@@ -543,11 +688,18 @@ fn score_candidate(
     Some((breakdown, matched_terms))
 }
 
+/// Rank `candidates` for `parsed`. `rarity_override` carries
+/// rarity weights computed over a larger universe than
+/// `candidates` (the store's indexed path ranks only
+/// nominated candidates but must score rarity over every
+/// message passing the filters, exactly as the scan does);
+/// `None` computes rarity over `candidates` themselves.
 fn rank_candidates(
     parsed: &ParsedQuery,
     candidates: &[Candidate<'_>],
     limit: usize,
     now_millis: u64,
+    rarity_override: Option<HashMap<String, i64>>,
 ) -> Vec<Ranked> {
     if parsed.is_empty() || limit == 0 {
         return Vec::new();
@@ -561,31 +713,60 @@ fn rank_candidates(
             body_tokens: search_tokens(candidate.body),
         })
         .collect();
+    // Distinct vocabulary across all candidates: term
+    // matching (including the typo DP) runs once per distinct
+    // token, however many messages repeat it.
+    let vocabulary: HashSet<&str> = tokenized
+        .iter()
+        .flat_map(|entry| entry.title_tokens.iter().chain(entry.body_tokens.iter()))
+        .map(String::as_str)
+        .collect();
+    let matchers: Vec<TermMatcher<'_>> = parsed
+        .terms
+        .iter()
+        .map(|term| TermMatcher::new(term, vocabulary.iter().copied()))
+        .collect();
     // Document frequency per query term (exact token, either
-    // field) for rarity weighting.
-    let mut rarity = HashMap::new();
-    for term in &parsed.terms {
-        let frequency = tokenized
+    // field) for rarity weighting, unless the caller already
+    // computed it over the full filtered universe.
+    let rarity = rarity_override.unwrap_or_else(|| {
+        let mut rarity = HashMap::new();
+        for term in &parsed.terms {
+            let frequency = tokenized
+                .iter()
+                .filter(|entry| {
+                    entry.title_tokens.iter().any(|token| token == term)
+                        || entry.body_tokens.iter().any(|token| token == term)
+                })
+                .count();
+            rarity.insert(term.clone(), rarity_weight(frequency, candidates.len()));
+        }
+        rarity
+    });
+    let scoring = QueryScoring {
+        phrase_needles: parsed
+            .phrases
             .iter()
-            .filter(|entry| entry.title_tokens.contains(term) || entry.body_tokens.contains(term))
-            .count();
-        rarity.insert(term.clone(), rarity_weight(frequency, candidates.len()));
-    }
+            .map(|phrase| phrase.join(" "))
+            .collect(),
+        matchers,
+        rarity,
+    };
 
     let mut ranked: Vec<Ranked> = tokenized
         .iter()
         .enumerate()
         .filter_map(|(index, entry)| {
-            score_candidate(parsed, entry, &rarity, now_millis).map(|(breakdown, matched_terms)| {
-                Ranked {
+            score_candidate(parsed, &scoring, entry, now_millis).map(
+                |(breakdown, matched_terms)| Ranked {
                     index,
                     score: breakdown.total(),
                     breakdown,
                     matched_terms,
                     sent_millis: entry.candidate.sent_millis,
                     id: entry.candidate.id.to_string(),
-                }
-            })
+                },
+            )
         })
         .collect();
     // Deterministic: score, then newest, then id. Same input,
@@ -756,9 +937,22 @@ pub fn rank_messages<'a>(
     now_millis: u64,
 ) -> Vec<ScoredMessage<'a>> {
     let parsed = parse_query(query);
+    rank_messages_parsed(&parsed, messages, options, now_millis, None)
+}
+
+/// [`rank_messages`] with the query already parsed and,
+/// optionally, rarity weights computed over a larger
+/// universe than `messages` (see `rank_candidates`).
+fn rank_messages_parsed<'a>(
+    parsed: &ParsedQuery,
+    messages: &'a [MessageRecord],
+    options: &SmartSearchOptions,
+    now_millis: u64,
+    rarity_override: Option<HashMap<String, i64>>,
+) -> Vec<ScoredMessage<'a>> {
     let kept: Vec<&MessageRecord> = messages
         .iter()
-        .filter(|message| message_passes(message, &parsed, options))
+        .filter(|message| message_passes(message, parsed, options))
         .collect();
     let candidates: Vec<Candidate<'_>> = kept
         .iter()
@@ -770,19 +964,25 @@ pub fn rank_messages<'a>(
             pinned: false,
         })
         .collect();
-    rank_candidates(&parsed, &candidates, options.limit, now_millis)
-        .into_iter()
-        .map(|ranked| {
-            let message = kept[ranked.index];
-            ScoredMessage {
-                message,
-                score: ranked.score,
-                breakdown: ranked.breakdown,
-                matched_terms: ranked.matched_terms,
-                snippet: snippet_for(&message.body, &parsed, 120),
-            }
-        })
-        .collect()
+    rank_candidates(
+        parsed,
+        &candidates,
+        options.limit,
+        now_millis,
+        rarity_override,
+    )
+    .into_iter()
+    .map(|ranked| {
+        let message = kept[ranked.index];
+        ScoredMessage {
+            message,
+            score: ranked.score,
+            breakdown: ranked.breakdown,
+            matched_terms: ranked.matched_terms,
+            snippet: snippet_for(&message.body, parsed, 120),
+        }
+    })
+    .collect()
 }
 
 /// Rank generic documents (contacts, conversations, …) with
@@ -805,7 +1005,7 @@ pub fn rank_documents<'a>(
             pinned: document.pinned,
         })
         .collect();
-    rank_candidates(&parsed, &candidates, limit, now_millis)
+    rank_candidates(&parsed, &candidates, limit, now_millis, None)
         .into_iter()
         .map(|ranked| {
             let document = &documents[ranked.index];
@@ -830,14 +1030,22 @@ impl Store {
     /// snippet-bearing results over the decrypted local
     /// store. No network, no model — see the module docs.
     ///
-    /// This scans decrypted message bodies: neither the
-    /// word index nor the trigram index can answer
-    /// prefix/typo/phrase ranking without changing results
-    /// (a typo match may share no trigram with the term). A
-    /// conversation filter (`options.conversation_id` or an
-    /// `in:` term) narrows the scan to that conversation's
-    /// index range instead of the whole store. `now_millis`
-    /// is the caller's clock for the recency bonus.
+    /// Candidate narrowing: exact/prefix/substring matches
+    /// are nominated by the word and trigram indexes, typo
+    /// matches by the deletion-variant typo index, phrase
+    /// matches by the word index — only nominated records
+    /// are decrypted, then ranked by the same engine as the
+    /// scan, with rarity weights computed from index
+    /// document frequencies over the whole filtered universe
+    /// so scores and order are identical to scanning. The
+    /// scan remains the fallback where the indexes cannot
+    /// answer exactly: sender/kind/date filters (no index
+    /// carries them, and rarity is defined over the filtered
+    /// universe), or a term longer than
+    /// `TYPO_INDEX_MAX_TERM_CHARS` (it could typo-match a
+    /// token too long to index). A conversation filter
+    /// narrows either path. `now_millis` is the caller's
+    /// clock for the recency bonus.
     ///
     /// # Errors
     ///
@@ -849,25 +1057,78 @@ impl Store {
         now_millis: u64,
     ) -> Result<Vec<OwnedScoredMessage>> {
         let parsed = parse_query(query);
+        if parsed.is_empty() || options.limit == 0 {
+            return Ok(Vec::new());
+        }
+        // Option filters and parsed filters both apply; if
+        // they disagree the result is empty, never silently
+        // widened (the scan's `message_passes` rule, decided
+        // here without decrypting anything).
+        let filters_disagree = [
+            (
+                options.conversation_id.as_deref(),
+                parsed.conversation_id.as_deref(),
+            ),
+            (options.sender_id.as_deref(), parsed.sender_id.as_deref()),
+            (options.kind.as_deref(), parsed.kind.as_deref()),
+        ]
+        .into_iter()
+        .any(|(option, parsed_filter)| {
+            option.is_some() && parsed_filter.is_some() && option != parsed_filter
+        });
+        if filters_disagree {
+            return Ok(Vec::new());
+        }
         let conversation = options
             .conversation_id
             .as_deref()
             .or(parsed.conversation_id.as_deref());
+        let indexable = options.sender_id.is_none()
+            && parsed.sender_id.is_none()
+            && options.kind.is_none()
+            && parsed.kind.is_none()
+            && options.since_millis.is_none()
+            && options.until_millis.is_none()
+            && parsed
+                .terms
+                .iter()
+                .all(|term| term.chars().count() <= TYPO_INDEX_MAX_TERM_CHARS);
+        if indexable {
+            if let Some((candidate_ids, rarity)) =
+                self.smart_search_index_candidates(&parsed, conversation)?
+            {
+                let messages = self.get_messages_by_ids(&candidate_ids)?;
+                return Ok(own_scored(rank_messages_parsed(
+                    &parsed,
+                    &messages,
+                    options,
+                    now_millis,
+                    Some(rarity),
+                )));
+            }
+        }
         let messages = match conversation {
             Some(conversation_id) => self.list_messages_for(conversation_id)?,
             None => self.list_messages()?,
         };
-        Ok(rank_messages(query, &messages, options, now_millis)
-            .into_iter()
-            .map(|scored| OwnedScoredMessage {
-                message: scored.message.clone(),
-                score: scored.score,
-                breakdown: scored.breakdown,
-                matched_terms: scored.matched_terms,
-                snippet: scored.snippet,
-            })
-            .collect())
+        Ok(own_scored(rank_messages_parsed(
+            &parsed, &messages, options, now_millis, None,
+        )))
     }
+}
+
+/// Detach ranked results from the records they borrow.
+fn own_scored(scored: Vec<ScoredMessage<'_>>) -> Vec<OwnedScoredMessage> {
+    scored
+        .into_iter()
+        .map(|scored| OwnedScoredMessage {
+            message: scored.message.clone(),
+            score: scored.score,
+            breakdown: scored.breakdown,
+            matched_terms: scored.matched_terms,
+            snippet: scored.snippet,
+        })
+        .collect()
 }
 
 #[cfg(test)]

@@ -60,7 +60,7 @@ const APP_STATE: TableDefinition<&str, &[u8]> = TableDefinition::new("app_state"
 /// The value tables (AEAD-encrypted records) re-encrypted by
 /// [`Store::rekey`]. Index tables hold only plaintext ids and
 /// hashes, so they are not in this list (the keyed trigram
-/// index is rebuilt by rekey, not re-encrypted).
+/// and typo indexes are rebuilt by rekey, not re-encrypted).
 const VALUE_TABLES: [TableDefinition<&str, &[u8]>; 15] = [
     CONTACTS,
     CONVERSATIONS,
@@ -115,6 +115,33 @@ const TRIGRAM_INDEX: TableDefinition<&str, &[u8]> = TableDefinition::new("trigra
 /// before the index existed: open builds it once and sets it
 /// (see `Store::migrate_trigram_index_v1`).
 const TRIGRAM_INDEX_V1_KEY: &str = "trigram_index_v1";
+/// Index: `keyed_blake3(deletion_variant):message_id` ->
+/// `message_id\0conversation_id`, one entry per distinct
+/// deletion variant of every distinct body token that can
+/// typo-match (see `smart_search::typo_index_variants`).
+/// This is what lets smart search nominate typo matches
+/// without decrypting the whole store: a term within its
+/// edit budget of a token always shares a deletion variant
+/// with it, so the union of the term variants' posting
+/// lists is a superset of the typo matches, and ranking
+/// verifies each candidate with the real edit distance.
+/// Keyed like the trigram index, and for the same reason:
+/// short variants (a 4-char token deletes to 3 chars) are
+/// dictionary-reversible under a plain hash, and the
+/// variant set of a word would reconstruct it. Keying
+/// means [`Store::rekey`] rebuilds it under the new
+/// subkey, which it does in the rekey transaction. The
+/// cost is write/storage amplification, stated honestly:
+/// a distinct 5-char token carries 6 entries, a 7-char
+/// token 29, a 10-char token 56, a 24-char token 301
+/// (the indexed length bound), each key 64 hex chars +
+/// message id, per message containing the token.
+const TYPO_INDEX: TableDefinition<&str, &[u8]> = TableDefinition::new("typo_index");
+/// Marker key in [`STORE_HEADER`] recording that
+/// `typo_index` has been built. Absent on stores written
+/// before the index existed: open builds it once and sets
+/// it (see `Store::migrate_typo_index_v1`).
+const TYPO_INDEX_V1_KEY: &str = "typo_index_v1";
 /// Index: `conversation_id:media_id` -> media id.
 const MEDIA_BY_CONV: TableDefinition<&str, &[u8]> = TableDefinition::new("media_by_conv");
 /// Store header (audit C5/H5): one plaintext record, key
@@ -345,6 +372,51 @@ fn trigram_index_keys(message: &MessageRecord, subkey: &[u8; 32]) -> Vec<String>
         .collect()
 }
 
+/// Subkey for the typo index hashes, derived from the
+/// store key so the index is useless without it (see
+/// [`TYPO_INDEX`]). Wiped on drop like every key copy.
+fn typo_index_subkey(store_key: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    derive_key(store_key, b"aether store", b"aether typo index v1")
+}
+
+/// The keyed subkeys of the derived search indexes,
+/// derived together wherever message indexes are written
+/// so no path can maintain one index and forget the other.
+struct IndexSubkeys {
+    trigram: Zeroizing<[u8; 32]>,
+    typo: Zeroizing<[u8; 32]>,
+}
+
+impl IndexSubkeys {
+    fn derive(store_key: &[u8; 32]) -> Self {
+        Self {
+            trigram: trigram_index_subkey(store_key),
+            typo: typo_index_subkey(store_key),
+        }
+    }
+}
+
+/// Index keys for the deletion variants of the distinct
+/// tokens in a message body. Variants are deduplicated
+/// across tokens (two tokens can delete to the same
+/// string) so each key is written once per message.
+fn typo_index_keys(message: &MessageRecord, subkey: &[u8; 32]) -> Vec<String> {
+    let mut variants: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for token in tokenize(&message.body) {
+        variants.extend(crate::smart_search::typo_index_variants(&token));
+    }
+    variants
+        .into_iter()
+        .map(|variant| {
+            format!(
+                "{}:{}",
+                aether_crypto::hash::blake3_keyed_hex(subkey, variant.as_bytes()),
+                message.id
+            )
+        })
+        .collect()
+}
+
 /// Whether `body` contains the already-trimmed, already-
 /// lowercased `needle` — the exact substring-search
 /// predicate, shared by the trigram-candidate verification
@@ -374,6 +446,7 @@ fn body_contains_needle(body: &str, needle: &str) -> bool {
 /// concurrent rekey has already replaced.
 ///
 /// Index tables (`msg_by_conv`, `word_index`, `trigram_index`,
+/// `typo_index`,
 /// `media_by_conv`) hold only ids, timestamps and hashes of
 /// words/trigrams — never message text —
 /// so lookups by conversation, word and media do not scan whole tables.
@@ -419,6 +492,7 @@ impl Store {
         store.migrate_pending_reaction_keys()?;
         store.migrate_word_index_v2()?;
         store.migrate_trigram_index_v1()?;
+        store.migrate_typo_index_v1()?;
         Ok(store)
     }
 
@@ -580,6 +654,7 @@ impl Store {
             store.migrate_pending_reaction_keys()?;
             store.migrate_word_index_v2()?;
             store.migrate_trigram_index_v1()?;
+            store.migrate_typo_index_v1()?;
             return Ok(store);
         }
         // No header: fresh database, or a legacy HKDF-passphrase one.
@@ -616,6 +691,7 @@ impl Store {
         store.migrate_pending_reaction_keys()?;
         store.migrate_word_index_v2()?;
         store.migrate_trigram_index_v1()?;
+        store.migrate_typo_index_v1()?;
         Ok(store)
     }
 
@@ -639,6 +715,7 @@ impl Store {
             let _ = txn.open_table(MSG_BY_CONV)?;
             let _ = txn.open_table(WORD_INDEX)?;
             let _ = txn.open_table(TRIGRAM_INDEX)?;
+            let _ = txn.open_table(TYPO_INDEX)?;
             let _ = txn.open_table(MEDIA_BY_CONV)?;
             let _ = txn.open_table(STORE_HEADER)?;
         }

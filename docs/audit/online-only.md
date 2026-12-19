@@ -1,3 +1,12 @@
+> **SUPERSEDED (2026-12-19, latest owner directive):** the
+> public-DHT mailbox + storage-check re-seed helper are
+> PRESERVED (instant send, receiver sees on coming online
+> even if sender offline, no server). Only peer-custody
+> offline delivery stays removed. Do not re-tombstone DHT
+> mailbox files from this doc — see
+> `docs/audit/dht-mailbox-guard.md` and run
+> `tools/check-dht-mailbox-guard.sh` before pushing.
+
 # Online-only P2P (offline features removed)
 
 Date: 2026-12-19. Owner directive: "offline ফিচার বাদ দাও।
