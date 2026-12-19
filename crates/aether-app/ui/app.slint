@@ -331,6 +331,8 @@ struct CanvasStrokeItem {
     commands: string,
     color: color,
     width: float,
+    // Closed shape with painted area (shapes tool).
+    filled: bool,
 }
 
 // One whiteboard text label: typed text at a normalised
@@ -342,6 +344,7 @@ struct CanvasTextItem {
     x: float,
     y: float,
     size: float,
+    selected: bool,
 }
 
 // One dictionary-helper gloss row (Rust fills from the
@@ -505,6 +508,12 @@ struct LiveLocationItem {
     // Caption under the map: schematic/no-tiles honesty,
     // north-up, scale bar, start/current markers.
     map-note: string,
+    // Elevation profile from heights the points carried
+    // (GPS altitude); has-profile false until two points
+    // have a height — never a flat invented line.
+    profile: image,
+    has-profile: bool,
+    profile-note: string,
 }
 
 // One armed receiver-local geofence in the location panel.
@@ -526,6 +535,9 @@ struct SavedTrailItem {
     map: image,
     has-map: bool,
     map-note: string,
+    profile: image,
+    has-profile: bool,
+    profile-note: string,
 }
 
 struct AssetItem {
@@ -1017,8 +1029,13 @@ export component AppWindow inherits Window {
     in-out property <bool> canvas-visible: false;
     in-out property <[CanvasStrokeItem]> canvas-strokes: [];
     in-out property <[CanvasTextItem]> canvas-texts: [];
-    // 0 = pen, 1 = text tool.
+    // 0 = pen, 1 = text tool, 2 = move/resize label,
+    // 3 = shapes tool.
     in-out property <int> canvas-tool: 0;
+    // Shape kind chip: 0 line, 1 rectangle, 2 ellipse,
+    // 3 arrow, 4 triangle; filled paints closed shapes.
+    in-out property <int> canvas-shape-kind: 1;
+    in-out property <bool> canvas-shape-filled: false;
     in-out property <string> canvas-text-input: "";
     in-out property <string> canvas-status: "";
     in-out property <string> canvas-preview: "";
@@ -1557,6 +1574,13 @@ export component AppWindow inherits Window {
     // Text tool: place typed label at tap (text, colour
     // index, size index, tap x/y, board w/h in px).
     callback canvas-text-place(string, int, int, float, float, float, float);
+    // Move tool: phase 0 down / 1 move / 2 up, board px.
+    callback canvas-label-drag(int, float, float, float, float);
+    // Resize selected label: -1 smaller, +1 bigger.
+    callback canvas-label-resize(int);
+    // Shapes tool: phase 0 down / 1 move / 2 up / 3 cancel,
+    // kind chip, filled, colour/width chips, board px.
+    callback canvas-shape-drag(int, int, bool, int, int, float, float, float, float);
     callback canvas-undo();
     callback canvas-clear();
     // Image export: "save-png" / "share-png" / "save-svg".
@@ -1835,6 +1859,7 @@ export component AppWindow inherits Window {
                         min-width: 0px;
                         text <=> unlock-passphrase;
                         input-type: password;
+                        accessible-label: S.passphrase-label;
                         font-size: 14px * Theme.font-scale;
                         color: col-text;
                         vertical-alignment: center;
@@ -1864,6 +1889,8 @@ export component AppWindow inherits Window {
                 }
                 if unlock-error != "": Text {
                     text: unlock-error;
+                    accessible-role: text;
+                    accessible-live-region: polite;
                     font-size: 12px * Theme.font-scale;
                     color: col-danger;
                     wrap: word-wrap;
@@ -1967,6 +1994,7 @@ export component AppWindow inherits Window {
                         Icon { name: "search"; size: 18px; tint: col-muted; x: 14px; y: (parent.height - self.height) / 2; }
                         Text { text: S.search-chats; x: 38px; font-size: 15px * Theme.font-scale; color: col-muted; visible: search-text == ""; height: parent.height; vertical-alignment: center; }
                         search-field := TextInput {
+                            accessible-label: S.search-chats;
                             x: 38px;
                             width: parent.width - 50px;
                             height: parent.height;
@@ -2100,6 +2128,7 @@ export component AppWindow inherits Window {
                             horizontal-stretch: 1; height: 36px; background: col-surface; border-width: 1px; border-color: folder-rename-field.has-focus ? col-accent : col-border; border-radius: 18px; min-width: 0px;
                             Text { text: S.folder-rename-hint; x: 12px; font-size: 12px * Theme.font-scale; color: col-muted; visible: folder-rename-input == ""; height: parent.height; vertical-alignment: center; }
                             folder-rename-field := TextInput {
+                                accessible-label: S.folder-rename-hint;
                                 x: 12px; width: parent.width - 24px; height: parent.height; min-width: 0px;
                                 text <=> folder-rename-input; font-size: 12px * Theme.font-scale; color: col-text; vertical-alignment: center;
                                 selection-background-color: col-accent; selection-foreground-color: col-on-accent;
@@ -2536,6 +2565,7 @@ export component AppWindow inherits Window {
                         TouchArea {
                             accessible-role: tab;
                             accessible-label: S.calls;
+                            accessible-item-selected: current-page == "calls";
                             accessible-action-default => { current-page = "calls"; root.open-calls(); } clicked => { current-page = "calls"; root.open-calls(); } }
                     }
                     Rectangle {
@@ -2706,6 +2736,7 @@ export component AppWindow inherits Window {
                         height: 30px; background: transparent;
                         accessible-role: button; // constant required; action is a no-op unless direct
                         accessible-label: current-chat-security-text;
+                        accessible-enabled: current-chat-kind == "direct";
                         accessible-action-default => { if current-chat-kind == "direct" { root.verify-safety(); } }
                         HorizontalLayout {
                             spacing: 6px; padding-left: 14px; padding-right: 14px;
@@ -2820,6 +2851,7 @@ export component AppWindow inherits Window {
                             horizontal-stretch: 1; height: 36px; background: col-surface; border-width: 1px; border-color: folder-name-field.has-focus ? col-accent : col-border; border-radius: 18px; min-width: 0px;
                             Text { text: S.folder; x: 12px; font-size: 12px * Theme.font-scale; color: col-muted; visible: folder-name-input == ""; height: parent.height; vertical-alignment: center; }
                             folder-name-field := TextInput {
+                                accessible-label: S.folder;
                                 x: 12px; width: parent.width - 24px; height: parent.height; min-width: 0px;
                                 text <=> folder-name-input; font-size: 12px * Theme.font-scale; color: col-text; vertical-alignment: center;
                                 selection-background-color: col-accent; selection-foreground-color: col-on-accent;
@@ -2943,6 +2975,7 @@ export component AppWindow inherits Window {
                                     Icon { name: "copy"; size: 21px; tint: selection-has-text ? col-text : col-muted; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
                                     TouchArea {
                                         enabled: selection-has-text;
+                                        accessible-enabled: selection-has-text;
                                         accessible-role: button;
                                         accessible-label: S.copy-selected;
                                         accessible-enabled: selection-has-text;
@@ -3024,7 +3057,7 @@ export component AppWindow inherits Window {
                     for loc in live-locations: Rectangle {
                         // Header row, plus the schematic trail
                         // map + caption once a point exists.
-                        height: loc.has-map ? 252px : 68px;
+                        height: (loc.has-map ? 252px : 68px) + (loc.has-profile ? 124px : 0px);
                         background: col-surface;
                         border-radius: 12px;
                         border-width: 1px;
@@ -3067,6 +3100,21 @@ export component AppWindow inherits Window {
                                 }
                             }
                             if loc.has-map: Text { text: loc.map-note; font-size: 11px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                            if loc.has-profile: Rectangle {
+                                height: 80px;
+                                background: col-raised;
+                                border-radius: 10px;
+                                clip: true;
+                                Image {
+                                    source: loc.profile;
+                                    width: parent.width;
+                                    height: parent.height;
+                                    image-fit: contain;
+                                    accessible-role: image;
+                                    accessible-label: S.elevation-profile + ". " + loc.profile-note;
+                                }
+                            }
+                            if loc.has-profile: Text { text: loc.profile-note; font-size: 11px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         }
                     }
                     // Paged history: older pages load on demand
@@ -3189,7 +3237,10 @@ export component AppWindow inherits Window {
                                 // Long-press opens the action sheet;
                                 // swipe right replies (Signal). Behind
                                 // the content, so inner buttons
-                                // (voice/file/poll) still win taps.
+                                // (voice/file/poll) still win taps —
+                                // except in select mode, where the
+                                // shield below covers the bubble and
+                                // every inner button is disabled.
                                 msg-gesture := GestureArea {
                                     width: parent.width; height: parent.height;
                                     accessible-role: button;
@@ -3275,6 +3326,8 @@ export component AppWindow inherits Window {
                                         TouchArea {
                                             accessible-role: button;
                                             accessible-label: S.a11y-open-media;
+                                            enabled: !selection-active;
+                                            accessible-enabled: !selection-active;
                                             accessible-action-default => { root.open-media-viewer(msg.id); } clicked => { root.open-media-viewer(msg.id); } }
                                     }
                                     if msg.kind == "voice": HorizontalLayout {
@@ -3285,6 +3338,8 @@ export component AppWindow inherits Window {
                                             TouchArea {
                                                 accessible-role: button;
                                                 accessible-label: msg.voice-playing ? S.pause-video : S.a11y-play-voice;
+                                                enabled: !selection-active;
+                                                accessible-enabled: !selection-active;
                                                 accessible-action-default => { root.play-voice-message(msg.id); } clicked => { root.play-voice-message(msg.id); } }
                                         }
                                         Text { text: msg.media-label; font-size: 13px * Theme.font-scale; color: msg.is-mine ? col-on-accent : col-text; vertical-alignment: center; wrap: word-wrap; }
@@ -3317,6 +3372,8 @@ export component AppWindow inherits Window {
                                                 TouchArea {
                                                     accessible-role: button;
                                                     accessible-label: msg.video-note-playing ? S.pause-video : S.video-note-label;
+                                                    enabled: !selection-active;
+                                                    accessible-enabled: !selection-active;
                                                     accessible-action-default => { root.play-video-note(msg.id); } clicked => { root.play-video-note(msg.id); } }
                                             }
                                         }
@@ -3337,6 +3394,8 @@ export component AppWindow inherits Window {
                                         TouchArea {
                                             accessible-role: button;
                                             accessible-label: S.a11y-open-media;
+                                            enabled: !selection-active;
+                                            accessible-enabled: !selection-active;
                                             accessible-action-default => { root.open-media-viewer(msg.id); } clicked => { root.open-media-viewer(msg.id); } }
                                     }
                                     if msg.kind == "video" || msg.kind == "file" || msg.kind == "video_note": HorizontalLayout {
@@ -3348,6 +3407,8 @@ export component AppWindow inherits Window {
                                             TouchArea {
                                                 accessible-role: button;
                                                 accessible-label: S.open-system-viewer;
+                                                enabled: !selection-active;
+                                                accessible-enabled: !selection-active;
                                                 accessible-action-default => { external-handoff-kind = "open"; external-handoff-message-id = msg.id; } clicked => { external-handoff-kind = "open"; external-handoff-message-id = msg.id; } }
                                         }
                                         // Android: files live in app-private storage, so they
@@ -3363,6 +3424,8 @@ export component AppWindow inherits Window {
                                                 TouchArea {
                                                     accessible-role: button;
                                                     accessible-label: S.open-system-viewer;
+                                                    enabled: !selection-active;
+                                                    accessible-enabled: !selection-active;
                                                     accessible-action-default => { external-handoff-kind = "open"; external-handoff-message-id = msg.id; } clicked => { external-handoff-kind = "open"; external-handoff-message-id = msg.id; } }
                                             }
                                             Rectangle {
@@ -3371,6 +3434,8 @@ export component AppWindow inherits Window {
                                                 TouchArea {
                                                     accessible-role: button;
                                                     accessible-label: S.share;
+                                                    enabled: !selection-active;
+                                                    accessible-enabled: !selection-active;
                                                     accessible-action-default => { external-handoff-kind = "share"; external-handoff-message-id = msg.id; } clicked => { external-handoff-kind = "share"; external-handoff-message-id = msg.id; } }
                                             }
                                             Rectangle {
@@ -3379,6 +3444,8 @@ export component AppWindow inherits Window {
                                                 TouchArea {
                                                     accessible-role: button;
                                                     accessible-label: S.save;
+                                                    enabled: !selection-active;
+                                                    accessible-enabled: !selection-active;
                                                     accessible-action-default => { external-handoff-kind = "save"; external-handoff-message-id = msg.id; } clicked => { external-handoff-kind = "save"; external-handoff-message-id = msg.id; } }
                                             }
                                         }
@@ -3456,6 +3523,8 @@ export component AppWindow inherits Window {
                                                 TouchArea {
                                                     accessible-role: button;
                                                     accessible-label: S.voice-chapter + " " + chapter.label;
+                                                    enabled: !selection-active;
+                                                    accessible-enabled: !selection-active;
                                                     accessible-action-default => { root.play-voice-chapter(msg.id, chapter.start-seconds); }
                                                     clicked => { root.play-voice-chapter(msg.id, chapter.start-seconds); }
                                                 }
@@ -3529,7 +3598,8 @@ export component AppWindow inherits Window {
                                                 accessible-role: button;
                                                 accessible-label: opt.label;
                                                 accessible-action-default => { root.vote-in-poll(msg.id, idx); }
-                                                enabled: !msg.poll-closed;
+                                                enabled: !msg.poll-closed && !selection-active;
+                                                accessible-enabled: !msg.poll-closed && !selection-active;
                                                 clicked => { root.vote-in-poll(msg.id, idx); }
                                             }
                                         }
@@ -3542,6 +3612,8 @@ export component AppWindow inherits Window {
                                             TouchArea {
                                                 accessible-role: button;
                                                 accessible-label: S.close-poll;
+                                                enabled: !selection-active;
+                                                accessible-enabled: !selection-active;
                                                 accessible-action-default => { root.close-poll(msg.id); } clicked => { root.close-poll(msg.id); } }
                                         }
                                     }
@@ -3563,6 +3635,35 @@ export component AppWindow inherits Window {
                                             color: msg.is-mine ? col-on-accent : col-text2;
                                         }
                                         if msg.is-mine: SeenTicks { status: msg.status; }
+                                    }
+                                }
+                                // Select-mode shield (selection-shield):
+                                // topmost surface over the bubble so
+                                // inner buttons (image/video open,
+                                // voice + chapter play, video-note
+                                // play, file Open/Share/Save, poll
+                                // vote/close) cannot fire while
+                                // selecting — any tap or long-press
+                                // toggles the row, Signal-style.
+                                // Inner TouchAreas also carry
+                                // `enabled: !selection-active` so a
+                                // screen-reader action cannot bypass
+                                // the shield. Vertical movement
+                                // still scrolls (GestureArea never
+                                // claims it); swipe is off here and
+                                // swipe-to-reply is already gated.
+                                if selection-active: GestureArea {
+                                    width: parent.width; height: parent.height;
+                                    accessible-role: checkbox;
+                                    accessible-label: S.a11y-select-message;
+                                    accessible-checked: msg.selected;
+                                    accessible-action-default => { self.tapped(); }
+                                    allow-left: false;
+                                    allow-right: false;
+                                    tapped => { root.toggle-message-selected(msg.id); }
+                                    long-pressed => {
+                                        root.haptic-feedback("tick");
+                                        root.toggle-message-selected(msg.id);
                                     }
                                 }
                             }
@@ -3590,12 +3691,12 @@ export component AppWindow inherits Window {
                                 border-color: col-hairline;
                                 border-radius: 12px;
                                 accessible-role: button;
-                                accessible-label: msg.retry-label + ". " + S.send-now;
+                                accessible-label: selection-active ? S.a11y-select-message : msg.retry-label + ". " + S.send-now;
                                 TouchArea {
                                     accessible-role: button;
-                                    accessible-label: S.send-now;
-                                    accessible-action-default => { root.send-now-message(msg.id); }
-                                    clicked => { root.send-now-message(msg.id); }
+                                    accessible-label: selection-active ? S.a11y-select-message : S.send-now;
+                                    accessible-action-default => { if (selection-active) { root.toggle-message-selected(msg.id); } else { root.send-now-message(msg.id); } }
+                                    clicked => { if (selection-active) { root.toggle-message-selected(msg.id); } else { root.send-now-message(msg.id); } }
                                 }
                                 HorizontalLayout {
                                     padding-left: 8px;
@@ -3866,13 +3967,14 @@ export component AppWindow inherits Window {
                                 accessible-label: S.use-my-location-gps;
                                 accessible-action-default => { root.request-gps-fix(); } clicked => { root.request-gps-fix(); } }
                         }
-                        if location-status != "": Text { text: location-status; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        if location-status != "": Text { text: location-status; accessible-role: text; accessible-live-region: polite; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         HorizontalLayout {
                             spacing: 6px;
                             Rectangle {
                                 horizontal-stretch: 1; height: 44px; background: col-surface; border-width: 1px; border-color: location-lat-field.has-focus ? col-accent : col-border; border-radius: 22px; min-width: 0px;
                                 Text { text: S.latitude; x: 12px; font-size: 12px * Theme.font-scale; color: col-muted; visible: location-lat == ""; height: parent.height; vertical-alignment: center; }
                                 location-lat-field := TextInput {
+                                    accessible-label: S.latitude;
                                     x: 12px; width: parent.width - 16px; height: parent.height; min-width: 0px;
                                     text <=> location-lat; font-size: 13px * Theme.font-scale; color: col-text; vertical-alignment: center;
                                     selection-background-color: col-accent; selection-foreground-color: col-on-accent;
@@ -3882,6 +3984,7 @@ export component AppWindow inherits Window {
                                 horizontal-stretch: 1; height: 44px; background: col-surface; border-width: 1px; border-color: location-lon-field.has-focus ? col-accent : col-border; border-radius: 22px; min-width: 0px;
                                 Text { text: S.longitude; x: 12px; font-size: 12px * Theme.font-scale; color: col-muted; visible: location-lon == ""; height: parent.height; vertical-alignment: center; }
                                 location-lon-field := TextInput {
+                                    accessible-label: S.longitude;
                                     x: 12px; width: parent.width - 16px; height: parent.height; min-width: 0px;
                                     text <=> location-lon; font-size: 13px * Theme.font-scale; color: col-text; vertical-alignment: center;
                                     selection-background-color: col-accent; selection-foreground-color: col-on-accent;
@@ -4056,6 +4159,8 @@ export component AppWindow inherits Window {
                             }
                             if trail.has-map: Image { source: trail.map; width: parent.width; height: parent.width / 2; image-fit: contain; accessible-label: trail.map-note; }
                             if trail.has-map: Text { text: trail.map-note; font-size: 10px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                            if trail.has-profile: Image { source: trail.profile; width: parent.width; height: parent.width / 4; image-fit: contain; accessible-label: S.elevation-profile + ". " + trail.profile-note; }
+                            if trail.has-profile: Text { text: trail.profile-note; font-size: 10px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                             HorizontalLayout {
                                 spacing: 6px;
                                 for action in [{share: false, label: S.gpx-save}, {share: true, label: S.gpx-share}]: Rectangle {
@@ -4152,6 +4257,7 @@ export component AppWindow inherits Window {
                             height: 44px; background: col-surface; border-width: 1px; border-color: poll-question-field.has-focus ? col-accent : col-border; border-radius: 22px;
                             Text { text: S.question; x: 12px; font-size: 12px * Theme.font-scale; color: col-muted; visible: poll-question == ""; height: parent.height; vertical-alignment: center; }
                             poll-question-field := TextInput {
+                                accessible-label: S.question;
                                 x: 12px; width: parent.width - 16px; height: parent.height; min-width: 0px;
                                 text <=> poll-question; font-size: 13px * Theme.font-scale; color: col-text; vertical-alignment: center;
                                 selection-background-color: col-accent; selection-foreground-color: col-on-accent;
@@ -4161,6 +4267,7 @@ export component AppWindow inherits Window {
                             height: 44px; background: col-surface; border-width: 1px; border-color: col-border; border-radius: 22px;
                             Text { text: S.option-prefix + (idx + 1); x: 12px; font-size: 12px * Theme.font-scale; color: col-muted; visible: opt == ""; height: parent.height; vertical-alignment: center; }
                             TextInput {
+                                accessible-label: S.option-prefix + (idx + 1);
                                 x: 12px; width: parent.width - 24px; height: parent.height; min-width: 0px;
                                 text: opt; font-size: 13px * Theme.font-scale; color: col-text; vertical-alignment: center;
                                 selection-background-color: col-accent; selection-foreground-color: col-on-accent;
@@ -4382,6 +4489,7 @@ export component AppWindow inherits Window {
                             }
                             Text { text: S.message-hint; x: 44px; y: 14px; font-size: 16px * Theme.font-scale; color: col-muted; visible: message-input == ""; }
                             message-field := TextInput {
+                                accessible-label: S.message-hint;
                                 x: 44px;
                                 y: 14px;
                                 width: parent.width - 44px - (!composer-sendable && !voice-recording ? 44px : 16px);
@@ -4443,6 +4551,8 @@ export component AppWindow inherits Window {
                     }
                     if chats-error != "": Text {
                         text: chats-error;
+                        accessible-role: text;
+                        accessible-live-region: polite;
                         font-size: 12px * Theme.font-scale;
                         color: col-danger;
                         wrap: word-wrap;
@@ -4513,6 +4623,7 @@ export component AppWindow inherits Window {
                                     TouchArea {
                                         accessible-role: tab;
                                         accessible-label: S.all;
+                                        accessible-item-selected: call-filter == "all";
                                         accessible-action-default => { root.set-call-filter("all"); } clicked => { root.set-call-filter("all"); } }
                                 }
                                 Rectangle {
@@ -4523,6 +4634,7 @@ export component AppWindow inherits Window {
                                     TouchArea {
                                         accessible-role: tab;
                                         accessible-label: S.missed;
+                                        accessible-item-selected: call-filter == "missed";
                                         accessible-action-default => { root.set-call-filter("missed"); } clicked => { root.set-call-filter("missed"); } }
                                 }
                             }
@@ -4695,6 +4807,7 @@ export component AppWindow inherits Window {
                         border-radius: 22px;
                         Text { text: S.search-id; x: 14px; font-size: 13px * Theme.font-scale; color: col-muted; visible: peer-search-input == ""; height: parent.height; vertical-alignment: center; }
                         peer-search-field := TextInput {
+                            accessible-label: S.search-id;
                             x: 14px;
                             width: parent.width - 28px;
                             height: parent.height;
@@ -4710,7 +4823,7 @@ export component AppWindow inherits Window {
                     }
                     if peer-search-status != "": HorizontalLayout {
                         spacing: 6px;
-                        Text { text: peer-search-status; font-size: 12px * Theme.font-scale; color: col-text2; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; wrap: word-wrap; }
+                        Text { text: peer-search-status; accessible-role: text; accessible-live-region: polite; font-size: 12px * Theme.font-scale; color: col-text2; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; wrap: word-wrap; }
                         if peer-search-result != "": Rectangle {
                             width: 72px; height: 36px; background: col-accent; border-radius: 18px;
                             Text { text: S.message-verb; font-size: 12px * Theme.font-scale; color: col-on-accent; horizontal-alignment: center; vertical-alignment: center; }
@@ -4734,6 +4847,7 @@ export component AppWindow inherits Window {
                             background: col-raised;
                             border-radius: 12px;
                             invite-field := TextInput {
+                                accessible-label: S.invite-label;
                                 x: 12px;
                                 width: parent.width - 24px;
                                 height: parent.height;
@@ -4752,6 +4866,7 @@ export component AppWindow inherits Window {
                             background: col-raised;
                             border-radius: 12px;
                             contact-name-field := TextInput {
+                                accessible-label: S.display-name-optional;
                                 x: 12px;
                                 width: parent.width - 24px;
                                 height: parent.height;
@@ -4781,6 +4896,7 @@ export component AppWindow inherits Window {
                                     accessible-role: button;
                                     accessible-label: qr-scanning ? S.scanning : S.scan-qr;
                                     accessible-action-default => { root.start-qr-scan(); } enabled: !qr-scanning; clicked => { root.start-qr-scan(); } }
+                                    accessible-enabled: !qr-scanning;
                             }
                             Rectangle {
                                 horizontal-stretch: 1; min-width: 0px; height: 48px; background: col-btn; border-radius: 8px;
@@ -4799,6 +4915,8 @@ export component AppWindow inherits Window {
                             }
                             if qr-scan-status != "": Text {
                                 text: qr-scan-status;
+                                accessible-role: text;
+                                accessible-live-region: polite;
                                 font-size: 12px * Theme.font-scale;
                                 color: col-accent-text;
                                 wrap: word-wrap;
@@ -4814,6 +4932,8 @@ export component AppWindow inherits Window {
                         }
                         if !qr-scanning && qr-scan-status != "": Text {
                             text: qr-scan-status;
+                            accessible-role: text;
+                            accessible-live-region: polite;
                             font-size: 12px * Theme.font-scale;
                             color: col-accent-text;
                             wrap: word-wrap;
@@ -4924,6 +5044,7 @@ export component AppWindow inherits Window {
                             Rectangle {
                                 height: 48px; background: col-raised; border-radius: 12px;
                                 TextInput {
+                                    accessible-label: S.sos-note-hint;
                                     x: 12px; width: parent.width - 24px; height: parent.height; min-width: 0px;
                                     text <=> sos-note-input;
                                     font-size: 13px * Theme.font-scale; color: col-text; vertical-alignment: center;
@@ -4957,7 +5078,7 @@ export component AppWindow inherits Window {
                                     accessible-action-default => { root.toggle-sos-relay(!sos-relay-enabled); } clicked => { root.toggle-sos-relay(!sos-relay-enabled); } }
                             }
                             Text { text: S.sos-relay-note; font-size: 11px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
-                            if sos-status != "": Text { text: sos-status; font-size: 12px * Theme.font-scale; color: col-accent-text; wrap: word-wrap; }
+                            if sos-status != "": Text { text: sos-status; accessible-role: text; accessible-live-region: polite; font-size: 12px * Theme.font-scale; color: col-accent-text; wrap: word-wrap; }
                         }
                         // One-time rooms list + revoke (issuer book).
                         // Always visible on Contacts so a leaked QR can
@@ -5007,6 +5128,8 @@ export component AppWindow inherits Window {
                         }
                         if contacts-error != "": Text {
                             text: contacts-error;
+                            accessible-role: text;
+                            accessible-live-region: polite;
                             font-size: 12px * Theme.font-scale;
                             color: col-danger;
                             wrap: word-wrap;
@@ -5142,6 +5265,7 @@ export component AppWindow inherits Window {
                             background: col-raised;
                             border-radius: 12px;
                             rename-field := TextInput {
+                                accessible-label: S.a11y-rename-contact;
                                 x: 12px;
                                 width: parent.width - 24px;
                                 height: parent.height;
@@ -5221,6 +5345,8 @@ export component AppWindow inherits Window {
                         }
                         if contacts-status != "": Text {
                             text: contacts-status;
+                            accessible-role: text;
+                            accessible-live-region: polite;
                             font-size: 12px * Theme.font-scale;
                             color: col-accent-text;
                             wrap: word-wrap;
@@ -5345,6 +5471,7 @@ export component AppWindow inherits Window {
                             background: col-raised;
                             border-radius: 12px;
                             group-name-field := TextInput {
+                                accessible-label: S.group-name-label;
                                 x: 12px;
                                 width: parent.width - 24px;
                                 height: parent.height;
@@ -5535,6 +5662,7 @@ export component AppWindow inherits Window {
                                     TouchArea {
                                         accessible-role: tab;
                                         accessible-label: S.channel-public;
+                                        accessible-item-selected: channel-is-public;
                                         accessible-action-default => { root.channel-set-visibility(group-editing-id, true); } clicked => { root.channel-set-visibility(group-editing-id, true); } }
                                 }
                                 Rectangle {
@@ -5544,6 +5672,7 @@ export component AppWindow inherits Window {
                                     TouchArea {
                                         accessible-role: tab;
                                         accessible-label: S.channel-private;
+                                        accessible-item-selected: !channel-is-public;
                                         accessible-action-default => { root.channel-set-visibility(group-editing-id, false); } clicked => { root.channel-set-visibility(group-editing-id, false); } }
                                 }
                             }
@@ -5557,6 +5686,7 @@ export component AppWindow inherits Window {
                                     TouchArea {
                                         accessible-role: tab;
                                         accessible-label: S.channel-join-open;
+                                        accessible-item-selected: channel-join-open;
                                         accessible-action-default => { root.channel-set-join-policy(group-editing-id, true); } clicked => { root.channel-set-join-policy(group-editing-id, true); } }
                                 }
                                 Rectangle {
@@ -5566,6 +5696,7 @@ export component AppWindow inherits Window {
                                     TouchArea {
                                         accessible-role: tab;
                                         accessible-label: S.channel-join-approval;
+                                        accessible-item-selected: !channel-join-open;
                                         accessible-action-default => { root.channel-set-join-policy(group-editing-id, false); } clicked => { root.channel-set-join-policy(group-editing-id, false); } }
                                 }
                             }
@@ -5579,6 +5710,7 @@ export component AppWindow inherits Window {
                                     TouchArea {
                                         accessible-role: tab;
                                         accessible-label: S.on;
+                                        accessible-item-selected: channel-comments-on;
                                         accessible-action-default => { root.channel-set-comments(group-editing-id, true); } clicked => { root.channel-set-comments(group-editing-id, true); } }
                                 }
                                 Rectangle {
@@ -5588,6 +5720,7 @@ export component AppWindow inherits Window {
                                     TouchArea {
                                         accessible-role: tab;
                                         accessible-label: S.off;
+                                        accessible-item-selected: !channel-comments-on;
                                         accessible-action-default => { root.channel-set-comments(group-editing-id, false); } clicked => { root.channel-set-comments(group-editing-id, false); } }
                                 }
                             }
@@ -5695,10 +5828,12 @@ export component AppWindow inherits Window {
                                     }
                                 }
                             }
-                            if channel-settings-status != "": Text { text: channel-settings-status; font-size: 12px * Theme.font-scale; color: col-accent-text; wrap: word-wrap; }
+                            if channel-settings-status != "": Text { text: channel-settings-status; accessible-role: text; accessible-live-region: polite; font-size: 12px * Theme.font-scale; color: col-accent-text; wrap: word-wrap; }
                         }
                         if groups-error != "": Text {
                             text: groups-error;
+                            accessible-role: text;
+                            accessible-live-region: polite;
                             font-size: 12px * Theme.font-scale;
                             color: col-danger;
                             wrap: word-wrap;
@@ -6474,6 +6609,8 @@ export component AppWindow inherits Window {
                                 spacing: 6px;
                                 if call-video-status != "": Text {
                                     text: call-video-status;
+                                    accessible-role: text;
+                                    accessible-live-region: polite;
                                     font-size: 12px * Theme.font-scale;
                                     color: col-on-dark-2;
                                     width: parent.width;
@@ -6531,6 +6668,8 @@ export component AppWindow inherits Window {
                                 }
                                 if call-error != "": Text {
                                     text: call-error;
+                                    accessible-role: text;
+                                    accessible-live-region: polite;
                                     font-size: 12px * Theme.font-scale;
                                     color: col-danger;
                                     width: parent.width;
@@ -6581,16 +6720,20 @@ export component AppWindow inherits Window {
                                     horizontal-stretch: 1; height: 40px; background: !theme-dark ? col-surface : transparent; border-radius: 20px;
                                     Text { text: S.light; font-size: 14px * Theme.font-scale; color: col-text; font-weight: !theme-dark ? 600 : 400; horizontal-alignment: center; vertical-alignment: center; }
                                     TouchArea {
+                                        y: -6px; height: 52px;
                                         accessible-role: tab;
                                         accessible-label: S.light;
+                                        accessible-item-selected: !theme-dark;
                                         accessible-action-default => { theme-dark = false; root.theme-changed(false); } clicked => { theme-dark = false; root.theme-changed(false); } }
                                 }
                                 Rectangle {
                                     horizontal-stretch: 1; height: 40px; background: theme-dark ? col-surface : transparent; border-radius: 20px;
                                     Text { text: S.dark; font-size: 14px * Theme.font-scale; color: col-text; font-weight: theme-dark ? 600 : 400; horizontal-alignment: center; vertical-alignment: center; }
                                     TouchArea {
+                                        y: -6px; height: 52px;
                                         accessible-role: tab;
                                         accessible-label: S.dark;
+                                        accessible-item-selected: theme-dark;
                                         accessible-action-default => { theme-dark = true; root.theme-changed(true); } clicked => { theme-dark = true; root.theme-changed(true); } }
                                 }
                             }
@@ -6611,16 +6754,20 @@ export component AppWindow inherits Window {
                                     horizontal-stretch: 1; height: 40px; background: language != "bn" ? col-surface : transparent; border-radius: 20px;
                                     Text { text: "English"; font-size: 14px * Theme.font-scale; color: col-text; font-weight: language != "bn" ? 600 : 400; horizontal-alignment: center; vertical-alignment: center; }
                                     TouchArea {
+                                        y: -6px; height: 52px;
                                         accessible-role: tab;
                                         accessible-label: "English";
+                                        accessible-item-selected: language != "bn";
                                         accessible-action-default => { language = "en"; root.language-changed("en"); } clicked => { language = "en"; root.language-changed("en"); } }
                                 }
                                 Rectangle {
                                     horizontal-stretch: 1; height: 40px; background: language == "bn" ? col-surface : transparent; border-radius: 20px;
                                     Text { text: "বাংলা"; font-size: 14px * Theme.font-scale; color: col-text; font-weight: language == "bn" ? 600 : 400; horizontal-alignment: center; vertical-alignment: center; }
                                     TouchArea {
+                                        y: -6px; height: 52px;
                                         accessible-role: tab;
                                         accessible-label: "বাংলা";
+                                        accessible-item-selected: language == "bn";
                                         accessible-action-default => { language = "bn"; root.language-changed("bn"); } clicked => { language = "bn"; root.language-changed("bn"); } }
                                 }
                             }
@@ -6635,6 +6782,7 @@ export component AppWindow inherits Window {
                                     background: font-scale == opt.v ? col-surface : transparent; border-radius: 20px;
                                     Text { text: opt.t; font-size: 13px * Theme.font-scale; color: col-text; font-weight: font-scale == opt.v ? 600 : 400; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
                                     TouchArea {
+                                        y: -6px; height: 52px;
                                         accessible-role: tab;
                                         accessible-label: opt.t;
                                         accessible-item-selected: font-scale == opt.v;
@@ -6712,6 +6860,7 @@ export component AppWindow inherits Window {
                                 background: col-raised;
                                 border-radius: 12px;
                                 rename-emoji-set-name-field := TextInput {
+                                    accessible-label: S.rename-set-label;
                                     x: 12px;
                                     width: parent.width - 24px;
                                     height: parent.height;
@@ -6751,6 +6900,7 @@ export component AppWindow inherits Window {
                             border-radius: 12px;
                             Text { text: S.set-name-hint; x: 12px; font-size: 13px * Theme.font-scale; color: col-muted; visible: new-emoji-set-name == ""; height: parent.height; vertical-alignment: center; }
                             new-emoji-set-name-field := TextInput {
+                                accessible-label: S.set-name-hint;
                                 x: 12px;
                                 width: parent.width - 24px;
                                 height: parent.height;
@@ -6769,6 +6919,7 @@ export component AppWindow inherits Window {
                             border-radius: 12px;
                             Text { text: S.emoji-spaces-hint; x: 12px; font-size: 13px * Theme.font-scale; color: col-muted; visible: new-emoji-set-emoji == ""; height: parent.height; vertical-alignment: center; }
                             new-emoji-set-emoji-field := TextInput {
+                                accessible-label: S.emoji-spaces-hint;
                                 x: 12px;
                                 width: parent.width - 24px;
                                 height: parent.height;
@@ -6812,7 +6963,7 @@ export component AppWindow inherits Window {
                                 accessible-label: S.create-set;
                                 accessible-action-default => { root.create-emoji-set(new-emoji-set-name, new-emoji-set-emoji); } clicked => { root.create-emoji-set(new-emoji-set-name, new-emoji-set-emoji); } }
                         }
-                        if emoji-set-error != "": Text { text: emoji-set-error; font-size: 12px * Theme.font-scale; color: col-danger; wrap: word-wrap; }
+                        if emoji-set-error != "": Text { text: emoji-set-error; accessible-role: text; accessible-live-region: polite; font-size: 12px * Theme.font-scale; color: col-danger; wrap: word-wrap; }
                     }
                     // --- Profile & identity ---
                     VerticalLayout {
@@ -6837,6 +6988,7 @@ export component AppWindow inherits Window {
                             background: col-raised;
                             border-radius: 12px;
                             display-name-field := TextInput {
+                                accessible-label: S.display-name-label;
                                 x: 12px;
                                 width: parent.width - 24px;
                                 height: parent.height;
@@ -6865,6 +7017,7 @@ export component AppWindow inherits Window {
                                 TouchArea {
                                     accessible-role: tab;
                                     accessible-label: quality;
+                                    accessible-item-selected: max-video-quality == quality;
                                     accessible-action-default => { max-video-quality = quality; } clicked => { max-video-quality = quality; } }
                             }
                         }
@@ -6873,6 +7026,7 @@ export component AppWindow inherits Window {
                             background: col-raised;
                             border-radius: 12px;
                             video-quality-field := TextInput {
+                                accessible-label: S.a11y-max-video-quality;
                                 x: 12px;
                                 width: parent.width - 24px;
                                 height: parent.height;
@@ -6897,6 +7051,7 @@ export component AppWindow inherits Window {
                             background: col-raised;
                             border-radius: 12px;
                             relay-url-field := TextInput {
+                                accessible-label: S.relay-url-label;
                                 x: 12px;
                                 width: parent.width - 24px;
                                 height: parent.height;
@@ -6921,6 +7076,7 @@ export component AppWindow inherits Window {
                             background: col-raised;
                             border-radius: 12px;
                             turn-url-field := TextInput {
+                                accessible-label: S.turn-server-label;
                                 x: 12px;
                                 width: parent.width - 24px;
                                 height: parent.height;
@@ -6939,6 +7095,7 @@ export component AppWindow inherits Window {
                             background: col-raised;
                             border-radius: 12px;
                             turn-username-field := TextInput {
+                                accessible-label: S.turn-username-label;
                                 x: 12px;
                                 width: parent.width - 24px;
                                 height: parent.height;
@@ -6962,6 +7119,7 @@ export component AppWindow inherits Window {
                                 height: parent.height;
                                 min-width: 0px;
                                 text <=> turn-credential;
+                                accessible-label: S.turn-credential-label;
                                 font-size: 13px * Theme.font-scale;
                                 color: col-text;
                                 vertical-alignment: center;
@@ -7042,8 +7200,8 @@ export component AppWindow inherits Window {
                             }
                         }
                         Text { text: S.dht-discovery-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
-                        if dht-status != "": Text { text: dht-status; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
-                        if mdns-status != "": Text { text: mdns-status; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        if dht-status != "": Text { text: dht-status; accessible-role: text; accessible-live-region: polite; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        if mdns-status != "": Text { text: mdns-status; accessible-role: text; accessible-live-region: polite; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                     }
                     // --- Messages & privacy ---
                     VerticalLayout {
@@ -7067,7 +7225,7 @@ export component AppWindow inherits Window {
                             }
                         }
                         Text { text: S.notifications-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
-                        if push-status != "": Text { text: push-status; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        if push-status != "": Text { text: push-status; accessible-role: text; accessible-live-region: polite; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         if push-endpoint != "": Text { text: S.push-endpoint-label + push-endpoint; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         HorizontalLayout {
                             spacing: 8px;
@@ -7145,6 +7303,7 @@ export component AppWindow inherits Window {
                             Rectangle {
                                 horizontal-stretch: 1; min-width: 0px; height: 48px; background: col-raised; border-radius: 12px;
                                 TextInput {
+                                    accessible-label: S.notif-profile-new-hint;
                                     x: 12px; width: parent.width - 24px; height: parent.height; min-width: 0px;
                                     text <=> notif-profile-name-input;
                                     font-size: 14px * Theme.font-scale; color: col-text; vertical-alignment: center;
@@ -7214,6 +7373,7 @@ export component AppWindow inherits Window {
                                     Rectangle {
                                         horizontal-stretch: 1; min-width: 0px; height: 44px; background: col-bg; border-radius: 8px;
                                         TextInput {
+                                            accessible-label: S.a11y-profile-start;
                                             width: parent.width; height: parent.height;
                                             text <=> profile-editor-start;
                                             font-size: 14px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-alignment: center;
@@ -7224,6 +7384,7 @@ export component AppWindow inherits Window {
                                     Rectangle {
                                         horizontal-stretch: 1; min-width: 0px; height: 44px; background: col-bg; border-radius: 8px;
                                         TextInput {
+                                            accessible-label: S.a11y-profile-end;
                                             width: parent.width; height: parent.height;
                                             text <=> profile-editor-end;
                                             font-size: 14px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-alignment: center;
@@ -7361,7 +7522,7 @@ export component AppWindow inherits Window {
                             }
                         }
                         Text { text: S.use-peer-help-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
-                        if relay-forward-status != "": Text { text: relay-forward-status; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        if relay-forward-status != "": Text { text: relay-forward-status; accessible-role: text; accessible-live-region: polite; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         Rectangle {
                             height: 56px; background: col-raised; border-radius: 12px;
                             HorizontalLayout {
@@ -7466,8 +7627,10 @@ export component AppWindow inherits Window {
                                 horizontal-stretch: 1; min-width: 0px; height: 40px; background: app-lock-timeout-secs == option.secs ? col-accent-strong : col-surface; border-radius: 8px;
                                 Text { text: option.label; font-size: 13px * Theme.font-scale; font-weight: 600; color: app-lock-timeout-secs == option.secs ? white : col-text; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
                                 TouchArea {
+                                    y: -4px; height: 48px;
                                     accessible-role: tab;
                                     accessible-label: option.label;
+                                    accessible-item-selected: app-lock-timeout-secs == option.secs;
                                     accessible-action-default => { app-lock-timeout-secs = option.secs; root.app-lock-timeout-changed(option.secs); } clicked => { app-lock-timeout-secs = option.secs; root.app-lock-timeout-changed(option.secs); } }
                             }
                         }
@@ -7477,8 +7640,10 @@ export component AppWindow inherits Window {
                                 horizontal-stretch: 1; min-width: 0px; height: 40px; background: app-lock-timeout-secs == option.secs ? col-accent-strong : col-surface; border-radius: 8px;
                                 Text { text: option.label; font-size: 13px * Theme.font-scale; font-weight: 600; color: app-lock-timeout-secs == option.secs ? white : col-text; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
                                 TouchArea {
+                                    y: -4px; height: 48px;
                                     accessible-role: tab;
                                     accessible-label: option.label;
+                                    accessible-item-selected: app-lock-timeout-secs == option.secs;
                                     accessible-action-default => { app-lock-timeout-secs = option.secs; root.app-lock-timeout-changed(option.secs); } clicked => { app-lock-timeout-secs = option.secs; root.app-lock-timeout-changed(option.secs); } }
                             }
                         }
@@ -7499,7 +7664,7 @@ export component AppWindow inherits Window {
                             }
                         }
                         Text { text: app-lock-biometric-available ? S.app-lock-biometric-note : S.app-lock-biometric-unavailable; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
-                        if app-lock-status != "": Text { text: app-lock-status; font-size: 12px * Theme.font-scale; color: col-accent-text; wrap: word-wrap; }
+                        if app-lock-status != "": Text { text: app-lock-status; accessible-role: text; accessible-live-region: polite; font-size: 12px * Theme.font-scale; color: col-accent-text; wrap: word-wrap; }
                         // Screen security (Signal style):
                         // FLAG_SECURE blocks screenshots, screen
                         // recording and the recents preview.
@@ -7730,7 +7895,7 @@ export component AppWindow inherits Window {
                             }
                         }
                         Text { text: S.reg-lock-reminders-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
-                        if reg-lock-status != "": Text { text: reg-lock-status; font-size: 12px * Theme.font-scale; color: col-accent-text; wrap: word-wrap; }
+                        if reg-lock-status != "": Text { text: reg-lock-status; accessible-role: text; accessible-live-region: polite; font-size: 12px * Theme.font-scale; color: col-accent-text; wrap: word-wrap; }
                         // Presence privacy picker (Signal style):
                         // segmented control, persists immediately.
                         Text { text: S.presence-privacy; font-size: 15px * Theme.font-scale; color: col-text; wrap: word-wrap; }
@@ -7740,24 +7905,30 @@ export component AppWindow inherits Window {
                                 horizontal-stretch: 1; min-width: 0px; height: 40px; background: presence-privacy == "everyone" ? col-accent-strong : col-surface; border-radius: 8px;
                                 Text { text: S.presence-everyone; font-size: 13px * Theme.font-scale; font-weight: 600; color: presence-privacy == "everyone" ? white : col-text; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
                                 TouchArea {
+                                    y: -4px; height: 48px;
                                     accessible-role: tab;
                                     accessible-label: S.presence-everyone;
+                                    accessible-item-selected: presence-privacy == "everyone";
                                     accessible-action-default => { presence-privacy = "everyone"; root.presence-privacy-changed("everyone"); } clicked => { presence-privacy = "everyone"; root.presence-privacy-changed("everyone"); } }
                             }
                             Rectangle {
                                 horizontal-stretch: 1; min-width: 0px; height: 40px; background: presence-privacy == "contacts" ? col-accent-strong : col-surface; border-radius: 8px;
                                 Text { text: S.presence-contacts; font-size: 13px * Theme.font-scale; font-weight: 600; color: presence-privacy == "contacts" ? white : col-text; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
                                 TouchArea {
+                                    y: -4px; height: 48px;
                                     accessible-role: tab;
                                     accessible-label: S.presence-contacts;
+                                    accessible-item-selected: presence-privacy == "contacts";
                                     accessible-action-default => { presence-privacy = "contacts"; root.presence-privacy-changed("contacts"); } clicked => { presence-privacy = "contacts"; root.presence-privacy-changed("contacts"); } }
                             }
                             Rectangle {
                                 horizontal-stretch: 1; min-width: 0px; height: 40px; background: presence-privacy == "hidden" ? col-accent-strong : col-surface; border-radius: 8px;
                                 Text { text: S.presence-nobody; font-size: 13px * Theme.font-scale; font-weight: 600; color: presence-privacy == "hidden" ? white : col-text; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
                                 TouchArea {
+                                    y: -4px; height: 48px;
                                     accessible-role: tab;
                                     accessible-label: S.presence-nobody;
+                                    accessible-item-selected: presence-privacy == "hidden";
                                     accessible-action-default => { presence-privacy = "hidden"; root.presence-privacy-changed("hidden"); } clicked => { presence-privacy = "hidden"; root.presence-privacy-changed("hidden"); } }
                             }
                         }
@@ -7771,6 +7942,7 @@ export component AppWindow inherits Window {
                             Rectangle {
                                 horizontal-stretch: 1; min-width: 0px; height: 48px; background: col-raised; border-radius: 12px;
                                 username-field := TextInput {
+                                    accessible-label: S.username-placeholder;
                                     x: 12px; width: parent.width - 24px; height: parent.height; min-width: 0px;
                                     text <=> username-input;
                                     font-size: 14px * Theme.font-scale; color: col-text; vertical-alignment: center;
@@ -7797,7 +7969,8 @@ export component AppWindow inherits Window {
                             for choice in [["everyone", S.presence-everyone], ["contacts", S.presence-contacts], ["nobody", S.presence-nobody]]: Rectangle {
                                 horizontal-stretch: 1; min-width: 0px; height: 40px; background: username-privacy == choice[0] ? col-accent-strong : col-surface; border-radius: 8px;
                                 Text { text: choice[1]; font-size: 13px * Theme.font-scale; font-weight: 600; color: username-privacy == choice[0] ? white : col-text; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
-                                TouchArea { accessible-role: tab; accessible-label: choice[1];
+                                TouchArea { y: -4px; height: 48px; accessible-role: tab; accessible-label: choice[1];
+                                accessible-item-selected: username-privacy == choice[0];
                                     accessible-action-default => { username-privacy = choice[0]; root.username-privacy-changed(choice[0]); } clicked => { username-privacy = choice[0]; root.username-privacy-changed(choice[0]); } }
                             }
                         }
@@ -7827,16 +8000,20 @@ export component AppWindow inherits Window {
                                 horizontal-stretch: 1; min-width: 0px; height: 40px; background: story-privacy == "contacts" ? col-accent-strong : col-surface; border-radius: 8px;
                                 Text { text: S.presence-contacts; font-size: 13px * Theme.font-scale; font-weight: 600; color: story-privacy == "contacts" ? white : col-text; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
                                 TouchArea {
+                                    y: -4px; height: 48px;
                                     accessible-role: tab;
                                     accessible-label: S.presence-contacts;
+                                    accessible-item-selected: story-privacy == "contacts";
                                     accessible-action-default => { story-privacy = "contacts"; root.story-privacy-changed("contacts"); } clicked => { story-privacy = "contacts"; root.story-privacy-changed("contacts"); } }
                             }
                             Rectangle {
                                 horizontal-stretch: 1; min-width: 0px; height: 40px; background: story-privacy == "hidden" ? col-accent-strong : col-surface; border-radius: 8px;
                                 Text { text: S.presence-nobody; font-size: 13px * Theme.font-scale; font-weight: 600; color: story-privacy == "hidden" ? white : col-text; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
                                 TouchArea {
+                                    y: -4px; height: 48px;
                                     accessible-role: tab;
                                     accessible-label: S.presence-nobody;
+                                    accessible-item-selected: story-privacy == "hidden";
                                     accessible-action-default => { story-privacy = "hidden"; root.story-privacy-changed("hidden"); } clicked => { story-privacy = "hidden"; root.story-privacy-changed("hidden"); } }
                             }
                         }
@@ -7872,7 +8049,7 @@ export component AppWindow inherits Window {
                                     Icon { name: "shield"; size: 22px; tint: col-accent; }
                                     Text { text: S.prekeys-title; font-size: 15px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; wrap: word-wrap; }
                                 }
-                                if prekey-status != "": Text { text: prekey-status; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                                if prekey-status != "": Text { text: prekey-status; accessible-role: text; accessible-live-region: polite; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                             }
                         }
                         Text { text: S.prekeys-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
@@ -7902,7 +8079,7 @@ export component AppWindow inherits Window {
                                         TouchArea { accessible-role: button; accessible-label: S.unlink-device; accessible-action-default => { root.unlink-device(device.device-id); } clicked => { root.unlink-device(device.device-id); } }
                                     }
                                 }
-                                if linked-devices-status != "": Text { text: linked-devices-status; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                                if linked-devices-status != "": Text { text: linked-devices-status; accessible-role: text; accessible-live-region: polite; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                                 HorizontalLayout {
                                     spacing: 8px;
                                     Rectangle {
@@ -7922,6 +8099,7 @@ export component AppWindow inherits Window {
                                     height: 44px; background: col-surface; border-width: 1px; border-color: link-primary-field.has-focus ? col-accent : col-border; border-radius: 12px;
                                     Text { text: S.link-primary-id; x: 12px; font-size: 13px * Theme.font-scale; color: col-muted; visible: link-primary-input == ""; height: parent.height; vertical-alignment: center; }
                                     link-primary-field := TextInput {
+                                        accessible-label: S.link-primary-id;
                                         x: 12px; width: parent.width - 24px; height: parent.height; min-width: 0px;
                                         text <=> link-primary-input; font-size: 13px * Theme.font-scale; color: col-text; vertical-alignment: center;
                                         selection-background-color: col-accent; selection-foreground-color: col-on-accent;
@@ -7933,6 +8111,7 @@ export component AppWindow inherits Window {
                                         height: 44px; background: col-surface; border-width: 1px; border-color: link-code-field.has-focus ? col-accent : col-border; border-radius: 12px; horizontal-stretch: 1;
                                         Text { text: S.link-code; x: 12px; font-size: 13px * Theme.font-scale; color: col-muted; visible: link-code-input == ""; height: parent.height; vertical-alignment: center; }
                                         link-code-field := TextInput {
+                                            accessible-label: S.link-code;
                                             x: 12px; width: parent.width - 24px; height: parent.height; min-width: 0px;
                                             text <=> link-code-input; font-size: 13px * Theme.font-scale; color: col-text; vertical-alignment: center;
                                             selection-background-color: col-accent; selection-foreground-color: col-on-accent;
@@ -7959,7 +8138,7 @@ export component AppWindow inherits Window {
                                 accessible-label: S.save-settings;
                                 accessible-action-default => { root.save-settings(display-name, notifications, read-receipts, typing-indicators, max-video-quality, relay-url, use-relay, turn-url, turn-username, turn-credential, turn-relay-only, use-stun, use-dht); } clicked => { root.save-settings(display-name, notifications, read-receipts, typing-indicators, max-video-quality, relay-url, use-relay, turn-url, turn-username, turn-credential, turn-relay-only, use-stun, use-dht); } }
                         }
-                        if settings-status != "": Text { text: settings-status; font-size: 12px * Theme.font-scale; color: col-success; wrap: word-wrap; }
+                        if settings-status != "": Text { text: settings-status; accessible-role: text; accessible-live-region: polite; font-size: 12px * Theme.font-scale; color: col-success; wrap: word-wrap; }
                     }
                     // --- Invite & safety ---
                     VerticalLayout {
@@ -8090,6 +8269,7 @@ export component AppWindow inherits Window {
                                 height: parent.height;
                                 min-width: 0px;
                                 text <=> backup-passphrase;
+                                accessible-label: S.backup-passphrase-label;
                                 font-size: 13px * Theme.font-scale;
                                 color: col-text;
                                 vertical-alignment: center;
@@ -8109,6 +8289,7 @@ export component AppWindow inherits Window {
                                 height: parent.height;
                                 min-width: 0px;
                                 text <=> backup-confirm-passphrase;
+                                accessible-label: S.backup-confirm-label;
                                 font-size: 13px * Theme.font-scale;
                                 color: col-text;
                                 vertical-alignment: center;
@@ -8215,6 +8396,7 @@ export component AppWindow inherits Window {
                                 height: parent.height;
                                 min-width: 0px;
                                 text <=> identity-current-passphrase;
+                                accessible-label: S.current-passphrase-label;
                                 font-size: 13px * Theme.font-scale;
                                 color: col-text;
                                 vertical-alignment: center;
@@ -8234,6 +8416,7 @@ export component AppWindow inherits Window {
                                 height: parent.height;
                                 min-width: 0px;
                                 text <=> identity-passphrase;
+                                accessible-label: S.new-passphrase-label;
                                 font-size: 13px * Theme.font-scale;
                                 color: col-text;
                                 vertical-alignment: center;
@@ -8250,9 +8433,11 @@ export component AppWindow inherits Window {
                                 accessible-label: store-passphrase-protected ? S.change-passphrase : S.set-passphrase;
                                 accessible-action-default => { root.set-identity-passphrase(identity-current-passphrase, identity-passphrase); } clicked => { root.set-identity-passphrase(identity-current-passphrase, identity-passphrase); } }
                         }
-                        if passphrase-status != "": Text { text: passphrase-status; font-size: 12px * Theme.font-scale; color: col-success; wrap: word-wrap; }
+                        if passphrase-status != "": Text { text: passphrase-status; accessible-role: text; accessible-live-region: polite; font-size: 12px * Theme.font-scale; color: col-success; wrap: word-wrap; }
                         if settings-error != "": Text {
                             text: settings-error;
+                            accessible-role: text;
+                            accessible-live-region: polite;
                             font-size: 12px * Theme.font-scale;
                             color: col-danger;
                             wrap: word-wrap;
@@ -8282,6 +8467,8 @@ export component AppWindow inherits Window {
                                 }
                                 if update-status != "": Text {
                                     text: update-status;
+                                    accessible-role: text;
+                                    accessible-live-region: polite;
                                     font-size: 13px * Theme.font-scale;
                                     color: update-state-code == "failed" ? col-danger : col-text2;
                                     wrap: word-wrap;
@@ -8629,6 +8816,7 @@ export component AppWindow inherits Window {
                     TouchArea {
                         accessible-role: tab;
                         accessible-label: S.gallery-media-tab;
+                        accessible-item-selected: gallery-tab == "media";
                         accessible-action-default => { gallery-tab = "media"; } clicked => { gallery-tab = "media"; } }
                 }
                 Rectangle {
@@ -8642,6 +8830,7 @@ export component AppWindow inherits Window {
                     TouchArea {
                         accessible-role: tab;
                         accessible-label: S.gallery-files-tab;
+                        accessible-item-selected: gallery-tab == "files";
                         accessible-action-default => { gallery-tab = "files"; } clicked => { gallery-tab = "files"; } }
                 }
                 Rectangle {
@@ -8655,11 +8844,12 @@ export component AppWindow inherits Window {
                     TouchArea {
                         accessible-role: tab;
                         accessible-label: S.gallery-links-tab;
+                        accessible-item-selected: gallery-tab == "links";
                         accessible-action-default => { gallery-tab = "links"; } clicked => { gallery-tab = "links"; } }
                 }
             }
             Rectangle { height: 1px; background: col-hairline; }
-            if gallery-status != "": Text { text: gallery-status; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+            if gallery-status != "": Text { text: gallery-status; accessible-role: text; accessible-live-region: polite; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
             if gallery-tab == "media" && gallery-media-count == 0: Text { text: S.gallery-no-media; font-size: 14px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
             if gallery-tab == "files" && gallery-files-count == 0: Text { text: S.gallery-no-files; font-size: 14px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
             if gallery-tab == "links" && gallery-links-count == 0: Text { text: S.gallery-no-links; font-size: 14px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
@@ -8884,6 +9074,8 @@ export component AppWindow inherits Window {
                 if media-viewer-error != "": Text {
                     x: 24px; width: parent.width - 48px; height: parent.height;
                     text: media-viewer-error;
+                    accessible-role: text;
+                    accessible-live-region: polite;
                     font-size: 16px * Theme.font-scale; font-weight: 600; color: white;
                     wrap: word-wrap;
                     horizontal-alignment: center; vertical-alignment: center;
@@ -9112,6 +9304,7 @@ export component AppWindow inherits Window {
                     border-color: story-field.has-focus ? col-accent : col-border;
                     border-radius: 12px;
                     story-field := TextInput {
+                        accessible-label: S.story-hint;
                         x: 12px; y: 10px;
                         width: parent.width - 24px;
                         height: parent.height - 20px;
@@ -9140,11 +9333,12 @@ export component AppWindow inherits Window {
                         border-color: col-text;
                         TouchArea {
                             accessible-role: button;
-                            accessible-label: S.story-background;
+                            accessible-label: S.story-background + " " + (idx + 1);
+                            accessible-checked: story-color-index == idx;
                             accessible-action-default => { story-color-index = idx; } clicked => { story-color-index = idx; } }
                     }
                 }
-                if story-error != "": Text { text: story-error; font-size: 13px * Theme.font-scale; color: col-danger; wrap: word-wrap; }
+                if story-error != "": Text { text: story-error; accessible-role: text; accessible-live-region: polite; font-size: 13px * Theme.font-scale; color: col-danger; wrap: word-wrap; }
                 Rectangle {
                     height: 52px; background: col-raised; border-radius: 26px;
                     Text { text: S.story-add-photo-video; font-size: 15px * Theme.font-scale; font-weight: 600; color: col-text; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
@@ -9421,10 +9615,10 @@ export component AppWindow inherits Window {
                 VerticalLayout {
                     spacing: 2px;
                     Text { text: S.whiteboard; font-size: 20px * Theme.font-scale; font-weight: 700; color: col-text; wrap: word-wrap; }
-                    Text { text: canvas-status; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                    Text { text: canvas-status; accessible-role: text; accessible-live-region: polite; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                 }
             }
-            Rectangle {
+            canvas-board := Rectangle {
                 vertical-stretch: 1;
                 border-radius: 16px; background: col-surface;
                 border-width: 1px; border-color: col-hairline;
@@ -9439,7 +9633,7 @@ export component AppWindow inherits Window {
                     // Width is normalised (10000 = board width);
                     // stroke-width itself is element-space.
                     stroke-width: stroke.width * parent.width / 10000;
-                    fill: transparent;
+                    fill: stroke.filled ? stroke.color : transparent;
                 }
                 if canvas-preview != "": Path {
                     width: parent.width; height: parent.height;
@@ -9447,23 +9641,52 @@ export component AppWindow inherits Window {
                     commands: canvas-preview;
                     stroke: canvas-color-index == 0 ? #111822 : canvas-color-index == 1 ? #2C6BED : canvas-color-index == 2 ? #00D09C : canvas-color-index == 3 ? #E53935 : canvas-color-index == 4 ? #FB8C00 : #8E24AA;
                     stroke-width: (canvas-width-index == 0 ? 30 : canvas-width-index == 1 ? 60 : 130) * parent.width / 10000;
-                    fill: transparent;
+                    fill: canvas-tool == 3 && canvas-shape-filled && canvas-shape-kind >= 1 && canvas-shape-kind != 3 ? (canvas-color-index == 0 ? #111822 : canvas-color-index == 1 ? #2C6BED : canvas-color-index == 2 ? #00D09C : canvas-color-index == 3 ? #E53935 : canvas-color-index == 4 ? #FB8C00 : #8E24AA) : transparent;
                 }
-                for label in canvas-texts: Text {
+                for label in canvas-texts: Rectangle {
                     x: label.x * parent.width / 10000;
                     y: label.y * parent.height / 10000;
                     width: parent.width - self.x;
-                    text: label.text;
-                    color: label.color;
-                    font-size: label.size * parent.width / 10000;
-                    font-weight: 600;
-                    wrap: word-wrap;
+                    height: label.size * parent.width / 10000 * 3 / 2;
+                    background: label.selected ? #2C6BED33 : transparent;
+                    border-radius: 6px;
+                    Text {
+                        width: parent.width;
+                        text: label.text;
+                        color: label.color;
+                        font-size: label.size * canvas-board.width / 10000;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                    }
                 }
                 TouchArea {
                     accessible-role: button;
-                    accessible-label: canvas-tool == 1 ? S.whiteboard-text-place : S.whiteboard-draw;
+                    accessible-label: canvas-tool == 1 ? S.whiteboard-text-place : canvas-tool == 2 ? S.whiteboard-move-hint : canvas-tool == 3 ? S.whiteboard-shape-hint : S.whiteboard-draw;
                     pointer-event(event) => {
-                        if (canvas-tool == 1) {
+                        if (canvas-tool == 3) {
+                            if (event.kind == PointerEventKind.down) {
+                                root.canvas-shape-drag(0, canvas-shape-kind, canvas-shape-filled, canvas-color-index, canvas-width-index, self.mouse-x / 1px, self.mouse-y / 1px, self.width / 1px, self.height / 1px);
+                            }
+                            if (event.kind == PointerEventKind.move) {
+                                root.canvas-shape-drag(1, canvas-shape-kind, canvas-shape-filled, canvas-color-index, canvas-width-index, self.mouse-x / 1px, self.mouse-y / 1px, self.width / 1px, self.height / 1px);
+                            }
+                            if (event.kind == PointerEventKind.up) {
+                                root.canvas-shape-drag(2, canvas-shape-kind, canvas-shape-filled, canvas-color-index, canvas-width-index, self.mouse-x / 1px, self.mouse-y / 1px, self.width / 1px, self.height / 1px);
+                            }
+                            if (event.kind == PointerEventKind.cancel) {
+                                root.canvas-shape-drag(3, canvas-shape-kind, canvas-shape-filled, canvas-color-index, canvas-width-index, self.mouse-x / 1px, self.mouse-y / 1px, self.width / 1px, self.height / 1px);
+                            }
+                        } else if (canvas-tool == 2) {
+                            if (event.kind == PointerEventKind.down) {
+                                root.canvas-label-drag(0, self.mouse-x / 1px, self.mouse-y / 1px, self.width / 1px, self.height / 1px);
+                            }
+                            if (event.kind == PointerEventKind.move) {
+                                root.canvas-label-drag(1, self.mouse-x / 1px, self.mouse-y / 1px, self.width / 1px, self.height / 1px);
+                            }
+                            if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
+                                root.canvas-label-drag(2, self.mouse-x / 1px, self.mouse-y / 1px, self.width / 1px, self.height / 1px);
+                            }
+                        } else if (canvas-tool == 1) {
                             if (event.kind == PointerEventKind.down) {
                                 root.canvas-text-place(canvas-text-input, canvas-color-index, canvas-width-index, self.mouse-x / 1px, self.mouse-y / 1px, self.width / 1px, self.height / 1px);
                                 if (canvas-text-input != "") { canvas-text-input = ""; }
@@ -9485,7 +9708,7 @@ export component AppWindow inherits Window {
             // text size by tool.
             HorizontalLayout {
                 spacing: 8px;
-                for tool[index] in [S.whiteboard-pen, S.whiteboard-text-tool]: Rectangle {
+                for tool[index] in [S.whiteboard-pen, S.whiteboard-text-tool, S.whiteboard-move, S.whiteboard-shapes]: Rectangle {
                     horizontal-stretch: 1; height: 44px; border-radius: 22px;
                     background: canvas-tool == index ? col-accent : col-raised;
                     Text { text: tool; font-size: 14px * Theme.font-scale; font-weight: 600; color: canvas-tool == index ? col-on-accent : col-text; horizontal-alignment: center; vertical-alignment: center; }
@@ -9513,6 +9736,40 @@ export component AppWindow inherits Window {
                     accessible-label: S.whiteboard-text-hint;
                 }
             }
+            if canvas-tool == 2: HorizontalLayout {
+                spacing: 8px; cross-axis-alignment: center;
+                Text { text: S.whiteboard-move-hint; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; horizontal-stretch: 1; }
+                for resize in [{ label: S.whiteboard-label-smaller, dir: -1 }, { label: S.whiteboard-label-bigger, dir: 1 }]: Rectangle {
+                    width: 84px; height: 44px; border-radius: 22px; background: col-raised;
+                    Text { text: resize.label; font-size: 14px * Theme.font-scale; font-weight: 600; color: col-text; horizontal-alignment: center; vertical-alignment: center; }
+                    TouchArea {
+                        accessible-role: button; accessible-label: resize.label;
+                        accessible-action-default => { root.canvas-label-resize(resize.dir); } clicked => { root.canvas-label-resize(resize.dir); } }
+                }
+            }
+            if canvas-tool == 3: HorizontalLayout {
+                spacing: 6px;
+                for kind[index] in [S.whiteboard-shape-line, S.whiteboard-shape-rectangle, S.whiteboard-shape-ellipse, S.whiteboard-shape-arrow, S.whiteboard-shape-triangle]: Rectangle {
+                    horizontal-stretch: 1; height: 44px; border-radius: 22px;
+                    background: canvas-shape-kind == index ? col-accent : col-raised;
+                    Text { text: kind; font-size: 12px * Theme.font-scale; font-weight: 600; color: canvas-shape-kind == index ? col-on-accent : col-text; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                    TouchArea {
+                        accessible-role: button;
+                        accessible-label: kind;
+                        accessible-checked: canvas-shape-kind == index;
+                        accessible-action-default => { canvas-shape-kind = index; } clicked => { canvas-shape-kind = index; } }
+                }
+                Rectangle {
+                    width: 72px; height: 44px; border-radius: 22px;
+                    background: canvas-shape-filled ? col-accent : col-raised;
+                    Text { text: S.whiteboard-shape-filled; font-size: 12px * Theme.font-scale; font-weight: 600; color: canvas-shape-filled ? col-on-accent : col-text; horizontal-alignment: center; vertical-alignment: center; }
+                    TouchArea {
+                        accessible-role: button;
+                        accessible-label: S.whiteboard-shape-filled;
+                        accessible-checked: canvas-shape-filled;
+                        accessible-action-default => { canvas-shape-filled = !canvas-shape-filled; } clicked => { canvas-shape-filled = !canvas-shape-filled; } }
+                }
+            }
             HorizontalLayout {
                 spacing: 8px; cross-axis-alignment: center;
                 for chip[index] in [#111822, #2C6BED, #00D09C, #E53935, #FB8C00, #8E24AA]: Rectangle {
@@ -9522,7 +9779,7 @@ export component AppWindow inherits Window {
                     border-color: canvas-color-index == index ? col-text : col-hairline;
                     TouchArea {
                         accessible-role: button;
-                        accessible-label: S.whiteboard-color;
+                        accessible-label: S.whiteboard-color + " " + (index + 1);
                         accessible-checked: canvas-color-index == index;
                         accessible-action-default => { canvas-color-index = index; } clicked => { canvas-color-index = index; } }
                 }
@@ -9539,7 +9796,7 @@ export component AppWindow inherits Window {
                     }
                     TouchArea {
                         accessible-role: button;
-                        accessible-label: canvas-tool == 1 ? S.whiteboard-text-size : S.whiteboard-width;
+                        accessible-label: (canvas-tool == 1 ? S.whiteboard-text-size : S.whiteboard-width) + " " + (index + 1);
                         accessible-checked: canvas-width-index == index;
                         accessible-action-default => { canvas-width-index = index; } clicked => { canvas-width-index = index; } }
                 }
@@ -9725,6 +9982,7 @@ export component AppWindow inherits Window {
                     vertical-alignment: center; visible: emoji-sheet-search == "";
                 }
                 emoji-search-field := TextInput {
+                    accessible-label: S.emoji-search-hint;
                     x: 16px; width: parent.width - 64px; height: parent.height;
                     font-size: 14px * Theme.font-scale; color: col-text;
                     vertical-alignment: center;
@@ -10113,6 +10371,8 @@ export component AppWindow inherits Window {
             }
             if reg-lock-status != "": Text {
                 text: reg-lock-status;
+                accessible-role: text;
+                accessible-live-region: polite;
                 font-size: 13px * Theme.font-scale; color: col-danger;
                 horizontal-alignment: center; wrap: word-wrap;
             }
@@ -10294,6 +10554,8 @@ export component AppWindow inherits Window {
             }
             if app-lock-error != "": Text {
                 text: app-lock-error;
+                accessible-role: text;
+                accessible-live-region: polite;
                 font-size: 13px * Theme.font-scale; color: col-danger;
                 horizontal-alignment: center; wrap: word-wrap;
             }

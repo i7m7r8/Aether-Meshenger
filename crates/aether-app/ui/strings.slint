@@ -76,6 +76,18 @@ export global S {
     out property <string> whiteboard-text-hint: bn ? "বোর্ডে বসানোর লেখা লিখুন" : "Type text to place on the board";
     out property <string> whiteboard-text-place: bn ? "লেখা বসানোর জায়গা — বোর্ডে চাপ দিন" : "Text placement — tap the board";
     out property <string> whiteboard-text-size: bn ? "লেখার আকার" : "Text size";
+    out property <string> whiteboard-move: bn ? "সরান" : "Move";
+    out property <string> whiteboard-move-hint: bn ? "নিজের লেখা টেনে সরান, বোতামে আকার বদলান" : "Drag your own label to move it; buttons resize it";
+    out property <string> whiteboard-label-smaller: bn ? "ছোট" : "Smaller";
+    out property <string> whiteboard-label-bigger: bn ? "বড়" : "Bigger";
+    out property <string> whiteboard-shapes: bn ? "আকৃতি" : "Shapes";
+    out property <string> whiteboard-shape-hint: bn ? "আকৃতি বসাতে টেনে ছাড়ুন" : "Drag and release to place the shape";
+    out property <string> whiteboard-shape-line: bn ? "রেখা" : "Line";
+    out property <string> whiteboard-shape-rectangle: bn ? "আয়ত" : "Rectangle";
+    out property <string> whiteboard-shape-ellipse: bn ? "ডিম্বাকৃতি" : "Ellipse";
+    out property <string> whiteboard-shape-arrow: bn ? "তীর" : "Arrow";
+    out property <string> whiteboard-shape-triangle: bn ? "ত্রিভুজ" : "Triangle";
+    out property <string> whiteboard-shape-filled: bn ? "ভরা" : "Filled";
     out property <string> translate-helper: bn ? "শব্দার্থ সহায়ক" : "Dictionary helper";
     out property <string> translate-note: bn ? "এটি ডিভাইসের ভেতরের অভিধান দিয়ে শব্দে শব্দে অর্থ — পূর্ণ অনুবাদ নয়, ব্যাকরণ বা শব্দের ক্রম বদলায় না। অজানা শব্দ অনুমান করা হয় না। বার্তা এই ডিভাইস ছেড়ে কোথাও যায় না। বড় অভিধানের তথ্য: Wiktionary অবদানকারীগণ (CC BY-SA 4.0), kaikki.org হয়ে।" : "Word-by-word meanings from a dictionary on this device — not full translation; grammar and word order are not changed. Unknown words are never guessed. The message never leaves this device. Expanded dictionary data: Wiktionary contributors (CC BY-SA 4.0) via kaikki.org.";
     out property <string> copy-gloss: bn ? "শব্দার্থ কপি করুন" : "Copy gloss";
@@ -283,6 +295,10 @@ export global S {
     out property <string> a11y-next-story: bn ? "পরের স্টোরি" : "Next story";
     out property <string> a11y-prev-story: bn ? "আগের স্টোরি" : "Previous story";
     out property <string> a11y-message-actions: bn ? "বার্তার অপশন" : "Message options";
+    out property <string> a11y-rename-contact: bn ? "যোগাযোগের নতুন নাম" : "New name for this contact";
+    out property <string> a11y-max-video-quality: bn ? "সর্বোচ্চ ভিডিও মান" : "Maximum video quality";
+    out property <string> a11y-profile-start: bn ? "প্রোফাইল শুরুর সময়" : "Profile start time";
+    out property <string> a11y-profile-end: bn ? "প্রোফাইল শেষের সময়" : "Profile end time";
     // Accessibility settings (Appearance): font scaling +
     // reduced motion, persisted in ExtraSettings.
     out property <string> font-size-label: bn ? "লেখার আকার" : "Font size";
@@ -365,6 +381,7 @@ export global S {
     out property <string> location-precision-area: bn ? "এলাকা ~৫০০মি" : "Area ~500m";
     out property <string> location-precision-city: bn ? "শহর ~৫কিমি" : "City ~5km";
     out property <string> location-precision-note: bn ? "এলাকা/শহর নির্ভুলতা পাঠানোর আগেই এই ডিভাইসে কমানো হয়, তাই সঠিক অবস্থান ডিভাইস ছাড়ে না; “সঠিক” বেছে নিলে পুরো GPS অবস্থান এই চ্যাটে যাবে। ডিফল্ট হলো এলাকা। GPS শেয়ার প্রতি ৩০ সেকেন্ডে আপডেট হয়; ট্রেইল শুধু গ্রহণকারীর ডিভাইসে থাকে; ঐচ্ছিক সংরক্ষণ চালু না করলে মেমরিতেই থাকে এবং শেয়ার শেষ হলেই মুছে যায়।" : "Area/City precision is reduced on this device before sending, so the exact position never leaves it; Exact sends your full GPS position to this chat. The default is Area. A GPS share updates every 30 seconds; the trail lives only on the receiver's device; unless optional trail saving is on, it stays in memory and is deleted when the share ends.";
+    out property <string> elevation-profile: bn ? "উচ্চতার প্রোফাইল" : "Elevation profile";
     out property <string> trail-map: bn ? "ট্রেইল ম্যাপ" : "Trail map";
     out property <string> trail-map-note: bn ? "স্কিম্যাটিক ট্রেইল — রাস্তার ম্যাপের টাইল ডাউনলোড হয় না, তাই এই লোকেশন কোনো ম্যাপ সার্ভারে যায় না।" : "Schematic trail — no street-map tiles are downloaded, so this location is never sent to a map server.";
     out property <string> arrival-alert-here: bn ? "এই জায়গার অ্যালার্ট যোগ করুন" : "Add alert for this place";

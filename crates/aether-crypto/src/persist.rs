@@ -43,6 +43,7 @@ use std::path::Path;
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use rand::{TryRng, rngs::SysRng};
+use zeroize::Zeroizing;
 
 use crate::aead::{decrypt, encrypt};
 use crate::{CryptoError, Identity, Result};
@@ -116,8 +117,9 @@ fn keychain_status(scope: KeychainScope<'_>) -> Keychain {
         return Keychain::Unavailable;
     };
     match entry.get_password() {
-        Ok(hex) => match hex_decode(&hex) {
+        Ok(hex) => match hex_decode(&Zeroizing::new(hex)) {
             Some(key) if key.len() == 32 => {
+                let key = Zeroizing::new(key);
                 let mut out = [0u8; 32];
                 out.copy_from_slice(&key);
                 Keychain::Key(out)
@@ -138,7 +140,7 @@ fn keychain_store_key(key: &[u8; 32], scope: KeychainScope<'_>) -> bool {
         return false;
     };
     match keyring::Entry::new(service, account) {
-        Ok(entry) => entry.set_password(&hex_encode(key)).is_ok(),
+        Ok(entry) => entry.set_password(&Zeroizing::new(hex_encode(key))).is_ok(),
         Err(_) => false,
     }
 }
@@ -305,7 +307,7 @@ impl IdentityStore {
         // not (for example the file was created with a passphrase before
         // a keychain became available), fall back to the passphrase.
         if let Keychain::Key(key) = keychain_status(scope)
-            && let Ok(plain) = decrypt(&key, &ciphertext, FILE_KEY_AAD)
+            && let Ok(plain) = decrypt(&key, &ciphertext, FILE_KEY_AAD).map(Zeroizing::new)
         {
             return Identity::from_bytes(&plain);
         }
@@ -315,8 +317,10 @@ impl IdentityStore {
                     .to_string(),
             )
         })?;
-        let key = derive_file_key(passphrase, &salt)?;
-        let plain = decrypt(&key, &ciphertext, FILE_KEY_AAD).map_err(|_| {
+        let key = Zeroizing::new(derive_file_key(passphrase, &salt)?);
+        let plain = decrypt(&key, &ciphertext, FILE_KEY_AAD)
+            .map(Zeroizing::new)
+            .map_err(|_| {
             CryptoError::VerificationFailed(
                 "cannot decrypt the stored identity: wrong passphrase or wrong keychain key"
                     .to_string(),
@@ -334,7 +338,7 @@ impl IdentityStore {
         SysRng
             .try_fill_bytes(&mut salt)
             .map_err(|e| CryptoError::Other(format!("OS random source unavailable: {e}")))?;
-        let key = match keychain_status(scope) {
+        let key = Zeroizing::new(match keychain_status(scope) {
             Keychain::Key(key) => key,
             Keychain::Empty => {
                 let mut key = [0u8; 32];
@@ -348,9 +352,9 @@ impl IdentityStore {
                 }
             }
             Keychain::Unavailable => Self::passphrase_key(passphrase, &salt)?,
-        };
+        });
         let identity = Identity::generate();
-        let ciphertext = encrypt(&key, &identity.to_bytes(), FILE_KEY_AAD)?;
+        let ciphertext = encrypt(&key, &Zeroizing::new(identity.to_bytes()), FILE_KEY_AAD)?;
         write_file(path, &salt, &ciphertext)?;
         Ok(identity)
     }

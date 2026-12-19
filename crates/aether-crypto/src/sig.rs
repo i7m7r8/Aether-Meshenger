@@ -23,6 +23,7 @@ use ml_dsa::{
     VerifyingKey as MlDsaVerifyingKey,
 };
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
+use zeroize::Zeroizing;
 
 use crate::{CryptoError, Result};
 
@@ -127,6 +128,15 @@ pub struct HybridSigningKeypair {
     mldsa: MlDsaSigningKey<MlDsa65>,
 }
 
+impl std::fmt::Debug for HybridSigningKeypair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HybridSigningKeypair")
+            .field("ed25519", &"[redacted]")
+            .field("mldsa", &"[redacted]")
+            .finish()
+    }
+}
+
 impl HybridSigningKeypair {
     /// Generate a fresh keypair.
     #[must_use]
@@ -171,6 +181,9 @@ impl HybridSigningKeypair {
     /// Returns an error if the ML-DSA seed has the wrong length.
     #[allow(clippy::needless_pass_by_value)] // owned-buffer API kept for callers
     pub fn from_secret_bytes(ed25519_secret: [u8; 32], mldsa_seed: Vec<u8>) -> Result<Self> {
+        // Wiped on every exit path, success or error.
+        let mldsa_seed = Zeroizing::new(mldsa_seed);
+        let ed25519_secret = Zeroizing::new(ed25519_secret);
         let seed = ml_dsa::Seed::try_from(mldsa_seed.as_slice()).map_err(|_| {
             CryptoError::InvalidInput(format!(
                 "ML-DSA secret seed must be {MLDSA_SEED_LEN} bytes, got {}",

@@ -6,6 +6,7 @@
 //! comparing safety numbers out of band.
 
 use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::hash::{fingerprint_hex, safety_number};
 use crate::kem::HybridKemKeypair;
@@ -47,9 +48,20 @@ fn read_field(bytes: &[u8], offset: &mut usize) -> Result<Vec<u8>> {
 }
 
 /// A local identity (holds secret keys — keep in encrypted storage).
+/// `Debug` is redacted; the keypairs zeroize their secrets on drop
+/// (dalek/ml-kem/ml-dsa `zeroize` features).
 pub struct Identity {
     signing: HybridSigningKeypair,
     kem: HybridKemKeypair,
+}
+
+impl std::fmt::Debug for Identity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Identity")
+            .field("signing", &"[redacted]")
+            .field("kem", &"[redacted]")
+            .finish()
+    }
 }
 
 impl Identity {
@@ -148,10 +160,13 @@ impl Identity {
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = IDENTITY_MAGIC.to_vec();
-        write_field(&mut out, &self.signing.ed25519_secret_bytes());
-        write_field(&mut out, &self.signing.mldsa_secret_bytes());
-        write_field(&mut out, &self.kem.mlkem_secret_bytes());
-        write_field(&mut out, &self.kem.x25519_secret_bytes());
+        // Intermediate secret copies are wiped; `out` itself holds
+        // the secrets by design — callers must encrypt it promptly
+        // and wipe their copy (persist.rs does).
+        write_field(&mut out, &Zeroizing::new(self.signing.ed25519_secret_bytes()));
+        write_field(&mut out, &Zeroizing::new(self.signing.mldsa_secret_bytes()));
+        write_field(&mut out, &Zeroizing::new(self.kem.mlkem_secret_bytes()));
+        write_field(&mut out, &Zeroizing::new(self.kem.x25519_secret_bytes()));
         out
     }
 
@@ -168,10 +183,10 @@ impl Identity {
             ));
         }
         let mut offset = IDENTITY_MAGIC.len();
-        let ed25519_field = read_field(bytes, &mut offset)?;
-        let mldsa_field = read_field(bytes, &mut offset)?;
-        let mlkem_field = read_field(bytes, &mut offset)?;
-        let x25519_field = read_field(bytes, &mut offset)?;
+        let ed25519_field = Zeroizing::new(read_field(bytes, &mut offset)?);
+        let mldsa_field = Zeroizing::new(read_field(bytes, &mut offset)?);
+        let mlkem_field = Zeroizing::new(read_field(bytes, &mut offset)?);
+        let x25519_field = Zeroizing::new(read_field(bytes, &mut offset)?);
         if offset != bytes.len() {
             return Err(CryptoError::InvalidInput(
                 "trailing bytes after identity".to_string(),
@@ -183,8 +198,9 @@ impl Identity {
         let x25519_secret: [u8; 32] = x25519_field
             .try_into()
             .map_err(|_| CryptoError::InvalidInput("X25519 secret must be 32 bytes".into()))?;
-        let signing = HybridSigningKeypair::from_secret_bytes(ed25519_secret, mldsa_field)?;
-        let kem = HybridKemKeypair::from_secret_bytes(mlkem_field, x25519_secret)?;
+        let signing =
+            HybridSigningKeypair::from_secret_bytes(ed25519_secret, mldsa_field.to_vec())?;
+        let kem = HybridKemKeypair::from_secret_bytes(mlkem_field.to_vec(), x25519_secret)?;
         Ok(Self { signing, kem })
     }
 

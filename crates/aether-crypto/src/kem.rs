@@ -18,6 +18,7 @@ use ml_kem::kem::{Ciphertext, Decapsulate, Encapsulate, Kem, Key, KeyExport};
 use ml_kem::ml_kem_768::{DecapsulationKey, EncapsulationKey};
 use ml_kem::{MlKem768, Seed};
 use x25519_dalek::{PublicKey as X25519PublicKey, SharedSecret, StaticSecret};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{CryptoError, Result, blake3_hex};
 
@@ -90,6 +91,15 @@ pub struct HybridKemKeypair {
     mlkem_secret: DecapsulationKey,
     x25519_secret: StaticSecret,
     x25519_public: X25519PublicKey,
+}
+
+impl std::fmt::Debug for HybridKemKeypair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HybridKemKeypair")
+            .field("mlkem_secret", &"[redacted]")
+            .field("x25519_secret", &"[redacted]")
+            .finish_non_exhaustive()
+    }
 }
 
 impl HybridKemKeypair {
@@ -172,6 +182,9 @@ impl HybridKemKeypair {
     /// Returns an error if either input has the wrong length.
     #[allow(clippy::needless_pass_by_value)] // owned-buffer API kept for callers
     pub fn from_secret_bytes(mlkem_seed: Vec<u8>, x25519_secret: [u8; 32]) -> Result<Self> {
+        // Wiped on every exit path, success or error.
+        let mlkem_seed = Zeroizing::new(mlkem_seed);
+        let x25519_secret = Zeroizing::new(x25519_secret);
         let seed = Seed::try_from(mlkem_seed.as_slice()).map_err(|_| {
             CryptoError::InvalidInput(format!(
                 "ML-KEM secret seed must be {MLKEM_SEED_LEN} bytes, got {}",
@@ -179,7 +192,7 @@ impl HybridKemKeypair {
             ))
         })?;
         let mlkem_secret = DecapsulationKey::from_seed(seed);
-        let x25519_secret = StaticSecret::from(x25519_secret);
+        let x25519_secret = StaticSecret::from(*x25519_secret);
         let x25519_public = X25519PublicKey::from(&x25519_secret);
         Ok(Self {
             mlkem_secret,

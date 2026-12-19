@@ -55,6 +55,7 @@
 //! as a formally verified Noise implementation.
 
 use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::aead::{decrypt, derive_key, encrypt};
 use crate::kem::{HybridKemKeypair, HybridKemPublicKey, MLKEM_CIPHERTEXT_LEN};
@@ -68,13 +69,30 @@ use crate::{CryptoError, Result};
 /// both sides agree on) to the `*_session` functions.
 pub const SESSION_PROLOGUE: &[u8] = b"aether session handshake v1";
 
-/// Session keys established by a completed handshake.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Session keys established by a completed handshake. `Debug` is
+/// redacted and both keys are zeroized on drop.
+#[derive(Clone, PartialEq, Eq)]
 pub struct SessionKeys {
     /// Key for initiator -> responder traffic.
     pub initiator_to_responder: [u8; 32],
     /// Key for responder -> initiator traffic.
     pub responder_to_initiator: [u8; 32],
+}
+
+impl std::fmt::Debug for SessionKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionKeys")
+            .field("initiator_to_responder", &"[redacted]")
+            .field("responder_to_initiator", &"[redacted]")
+            .finish()
+    }
+}
+
+impl Drop for SessionKeys {
+    fn drop(&mut self) {
+        self.initiator_to_responder.zeroize();
+        self.responder_to_initiator.zeroize();
+    }
 }
 
 /// Initial chaining key: `BLAKE3(prologue || hybrid_secret)`.
@@ -191,7 +209,7 @@ pub fn derive_ratchet_root_key_with_prekey(
     kem_secret: &[u8; 32],
     prekey_secret: Option<&[u8; 32]>,
 ) -> [u8; 32] {
-    let mut ikm = handshake_hash.to_vec();
+    let mut ikm = Zeroizing::new(handshake_hash.to_vec());
     ikm.extend_from_slice(kem_secret);
     match prekey_secret {
         Some(secret) => {
@@ -387,7 +405,7 @@ pub struct EstablishedSession {
     pub peer_static_public: [u8; 32],
     /// `BLAKE3(prologue || msg1_bytes || msg2_bytes || kem_secret)`.
     pub handshake_hash: [u8; 32],
-    kem_secret: [u8; 32],
+    kem_secret: Zeroizing<[u8; 32]>,
 }
 
 impl EstablishedSession {
@@ -411,7 +429,7 @@ pub struct InitiatorHandshake {
     ephemeral_secret: StaticSecret,
     static_secret: StaticSecret,
     responder_static_public: [u8; 32],
-    chaining_key: [u8; 32],
+    chaining_key: Zeroizing<[u8; 32]>,
     transcript: Vec<u8>,
 }
 
@@ -437,25 +455,25 @@ pub fn initiator_start_with_kem(
     let ephemeral_public = *PublicKey::from(&ephemeral_secret).as_bytes();
     let responder_pk = PublicKey::from(responder_static_public);
 
-    let mut ck = initial_chaining_key(prologue, hybrid_secret);
+    let mut ck = Zeroizing::new(initial_chaining_key(prologue, hybrid_secret));
     let mut transcript = prologue.to_vec();
     transcript.extend_from_slice(&ephemeral_public);
 
     // es
     let es = ephemeral_secret.diffie_hellman(&responder_pk);
-    ck = mix(&ck, es.as_bytes());
+    *ck = mix(&ck, es.as_bytes());
     let key = step_key(&ck, b"aether noise ik msg1 v1");
     let encrypted_static = encrypt(&key, &static_public, &transcript)
         .map_err(|e| CryptoError::Other(format!("handshake message 1 encryption failed: {e}")))?;
     // ss (mixed after encrypting s, per IK order)
     let ss = static_secret.diffie_hellman(&responder_pk);
-    ck = mix(&ck, ss.as_bytes());
+    *ck = mix(&ck, ss.as_bytes());
 
     let state = InitiatorHandshake {
         ephemeral_secret,
         static_secret,
         responder_static_public,
-        chaining_key: ck,
+        chaining_key: Zeroizing::new(ck),
         transcript,
     };
     Ok((
@@ -507,9 +525,9 @@ impl InitiatorHandshake {
         let responder_ephemeral = PublicKey::from(msg2.ephemeral_public);
         // ee, then se
         let ee = ephemeral_secret.diffie_hellman(&responder_ephemeral);
-        chaining_key = mix(&chaining_key, ee.as_bytes());
+        *chaining_key = mix(&chaining_key, ee.as_bytes());
         let se = static_secret.diffie_hellman(&responder_ephemeral);
-        chaining_key = mix(&chaining_key, se.as_bytes());
+        *chaining_key = mix(&chaining_key, se.as_bytes());
 
         let mut transcript = transcript;
         transcript.extend_from_slice(&msg2.ephemeral_public);
@@ -559,14 +577,14 @@ impl InitiatorHandshake {
     ) -> Result<EstablishedSession> {
         let (session_keys, peer_static_public, ephemeral_secret, responder_ephemeral) =
             self.finish_inner(msg2)?;
-        let root_key = derive_ratchet_root_key(&handshake_hash, kem_secret);
+        let root_key = Zeroizing::new(derive_ratchet_root_key(&handshake_hash, kem_secret));
         let ratchet = Ratchet::new_initiator(&root_key, ephemeral_secret, responder_ephemeral);
         Ok(EstablishedSession {
             ratchet,
             session_keys,
             peer_static_public,
             handshake_hash,
-            kem_secret: *kem_secret,
+            kem_secret: Zeroizing::new(*kem_secret),
         })
     }
 }
@@ -587,15 +605,18 @@ impl InitiatorHandshake {
     ) -> Result<EstablishedSession> {
         let (session_keys, peer_static_public, ephemeral_secret, responder_ephemeral) =
             self.finish_inner(msg2)?;
-        let root_key =
-            derive_ratchet_root_key_with_prekey(&handshake_hash, kem_secret, prekey_secret);
+        let root_key = Zeroizing::new(derive_ratchet_root_key_with_prekey(
+            &handshake_hash,
+            kem_secret,
+            prekey_secret,
+        ));
         let ratchet = Ratchet::new_initiator(&root_key, ephemeral_secret, responder_ephemeral);
         Ok(EstablishedSession {
             ratchet,
             session_keys,
             peer_static_public,
             handshake_hash,
-            kem_secret: *kem_secret,
+            kem_secret: Zeroizing::new(*kem_secret),
         })
     }
 }
@@ -604,7 +625,7 @@ impl InitiatorHandshake {
 /// message 1 and message 2.
 pub struct InitiatorSessionHandshake {
     inner: InitiatorHandshake,
-    kem_secret: [u8; 32],
+    kem_secret: Zeroizing<[u8; 32]>,
     msg1: SessionHandshakeMessage1,
     responder_kem_public: HybridKemPublicKey,
     prologue: Vec<u8>,
@@ -711,7 +732,7 @@ pub fn initiator_begin_session(
     };
     let state = InitiatorSessionHandshake {
         inner,
-        kem_secret,
+        kem_secret: Zeroizing::new(kem_secret),
         msg1: msg1.clone(),
         responder_kem_public: responder_kem_public.clone(),
         prologue: prologue.to_vec(),
@@ -732,13 +753,13 @@ fn responder_respond_inner(
     let static_public = *PublicKey::from(static_secret).as_bytes();
     let initiator_ephemeral = PublicKey::from(msg1.ephemeral_public);
 
-    let mut ck = initial_chaining_key(prologue, hybrid_secret);
+    let mut ck = Zeroizing::new(initial_chaining_key(prologue, hybrid_secret));
     let mut transcript = prologue.to_vec();
     transcript.extend_from_slice(&msg1.ephemeral_public);
 
     // es
     let es = static_secret.diffie_hellman(&initiator_ephemeral);
-    ck = mix(&ck, es.as_bytes());
+    *ck = mix(&ck, es.as_bytes());
     let key = step_key(&ck, b"aether noise ik msg1 v1");
     let initiator_static = decrypt(&key, &msg1.encrypted_static, &transcript)
         .map_err(|e| CryptoError::VerificationFailed(format!("handshake message 1 failed: {e}")))?;
@@ -752,15 +773,15 @@ fn responder_respond_inner(
     // ss
     let initiator_pk = PublicKey::from(initiator_public);
     let ss = static_secret.diffie_hellman(&initiator_pk);
-    ck = mix(&ck, ss.as_bytes());
+    *ck = mix(&ck, ss.as_bytes());
 
     // e, ee, se, then encrypt s
     let ephemeral_secret = StaticSecret::random();
     let ephemeral_public = *PublicKey::from(&ephemeral_secret).as_bytes();
     let ee = ephemeral_secret.diffie_hellman(&initiator_ephemeral);
-    ck = mix(&ck, ee.as_bytes());
+    *ck = mix(&ck, ee.as_bytes());
     let se = ephemeral_secret.diffie_hellman(&initiator_pk);
-    ck = mix(&ck, se.as_bytes());
+    *ck = mix(&ck, se.as_bytes());
 
     transcript.extend_from_slice(&ephemeral_public);
     let key2 = step_key(&ck, b"aether noise ik msg2 v1");
@@ -895,7 +916,8 @@ pub fn responder_accept_session_with_prekey(
         signature: signature2,
     };
     let hash = handshake_hash(prologue, &msg1.to_bytes(), &msg2.to_bytes(), &kem_secret);
-    let root_key = derive_ratchet_root_key_with_prekey(&hash, &kem_secret, prekey_secret);
+    let root_key =
+        Zeroizing::new(derive_ratchet_root_key_with_prekey(&hash, &kem_secret, prekey_secret));
     let ratchet = Ratchet::new_responder(&root_key, ephemeral_secret, msg1.noise.ephemeral_public);
     Ok((
         msg2,
@@ -904,7 +926,7 @@ pub fn responder_accept_session_with_prekey(
             session_keys,
             peer_static_public: initiator_static_public,
             handshake_hash: hash,
-            kem_secret,
+            kem_secret: Zeroizing::new(kem_secret),
         },
     ))
 }

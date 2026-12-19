@@ -35,6 +35,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, Zeroizing};
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::aead::{decrypt, derive_key, encrypt};
@@ -238,6 +239,31 @@ pub struct Ratchet {
     initiator: bool,
 }
 
+impl Drop for Ratchet {
+    /// Wipe every live key on drop (session end, trial-copy
+    /// discard, replacement by `*self = trial`): root, chain and
+    /// header keys plus every cached skipped-message key. The DH
+    /// secret is a `StaticSecret`, which zeroizes itself via the
+    /// x25519-dalek `zeroize` feature.
+    fn drop(&mut self) {
+        self.root_key.zeroize();
+        for key in [
+            &mut self.sending_chain_key,
+            &mut self.receiving_chain_key,
+            &mut self.sending_header_key,
+            &mut self.receiving_header_key,
+            &mut self.previous_receiving_header_key,
+        ] {
+            if let Some(key) = key {
+                key.zeroize();
+            }
+        }
+        for key in self.skipped_keys.values_mut() {
+            key.zeroize();
+        }
+    }
+}
+
 impl Ratchet {
     fn new_with_role(
         shared_secret: &[u8; 32],
@@ -249,7 +275,7 @@ impl Ratchet {
         let remote = PublicKey::from(remote_public);
         let dh_shared = dh_secret.diffie_hellman(&remote);
         let root_key = derive_key(
-            &[shared_secret.as_slice(), dh_shared.as_bytes()].concat(),
+            &Zeroizing::new([shared_secret.as_slice(), dh_shared.as_bytes()].concat()),
             b"",
             b"aether ratchet root v1",
         );
@@ -433,7 +459,7 @@ impl Ratchet {
         self.dh_public = *PublicKey::from(&self.dh_secret).as_bytes();
         let dh_shared = self.dh_secret.diffie_hellman(&remote_pk);
         self.root_key = derive_key(
-            &[self.root_key.as_slice(), dh_shared.as_bytes()].concat(),
+            &Zeroizing::new([self.root_key.as_slice(), dh_shared.as_bytes()].concat()),
             b"",
             b"aether ratchet root v1",
         );
@@ -451,7 +477,7 @@ impl Ratchet {
         let dh_shared = self.dh_secret.diffie_hellman(&remote_pk);
         let new_header_key = header_key(&self.root_key, self.receiving_direction());
         self.root_key = derive_key(
-            &[self.root_key.as_slice(), dh_shared.as_bytes()].concat(),
+            &Zeroizing::new([self.root_key.as_slice(), dh_shared.as_bytes()].concat()),
             b"",
             b"aether ratchet root v1",
         );
@@ -479,7 +505,9 @@ impl Ratchet {
             let Some(oldest) = self.skipped_order.pop_front() else {
                 break;
             };
-            self.skipped_keys.remove(&oldest);
+            if let Some(mut evicted) = self.skipped_keys.remove(&oldest) {
+                evicted.zeroize();
+            }
         }
         if self.skipped_order.len() > self.skipped_keys.len() * 2 + 1024 {
             let live = &self.skipped_keys;
@@ -622,7 +650,7 @@ impl Ratchet {
         message: &RatchetMessage,
         associated_data: &[u8],
     ) -> Result<RatchetHeader> {
-        let mut candidates: Vec<[u8; 32]> = Vec::new();
+        let mut candidates: Vec<Zeroizing<[u8; 32]>> = Vec::new();
         for key in [
             self.receiving_header_key,
             self.previous_receiving_header_key,
@@ -631,8 +659,8 @@ impl Ratchet {
         .into_iter()
         .flatten()
         {
-            if !candidates.contains(&key) {
-                candidates.push(key);
+            if !candidates.iter().any(|held| **held == key) {
+                candidates.push(Zeroizing::new(key));
             }
         }
         for key in candidates {
@@ -658,6 +686,7 @@ impl Ratchet {
             .sending_chain_key
             .ok_or_else(|| CryptoError::Other("no sending chain key".to_string()))?;
         let (message_key, next_chain) = step_chain_keys(&chain_key);
+        let message_key = Zeroizing::new(message_key);
         self.sending_chain_key = Some(next_chain);
         let header = RatchetHeader {
             dh_public: self.dh_public,
@@ -708,13 +737,18 @@ impl Ratchet {
                 .skipped_keys
                 .get(&(header.dh_public, header.message_number))
                 .copied()
+                .map(Zeroizing::new)
         {
             let mut aad = message.encrypted_header.clone();
             aad.extend_from_slice(associated_data);
             let padded = decrypt(&message_key, &message.ciphertext, &aad)?;
             let plaintext = crate::padding::unpad(&padded)?;
-            self.skipped_keys
-                .remove(&(header.dh_public, header.message_number));
+            if let Some(mut used) = self
+                .skipped_keys
+                .remove(&(header.dh_public, header.message_number))
+            {
+                used.zeroize();
+            }
             return Ok(plaintext);
         }
         // Audit C3: verify before mutating. Run the whole decrypt
@@ -746,7 +780,7 @@ impl Ratchet {
                 "ratchet header names our own DH public key (reflected message)".into(),
             ));
         }
-        let message_key = if Some(header.dh_public) == self.remote_public {
+        let message_key = Zeroizing::new(if Some(header.dh_public) == self.remote_public {
             self.current_chain_message_key(header.message_number)?
         } else if Some(header.dh_public) == self.previous_remote_public {
             // Late message from the previous chain: its key was cached
@@ -758,7 +792,7 @@ impl Ratchet {
             self.finalize_receiving_chain(header.previous_chain_length)?;
             self.step_receiving_chain(header.dh_public);
             self.current_chain_message_key(header.message_number)?
-        };
+        });
         let mut aad = message.encrypted_header.clone();
         aad.extend_from_slice(associated_data);
         let padded = decrypt(&message_key, &message.ciphertext, &aad)?;

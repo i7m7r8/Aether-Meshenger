@@ -76,6 +76,29 @@ pub fn ring_timeout_expired(started_millis: u64, now_millis: u64) -> bool {
     now_millis.saturating_sub(started_millis) >= RING_TIMEOUT_MILLIS
 }
 
+/// Deterministic glare tie-break for simultaneous 1:1
+/// offers (both sides dialled, or both restarted ICE, at
+/// once). The lexicographically smaller peer id's offer
+/// wins — the same rule group legs use
+/// (`GroupCallSession::should_initiate_offer`) — so both
+/// sides compute the same winner from the two ids alone,
+/// with no extra round trip and no clock comparison.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlareDecision {
+    /// No local offer is outstanding to this peer: the
+    /// incoming offer is a normal ring or renegotiation.
+    NotGlare,
+    /// Our offer wins: ignore the incoming offer and keep
+    /// waiting for the answer to ours. The peer yields and
+    /// answers ours, so exactly one offer/answer pair
+    /// completes instead of both sides ringing to timeout.
+    KeepOwnOffer,
+    /// The peer's offer wins: abandon ours and answer
+    /// theirs (fresh answer before connect, rollback +
+    /// answer on the live connection after).
+    YieldToPeerOffer,
+}
+
 /// A call session.
 #[derive(Clone, Debug)]
 pub struct CallSession {
@@ -95,6 +118,18 @@ pub struct CallSession {
     pub camera_off: bool,
     /// Whether we are sharing our screen.
     pub screen_sharing: bool,
+    /// The call was answered: the peer answered our offer,
+    /// or we accepted theirs. Distinguishes initial-dial
+    /// glare (yield = answer theirs as the call) from
+    /// renegotiation glare on a live call (yield =
+    /// rollback + answer, never tear the call down).
+    pub answered: bool,
+    /// A local offer (initial dial or ICE restart) has
+    /// been sent and no answer to it has been applied yet:
+    /// the peer connection is in have-local-offer, so an
+    /// incoming offer from the same peer is glare, not a
+    /// plain renegotiation.
+    pub local_offer_pending: bool,
     /// Unix millis when the current phase started: ringing
     /// at creation, then reset by [`Self::connect`] so the
     /// Connecting phase gets its own full timeout window (an
@@ -115,6 +150,12 @@ impl CallSession {
             muted: false,
             camera_off: false,
             screen_sharing: false,
+            answered: false,
+            // The dial is an offer in flight from creation:
+            // the session is stored only after the offer is
+            // sent, and glare must be recognised from that
+            // first stored instant.
+            local_offer_pending: true,
             started_millis: now_millis(),
         }
     }
@@ -131,7 +172,46 @@ impl CallSession {
             muted: false,
             camera_off: false,
             screen_sharing: false,
+            answered: true,
+            local_offer_pending: false,
             started_millis: now_millis(),
+        }
+    }
+
+    /// The peer answered our outstanding offer (or we
+    /// answered theirs): no local offer is outstanding
+    /// any more, and later offers are renegotiations.
+    pub fn mark_answered(&mut self) {
+        self.answered = true;
+        self.local_offer_pending = false;
+    }
+
+    /// A local renegotiation offer (ICE restart) was sent:
+    /// until its answer is applied, an incoming offer from
+    /// the same peer is glare.
+    pub fn note_local_offer(&mut self) {
+        self.local_offer_pending = true;
+    }
+
+    /// Glare tie-break for an incoming offer from this
+    /// call's peer while our own offer is outstanding.
+    /// The smaller peer id's offer wins (see
+    /// [`GlareDecision`]); equal ids (a call to ourselves,
+    /// refused earlier) are not glare.
+    #[must_use]
+    pub fn glare_decision(&self, local_peer_id: &str) -> GlareDecision {
+        if !self.local_offer_pending
+            || matches!(
+                self.state,
+                CallState::Idle | CallState::Ended | CallState::Failed
+            )
+        {
+            return GlareDecision::NotGlare;
+        }
+        match local_peer_id.cmp(self.peer_id.as_str()) {
+            std::cmp::Ordering::Less => GlareDecision::KeepOwnOffer,
+            std::cmp::Ordering::Greater => GlareDecision::YieldToPeerOffer,
+            std::cmp::Ordering::Equal => GlareDecision::NotGlare,
         }
     }
 
@@ -177,6 +257,7 @@ impl CallSession {
         if matches!(self.state, CallState::Ringing | CallState::Connecting) {
             self.state = CallState::Failed;
             self.screen_sharing = false;
+            self.local_offer_pending = false;
             true
         } else {
             false
@@ -204,6 +285,7 @@ impl CallSession {
             self.state = CallState::Ended;
         }
         self.screen_sharing = false;
+        self.local_offer_pending = false;
     }
 
     /// Toggle mute.
@@ -262,6 +344,40 @@ mod tests {
     fn audio_call_cannot_screen_share() {
         let mut call = CallSession::outgoing("peer".into(), MediaKind::Audio);
         assert!(call.toggle_screen_share().is_err());
+    }
+
+    #[test]
+    fn glare_tie_break_agrees_on_both_sides() {
+        // Alice and Bob dial each other at once. Both
+        // compute the same winner (smaller id, Alice):
+        // Alice keeps her offer, Bob yields and answers.
+        let alice_call = CallSession::outgoing("bob".into(), MediaKind::Audio);
+        let bob_call = CallSession::outgoing("alice".into(), MediaKind::Audio);
+        assert_eq!(
+            alice_call.glare_decision("alice"),
+            GlareDecision::KeepOwnOffer
+        );
+        assert_eq!(
+            bob_call.glare_decision("bob"),
+            GlareDecision::YieldToPeerOffer
+        );
+        // Once answered, a peer offer is renegotiation,
+        // not glare — until we send a restart offer of our
+        // own, when the same tie-break applies again.
+        let mut live = CallSession::outgoing("bob".into(), MediaKind::Audio);
+        live.connect().unwrap();
+        live.mark_answered();
+        live.mark_connected().unwrap();
+        assert_eq!(live.glare_decision("alice"), GlareDecision::NotGlare);
+        live.note_local_offer();
+        assert_eq!(live.glare_decision("alice"), GlareDecision::KeepOwnOffer);
+        // An accepted incoming call has no outstanding
+        // local offer; a terminal call neither.
+        let incoming = CallSession::incoming("bob".into(), MediaKind::Audio);
+        assert_eq!(incoming.glare_decision("alice"), GlareDecision::NotGlare);
+        let mut ended = CallSession::outgoing("bob".into(), MediaKind::Audio);
+        ended.end();
+        assert_eq!(ended.glare_decision("alice"), GlareDecision::NotGlare);
     }
 
     #[test]

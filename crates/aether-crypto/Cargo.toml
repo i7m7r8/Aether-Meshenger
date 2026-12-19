@@ -10,9 +10,10 @@ description = "Quantum-resistant cryptography for aether: hybrid ML-KEM-768 + X2
 thiserror = { workspace = true }
 serde = { workspace = true }
 rand = { workspace = true }
-# No direct zeroize/subtle: secret types zeroize via the
-# x25519-dalek/ml-kem/ml-dsa `zeroize` features (workspace pins),
-# and no constant-time compare in this crate names `subtle`.
+# Direct zeroize for our own secret state (ratchet/noise keys,
+# serialised identity buffers); upstream key types zeroize via the
+# dalek/ml-kem/ml-dsa `zeroize` features (workspace pins).
+zeroize = { workspace = true }
 blake3 = { workspace = true }
 sha2 = { workspace = true }
 hkdf = { workspace = true }
