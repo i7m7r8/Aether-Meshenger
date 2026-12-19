@@ -33,6 +33,11 @@ use aether_messaging::prekey_dht::{
 use aether_messaging::prekeys::{
     PrekeyBundle, PrekeyEncapsulation, PrekeyStore, RendezvousPurpose, encapsulate_to_bundle,
 };
+use aether_messaging::username::{Username, UsernamePrivacy};
+use aether_messaging::username_dht::{
+    UsernameClaim, UsernameLookup, lookup_username, lookup_username_candidates,
+    publish_username_claim,
+};
 use aether_p2p::{Node, RendezvousDht};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
@@ -83,6 +88,11 @@ pub struct RendezvousState {
     fetched: HashMap<String, FetchedBundle>,
     advertisements: HashMap<String, PrekeyAdvertisement>,
     bundle_requested_at: HashMap<String, u64>,
+    /// Username currently published in Everyone mode, if any.
+    /// A change (rename/delete/privacy) forces the next tick to
+    /// publish the new claim or a tombstone for the old one.
+    published_username: Option<String>,
+    last_username_publish_millis: u64,
     /// Last honest status line for diagnostics/UI.
     status: String,
 }
@@ -103,6 +113,8 @@ impl RendezvousState {
             fetched: HashMap::new(),
             advertisements: HashMap::new(),
             bundle_requested_at: HashMap::new(),
+            published_username: None,
+            last_username_publish_millis: 0,
             status: "rendezvous not started".to_string(),
         }
     }
@@ -330,11 +342,19 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, battery_announce: Duration
     let now = now_millis();
     // Prekey upkeep is local and cheap; run it on the announce
     // cadence so rotation/replenishment never lags a session.
+    let (username_setting, username_privacy) = username_setting(state);
+    let desired_published = (username_privacy.may_publish_dht()
+        && Username::parse(&username_setting).is_ok())
+    .then(|| username_setting.clone());
     let due = {
         let Ok(mut guard) = state.rendezvous.lock() else {
             return;
         };
-        announce_due(guard.last_announce_millis, now, battery_announce)
+        // A username/privacy change must not wait for the
+        // announce cadence: the old claim keeps resolving to us
+        // until its tombstone lands.
+        let username_changed = guard.published_username != desired_published;
+        (username_changed || announce_due(guard.last_announce_millis, now, battery_announce))
             .then(|| {
                 guard.last_announce_millis = now;
             })
@@ -410,12 +430,156 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, battery_announce: Duration
             Err(e) => notes.push(format!("advertisement publish failed: {e}")),
         }
     }
+    notes.push(
+        username_lifecycle(state, &dht, port, now, &username_setting, username_privacy).await,
+    );
     let status = notes.join("; ");
     info!("rendezvous tick: {status}");
     if let Ok(mut guard) = state.rendezvous.lock() {
         guard.status = status;
     }
     refresh_peer_advertisements(state, &dht, now).await;
+}
+
+/// Current `(username, privacy)` from settings. Unknown stored
+/// privacy parses as contacts-only, never silently public.
+fn username_setting(state: &AppState) -> (String, UsernamePrivacy) {
+    state
+        .extra_settings
+        .lock()
+        .map(|extra| {
+            (
+                extra.username.clone(),
+                UsernamePrivacy::from_stored(&extra.username_privacy),
+            )
+        })
+        .unwrap_or_default()
+}
+
+/// Everyone-mode username lifecycle, run on the announce
+/// cadence (and immediately on change): publish/refresh the
+/// signed claim + announce while privacy is Everyone; publish a
+/// tombstone for the previously published name when it changes,
+/// is deleted, or privacy leaves Everyone. Returns an honest
+/// status note; `stored_at == 0` is never reported as published
+/// and leaves state unchanged so the next tick retries.
+async fn username_lifecycle(
+    state: &AppState,
+    dht: &RendezvousDht,
+    port: u16,
+    now: u64,
+    username_setting: &str,
+    privacy: UsernamePrivacy,
+) -> String {
+    let desired = (privacy.may_publish_dht() && Username::parse(username_setting).is_ok())
+        .then(|| username_setting.to_string());
+    let previous = state
+        .rendezvous
+        .lock()
+        .ok()
+        .and_then(|guard| guard.published_username.clone());
+    let secret = endpoint_secret(&state.store_key);
+    // Withdraw the old name first when it no longer matches.
+    if let Some(old) = &previous {
+        if desired.as_deref() != Some(old.as_str()) {
+            if let Ok(old_username) = Username::parse(old) {
+                let tombstone =
+                    UsernameClaim::tombstone(old_username, state.fingerprint.clone(), &secret, now);
+                match publish_username_claim(dht, &tombstone, &secret, port).await {
+                    Ok(receipt) if receipt.stored_at > 0 => {
+                        if let Ok(mut guard) = state.rendezvous.lock() {
+                            guard.published_username = None;
+                        }
+                    }
+                    Ok(_) => {
+                        return format!("username {old} withdrawal stored nowhere; will retry");
+                    }
+                    Err(e) => return format!("username {old} withdrawal failed: {e}"),
+                }
+            }
+        }
+    }
+    let Some(desired_name) = desired else {
+        return "username not published (privacy is not Everyone)".to_string();
+    };
+    let Ok(username) = Username::parse(&desired_name) else {
+        return "username not published (invalid username)".to_string();
+    };
+    let claim = UsernameClaim::new(username, state.fingerprint.clone(), &secret, now);
+    match publish_username_claim(dht, &claim, &secret, port).await {
+        Ok(receipt) if receipt.stored_at > 0 => {
+            if let Ok(mut guard) = state.rendezvous.lock() {
+                guard.published_username = Some(desired_name.clone());
+                guard.last_username_publish_millis = now;
+            }
+            format!(
+                "username {desired_name} published (stored_at {})",
+                receipt.stored_at
+            )
+        }
+        Ok(_) => format!("username {desired_name} publish stored nowhere; will retry"),
+        Err(e) => format!("username {desired_name} publish failed: {e}"),
+    }
+}
+
+/// A resolved bare username: verified-self-consistent claim plus
+/// currently-announcing dial candidates (may be empty when the
+/// owner is offline; the endpoint id still dials via DHT
+/// address lookup). Intent is NOT verified — squatting is
+/// possible, the contact stays unverified, safety-number check
+/// is owed.
+pub struct ResolvedUsername {
+    pub claim: UsernameClaim,
+    pub candidates: Vec<std::net::SocketAddrV4>,
+}
+
+/// Resolve a bare username in Everyone mode. Errors are honest
+/// user-facing reasons (DHT off / not found / invalid / timeout),
+/// never a fake "offline".
+///
+/// # Errors
+/// When DHT discovery is off, the username does not resolve, the
+/// slot holds an invalid claim, or the lookup times out.
+pub async fn resolve_username(
+    state: &AppState,
+    username: &Username,
+) -> anyhow::Result<ResolvedUsername> {
+    if !state.dht_enabled() {
+        anyhow::bail!(
+            "DHT discovery is off, so a username alone cannot be looked up — ask them for their username link or QR code, or turn DHT discovery on in Settings."
+        );
+    }
+    let dht = {
+        let Ok(mut guard) = state.rendezvous.lock() else {
+            anyhow::bail!("username lookup unavailable");
+        };
+        if guard.dht.is_none() {
+            guard.dht = RendezvousDht::new().ok();
+        }
+        guard.dht.clone()
+    };
+    let Some(dht) = dht else {
+        anyhow::bail!("username lookup unavailable — the DHT could not start");
+    };
+    let now = now_millis();
+    match lookup_username(&dht, username, now, LOOKUP_TIMEOUT).await {
+        UsernameLookup::Found(claim) => {
+            let candidates = lookup_username_candidates(&dht, username, LOOKUP_TIMEOUT).await;
+            Ok(ResolvedUsername {
+                claim: *claim,
+                candidates: candidates.peers,
+            })
+        }
+        UsernameLookup::NotFound => anyhow::bail!(
+            "Username {username} was not found — they may not publish it to everyone, may have changed it, or their claim expired. Ask for their username link or QR code."
+        ),
+        UsernameLookup::Invalid => anyhow::bail!(
+            "Username {username} resolved to an invalid claim and was rejected — ask them for their username link or QR code instead."
+        ),
+        UsernameLookup::TimedOut => anyhow::bail!(
+            "Username {username} lookup timed out — check your connection and try again, or ask for their username link or QR code."
+        ),
+    }
 }
 
 /// For known peers with an expected fingerprint and no fetched

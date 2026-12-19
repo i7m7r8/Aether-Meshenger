@@ -1359,6 +1359,11 @@ fn localise_ui_text(message: &str) -> String {
             Some("ব্যবহারকারীর নামে .42-এর মতো নম্বর লাগবে (কমপক্ষে দুই অঙ্ক)।")
         }
         "That is not a valid username or username link." => Some("এটা বৈধ ব্যবহারকারীর নাম বা লিংক নয়।"),
+        "DHT discovery is off, so a username alone cannot be looked up — ask them for their username link or QR code, or turn DHT discovery on in Settings." => {
+            Some(
+                "DHT আবিষ্কার বন্ধ, তাই শুধু ব্যবহারকারীর নাম দিয়ে খোঁজা যাবে না — তাদের লিংক বা QR চান, অথবা Settings-এ DHT আবিষ্কার চালু করুন।",
+            )
+        }
         "Push endpoint copied to clipboard." => Some("Push endpoint ক্লিপবোর্ডে কপি হয়েছে।"),
         "Copy didn't work — share the QR code below instead." => {
             Some("কপি কাজ করেনি — বদলে নিচের QR কোড শেয়ার করুন।")
@@ -3781,53 +3786,87 @@ struct IdentityExchangeFrame {
     identity_hex: String,
 }
 
-/// App-layer group-key distribution frame: the shared group key,
-/// ratchet-encrypted for one member by the messaging layer.
+/// Sealed group metadata: everything a member needs to list a
+/// group, carried only inside group-key encryption
+/// (`seal_group_metadata`). Never plaintext on the wire.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct GroupKeyFrame {
-    /// Always `"aether-group-key-v1"`.
-    kind: String,
+struct GroupKeyMetadata {
     /// Group (conversation) id.
     group_id: String,
-    /// Key epoch the key belongs to.
-    epoch: u32,
-    /// Hex of the ratchet-encrypted group key bytes.
-    key_hex: String,
-    /// Sender's endpoint id hex.
+    /// Sender's endpoint id hex (must match transport peer).
     sender: String,
-    /// Group title, so the receiver can list the group.
+    /// Group title.
     title: String,
-    /// Group members (peer ids), so the receiver can list them.
+    /// Group members (peer ids).
     members: Vec<String>,
-    /// Whether this is a broadcast channel (only admins post).
-    /// `#[serde(default)]` so key frames from before channels
-    /// existed still parse (as a plain group).
+    /// Whether this is a broadcast channel.
     #[serde(default)]
     is_channel: bool,
-    /// Owner peer id, if the sender tracks one. `#[serde(default)]`
-    /// so old frames still parse (as ownerless).
+    /// Owner peer id, if tracked.
     #[serde(default)]
     owner_id: Option<String>,
-    /// Admin peer ids. `#[serde(default)]` so old frames still
-    /// parse (as no admins).
+    /// Admin peer ids.
     #[serde(default)]
     admins: Vec<String>,
 }
 
-/// App-layer group-message frame: a text message encrypted under
-/// the group's shared key.
+/// App-layer group-key distribution frame (sealed sender, v2):
+/// no group id, sender, title or member list in plaintext — the
+/// key is ratchet-encrypted and the metadata is group-key-sealed.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct GroupKeyFrame {
+    /// Always `"aether-group-key-v2"`.
+    kind: String,
+    /// Key epoch the key belongs to.
+    epoch: u32,
+    /// Hex of the ratchet-encrypted group key bytes.
+    key_hex: String,
+    /// Hex of the group-key-sealed [`GroupKeyMetadata`] JSON.
+    metadata_hex: String,
+}
+
+/// Sealed group-message inner plaintext: sender + text, inside
+/// group-key encryption. The outer frame names neither.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct GroupMessageInner {
+    /// Sender's endpoint id hex (must match transport peer).
+    sender: String,
+    /// Message text.
+    text: String,
+}
+
+/// App-layer group-message frame (sealed sender, v2): only the
+/// epoch and ciphertext travel in plaintext. No group id, no
+/// sender — the receiver identifies the group by AEAD trial and
+/// the sender from inside the ciphertext.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct GroupMessageFrame {
-    /// Always `"aether-group-message-v1"`.
+    /// Always `"aether-group-message-v2"`.
     kind: String,
-    /// Group (conversation) id.
-    group_id: String,
     /// Key epoch the ciphertext was encrypted under.
     epoch: u32,
-    /// Hex of the group-encrypted message bytes.
+    /// Hex of the group-encrypted [`GroupMessageInner`] JSON.
     ciphertext_hex: String,
-    /// Sender's endpoint id hex.
-    sender: String,
+}
+
+/// Build a sealed group-message frame for `text`.
+fn sealed_group_message_frame(
+    state: &AppState,
+    conversation_id: Uuid,
+    text: &str,
+) -> anyhow::Result<GroupMessageFrame> {
+    let inner = GroupMessageInner {
+        sender: state.local_peer_id.clone(),
+        text: text.to_string(),
+    };
+    let (epoch, ciphertext) = state
+        .session
+        .encrypt_group_message(conversation_id, &serde_json::to_vec(&inner)?)?;
+    Ok(GroupMessageFrame {
+        kind: "aether-group-message-v2".to_string(),
+        epoch,
+        ciphertext_hex: hex_encode(&ciphertext),
+    })
 }
 
 /// Serialised bytes of a public identity, in the same format as
@@ -4472,16 +4511,7 @@ pub fn send_group_text_message(
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
         }
     }
-    let (epoch, ciphertext) = state
-        .session
-        .encrypt_group_message(conversation_id, text.as_bytes())?;
-    let frame = GroupMessageFrame {
-        kind: "aether-group-message-v1".to_string(),
-        group_id: conversation_id.to_string(),
-        epoch,
-        ciphertext_hex: hex_encode(&ciphertext),
-        sender: state.local_peer_id.clone(),
-    };
+    let frame = sealed_group_message_frame(state, conversation_id, text)?;
     let bytes = serde_json::to_vec(&frame)?;
     let message_id = Uuid::now_v7();
     let mut sent_any = false;
@@ -4586,11 +4616,9 @@ fn distribute_group_key_to_member(
         .get_group_record(&group_id.to_string())
         .ok()
         .flatten();
-    let frame = GroupKeyFrame {
-        kind: "aether-group-key-v1".to_string(),
+    // Sealed sender: all metadata under the group key.
+    let metadata = GroupKeyMetadata {
         group_id: group_id.to_string(),
-        epoch,
-        key_hex: hex_encode(&key_bytes),
         sender: state.local_peer_id.clone(),
         title: record.title.clone(),
         members: record.members.clone(),
@@ -4601,6 +4629,15 @@ fn distribute_group_key_to_member(
         admins: group_record
             .as_ref()
             .map_or_else(Vec::new, |group| group.admins.clone()),
+    };
+    let (_, metadata_ciphertext) = state
+        .session
+        .seal_group_metadata(group_id, &serde_json::to_vec(&metadata)?)?;
+    let frame = GroupKeyFrame {
+        kind: "aether-group-key-v2".to_string(),
+        epoch,
+        key_hex: hex_encode(&key_bytes),
+        metadata_hex: hex_encode(&metadata_ciphertext),
     };
     let bytes = serde_json::to_vec(&frame)?;
     if !state.send_envelope(&addr, &bytes) {
@@ -4841,24 +4878,42 @@ fn handle_group_key_frame(
     peer: &iroh::EndpointId,
     frame: &GroupKeyFrame,
 ) -> bool {
-    if frame.sender != peer.to_string() {
-        warn!("group key frame sender does not match its peer");
+    // Sealed sender: open key + metadata, then validate the
+    // sealed sender against the transport peer before installing.
+    let (Ok(key_bytes), Ok(metadata_ciphertext)) =
+        (hex_decode(&frame.key_hex), hex_decode(&frame.metadata_hex))
+    else {
+        return false;
+    };
+    let (key, metadata_bytes) = match state.session.open_group_key_frame(
+        &peer.to_string(),
+        &key_bytes,
+        &metadata_ciphertext,
+    ) {
+        Ok(opened) => opened,
+        Err(e) => {
+            warn!("group key rejected: {e}");
+            return false;
+        }
+    };
+    let Ok(metadata) = serde_json::from_slice::<GroupKeyMetadata>(&metadata_bytes) else {
+        return false;
+    };
+    if metadata.sender != peer.to_string() {
+        warn!("group key frame sealed sender does not match its peer");
         return false;
     }
-    let Ok(group_id) = Uuid::parse_str(&frame.group_id) else {
+    let Ok(group_id) = Uuid::parse_str(&metadata.group_id) else {
         return false;
     };
-    let Ok(key_bytes) = hex_decode(&frame.key_hex) else {
-        return false;
-    };
-    if let Err(e) =
-        state
-            .session
-            .receive_group_key(group_id, frame.epoch, &frame.sender, &key_bytes)
+    if let Err(e) = state
+        .session
+        .install_group_key(group_id, frame.epoch, &metadata.sender, key)
     {
         warn!("group key rejected: {e}");
         return false;
     }
+    let frame = &metadata;
     let mut members = frame.members.clone();
     if !members.contains(&state.local_peer_id) {
         members.push(state.local_peer_id.clone());
@@ -4921,38 +4976,38 @@ fn handle_group_message_frame(
     peer: &iroh::EndpointId,
     frame: &GroupMessageFrame,
 ) -> bool {
-    if frame.sender != peer.to_string() {
-        warn!("group message sender does not match its peer");
-        return false;
-    }
-    let Ok(group_id) = Uuid::parse_str(&frame.group_id) else {
-        return false;
-    };
+    // Sealed sender: group identified by AEAD trial, sender
+    // read from inside the ciphertext and checked against the
+    // transport peer (a member cannot spoof another member).
     let Ok(ciphertext) = hex_decode(&frame.ciphertext_hex) else {
         return false;
     };
-    let Ok(plaintext) = state
+    let Ok((group_id, plaintext)) = state
         .session
-        .decrypt_group_message(group_id, frame.epoch, &ciphertext)
+        .decrypt_group_message_any(frame.epoch, &ciphertext)
     else {
         warn!("group message failed to decrypt (no key, or wrong epoch)");
         return false;
     };
-    let Ok(text) = String::from_utf8(plaintext) else {
+    let Ok(inner) = serde_json::from_slice::<GroupMessageInner>(&plaintext) else {
         return false;
     };
+    if inner.sender != peer.to_string() {
+        warn!("group message sealed sender does not match its peer");
+        return false;
+    }
+    let sender = inner.sender;
+    let text = inner.text;
     // Receiver-side channel enforcement: a subscriber's post to
     // a channel is dropped here, even if the sender's own check
     // was bypassed (e.g. an older build). Groups are open to all
     // members; a conversation with no record yet is treated as a
     // plain group.
     if let Ok(Some(record)) = state.store.get_group_record(&group_id.to_string()) {
-        if record.is_channel
-            && !aether_messaging::channels::channel_can_post(&record, &frame.sender)
-        {
+        if record.is_channel && !aether_messaging::channels::channel_can_post(&record, &sender) {
             warn!(
                 "dropped channel post from non-admin {} in {}",
-                frame.sender, group_id
+                sender, group_id
             );
             return false;
         }
@@ -4963,7 +5018,7 @@ fn handle_group_message_frame(
             id: group_id.to_string(),
             kind: "group".to_string(),
             title: format!("Group {short}"),
-            members: vec![state.local_peer_id.clone(), frame.sender.clone()],
+            members: vec![state.local_peer_id.clone(), sender.clone()],
             last_message_millis: 0,
             unread_count: 0,
             muted: false,
@@ -4982,7 +5037,7 @@ fn handle_group_message_frame(
         .put_message(&MessageRecord {
             id: Uuid::now_v7().to_string(),
             conversation_id: group_id.to_string(),
-            sender_id: frame.sender.clone(),
+            sender_id: sender.clone(),
             kind: "text".to_string(),
             body: text,
             reply_to: None,
@@ -5015,7 +5070,7 @@ fn handle_group_message_frame(
     // message content).
     let title = conversation_record(state, group_id)
         .map_or_else(|| format!("Group {group_id}"), |record| record.title);
-    crate::push::notify_for_incoming_message(state, group_id, &frame.sender, Some(&title));
+    crate::push::notify_for_incoming_message(state, group_id, &sender, Some(&title));
     true
 }
 
@@ -8720,14 +8775,27 @@ pub fn send_media_bytes_to(
     Ok(())
 }
 
+/// Magic prefix of a sealed-sender media frame: header/chunk JSON
+/// ratchet-encrypted for the recipient, so file name, conversation
+/// id, content hash and the media bytes themselves never travel in
+/// plaintext (a relay/carrier/observer sees only ciphertext).
+pub(crate) const SEALED_MEDIA_MAGIC: &[u8; 6] = b"AESS01";
+
+/// Ratchet-seal one app frame (media / call signalling / group
+/// call) for `peer_id`: magic + ratchet ciphertext. `None` when
+/// no session exists — callers must fail, never send plaintext.
+pub(crate) fn seal_frame(state: &AppState, peer_id: &str, plain: &[u8]) -> Option<Vec<u8>> {
+    let sealed = state.session.encrypt_bytes_for_peer(peer_id, plain).ok()?;
+    let mut out = SEALED_MEDIA_MAGIC.to_vec();
+    out.extend_from_slice(&sealed);
+    Some(out)
+}
+
 /// Send file bytes in 64 KiB chunks over P2P, using the messaging
-/// layer's `FileTransfer` chunking. A JSON header frame goes first,
-/// then one `Chunk` JSON frame per chunk. Returns `true` only when
-/// every frame was accepted by the transport.
-///
-/// Media frames travel in clear over the QUIC transport (QUIC TLS):
-/// unlike text, they are not ratchet-encrypted, because the
-/// messaging layer has no media envelope type yet.
+/// layer's `FileTransfer` chunking. A sealed header frame goes
+/// first, then one sealed chunk frame per chunk. Returns `true`
+/// only when every frame was accepted by the transport. Without a
+/// ratchet session nothing is sent (never plaintext fallback).
 fn send_chunks(
     state: &AppState,
     conversation_id: Uuid,
@@ -8747,7 +8815,8 @@ fn send_chunks(
     let Some(addr) = state.peer_addr(&peer) else {
         return false;
     };
-    let Some(frames) = chunk_frames(conversation_id, bytes, file_name, kind, hash) else {
+    let Some(frames) = chunk_frames(state, &peer, conversation_id, bytes, file_name, kind, hash)
+    else {
         return false;
     };
     frames.iter().all(|frame| state.send_envelope(&addr, frame))
@@ -8760,13 +8829,22 @@ fn send_chunks(
 async fn send_chunks_async(
     state: &AppState,
     addr: &iroh::EndpointAddr,
+    peer_id: &str,
     conversation_id: Uuid,
     bytes: &[u8],
     file_name: &str,
     kind: &str,
     hash: &str,
 ) -> bool {
-    let Some(frames) = chunk_frames(conversation_id, bytes, file_name, kind, hash) else {
+    let Some(frames) = chunk_frames(
+        state,
+        peer_id,
+        conversation_id,
+        bytes,
+        file_name,
+        kind,
+        hash,
+    ) else {
         return false;
     };
     for frame in &frames {
@@ -8778,8 +8856,11 @@ async fn send_chunks_async(
 }
 
 /// Header + chunk frames for one media transfer, in send
-/// order. `None` when a frame cannot be serialised.
+/// order, each ratchet-sealed for `peer_id`. `None` when a frame
+/// cannot be serialised or no session exists for the peer.
 fn chunk_frames(
+    state: &AppState,
+    peer_id: &str,
     conversation_id: Uuid,
     bytes: &[u8],
     file_name: &str,
@@ -8800,10 +8881,14 @@ fn chunk_frames(
         total_chunks: u32::try_from(chunks.len()).unwrap_or(u32::MAX),
         blake3_hex: hash.to_string(),
     };
-    let mut frames = Vec::with_capacity(chunks.len() + 1);
-    frames.push(serde_json::to_vec(&header).ok()?);
+    let mut plain = Vec::with_capacity(chunks.len() + 1);
+    plain.push(serde_json::to_vec(&header).ok()?);
     for chunk in chunks {
-        frames.push(serde_json::to_vec(&chunk).ok()?);
+        plain.push(serde_json::to_vec(&chunk).ok()?);
+    }
+    let mut frames = Vec::with_capacity(plain.len());
+    for frame in plain {
+        frames.push(seal_frame(state, peer_id, &frame)?);
     }
     Some(frames)
 }
@@ -9997,6 +10082,7 @@ async fn flush_queued_messages(state: &Arc<AppState>, node: &Node) -> usize {
                         send_chunks_async(
                             state,
                             &addr,
+                            &peer_id,
                             message.conversation_id,
                             &bytes,
                             m.file_name.as_deref().unwrap_or("file"),
@@ -10636,16 +10722,8 @@ async fn handle_incoming_frame(
     // mail / deposit queued mail via this peer (throttled,
     // consent-gated inside).
     relay_forward_app::on_encounter(state, &frame.peer.to_string());
-    // Group-call frames carry a `kind` tag, disjoint from
-    // 1:1 signalling; mesh VPN datagrams likewise.
-    if let Some(group_frame) = group_call_app::GroupCallFrame::from_bytes(&frame.payload) {
-        return group_call_app::handle_group_call_frame(
-            state,
-            &frame.peer.to_string(),
-            group_frame,
-        )
-        .await;
-    }
+    // Group-call frames arrive sealed (below); plaintext
+    // roster/host/group metadata is rejected there.
     if let Some(datagram) = mesh_vpn_app::decode_vpn_frame(&frame.payload) {
         if let Ok(guard) = state.mesh_vpn.lock() {
             if let Some(vpn) = guard.as_ref() {
@@ -10654,27 +10732,56 @@ async fn handle_incoming_frame(
         }
         return false;
     }
-    // Call-signalling frames are JSON `CallSignaling` objects.
-    if let Ok(signal) = serde_json::from_slice::<CallSignaling>(&frame.payload) {
-        return handle_call_signaling(state, &frame.peer, signal).await;
-    }
-    // Media chunk frames are JSON `Chunk` objects.
-    if let Ok(chunk) = serde_json::from_slice::<Chunk>(&frame.payload) {
-        return handle_chunk_frame(state, &frame.peer, chunk);
-    }
-    // Media header frames are JSON `FileHeader` objects.
-    if let Ok(header) = serde_json::from_slice::<FileHeader>(&frame.payload) {
-        if header.kind == "file-header" {
-            let transfer_id = header.transfer_id;
-            ensure_download_placeholder(state, &frame.peer, &header);
-            if let Ok(mut guard) = state.reassemblers.lock() {
-                let entry = guard
-                    .entry(transfer_id)
-                    .or_insert_with(|| (Reassembler::new(transfer_id, header.total_chunks), None));
-                entry.1 = Some(header);
-            }
-            return try_finalize_transfer(state, &frame.peer, transfer_id);
+    // Call signalling arrives sealed (below); plaintext SDP/ICE
+    // is rejected there.
+    // Sealed media frames: ratchet-decrypt, then header/chunk
+    // JSON inside. Plaintext media frames are rejected (they
+    // leaked file name, conversation id, hash and content).
+    if let Some(sealed) = frame.payload.strip_prefix(SEALED_MEDIA_MAGIC.as_slice()) {
+        let Ok(plain) = state
+            .session
+            .decrypt_bytes_for_peer(&frame.peer.to_string(), sealed)
+        else {
+            warn!("sealed media frame failed to decrypt");
+            return false;
+        };
+        if let Some(group_frame) = group_call_app::GroupCallFrame::from_bytes(&plain) {
+            return group_call_app::handle_group_call_frame(
+                state,
+                &frame.peer.to_string(),
+                group_frame,
+            )
+            .await;
         }
+        if let Ok(signal) = serde_json::from_slice::<CallSignaling>(&plain) {
+            return handle_call_signaling(state, &frame.peer, signal).await;
+        }
+        if let Ok(chunk) = serde_json::from_slice::<Chunk>(&plain) {
+            return handle_chunk_frame(state, &frame.peer, chunk);
+        }
+        if let Ok(header) = serde_json::from_slice::<FileHeader>(&plain) {
+            if header.kind == "file-header" {
+                let transfer_id = header.transfer_id;
+                ensure_download_placeholder(state, &frame.peer, &header);
+                if let Ok(mut guard) = state.reassemblers.lock() {
+                    let entry = guard.entry(transfer_id).or_insert_with(|| {
+                        (Reassembler::new(transfer_id, header.total_chunks), None)
+                    });
+                    entry.1 = Some(header);
+                }
+                return try_finalize_transfer(state, &frame.peer, transfer_id);
+            }
+        }
+        return false;
+    }
+    if serde_json::from_slice::<Chunk>(&frame.payload).is_ok()
+        || serde_json::from_slice::<FileHeader>(&frame.payload)
+            .is_ok_and(|header| header.kind == "file-header")
+        || serde_json::from_slice::<CallSignaling>(&frame.payload).is_ok()
+        || group_call_app::GroupCallFrame::from_bytes(&frame.payload).is_some()
+    {
+        warn!("plaintext media/signalling frame rejected (sealed sender required)");
+        return false;
     }
     // Handshake frames carry the KEM + Noise handshake: they need
     // the peer's public keys, so they go to the handshake handler
@@ -10694,7 +10801,7 @@ async fn handle_incoming_frame(
                         return handle_identity_exchange(state, node, &frame.peer, &exchange).await;
                     }
                 }
-                "aether-group-key-v1" => {
+                "aether-group-key-v2" => {
                     if let Ok(key_frame) = serde_json::from_value::<GroupKeyFrame>(value) {
                         return handle_group_key_frame(state, &frame.peer, &key_frame);
                     }
@@ -10702,7 +10809,7 @@ async fn handle_incoming_frame(
                 rendezvous_app::BUNDLE_REQUEST_KIND | rendezvous_app::BUNDLE_RESPONSE_KIND => {
                     return rendezvous_app::handle_frame(state, &frame.peer, kind, value).await;
                 }
-                "aether-group-message-v1" => {
+                "aether-group-message-v2" => {
                     if let Ok(message_frame) = serde_json::from_value::<GroupMessageFrame>(value) {
                         return handle_group_message_frame(state, &frame.peer, &message_frame);
                     }
@@ -13376,17 +13483,8 @@ async fn flush_pending_group_deliveries(state: &Arc<AppState>, node: &Node) -> b
         // Re-encrypt under the current group key (fresh epoch),
         // so a rotation since the send cannot deliver a message
         // the member cannot decrypt.
-        let frame = match state
-            .session
-            .encrypt_group_message(group_id, record.text.as_bytes())
-        {
-            Ok((epoch, ciphertext)) => GroupMessageFrame {
-                kind: "aether-group-message-v1".to_string(),
-                group_id: record.group_id.clone(),
-                epoch,
-                ciphertext_hex: hex_encode(&ciphertext),
-                sender: state.local_peer_id.clone(),
-            },
+        let frame = match sealed_group_message_frame(state, group_id, &record.text) {
+            Ok(frame) => frame,
             Err(e) => {
                 warn!(
                     "dropping group delivery for {}: cannot encrypt: {e}",
@@ -15384,11 +15482,12 @@ fn wire_telegram_gifs(app: &AppWindow, state: &Arc<AppState>) {
 fn add_contact(state: &AppState, invite: &str, name: &str) -> anyhow::Result<()> {
     // Signal-style username link: unwrap to the invite inside
     // (the trust anchor) and default the display name to the
-    // username. A bare username carries no invite and no
-    // fingerprint, so it cannot add anyone by itself — only an
-    // Everyone-mode DHT claim could resolve it, and trusting
-    // that without the link/QR fingerprint would let a
-    // squatter impersonate the name. Say so honestly.
+    // username. A bare username resolves only through an
+    // Everyone-mode DHT claim: self-consistent (endpoint-signed,
+    // fingerprint-carrying) but squattable, since no server
+    // enforces uniqueness. The contact therefore stays
+    // unverified and the safety number must be checked — the
+    // same posture as a first invite, never silently trusted.
     let mut link_username = String::new();
     let invite_owned;
     let invite = if aether_messaging::is_username_link(invite) {
@@ -15397,10 +15496,27 @@ fn add_contact(state: &AppState, invite: &str, name: &str) -> anyhow::Result<()>
         link_username = link.username.to_string();
         invite_owned = link.invite_text;
         &invite_owned
-    } else if aether_messaging::Username::parse(invite).is_ok() {
-        anyhow::bail!(
-            "A username alone cannot add a contact — ask them for their username link or QR code, which carries their verified invite."
+    } else if let Ok(username) = aether_messaging::Username::parse(invite) {
+        let resolved = state
+            .runtime
+            .block_on(rendezvous_app::resolve_username(state, &username))?;
+        link_username = username.to_string();
+        let endpoint_id = iroh::EndpointId::from_bytes(&resolved.claim.endpoint_id)
+            .map_err(|e| anyhow::anyhow!("username claim has a bad endpoint id: {e}"))?;
+        let mut addr = iroh::EndpointAddr::new(endpoint_id);
+        // LAN candidates first, as in endpoint ranking; with no
+        // candidate the endpoint id alone still dials through
+        // DHT address lookup.
+        let mut candidates = resolved.candidates;
+        candidates.sort_by_key(|addr| !aether_messaging::prekey_dht::is_lan_candidate(*addr.ip()));
+        if let Some(candidate) = candidates.first() {
+            addr = addr.with_ip_addr(std::net::SocketAddr::V4(*candidate));
+        }
+        warn!(
+            "contact added from bare username {username}: claim is self-consistent but squattable; contact stays unverified, safety number check owed"
         );
+        invite_owned = invite_text_for(&addr, Some(&resolved.claim.fingerprint));
+        &invite_owned
     } else {
         invite
     };
@@ -17199,12 +17315,16 @@ fn send_signaling_outcome(
     addr: &iroh::EndpointAddr,
     signal: &CallSignaling,
 ) -> SendOutcome {
-    match serde_json::to_vec(signal) {
-        Ok(bytes) => state
+    // Sealed sender: SDP/ICE (IP addresses) never plaintext.
+    match serde_json::to_vec(signal)
+        .ok()
+        .and_then(|plain| seal_frame(state, &addr.id.to_string(), &plain))
+    {
+        Some(bytes) => state
             .runtime
             .block_on(state.send_envelope_async_outcome(addr, &bytes)),
-        Err(e) => {
-            warn!("could not serialise signalling message: {e}");
+        None => {
+            warn!("could not seal signalling message (no session?)");
             SendOutcome::Failed
         }
     }
@@ -17224,10 +17344,13 @@ async fn send_signaling_async_outcome(
     addr: &iroh::EndpointAddr,
     signal: &CallSignaling,
 ) -> SendOutcome {
-    match serde_json::to_vec(signal) {
-        Ok(bytes) => state.send_envelope_async_outcome(addr, &bytes).await,
-        Err(e) => {
-            warn!("could not serialise signalling message: {e}");
+    match serde_json::to_vec(signal)
+        .ok()
+        .and_then(|plain| seal_frame(state, &addr.id.to_string(), &plain))
+    {
+        Some(bytes) => state.send_envelope_async_outcome(addr, &bytes).await,
+        None => {
+            warn!("could not seal signalling message (no session?)");
             SendOutcome::Failed
         }
     }
@@ -20715,11 +20838,8 @@ mod tests {
             .session
             .distribute_group_key(group.id, &id_b)
             .unwrap();
-        let key_frame = GroupKeyFrame {
-            kind: "aether-group-key-v1".to_string(),
+        let metadata = GroupKeyMetadata {
             group_id: group.id.to_string(),
-            epoch,
-            key_hex: hex_encode(&key_bytes),
             sender: id_a.clone(),
             title: "Team".to_string(),
             members: vec![id_a.clone(), id_b.clone()],
@@ -20727,6 +20847,22 @@ mod tests {
             owner_id: Some(id_a.clone()),
             admins: vec![id_a.clone()],
         };
+        let (_, metadata_ct) = state_a
+            .session
+            .seal_group_metadata(group.id, &serde_json::to_vec(&metadata).unwrap())
+            .unwrap();
+        let key_frame = GroupKeyFrame {
+            kind: "aether-group-key-v2".to_string(),
+            epoch,
+            key_hex: hex_encode(&key_bytes),
+            metadata_hex: hex_encode(&metadata_ct),
+        };
+        // Sealed sender: no group id / sender / title / members
+        // in the plaintext wire frame.
+        let wire = serde_json::to_string(&key_frame).unwrap();
+        assert!(!wire.contains(&group.id.to_string()));
+        assert!(!wire.contains(&id_a));
+        assert!(!wire.contains("Team"));
         assert!(handle_group_key_frame(&state_b, &peer_a, &key_frame));
         // Alice sends a group text; her own copy is persisted, and
         // the wire frame decrypts on Bob's side.
@@ -20743,17 +20879,11 @@ mod tests {
         assert_eq!(pending[0].text, "hello group");
         assert_eq!(pending[0].group_id, group.id.to_string());
         assert_eq!(history[0].status, "queued");
-        let (epoch2, ciphertext) = state_a
-            .session
-            .encrypt_group_message(group.id, b"hello group")
-            .unwrap();
-        let message_frame = GroupMessageFrame {
-            kind: "aether-group-message-v1".to_string(),
-            group_id: group.id.to_string(),
-            epoch: epoch2,
-            ciphertext_hex: hex_encode(&ciphertext),
-            sender: id_a.clone(),
-        };
+        let message_frame = sealed_group_message_frame(&state_a, group.id, "hello group").unwrap();
+        let wire = serde_json::to_string(&message_frame).unwrap();
+        assert!(!wire.contains(&group.id.to_string()));
+        assert!(!wire.contains(&id_a));
+        assert!(!wire.contains("hello group"));
         assert!(handle_group_message_frame(
             &state_b,
             &peer_a,
