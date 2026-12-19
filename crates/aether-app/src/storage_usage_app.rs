@@ -127,7 +127,11 @@ fn category_of(name: &str) -> &'static str {
         "story-media" | "story-dht" => "stories",
         "voice-notes" | "video-notes" => "notes",
         "story-cache" | "incoming" | "media-shared" => "cache",
-        "proof-exports" | "whiteboard-exports" | "trail-exports" => "exports",
+        "proof-exports"
+        | "whiteboard-exports"
+        | "trail-exports"
+        | "chat-exports"
+        | "call-history-exports" => "exports",
         "identity.bin" | "store-key.bin" | "key-wrap.bin" | "key-salt.bin" => "identity",
         _ if name.ends_with(".redb") => "database",
         _ => "other",
@@ -300,7 +304,13 @@ pub(crate) fn clear_cache(data_dir: &Path, now: SystemTime) -> CleanupReport {
 /// receiving app already has its copy; ours is residue.
 pub(crate) fn clear_exports(data_dir: &Path, now: SystemTime) -> CleanupReport {
     let mut report = CleanupReport::default();
-    for dir in ["proof-exports", "whiteboard-exports", "trail-exports"] {
+    for dir in [
+        "proof-exports",
+        "whiteboard-exports",
+        "trail-exports",
+        "chat-exports",
+        "call-history-exports",
+    ] {
         merge(&mut report, clear_dir(&data_dir.join(dir), false, now));
     }
     report
