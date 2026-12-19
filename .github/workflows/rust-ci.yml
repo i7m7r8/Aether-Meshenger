@@ -1,25 +1,21 @@
 # Aether-Meshenger pure-Rust CI + release.
-#
-# MIRROR: docs/rust-ci-workflow.yml is the canonical copy; this file
-# (.github/workflows/rust-ci.yml) is the copy GitHub executes. Keep the
-# two BYTE-IDENTICAL — CI lands the mirror, the web editor lands this
-# one (the GitHub App has no `workflows` permission).
-#
-# Decisions baked in (see the phase plan in docs/):
+# Mirror of .github/workflows/rust-ci.yml (repo i7m7r8/Aether-Meshenger,
+# branch main): the two files must stay byte-identical (feature guard
+# enforces it); the workflow copy can only be landed via the signed-in
+# web editor because the GitHub App has no workflows permission. Decisions
+# baked in:
 #   - applicationId com.aethermesh.p2p.qzkxvm (installs over Kotlin)
 #   - signed with the carried-over committed debug.keystore.base64
 #     (same cert as Kotlin releases; NOT the yzchat keystore)
 #   - zero warnings: RUSTFLAGS=-D warnings + clippy -D warnings +
 #     SLINT_COMPILER_DENY_WARNINGS=1 (Slint diagnostics fail too)
-#   - arm64-v8a only; tag v* publishes a GitHub Release with
-#     .aedelta + aether-update.json (same format the Kotlin
-#     in-app updater already understands)
+#   - arm64-v8a only; tag v* publishes a GitHub Release with .aedelta +
+#     aether-update.json (same format the Kotlin in-app updater already
+#     understands)
 # Prerequisites carried over from the Kotlin tree onto the branch:
 #   debug.keystore.base64, tools/make_delta.py,
 #   tools/make_update_manifest.py, docs/releases/v<version>.md
-
 name: Rust CI
-
 on:
   push:
     branches: [rewrite/pure-rust, main]
@@ -27,17 +23,20 @@ on:
   pull_request:
     branches: [rewrite/pure-rust, main]
   workflow_dispatch:
-
 permissions:
-  contents: write # release job publishes; other jobs only read
-
+  contents: read # least privilege; only the release job writes
 concurrency:
   group: rust-ci-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
-
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
+  # Zero warnings extends to the Slint compiler: slint-build turns
+  # any non-info Slint diagnostic into a compile error when this
+  # variable is present (any value; "1" by convention). Without it
+  # Slint warnings only surface as cargo:warning lines and would
+  # slip past RUSTFLAGS. Verified in slint-build 1.17.1 source:
+  # `std::env::var("SLINT_COMPILER_DENY_WARNINGS").is_ok()`.
   SLINT_COMPILER_DENY_WARNINGS: "1"
   # Pinned Android toolchain (keep in sync everywhere below).
   NDK_VERSION: "30.0.14904198"
@@ -45,7 +44,6 @@ env:
   BUILD_TOOLS: "37.0.0"
   # applicationId — installs over the Kotlin app; must never change.
   APP_ID: com.aethermesh.p2p.qzkxvm
-
 jobs:
   # Feature guard: every push/PR must keep ALL screens, widgets and
   # features from the pinned baseline (docs/feature-manifest.json) -
@@ -54,6 +52,8 @@ jobs:
     name: feature guard
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
       - name: Baseline manifest present
@@ -75,13 +75,24 @@ jobs:
             echo "::error::docs/releases/$TAG.md missing"
             exit 1
           }
-
+      - name: Workflow mirror in sync
+        run: |
+          if [ -f .github/workflows/rust-ci.yml ]; then
+            cmp docs/rust-ci-workflow.yml .github/workflows/rust-ci.yml || {
+              echo "::error::docs/rust-ci-workflow.yml and .github/workflows/rust-ci.yml differ"
+              exit 1
+            }
+          else
+            echo "::warning::.github/workflows/rust-ci.yml not landed yet"
+          fi
   # Host jobs: NO Android/NDK, NO app crate — aether-app only builds
   # for aarch64-linux-android (Slint android-activity backend).
   host:
     name: host fmt/clippy/test
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -98,7 +109,6 @@ jobs:
         run: >
           cargo test -p aether-core -p aether-crypto -p aether-store
           -p aether-net -p aether-ui
-
   # Android check: clippy for the app crate on its real target.
   # cargo-apk 0.10 has no --lib/--bin; the app crate's [[bin]] is
   # compiled as a cdylib via crate-type, see Cargo.toml.
@@ -106,6 +116,8 @@ jobs:
     name: android clippy (aarch64)
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
       - name: Set up JDK 17
@@ -133,7 +145,6 @@ jobs:
         run: >
           cargo ndk -t arm64-v8a clippy -p aether-app --all-targets
           -- -D warnings
-
   # Android APK: arm64-v8a release signed with the carried-over
   # keystore. Runs on every push/PR so packaging breakage is caught
   # early; the release job (tag only) reuses the same steps.
@@ -141,6 +152,8 @@ jobs:
     name: Android APK (arm64-v8a)
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
       - name: Set up JDK 17
@@ -183,7 +196,6 @@ jobs:
           name: aether-app-arm64-v8a
           path: dist/aether-app-arm64-v8a.apk
           if-no-files-found: error
-
   # Tag-only release: rebuilds the APK, produces the delta against the
   # previous release (if any) and the update manifest, then publishes a
   # GitHub release. Manifest format matches the in-app updater:
@@ -195,6 +207,8 @@ jobs:
     needs: [feature-guard, host, android-check, android-apk]
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    permissions:
+      contents: write # publish the GitHub release
     steps:
       - uses: actions/checkout@v7
         with:
@@ -250,7 +264,6 @@ jobs:
           fi
           echo "version_code=$VC" >> "$GITHUB_OUTPUT"
           echo "versionCode=$VC"
-
       - name: Fetch previous release APK (for delta)
         id: previous
         env:
@@ -374,7 +387,6 @@ jobs:
             dist/*.aedelta
             dist/aether-update.json
           if-no-files-found: error
-
       # Post-publish sanity checks. This step MUST stay last, after the
       # release is created and its assets uploaded.
       - name: Verify published release
@@ -384,7 +396,6 @@ jobs:
           set -euo pipefail
           TAG="${{ steps.version.outputs.tag }}"
           echo "Verifying published release $TAG"
-
           # The release must exist and carry all three asset kinds.
           ASSETS=$(gh release view "$TAG" --json assets --jq '.assets[].name')
           echo "Release assets:"
@@ -395,7 +406,6 @@ jobs:
           if [ -n "$DELTA" ] && [ -f "$DELTA" ]; then
             echo "$ASSETS" | grep -q '\.aedelta$'
           fi
-
           # The published manifest must be valid JSON and agree with the
           # tag and the APK it points at.
           mkdir -p verify
@@ -411,7 +421,6 @@ jobs:
             echo "::error::manifest versionCode $MANIFEST_VC != ${{ steps.versioncode.outputs.version_code }}"
             exit 1
           fi
-
           # The published APK must be byte-identical to the one built
           # and signed above, and must still carry the carried-over
           # signing certificate.
@@ -432,6 +441,5 @@ jobs:
           APKSIGNER="$ANDROID_SDK_ROOT/build-tools/$BUILD_TOOLS/apksigner"
           "$APKSIGNER" verify --print-certs "$PUBLISHED_APK" | tee verify/certs.txt
           grep -i "SHA-256" verify/certs.txt
-
           echo "Release $TAG verified: assets present, manifest consistent, APK identical and correctly signed."
           gh release view "$TAG"
