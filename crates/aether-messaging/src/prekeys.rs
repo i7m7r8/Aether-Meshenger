@@ -1053,10 +1053,11 @@ pub fn rendezvous_infohash(
 /// Secret rendezvous infohash from a contact-shared secret: knowing
 /// the peer's fingerprint is not enough to find or watch them.
 /// Both sides must hold the same secret (for example derived from
-/// an established session) and agree on the purpose.
+/// an established session; at least 32 bytes of entropy) and agree
+/// on the purpose.
 #[must_use]
 pub fn secret_rendezvous_infohash(
-    shared_secret: &[u8; 32],
+    shared_secret: &[u8],
     epoch: u64,
     purpose: RendezvousPurpose,
 ) -> [u8; INFOHASH_LEN] {
