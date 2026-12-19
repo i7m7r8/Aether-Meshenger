@@ -138,3 +138,39 @@ Verification: static re-scan — 0 unlabelled TextInputs,
 0 tabs without selected state, brace/paren balance 0, all
 new S keys present EN+BN. Integrated compile/CI + TalkBack
 device pass still owed (see Still owed above).
+
+## TalkBack slice (2026-12-19)
+
+- **Gate 0 finding:** vendored Slint 1.19.1 Android backend
+  (`i-slint-backend-android-activity`) contains no accessibility
+  code — no AccessibilityNodeInfo/virtual hierarchy — so every
+  `accessible-*` label above is currently inert on Android
+  (desktop AccessKit path unaffected). Full analysis, bridge
+  options and the owner-run acceptance checklist:
+  `talkback-device-checklist.md`. Honest claim until a bridge
+  lands: labels complete in tree, Android TalkBack not yet
+  operable.
+- Images: 21 `Image` elements got an explicit decision — QR
+  codes (4) image + purpose label, call/viewer video+photo
+  labelled, decorative duplicates (message photo, video-note,
+  sticker/GIF thumbs, gallery tile, QR scan preview)
+  `accessible-role: none`, trail map/profile role explicit.
+- Download/video-note progress bars: `progress-indicator` +
+  label + % value, deliberately no live region.
+- Incoming-call state, SOS banner, equivocation warning:
+  assertive live regions.
+- 7 new EN/BN `a11y-*` strings. Verification: static only
+  (brace balance 0, all S keys present EN+BN, role/liveness
+  names checked against vendored Slint 1.19.1 enum source);
+  integrated compile/CI + TalkBack device pass still owed.
+
+## TalkBack bridge slice (2026-12-19, later)
+
+- Own bridge implemented (checklist option 2): accessible-tree
+  snapshot via `ElementHandle`, Java virtual hierarchy
+  (`TalkBackBridgeView`), JNI action queue drained on the Slint
+  thread, live-region announcements, password values never
+  snapshotted. Design, verification and limits:
+  `talkback-bridge.md`. Device TalkBack run still owed; the
+  honest claim is now "bridge implemented, operability
+  unproven", not "labels inert".

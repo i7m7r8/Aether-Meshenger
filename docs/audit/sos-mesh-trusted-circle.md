@@ -109,3 +109,135 @@ Aether now does, serverless:
   Two-phone proof owed: offline recipient + sender goes
   offline → recipient online sees SOS; ack via relay parent
   link; ack via mailbox.
+
+## SOS location accuracy audit (2026-12-19, later slice)
+
+Verified good: only a real platform fix is attached (mock
+locations refused in `GpsFixHelper`, last-known fix ≤30 s on
+the monotonic clock, best-fix convergence with GPS preferred
+unless network is >2× more accurate, early exit at ≤20 m);
+accuracy is ceiled, never understated; coordinates are
+integer e7 (~1 cm quantisation, negligible) and inside the
+hybrid signature, so a relay cannot move the point; the
+notification shade never carries coordinates.
+
+Fixed in this slice:
+
+- **Receiver-side accuracy bound.** `SosLocation::validate`
+  checked coordinates only: a crafted signed alert claiming
+  ±0 m (perfect position) or ±4 billion m passed and the
+  banner printed it. Now 1..=100,000 m (the live-location
+  ceiling) is enforced on receipt and in `from_fix`, with
+  tests both ways.
+- **Banner staleness/quality honesty.** Coordinates are as
+  of send time and a relay/mailbox delivery can surface
+  hours later, but the banner showed them as current. It
+  now states alert age ("sent 3 min ago", EN/BN), flags
+  ≥500 m as "approximate area, not an exact point", and
+  says plainly when no location was attached.
+- **Sender status honesty.** Every fix failure read "no GPS
+  fix in time" — including permission denied, location off,
+  and desktop (no GPS). The real `LocationFixError` reason
+  is now shown EN/BN, and a successful attach reports its
+  ± radius so the sender knows the quality they sent.
+
+Remaining honest limits (not fixed here):
+
+- Fix source (GPS vs network), fix timestamp and altitude
+  are dropped: `SosLocation` carries none of them, and the
+  Java helper does not return fix age, so stated accuracy
+  does not include movement since a ≤30 s-old last-known
+  fix (walking ≈40 m, vehicle much more). Adding them is a
+  signed-wire change needing a version/capability gate.
+- One-shot location: no fix within 5 s = alert without
+  location and no follow-up when a fix lands later; a
+  moving sender's point never updates during the 2 h TTL.
+  A signed location-update frame is the proper fix.
+- Android accuracy is a ~68% confidence radius; "±X m"
+  reads as a hard bound. Banner copy does not explain this.
+- No copy/open-in-maps action on the banner coordinates —
+  a responder transcribes them by hand.
+- Compile/test not locally proven (parallel build-lock
+  contention); manual CI is the verdict. Device proof owed:
+  coarse network fix banner, permission-denied status,
+  mailbox-delivered old alert age label.
+
+## SOS signed location update frame (2026-12-19, later slice)
+
+Supersedes the two "remaining honest limits" above about
+one-shot location and the dropped fix timestamp.
+
+- **Core** (`aether_messaging::sos::SosLocationUpdate`,
+  frame kind `sos_location_update`, capability
+  `sos_location_update`): origin hybrid-signed like the
+  alert (everything signed except `hops_remaining`), with
+  a monotonic per-alert `sequence` (alert's own point =
+  0), the fresh `SosLocation`, the fix's measurement time
+  `fix_millis`, issue time, and the alert's own expiry
+  signed in — an update can never extend the alert.
+  `verify_for` binds alert id + origin + origin key +
+  expiry + issued-inside-lifetime + fix not predating the
+  emergency (120 s last-known slack); `validate` enforces
+  sequence ≥ 1, the 1..=100,000 m accuracy bound, fix not
+  after issue, no future dating, alert not expired.
+- **Book** (`SosBook::record_location_update` →
+  `SosUpdateDecision`): highest sequence wins, replay /
+  out-of-order older updates are `Stale` and never roll
+  the point back; wrong-key updates are `WrongOrigin`;
+  cancelled alerts (record or tombstone) reject updates;
+  a 5 s minimum interval between applied updates bounds
+  a buggy/compromised origin flooding the mesh (app sends
+  ≤1/min). An update that outruns its alert is held
+  pending (first signing key wins for that alert id,
+  1,024-entry anti-DoS cap with soonest-expiry eviction)
+  and applied on the alert's arrival only if
+  `verify_for` passes — a stranger pre-positioning a
+  point for a real alert id is discarded then, never
+  shown. `SosRecord::current_location()` returns the
+  newest point + its fix time; new fields are
+  `serde(default)`, old books decode.
+- **Fix timestamp plumbing**: `GpsFixHelper` now returns
+  `Location.getTime()` as a sixth double;
+  `android.rs` decodes 4/5/6-element arrays (older helper
+  = unknown, never invented); `LocationFix::fix_millis`
+  (manual fixes never carry one, snapped shares keep it).
+- **App** (`sos_app::tick`, called from the node-task
+  poll): while my SOS is live, a worker takes a fresh
+  fix about once a minute (first retry ~15 s after
+  sending when the alert left without a fix, 15 s GPS
+  wait) and fans the signed update to the circle. No fix
+  = no update, previous point stands. Cancel/expiry
+  stops it (liveness re-checked after the GPS wait,
+  before signing). Receivers verify, apply, repaint the
+  banner (point + "location updated" + fix age EN/BN)
+  and relay like the alert; the notification does not
+  re-sound every minute. My own banner states the
+  current point's fix age or "no location attached yet".
+  Inbound gate exempts `sos_location_update` like the
+  other SOS kinds (blocked senders still dropped).
+- **Tests written** (core): point moves + replay/older
+  sequence never rolls back, tamper breaks signature,
+  impostor key rejected in `verify_for` and book, rate
+  bound + recovery, cancel kills updates, update-before-
+  alert applies on arrival, forged pending discarded,
+  cancel-tombstone-first rejects, validation (sequence
+  0 / ±0 m / expired / extended expiry / pre-alert fix)
+  and frame round-trip.
+
+Honest limits: updates only flow while the sender's app
+runs and at least one circle member is reachable live
+(same delivery honesty as the alert; no mailbox deposit
+in this slice). A stationary sender still spends one
+GPS fix a minute while the SOS is live — deliberate,
+the point's freshness is the feature; it stops on
+cancel/expiry. Fix source (GPS vs network) and altitude
+are still not on the SOS wire. The alert's own attached
+point still ages from issue time (its fix can be ≤30 s
+older); only updates carry exact fix time. Older builds
+ignore the unknown frame kind. Compile/test not locally
+proven (parallel build-lock contention); manual CI is
+the verdict. Two-phone proof owed: send SOS indoors (no
+fix) → walk outside → receiver banner gains the point
+~15–60 s later with fix age; moving sender's point
+tracks each minute; cancel stops updates; relay-only
+third phone receives updates; BN banner at 360 px.

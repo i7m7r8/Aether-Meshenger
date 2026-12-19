@@ -58,8 +58,9 @@ const EMOJI_SETS: TableDefinition<&str, &[u8]> = TableDefinition::new("emoji_set
 /// migrates + deletes the legacy files on first load.
 const APP_STATE: TableDefinition<&str, &[u8]> = TableDefinition::new("app_state");
 /// The value tables (AEAD-encrypted records) re-encrypted by
-/// [`Store::rekey`]. Index tables hold only plaintext ids, so they
-/// are not in this list.
+/// [`Store::rekey`]. Index tables hold only plaintext ids and
+/// hashes, so they are not in this list (the keyed trigram
+/// index is rebuilt by rekey, not re-encrypted).
 const VALUE_TABLES: [TableDefinition<&str, &[u8]>; 15] = [
     CONTACTS,
     CONVERSATIONS,
@@ -80,9 +81,40 @@ const VALUE_TABLES: [TableDefinition<&str, &[u8]>; 15] = [
 /// Index: `conversation_id:timestamp:message_id` -> message id.
 /// Keys sort by timestamp, so a range scan yields send order.
 const MSG_BY_CONV: TableDefinition<&str, &[u8]> = TableDefinition::new("msg_by_conv");
-/// Index: `blake3(word):message_id` -> message id. Words are hashed so
-/// the index keys never contain message text in clear.
+/// Index: `blake3(word):message_id` -> `message_id\0conversation_id`.
+/// Words are hashed so the index keys never contain message text
+/// in clear. Carrying the conversation id in the value lets the
+/// chat-list search answer "which conversations match?" from the
+/// index alone, without decrypting every matching body per
+/// keystroke (the conversation id is already plaintext in
+/// `msg_by_conv` keys, so this exposes nothing new).
 const WORD_INDEX: TableDefinition<&str, &[u8]> = TableDefinition::new("word_index");
+/// Marker key in [`STORE_HEADER`] recording that `word_index`
+/// holds v2 entries (whole-script tokens, conversation-carrying
+/// values). Absent on stores written before v2: open rebuilds
+/// the index once and sets it (see
+/// `Store::migrate_word_index_v2`).
+const WORD_INDEX_V2_KEY: &str = "word_index_v2";
+/// Index: `keyed_blake3(trigram):message_id` ->
+/// `message_id\0conversation_id`, one entry per distinct
+/// 3-character window of the lowercased body (spaces and
+/// punctuation included, so phrase substrings work). This is
+/// what lets substring search
+/// ([`Store::search_messages_paged`]) intersect posting lists
+/// and decrypt only candidates instead of scanning every
+/// body. The hash is *keyed* with a subkey derived from the
+/// store key: a plain hash of a 3-character string is
+/// dictionary-reversible from the database file alone, and
+/// overlapping trigrams would reconstruct the message text.
+/// Keying means the index reveals nothing without the store
+/// key — and means [`Store::rekey`] must rebuild it under
+/// the new subkey, which it does in the rekey transaction.
+const TRIGRAM_INDEX: TableDefinition<&str, &[u8]> = TableDefinition::new("trigram_index");
+/// Marker key in [`STORE_HEADER`] recording that
+/// `trigram_index` has been built. Absent on stores written
+/// before the index existed: open builds it once and sets it
+/// (see `Store::migrate_trigram_index_v1`).
+const TRIGRAM_INDEX_V1_KEY: &str = "trigram_index_v1";
 /// Index: `conversation_id:media_id` -> media id.
 const MEDIA_BY_CONV: TableDefinition<&str, &[u8]> = TableDefinition::new("media_by_conv");
 /// Store header (audit C5/H5): one plaintext record, key
@@ -192,7 +224,7 @@ fn derive_passphrase_key(
     m_kib: u32,
     t: u32,
     p: u32,
-) -> crate::Result<[u8; 32]> {
+) -> crate::Result<Zeroizing<[u8; 32]>> {
     if !(8..=262_144).contains(&m_kib) || !(1..=10).contains(&t) || !(1..=8).contains(&p) {
         return Err(crate::StoreError::Invalid(
             "store header KDF parameters out of range".into(),
@@ -201,17 +233,22 @@ fn derive_passphrase_key(
     let params = Params::new(m_kib, t, p, Some(32))
         .map_err(|e| crate::StoreError::Invalid(format!("argon2 parameters rejected: {e}")))?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let mut key = [0u8; 32];
+    let mut key = Zeroizing::new([0u8; 32]);
     argon2
-        .hash_password_into(passphrase.as_bytes(), salt, &mut key)
+        .hash_password_into(passphrase.as_bytes(), salt, &mut *key)
         .map_err(|e| crate::StoreError::Invalid(format!("argon2 derivation failed: {e}")))?;
     Ok(key)
 }
 
 /// Split text into lowercase search words on whitespace/punctuation.
+///
+/// Uses the smart-search token rule, not bare `is_alphanumeric`:
+/// Bengali vowel signs and hasant are combining marks, so the
+/// alphanumeric split shredded স্কুলে into fragments no whole-word
+/// query could ever match (and bloated the index with them).
 fn tokenize(text: &str) -> Vec<String> {
     let mut words: Vec<String> = text
-        .split(|c: char| !c.is_alphanumeric())
+        .split(|c: char| !crate::smart_search::is_token_char(c))
         .filter(|w| !w.is_empty())
         .map(str::to_lowercase)
         .collect();
@@ -242,6 +279,88 @@ fn word_index_keys(message: &MessageRecord) -> Vec<String> {
         .collect()
 }
 
+/// `word_index` value for one message: `message_id\0conversation_id`.
+fn word_index_value(message: &MessageRecord) -> String {
+    format!("{}\0{}", message.id, message.conversation_id)
+}
+
+/// Parse a `word_index` value into `(message_id, conversation_id)`.
+/// A legacy v1 value is the bare message id; its conversation is
+/// empty here and the caller resolves it from the record (the
+/// open-time v2 rebuild rewrites every entry, so legacy values
+/// only survive if that rebuild has not run yet).
+fn parse_word_index_value(value: &[u8]) -> (String, String) {
+    let text = String::from_utf8_lossy(value);
+    match text.split_once('\0') {
+        Some((id, conversation)) => (id.to_string(), conversation.to_string()),
+        None => (text.into_owned(), String::new()),
+    }
+}
+
+/// Subkey for the trigram index hashes, derived from the
+/// store key so the index is useless without it (see
+/// [`TRIGRAM_INDEX`]). Wiped on drop like every key copy.
+fn trigram_index_subkey(store_key: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    derive_key(store_key, b"aether store", b"aether trigram index v1")
+}
+
+/// Distinct keyed hashes of every 3-character window of
+/// `lowercased` (already lowercased by the caller — the same
+/// normalisation substring search applies to bodies and
+/// needles, so a needle's trigrams are a subset of a
+/// matching body's). Windows are over `char`s, not bytes or
+/// graphemes: Bengali combining marks are chars of their
+/// own, and both sides window identically, so matching is
+/// exact regardless. Fewer than 3 chars yields no hashes —
+/// such needles cannot use the index and fall back to the
+/// streaming scan. Duplicate windows are hashed once.
+fn trigram_hashes(lowercased: &str, subkey: &[u8; 32]) -> Vec<String> {
+    let mut seen: std::collections::HashSet<[char; 3]> = std::collections::HashSet::new();
+    let mut hashes: Vec<String> = Vec::new();
+    let mut window: [char; 3] = ['\0'; 3];
+    let mut filled = 0usize;
+    for c in lowercased.chars() {
+        if filled < 3 {
+            window[filled] = c;
+            filled += 1;
+        } else {
+            window = [window[1], window[2], c];
+        }
+        if filled == 3 && seen.insert(window) {
+            let trigram: String = window.iter().collect();
+            hashes.push(aether_crypto::hash::blake3_keyed_hex(
+                subkey,
+                trigram.as_bytes(),
+            ));
+        }
+    }
+    hashes
+}
+
+/// Index keys for the trigrams in a message body.
+fn trigram_index_keys(message: &MessageRecord, subkey: &[u8; 32]) -> Vec<String> {
+    trigram_hashes(&message.body.to_lowercase(), subkey)
+        .into_iter()
+        .map(|hash| format!("{hash}:{}", message.id))
+        .collect()
+}
+
+/// Whether `body` contains the already-trimmed, already-
+/// lowercased `needle` — the exact substring-search
+/// predicate, shared by the trigram-candidate verification
+/// and the short-needle streaming scan so both paths return
+/// identical results. ASCII bodies match case-insensitively
+/// in place, no lowercased copy.
+fn body_contains_needle(body: &str, needle: &str) -> bool {
+    if body.is_ascii() && needle.is_ascii() {
+        body.as_bytes()
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+    } else {
+        body.to_lowercase().contains(needle)
+    }
+}
+
 /// Local-first encrypted store.
 ///
 /// Values are AEAD-encrypted with `key` before being written; the
@@ -254,8 +373,9 @@ fn word_index_keys(message: &MessageRecord) -> Vec<String> {
 /// migration, so a value is never encrypted with a key that a
 /// concurrent rekey has already replaced.
 ///
-/// Index tables (`msg_by_conv`, `word_index`, `media_by_conv`) hold
-/// only ids, timestamps and hashes of words — never message text —
+/// Index tables (`msg_by_conv`, `word_index`, `trigram_index`,
+/// `media_by_conv`) hold only ids, timestamps and hashes of
+/// words/trigrams — never message text —
 /// so lookups by conversation, word and media do not scan whole tables.
 pub struct Store {
     db: Database,
@@ -271,11 +391,11 @@ impl Drop for Store {
     /// Wipe the store key when the store closes (logout / app
     /// shutdown / replacement after rekey-restore).
     fn drop(&mut self) {
-        if let Ok(mut key) = self.key.lock() {
-            key.zeroize();
-        } else if let Ok(mut key) = self.key.try_lock() {
-            key.zeroize();
-        }
+        let mut key = self
+            .key
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        key.zeroize();
     }
 }
 
@@ -293,17 +413,19 @@ impl Store {
     /// # Errors
     ///
     /// Returns an error if the operation fails.
-    pub fn open(path: impl AsRef<Path>, key: [u8; 32]) -> Result<Self> {
+    pub fn open(path: impl AsRef<Path>, key: Zeroizing<[u8; 32]>) -> Result<Self> {
         let store = Self::open_unverified(path, key)?;
         store.verify_or_seal_header(&key)?;
         store.migrate_pending_reaction_keys()?;
+        store.migrate_word_index_v2()?;
+        store.migrate_trigram_index_v1()?;
         Ok(store)
     }
 
     /// Open the database file and create tables, without key
     /// verification. Callers must verify/seal the header before
     /// returning the store to anyone.
-    fn open_unverified(path: impl AsRef<Path>, key: [u8; 32]) -> Result<Self> {
+    fn open_unverified(path: impl AsRef<Path>, key: Zeroizing<[u8; 32]>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -328,7 +450,7 @@ impl Store {
         })?;
         let store = Self {
             db,
-            key: std::sync::Mutex::new(key),
+            key: std::sync::Mutex::new(*key),
             path,
             contacts_generation: AtomicU64::new(0),
         };
@@ -442,25 +564,22 @@ impl Store {
     /// generating the salt for a new or migrated store.
     pub fn open_with_passphrase(path: impl AsRef<Path>, passphrase: &str) -> Result<Self> {
         // Placeholder key; replaced before the store is returned.
-        let store = Self::open_unverified(path, [0u8; 32])?;
+        let store = Self::open_unverified(path, Zeroizing::new([0u8; 32]))?;
         if let Some(header) = store.read_header()? {
             if header.mode != HEADER_MODE_PASSPHRASE {
                 return Err(crate::StoreError::Invalid(
                     "store is sealed with an explicit key, not a passphrase".into(),
                 ));
             }
-            let key = Zeroizing::new(derive_passphrase_key(
-                passphrase,
-                &header.salt,
-                header.m_kib,
-                header.t,
-                header.p,
-            )?);
+            let key =
+                derive_passphrase_key(passphrase, &header.salt, header.m_kib, header.t, header.p)?;
             if !header.verify_key(&key) {
                 return Err(crate::StoreError::Invalid("wrong passphrase".into()));
             }
             *store.lock_key() = *key;
             store.migrate_pending_reaction_keys()?;
+            store.migrate_word_index_v2()?;
+            store.migrate_trigram_index_v1()?;
             return Ok(store);
         }
         // No header: fresh database, or a legacy HKDF-passphrase one.
@@ -468,13 +587,7 @@ impl Store {
         rand::rngs::SysRng
             .try_fill_bytes(&mut salt)
             .expect("OS random source unavailable");
-        let new_key = Zeroizing::new(derive_passphrase_key(
-            passphrase,
-            &salt,
-            ARGON2_M_KIB,
-            ARGON2_T,
-            ARGON2_P,
-        )?);
+        let new_key = derive_passphrase_key(passphrase, &salt, ARGON2_M_KIB, ARGON2_T, ARGON2_P)?;
         let header = StoreHeader::sealed(
             HEADER_MODE_PASSPHRASE,
             salt,
@@ -490,17 +603,19 @@ impl Store {
         }
         // Legacy migration: verify the passphrase against the old
         // fixed-salt HKDF key, then rekey + seal header atomically.
-        let legacy_key = Zeroizing::new(derive_key(
+        let legacy_key = derive_key(
             passphrase.as_bytes(),
             b"aether store",
             b"aether store key v1",
-        ));
+        );
         if !store.key_decrypts_a_record(&legacy_key)? {
             return Err(crate::StoreError::Invalid("wrong passphrase".into()));
         }
         *store.lock_key() = *legacy_key;
-        store.rekey_with_header(*new_key, &header)?;
+        store.rekey_with_header(new_key, &header)?;
         store.migrate_pending_reaction_keys()?;
+        store.migrate_word_index_v2()?;
+        store.migrate_trigram_index_v1()?;
         Ok(store)
     }
 
@@ -523,6 +638,7 @@ impl Store {
             let _ = txn.open_table(EMOJI_SETS)?;
             let _ = txn.open_table(MSG_BY_CONV)?;
             let _ = txn.open_table(WORD_INDEX)?;
+            let _ = txn.open_table(TRIGRAM_INDEX)?;
             let _ = txn.open_table(MEDIA_BY_CONV)?;
             let _ = txn.open_table(STORE_HEADER)?;
         }
@@ -657,13 +773,15 @@ impl Store {
     /// whole migration back instead of leaving a half-rekeyed
     /// store. The in-memory key is swapped only after the commit
     /// succeeds. Index tables hold only plaintext ids, so they need
-    /// no re-encryption.
+    /// no re-encryption — except the trigram index, whose hashes
+    /// are keyed by a store-key subkey: it is rebuilt under the
+    /// new subkey in the same transaction.
     ///
     /// # Errors
     ///
     /// Returns an error if any value cannot be decrypted with the
     /// current key or the rewrite fails.
-    pub fn rekey(&self, new_key: [u8; 32]) -> Result<()> {
+    pub fn rekey(&self, new_key: Zeroizing<[u8; 32]>) -> Result<()> {
         // Rekeying seals an explicit-key header: afterwards the store
         // opens with `new_key` via `Store::open`, and a previous
         // passphrase no longer opens it.
@@ -681,8 +799,7 @@ impl Store {
     /// [`Store::rekey`] with the header to seal in the same write
     /// transaction as the record rewrite, so a crash cannot leave
     /// records and header sealed under different keys.
-    fn rekey_with_header(&self, new_key: [u8; 32], header: &StoreHeader) -> Result<()> {
-        let new_key = Zeroizing::new(new_key);
+    fn rekey_with_header(&self, new_key: Zeroizing<[u8; 32]>, header: &StoreHeader) -> Result<()> {
         let mut guard = self.lock_key();
         let old_key = Zeroizing::new(*guard);
         if *old_key == *new_key {
@@ -699,6 +816,16 @@ impl Store {
                 .collect();
             plaintext.push((table, entries));
         }
+        // The trigram index is keyed by a store-key subkey, so
+        // it must be rebuilt under the new key's subkey or
+        // substring search would silently find nothing after
+        // the rekey. It is rebuilt inside the write
+        // transaction from the plaintext already held for the
+        // re-encryption: a message record that does not parse
+        // (which already breaks every list/search path) fails
+        // the transaction, leaving the store untouched under
+        // the old key.
+        let trigram_subkey = trigram_index_subkey(&new_key);
         let txn = self.db.begin_write()?;
         {
             for (table, entries) in &plaintext {
@@ -712,8 +839,26 @@ impl Store {
                 }
             }
             {
+                let mut t = txn.open_table(TRIGRAM_INDEX)?;
+                t.retain(|_, _| false)?;
+                for (table, entries) in &plaintext {
+                    if table.name() == MESSAGES.name() {
+                        for (_, json) in entries {
+                            let message: MessageRecord = serde_json::from_slice(json)?;
+                            let value = word_index_value(&message);
+                            for key in trigram_index_keys(&message, &trigram_subkey) {
+                                t.insert(key.as_str(), value.as_bytes())?;
+                            }
+                        }
+                    }
+                }
+            }
+            {
                 let mut t = txn.open_table(STORE_HEADER)?;
                 t.insert(HEADER_KEY, header.encode().as_slice())?;
+                // The index just rebuilt above is current, even
+                // if this store predated it.
+                t.insert(TRIGRAM_INDEX_V1_KEY, b"1".as_slice())?;
             }
         }
         txn.commit()?;
@@ -762,49 +907,141 @@ impl Store {
         Ok(out)
     }
 
-    fn insert_index(
-        txn: &WriteTransaction,
-        table: TableDefinition<&str, &[u8]>,
-        key: &str,
-        value: &[u8],
-    ) -> Result<()> {
-        let mut t = txn.open_table(table)?;
-        t.insert(key, value)?;
-        Ok(())
+    /// Fetch messages by id in one read transaction under one
+    /// key lock, in the order the ids were given, skipping ids
+    /// with no record. The index-driven list/search paths used
+    /// to call `get_message` per id — a fresh read transaction
+    /// and key lock per message on every history page and every
+    /// search.
+    fn get_messages_by_ids(&self, ids: &[String]) -> Result<Vec<MessageRecord>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let guard = self.lock_key();
+        let txn = self.db.begin_read()?;
+        let t = txn.open_table(MESSAGES)?;
+        let mut messages = Vec::with_capacity(ids.len());
+        for id in ids {
+            let Some(ciphertext) = t.get(id.as_str())? else {
+                continue;
+            };
+            let mut aad = MESSAGES.name().as_bytes().to_vec();
+            aad.push(b':');
+            aad.extend_from_slice(id.as_bytes());
+            let json = decrypt(&guard, ciphertext.value(), &aad)?;
+            messages.push(serde_json::from_slice(&json)?);
+        }
+        Ok(messages)
     }
 
-    fn remove_index(
-        txn: &WriteTransaction,
-        table: TableDefinition<&str, &[u8]>,
-        key: &str,
-    ) -> Result<()> {
-        let mut t = txn.open_table(table)?;
-        t.remove(key)?;
-        Ok(())
+    /// `(message_id, conversation_id)` pairs whose body contains
+    /// every word in `words`, from the word index alone — no
+    /// message record is decrypted.
+    fn matching_word_index_entries(&self, words: &[String]) -> Result<Vec<(String, String)>> {
+        let hashes: Vec<String> = words
+            .iter()
+            .map(|word| aether_crypto::hash::blake3_hex(word.as_bytes()))
+            .collect();
+        self.matching_index_entries(WORD_INDEX, &hashes)
     }
 
-    fn insert_message_indexes(txn: &WriteTransaction, message: &MessageRecord) -> Result<()> {
-        let conv_key = conv_index_key(message);
-        Self::insert_index(txn, MSG_BY_CONV, &conv_key, message.id.as_bytes())?;
-        for key in word_index_keys(message) {
-            Self::insert_index(txn, WORD_INDEX, &key, message.id.as_bytes())?;
+    /// `(message_id, conversation_id)` pairs present under
+    /// every hash in `hashes` in `table` (the word index for
+    /// whole words, the trigram index for substring
+    /// candidates) — no message record is decrypted. Posting
+    /// lists are intersected smallest-first with early exit,
+    /// so a query mixing a common term with a rare one costs
+    /// the rare term's list, not the common one's.
+    fn matching_index_entries(
+        &self,
+        table: TableDefinition<&str, &[u8]>,
+        hashes: &[String],
+    ) -> Result<Vec<(String, String)>> {
+        let mut postings: Vec<std::collections::HashMap<String, String>> =
+            Vec::with_capacity(hashes.len());
+        for hash in hashes {
+            let prefix = format!("{hash}:");
+            let entries: std::collections::HashMap<String, String> = self
+                .index_values_with_prefix(table, &prefix)?
+                .iter()
+                .map(|value| parse_word_index_value(value))
+                .collect();
+            if entries.is_empty() {
+                return Ok(Vec::new());
+            }
+            postings.push(entries);
+        }
+        postings.sort_by_key(std::collections::HashMap::len);
+        let Some((smallest, rest)) = postings.split_first() else {
+            return Ok(Vec::new());
+        };
+        Ok(smallest
+            .iter()
+            .filter(|(id, _)| rest.iter().all(|posting| posting.contains_key(*id)))
+            .map(|(id, conversation)| (id.clone(), conversation.clone()))
+            .collect())
+    }
+
+    fn insert_message_indexes(
+        txn: &WriteTransaction,
+        message: &MessageRecord,
+        trigram_subkey: &[u8; 32],
+    ) -> Result<()> {
+        // Each index table is opened once for the whole message:
+        // opening per word made storing a long message reopen
+        // `word_index` once per distinct word.
+        {
+            let mut t = txn.open_table(MSG_BY_CONV)?;
+            t.insert(conv_index_key(message).as_str(), message.id.as_bytes())?;
+        }
+        {
+            let value = word_index_value(message);
+            {
+                let mut t = txn.open_table(WORD_INDEX)?;
+                for key in word_index_keys(message) {
+                    t.insert(key.as_str(), value.as_bytes())?;
+                }
+            }
+            {
+                let mut t = txn.open_table(TRIGRAM_INDEX)?;
+                for key in trigram_index_keys(message, trigram_subkey) {
+                    t.insert(key.as_str(), value.as_bytes())?;
+                }
+            }
         }
         if let Some(media_id) = &message.media_id {
+            let mut t = txn.open_table(MEDIA_BY_CONV)?;
             let media_key = format!("{}:{media_id}", message.conversation_id);
-            Self::insert_index(txn, MEDIA_BY_CONV, &media_key, media_id.as_bytes())?;
+            t.insert(media_key.as_str(), media_id.as_bytes())?;
         }
         Ok(())
     }
 
-    fn remove_message_indexes(txn: &WriteTransaction, message: &MessageRecord) -> Result<()> {
-        let conv_key = conv_index_key(message);
-        Self::remove_index(txn, MSG_BY_CONV, &conv_key)?;
-        for key in word_index_keys(message) {
-            Self::remove_index(txn, WORD_INDEX, &key)?;
+    fn remove_message_indexes(
+        txn: &WriteTransaction,
+        message: &MessageRecord,
+        trigram_subkey: &[u8; 32],
+    ) -> Result<()> {
+        {
+            let mut t = txn.open_table(MSG_BY_CONV)?;
+            t.remove(conv_index_key(message).as_str())?;
+        }
+        {
+            let mut t = txn.open_table(WORD_INDEX)?;
+            for key in word_index_keys(message) {
+                t.remove(key.as_str())?;
+            }
+        }
+        {
+            let mut t = txn.open_table(TRIGRAM_INDEX)?;
+            for key in trigram_index_keys(message, trigram_subkey) {
+                t.remove(key.as_str())?;
+            }
         }
         if let Some(media_id) = &message.media_id {
+            let mut t = txn.open_table(MEDIA_BY_CONV)?;
             let media_key = format!("{}:{media_id}", message.conversation_id);
-            Self::remove_index(txn, MEDIA_BY_CONV, &media_key)?;
+            t.remove(media_key.as_str())?;
         }
         Ok(())
     }
@@ -989,16 +1226,17 @@ impl Store {
         aad.push(b':');
         aad.extend_from_slice(message.id.as_bytes());
         let ciphertext = encrypt(&guard, &json, &aad)?;
+        let trigram_subkey = trigram_index_subkey(&guard);
         let txn = self.db.begin_write()?;
         {
             if let Some(old) = &old {
-                Self::remove_message_indexes(&txn, old)?;
+                Self::remove_message_indexes(&txn, old, &trigram_subkey)?;
             }
             {
                 let mut t = txn.open_table(MESSAGES)?;
                 t.insert(message.id.as_str(), ciphertext.as_slice())?;
             }
-            Self::insert_message_indexes(&txn, message)?;
+            Self::insert_message_indexes(&txn, message, &trigram_subkey)?;
         }
         txn.commit()?;
         Ok(())
@@ -1013,7 +1251,8 @@ impl Store {
         self.get(MESSAGES, id)
     }
 
-    /// Delete a message by id, removing its search-word and media
+    /// Delete a message by id, removing its search-word, trigram
+    /// and media
     /// index entries in the same write transaction. Returns `true`
     /// when a message was deleted, `false` when there was nothing
     /// with that id. Used by the disappearing-message sweep (and
@@ -1029,9 +1268,10 @@ impl Store {
         let Some(old) = old else {
             return Ok(false);
         };
+        let trigram_subkey = trigram_index_subkey(&guard);
         let txn = self.db.begin_write()?;
         {
-            Self::remove_message_indexes(&txn, &old)?;
+            Self::remove_message_indexes(&txn, &old, &trigram_subkey)?;
             let mut t = txn.open_table(MESSAGES)?;
             t.remove(id)?;
         }
@@ -1055,11 +1295,21 @@ impl Store {
     /// This is a substring search, not the word search of
     /// [`Store::search_messages`]: a query such as `"eceipt"` or
     /// `"HELLO"` matches `"Hello receipt"` even though it is not a
-    /// whole word. The word index cannot answer substrings, so
-    /// this scans the decrypted bodies — the store is local and
-    /// its values are decrypted in memory anyway — then sorts by
-    /// send time and applies the page. An empty query matches
-    /// nothing; a page past the end is empty.
+    /// whole word. A needle of 3+ characters is answered from
+    /// the keyed trigram index: the posting lists of the
+    /// needle's trigrams are intersected and only the
+    /// candidate records are decrypted, then each candidate
+    /// is verified with the exact substring predicate (the
+    /// index can over-approximate — a body holding every
+    /// trigram of the needle in different places — but never
+    /// under-approximate, since a matching body contains
+    /// every needle trigram). A 1–2 character needle has no
+    /// trigram, so it falls back to the streaming scan: one
+    /// record at a time under one read transaction, keeping
+    /// only matches, peak memory the match set. Either way
+    /// the results are identical, sorted by send time, then
+    /// paged. An empty query matches nothing; a page past
+    /// the end is empty.
     ///
     /// # Errors
     ///
@@ -1074,12 +1324,48 @@ impl Store {
         if needle.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let mut messages: Vec<MessageRecord> = self
-            .list_messages()?
-            .into_iter()
-            .filter(|m| m.body.to_lowercase().contains(&needle))
-            .collect();
-        messages.sort_by_key(|m| (m.sent_millis, m.id.clone()));
+        if needle.chars().count() >= 3 {
+            let hashes = {
+                let guard = self.lock_key();
+                trigram_hashes(&needle, &trigram_index_subkey(&guard))
+            };
+            let ids: Vec<String> = self
+                .matching_index_entries(TRIGRAM_INDEX, &hashes)?
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            let mut messages: Vec<MessageRecord> = self
+                .get_messages_by_ids(&ids)?
+                .into_iter()
+                .filter(|message| body_contains_needle(&message.body, &needle))
+                .collect();
+            messages.sort_by(|a, b| {
+                a.sent_millis
+                    .cmp(&b.sent_millis)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            return Ok(messages.into_iter().skip(offset).take(limit).collect());
+        }
+        let guard = self.lock_key();
+        let txn = self.db.begin_read()?;
+        let t = txn.open_table(MESSAGES)?;
+        let mut messages: Vec<MessageRecord> = Vec::new();
+        for item in t.iter()? {
+            let (k, ciphertext) = item?;
+            let mut aad = MESSAGES.name().as_bytes().to_vec();
+            aad.push(b':');
+            aad.extend_from_slice(k.value().as_bytes());
+            let json = decrypt(&guard, ciphertext.value(), &aad)?;
+            let message: MessageRecord = serde_json::from_slice(&json)?;
+            if body_contains_needle(&message.body, &needle) {
+                messages.push(message);
+            }
+        }
+        messages.sort_by(|a, b| {
+            a.sent_millis
+                .cmp(&b.sent_millis)
+                .then_with(|| a.id.cmp(&b.id))
+        });
         Ok(messages.into_iter().skip(offset).take(limit).collect())
     }
 
@@ -1091,16 +1377,15 @@ impl Store {
     /// Returns an error if the operation fails.
     pub fn list_messages_for(&self, conversation_id: &str) -> Result<Vec<MessageRecord>> {
         let prefix = format!("{conversation_id}:");
-        let ids = self.index_values_with_prefix(MSG_BY_CONV, &prefix)?;
-        let mut messages = Vec::with_capacity(ids.len());
-        for id in ids {
-            let id = String::from_utf8_lossy(&id).into_owned();
-            if let Some(message) = self.get_message(&id)? {
-                messages.push(message);
-            }
-        }
-        messages.sort_by_key(|m| m.sent_millis);
-        Ok(messages)
+        // Index keys are `conversation:timestamp:id`, so range
+        // order already is send order — no re-sort, and the
+        // records are fetched in one transaction.
+        let ids: Vec<String> = self
+            .index_values_with_prefix(MSG_BY_CONV, &prefix)?
+            .iter()
+            .map(|id| String::from_utf8_lossy(id).into_owned())
+            .collect();
+        self.get_messages_by_ids(&ids)
     }
 
     /// The newest message in one conversation, if any.
@@ -1152,16 +1437,25 @@ impl Store {
             return Ok(Vec::new());
         }
         let prefix = format!("{conversation_id}:");
-        let ids = self.index_values_with_prefix(MSG_BY_CONV, &prefix)?;
-        let mut messages = Vec::with_capacity(limit.min(ids.len()));
-        for id in ids.into_iter().skip(offset).take(limit) {
-            let id = String::from_utf8_lossy(&id).into_owned();
-            if let Some(message) = self.get_message(&id)? {
-                messages.push(message);
+        // Walk the index range and collect only the page's ids:
+        // collecting every id of a long conversation to take a
+        // page from it made paging O(history) in allocations.
+        let mut ids: Vec<String> = Vec::with_capacity(limit.min(1024));
+        {
+            let txn = self.db.begin_read()?;
+            let t = txn.open_table(MSG_BY_CONV)?;
+            for item in t.range(prefix.as_str()..)?.skip(offset) {
+                let (k, v) = item?;
+                if !k.value().starts_with(&prefix) {
+                    break;
+                }
+                ids.push(String::from_utf8_lossy(v.value()).into_owned());
+                if ids.len() == limit {
+                    break;
+                }
             }
         }
-        messages.sort_by_key(|m| m.sent_millis);
-        Ok(messages)
+        self.get_messages_by_ids(&ids)
     }
 
     /// The newest `limit` messages of one conversation strictly
@@ -1206,14 +1500,7 @@ impl Store {
         let has_more = ids.len() > limit;
         ids.truncate(limit);
         ids.reverse();
-        let mut messages = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Some(message) = self.get_message(&id)? {
-                messages.push(message);
-            }
-        }
-        messages.sort_by_key(|m| m.sent_millis);
-        Ok((messages, has_more))
+        Ok((self.get_messages_by_ids(&ids)?, has_more))
     }
 
     /// Apply a delivery/read receipt: set the stored status of
@@ -1252,29 +1539,57 @@ impl Store {
         if words.is_empty() {
             return Ok(Vec::new());
         }
-        let mut matching: Option<std::collections::HashSet<String>> = None;
-        for word in &words {
-            let prefix = format!("{}:", aether_crypto::hash::blake3_hex(word.as_bytes()));
-            let ids: std::collections::HashSet<String> = self
-                .index_values_with_prefix(WORD_INDEX, &prefix)?
-                .into_iter()
-                .map(|id| String::from_utf8_lossy(&id).into_owned())
-                .collect();
-            matching = Some(match matching {
-                None => ids,
-                Some(prev) => prev.intersection(&ids).cloned().collect(),
-            });
+        let ids: Vec<String> = self
+            .matching_word_index_entries(&words)?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        let mut messages = self.get_messages_by_ids(&ids)?;
+        messages.sort_by(|a, b| {
+            a.sent_millis
+                .cmp(&b.sent_millis)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(messages)
+    }
+
+    /// Conversation ids containing a message whose body has
+    /// every word in `query` (same matching as
+    /// [`Store::search_messages`]), answered from the word
+    /// index alone: no message body is decrypted. This is the
+    /// chat-list search path — it runs per keystroke and only
+    /// ever needed the conversation set, yet used to decrypt
+    /// every matching record to read one field off it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn search_conversation_ids(
+        &self,
+        query: &str,
+    ) -> Result<std::collections::HashSet<String>> {
+        let words = tokenize(query);
+        if words.is_empty() {
+            return Ok(std::collections::HashSet::new());
         }
-        let mut messages = Vec::new();
-        if let Some(ids) = matching {
-            for id in ids {
-                if let Some(message) = self.get_message(&id)? {
-                    messages.push(message);
-                }
+        let entries = self.matching_word_index_entries(&words)?;
+        let mut conversations = std::collections::HashSet::new();
+        let mut legacy_ids: Vec<String> = Vec::new();
+        for (id, conversation) in entries {
+            if conversation.is_empty() {
+                // Legacy v1 index value (bare message id): the
+                // open-time rebuild rewrites these, but resolve
+                // from the record rather than dropping a match
+                // if one ever survives.
+                legacy_ids.push(id);
+            } else {
+                conversations.insert(conversation);
             }
         }
-        messages.sort_by_key(|m| m.sent_millis);
-        Ok(messages)
+        for message in self.get_messages_by_ids(&legacy_ids)? {
+            conversations.insert(message.conversation_id);
+        }
+        Ok(conversations)
     }
 
     /// List media records referenced by messages in one conversation,
@@ -1461,6 +1776,90 @@ impl Store {
                 }
                 t.remove(old_key.as_str())?;
             }
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// One-time `word_index` v2 rebuild: v1 entries tokenised on
+    /// bare `is_alphanumeric` (shredding Bengali words at their
+    /// combining marks, so whole-word search never matched them)
+    /// and carried only the message id. When the v2 marker is
+    /// absent, clear the index and rebuild it from the decrypted
+    /// messages with whole-script tokens and
+    /// conversation-carrying values, setting the marker in the
+    /// same transaction — a crash mid-rebuild leaves no marker,
+    /// so the next open simply rebuilds again. With the marker
+    /// present this is one header-table read.
+    fn migrate_word_index_v2(&self) -> Result<()> {
+        {
+            let txn = self.db.begin_read()?;
+            let t = txn.open_table(STORE_HEADER)?;
+            if t.get(WORD_INDEX_V2_KEY)?.is_some() {
+                return Ok(());
+            }
+        }
+        let messages = self.list_messages()?;
+        let txn = self.db.begin_write()?;
+        {
+            let mut t = txn.open_table(WORD_INDEX)?;
+            t.retain(|_, _| false)?;
+            for message in &messages {
+                let value = word_index_value(message);
+                for key in word_index_keys(message) {
+                    t.insert(key.as_str(), value.as_bytes())?;
+                }
+            }
+        }
+        {
+            let mut t = txn.open_table(STORE_HEADER)?;
+            t.insert(WORD_INDEX_V2_KEY, b"1".as_slice())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// One-time `trigram_index` build: stores written before
+    /// the index existed have no marker (and an empty table,
+    /// created by `init_tables`), so substring search would
+    /// find nothing through it. When the marker is absent,
+    /// clear the table and build it from the decrypted
+    /// messages under the current store key's subkey, setting
+    /// the marker in the same transaction — a crash
+    /// mid-build leaves no marker, so the next open simply
+    /// builds again. With the marker present this is one
+    /// header-table read. Messages stored after this build
+    /// maintain the index incrementally
+    /// (`insert_message_indexes` / `remove_message_indexes`).
+    fn migrate_trigram_index_v1(&self) -> Result<()> {
+        {
+            let txn = self.db.begin_read()?;
+            let t = txn.open_table(STORE_HEADER)?;
+            if t.get(TRIGRAM_INDEX_V1_KEY)?.is_some() {
+                return Ok(());
+            }
+        }
+        // Derive before `list_messages`, which takes the key
+        // lock itself.
+        let trigram_subkey = {
+            let guard = self.lock_key();
+            trigram_index_subkey(&guard)
+        };
+        let messages = self.list_messages()?;
+        let txn = self.db.begin_write()?;
+        {
+            let mut t = txn.open_table(TRIGRAM_INDEX)?;
+            t.retain(|_, _| false)?;
+            for message in &messages {
+                let value = word_index_value(message);
+                for key in trigram_index_keys(message, &trigram_subkey) {
+                    t.insert(key.as_str(), value.as_bytes())?;
+                }
+            }
+        }
+        {
+            let mut t = txn.open_table(STORE_HEADER)?;
+            t.insert(TRIGRAM_INDEX_V1_KEY, b"1".as_slice())?;
         }
         txn.commit()?;
         Ok(())
@@ -1976,7 +2375,7 @@ impl Store {
             if replace {
                 for table in VALUE_TABLES
                     .iter()
-                    .chain([MSG_BY_CONV, WORD_INDEX, MEDIA_BY_CONV].iter())
+                    .chain([MSG_BY_CONV, WORD_INDEX, TRIGRAM_INDEX, MEDIA_BY_CONV].iter())
                 {
                     let mut t = txn.open_table(*table)?;
                     let keys: Vec<String> = t
@@ -2004,9 +2403,10 @@ impl Store {
                 }
             }
             if let Some(rows) = tables.get(MESSAGES.name()) {
+                let trigram_subkey = trigram_index_subkey(&guard);
                 for (_, value) in rows {
                     let message: MessageRecord = serde_json::from_value(value.clone())?;
-                    Self::insert_message_indexes(&txn, &message)?;
+                    Self::insert_message_indexes(&txn, &message, &trigram_subkey)?;
                 }
             }
         }
@@ -2081,7 +2481,7 @@ impl Store {
         if replace {
             for table in VALUE_TABLES
                 .iter()
-                .chain([MSG_BY_CONV, WORD_INDEX, MEDIA_BY_CONV].iter())
+                .chain([MSG_BY_CONV, WORD_INDEX, TRIGRAM_INDEX, MEDIA_BY_CONV].iter())
             {
                 let mut t = txn.open_table(*table).map_err(crate::StoreError::from)?;
                 t.retain(|_, _| false).map_err(crate::StoreError::from)?;
@@ -2089,6 +2489,7 @@ impl Store {
         }
         let mut writer = BackupRowWriter {
             txn: &txn,
+            trigram_subkey: trigram_index_subkey(&guard),
             store_key: Zeroizing::new(*guard),
             written: 0,
         };
@@ -2137,6 +2538,8 @@ impl<E> From<crate::StoreError> for BackupStreamError<E> {
 pub struct BackupRowWriter<'a> {
     txn: &'a WriteTransaction,
     store_key: Zeroizing<[u8; 32]>,
+    /// Derived once for the whole restore, not per message row.
+    trigram_subkey: Zeroizing<[u8; 32]>,
     written: usize,
 }
 
@@ -2169,7 +2572,7 @@ impl BackupRowWriter<'_> {
             t.insert(key, ciphertext.as_slice())?;
         }
         if let Some(message) = &message {
-            Store::insert_message_indexes(self.txn, message)?;
+            Store::insert_message_indexes(self.txn, message, &self.trigram_subkey)?;
         }
         self.written += 1;
         Ok(())
@@ -2218,7 +2621,7 @@ mod tests {
     #[test]
     fn contacts_round_trip_and_encryption_at_rest() {
         let (_dir, path) = temp_db("contacts");
-        let store = Store::open(&path, [42u8; 32]).unwrap();
+        let store = Store::open(&path, zeroize::Zeroizing::new([42u8; 32])).unwrap();
         let contact = ContactRecord {
             peer_id: "peer-1".into(),
             display_name: "Alice".into(),
@@ -2245,7 +2648,7 @@ mod tests {
     #[test]
     fn contacts_generation_bumps_on_contact_mutation_and_restore() {
         let (_dir, path) = temp_db("contacts-generation");
-        let store = Store::open(&path, [42u8; 32]).unwrap();
+        let store = Store::open(&path, zeroize::Zeroizing::new([42u8; 32])).unwrap();
         let start = store.contacts_generation();
         let mut contact = ContactRecord {
             peer_id: "peer-1".into(),
@@ -2284,7 +2687,7 @@ mod tests {
     #[test]
     fn export_import_all_tables_replace_rebuilds_indexes() {
         let (_dir, path) = temp_db("backup-tables");
-        let store = Store::open(&path, [7u8; 32]).unwrap();
+        let store = Store::open(&path, zeroize::Zeroizing::new([7u8; 32])).unwrap();
         store
             .put_message(&message("m1", "c1", "hello backup", 10))
             .unwrap();
@@ -2319,7 +2722,7 @@ mod tests {
     #[test]
     fn streaming_backup_rows_round_trip_and_rollback() {
         let (_dir, path) = temp_db("backup-streaming");
-        let store = Store::open(&path, [7u8; 32]).unwrap();
+        let store = Store::open(&path, zeroize::Zeroizing::new([7u8; 32])).unwrap();
         store
             .put_message(&message("m1", "c1", "hello streaming", 10))
             .unwrap();
@@ -2372,7 +2775,7 @@ mod tests {
     #[test]
     fn app_state_round_trip_encrypted_and_rekeyed() {
         let (_dir, path) = temp_db("app-state");
-        let store = Store::open(&path, [7u8; 32]).unwrap();
+        let store = Store::open(&path, zeroize::Zeroizing::new([7u8; 32])).unwrap();
         let peers = std::collections::HashMap::from([(
             "peer-1".to_string(),
             "aether2:secret-invite".to_string(),
@@ -2392,7 +2795,7 @@ mod tests {
         );
         // Rekey carries app-state blobs too (APP_STATE is a value
         // table), and the plaintext invite never hits disk.
-        store.rekey([8u8; 32]).unwrap();
+        store.rekey(zeroize::Zeroizing::new([8u8; 32])).unwrap();
         assert!(
             store
                 .get_app_state::<std::collections::HashMap<String, String>>("known_peers")
@@ -2407,7 +2810,7 @@ mod tests {
     #[test]
     fn rekey_moves_all_records_to_the_new_key() {
         let (_dir, path) = temp_db("rekey");
-        let store = Store::open(&path, [11u8; 32]).unwrap();
+        let store = Store::open(&path, zeroize::Zeroizing::new([11u8; 32])).unwrap();
         let contact = ContactRecord {
             peer_id: "peer-1".into(),
             display_name: "Alice".into(),
@@ -2424,7 +2827,7 @@ mod tests {
         store.put_settings(&SettingsRecord::default()).unwrap();
         // Re-key to a different key: every record must survive, and
         // the old key must no longer open the store.
-        store.rekey([22u8; 32]).unwrap();
+        store.rekey(zeroize::Zeroizing::new([22u8; 32])).unwrap();
         assert_eq!(store.get_contact("peer-1").unwrap(), Some(contact));
         assert_eq!(
             store.get_message("m1").unwrap().unwrap().body,
@@ -2435,7 +2838,7 @@ mod tests {
             .put_message(&message("m2", "conv-a", "after rekey", 200))
             .unwrap();
         drop(store);
-        let reopened = Store::open(&path, [22u8; 32]).unwrap();
+        let reopened = Store::open(&path, zeroize::Zeroizing::new([22u8; 32])).unwrap();
         assert_eq!(
             reopened.get_message("m2").unwrap().unwrap().body,
             "after rekey"
@@ -2447,17 +2850,17 @@ mod tests {
         drop(reopened);
         // Audit C5/H5: the old key is rejected at open by the header
         // canary, not discovered later on read.
-        assert!(Store::open(&path, [11u8; 32]).is_err());
+        assert!(Store::open(&path, zeroize::Zeroizing::new([11u8; 32])).is_err());
     }
 
     #[test]
     fn rekey_to_the_same_key_is_a_noop() {
         let (_dir, path) = temp_db("rekey-noop");
-        let store = Store::open(&path, [11u8; 32]).unwrap();
+        let store = Store::open(&path, zeroize::Zeroizing::new([11u8; 32])).unwrap();
         store
             .put_message(&message("m1", "conv-a", "unchanged", 100))
             .unwrap();
-        store.rekey([11u8; 32]).unwrap();
+        store.rekey(zeroize::Zeroizing::new([11u8; 32])).unwrap();
         assert_eq!(store.get_message("m1").unwrap().unwrap().body, "unchanged");
     }
 
@@ -2482,7 +2885,7 @@ mod tests {
         // so a different derived key and header.
         let (_dir2, path2) = temp_db("passphrase-2");
         let store2 = Store::open_with_passphrase(&path2, "correct horse battery").unwrap();
-        let header1 = Store::open_unverified(&path, [0u8; 32])
+        let header1 = Store::open_unverified(&path, Zeroizing::new([0u8; 32]))
             .unwrap()
             .read_header()
             .unwrap()
@@ -2514,7 +2917,7 @@ mod tests {
         );
         // The old HKDF key no longer opens the migrated store.
         drop(migrated);
-        assert!(Store::open(&path, legacy_key).is_err());
+        assert!(Store::open(&path, Zeroizing::new(legacy_key)).is_err());
         let reopened = Store::open_with_passphrase(&path, "hunter2-hunter2").unwrap();
         assert_eq!(
             reopened.get_message("m1").unwrap().unwrap().body,
@@ -2527,20 +2930,20 @@ mod tests {
     #[test]
     fn explicit_store_rejects_wrong_key_and_passphrase_open() {
         let (_dir, path) = temp_db("explicit");
-        let store = Store::open(&path, [9u8; 32]).unwrap();
+        let store = Store::open(&path, zeroize::Zeroizing::new([9u8; 32])).unwrap();
         store
             .put_message(&message("m1", "conv-a", "body", 100))
             .unwrap();
         drop(store);
-        assert!(Store::open(&path, [8u8; 32]).is_err());
+        assert!(Store::open(&path, zeroize::Zeroizing::new([8u8; 32])).is_err());
         assert!(Store::open_with_passphrase(&path, "any passphrase").is_err());
-        assert!(Store::open(&path, [9u8; 32]).is_ok());
+        assert!(Store::open(&path, zeroize::Zeroizing::new([9u8; 32])).is_ok());
     }
 
     #[test]
     fn list_messages_for_uses_conversation_index() {
         let (_dir, path) = temp_db("conv-index");
-        let store = Store::open(&path, [1u8; 32]).unwrap();
+        let store = Store::open(&path, zeroize::Zeroizing::new([1u8; 32])).unwrap();
         store
             .put_message(&message("m1", "conv-a", "first", 300))
             .unwrap();
@@ -2567,7 +2970,7 @@ mod tests {
     #[test]
     fn get_conversation_reads_one_record_among_large_rosters() {
         let (_dir, path) = temp_db("get-conversation");
-        let store = Store::open(&path, [4u8; 32]).unwrap();
+        let store = Store::open(&path, zeroize::Zeroizing::new([4u8; 32])).unwrap();
         let conversation = |id: &str, members: Vec<String>| ConversationRecord {
             id: id.to_string(),
             kind: "group".to_string(),
@@ -2609,7 +3012,7 @@ mod tests {
     #[test]
     fn search_messages_uses_word_index() {
         let (_dir, path) = temp_db("word-index");
-        let store = Store::open(&path, [2u8; 32]).unwrap();
+        let store = Store::open(&path, zeroize::Zeroizing::new([2u8; 32])).unwrap();
         store
             .put_message(&message("m1", "conv-a", "Hello, brave new World!", 1))
             .unwrap();
@@ -2639,9 +3042,85 @@ mod tests {
     }
 
     #[test]
+    fn search_conversation_ids_and_bengali_whole_words() {
+        let (_dir, path) = temp_db("conv-search");
+        let store = Store::open(&path, zeroize::Zeroizing::new([7u8; 32])).unwrap();
+        store
+            .put_message(&message("m1", "conv-a", "আমি কাল স্কুলে যাব", 1))
+            .unwrap();
+        store
+            .put_message(&message("m2", "conv-b", "স্কুলে ছুটি আজ", 2))
+            .unwrap();
+        store
+            .put_message(&message("m3", "conv-c", "বাজারে যাব", 3))
+            .unwrap();
+        // Bengali whole word: combining marks stay inside the
+        // token, so the word index finds it (v1 tokenisation
+        // shredded it and never matched).
+        let hits = store.search_messages("স্কুলে").unwrap();
+        assert_eq!(
+            hits.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["m1", "m2"]
+        );
+        // Conversation set from the index alone, AND semantics.
+        let convs = store.search_conversation_ids("স্কুলে").unwrap();
+        assert_eq!(
+            convs,
+            ["conv-a".to_string(), "conv-b".to_string()]
+                .into_iter()
+                .collect()
+        );
+        assert_eq!(
+            store.search_conversation_ids("স্কুলে ছুটি").unwrap(),
+            ["conv-b".to_string()].into_iter().collect()
+        );
+        assert!(store.search_conversation_ids("missing").unwrap().is_empty());
+        assert!(store.search_conversation_ids("   ").unwrap().is_empty());
+    }
+
+    #[test]
+    fn word_index_v2_rebuild_migrates_legacy_entries() {
+        let (_dir, path) = temp_db("word-index-v2");
+        {
+            let store = Store::open(&path, zeroize::Zeroizing::new([8u8; 32])).unwrap();
+            store
+                .put_message(&message("m1", "conv-a", "আমি স্কুলে যাই", 1))
+                .unwrap();
+            // Simulate a v1 store: drop the marker and replace
+            // the index with a legacy bare-id entry under a
+            // shredded fragment, as the old tokeniser wrote.
+            let txn = store.db.begin_write().unwrap();
+            {
+                let mut t = txn.open_table(WORD_INDEX).unwrap();
+                t.retain(|_, _| false).unwrap();
+                let fragment = format!("{}:m1", aether_crypto::hash::blake3_hex("স্ক".as_bytes()));
+                t.insert(fragment.as_str(), b"m1".as_slice()).unwrap();
+            }
+            {
+                let mut t = txn.open_table(STORE_HEADER).unwrap();
+                t.remove(WORD_INDEX_V2_KEY).unwrap();
+            }
+            txn.commit().unwrap();
+            // Legacy state really is unsearchable by whole word.
+            assert_eq!(store.search_messages("স্কুলে").unwrap().len(), 0);
+        }
+        // Reopen rebuilds once: whole word and conversation set
+        // both answer, and a second reopen is a no-op that
+        // keeps answering.
+        for _ in 0..2 {
+            let store = Store::open(&path, zeroize::Zeroizing::new([8u8; 32])).unwrap();
+            assert_eq!(store.search_messages("স্কুলে").unwrap().len(), 1);
+            assert_eq!(
+                store.search_conversation_ids("স্কুলে").unwrap(),
+                ["conv-a".to_string()].into_iter().collect()
+            );
+        }
+    }
+
+    #[test]
     fn search_messages_paged_is_substring_case_insensitive() {
         let (_dir, path) = temp_db("search-paged");
-        let store = Store::open(&path, [5u8; 32]).unwrap();
+        let store = Store::open(&path, zeroize::Zeroizing::new([5u8; 32])).unwrap();
         store
             .put_message(&message("m1", "conv-a", "Hello, brave new World!", 1))
             .unwrap();
@@ -2677,9 +3156,124 @@ mod tests {
     }
 
     #[test]
+    fn substring_search_trigram_index_matches_scan_semantics() {
+        let (_dir, path) = temp_db("search-trigram");
+        let store = Store::open(&path, zeroize::Zeroizing::new([7u8; 32])).unwrap();
+        store
+            .put_message(&message("m1", "conv-a", "Hello receipt, world!", 1))
+            .unwrap();
+        store
+            .put_message(&message("m2", "conv-a", "আমি কাল স্কুলে যাব", 2))
+            .unwrap();
+        // Holds every trigram of "abcd" ("abc", "bcd") in
+        // different places but not the substring itself: the
+        // index nominates it, verification must reject it.
+        store
+            .put_message(&message("m3", "conv-a", "abc bcd", 3))
+            .unwrap();
+        // Phrase substring across the space, case-insensitive.
+        let hits = store.search_messages_paged("ECEIPT, WO", 0, 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "m1");
+        // Bengali substring over combining marks.
+        let hits = store.search_messages_paged("স্কুল", 0, 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "m2");
+        // Trigram false positive filtered out.
+        assert_eq!(store.search_messages_paged("abcd", 0, 10).unwrap().len(), 0);
+        // 1–2 character needles have no trigram and still work
+        // through the streaming-scan fallback.
+        assert_eq!(store.search_messages_paged("স্", 0, 10).unwrap().len(), 1);
+        assert_eq!(store.search_messages_paged("ab", 0, 10).unwrap().len(), 1);
+        // Editing a message moves its trigram entries: the old
+        // substring stops matching, the new one matches.
+        store
+            .put_message(&message("m1", "conv-a", "goodbye receipt", 1))
+            .unwrap();
+        assert_eq!(
+            store.search_messages_paged("hello", 0, 10).unwrap().len(),
+            0
+        );
+        assert_eq!(
+            store.search_messages_paged("goodbye", 0, 10).unwrap().len(),
+            1
+        );
+        // Deleting removes them.
+        assert!(store.delete_message("m1").unwrap());
+        assert_eq!(
+            store.search_messages_paged("receipt", 0, 10).unwrap().len(),
+            0
+        );
+        // The index keys are keyed hashes: the plain BLAKE3 of
+        // a known trigram must not appear as a key prefix, or
+        // the file alone would dictionary-reverse the bodies.
+        let plain = format!("{}:", aether_crypto::hash::blake3_hex("স্কু".as_bytes()));
+        assert!(
+            store
+                .index_keys_with_prefix(TRIGRAM_INDEX, &plain)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn trigram_index_builds_on_open_for_legacy_store_and_survives_rekey() {
+        let (_dir, path) = temp_db("search-trigram-legacy");
+        {
+            let store = Store::open(&path, zeroize::Zeroizing::new([9u8; 32])).unwrap();
+            store
+                .put_message(&message("m1", "conv-a", "zebra crossing ahead", 1))
+                .unwrap();
+            // Simulate a store written before the trigram
+            // index: empty table, no marker.
+            let txn = store.db.begin_write().unwrap();
+            {
+                let mut t = txn.open_table(TRIGRAM_INDEX).unwrap();
+                t.retain(|_, _| false).unwrap();
+            }
+            {
+                let mut t = txn.open_table(STORE_HEADER).unwrap();
+                t.remove(TRIGRAM_INDEX_V1_KEY).unwrap();
+            }
+            txn.commit().unwrap();
+            // Without the index the trigram path finds nothing
+            // (this is the state the open-time build repairs).
+            assert_eq!(
+                store.search_messages_paged("zebra", 0, 10).unwrap().len(),
+                0
+            );
+        }
+        // Reopen builds the index once; a second reopen is a
+        // no-op that keeps answering.
+        for _ in 0..2 {
+            let store = Store::open(&path, zeroize::Zeroizing::new([9u8; 32])).unwrap();
+            assert_eq!(
+                store.search_messages_paged("zebra", 0, 10).unwrap().len(),
+                1
+            );
+        }
+        // Rekey rebuilds the index under the new subkey:
+        // substring search keeps working in the same session
+        // and after reopening with the new key.
+        {
+            let store = Store::open(&path, zeroize::Zeroizing::new([9u8; 32])).unwrap();
+            store.rekey(zeroize::Zeroizing::new([10u8; 32])).unwrap();
+            assert_eq!(
+                store.search_messages_paged("zebra", 0, 10).unwrap().len(),
+                1
+            );
+        }
+        let store = Store::open(&path, zeroize::Zeroizing::new([10u8; 32])).unwrap();
+        assert_eq!(
+            store.search_messages_paged("zebra", 0, 10).unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
     fn list_messages_for_paged_pages_by_send_time() {
         let (_dir, path) = temp_db("conv-paged");
-        let store = Store::open(&path, [6u8; 32]).unwrap();
+        let store = Store::open(&path, zeroize::Zeroizing::new([6u8; 32])).unwrap();
         for (id, sent) in [("m1", 300u64), ("m2", 100), ("m3", 200), ("m4", 400)] {
             store
                 .put_message(&message(id, "conv-a", "body", sent))
@@ -2718,7 +3312,7 @@ mod tests {
     #[test]
     fn list_messages_for_before_pages_newest_first() {
         let (_dir, path) = temp_db("conv-before");
-        let store = Store::open(&path, [6u8; 32]).unwrap();
+        let store = Store::open(&path, zeroize::Zeroizing::new([6u8; 32])).unwrap();
         for (id, sent) in [("m1", 100u64), ("m2", 200), ("m3", 200), ("m4", 400)] {
             store
                 .put_message(&message(id, "conv-a", "body", sent))
@@ -2759,7 +3353,7 @@ mod tests {
     #[test]
     fn update_message_status_receipt_transitions() {
         let (_dir, path) = temp_db("receipt-status");
-        let store = Store::open(&path, [7u8; 32]).unwrap();
+        let store = Store::open(&path, zeroize::Zeroizing::new([7u8; 32])).unwrap();
         store
             .put_message(&message("m1", "conv-a", "hello", 1))
             .unwrap();
@@ -2780,7 +3374,7 @@ mod tests {
     #[test]
     fn list_media_for_uses_media_index() {
         let (_dir, path) = temp_db("media-index");
-        let store = Store::open(&path, [3u8; 32]).unwrap();
+        let store = Store::open(&path, zeroize::Zeroizing::new([3u8; 32])).unwrap();
         let media = MediaRecord {
             id: "media-1".into(),
             kind: "image".into(),
@@ -2806,7 +3400,7 @@ mod tests {
     #[test]
     fn reactions_round_trip() {
         let (_dir, path) = temp_db("reactions");
-        let store = Store::open(&path, [4u8; 32]).unwrap();
+        let store = Store::open(&path, zeroize::Zeroizing::new([4u8; 32])).unwrap();
         let r1 = ReactionRecord {
             message_id: "m1".into(),
             peer_id: "peer-a".into(),
@@ -2857,7 +3451,7 @@ mod tests {
     #[test]
     fn undelivered_reaction_ids_are_page_scoped() {
         let (_dir, path) = temp_db("undelivered-reactions");
-        let store = Store::open(&path, [7u8; 32]).unwrap();
+        let store = Store::open(&path, zeroize::Zeroizing::new([7u8; 32])).unwrap();
         // m1: one failed attempt (marked). m2: queued only,
         // no attempt yet (not marked). m3: failed but not on
         // the displayed page (not returned).
@@ -2887,7 +3481,7 @@ mod tests {
     #[test]
     fn pending_reactions_supersede_per_message_peer_and_emoji() {
         let (_dir, path) = temp_db("pending-reactions");
-        let store = Store::open(&path, [7u8; 32]).unwrap();
+        let store = Store::open(&path, zeroize::Zeroizing::new([7u8; 32])).unwrap();
         // Toggling the same reaction twice supersedes the row: the
         // `added` flag flips instead of queueing a second delivery.
         store
@@ -2914,7 +3508,7 @@ mod tests {
         drop(store);
         let raw = std::fs::read(&path).unwrap();
         assert!(!raw.windows(11).any(|w| w == b"dial failed"));
-        let reopened = Store::open(&path, [7u8; 32]).unwrap();
+        let reopened = Store::open(&path, zeroize::Zeroizing::new([7u8; 32])).unwrap();
         assert_eq!(reopened.list_pending_reactions().unwrap().len(), 2);
         reopened
             .remove_pending_reaction("m1", "peer-b", "❤️")
@@ -2931,7 +3525,7 @@ mod tests {
     #[test]
     fn pending_reactions_are_per_member_for_group_fan_out() {
         let (_dir, path) = temp_db("pending-reactions-members");
-        let store = Store::open(&path, [7u8; 32]).unwrap();
+        let store = Store::open(&path, zeroize::Zeroizing::new([7u8; 32])).unwrap();
         // The same reaction on the same message, owed to three
         // group members: three independent rows, none superseding
         // another however the toggles interleave.
@@ -2974,7 +3568,7 @@ mod tests {
     #[test]
     fn legacy_pending_reaction_rows_migrate_to_per_member_key() {
         let (_dir, path) = temp_db("pending-reactions-legacy");
-        let store = Store::open(&path, [7u8; 32]).unwrap();
+        let store = Store::open(&path, zeroize::Zeroizing::new([7u8; 32])).unwrap();
         // A row as an older build wrote it: keyed by
         // (message, emoji) only, peer inside the record.
         let legacy = pending_reaction("m1", "❤️", true);
@@ -3006,7 +3600,7 @@ mod tests {
         // survives unchanged and a second member's row now
         // coexists with it.
         drop(store);
-        let reopened = Store::open(&path, [7u8; 32]).unwrap();
+        let reopened = Store::open(&path, zeroize::Zeroizing::new([7u8; 32])).unwrap();
         let migrated = reopened
             .get_pending_reaction("m1", "peer-b", "❤️")
             .unwrap()
@@ -3018,18 +3612,18 @@ mod tests {
         assert_eq!(reopened.list_pending_reactions().unwrap().len(), 2);
         // Migration is idempotent across another reopen.
         drop(reopened);
-        let again = Store::open(&path, [7u8; 32]).unwrap();
+        let again = Store::open(&path, zeroize::Zeroizing::new([7u8; 32])).unwrap();
         assert_eq!(again.list_pending_reactions().unwrap().len(), 2);
     }
 
     #[test]
     fn pending_reactions_survive_rekey() {
         let (_dir, path) = temp_db("pending-reactions-rekey");
-        let store = Store::open(&path, [7u8; 32]).unwrap();
+        let store = Store::open(&path, zeroize::Zeroizing::new([7u8; 32])).unwrap();
         store
             .put_pending_reaction(&pending_reaction("m1", "❤️", true))
             .unwrap();
-        store.rekey([8u8; 32]).unwrap();
+        store.rekey(zeroize::Zeroizing::new([8u8; 32])).unwrap();
         assert_eq!(store.list_pending_reactions().unwrap().len(), 1);
     }
 
@@ -3053,7 +3647,7 @@ mod tests {
     #[test]
     fn pending_group_deliveries_round_trip_per_member() {
         let (_dir, path) = temp_db("pending-group");
-        let store = Store::open(&path, [7u8; 32]).unwrap();
+        let store = Store::open(&path, zeroize::Zeroizing::new([7u8; 32])).unwrap();
         store
             .put_pending_group_delivery(&pending_group_delivery("g1", "m1", "peer-b"))
             .unwrap();
@@ -3094,7 +3688,7 @@ mod tests {
     #[test]
     fn scheduled_messages_round_trip_in_send_order() {
         let (_dir, path) = temp_db("scheduled");
-        let store = Store::open(&path, [7u8; 32]).unwrap();
+        let store = Store::open(&path, zeroize::Zeroizing::new([7u8; 32])).unwrap();
         store.put_scheduled_message(&scheduled("s2", 300)).unwrap();
         store.put_scheduled_message(&scheduled("s1", 100)).unwrap();
         store.put_scheduled_message(&scheduled("s3", 200)).unwrap();
@@ -3133,7 +3727,7 @@ mod tests {
     #[test]
     fn scheduled_messages_and_drafts_survive_rekey() {
         let (_dir, path) = temp_db("scheduled-rekey");
-        let store = Store::open(&path, [7u8; 32]).unwrap();
+        let store = Store::open(&path, zeroize::Zeroizing::new([7u8; 32])).unwrap();
         store.put_scheduled_message(&scheduled("s1", 100)).unwrap();
         store
             .put_draft(&DraftRecord {
@@ -3142,7 +3736,7 @@ mod tests {
                 updated_millis: 5,
             })
             .unwrap();
-        store.rekey([8u8; 32]).unwrap();
+        store.rekey(zeroize::Zeroizing::new([8u8; 32])).unwrap();
         assert_eq!(store.list_scheduled_messages().unwrap().len(), 1);
         assert_eq!(store.get_draft("conv-a").unwrap().unwrap().body, "unsent");
     }
@@ -3150,7 +3744,7 @@ mod tests {
     #[test]
     fn drafts_are_one_row_per_conversation() {
         let (_dir, path) = temp_db("drafts");
-        let store = Store::open(&path, [7u8; 32]).unwrap();
+        let store = Store::open(&path, zeroize::Zeroizing::new([7u8; 32])).unwrap();
         assert!(store.get_draft("conv-a").unwrap().is_none());
         store
             .put_draft(&DraftRecord {
@@ -3192,7 +3786,7 @@ mod tests {
     #[test]
     fn delete_message_removes_row_and_indexes() {
         let (_dir, path) = temp_db("delete-message");
-        let store = Store::open(&path, [7u8; 32]).unwrap();
+        let store = Store::open(&path, zeroize::Zeroizing::new([7u8; 32])).unwrap();
         let msg = message("m-1", "c-1", "hello world", 1_000);
         store.put_message(&msg).unwrap();
         assert_eq!(store.list_messages_for("c-1").unwrap().len(), 1);
@@ -3217,7 +3811,7 @@ mod tests {
     #[test]
     fn group_records_round_trip() {
         let (_dir, path) = temp_db("group-records");
-        let store = Store::open(&path, [7u8; 32]).unwrap();
+        let store = Store::open(&path, zeroize::Zeroizing::new([7u8; 32])).unwrap();
         let group = GroupRecord {
             id: "g-1".into(),
             name: "Crew".into(),
@@ -3246,7 +3840,7 @@ mod tests {
     fn emoji_sets_round_trip() {
         use crate::records::EmojiSetRecord;
         let (_dir, path) = temp_db("emoji_sets");
-        let store = Store::open(&path, [42u8; 32]).unwrap();
+        let store = Store::open(&path, zeroize::Zeroizing::new([42u8; 32])).unwrap();
         let set = EmojiSetRecord {
             set_id: "emoji-set-1-party".into(),
             name: "Party".into(),
@@ -3269,7 +3863,7 @@ mod tests {
     #[test]
     fn sticker_packs_round_trip() {
         let (_dir, path) = temp_db("sticker-packs");
-        let store = Store::open(&path, [7u8; 32]).unwrap();
+        let store = Store::open(&path, zeroize::Zeroizing::new([7u8; 32])).unwrap();
         let pack = StickerPackRecord {
             pack_id: "aether-classic".into(),
             name: "aether classic".into(),
@@ -3292,7 +3886,7 @@ mod tests {
     #[test]
     fn media_by_hash_finds_received_sticker() {
         let (_dir, path) = temp_db("media-by-hash");
-        let store = Store::open(&path, [7u8; 32]).unwrap();
+        let store = Store::open(&path, zeroize::Zeroizing::new([7u8; 32])).unwrap();
         let media = MediaRecord {
             id: "media-uuid-1".into(),
             kind: "sticker".into(),
@@ -3363,7 +3957,7 @@ mod tests {
 
         // Format v2 must be rejected with the explicit migration
         // error — never silently recreated over the data.
-        match Store::open(&path, key) {
+        match Store::open(&path, Zeroizing::new(key)) {
             Err(crate::StoreError::Invalid(message)) => {
                 assert!(
                     message.contains("format v2"),
@@ -3382,7 +3976,7 @@ mod tests {
 
         // The upgraded (format v3) file opens through `Store` and
         // the pre-migration record reads back byte-for-byte.
-        let store = Store::open(&path, key).unwrap();
+        let store = Store::open(&path, Zeroizing::new(key)).unwrap();
         assert_eq!(store.get_contact("peer-fixture-1").unwrap(), Some(contact));
     }
 }

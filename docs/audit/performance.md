@@ -86,10 +86,15 @@ tied to a call site, not a benchmark.
    kept: `cargo tree -e features -i tokio` shows fs/process/
    signal etc. already unified in by dependencies, so
    trimming our list would not shrink the binary.
-9. **Search decrypts matches fully** (`search_messages` fetches
-   every matching record; `search_messages_paged` scans all
-   bodies). Cap chat-list search to conversation ids via the
-   word index without fetching bodies.
+9. ~~**Search decrypts matches fully**~~ — **fixed
+   2026-12-19**: word index v2 carries the conversation id,
+   `search_conversation_ids` answers chat-list search with
+   zero bodies decrypted, batch fetch in one transaction,
+   paged list collects only the page, substring search
+   streams — and since the trigram follow-up, a 3+
+   character substring needle intersects the keyed
+   trigram index and decrypts only verified candidates.
+   See `search-index-performance.md`.
 
 ## Already good
 
@@ -97,7 +102,7 @@ tied to a call site, not a benchmark.
   capped, painted in place (`media_gallery_app.rs`).
 - Video-note thumbnails cached by media id; call preview and
   timers throttled with change-only UI pushes.
-- Store indexes (`msg_by_conv`, word, media) avoid table scans;
+- Store indexes (`msg_by_conv`, word, trigram, media) avoid table scans;
   battery schedule gates DHT/heartbeat/dial/bulk work.
 - Send path runs on worker threads; UI thread only refreshes.
 

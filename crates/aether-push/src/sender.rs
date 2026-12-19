@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
-use crate::notifier::{LocalNotifier, MissedCallRequest, NotificationRequest};
+use crate::notifier::{IncomingCallRequest, LocalNotifier, MissedCallRequest, NotificationRequest};
 use crate::ringtone::{RingtoneController, RingtonePlayer};
 use crate::state::{PushState, load_push_state, save_push_state};
 use crate::unifiedpush::{UnifiedPushSender, WakePing};
@@ -136,6 +136,8 @@ pub type PushStatePersister = Arc<dyn Fn(&PushState) -> Result<(), PushError> + 
 enum NotifyOp {
     Request(NotificationRequest),
     MissedCall(MissedCallRequest),
+    IncomingCall(IncomingCallRequest),
+    CancelIncomingCall,
     CancelConversation(String),
     CancelMissedCall(String),
     CancelAllMissedCalls,
@@ -227,6 +229,12 @@ impl PushManager {
                     }
                     NotifyOp::MissedCall(request) => {
                         let _ = notifier.notify_missed_call(&request);
+                    }
+                    NotifyOp::IncomingCall(request) => {
+                        let _ = notifier.notify_incoming_call(&request);
+                    }
+                    NotifyOp::CancelIncomingCall => {
+                        let _ = notifier.cancel_incoming_call();
                     }
                     NotifyOp::CancelConversation(id) => {
                         let _ = notifier.cancel_conversation(&id);
@@ -465,6 +473,23 @@ impl PushManager {
     /// [`Self::notify_message`]: never block the caller.
     pub fn notify_missed_call(&self, request: MissedCallRequest) {
         let _ = self.notify_tx.send(NotifyOp::MissedCall(request));
+    }
+
+    /// Show the ringing incoming-call notification
+    /// (Android `CallStyle` + full-screen intent). Same
+    /// threading rule as [`Self::notify_message`], and the
+    /// serial worker keeps post/cancel order exact against
+    /// the missed-call notification that follows an
+    /// unanswered ring.
+    pub fn notify_incoming_call(&self, request: IncomingCallRequest) {
+        let _ = self.notify_tx.send(NotifyOp::IncomingCall(request));
+    }
+
+    /// Cancel the ringing incoming-call notification (the
+    /// call settled: answered, declined, hung up, expired,
+    /// or the app came to the foreground).
+    pub fn cancel_incoming_call(&self) {
+        let _ = self.notify_tx.send(NotifyOp::CancelIncomingCall);
     }
 
     /// Cancel one caller / group's missed-call notification

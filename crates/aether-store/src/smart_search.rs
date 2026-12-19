@@ -22,11 +22,18 @@
 //! and zero-width joiners inside tokens.
 //!
 //! Cost is honest: ranking scans the candidate records it is
-//! given (the store method loads decrypted messages, exactly
-//! like `Store::search_messages_paged` already does). That is
-//! fine for a local message store and keeps the ranking
-//! explainable; it is not a substitute for the word index
-//! when only exact-word membership is needed.
+//! given. The store method narrows those candidates through
+//! the word, trigram and deletion-variant typo indexes (a
+//! typo-tolerant match may share no trigram with the term,
+//! but within the edit budget it always shares a deletion
+//! variant — see [`typo_query_variants`]), decrypting only
+//! nominated records and ranking them with rarity weights
+//! computed over the whole filtered universe, so indexed and
+//! scanned searches return identical results. Queries the
+//! indexes cannot answer exactly (sender/kind/date filters,
+//! terms too long for the typo index) fall back to scanning
+//! decrypted messages, narrowed by a conversation filter
+//! when one is present.
 
 use std::collections::{HashMap, HashSet};
 
@@ -208,7 +215,7 @@ pub struct ScoredDocument<'a> {
 /// Characters that belong inside a token: alphanumerics,
 /// combining marks (including Indic vowel signs), and
 /// zero-width joiner/non-joiner. Everything else separates.
-fn is_token_char(c: char) -> bool {
+pub(crate) fn is_token_char(c: char) -> bool {
     if c.is_alphanumeric() {
         return true;
     }
@@ -823,9 +830,13 @@ impl Store {
     /// snippet-bearing results over the decrypted local
     /// store. No network, no model — see the module docs.
     ///
-    /// This scans decrypted message bodies, like
-    /// [`Store::search_messages_paged`]; the word index
-    /// cannot answer prefix/typo/phrase ranking. `now_millis`
+    /// This scans decrypted message bodies: neither the
+    /// word index nor the trigram index can answer
+    /// prefix/typo/phrase ranking without changing results
+    /// (a typo match may share no trigram with the term). A
+    /// conversation filter (`options.conversation_id` or an
+    /// `in:` term) narrows the scan to that conversation's
+    /// index range instead of the whole store. `now_millis`
     /// is the caller's clock for the recency bonus.
     ///
     /// # Errors
@@ -837,7 +848,15 @@ impl Store {
         options: &SmartSearchOptions,
         now_millis: u64,
     ) -> Result<Vec<OwnedScoredMessage>> {
-        let messages = self.list_messages()?;
+        let parsed = parse_query(query);
+        let conversation = options
+            .conversation_id
+            .as_deref()
+            .or(parsed.conversation_id.as_deref());
+        let messages = match conversation {
+            Some(conversation_id) => self.list_messages_for(conversation_id)?,
+            None => self.list_messages()?,
+        };
         Ok(rank_messages(query, &messages, options, now_millis)
             .into_iter()
             .map(|scored| OwnedScoredMessage {
@@ -1085,7 +1104,11 @@ mod tests {
     #[test]
     fn store_smart_search_round_trip() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path().join("smart.redb"), [7_u8; 32]).unwrap();
+        let store = Store::open(
+            dir.path().join("smart.redb"),
+            zeroize::Zeroizing::new([7_u8; 32]),
+        )
+        .unwrap();
         for record in corpus() {
             store.put_message(&record).unwrap();
         }

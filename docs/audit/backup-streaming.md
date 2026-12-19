@@ -65,6 +65,99 @@ frame = u32 BE length || ChaCha20-Poly1305 chunk (256 KiB plaintext)
   an in-memory compatibility wrapper for small
   backups/tests.
 
+## Import picker audit
+
+- The pick streams: robius-file-picker 0.3.1
+  `into_local_file` copies an Android `content://` URI to a
+  cache-dir temp file in 64 KiB blocks (verified in the
+  vendored Java `copyUriToFile`) and returns the real path on
+  desktop/iOS. No extension filter, deliberately — desktop
+  export allows any file name, so a renamed backup must stay
+  pickable; magic + AEAD validation after picking is the real
+  check. Cancel is silent and changes nothing.
+- Preview→confirm binding: the pending slot holds a path, so
+  the file could change between preview and confirm (swap,
+  sync overwrite, truncation) and be restored under the
+  previewed counts and registration-lock gate. The preview
+  summary is now bound into the apply pass
+  (`ExpectedBackup`: identity hash, creation time, all
+  counts, registration-lock record) and checked inside the
+  store transaction — identity/creation mismatch fails on the
+  meta record before any media is written; a count/lock
+  mismatch rolls the store back (media already written are
+  hash-named orphans, as with any failed restore). Error is
+  localised EN+BN: "backup file changed since it was
+  previewed — pick it again".
+- Verify-only no longer clobbers a pending restore. It used
+  to hide the confirm UI while the pending slot (passphrase,
+  Android temp copy, or legacy plaintext payload) stayed
+  stashed with no confirm/cancel path. Verify now reports its
+  own dated summary line and leaves preview/pending state
+  untouched; with nothing pending it shows the preview as
+  before.
+- A failed confirm apply (disk full, swapped file, identity
+  save error after the store replaced) re-stashes the pending
+  backup for retry/cancel, like the wrong-PIN path. Before,
+  the slot was already taken, the confirm UI stayed up over
+  an empty slot, and Android's temp copy was deleted.
+- Record payload reads no longer allocate the claimed length:
+  the buffer grows only as authenticated bytes arrive, so a
+  crafted backup cannot force a huge allocation with a huge
+  length prefix. Payloads and the chunk reader's last
+  plaintext chunk are wiped on drop.
+- Honest limits: preview and confirm are two full streaming
+  passes (Argon2id twice) — the price of preview-then-restore
+  without holding plaintext. The Android temp copy is the
+  encrypted backup in the app cache dir; process death while
+  a restore is pending orphans it there until the system
+  clears cache. Upstream robius joins the
+  provider display name into the temp path unsanitised
+  (`dir.join(file_name)`), so a hostile content provider
+  could steer the temp copy outside its directory; there is
+  no public streaming alternative in robius 0.3.1
+  (`read_bytes` buffers the whole file), so this needs an
+  upstream fix. Legacy v1–v3 import remains whole-file in RAM
+  (picker temp copy + ciphertext + JSON + base64 media +
+  pending plaintext payload) — format-bound, as above.
+
+## Restore free-space pre-check
+
+- Preview computes a space estimate during the same streaming
+  pass (`inspect_streaming_for_restore`): media bytes that
+  will actually be written (a file already in `downloads/`
+  under its restored hash name is not rewritten and does not
+  count; duplicates count once; per-file allocation slack
+  included), plus estimated store growth (row payload counted
+  fourfold for the encrypted values and derived word/trigram/
+  conversation indexes, per-message and per-record allowances,
+  1 MiB base), plus margin (5%, at least 2 MiB).
+- Free space is probed on the data directory's filesystem:
+  `statvfs` `f_bavail` on unix/Android/iOS/macOS,
+  `GetDiskFreeSpaceExW` on Windows, no new dependency. A
+  failed/unavailable probe never blocks a restore — the store
+  transaction still rolls back on a real disk-full.
+- Preview warns in the preview line (EN+BN, both figures)
+  but still stashes the pending restore, so freeing space
+  and tapping Restore again needs no re-pick. Confirm
+  re-checks before the registration-PIN attempt (a refusal
+  burns no PIN try) and keeps the pending backup on refusal.
+  Direct `import_backup_to` inspects first and checks before
+  writing anything. Legacy v1–v3 gets the same estimate from
+  its payload (existing media excluded, JSON size estimated
+  without re-serializing) at preview, confirm and direct
+  import.
+- Honest limits: the estimate is not exact — redb page reuse
+  and index sizes vary, so a restore can still hit disk-full
+  mid-way (store rolls back; hash-named media orphans can
+  remain, as before) or, rarely, be refused when it would
+  just have fit. `statvfs` reports filesystem free space, not
+  an Android per-app quota below it. Space consumed by other
+  apps between confirm and the last media file is only caught
+  by the write itself. Device proof owed: nearly-full phone
+  preview warning EN+BN, free space then confirm succeeds
+  without re-pick, wrong-PIN counter untouched by a space
+  refusal.
+
 ## Peak memory
 
 One 256 KiB AEAD chunk plus the largest single store record

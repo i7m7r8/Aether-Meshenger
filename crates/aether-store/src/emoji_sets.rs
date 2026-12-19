@@ -282,7 +282,7 @@ mod tests {
 
     fn open(name: &str) -> (tempfile::TempDir, Store) {
         let (dir, path) = temp_db(name);
-        let store = Store::open(&path, [7u8; 32]).unwrap();
+        let store = Store::open(&path, zeroize::Zeroizing::new([7u8; 32])).unwrap();
         (dir, store)
     }
 
@@ -397,11 +397,11 @@ mod tests {
     fn active_set_survives_reopen_and_missing_active_falls_back() {
         let (dir, path) = temp_db("persist");
         {
-            let store = Store::open(&path, [7u8; 32]).unwrap();
+            let store = Store::open(&path, zeroize::Zeroizing::new([7u8; 32])).unwrap();
             let party = create_emoji_set(&store, "Party", "🔥 🎉").unwrap();
             set_active_emoji_set(&store, &party.set_id).unwrap();
         }
-        let store = Store::open(&path, [7u8; 32]).unwrap();
+        let store = Store::open(&path, zeroize::Zeroizing::new([7u8; 32])).unwrap();
         assert_eq!(picker_emoji(&store).unwrap(), vec!["🔥", "🎉"]);
         // A stored active id pointing at a deleted set falls back
         // to the built-in set instead of erroring.

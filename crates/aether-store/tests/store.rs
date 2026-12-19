@@ -2,13 +2,13 @@
 //! 9 clippy errors). Clippy-clean under `-D warnings`: no unwrap
 //! on fallible calls in assertions, no redundant clones/casts.
 
-use aether_store::{ContactRecord, Store};
+use aether_store::{ContactRecord, Store, Zeroizing};
 
 #[test]
 fn store_round_trips_a_contact() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("store.redb");
-    let store = Store::open(&path, [7_u8; 32])?;
+    let store = Store::open(&path, Zeroizing::new([7_u8; 32]))?;
     let contact = ContactRecord {
         peer_id: "peer-1".to_owned(),
         display_name: "Peer One".to_owned(),

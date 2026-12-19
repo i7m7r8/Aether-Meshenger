@@ -100,6 +100,46 @@ no shared canvas; Jami has no group whiteboard.
   still load/merge (`#[serde(default)]`), while older
   builds drop the unknown `Shape` op and ignore shapes in
   snapshot chunks (they converge on strokes/texts only).
+- Image insert: "Add image" button in the overlay picks
+  a PNG/JPEG/GIF/WebP photo and places it centred on the
+  board (fit 60%×60%, aspect preserved, EXIF orientation
+  honoured) as the backdrop layer — strokes, shapes and
+  labels draw over it, so a photo can be annotated
+  together. An image is a first-class CRDT item
+  (`CanvasImage` + `ImagePiece` ops): author-bound,
+  epoch-tagged, bytes in numbered 24 KiB base64 pieces
+  (transport chunk, not a limit — any file size is more
+  pieces, sent sequentially in the background), every
+  piece declaring the whole-file BLAKE3 digest. Members
+  render the picture only once every piece is present
+  and digest + format magic verify; until then a
+  labelled placeholder shows received progress, and a
+  tampered/corrupt piece means it never renders (author
+  erases and re-inserts). Erase tombstone, clear/epoch,
+  undo (one stack over strokes/texts/shapes/images) and
+  snapshot chunks (32 KiB of base64 per chunk, split at
+  piece boundaries, incomplete images sync their pieces
+  so any peer heals a member who missed some) all apply;
+  the sender's `verified` flag is never trusted on
+  merge. Metadata stripping is mandatory and
+  fail-closed at insert (a board image persists on every
+  member's device, so EXIF/GPS must never ride along;
+  the strip setting does not apply here), the file must
+  decode before anything is sent, and export re-strips
+  embedded bytes fail-closed so a peer-supplied image
+  cannot make an export leak EXIF. Move tool grabs your
+  own image by its interior (labels/shapes on top win
+  ties), drag previews locally, one `ImageTransform` op
+  on pointer-up, Smaller/Bigger scale about the centre;
+  author-only, LWW with pending-transform hold, same as
+  shapes. SVG export embeds verified images as data
+  URIs under the drawing; PNG export composites the
+  decoded first frame (bilinear, alpha, orientation)
+  under the drawing. Capability `whiteboard_image`
+  advertised; old saved boards/snapshot frames without
+  an `images` field still load/merge
+  (`#[serde(default)]`), older builds drop the unknown
+  ops and converge on strokes/texts/shapes only.
 - SVG import (`crates/aether-app/src/whiteboard_import_app.rs`):
   Import SVG button in the overlay opens the native picker
   (`.svg` filter); the picked drawing's strokes join the board
@@ -140,8 +180,21 @@ no shared canvas; Jami has no group whiteboard.
 - Erase tombstones are kept until the next clear; a board that
   is never cleared keeps one UUID per erased stroke.
 - No per-item colour change after placement (erase +
-  re-place instead); labels and shapes move/resize with
-  the Move tool (below). Text labels
+  re-place instead); labels, shapes and images
+  move/resize with the Move tool (below). Inserted
+  images render as the backdrop layer regardless of
+  insert time (strokes always draw over them — there is
+  no z-order control), animated GIF/WebP show their
+  first frame on the board and in PNG export (bytes are
+  kept whole, so SVG export still animates), and
+  HEIC/TIFF/SVG-as-image are refused at insert (no
+  on-device decoder / stripper path) rather than
+  silently transcoded. An image whose pieces have not
+  all arrived is omitted from exports. Insert reads the
+  picked file into memory once (like an image
+  attachment send) before chunking; decode verification
+  allocation is bounded at 256 MiB as anti-DoS safety,
+  which is not a file-size cap. Text labels
   render with the device font, so exact glyph shapes vary
   by phone; position/size/colour/content converge exactly.
   PNG export omits text labels (no font rasteriser); SVG
@@ -205,3 +258,10 @@ no shared canvas; Jami has no group whiteboard.
   Selected shape renders with a translucent halo.
   Device proof owed: two-phone shape drag + resize
   (filled/unfilled grab, label-over-shape tie), BN+EN.
+- Image insert device proof owed: two-phone photo
+  insert (small + multi-MB), placeholder progress on the
+  receiving phone, annotate over the photo, move/resize
+  + undo + clear, offline member converging via
+  snapshot, EXIF/GPS photo arriving stripped, rotated
+  phone photo upright, GIF/WebP first frame, PNG/SVG
+  export with the photo under the drawing, BN+EN 360px.

@@ -69,8 +69,9 @@ pub use fcm::{
     GOOGLE_OAUTH2_TOKEN_URL,
 };
 pub use notifier::{
-    CommandNotifier, LocalNotifier, MissedCallLabels, MissedCallRequest, NoopNotifier,
-    NotificationKind, NotificationLabels, NotificationRequest, missed_call_key,
+    CommandNotifier, IncomingCallLabels, IncomingCallRequest, LocalNotifier, MissedCallLabels,
+    MissedCallRequest, NoopNotifier, NotificationKind, NotificationLabels, NotificationRequest,
+    missed_call_key,
 };
 pub use ringtone::{NoopRingtone, RingtoneController, RingtonePlayer};
 pub use sender::{

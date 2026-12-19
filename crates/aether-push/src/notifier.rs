@@ -217,6 +217,65 @@ impl MissedCallRequest {
     }
 }
 
+/// Localised action labels for an incoming-call notification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IncomingCallLabels {
+    /// "Answer" action button.
+    pub answer: String,
+    /// "Decline" action button.
+    pub decline: String,
+}
+
+impl Default for IncomingCallLabels {
+    fn default() -> Self {
+        Self {
+            answer: "Answer".to_string(),
+            decline: "Decline".to_string(),
+        }
+    }
+}
+
+/// One ringing incoming call to surface outside the app:
+/// Android `CallStyle` + full-screen intent, so a call that
+/// arrives while the app is backgrounded (or the screen is
+/// off / locked) can be answered or declined without first
+/// hunting for the app — ringtone alone was the old behaviour.
+///
+/// There is only ever one ringing call, so the platform
+/// backend replaces this notification in place and
+/// [`LocalNotifier::cancel_incoming_call`] needs no key.
+/// `body` is a generic localised line ("Incoming video
+/// call"); when `allow_actions` is off (app screen lock
+/// engaged) the app passes its "unlock first" line instead
+/// and the backend posts without Answer / Decline, so the
+/// shade can never answer around the PIN pad.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IncomingCallRequest {
+    /// Caller display name, or the group title.
+    pub title: String,
+    /// Generic body line, never message content.
+    pub body: String,
+    /// Caller peer id (host peer for a group invite). The
+    /// answer / decline actions carry it back so the app can
+    /// refuse a stale tap aimed at a call that already ended
+    /// and was replaced by a different ringing call.
+    pub peer_id: String,
+    /// Group conversation id, empty for a 1:1 call.
+    pub group_id: String,
+    /// Whether the ringing call is a video call.
+    pub video: bool,
+    /// Whether Answer / Decline actions are offered. Off
+    /// while the app screen lock is engaged (or due), the
+    /// same rule as every other shade action; the
+    /// notification still posts and tapping it opens the
+    /// app onto the PIN pad. The action handler re-checks
+    /// at tap time, because the lock can engage after
+    /// posting.
+    pub allow_actions: bool,
+    /// Localised action labels.
+    pub labels: IncomingCallLabels,
+}
+
 /// Stable missed-call notification key for a caller / group.
 #[must_use]
 pub fn missed_call_key(peer_id: &str, group_id: &str) -> String {
@@ -275,6 +334,20 @@ pub trait LocalNotifier: Send + Sync {
     /// Cancel every missed-call notification (Calls tab
     /// opened, history cleared). Default: unsupported.
     fn cancel_all_missed_calls(&self) -> bool {
+        false
+    }
+
+    /// Show the ringing incoming-call notification. The
+    /// default falls back to the plain title/body form for
+    /// backends without call actions.
+    fn notify_incoming_call(&self, request: &IncomingCallRequest) -> bool {
+        self.notify_message(&request.title, &request.body, "incoming-call")
+    }
+
+    /// Cancel the ringing incoming-call notification (the
+    /// call was answered, declined, hung up, or expired).
+    /// Default: unsupported.
+    fn cancel_incoming_call(&self) -> bool {
         false
     }
 }
@@ -391,6 +464,32 @@ impl LocalNotifier for CommandNotifier {
             false
         }
     }
+
+    fn notify_incoming_call(&self, request: &IncomingCallRequest) -> bool {
+        // Desktop has no full-screen call surface here and
+        // `notify-send` cannot offer Answer / Decline (no
+        // D-Bus action listener); the notification still
+        // shows, replaced in place while the call rings.
+        // The app only posts this while backgrounded, which
+        // desktop never reports, so this is a fallback path.
+        #[cfg(target_os = "linux")]
+        {
+            std::process::Command::new("notify-send")
+                .arg("--app-name=aether")
+                .arg(format!("--replace-id={}", Self::incoming_call_replace_id()))
+                .arg("--urgency=critical")
+                .arg("--icon=call-start")
+                .arg(&request.title)
+                .arg(&request.body)
+                .output()
+                .is_ok_and(|output| output.status.success())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = request;
+            false
+        }
+    }
 }
 
 impl CommandNotifier {
@@ -399,6 +498,14 @@ impl CommandNotifier {
     #[must_use]
     pub fn missed_replace_id(key: &str) -> u32 {
         Self::replace_id(key) + 1_000_000
+    }
+
+    /// Replace id for the ringing incoming-call notification:
+    /// its own offset, so it never replaces a message or a
+    /// missed-call notification (or the reverse).
+    #[must_use]
+    pub fn incoming_call_replace_id() -> u32 {
+        Self::replace_id("incoming-call") + 2_000_000
     }
 }
 
@@ -436,6 +543,14 @@ mod tests {
             CommandNotifier::missed_replace_id(&request.key()),
             CommandNotifier::replace_id(&request.key())
         );
+    }
+
+    #[test]
+    fn incoming_call_replace_id_is_its_own_range() {
+        let incoming = CommandNotifier::incoming_call_replace_id();
+        assert!((2_100_000..3_000_000).contains(&incoming));
+        assert_ne!(incoming, CommandNotifier::missed_replace_id("peer:peer-a"));
+        assert_ne!(incoming, CommandNotifier::replace_id("incoming-call"));
     }
 
     #[test]

@@ -90,6 +90,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libfontconfig1-dev libfreetype6-dev pkg-config libopus-dev libclang-dev libxcb1-dev libxrandr-dev libdbus-1-dev libpipewire-0.3-dev libwayland-dev libegl-dev libasound2-dev libv4l-dev libgbm-dev
       - run: cargo test --workspace --all-targets
+      # --all-targets excludes doctests; run them explicitly so a
+      # doctest compile warning/failure cannot pass green
+      # (RUSTFLAGS=-D warnings already applies to doctest builds).
+      - run: cargo test --workspace --doc
 
   android-check:
     name: Android cross-check (arm64, no Gradle / Kotlin)

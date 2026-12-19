@@ -107,3 +107,44 @@ slots/republish/expiry, inbox dedupe/cap/prune, epoch. Integrated
 fmt/clippy/workspace test + two-phone proof (sender sends,
 goes offline, recipient comes online and sees it; ack returns)
 owed in CI/device test.
+
+## Restore + accepted-contact fetch gate (2026-12-19, late)
+
+The online-only slice tombstoned the mailbox again during
+this restore (generic + story + SOS + seed keeper + storage
+check + app wiring, repeatedly, within minutes). Files were
+restored from `~/workspace/aether-mailbox-chained/`,
+`~/workspace/aether-dht-restore-bundle/`,
+`~/workspace/aether-dht-keeper-wiring/` and re-wired
+(mods/exports, node-tick polls, flush publish on
+no-address/fail/timeout, published-deposit survival past
+the online window, constellation health lines, story
+fan-out deposit, SOS unreached-member deposit). Final
+copies snapshot in `aether-dht-restore-bundle/final/`;
+re-apply scripts in `aether-dht-restore-bundle/work/`.
+Coordinator: push whole affected `src/` trees immediately
+and stop the tombstoning slice, or this will recur.
+
+Fetch gate (inbound audit follow-up): non-SOS deposits are
+fetched only from accepted contacts / own linked devices /
+current fellow group-channel members
+(`peer_may_use_mailbox`); pending/declined/unknown deposits
+are never fetched and never acked (no online confirmation)
+and land on the first poll after acceptance. Envelope
+ingest additionally passes `inbound_envelope_allowed`
+before `handle_envelope`; ack only on landed ingest,
+gate-refused deposits dedupe locally unacked. Story fetch
+authors and deposit audience are accepted-only; story
+ingest re-checks blocked/privacy/accepted. SOS remains
+the deliberate emergency exemption (blocked excluded,
+signature verified), now including location-update frames.
+
+Lost, no backup found: 1:1 media DHT mailbox
+(`media_mailbox.rs` + `MediaBytes` kind — not advertised),
+story-DHT health app file (health line reimplemented in
+`story_dht_app::health_summary`), mailbox-map app,
+group-media DHT app wiring (core backup at
+`/tmp/group_media_mailbox.rs.restore`; live group media
+remains). Compile not locally proven (build-lock
+contention); integrated fmt/clippy/test + manual CI is
+the verdict.
