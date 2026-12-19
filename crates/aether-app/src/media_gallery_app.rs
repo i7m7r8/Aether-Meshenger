@@ -248,6 +248,53 @@ fn decode_thumbnail(kind: &str, path: &Path) -> Option<ThumbPixels> {
     }
 }
 
+/// JPEG preview bytes for a staged story-media draft:
+/// the same first-frame/photo thumbnail the gallery
+/// decodes, re-encoded from pixels so no EXIF/GPS or
+/// container metadata can ride along. `None` when no
+/// frame decodes (desktop video) — the draft then shows
+/// an honest placeholder instead of a fake preview.
+/// Runs on a worker thread (decode blocks).
+pub(crate) fn story_draft_preview_jpeg(kind: &str, path: &Path) -> Option<Vec<u8>> {
+    preview_jpeg(
+        match kind {
+            "photo" => "image",
+            "video" => "video",
+            _ => return None,
+        },
+        path,
+    )
+}
+
+/// JPEG preview bytes for the immediate media caption
+/// sheet: photo/GIF thumbnail or video first frame,
+/// re-encoded from pixels exactly like the story draft
+/// preview. `None` for audio/files/desktop video — the
+/// sheet shows its honest placeholder.
+pub(crate) fn media_caption_preview_jpeg(kind: &str, path: &Path) -> Option<Vec<u8>> {
+    preview_jpeg(
+        match kind {
+            "image" | "gif" | "video" => kind,
+            _ => return None,
+        },
+        path,
+    )
+}
+
+fn preview_jpeg(kind: &str, path: &Path) -> Option<Vec<u8>> {
+    let thumb = decode_thumbnail(kind, path)?;
+    let frame = image::RgbaImage::from_raw(thumb.width, thumb.height, thumb.rgba)?;
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgba8(frame)
+        .to_rgb8()
+        .write_to(
+            &mut std::io::Cursor::new(&mut out),
+            image::ImageFormat::Jpeg,
+        )
+        .ok()?;
+    Some(out)
+}
+
 /// Thumbnail cache by media id, so reopening the gallery (or
 /// returning from the viewer) does not re-decode. Bounded:
 /// cleared wholesale when full, tiles re-decode on demand.

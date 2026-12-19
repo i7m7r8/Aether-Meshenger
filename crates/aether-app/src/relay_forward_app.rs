@@ -407,6 +407,11 @@ fn relay_payloads(state: &AppState, message: &Message, peer_id: &str) -> Option<
             message.id,
             crate::view_once_app::suppress_thumbnail(state, &record.id),
             record.expires_at_millis,
+            &crate::MediaSendMeta::from_record(
+                &record,
+                media.file_name.as_deref().unwrap_or("file"),
+                crate::media_album_app::lookup(state, &record.id),
+            ),
         )?);
     }
     let envelope = Envelope::for_message(state.local_peer_id.clone(), message.clone());

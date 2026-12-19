@@ -283,6 +283,10 @@ fn refresh(app: &AppWindow, state: &AppState) {
         })
         .collect();
     app.set_emoji_sheet_rows(ModelRc::new(VecModel::from(rows)));
+    // True cell total for TalkBack collection info (the
+    // grid's last row may be short, so rows alone cannot
+    // state it).
+    app.set_emoji_sheet_total(i32::try_from(count).unwrap_or(i32::MAX));
     app.set_emoji_sheet_empty(count == 0);
     app.set_emoji_sheet_count(SharedString::from(if is_bn(state) {
         format!("{count}টি ইমোজি")

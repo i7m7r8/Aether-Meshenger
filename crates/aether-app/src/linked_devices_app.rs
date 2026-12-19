@@ -11,8 +11,11 @@
 //! Frame dispatch (`LinkRequest` / `DeviceList` / `SyncSent`
 //! / `SyncEdit` / `SyncDelete` / `SyncDeleteForMe` /
 //! `SyncRead` / `SyncContact` / `SyncSearchHistory` /
-//! `SyncCallAnswered` / `SyncOutgoingCall` / `SyncDraft` /
-//! `SyncPrivacySettings`),
+//! `SyncCallAnswered` / `SyncOutgoingCall` /
+//! `SyncIncomingCall` / `SyncCallHistoryDelete` /
+//! `SyncCallHistoryClear` / `SyncDraft` /
+//! `SyncPrivacySettings` / `SyncChatOrganization` /
+//! `SyncReadState`),
 //! per-device
 //! fan-out to a peer's known
 //! devices and to own devices, and the secondary-side code
@@ -221,18 +224,44 @@ pub fn approve_link(state: &AppState) -> Result<(), LinkRefusal> {
     // A newly linked device starts with our saved/recent
     // searches; merge on its side makes this idempotent.
     sync_search_history_to_own_devices(state);
-    // Same for outgoing call history: the new device's
-    // Calls tab starts with the calls dialled from here.
-    sync_outgoing_call_history_to_own_devices(state);
+    // Same for call history: the new device's Calls tab
+    // starts with the calls dialled and received here,
+    // minus the rows the user deleted or cleared.
+    sync_call_history_to_own_devices(state);
     // Same for composer drafts (including clear
     // tombstones): half-typed text is waiting on the new
     // device, and cleared text stays cleared.
     sync_all_drafts_to_own_devices(state);
+    // Same for the story draft (including its clear
+    // tombstone): the half-written story is waiting in the
+    // new device's composer, posted text stays cleared.
+    sync_stored_story_draft_to_own_devices(state);
     // Same for identity-level privacy settings: the new
     // device must not start with weaker defaults than the
     // choices already made here. The stored stamp rides
     // along, so this cannot overwrite a newer change.
     sync_privacy_settings_to_own_devices(state, crate::privacy_settings_app::updated_millis(state));
+    // Same for chat organisation: the new device starts
+    // with our folders, mutes and archive state.
+    sync_chat_organization_to_own_devices(
+        state,
+        &crate::chat_organization_app::snapshot_for_link(state),
+    );
+    // Notification profiles only when the user opted in
+    // here; the new device defaults to off and drops this
+    // unstored until it opts in too (then it converges via
+    // the request/reply exchange).
+    sync_notification_profiles_to_own_devices(state, false);
+    // Same for read/unread state: the new device starts
+    // with our badges (read watermarks + manual unread),
+    // not a wall of unread or a falsely clean list.
+    sync_read_state_to_own_devices(state, &crate::read_state_app::snapshot_for_link(state));
+    // Same for unread reminder timers: the new device
+    // sees (and can read-cancel) timers set here.
+    sync_unread_reminders_to_own_devices(
+        state,
+        &crate::unread_reminder_app::snapshot_for_link(state),
+    );
     Ok(())
 }
 
@@ -457,21 +486,6 @@ pub fn sync_sent_to_own_devices(state: &AppState, record: &MessageRecord) {
     );
 }
 
-/// Self-sync a conversation read to own linked devices, so
-/// reading on the phone clears the badge (and, on receipt,
-/// the notification) on the tablet too. The receiver
-/// applies it through a no-echo path, so devices cannot
-/// ping-pong SyncRead frames forever.
-pub fn sync_read_to_own_devices(state: &AppState, conversation_id: Uuid) {
-    sync_frame_to_own_devices(
-        state,
-        &LinkedDeviceFrame::SyncRead {
-            conversation_id: conversation_id.to_string(),
-            read_up_to_millis: now_millis(),
-        },
-    );
-}
-
 /// Self-sync one contact-book entry to own linked
 /// devices, so accept/decline/block/request state is per
 /// identity, not per device. No entry, no frame.
@@ -527,17 +541,76 @@ pub fn sync_outgoing_call_to_own_devices(
     );
 }
 
-/// Resend the whole outgoing-call backlog to own linked
+/// Self-sync one finished incoming call (missed /
+/// declined / completed / failed here) to own linked
+/// devices, so a device that never rang shows the same
+/// row and badge. Sent from `calls_app::finish` and the
+/// busy-missed path, exactly once per call, and re-sent
+/// with `seen = true` when the user looks at the missed
+/// call here; receivers merge, never echo.
+pub fn sync_incoming_call_to_own_devices(
+    state: &AppState,
+    record: &aether_messaging::call_history::CallRecord,
+) {
+    sync_frame_to_own_devices(
+        state,
+        &LinkedDeviceFrame::SyncIncomingCall {
+            record: record.clone(),
+        },
+    );
+}
+
+/// Self-sync one call-history row deletion to own linked
+/// devices, so deleted history stays deleted everywhere
+/// and cannot resurrect from a backlog.
+pub fn sync_call_history_delete_to_own_devices(
+    state: &AppState,
+    tombstone: &aether_messaging::call_history::CallHistoryTombstone,
+) {
+    sync_frame_to_own_devices(
+        state,
+        &LinkedDeviceFrame::SyncCallHistoryDelete {
+            tombstone: tombstone.clone(),
+        },
+    );
+}
+
+/// Self-sync a clear-history to own linked devices:
+/// siblings drop the same rows and raise their clear
+/// watermark.
+pub fn sync_call_history_clear_to_own_devices(state: &AppState, cleared_millis: u64) {
+    sync_frame_to_own_devices(
+        state,
+        &LinkedDeviceFrame::SyncCallHistoryClear { cleared_millis },
+    );
+}
+
+/// Resend the whole call-history backlog to own linked
 /// devices (link approval: a newly linked device starts
-/// with our dialled history). One frame per record, no
-/// count cap; receivers dedupe by call id, so devices
-/// that already hold the rows are unaffected.
-pub fn sync_outgoing_call_history_to_own_devices(state: &AppState) {
+/// with our dialled and received history). Deletions go
+/// first — clear watermark, then row tombstones — so a
+/// fresh device learns what must stay deleted before
+/// any record arrives, and a device that still holds a
+/// row the user deleted elsewhere drops it. One frame
+/// per record/tombstone, no count cap; receivers apply
+/// idempotently, so devices that already hold the rows
+/// are unaffected.
+pub fn sync_call_history_to_own_devices(state: &AppState) {
     if own_other_devices(state).is_empty() {
         return;
     }
+    let (tombstones, cleared_before_millis) = crate::calls_app::call_history_deletions(state);
+    if cleared_before_millis > 0 {
+        sync_call_history_clear_to_own_devices(state, cleared_before_millis);
+    }
+    for tombstone in &tombstones {
+        sync_call_history_delete_to_own_devices(state, tombstone);
+    }
     for record in crate::calls_app::outgoing_records(state) {
         sync_outgoing_call_to_own_devices(state, &record);
+    }
+    for record in crate::calls_app::incoming_records(state) {
+        sync_incoming_call_to_own_devices(state, &record);
     }
 }
 
@@ -628,6 +701,38 @@ pub fn sync_all_drafts_to_own_devices(state: &AppState) {
     }
 }
 
+/// Self-sync one story-draft state (text + colour, or the
+/// empty clear tombstone after posting/discarding) to own
+/// linked devices. Receivers merge last-writer-wins and
+/// never echo, so this is safe after every autosave.
+pub fn sync_story_draft_to_own_devices(
+    state: &AppState,
+    draft: &aether_messaging::drafts::StoryDraft,
+) {
+    if own_other_devices(state).is_empty() {
+        return;
+    }
+    sync_frame_to_own_devices(
+        state,
+        &LinkedDeviceFrame::SyncStoryDraft {
+            body: draft.body.clone(),
+            color_index: draft.color_index,
+            media: draft.media.clone(),
+            updated_millis: draft.updated_millis,
+        },
+    );
+}
+
+/// Resend the stored story draft (or its clear tombstone)
+/// to own linked devices: link approval, so a newly
+/// linked device starts with the same half-written story
+/// — and the same cleared state — as this one.
+pub fn sync_stored_story_draft_to_own_devices(state: &AppState) {
+    if let Some(draft) = crate::stories_app::load_story_draft(&state.store) {
+        sync_story_draft_to_own_devices(state, &draft);
+    }
+}
+
 /// Self-sync the identity-level privacy settings snapshot
 /// to own linked devices (ratchet-sealed, own devices
 /// only on receipt). Sent on every local privacy change
@@ -642,6 +747,102 @@ pub fn sync_privacy_settings_to_own_devices(state: &AppState, updated_millis: u6
         &LinkedDeviceFrame::SyncPrivacySettings {
             settings: crate::privacy_settings_app::snapshot(state),
             updated_millis,
+        },
+    );
+}
+
+/// Self-sync the folder/mute/archive organisation book to
+/// own linked devices (ratchet-sealed, own devices only on
+/// receipt). Sent on every local organisation change and
+/// on link approval; receivers merge per entry and never
+/// echo.
+pub fn sync_chat_organization_to_own_devices(
+    state: &AppState,
+    book: &aether_messaging::chat_organization::ChatOrganizationBook,
+) {
+    if own_other_devices(state).is_empty() {
+        return;
+    }
+    let Ok(book_json) = serde_json::to_string(book) else {
+        return;
+    };
+    sync_frame_to_own_devices(
+        state,
+        &LinkedDeviceFrame::SyncChatOrganization {
+            book_json,
+            updated_millis: now_millis(),
+        },
+    );
+}
+
+/// Self-sync the read/unread state book to own linked
+/// devices (ratchet-sealed, own devices only on receipt).
+/// Sent on every local read / mark-as-unread and on link
+/// approval; receivers merge per entry and never echo.
+pub fn sync_read_state_to_own_devices(
+    state: &AppState,
+    book: &aether_messaging::read_state::ReadStateBook,
+) {
+    if own_other_devices(state).is_empty() {
+        return;
+    }
+    let Ok(book_json) = serde_json::to_string(book) else {
+        return;
+    };
+    sync_frame_to_own_devices(
+        state,
+        &LinkedDeviceFrame::SyncReadState {
+            book_json,
+            updated_millis: now_millis(),
+        },
+    );
+}
+
+/// Self-sync the unread-reminder book to own linked
+/// devices (ratchet-sealed, own devices only on
+/// receipt). Sent on every set / cancel / read-cancel
+/// and on link approval; receivers merge per entry and
+/// never echo.
+pub fn sync_unread_reminders_to_own_devices(
+    state: &AppState,
+    book: &aether_messaging::unread_reminders::UnreadReminderBook,
+) {
+    if own_other_devices(state).is_empty() {
+        return;
+    }
+    let Ok(book_json) = serde_json::to_string(book) else {
+        return;
+    };
+    sync_frame_to_own_devices(
+        state,
+        &LinkedDeviceFrame::SyncUnreadReminders {
+            book_json,
+            updated_millis: now_millis(),
+        },
+    );
+}
+
+/// Self-sync the notification-profile book to own linked
+/// devices — only when the user opted in on this device
+/// (`sync_snapshot` is `None` otherwise). Receivers that
+/// have not opted in drop it unstored; opted-in receivers
+/// merge per profile and never echo, except the one reply
+/// `request_reply` asks for on opt-in enable.
+pub fn sync_notification_profiles_to_own_devices(state: &AppState, request_reply: bool) {
+    if own_other_devices(state).is_empty() {
+        return;
+    }
+    let Some(book) = crate::notification_profiles_app::sync_snapshot(state) else {
+        return;
+    };
+    let Ok(book_json) = serde_json::to_string(&book) else {
+        return;
+    };
+    sync_frame_to_own_devices(
+        state,
+        &LinkedDeviceFrame::SyncNotificationProfiles {
+            book_json,
+            request_reply,
         },
     );
 }
@@ -1205,11 +1406,12 @@ pub fn handle_frame(
                 warn!("sync-read from non-own device {peer}; dropped");
                 return true;
             }
-            let _ = read_up_to_millis;
             if let Ok(id) = Uuid::parse_str(&conversation_id) {
-                // No-echo path: applying a SyncRead must not
-                // send another SyncRead back.
-                crate::mark_conversation_read_from_sync(state, id);
+                // Legacy frame (older build): raw local id,
+                // but honour the read-up-to time so messages
+                // that arrived after that read stay unread.
+                // No echo either way.
+                crate::read_state_app::apply_legacy_sync_read(state, id, read_up_to_millis);
                 refresh_ui(state, weak);
             }
         }
@@ -1414,6 +1616,70 @@ pub fn handle_frame(
                 });
             }
         }
+        LinkedDeviceFrame::SyncIncomingCall { record } => {
+            // Own devices only: a peer sending this could
+            // otherwise plant missed-call rows and badge
+            // state on our devices.
+            if !own_other_devices(state).iter().any(|id| id == peer) {
+                warn!("sync-incoming-call from non-own device {peer}; dropped");
+                return true;
+            }
+            // Validation + merge live in the core book
+            // (incoming-only outcomes, plausible times,
+            // per-device-id matching, outcome rank, seen
+            // only towards seen, deleted stays deleted).
+            // No echo, no missed-call notification for a
+            // synced row — the badge is the signal here.
+            if crate::calls_app::apply_synced_incoming(state, &record) {
+                info!("incoming call history synced from own device {peer}");
+                let weak = weak.clone();
+                let state = state.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = weak.upgrade() {
+                        crate::calls_app::refresh_calls(&app, &state);
+                    }
+                });
+            }
+        }
+        LinkedDeviceFrame::SyncCallHistoryDelete { tombstone } => {
+            // Own devices only: a peer sending this could
+            // otherwise erase our call history.
+            if !own_other_devices(state).iter().any(|id| id == peer) {
+                warn!("sync-call-history-delete from non-own device {peer}; dropped");
+                return true;
+            }
+            if crate::calls_app::apply_synced_call_delete(state, &tombstone) {
+                info!("call history deletion synced from own device {peer}");
+                let weak = weak.clone();
+                let state = state.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = weak.upgrade() {
+                        crate::calls_app::refresh_calls(&app, &state);
+                    }
+                });
+            }
+        }
+        LinkedDeviceFrame::SyncCallHistoryClear { cleared_millis } => {
+            // Own devices only, same reason as delete.
+            if !own_other_devices(state).iter().any(|id| id == peer) {
+                warn!("sync-call-history-clear from non-own device {peer}; dropped");
+                return true;
+            }
+            if cleared_millis == 0 {
+                warn!("sync-call-history-clear with zero time; dropped");
+                return true;
+            }
+            if crate::calls_app::apply_synced_call_clear(state, cleared_millis) {
+                info!("call history clear synced from own device {peer}");
+                let weak = weak.clone();
+                let state = state.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = weak.upgrade() {
+                        crate::calls_app::refresh_calls(&app, &state);
+                    }
+                });
+            }
+        }
         LinkedDeviceFrame::SyncDraft {
             conversation_id,
             conversation_kind,
@@ -1536,6 +1802,46 @@ pub fn handle_frame(
                 Err(e) => warn!("could not apply synced draft: {e}"),
             }
         }
+        LinkedDeviceFrame::SyncStoryDraft {
+            body,
+            color_index,
+            media,
+            updated_millis,
+        } => {
+            // Own devices only: a peer sending this could
+            // otherwise plant unsent text in our story
+            // composer (or erase a story we are writing).
+            if !own_other_devices(state).iter().any(|id| id == peer) {
+                warn!("sync-story-draft from non-own device {peer}; dropped");
+                return true;
+            }
+            if updated_millis == 0 {
+                warn!("sync-story-draft with zero time; dropped");
+                return true;
+            }
+            let incoming = aether_messaging::drafts::StoryDraft {
+                body,
+                color_index,
+                media,
+                updated_millis,
+            };
+            // No echo: applying a story draft never sends
+            // one back. If the composer is open here, the
+            // synced text/colour replaces it live —
+            // including clearing after a post on the
+            // sibling.
+            if crate::stories_app::apply_synced_story_draft(state, &incoming).is_some() {
+                let weak = weak.clone();
+                let state = state.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = weak.upgrade()
+                        && app.get_story_composer_visible()
+                    {
+                        crate::stories_app::restore_story_draft(&app, &state);
+                    }
+                });
+            }
+        }
         LinkedDeviceFrame::SyncPrivacySettings {
             settings,
             updated_millis,
@@ -1549,6 +1855,115 @@ pub fn handle_frame(
             }
             if crate::privacy_settings_app::apply_synced(state, weak, &settings, updated_millis) {
                 info!("privacy settings synced from own device {peer}");
+            }
+        }
+        LinkedDeviceFrame::SyncChatOrganization {
+            book_json,
+            updated_millis: _,
+        } => {
+            // Own devices only: a peer sending this could
+            // otherwise reorganise our chat list, silence
+            // chats, or archive them away.
+            if !own_other_devices(state).iter().any(|id| id == peer) {
+                warn!("sync-chat-organization from non-own device {peer}; dropped");
+                return true;
+            }
+            let Ok(remote) = serde_json::from_str::<
+                aether_messaging::chat_organization::ChatOrganizationBook,
+            >(&book_json) else {
+                warn!("sync-chat-organization malformed book; dropped");
+                return true;
+            };
+            if crate::chat_organization_app::apply_synced(state, &remote) {
+                info!("chat organisation synced from own device {peer}");
+                // Folders/mute/archive change the chat list
+                // and folder tabs, not just previews.
+                let weak = weak.clone();
+                let state = state.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = weak.upgrade() {
+                        crate::refresh_chats(&app, &state);
+                    }
+                });
+            }
+        }
+        LinkedDeviceFrame::SyncReadState {
+            book_json,
+            updated_millis: _,
+        } => {
+            // Own devices only: a peer sending this could
+            // otherwise clear our badges or mark chats
+            // unread on our devices.
+            if !own_other_devices(state).iter().any(|id| id == peer) {
+                warn!("sync-read-state from non-own device {peer}; dropped");
+                return true;
+            }
+            let Ok(remote) =
+                serde_json::from_str::<aether_messaging::read_state::ReadStateBook>(&book_json)
+            else {
+                warn!("sync-read-state malformed book; dropped");
+                return true;
+            };
+            if crate::read_state_app::apply_synced(state, &remote) {
+                info!("read state synced from own device {peer}");
+            }
+            refresh_ui(state, weak);
+        }
+        LinkedDeviceFrame::SyncUnreadReminders {
+            book_json,
+            updated_millis: _,
+        } => {
+            // Own devices only: a peer sending this could
+            // otherwise plant reminder notifications on
+            // our devices or cancel real ones.
+            if !own_other_devices(state).iter().any(|id| id == peer) {
+                warn!("sync-unread-reminders from non-own device {peer}; dropped");
+                return true;
+            }
+            let Ok(remote) = serde_json::from_str::<
+                aether_messaging::unread_reminders::UnreadReminderBook,
+            >(&book_json) else {
+                warn!("sync-unread-reminders malformed book; dropped");
+                return true;
+            };
+            if crate::unread_reminder_app::apply_synced(state, &remote) {
+                info!("unread reminders synced from own device {peer}");
+            }
+            refresh_ui(state, weak);
+        }
+        LinkedDeviceFrame::SyncNotificationProfiles {
+            book_json,
+            request_reply,
+        } => {
+            // Own devices only, and only when the user
+            // opted in here too: a peer (or a sibling this
+            // device never agreed to sync with) must not
+            // silence our notifications and calls.
+            if !own_other_devices(state).iter().any(|id| id == peer) {
+                warn!("sync-notification-profiles from non-own device {peer}; dropped");
+                return true;
+            }
+            let Ok(remote) = serde_json::from_str::<
+                aether_messaging::notification_profiles::NotificationProfileSyncBook,
+            >(&book_json) else {
+                warn!("sync-notification-profiles malformed book; dropped");
+                return true;
+            };
+            if crate::notification_profiles_app::apply_synced(state, &remote) {
+                info!("notification profiles synced from own device {peer}");
+                let weak = weak.clone();
+                let state_clone = state.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = weak.upgrade() {
+                        crate::notification_profiles_app::refresh_profiles_ui(&app, &state_clone);
+                    }
+                });
+                if request_reply {
+                    // The one sanctioned echo: a device that
+                    // just opted in converges with our merged
+                    // book now. Our reply never asks again.
+                    sync_notification_profiles_to_own_devices(state, false);
+                }
             }
         }
     }

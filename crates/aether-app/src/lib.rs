@@ -148,6 +148,7 @@ mod attachment_privacy_app;
 /// Backup export destination (`src/backup_save_app.rs`):
 /// native save dialog + direct streaming to the chosen
 /// path on desktop, Downloads copy by path on mobile.
+mod backup_drill_app;
 mod backup_save_app;
 /// Streaming backup format v4 (`src/backup_stream_app.rs`):
 /// chunked-AEAD record stream, media raw and row-by-row, so
@@ -184,17 +185,20 @@ mod call_security_app;
 mod call_signaling_app;
 mod call_waiting_app;
 mod calls_app;
-/// Bundled bilingual release notes (`src/changelog_app.rs`):
-/// Settings -> Updates shows this version's notes offline.
-mod changelog_app;
 /// Peer capability negotiation (`src/capabilities_app.rs`):
 /// feature advertisement over the ratchet, encrypted peer
 /// book, honest Unsupported/Unknown gating.
 mod capabilities_app;
+/// Bundled bilingual release notes (`src/changelog_app.rs`):
+/// Settings -> Updates shows this version's notes offline.
+mod changelog_app;
 /// Contact-request + presence app wiring.
 mod channel_app;
 mod channel_history_app;
 mod channel_views_app;
+/// Explicit plain-text chat export (`src/chat_export_app.rs`):
+/// privacy-preserving transcript from the chat sheet.
+mod chat_export_app;
 /// Folder/mute/archive sync between own linked devices
 /// (`src/chat_organization_app.rs`).
 mod chat_organization_app;
@@ -334,9 +338,6 @@ mod relay_forward_app;
 /// sightings, shown in the constellation overlay. Unlimited
 /// helpers, honest ages. No carried or waiting mail.
 mod relay_map_app;
-/// Explicit plain-text chat export (`src/chat_export_app.rs`):
-/// privacy-preserving transcript from the chat sheet.
-mod chat_export_app;
 /// Rendezvous + signed-prekey lifecycle (`src/rendezvous_app.rs`).
 mod rendezvous_app;
 /// Queued-message retry countdown chip (`src/retry_chip_app.rs`):
@@ -552,7 +553,17 @@ const MONTH_NAMES: [&str; 12] = [
 
 /// Short Bengali month names for scheduled-send labels.
 const BN_MONTH_NAMES: [&str; 12] = [
-    "জানু", "ফেব্রু", "মার্চ", "এপ্রিল", "মে", "জুন", "জুলাই", "আগস্ট", "সেপ্টে", "অক্টো", "নভে",
+    "জানু",
+    "ফেব্রু",
+    "মার্চ",
+    "এপ্রিল",
+    "মে",
+    "জুন",
+    "জুলাই",
+    "আগস্ট",
+    "সেপ্টে",
+    "অক্টো",
+    "নভে",
     "ডিসে",
 ];
 
@@ -1426,6 +1437,16 @@ pub struct ExtraSettings {
     /// Size of the last exported backup file in bytes.
     #[serde(default)]
     pub last_backup_bytes: u64,
+    /// When a restore drill last passed (millis), 0 = never.
+    /// A drill restores a picked backup into a scratch store
+    /// and deletes it; it proves the file really restores
+    /// without touching live data (see backup_drill_app).
+    #[serde(default)]
+    pub last_drill_at_millis: u64,
+    /// Whether the last drill's restored counts matched the
+    /// backup's claimed counts.
+    #[serde(default)]
+    pub last_drill_counts_matched: bool,
     /// Accessibility font scale percent (Settings ->
     /// Appearance): 85 | 100 | 115 | 130. Multiplies every
     /// Slint font-size via `Theme.font-scale`.
@@ -2822,6 +2843,8 @@ impl Default for ExtraSettings {
             use_peer_help: false,
             last_backup_at_millis: 0,
             last_backup_bytes: 0,
+            last_drill_at_millis: 0,
+            last_drill_counts_matched: false,
             font_scale_percent: default_font_scale_percent(),
             reduced_motion: false,
             username: String::new(),
@@ -10217,8 +10240,7 @@ fn scheduled_time_label(
     }
     let local_send =
         i64::try_from(send_at).unwrap_or(i64::MAX) + i64::from(send_offset_minutes) * 60_000;
-    let local_now =
-        i64::try_from(now).unwrap_or(i64::MAX) + i64::from(now_offset_minutes) * 60_000;
+    let local_now = i64::try_from(now).unwrap_or(i64::MAX) + i64::from(now_offset_minutes) * 60_000;
     let send_day = local_send.div_euclid(86_400_000);
     let today = local_now.div_euclid(86_400_000);
     let clock = format_time(u64::try_from(local_send.rem_euclid(86_400_000)).unwrap_or(0));
@@ -18964,7 +18986,6 @@ fn finish_scheduled_attempt(
     }
 }
 
-
 /// Attach a scheduled row's stored reply reference to the
 /// message record its send created, exactly like an
 /// immediate reply send does. Returns the record to fan
@@ -22565,8 +22586,27 @@ fn wire_media_pick(app: &AppWindow, state: &Arc<AppState>) {
     });
     let weak = app.as_weak();
     let state_clone = state.clone();
-    app.on_replace_media_caption(move || {
-        media_caption_app::replace_caption_preview(&weak, &state_clone);
+    app.on_replace_media_caption(move |caption| {
+        media_caption_app::replace_caption_preview(&weak, &state_clone, caption.to_string());
+    });
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_add_media_caption(move |caption| {
+        media_caption_app::add_caption_items(&weak, &state_clone, caption.to_string());
+    });
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_remove_media_caption(move |caption| {
+        if let Some(app) = weak.upgrade() {
+            media_caption_app::remove_caption_item(&app, &state_clone, &caption);
+        }
+    });
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_select_media_caption(move |index, caption| {
+        if let Some(app) = weak.upgrade() {
+            media_caption_app::select_caption_item(&app, &state_clone, index, &caption);
+        }
     });
 
     // Progress banner Cancel: signal every running video
@@ -25085,6 +25125,57 @@ fn pick_file_to_send(
     })
 }
 
+/// Files chosen for an album pick, with their handles kept
+/// alive: on Android each pick is a cache temp copy deleted
+/// when its `LocalFile` drops, so staging must finish
+/// before this value does.
+pub(crate) enum PickedFiles {
+    /// Desktop multi-select: real paths, nothing to clean.
+    Paths(Vec<PathBuf>),
+    /// Single-file picker platforms (Android): temp-copy
+    /// handles that must outlive staging.
+    Local(Vec<robius_file_picker::LocalFile>),
+}
+
+impl PickedFiles {
+    pub(crate) fn paths(&self) -> Vec<PathBuf> {
+        match self {
+            Self::Paths(paths) => paths.clone(),
+            Self::Local(files) => files.iter().map(|file| file.path().to_path_buf()).collect(),
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        match self {
+            Self::Paths(paths) => paths.is_empty(),
+            Self::Local(files) => files.is_empty(),
+        }
+    }
+}
+
+/// Open the native picker for an album: desktop multi-
+/// selects natively (`rfd::pick_files`, unlimited); other
+/// platforms use the single-file system picker and the
+/// caption sheet's Add more appends further picks, one
+/// tap each. Empty = the user cancelled.
+pub(crate) fn pick_files_to_send() -> anyhow::Result<PickedFiles> {
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    {
+        let paths = rfd::FileDialog::new()
+            .set_title("Send media")
+            .pick_files()
+            .unwrap_or_default();
+        Ok(PickedFiles::Paths(paths))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        match pick_file_to_send(None)? {
+            Some(local) => Ok(PickedFiles::Local(vec![local])),
+            None => Ok(PickedFiles::Local(Vec::new())),
+        }
+    }
+}
+
 /// Open the native file picker to choose a backup file to import.
 /// Returns `Ok(None)` when the user cancels; see
 /// `local_file_from_picked` for what the returned file is.
@@ -25251,31 +25342,34 @@ fn pick_and_send(weak: &Weak<AppWindow>, state: &Arc<AppState>) {
     set_busy(weak, "Picking file…");
     let weak_for_done = weak.clone();
     let state_for_work = state.clone();
+    let state_for_done = state.clone();
     run_in_background(
         weak.clone(),
-        move || -> anyhow::Result<Option<media_caption_app::StagedPreview>> {
-            let Some(local) = pick_file_to_send(None)? else {
-                return Ok(None);
-            };
-            // `local` stays alive until staging has copied
-            // it; on Android that is when the picker temp
-            // copy is deleted.
-            media_caption_app::stage_picked_media(
+        move || -> anyhow::Result<bool> {
+            let picked = pick_files_to_send()?;
+            if picked.is_empty() {
+                return Ok(false);
+            }
+            // `picked` stays alive until staging has copied
+            // every file; on Android that is when the
+            // picker temp copies are deleted.
+            media_caption_app::stage_picked_album(
                 &state_for_work,
-                local.path(),
+                &picked.paths(),
                 conversation_id,
                 reply_to,
-            )
-            .map(Some)
+                &caption,
+            )?;
+            Ok(true)
         },
         move |app, result| {
             clear_busy(&weak_for_done);
             match result {
-                Ok(Some(preview)) => {
+                Ok(true) => {
                     clear_error(&weak_for_done);
-                    media_caption_app::show_caption_preview(app, &preview, &caption);
+                    media_caption_app::show_caption_preview(app, &state_for_done);
                 }
-                Ok(None) => {}
+                Ok(false) => {}
                 Err(e) => show_error(&weak_for_done, &e.to_string()),
             }
         },
@@ -29555,6 +29649,31 @@ fn refresh_last_backup_info(app: &AppWindow, state: &AppState) {
             format!("Last backup: {year:04}-{month:02}-{date:02} · {kib} KiB")
         }
     };
+    let text = if extra.last_drill_at_millis == 0 {
+        text
+    } else {
+        let day = (extra.last_drill_at_millis / 86_400_000) as i64;
+        let (year, month, date) = civil_date(day);
+        if bn {
+            format!(
+                "{text} শেষ রিস্টোর ড্রিল: {year:04}-{month:02}-{date:02}{}।",
+                if extra.last_drill_counts_matched {
+                    " (সংখ্যা মিলেছে)"
+                } else {
+                    " (সংখ্যা মেলেনি!)"
+                }
+            )
+        } else {
+            format!(
+                "{text} Last restore drill: {year:04}-{month:02}-{date:02}{}.",
+                if extra.last_drill_counts_matched {
+                    " (counts matched)"
+                } else {
+                    " (counts did not match!)"
+                }
+            )
+        }
+    };
     app.set_backup_last_info(SharedString::from(text));
 }
 
@@ -29844,6 +29963,77 @@ fn wire_backup_import(app: &AppWindow, state: &Arc<AppState>) {
             app.on_import_backup(handler);
         }
     }
+
+    // Restore drill: really restore the picked backup into
+    // a scratch store and delete it (backup_drill_app).
+    // Unlike verify (decrypt + counts only) this proves the
+    // rows import, the store reopens and media lands, while
+    // live data and any pending restore stay untouched.
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_restore_drill_backup(move || {
+        let Some(app) = weak.upgrade() else {
+            return;
+        };
+        let mut passphrase = app.get_backup_passphrase().to_string();
+        app.set_backup_passphrase(SharedString::default());
+        app.set_backup_confirm_passphrase(SharedString::default());
+        if passphrase.is_empty() {
+            crate::app_lock::wipe_pin_string(&mut passphrase);
+            show_error(&weak, "enter the backup passphrase first");
+            return;
+        }
+        set_busy(&weak, "Running restore drill…");
+        let weak_for_done = weak.clone();
+        let state_for_done = state_clone.clone();
+        let data_dir = state_clone.data_dir.clone();
+        let identity_hash = aether_crypto::blake3_hex(state_clone.identity.to_hex().as_bytes());
+        run_in_background(
+            weak.clone(),
+            move || -> anyhow::Result<Option<backup_drill_app::DrillReport>> {
+                let mut passphrase = passphrase;
+                let result = (|| {
+                    let Some(local) = pick_backup_file()? else {
+                        return Ok(None);
+                    };
+                    let report = backup_drill_app::run_restore_drill(
+                        local.path(),
+                        &passphrase,
+                        &data_dir,
+                        &identity_hash,
+                    )?;
+                    Ok(Some(report))
+                })();
+                crate::app_lock::wipe_pin_string(&mut passphrase);
+                result
+            },
+            move |app, result| {
+                clear_busy(&weak_for_done);
+                match result {
+                    Ok(Some(report)) => {
+                        clear_error(&weak_for_done);
+                        if let Ok(mut guard) = state_for_done.extra_settings.lock() {
+                            guard.last_drill_at_millis = now_millis();
+                            guard.last_drill_counts_matched = report.counts_match();
+                            let snapshot = guard.clone();
+                            let _ = save_extra_settings(
+                                &state_for_done.store,
+                                &state_for_done.data_dir,
+                                &snapshot,
+                            );
+                        }
+                        refresh_last_backup_info(app, &state_for_done);
+                        let line =
+                            backup_drill_app::drill_report_line(&report, is_bn(&state_for_done));
+                        app.set_backup_preview(SharedString::from(line.clone()));
+                        set_success_status(app, &line);
+                    }
+                    Ok(None) => {}
+                    Err(e) => show_error(&weak_for_done, &e.to_string()),
+                }
+            },
+        );
+    });
 
     let weak = app.as_weak();
     app.on_cancel_restore_backup(move || {
@@ -31522,6 +31712,8 @@ mod tests {
             use_peer_help: true,
             last_backup_at_millis: 123,
             last_backup_bytes: 456,
+            last_drill_at_millis: 789,
+            last_drill_counts_matched: true,
             font_scale_percent: 115,
             reduced_motion: true,
             username: "imran.42".to_string(),
@@ -32763,9 +32955,11 @@ mod tests {
             expires_at_millis: None,
         };
         state.store.put_message(&older).unwrap();
-        assert!(latest_own_queued_since(&state, conversation, "same body", attempt_start).is_none());
-        let queued =
-            queue_text_locally(&state, conversation, "same body", None, None).expect("queue persists");
+        assert!(
+            latest_own_queued_since(&state, conversation, "same body", attempt_start).is_none()
+        );
+        let queued = queue_text_locally(&state, conversation, "same body", None, None)
+            .expect("queue persists");
         let adopted = latest_own_queued_since(&state, conversation, "same body", attempt_start)
             .expect("attempt record adopted");
         assert_eq!(adopted.id, queued.id);

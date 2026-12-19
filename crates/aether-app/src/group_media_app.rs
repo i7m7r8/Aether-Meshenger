@@ -459,6 +459,11 @@ async fn try_live_delivery(state: &Arc<AppState>, deposit: &GroupMediaDeposit) -
         deposit.transfer_id,
         crate::view_once_app::suppress_thumbnail(state, &deposit.transfer_id.to_string()),
         record.expires_at_millis,
+        &crate::MediaSendMeta::from_record(
+            &record,
+            media.file_name.as_deref().unwrap_or("file"),
+            crate::media_album_app::lookup(state, &record.id),
+        ),
     )
     .await
 }
@@ -553,10 +558,26 @@ async fn publish_deposit(
             &deposit.transfer_id.to_string(),
         ),
         expires_at_millis: record.expires_at_millis,
+        caption: crate::media_caption(&record.body, media.file_name.as_deref().unwrap_or("file")),
+        reply_to: record.reply_to.clone(),
         sent_millis: record.sent_millis,
         deposit_expires_millis: deposit.expires_millis,
+        album: crate::media_album_app::lookup(state, &record.id),
     };
-    let Some(sealed_manifest) = keys.seal_manifest(slot, &manifest) else {
+    // One BEP 44 record: a long caption can push the sealed
+    // manifest past 1000 bytes. Deposit without the caption
+    // rather than not at all — the bytes still arrive, and
+    // the live header (keeper live-retry) carries it.
+    let sealed_manifest = keys.seal_manifest(slot, &manifest).or_else(|| {
+        let mut bare = manifest.clone();
+        bare.caption = None;
+        warn!(
+            "group media deposit {} caption too large for BEP 44 manifest; depositing without it",
+            deposit.transfer_id
+        );
+        keys.seal_manifest(slot, &bare)
+    });
+    let Some(sealed_manifest) = sealed_manifest else {
         warn!(
             "group media deposit {} manifest too large for BEP 44",
             deposit.transfer_id
@@ -780,9 +801,11 @@ async fn fetch_deposit(
         blake3_hex: manifest.blake3_hex.clone(),
         view_once: manifest.view_once,
         expires_at_millis: manifest.expires_at_millis,
-        reply_to: None,
+        caption: manifest.caption.clone(),
+        reply_to: manifest.reply_to.clone(),
         forwarded_from: None,
         sent_millis: manifest.sent_millis,
+        album: manifest.album.clone(),
     };
     ensure_download_placeholder(state, &peer_id, &header);
     // Same finalize as live: hash verify, safe name,
