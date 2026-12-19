@@ -22,13 +22,13 @@
 //! GIF pickers list real files shipped under `assets/`.
 
 use std::collections::{HashMap, HashSet};
-use zeroize::{Zeroize, Zeroizing};
 use std::fmt::Write as _;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use zeroize::{Zeroize, Zeroizing};
 
 use aether_crypto::aead::{decrypt, derive_key, encrypt};
 use aether_crypto::{
@@ -613,8 +613,10 @@ pub fn load_identity(
     }
     let ciphertext = std::fs::read(&path)?;
     let key = Zeroizing::new(identity_key(store_key));
-    let json = Zeroizing::new(decrypt(&key, &ciphertext, b"aether identity v1")
-        .map_err(|e| anyhow::anyhow!("identity decryption failed: {e}"))?);
+    let json = Zeroizing::new(
+        decrypt(&key, &ciphertext, b"aether identity v1")
+            .map_err(|e| anyhow::anyhow!("identity decryption failed: {e}"))?,
+    );
     let mut payload: IdentityFile = serde_json::from_slice(&json)?;
     if payload.version == 1 {
         warn!(
@@ -1207,7 +1209,7 @@ pub fn set_store_passphrase(
     let data_dir = &state.data_dir;
     let wrap_file = data_dir.join(STORE_KEY_WRAP_FILE);
     let salt_file = data_dir.join("key-salt.bin");
-    let old_key = state.store_key;
+    let old_key = Zeroizing::new(*state.store_key);
     if wrap_file.exists() {
         let wrapped = std::fs::read(&wrap_file)?;
         let unwrapped = unwrap_store_key(&wrapped, current.trim())?;
@@ -3507,7 +3509,7 @@ pub struct AppState {
     node_tx: tokio::sync::mpsc::Sender<NodeRequest>,
     runtime: tokio::runtime::Runtime,
     data_dir: PathBuf,
-    store_key: [u8; 32],
+    store_key: Zeroizing<[u8; 32]>,
     identity: PersistedIdentity,
     /// Identity fingerprint (for display and safety numbers).
     fingerprint: String,
@@ -5159,9 +5161,7 @@ pub fn send_group_text_message(
 /// `GroupRecord`'s member list is synced the same way (roles are
 /// kept — only the member list changes).
 fn sync_group_record_members(state: &AppState, group_id: Uuid, members: &[String]) {
-    if let Ok(Some(mut conversation)) =
-        state.store.get_conversation(&group_id.to_string())
-    {
+    if let Ok(Some(mut conversation)) = state.store.get_conversation(&group_id.to_string()) {
         conversation.members = members.to_vec();
         if let Err(e) = state.store.put_conversation(&conversation) {
             warn!("could not update group record: {e}");
@@ -6397,10 +6397,8 @@ fn wire_group_edit(app: &AppWindow, state: &Arc<AppState>) {
                 // Roster diff through sets: linear `contains`
                 // in both loops is O(members²) before the first
                 // key rotation even starts.
-                let draft_set: HashSet<&str> =
-                    draft.iter().map(String::as_str).collect();
-                let current_set: HashSet<&str> =
-                    current.iter().map(String::as_str).collect();
+                let draft_set: HashSet<&str> = draft.iter().map(String::as_str).collect();
+                let current_set: HashSet<&str> = current.iter().map(String::as_str).collect();
                 for member in current
                     .iter()
                     .filter(|member| *member != &state_for_work.local_peer_id)
@@ -7429,21 +7427,21 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
             continue;
         };
         chat_id.insert(conversation.title.clone(), id);
-        if let Some(peer) = conversation
-            .members
-            .iter()
-            .find(|member| *member != &state.local_peer_id)
-        {
-            chat_peer.insert(conversation.title.clone(), peer.clone());
-        }
-        let unread = i32::try_from(conversation.unread_count).unwrap_or(0);
-        total_unread += unread;
+        // First non-local member, found once: on a large
+        // roster where the local peer sorts first this scan
+        // is short, but deriving it twice per row per refresh
+        // was pure waste either way.
         let peer_id = conversation
             .members
             .iter()
             .find(|member| *member != &state.local_peer_id)
-            .cloned()
-            .unwrap_or_default();
+            .cloned();
+        if let Some(peer) = &peer_id {
+            chat_peer.insert(conversation.title.clone(), peer.clone());
+        }
+        let peer_id = peer_id.unwrap_or_default();
+        let unread = i32::try_from(conversation.unread_count).unwrap_or(0);
+        total_unread += unread;
         let (presence_known, online, presence_label) = if peer_id.is_empty() {
             (false, false, String::new())
         } else {
@@ -7881,8 +7879,7 @@ fn unarchive_on_message(state: &AppState, conversation_id: Uuid) {
     if keep {
         return;
     }
-    if let Ok(Some(mut conversation)) =
-        state.store.get_conversation(&conversation_id.to_string())
+    if let Ok(Some(mut conversation)) = state.store.get_conversation(&conversation_id.to_string())
         && conversation.archived
     {
         conversation.archived = false;
@@ -8000,16 +7997,16 @@ fn group_header_facts(state: &AppState, record: &ConversationRecord) -> (usize, 
             }
             continue;
         }
-        let entry = seen
-            .entry(member.as_str())
-            .or_insert_with(|| match state.store.get_contact(member) {
-                Ok(Some(contact)) => (contact.display_name, contact.verified),
-                Ok(None) => (member.chars().take(12).collect(), false),
-                Err(_) => {
-                    had_error = true;
-                    (member.chars().take(12).collect(), false)
-                }
-            });
+        let entry =
+            seen.entry(member.as_str())
+                .or_insert_with(|| match state.store.get_contact(member) {
+                    Ok(Some(contact)) => (contact.display_name, contact.verified),
+                    Ok(None) => (member.chars().take(12).collect(), false),
+                    Err(_) => {
+                        had_error = true;
+                        (member.chars().take(12).collect(), false)
+                    }
+                });
         other_members += 1;
         if entry.1 {
             verified += 1;
@@ -8344,17 +8341,17 @@ fn wire_profile(app: &AppWindow, state: &Arc<AppState>) {
 /// backoff), so the message list can mark them "not delivered"
 /// instead of letting the user assume the peer got them. The
 /// marker clears when a retry finally lands.
-fn undelivered_reaction_message_ids(state: &AppState) -> HashSet<String> {
+fn undelivered_reaction_message_ids(
+    state: &AppState,
+    records: &[MessageRecord],
+) -> HashSet<String> {
+    // Only the displayed page is checked: pending rows fan
+    // out one per group member, so listing them all per
+    // refresh is O(roster) decrypts to mark one page.
     state
         .store
-        .list_pending_reactions()
-        .map(|pending| {
-            pending
-                .into_iter()
-                .filter(|record| record.attempts >= 1)
-                .map(|record| record.message_id)
-                .collect()
-        })
+        .undelivered_reaction_message_ids(records.iter().map(|record| record.id.as_str()))
+        .map(|ids| ids.into_iter().collect())
         .unwrap_or_default()
 }
 
@@ -8673,7 +8670,7 @@ fn refresh_messages_inner(app: &AppWindow, state: &AppState, cascade: bool) {
     // Reactions still undelivered (online retry window):
     // marked in the list, so the user sees the peer has not got
     // them yet instead of assuming they did.
-    let undelivered_reactions = undelivered_reaction_message_ids(state);
+    let undelivered_reactions = undelivered_reaction_message_ids(state, &records);
     // Pinned set once per refresh (not per row): the action
     // sheet's Pin/Unpin label reads it off the item.
     let pinned_ids: HashSet<String> =
@@ -9826,9 +9823,11 @@ fn latest_own_message(
         // Newest first within the page (index order is
         // `(sent_millis, id)`, so reverse is latest-first,
         // matching the old `max_by_key(sent_millis)` pick).
-        if let Some(record) = page.iter().rev().find(|record| {
-            record.sender_id == state.local_peer_id && record.body == body
-        }) {
+        if let Some(record) = page
+            .iter()
+            .rev()
+            .find(|record| record.sender_id == state.local_peer_id && record.body == body)
+        {
             return Some(record.clone());
         }
         if !has_more {
@@ -9851,9 +9850,7 @@ pub(crate) fn set_message_status(state: &AppState, record: &MessageRecord, statu
 /// Update a conversation's last-message timestamp.
 fn touch_conversation(state: &AppState, conversation_id: Uuid) {
     // Runs on every send: one record, not every roster.
-    if let Ok(Some(mut conversation)) =
-        state.store.get_conversation(&conversation_id.to_string())
-    {
+    if let Ok(Some(mut conversation)) = state.store.get_conversation(&conversation_id.to_string()) {
         conversation.last_message_millis = now_millis();
         if let Err(e) = state.store.put_conversation(&conversation) {
             warn!("could not update conversation: {e}");
@@ -12294,7 +12291,7 @@ fn startup_with_key(data_dir: PathBuf, store_key: [u8; 32]) -> anyhow::Result<St
         runtime,
         data_dir,
         push,
-        store_key,
+        store_key: Zeroizing::new(store_key),
         identity,
         fingerprint,
         local_peer_id,
@@ -12879,9 +12876,7 @@ async fn flush_queued_messages_forced(
         // by the group-media keeper (live retry + re-seed +
         // ack/expiry), not this 1:1 flush: never fail it on
         // the short online window while a deposit is live.
-        if Uuid::parse_str(&record.id)
-            .is_ok_and(|id| group_media_app::has_deposits(state, id))
-        {
+        if Uuid::parse_str(&record.id).is_ok_and(|id| group_media_app::has_deposits(state, id)) {
             continue;
         }
         let forced_early =
@@ -15538,7 +15533,11 @@ fn handle_chunk_frame(state: &AppState, peer: &iroh::EndpointId, chunk: Chunk) -
 /// updated in place by `try_finalize_transfer`; a transfer that
 /// never completes leaves a queued row behind, which is what
 /// "download in progress" looks like in every messenger.
-pub(crate) fn ensure_download_placeholder(state: &AppState, peer: &iroh::EndpointId, header: &FileHeader) {
+pub(crate) fn ensure_download_placeholder(
+    state: &AppState,
+    peer: &iroh::EndpointId,
+    header: &FileHeader,
+) {
     let Ok(conversation_id) = Uuid::parse_str(&header.conversation_id) else {
         return;
     };
@@ -25367,7 +25366,7 @@ fn wire_backup_import(app: &AppWindow, state: &Arc<AppState>) {
         });
         let store = state_clone.store.clone();
         let data_dir = state_clone.data_dir.clone();
-        let store_key = state_clone.store_key;
+        let store_key = Zeroizing::new(*state_clone.store_key);
         let weak_for_done = weak.clone();
         let state_for_done = state_clone.clone();
         run_in_background(
@@ -28464,7 +28463,7 @@ mod tests {
             runtime,
             data_dir: dir.to_path_buf(),
             push,
-            store_key: [3u8; 32],
+            store_key: Zeroizing::new([3u8; 32]),
             identity,
             fingerprint,
             local_peer_id: local_peer_id.to_string(),
@@ -28613,6 +28612,95 @@ mod tests {
             group_header_facts(&state, &record).2,
             "Me, Alicia, Alicia, peer-unknown"
         );
+    }
+
+    #[test]
+    fn group_header_facts_pages_names_on_a_large_roster() {
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        // 200 occurrences (local + 199 unknown peers): counts
+        // cover everyone, the name string is one member page
+        // plus the overflow, never the whole roster joined.
+        let mut members = vec!["local-peer".to_string()];
+        members.extend((0..199).map(|i| format!("peer-{i:04}-unknown")));
+        let record = ConversationRecord {
+            id: Uuid::now_v7().to_string(),
+            kind: "group".to_string(),
+            title: "Big".to_string(),
+            members,
+            last_message_millis: 0,
+            unread_count: 0,
+            muted: false,
+            folder: None,
+            archived: false,
+            disappearing_timer_secs: None,
+            is_saved_messages: false,
+            pinned_message_ids: Vec::new(),
+        };
+        let (other, verified, names) = group_header_facts(&state, &record);
+        assert_eq!((other, verified), (199, 0));
+        assert!(names.starts_with("Me, peer-0000-un"), "{names}");
+        assert!(names.ends_with(" … +150 more"), "{names}");
+        assert_eq!(names.matches(", ").count(), 49, "{names}");
+    }
+
+    #[test]
+    fn latest_own_message_pages_newest_first() {
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        let conversation = Uuid::now_v7();
+        // More than one page of history: the matching own
+        // message is the newest, an older own copy and a
+        // newer peer copy must not win, and a missing body
+        // scans to the end and finds nothing.
+        for i in 0..(MESSAGE_PAGE_SIZE + 5) {
+            state
+                .store
+                .put_message(&MessageRecord {
+                    id: Uuid::now_v7().to_string(),
+                    conversation_id: conversation.to_string(),
+                    sender_id: "local-peer".to_string(),
+                    kind: "text".to_string(),
+                    body: format!("filler {i}"),
+                    reply_to: None,
+                    media_id: None,
+                    sent_millis: 1_000 + u64::try_from(i).unwrap(),
+                    status: "sent".to_string(),
+                    edited_millis: None,
+                    forwarded_from: None,
+                    expires_at_millis: None,
+                })
+                .unwrap();
+        }
+        let newest = Uuid::now_v7();
+        for (id, sender, sent) in [
+            (Uuid::now_v7(), "local-peer", 500_u64),
+            (newest, "local-peer", 9_000_u64),
+            (Uuid::now_v7(), "peer-a", 9_500_u64),
+        ] {
+            state
+                .store
+                .put_message(&MessageRecord {
+                    id: id.to_string(),
+                    conversation_id: conversation.to_string(),
+                    sender_id: sender.to_string(),
+                    kind: "text".to_string(),
+                    body: "target".to_string(),
+                    reply_to: None,
+                    media_id: None,
+                    sent_millis: sent,
+                    status: "sent".to_string(),
+                    edited_millis: None,
+                    forwarded_from: None,
+                    expires_at_millis: None,
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            latest_own_message(&state, conversation, "target").map(|record| record.id),
+            Some(newest.to_string())
+        );
+        assert!(latest_own_message(&state, conversation, "absent").is_none());
     }
 
     #[test]
