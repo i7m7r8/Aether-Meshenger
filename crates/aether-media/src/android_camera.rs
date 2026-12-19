@@ -594,7 +594,7 @@ impl AndroidCamera {
         // Safety: the caller hands over a live manager; the
         // shared state is leaked for the C callbacks exactly as
         // `new` did before this refactor, and recovered in `Drop`.
-        unsafe {
+        {
             let (frames_tx, frames_rx) = mpsc::sync_channel(2);
             let shared = Arc::new(Shared {
                 frames_tx: Mutex::new(frames_tx),
