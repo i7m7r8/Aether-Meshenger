@@ -23,7 +23,16 @@
 //! an old list to resurrect itself.
 //!
 //! Self-sync: sent messages, edits and deletes of our own
-//! messages, delete-for-me of any message, and read marks
+//! messages, delete-for-me of any message, read marks, the
+//! answered-elsewhere call fact (a forked incoming call
+//! answered here cancels the ring and the missed row on
+//! every sibling), finished outgoing calls (the Calls
+//! tab shows the dialled call on every device, not only
+//! the one that dialled), composer drafts (half-typed
+//! text follows the user between devices; sending or
+//! clearing anywhere clears it everywhere), and identity-
+//! level privacy settings (one privacy choice must not
+//! silently differ by device)
 //! fan out to own devices as
 //! [`LinkedDeviceFrame::SyncSent`] etc. over the per-device
 //! ratchet; [`SyncDedupe`] makes re-delivery harmless, and
@@ -46,6 +55,7 @@ use aether_crypto::Identity;
 use aether_crypto::hash::blake3_hex;
 use aether_crypto::sig::{HybridSignature, HybridSigningKeypair, HybridVerifyingKey};
 
+use crate::call_history::{CallRecord, HistoryMedia};
 use crate::envelope::CustomFrame;
 use crate::{MessagingError, Result};
 
@@ -142,6 +152,67 @@ impl SignedDeviceList {
             let mut seen = BTreeSet::new();
             self.devices.iter().all(|d| seen.insert(&d.device_id))
         }
+    }
+}
+
+/// Identity-level privacy choices synced between own
+/// devices. Deliberately excludes device-local security
+/// and network consent: app-lock PIN/biometric, notification
+/// permission/state, DHT/STUN/relay/TURN configuration and
+/// credentials, and peer-relay volunteering stay on the
+/// device where the user chose them. Always-relay is here
+/// because a sibling left direct would leak the identity's
+/// IP in calls; TURN credentials themselves are not synced,
+/// so a sibling without TURN fails closed instead.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[expect(clippy::struct_excessive_bools)]
+// Independent user toggles, not a state machine.
+pub struct PrivacySettingsSync {
+    /// Send read receipts (reciprocity applies).
+    pub read_receipts: bool,
+    /// Send typing indicators (reciprocity applies).
+    pub typing_indicators: bool,
+    /// `everyone` | `contacts_only` | `hidden`.
+    pub presence_privacy: String,
+    /// `contacts` | `hidden`.
+    pub story_privacy: String,
+    /// Send story view receipts.
+    pub story_view_receipts: bool,
+    /// `everyone` | `contacts_only` | `nobody`.
+    pub username_privacy: String,
+    /// Strip outgoing media metadata.
+    pub strip_media_metadata: bool,
+    /// Rename outgoing attachments generically.
+    pub rename_attachments: bool,
+    /// Cover-traffic level: 0 off, 1 light, 2 standard.
+    pub cover_traffic: u8,
+    /// Clipboard auto-clear seconds: 0 never, else
+    /// 15 | 30 | 60 | 120 | 300.
+    pub clipboard_clear_secs: u32,
+    /// Relay-only calls (fail closed without TURN).
+    pub always_relay_calls: bool,
+    /// Block screenshots/screen recording where supported.
+    pub screenshot_block: bool,
+    /// Ask the keyboard not to learn typed text.
+    pub incognito_keyboard: bool,
+}
+
+impl PrivacySettingsSync {
+    /// Exact-shape validation. Unknown enum/range values
+    /// refuse the whole snapshot rather than silently
+    /// weakening (or inventing) a privacy choice.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        matches!(
+            self.presence_privacy.as_str(),
+            "everyone" | "contacts_only" | "hidden"
+        ) && matches!(self.story_privacy.as_str(), "contacts" | "hidden")
+            && matches!(
+                self.username_privacy.as_str(),
+                "everyone" | "contacts_only" | "nobody"
+            )
+            && self.cover_traffic <= 2
+            && matches!(self.clipboard_clear_secs, 0 | 15 | 30 | 60 | 120 | 300)
     }
 }
 
@@ -248,6 +319,108 @@ pub enum LinkedDeviceFrame {
         /// The synced entry.
         entry: crate::contact::ContactEntry,
     },
+    /// Own device -> own devices: saved + recent search
+    /// book snapshot (JSON). Search terms are as sensitive
+    /// as message text, so this rides the ratchet like
+    /// every sync frame and is only trusted from an own
+    /// device in our signed list. The receiver merges
+    /// per entry (last-writer-wins + tombstones), never
+    /// whole-book replace, so concurrent edits on two
+    /// devices converge instead of clobbering.
+    SyncSearchHistory {
+        /// Serialised search-history book.
+        book_json: String,
+        /// Snapshot time (Unix millis).
+        updated_millis: u64,
+    },
+    /// Own device → own devices: "I answered this incoming
+    /// call" (call forking rang every device; this one
+    /// won). Siblings cancel their ring without telling
+    /// the caller anything and record the call as
+    /// answered-elsewhere, never missed — including when
+    /// the caller-cancel already landed as a missed row
+    /// (that row upgrades) or this device never rang (the
+    /// row inserts, so history agrees everywhere). Only
+    /// trusted from an own device in our signed list: a
+    /// peer sending this could otherwise silence our ring
+    /// and rewrite our history.
+    SyncCallAnswered {
+        /// Call id (shared for group calls; the answering
+        /// device's history id for 1:1, whose rows are
+        /// minted per device and matched by peer + window).
+        call_id: String,
+        /// Caller (1:1) or host (group) peer id.
+        peer_id: String,
+        /// Display-name snapshot from the answering device.
+        display_name: String,
+        /// Group conversation id for a group call.
+        group_id: Option<String>,
+        /// Audio or video.
+        media: HistoryMedia,
+        /// Ring start on the answering device (Unix millis).
+        started_millis: u64,
+        /// When this device answered (Unix millis).
+        answered_millis: u64,
+    },
+    /// Own device → own devices: an outgoing call placed
+    /// here finished (1:1 dialled, or a group call hosted
+    /// here), with its final history record. Siblings
+    /// record the same row — outcome, real duration,
+    /// seen, never badged — so call history agrees on
+    /// every device. Also resent as a backlog when a new
+    /// device is linked; application is idempotent by
+    /// call id and refuses anything an outgoing call
+    /// cannot be (see
+    /// `CallHistoryBook::apply_synced_outgoing`). Only
+    /// trusted from an own device in our signed list: a
+    /// peer sending this could otherwise plant call
+    /// history on our devices.
+    SyncOutgoingCall {
+        /// The finished outgoing call's history record.
+        record: CallRecord,
+    },
+    /// Own device → own devices: the composer draft for one
+    /// conversation changed here. An empty `body` is the
+    /// clear tombstone (sent, or erased): receivers merge
+    /// last-writer-wins by `updated_millis`, so a stale
+    /// copy can never resurrect sent text. Draft text is
+    /// unsent plaintext, as sensitive as message text, so
+    /// this rides the ratchet like every sync frame and is
+    /// only trusted from an own device in our signed list:
+    /// a peer sending this could otherwise plant text in
+    /// our composer. `peer_id` names the other side of a
+    /// direct chat by canonical identity, because each
+    /// device may hold the direct conversation under a
+    /// different local id; group/channel/saved drafts key
+    /// on the shared `conversation_id` alone.
+    SyncDraft {
+        /// Conversation the draft belongs to (sender side).
+        conversation_id: String,
+        /// "direct" / "group" / "channel" / "saved".
+        conversation_kind: String,
+        /// Canonical peer identity for a direct chat.
+        peer_id: Option<String>,
+        /// Draft text; empty means cleared.
+        body: String,
+        /// Edit/clear time (Unix millis); newer wins.
+        updated_millis: u64,
+    },
+    /// Own device -> own devices: identity-level privacy
+    /// settings snapshot. Last-writer-wins by
+    /// `updated_millis`; receivers validate the exact shape
+    /// and never echo. Only trusted from an own device in
+    /// our signed list: a peer sending this could otherwise
+    /// weaken read/typing/presence/story privacy, disable
+    /// metadata stripping, or turn always-relay off and
+    /// expose this device's IP in calls.
+    SyncPrivacySettings {
+        /// The privacy snapshot.
+        settings: PrivacySettingsSync,
+        /// Local change time (Unix millis); newer wins.
+        /// Zero only for a pre-sync snapshot sent at link
+        /// approval to a device that has never synced.
+        updated_millis: u64,
+    },
 }
 
 // Sync frames carry plaintext bodies: Debug shows variant + byte
@@ -263,6 +436,11 @@ impl fmt::Debug for LinkedDeviceFrame {
             Self::SyncDeleteForMe { .. } => ("SyncDeleteForMe", 0),
             Self::SyncRead { .. } => ("SyncRead", 0),
             Self::SyncContact { .. } => ("SyncContact", 0),
+            Self::SyncSearchHistory { book_json, .. } => ("SyncSearchHistory", book_json.len()),
+            Self::SyncCallAnswered { .. } => ("SyncCallAnswered", 0),
+            Self::SyncOutgoingCall { record } => ("SyncOutgoingCall", record.display_name.len()),
+            Self::SyncDraft { body, .. } => ("SyncDraft", body.len()),
+            Self::SyncPrivacySettings { .. } => ("SyncPrivacySettings", 0),
         };
         write!(f, "LinkedDeviceFrame::{name}([{bytes} bytes redacted])")
     }
@@ -272,6 +450,8 @@ impl Drop for LinkedDeviceFrame {
         match self {
             Self::SyncSent { body, .. } => body.zeroize(),
             Self::SyncEdit { new_body, .. } => new_body.zeroize(),
+            Self::SyncSearchHistory { book_json, .. } => book_json.zeroize(),
+            Self::SyncDraft { body, .. } => body.zeroize(),
             _ => {}
         }
     }
@@ -642,6 +822,28 @@ mod tests {
                 conversation_id: "c1".into(),
                 message_id: "m2".into(),
                 deleted_millis: 8,
+            },
+            LinkedDeviceFrame::SyncDraft {
+                conversation_id: "c1".into(),
+                conversation_kind: "direct".into(),
+                peer_id: Some("bob".into()),
+                body: "half typed".into(),
+                updated_millis: 42,
+            },
+            LinkedDeviceFrame::SyncOutgoingCall {
+                record: CallRecord {
+                    id: uuid::Uuid::from_u128(9),
+                    peer_id: "peer".into(),
+                    display_name: "Peer".into(),
+                    group_id: None,
+                    direction: crate::call_history::HistoryDirection::Outgoing,
+                    media: HistoryMedia::Video,
+                    outcome: crate::call_history::CallOutcome::Completed,
+                    started_millis: 100_000,
+                    connected_millis: Some(105_000),
+                    ended_millis: 165_000,
+                    seen: true,
+                },
             },
         ] {
             let custom = frame.to_custom_frame().unwrap();

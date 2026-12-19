@@ -91,8 +91,9 @@ pub use aether_crypto::noise::{
 };
 pub use aether_p2p::HandshakeFrame;
 pub use call_history::{
-    CallEndReason, CallHistoryBook, CallOutcome, CallRecord, HistoryDirection, HistoryMedia,
-    MAX_CALL_HISTORY_RECORDS, derive_outcome,
+    ANSWERED_ELSEWHERE_MATCH_WINDOW_MILLIS, AnsweredElsewhereEvent, CallEndReason, CallHistoryBook,
+    CallOutcome, CallRecord, HistoryDirection, HistoryMedia, MAX_CALL_HISTORY_RECORDS,
+    derive_outcome,
 };
 pub use capabilities::{
     CAPABILITIES_FRAME_KIND, CAPABILITY_PROTOCOL, CapabilityFrame, CapabilityGate,
@@ -130,10 +131,12 @@ pub use folders::{
 pub use group::GroupSession;
 pub use key_rotation::{
     AppliedKeyRotation, DEFAULT_ROTATION_TTL_MILLIS, KEY_ROTATION_GOSSIP_KIND,
-    KEY_ROTATION_REQUEST_PREFIX, KEY_ROTATION_STATEMENT_PREFIX, KEY_ROTATION_VERSION,
-    KeyRotationBook, KeyRotationDecision, KeyRotationGossipBook, KeyRotationGossipFrame,
-    KeyRotationRequest, KeyRotationStatement, MAX_ROTATION_GOSSIP_HOPS, MAX_ROTATION_TEXT_LEN,
-    MAX_ROTATION_TTL_MILLIS, ROTATION_FUTURE_SKEW_MILLIS, VerifiedKeyRotation,
+    KEY_ROTATION_MAILBOX_KIND, KEY_ROTATION_REQUEST_PREFIX, KEY_ROTATION_STATEMENT_PREFIX,
+    KEY_ROTATION_VERSION, KeyRotationBook, KeyRotationDecision, KeyRotationGossipBook,
+    KeyRotationGossipFrame, KeyRotationRequest, KeyRotationStatement, MAX_ROTATION_GOSSIP_HOPS,
+    MAX_ROTATION_TEXT_LEN, MAX_ROTATION_TTL_MILLIS, ROTATION_FUTURE_SKEW_MILLIS,
+    VerifiedKeyRotation, key_rotation_deposit_ttl_millis, key_rotation_mailbox_payload,
+    parse_key_rotation_mailbox_payload,
 };
 pub use location::{
     LIVE_LOCATION_DURATIONS_SECS, LIVE_LOCATION_FRAME_KIND, LiveLocationShare, LiveLocationTracker,
@@ -230,17 +233,19 @@ pub use view_once::{
 };
 pub use whiteboard::{
     CANVAS_CAPABILITY, CANVAS_COORD_MAX, CANVAS_FRAME_KIND, CANVAS_TEXT_SIZE_MAX,
-    CANVAS_TEXT_SIZE_MIN, CANVAS_WIDTH_MAX, CanvasBoard, CanvasBook, CanvasImage,
-    CanvasImageFormat, CanvasImageTransform, CanvasOp, CanvasOutcome, CanvasPoint, CanvasShape,
-    CanvasShapeKind, CanvasShapeTransform, CanvasStroke, CanvasText, CanvasTextTransform,
+    CANVAS_TEXT_SIZE_MIN, CANVAS_WIDTH_MAX, CANVAS_Z_KEY_MAX_LEN, CanvasBoard, CanvasBook,
+    CanvasImage, CanvasImageFormat, CanvasImageTransform, CanvasItemKind, CanvasItemRef, CanvasOp,
+    CanvasOutcome, CanvasPoint, CanvasShape, CanvasShapeKind, CanvasShapeTransform, CanvasStroke,
+    CanvasText, CanvasTextTransform, CanvasZDirection, CanvasZOrder, CanvasZOrderEntry,
     IMAGE_BYTES_PER_PIECE, POINTS_PER_SEGMENT, SNAPSHOT_IMAGE_CHARS_PER_CHUNK,
     SNAPSHOT_POINTS_PER_CHUNK, SNAPSHOT_SHAPES_PER_CHUNK, SNAPSHOT_TEXT_CHARS_PER_CHUNK,
-    SNAPSHOT_TOMBSTONES_PER_CHUNK, TEXT_CHARS_PER_PIECE, canvas_base64_decode,
-    canvas_base64_encode, canvas_image_geometry_ok, canvas_image_metadata_ok,
-    canvas_shape_geometry_ok, canvas_text_char_ok, canvas_text_piece_ok, clamp_point,
-    image_hit_distance_sq, image_ops, image_transform_op, moved_shape_geometry,
-    resized_shape_geometry, segment_ops, shape_hit_distance_sq, shape_op, shape_outline_polylines,
-    shape_path_commands, shape_transform_op, simplify_points, text_ops, text_transform_op,
+    SNAPSHOT_TOMBSTONES_PER_CHUNK, SNAPSHOT_Z_ORDERS_PER_CHUNK, TEXT_CHARS_PER_PIECE,
+    canvas_base64_decode, canvas_base64_encode, canvas_image_geometry_ok, canvas_image_metadata_ok,
+    canvas_shape_geometry_ok, canvas_text_char_ok, canvas_text_piece_ok, canvas_z_key_between,
+    canvas_z_key_ok, clamp_point, image_hit_distance_sq, image_ops, image_transform_op,
+    moved_shape_geometry, resized_shape_geometry, segment_ops, shape_hit_distance_sq, shape_op,
+    shape_outline_polylines, shape_path_commands, shape_transform_op, simplify_points,
+    stroke_hit_distance_sq, text_ops, text_transform_op, z_order_op,
 };
 /// Secret buffers handed across this crate's API boundary are
 /// wrapped so they are wiped on drop; re-exported so callers

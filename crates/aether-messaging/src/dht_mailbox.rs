@@ -164,6 +164,13 @@ pub enum MailboxPayloadKind {
     /// `media_mailbox::MediaMailboxHeader` + raw file,
     /// streamed. Legacy `MediaPointer` still parses.
     MediaBytes,
+    /// Signed key-rotation gossip frame (statement for a
+    /// fellow group member), deposited for a member who is
+    /// offline now; fetched + handled on their next online
+    /// through the exact live gossip gates, kept seeded by
+    /// the storage keeper until ack/statement expiry. See
+    /// `crate::key_rotation`.
+    KeyRotationGossipFrame,
 }
 
 impl MailboxPayloadKind {
@@ -174,6 +181,7 @@ impl MailboxPayloadKind {
             Self::SosFrame => 3,
             Self::StoryFrame => 4,
             Self::MediaBytes => 5,
+            Self::KeyRotationGossipFrame => 6,
         }
     }
     fn from_byte(byte: u8) -> Result<Self> {
@@ -183,6 +191,7 @@ impl MailboxPayloadKind {
             3 => Ok(Self::SosFrame),
             4 => Ok(Self::StoryFrame),
             5 => Ok(Self::MediaBytes),
+            6 => Ok(Self::KeyRotationGossipFrame),
             other => Err(invalid(format!("unknown mailbox payload kind {other}"))),
         }
     }

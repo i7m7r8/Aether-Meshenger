@@ -28,7 +28,9 @@
 //!   state), reactions on synced posts travel with their page,
 //!   and the admin pin list rides every batch (applied by the
 //!   receiver only on the complete batch, when every pinned
-//!   post is known locally).
+//!   post is known locally). Aggregate view counts ride the
+//!   page too — count only, never viewer identities (those
+//!   stay on admins' devices, where dedupe happens).
 //! - The receiver re-validates every post against its own
 //!   channel state (admin author, channel, expiry, clock skew)
 //!   and merges by message id: existing rows win unless the
@@ -165,6 +167,16 @@ pub struct HistoryReaction {
     pub created_millis: u64,
 }
 
+/// Aggregate view count for one synced post. Count only:
+/// who viewed is admin-side dedupe state and never syncs.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HistoryViewCount {
+    /// Post the count is for.
+    pub message_id: String,
+    /// Deduped self-reported viewer count.
+    pub count: u64,
+}
+
 /// Subscriber -> admin: send the page before `before`
 /// (`None` = newest page).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -205,6 +217,9 @@ pub struct HistoryBatch {
     /// receivers apply it only on the complete batch.
     #[serde(default)]
     pub pinned_message_ids: Vec<String>,
+    /// Aggregate view counts for posts in this page.
+    #[serde(default)]
+    pub view_counts: Vec<HistoryViewCount>,
 }
 
 /// Validated extras from a batch (see [`validate_batch_extras`]).
@@ -216,6 +231,8 @@ pub struct ValidatedExtras {
     pub reactions: Vec<HistoryReaction>,
     /// Admin pin list; apply only when the batch is complete.
     pub pinned_message_ids: Vec<String>,
+    /// Aggregate view counts for validated posts.
+    pub view_counts: Vec<HistoryViewCount>,
 }
 
 fn valid_poll(state: &ChannelState, post: &HistoryPost, poll: &HistoryPoll) -> Option<HistoryPoll> {
@@ -297,6 +314,26 @@ fn valid_reactions(
     out
 }
 
+fn valid_view_counts(
+    page_ids: &std::collections::BTreeSet<&str>,
+    counts: &[HistoryViewCount],
+) -> Vec<HistoryViewCount> {
+    let mut by_id: std::collections::BTreeMap<&str, u64> = std::collections::BTreeMap::new();
+    for entry in counts {
+        if page_ids.contains(entry.message_id.as_str()) && entry.count > 0 {
+            let slot = by_id.entry(entry.message_id.as_str()).or_default();
+            *slot = (*slot).max(entry.count);
+        }
+    }
+    by_id
+        .into_iter()
+        .map(|(message_id, count)| HistoryViewCount {
+            message_id: message_id.to_string(),
+            count,
+        })
+        .collect()
+}
+
 fn valid_pins(pins: &[String]) -> Vec<String> {
     let mut seen = std::collections::BTreeSet::new();
     pins.iter()
@@ -338,6 +375,7 @@ pub fn serve_page(
         &[],
         &[],
         &[],
+        &[],
         now_millis,
     )
 }
@@ -356,6 +394,7 @@ pub fn serve_page_with_extras(
     polls: &[HistoryPoll],
     reactions: &[HistoryReaction],
     pinned_message_ids: &[String],
+    view_counts: &[HistoryViewCount],
     now_millis: u64,
 ) -> Option<HistoryBatch> {
     let meta = state.meta.as_ref()?;
@@ -405,6 +444,7 @@ pub fn serve_page_with_extras(
         polls: page_polls,
         reactions: valid_reactions(state, &page_ids, reactions),
         pinned_message_ids: valid_pins(pinned_message_ids),
+        view_counts: valid_view_counts(&page_ids, view_counts),
         posts: eligible,
         next_before,
         complete,
@@ -485,6 +525,7 @@ pub fn validate_batch_extras(
             .collect(),
         reactions: valid_reactions(state, &page_ids, &batch.reactions),
         pinned_message_ids: valid_pins(&batch.pinned_message_ids),
+        view_counts: valid_view_counts(&page_ids, &batch.view_counts),
     }
 }
 
@@ -566,6 +607,7 @@ impl HistoryBatch {
             || batch.polls.len() > batch.posts.len()
             || batch.reactions.len() > HISTORY_REACTIONS_MAX
             || batch.pinned_message_ids.len() > HISTORY_PINS_MAX
+            || batch.view_counts.len() > batch.posts.len()
         {
             return Err(MessagingError::Invalid(
                 "channel history page exceeds the page bound".into(),
@@ -727,6 +769,7 @@ mod tests {
             polls: Vec::new(),
             reactions: Vec::new(),
             pinned_message_ids: Vec::new(),
+            view_counts: Vec::new(),
         };
         // Envelope sender must be the claimed admin responder.
         assert!(validate_batch(&s, "bob", &batch, 100).is_empty());
@@ -774,6 +817,7 @@ mod tests {
             polls: Vec::new(),
             reactions: Vec::new(),
             pinned_message_ids: Vec::new(),
+            view_counts: Vec::new(),
         };
         let parsed = HistoryBatch::from_custom_frame(&batch.to_custom_frame().unwrap())
             .unwrap()
@@ -845,6 +889,21 @@ mod tests {
             &[poll],
             &reactions,
             &["poll1".into(), "poll1".into(), "p1".into()],
+            &[
+                HistoryViewCount {
+                    message_id: "poll1".into(),
+                    count: 7,
+                },
+                // Ghost post count drops; zero drops.
+                HistoryViewCount {
+                    message_id: "ghost".into(),
+                    count: 3,
+                },
+                HistoryViewCount {
+                    message_id: "p1".into(),
+                    count: 0,
+                },
+            ],
             100,
         )
         .unwrap();
@@ -853,11 +912,20 @@ mod tests {
         assert_eq!(batch.polls[0].votes.len(), 1);
         assert_eq!(batch.reactions.len(), 1);
         assert_eq!(batch.pinned_message_ids, ["poll1", "p1"]);
+        assert_eq!(
+            batch.view_counts,
+            [HistoryViewCount {
+                message_id: "poll1".into(),
+                count: 7
+            }]
+        );
         // Receiver validation agrees; forged responder gets nothing.
         let posts = validate_batch(&s, "owner", &batch, 100);
         let extras = validate_batch_extras(&s, "owner", &batch, &posts);
         assert_eq!(extras.polls.len(), 1);
         assert_eq!(extras.reactions.len(), 1);
+        assert_eq!(extras.view_counts.len(), 1);
+        assert_eq!(extras.view_counts[0].count, 7);
         assert_eq!(
             validate_batch_extras(&s, "bob", &batch, &posts),
             ValidatedExtras::default()

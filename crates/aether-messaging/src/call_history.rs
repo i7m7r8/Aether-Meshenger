@@ -16,8 +16,16 @@
 //!   until the tab is opened).
 //! - An incoming call we actively declined is `Declined`,
 //!   not missed — the user saw it and chose.
+//! - An incoming forked call answered on another of our
+//!   own linked devices is `AnsweredElsewhere` — never
+//!   missed, never badged (see the own-device sync frame
+//!   that carries the fact to the cancelled siblings).
 //! - An outgoing call that never connected (peer declined,
 //!   no answer, we cancelled while ringing) is `NoAnswer`.
+//!   A finished outgoing call also syncs to our own linked
+//!   devices ([`CallHistoryBook::apply_synced_outgoing`]),
+//!   so the Calls tab agrees everywhere, not only on the
+//!   device that dialled.
 //! - A call that could not even be set up (no address, no
 //!   permission, media setup failure) is `Failed`.
 
@@ -64,6 +72,11 @@ pub enum CallOutcome {
     Missed,
     /// Incoming, we declined it ourselves.
     Declined,
+    /// Incoming, answered on another of our own linked
+    /// devices (call forking: every device rang, a sibling
+    /// won, this device was cancelled). Not missed: the
+    /// user did take the call, just not here.
+    AnsweredElsewhere,
     /// Outgoing, never connected.
     #[default]
     NoAnswer,
@@ -100,6 +113,11 @@ pub enum CallEndReason {
     /// An incoming call auto-declined because another call
     /// was already live.
     Busy,
+    /// An incoming forked call was answered on another of
+    /// our own linked devices; this device's ring was
+    /// cancelled by that fact (own-device sync), not by
+    /// the caller giving up.
+    AnsweredElsewhere,
 }
 
 /// Derive the recorded outcome from direction, whether media
@@ -115,6 +133,7 @@ pub fn derive_outcome(
         return CallOutcome::Completed;
     }
     match (direction, reason) {
+        (_, CallEndReason::AnsweredElsewhere) => CallOutcome::AnsweredElsewhere,
         (_, CallEndReason::SetupFailed) => CallOutcome::Failed,
         (
             HistoryDirection::Incoming,
@@ -184,6 +203,50 @@ impl CallRecord {
     }
 }
 
+/// How far apart two devices' ring-start clocks may be
+/// for an answered-elsewhere fact to match a 1:1 row
+/// minted under a per-device history id. Ring timeout is
+/// 45 s; two minutes covers delivery delay plus clock
+/// skew without swallowing a genuine redial minutes
+/// later.
+pub const ANSWERED_ELSEWHERE_MATCH_WINDOW_MILLIS: u64 = 120_000;
+
+/// The own-device fact: a sibling linked device answered
+/// this incoming call at `answered_millis`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnsweredElsewhereEvent {
+    /// Call id (shared for group calls; the answering
+    /// device's history id for 1:1).
+    pub call_id: Uuid,
+    /// Caller (1:1) or host (group) peer id.
+    pub peer_id: String,
+    /// Display-name snapshot from the answering device.
+    pub display_name: String,
+    /// Group conversation id for a group call.
+    pub group_id: Option<Uuid>,
+    /// Audio or video.
+    pub media: HistoryMedia,
+    /// Ring start on the answering device (Unix millis).
+    pub started_millis: u64,
+    /// When the sibling answered (Unix millis).
+    pub answered_millis: u64,
+}
+
+/// Upgrade one row to answered-elsewhere when its outcome
+/// allows it; completed / failed / outgoing rows and an
+/// already-elsewhere row never change.
+fn upgrade_answered_elsewhere(record: &mut CallRecord, answered_millis: u64) -> bool {
+    if record.direction != HistoryDirection::Incoming
+        || !matches!(record.outcome, CallOutcome::Missed | CallOutcome::Declined)
+    {
+        return false;
+    }
+    record.outcome = CallOutcome::AnsweredElsewhere;
+    record.seen = true;
+    record.ended_millis = record.ended_millis.max(answered_millis);
+    true
+}
+
 /// The call-history book: newest first, capped, deduped by
 /// call id.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -240,6 +303,145 @@ impl CallHistoryBook {
             .iter()
             .filter(|record| record.outcome.is_missed() && !record.seen)
             .count()
+    }
+
+    /// Apply an own-device "answered elsewhere" fact: a
+    /// sibling linked device answered this incoming call.
+    /// Three arrival orders converge to one honest row:
+    ///
+    /// - the caller-cancel already landed here as `Missed`
+    ///   (or we had declined this leg and a sibling then
+    ///   answered): that row upgrades in place, seen, so
+    ///   the badge and missed filter clear;
+    /// - no row yet (this device never rang, was offline,
+    ///   or the sync beat the cancel): an
+    ///   `AnsweredElsewhere` row is inserted so history
+    ///   agrees across devices;
+    /// - already `AnsweredElsewhere` / `Completed` here
+    ///   (both devices answered in a race, or a re-delivered
+    ///   sync frame): no change, never a downgrade.
+    ///
+    /// Matching is by exact call id (group calls share it)
+    /// or, for 1:1 calls whose history id is minted per
+    /// device, by incoming + peer + group + media with
+    /// start times inside
+    /// [`ANSWERED_ELSEWHERE_MATCH_WINDOW_MILLIS`] (ring
+    /// starts differ by network delay and clock skew, not
+    /// by minutes). A row with the exact id but a different
+    /// peer/group is refused, never rewritten. Returns
+    /// whether the book changed.
+    pub fn apply_answered_elsewhere(&mut self, event: &AnsweredElsewhereEvent) -> bool {
+        if let Some(existing) = self.records.iter_mut().find(|r| r.id == event.call_id) {
+            if existing.peer_id != event.peer_id || existing.group_id != event.group_id {
+                return false;
+            }
+            return upgrade_answered_elsewhere(existing, event.answered_millis);
+        }
+        if let Some(existing) = self.records.iter_mut().find(|r| {
+            r.direction == HistoryDirection::Incoming
+                && r.peer_id == event.peer_id
+                && r.group_id == event.group_id
+                && r.media == event.media
+                && r.started_millis.abs_diff(event.started_millis)
+                    <= ANSWERED_ELSEWHERE_MATCH_WINDOW_MILLIS
+                && matches!(r.outcome, CallOutcome::Missed | CallOutcome::Declined)
+        }) {
+            return upgrade_answered_elsewhere(existing, event.answered_millis);
+        }
+        // A completed / already-elsewhere row for this call
+        // under a per-device id: the fact is already
+        // represented; inserting would duplicate it.
+        let already = self.records.iter().any(|r| {
+            r.direction == HistoryDirection::Incoming
+                && r.peer_id == event.peer_id
+                && r.group_id == event.group_id
+                && r.media == event.media
+                && r.started_millis.abs_diff(event.started_millis)
+                    <= ANSWERED_ELSEWHERE_MATCH_WINDOW_MILLIS
+                && matches!(
+                    r.outcome,
+                    CallOutcome::AnsweredElsewhere | CallOutcome::Completed
+                )
+        });
+        if already {
+            return false;
+        }
+        self.record(CallRecord {
+            id: event.call_id,
+            peer_id: event.peer_id.clone(),
+            display_name: event.display_name.clone(),
+            group_id: event.group_id,
+            direction: HistoryDirection::Incoming,
+            media: event.media,
+            outcome: CallOutcome::AnsweredElsewhere,
+            started_millis: event.started_millis,
+            connected_millis: None,
+            ended_millis: event.answered_millis.max(event.started_millis),
+            seen: true,
+        });
+        true
+    }
+
+    /// Apply an own-device synced outgoing-call record:
+    /// a sibling linked device dialled (1:1 or hosted a
+    /// group call) and the call finished there. The
+    /// placing device is authoritative for its own call,
+    /// so the record lands as-is (seen — outgoing history
+    /// never badges) and a re-delivered copy is a no-op.
+    ///
+    /// Refused, never rewritten: anything not outgoing;
+    /// an outcome an outgoing call cannot have (`Missed` /
+    /// `Declined` / `AnsweredElsewhere` — a peer or a
+    /// compromised sibling must not plant missed rows or
+    /// badge state through this path); impossible times
+    /// (ended before started, connected outside the call,
+    /// connected but not `Completed`, or unconnected
+    /// outcomes carrying a connect time); a 1:1 record
+    /// with no peer. An exact-id row naming a different
+    /// peer/group/direction is refused, and a stale copy
+    /// (earlier end than the row held, or an unconnected
+    /// outcome replayed over a completed row that ended
+    /// at the same instant) never downgrades history.
+    /// Distinct calls keep distinct ids, so two devices
+    /// dialling the same peer at once stay two rows.
+    /// Returns whether the book changed.
+    pub fn apply_synced_outgoing(&mut self, record: &CallRecord) -> bool {
+        let plausible = record.direction == HistoryDirection::Outgoing
+            && matches!(
+                record.outcome,
+                CallOutcome::Completed | CallOutcome::NoAnswer | CallOutcome::Failed
+            )
+            && record.started_millis > 0
+            && record.ended_millis >= record.started_millis
+            && (record.group_id.is_some() || !record.peer_id.is_empty())
+            && match record.connected_millis {
+                Some(connected) => {
+                    record.outcome == CallOutcome::Completed
+                        && connected >= record.started_millis
+                        && connected <= record.ended_millis
+                }
+                None => true,
+            };
+        if !plausible {
+            return false;
+        }
+        let mut synced = record.clone();
+        synced.seen = true;
+        if let Some(existing) = self.records.iter().find(|r| r.id == synced.id) {
+            if existing.direction != HistoryDirection::Outgoing
+                || existing.peer_id != synced.peer_id
+                || existing.group_id != synced.group_id
+                || synced.ended_millis < existing.ended_millis
+                || (synced.ended_millis == existing.ended_millis
+                    && existing.outcome == CallOutcome::Completed
+                    && synced.outcome != CallOutcome::Completed)
+                || *existing == synced
+            {
+                return false;
+            }
+        }
+        self.record(synced);
+        true
     }
 
     /// Mark every record seen (the user opened the Calls
@@ -346,6 +548,183 @@ mod tests {
             derive_outcome(D::Outgoing, false, R::SetupFailed),
             CallOutcome::Failed
         );
+        // Answered on a sibling device is its own outcome,
+        // never missed and never badged.
+        assert_eq!(
+            derive_outcome(D::Incoming, false, R::AnsweredElsewhere),
+            CallOutcome::AnsweredElsewhere
+        );
+        assert!(!CallOutcome::AnsweredElsewhere.is_missed());
+    }
+
+    fn elsewhere_event(id: u128, started: u64) -> AnsweredElsewhereEvent {
+        AnsweredElsewhereEvent {
+            call_id: Uuid::from_u128(id),
+            peer_id: "peer".to_string(),
+            display_name: "Peer".to_string(),
+            group_id: None,
+            media: HistoryMedia::Audio,
+            started_millis: started,
+            answered_millis: started + 5_000,
+        }
+    }
+
+    #[test]
+    fn answered_elsewhere_upgrades_missed_and_clears_badge() {
+        let mut book = CallHistoryBook::new();
+        // Caller-cancel landed first: missed, unseen, under
+        // this device's own history id (1:1 ids differ per
+        // device, so the match is peer + start window).
+        let mut missed = record(1, 100_000, CallOutcome::Missed);
+        missed.seen = false;
+        book.record(missed);
+        assert_eq!(book.unseen_missed_count(), 1);
+        assert!(book.apply_answered_elsewhere(&elsewhere_event(99, 102_000)));
+        assert_eq!(book.len(), 1);
+        let row = book.entries(false)[0];
+        assert_eq!(row.outcome, CallOutcome::AnsweredElsewhere);
+        assert!(row.seen);
+        assert_eq!(book.unseen_missed_count(), 0);
+        assert!(book.entries(true).is_empty());
+        // Re-delivered sync frame: no change, no duplicate.
+        assert!(!book.apply_answered_elsewhere(&elsewhere_event(99, 102_000)));
+        assert_eq!(book.len(), 1);
+    }
+
+    #[test]
+    fn answered_elsewhere_inserts_when_this_device_never_rang() {
+        let mut book = CallHistoryBook::new();
+        assert!(book.apply_answered_elsewhere(&elsewhere_event(7, 100_000)));
+        let row = book.entries(false)[0];
+        assert_eq!(row.id, Uuid::from_u128(7));
+        assert_eq!(row.outcome, CallOutcome::AnsweredElsewhere);
+        assert!(row.seen);
+        assert_eq!(row.ended_millis, 105_000);
+    }
+
+    #[test]
+    fn answered_elsewhere_never_downgrades_or_swallows_redial() {
+        let mut book = CallHistoryBook::new();
+        // Both devices answered in a race: completed here
+        // stays completed.
+        book.record(record(1, 100_000, CallOutcome::Completed));
+        assert!(!book.apply_answered_elsewhere(&elsewhere_event(99, 101_000)));
+        assert_eq!(book.len(), 1);
+        assert_eq!(book.entries(false)[0].outcome, CallOutcome::Completed);
+        // A genuine redial minutes later that really was
+        // missed is outside the match window and survives;
+        // the older fact inserts its own row instead.
+        let mut book = CallHistoryBook::new();
+        let mut missed = record(
+            2,
+            100_000 + ANSWERED_ELSEWHERE_MATCH_WINDOW_MILLIS + 60_000,
+            CallOutcome::Missed,
+        );
+        missed.seen = false;
+        book.record(missed);
+        assert!(book.apply_answered_elsewhere(&elsewhere_event(99, 100_000)));
+        assert_eq!(book.len(), 2);
+        assert_eq!(book.unseen_missed_count(), 1);
+        // Exact group call id with a different host is
+        // refused, never rewritten.
+        let mut book = CallHistoryBook::new();
+        let mut group = record(3, 100_000, CallOutcome::Missed);
+        group.group_id = Some(Uuid::from_u128(42));
+        book.record(group);
+        let mut forged = elsewhere_event(3, 100_000);
+        forged.peer_id = "mallory".to_string();
+        forged.group_id = Some(Uuid::from_u128(42));
+        assert!(!book.apply_answered_elsewhere(&forged));
+        assert_eq!(book.entries(false)[0].outcome, CallOutcome::Missed);
+    }
+
+    fn outgoing_record(id: u128, started: u64, outcome: CallOutcome) -> CallRecord {
+        let mut entry = record(id, started, outcome);
+        entry.direction = HistoryDirection::Outgoing;
+        entry.seen = false;
+        entry
+    }
+
+    #[test]
+    fn synced_outgoing_lands_seen_and_redelivery_is_noop() {
+        let mut book = CallHistoryBook::new();
+        let mut completed = outgoing_record(1, 100_000, CallOutcome::Completed);
+        completed.connected_millis = Some(105_000);
+        completed.ended_millis = 165_000;
+        assert!(book.apply_synced_outgoing(&completed));
+        let row = book.entries(false)[0];
+        assert_eq!(row.direction, HistoryDirection::Outgoing);
+        assert_eq!(row.outcome, CallOutcome::Completed);
+        assert_eq!(row.duration_secs(), 60);
+        // Outgoing history never badges, whatever the
+        // sending device put in `seen`.
+        assert!(row.seen);
+        assert_eq!(book.unseen_missed_count(), 0);
+        // Re-delivered sync frame / link-approval backlog
+        // resend: no change, no duplicate.
+        assert!(!book.apply_synced_outgoing(&completed));
+        assert_eq!(book.len(), 1);
+        // No-answer and failed outgoing rows sync too, and
+        // a hosted group call carries no peer id.
+        assert!(book.apply_synced_outgoing(&outgoing_record(2, 200_000, CallOutcome::NoAnswer)));
+        let mut group = outgoing_record(3, 300_000, CallOutcome::Failed);
+        group.peer_id = String::new();
+        group.group_id = Some(Uuid::from_u128(42));
+        assert!(book.apply_synced_outgoing(&group));
+        assert_eq!(book.len(), 3);
+        // Two devices dialling the same peer at once are
+        // two real calls under distinct ids: both stay.
+        assert!(book.apply_synced_outgoing(&outgoing_record(4, 100_000, CallOutcome::NoAnswer)));
+        assert_eq!(book.len(), 4);
+    }
+
+    #[test]
+    fn synced_outgoing_refuses_implausible_and_never_downgrades() {
+        let mut book = CallHistoryBook::new();
+        // Incoming outcomes cannot arrive through the
+        // outgoing path (no planted missed rows / badges).
+        for outcome in [
+            CallOutcome::Missed,
+            CallOutcome::Declined,
+            CallOutcome::AnsweredElsewhere,
+        ] {
+            assert!(!book.apply_synced_outgoing(&outgoing_record(1, 100_000, outcome)));
+        }
+        // An incoming record is not an outgoing sync.
+        assert!(!book.apply_synced_outgoing(&record(1, 100_000, CallOutcome::Completed)));
+        // Impossible times / shapes.
+        let mut backwards = outgoing_record(1, 100_000, CallOutcome::NoAnswer);
+        backwards.ended_millis = 99_000;
+        assert!(!book.apply_synced_outgoing(&backwards));
+        let mut connected_no_answer = outgoing_record(1, 100_000, CallOutcome::NoAnswer);
+        connected_no_answer.connected_millis = Some(100_500);
+        assert!(!book.apply_synced_outgoing(&connected_no_answer));
+        let mut connected_outside = outgoing_record(1, 100_000, CallOutcome::Completed);
+        connected_outside.connected_millis = Some(200_000);
+        assert!(!book.apply_synced_outgoing(&connected_outside));
+        let mut peerless = outgoing_record(1, 100_000, CallOutcome::NoAnswer);
+        peerless.peer_id = String::new();
+        assert!(!book.apply_synced_outgoing(&peerless));
+        assert!(book.is_empty());
+        // A completed row is never downgraded by a stale
+        // or same-instant unconnected replay, and an
+        // exact id naming another peer is refused.
+        let mut completed = outgoing_record(7, 100_000, CallOutcome::Completed);
+        completed.connected_millis = Some(105_000);
+        completed.ended_millis = 165_000;
+        assert!(book.apply_synced_outgoing(&completed));
+        let mut stale = outgoing_record(7, 100_000, CallOutcome::NoAnswer);
+        stale.ended_millis = 120_000;
+        assert!(!book.apply_synced_outgoing(&stale));
+        let mut same_instant = outgoing_record(7, 100_000, CallOutcome::Failed);
+        same_instant.ended_millis = 165_000;
+        assert!(!book.apply_synced_outgoing(&same_instant));
+        let mut other_peer = completed.clone();
+        other_peer.peer_id = "mallory".to_string();
+        other_peer.ended_millis = 200_000;
+        assert!(!book.apply_synced_outgoing(&other_peer));
+        assert_eq!(book.len(), 1);
+        assert_eq!(book.entries(false)[0].outcome, CallOutcome::Completed);
     }
 
     #[test]

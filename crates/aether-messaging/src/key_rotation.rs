@@ -681,6 +681,48 @@ impl KeyRotationGossipFrame {
     }
 }
 
+/// Mailbox payload kind key-rotation gossip deposits use.
+pub const KEY_ROTATION_MAILBOX_KIND: crate::dht_mailbox::MailboxPayloadKind =
+    crate::dht_mailbox::MailboxPayloadKind::KeyRotationGossipFrame;
+
+/// Encode a gossip custom frame as a DHT mailbox payload,
+/// so a fellow member who is offline now still receives
+/// the statement on their next online — even if every
+/// live gossiper has gone offline by then — with the
+/// storage keeper re-seeding the deposit until the
+/// tombstone ack or statement expiry. `None` when the
+/// frame is not a well-formed gossip frame, so this path
+/// can never smuggle other frames. The payload is sealed
+/// under the pairwise mailbox secret on the DHT: storing
+/// nodes see ciphertext, never the old↔new link.
+#[must_use]
+pub fn key_rotation_mailbox_payload(frame: &CustomFrame) -> Option<Vec<u8>> {
+    KeyRotationGossipFrame::from_custom_frame(frame).ok()??;
+    serde_json::to_vec(frame).ok()
+}
+
+/// Decode a fetched mailbox payload back into the gossip
+/// custom frame. `None` for malformed bytes or a
+/// non-gossip kind — never surfaced to the gossip handler.
+#[must_use]
+pub fn parse_key_rotation_mailbox_payload(payload: &[u8]) -> Option<CustomFrame> {
+    let frame: CustomFrame = serde_json::from_slice(payload).ok()?;
+    KeyRotationGossipFrame::from_custom_frame(&frame)
+        .ok()?
+        .map(|_| frame)
+}
+
+/// Deposit TTL for a statement expiring at
+/// `expires_millis`: the statement's own remaining life,
+/// bounded by the mailbox maximum. `None` when already
+/// expired — depositing a dead statement would only
+/// resurrect it on the recipient.
+#[must_use]
+pub fn key_rotation_deposit_ttl_millis(expires_millis: u64, now_millis: u64) -> Option<u64> {
+    let remaining = expires_millis.checked_sub(now_millis)?;
+    (remaining > 0).then(|| remaining.min(crate::dht_mailbox::MAX_MAILBOX_TTL_MILLIS))
+}
+
 /// Gossip dedupe book: which `(statement, group, recipient)`
 /// copies this device already queued, and which
 /// `(statement, group)` copies it already forwarded, each
@@ -1032,6 +1074,56 @@ mod tests {
         ] {
             assert!(bad.to_custom_frame().is_err());
         }
+    }
+
+    #[test]
+    fn gossip_mailbox_payload_round_trip_and_refusals() {
+        let old = Identity::generate();
+        let new = Identity::generate();
+        let text = statement(&old, &new, 1, 1_000).encode_text().unwrap();
+        let custom = KeyRotationGossipFrame {
+            conversation_id: uuid::Uuid::now_v7().to_string(),
+            statement_text: text,
+            hop: 1,
+        }
+        .to_custom_frame()
+        .unwrap();
+        let payload = key_rotation_mailbox_payload(&custom).expect("gossip payload");
+        assert_eq!(
+            parse_key_rotation_mailbox_payload(&payload).expect("parsed"),
+            custom
+        );
+        assert_eq!(
+            KEY_ROTATION_MAILBOX_KIND,
+            crate::dht_mailbox::MailboxPayloadKind::KeyRotationGossipFrame
+        );
+        // Non-gossip / malformed frames never enter or
+        // leave the mailbox through this path.
+        let smuggled = CustomFrame {
+            kind: "presence".to_string(),
+            payload_json: "{}".to_string(),
+        };
+        assert!(key_rotation_mailbox_payload(&smuggled).is_none());
+        assert!(
+            parse_key_rotation_mailbox_payload(&serde_json::to_vec(&smuggled).unwrap()).is_none()
+        );
+        assert!(parse_key_rotation_mailbox_payload(b"not json").is_none());
+        assert!(parse_key_rotation_mailbox_payload(&[]).is_none());
+    }
+
+    #[test]
+    fn deposit_ttl_follows_statement_expiry() {
+        let now = 1_800_000_000_000;
+        assert_eq!(
+            key_rotation_deposit_ttl_millis(now + 2 * 60 * 60 * 1000, now),
+            Some(2 * 60 * 60 * 1000)
+        );
+        assert_eq!(key_rotation_deposit_ttl_millis(now, now), None);
+        assert_eq!(key_rotation_deposit_ttl_millis(now - 1, now), None);
+        assert_eq!(
+            key_rotation_deposit_ttl_millis(now + 365 * 24 * 60 * 60 * 1000, now),
+            Some(crate::dht_mailbox::MAX_MAILBOX_TTL_MILLIS)
+        );
     }
 
     #[test]

@@ -71,6 +71,16 @@ pub const CANVAS_COORD_MAX: i32 = 10_000;
 pub const POINTS_PER_SEGMENT: usize = 256;
 /// Widest stroke width, normalised units (5% of board).
 pub const CANVAS_WIDTH_MAX: u32 = 500;
+/// Stroke transform scale bounds, permille (1000 = drawn
+/// size). The board is the physical bound: a resize step
+/// is clamped so the transformed bounding box fits it, so
+/// these only refuse forged transforms that would make
+/// render arithmetic meaningless — never a legitimate
+/// move/resize (100x a board-filling stroke is already
+/// clamped far below the top by the fit rule).
+pub const CANVAS_STROKE_SCALE_MIN_PERMILLE: u32 = 1;
+/// See [`CANVAS_STROKE_SCALE_MIN_PERMILLE`].
+pub const CANVAS_STROKE_SCALE_MAX_PERMILLE: u32 = 100_000;
 /// Points carried by one snapshot chunk frame. A transport
 /// chunk size, not a feature limit: a board of any size is
 /// more chunks. At ~14 JSON bytes per point plus stroke
@@ -140,7 +150,7 @@ where
 
 /// One stroke on a board. Segments keyed by segment index
 /// so out-of-order delivery still renders in draw order.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CanvasStroke {
     /// Stroke id (random, chosen by the author).
     pub id: Uuid,
@@ -152,21 +162,155 @@ pub struct CanvasStroke {
     pub color: u32,
     /// Stroke width, normalised units.
     pub width: u32,
-    /// Point segments by segment index.
+    /// Point segments by segment index, in drawn
+    /// (untransformed) coordinates: a move/resize never
+    /// rewrites points, it sets the affine transform
+    /// below, so segments arriving after the transform
+    /// land already moved and one frame carries the whole
+    /// transform however long the stroke is.
     #[serde(deserialize_with = "de_u32_map")]
     pub segments: BTreeMap<u32, Vec<CanvasPoint>>,
     /// Unix millis the stroke started (render order).
     pub started_millis: u64,
+    /// Unix millis of the newest applied move/resize
+    /// (0 = never moved). Last-writer-wins key with a
+    /// deterministic (anchor, offset, scale) tie-break,
+    /// so concurrent transforms converge on every member.
+    /// Defaulted so boards/snapshots from before stroke
+    /// transform still load.
+    #[serde(default)]
+    pub transform_millis: u64,
+    /// Raw-coordinate anchor the scale pivots on (the
+    /// drawn bounding-box centre at first transform).
+    #[serde(default)]
+    pub transform_anchor: CanvasPoint,
+    /// Translation applied after scaling, normalised
+    /// units (may be negative).
+    #[serde(default)]
+    pub transform_offset: CanvasPoint,
+    /// Uniform scale, permille (1000 = drawn size).
+    #[serde(default = "default_stroke_scale_permille")]
+    pub transform_scale_permille: u32,
+}
+
+fn default_stroke_scale_permille() -> u32 {
+    1000
+}
+
+impl Default for CanvasStroke {
+    fn default() -> Self {
+        Self {
+            id: Uuid::nil(),
+            author: String::new(),
+            epoch: 0,
+            color: 0,
+            width: 0,
+            segments: BTreeMap::new(),
+            started_millis: 0,
+            transform_millis: 0,
+            transform_anchor: [0, 0],
+            transform_offset: [0, 0],
+            transform_scale_permille: default_stroke_scale_permille(),
+        }
+    }
 }
 
 impl CanvasStroke {
-    /// All points in draw order.
+    /// The current transform as a value (author included,
+    /// so pending/snapshot comparisons share one key).
+    #[must_use]
+    pub fn transform(&self) -> CanvasStrokeTransform {
+        CanvasStrokeTransform {
+            author: self.author.clone(),
+            anchor: self.transform_anchor,
+            offset: self.transform_offset,
+            scale_permille: self.effective_scale_permille(),
+            transform_millis: self.transform_millis,
+        }
+    }
+
+    /// Scale actually rendered: a zero stored scale (a
+    /// hand-built or pre-transform record) means drawn
+    /// size, never a collapsed stroke.
+    #[must_use]
+    pub fn effective_scale_permille(&self) -> u32 {
+        if self.transform_scale_permille == 0 {
+            default_stroke_scale_permille()
+        } else {
+            self.transform_scale_permille
+        }
+    }
+
+    /// Width actually painted: the drawn width scaled
+    /// with the stroke, clamped to the board width bound
+    /// so a forged scale cannot paint over the whole
+    /// board with one dot.
+    #[must_use]
+    pub fn effective_width(&self) -> u32 {
+        let scaled = u64::from(self.width) * u64::from(self.effective_scale_permille()) / 1000;
+        u32::try_from(scaled)
+            .unwrap_or(CANVAS_WIDTH_MAX)
+            .clamp(1, CANVAS_WIDTH_MAX)
+    }
+
+    /// One drawn point under the current transform:
+    /// scaled about the anchor, translated, clamped to
+    /// the board. Deterministic integer rounding, so
+    /// every member renders the identical stroke.
+    #[must_use]
+    pub fn transformed_point(&self, point: CanvasPoint) -> CanvasPoint {
+        let scale = i64::from(self.effective_scale_permille());
+        let axis = |value: i32, anchor: i32, offset: i32| {
+            let scaled = div_round(i64::from(value - anchor) * scale, 1000);
+            let out = i64::from(anchor) + scaled + i64::from(offset);
+            i32::try_from(out.clamp(0, i64::from(CANVAS_COORD_MAX))).unwrap_or(0)
+        };
+        [
+            axis(point[0], self.transform_anchor[0], self.transform_offset[0]),
+            axis(point[1], self.transform_anchor[1], self.transform_offset[1]),
+        ]
+    }
+
+    /// All points in draw order, under the current
+    /// transform — what every renderer (screen, PNG,
+    /// SVG) and hit-test sees.
     #[must_use]
     pub fn points(&self) -> Vec<CanvasPoint> {
         self.segments
             .values()
-            .flat_map(|s| s.iter().copied())
+            .flat_map(|s| s.iter().map(|point| self.transformed_point(*point)))
             .collect()
+    }
+
+    /// Drawn (untransformed) bounding box, if any point
+    /// has arrived.
+    #[must_use]
+    pub fn raw_bounds(&self) -> Option<(CanvasPoint, CanvasPoint)> {
+        let mut bounds: Option<(CanvasPoint, CanvasPoint)> = None;
+        for point in self.segments.values().flat_map(|s| s.iter()) {
+            bounds = Some(match bounds {
+                None => (*point, *point),
+                Some((min, max)) => (
+                    [min[0].min(point[0]), min[1].min(point[1])],
+                    [max[0].max(point[0]), max[1].max(point[1])],
+                ),
+            });
+        }
+        bounds
+    }
+
+    /// Transformed bounding box, if any point has
+    /// arrived. The transform is uniform scale +
+    /// translation, so transforming the drawn corners
+    /// bounds every transformed point.
+    #[must_use]
+    pub fn bounds(&self) -> Option<(CanvasPoint, CanvasPoint)> {
+        let (min, max) = self.raw_bounds()?;
+        let (a, b) = (self.transformed_point(min), self.transformed_point(max));
+        Some((
+            [a[0].min(b[0]), a[1].min(b[1])],
+            [a[0].max(b[0]), a[1].max(b[1])],
+        ))
     }
 
     /// SVG-style path commands in normalised coordinates,
@@ -191,6 +335,210 @@ impl CanvasStroke {
         }
         out
     }
+}
+
+/// Integer division rounding half away from zero, so
+/// transform arithmetic is deterministic and symmetric
+/// for negative deltas on every member.
+fn div_round(numerator: i64, denominator: i64) -> i64 {
+    if numerator >= 0 {
+        (numerator + denominator / 2) / denominator
+    } else {
+        (numerator - denominator / 2) / denominator
+    }
+}
+
+/// A stroke move/resize: uniform scale about `anchor`
+/// (drawn coordinates) plus `offset` translation. One
+/// frame carries the whole transform however many points
+/// the stroke has, and segments arriving later land
+/// already transformed. Held on the board when it
+/// arrives before its stroke (author must match), so
+/// transform-before-segment delivery converges instead
+/// of dropping the move.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanvasStrokeTransform {
+    /// Author peer id (must equal the stroke author).
+    pub author: String,
+    /// Raw-coordinate anchor the scale pivots on.
+    pub anchor: CanvasPoint,
+    /// Translation after scaling (may be negative).
+    pub offset: CanvasPoint,
+    /// Uniform scale, permille (1000 = drawn size).
+    pub scale_permille: u32,
+    /// Unix millis the transform was made (LWW key).
+    pub transform_millis: u64,
+}
+
+impl CanvasStrokeTransform {
+    /// Deterministic ordering key: newest wins; equal
+    /// millis break by (anchor, offset, scale) so two
+    /// members applying concurrent transforms in opposite
+    /// orders land on the same stroke geometry.
+    fn key(&self) -> (u64, CanvasPoint, CanvasPoint, u32) {
+        (
+            self.transform_millis,
+            self.anchor,
+            self.offset,
+            self.scale_permille,
+        )
+    }
+
+    /// Whether the geometry fields agree (author/millis
+    /// aside) — the app's no-op check before sending.
+    #[must_use]
+    pub fn same_geometry(&self, other: &Self) -> bool {
+        self.anchor == other.anchor
+            && self.offset == other.offset
+            && self.scale_permille == other.scale_permille
+    }
+}
+
+/// Whether a stroke transform is well-formed: anchor on
+/// the board, offset within one board width, scale
+/// within the physical bounds. Refuses forged transforms
+/// only; every legitimate move/resize the app computes
+/// (bounding box clamped to the board) passes.
+#[must_use]
+pub fn canvas_stroke_transform_ok(
+    anchor: CanvasPoint,
+    offset: CanvasPoint,
+    scale_permille: u32,
+) -> bool {
+    anchor
+        .iter()
+        .all(|value| (0..=CANVAS_COORD_MAX).contains(value))
+        && offset
+            .iter()
+            .all(|value| (-CANVAS_COORD_MAX..=CANVAS_COORD_MAX).contains(value))
+        && (CANVAS_STROKE_SCALE_MIN_PERMILLE..=CANVAS_STROKE_SCALE_MAX_PERMILLE)
+            .contains(&scale_permille)
+}
+
+/// The transform that moves `stroke` by `(dx, dy)`,
+/// clamped so its whole transformed bounding box stays
+/// on the board (the stroke slides along the edge
+/// instead of leaving or shrinking). A stroke with no
+/// points yet keeps its current transform.
+#[must_use]
+pub fn moved_stroke_transform(stroke: &CanvasStroke, dx: i32, dy: i32) -> CanvasStrokeTransform {
+    let mut transform = stroke.transform();
+    let Some((min, max)) = stroke.bounds() else {
+        return transform;
+    };
+    if transform.transform_millis == 0 {
+        // First transform: pivot on the drawn centre so a
+        // later resize grows about the stroke's middle,
+        // wherever it has been moved to.
+        if let Some((raw_min, raw_max)) = stroke.raw_bounds() {
+            transform.anchor = [(raw_min[0] + raw_max[0]) / 2, (raw_min[1] + raw_max[1]) / 2];
+        }
+    }
+    let dx = dx.clamp(-min[0], CANVAS_COORD_MAX - max[0]);
+    let dy = dy.clamp(-min[1], CANVAS_COORD_MAX - max[1]);
+    transform.offset = [
+        transform.offset[0].saturating_add(dx),
+        transform.offset[1].saturating_add(dy),
+    ];
+    transform
+}
+
+/// The transform that resizes `stroke` by
+/// `numerator / denominator` about its centre: uniform
+/// scale (aspect preserved), shifted so the bounding
+/// box stays on the board, and scale-clamped so the box
+/// never exceeds the board. Returns the current
+/// transform when the step changes nothing (already
+/// board-filling, at the scale bound, or a dot already
+/// at the painted-width bound), so callers send no op.
+#[must_use]
+pub fn resized_stroke_transform(
+    stroke: &CanvasStroke,
+    numerator: i32,
+    denominator: i32,
+) -> CanvasStrokeTransform {
+    let current = stroke.transform();
+    if numerator <= 0 || denominator <= 0 {
+        return current;
+    }
+    let Some((raw_min, raw_max)) = stroke.raw_bounds() else {
+        return current;
+    };
+    let mut transform = current.clone();
+    if transform.transform_millis == 0 {
+        transform.anchor = [(raw_min[0] + raw_max[0]) / 2, (raw_min[1] + raw_max[1]) / 2];
+    }
+    let old_scale = i64::from(current.scale_permille);
+    let mut new_scale = div_round(old_scale * i64::from(numerator), i64::from(denominator));
+    // A step must move the scale even at tiny sizes,
+    // until the physical bound stops it.
+    if new_scale == old_scale {
+        new_scale += if numerator > denominator { 1 } else { -1 };
+    }
+    new_scale = new_scale.clamp(
+        i64::from(CANVAS_STROKE_SCALE_MIN_PERMILLE),
+        i64::from(CANVAS_STROKE_SCALE_MAX_PERMILLE),
+    );
+    // Fit rule: the scaled bounding box may not exceed
+    // the board on either axis (a zero-size axis — a dot
+    // or a straight line — constrains nothing; its
+    // painted width is bounded by effective_width).
+    for axis in 0..2 {
+        let span = i64::from(raw_max[axis] - raw_min[axis]);
+        if span > 0 {
+            let fit = i64::from(CANVAS_COORD_MAX) * 1000 / span;
+            new_scale = new_scale.min(fit.max(i64::from(CANVAS_STROKE_SCALE_MIN_PERMILLE)));
+        }
+    }
+    if numerator > denominator && raw_min == raw_max && stroke.effective_width() >= CANVAS_WIDTH_MAX
+    {
+        // A dot already painting at the width bound:
+        // growing the scale changes nothing visible.
+        return current;
+    }
+    if new_scale == old_scale && numerator > denominator {
+        // Growing but already board-filling: no-op, send
+        // nothing.
+        if stroke.bounds().is_some_and(|(min, max)| {
+            max[0] - min[0] >= CANVAS_COORD_MAX || max[1] - min[1] >= CANVAS_COORD_MAX
+        }) {
+            return current;
+        }
+    }
+    transform.scale_permille = u32::try_from(new_scale).unwrap_or(CANVAS_STROKE_SCALE_MAX_PERMILLE);
+    // Shift the offset so the resized box stays on the
+    // board (growing near an edge slides the stroke
+    // inward instead of clipping it).
+    // Unclamped corners: transformed_point clamps to the
+    // board, which would hide how far the box overhangs.
+    let corner = |point: CanvasPoint| {
+        let scale = i64::from(transform.scale_permille);
+        [
+            i64::from(transform.anchor[0])
+                + div_round(i64::from(point[0] - transform.anchor[0]) * scale, 1000)
+                + i64::from(transform.offset[0]),
+            i64::from(transform.anchor[1])
+                + div_round(i64::from(point[1] - transform.anchor[1]) * scale, 1000)
+                + i64::from(transform.offset[1]),
+        ]
+    };
+    let (a, b) = (corner(raw_min), corner(raw_max));
+    for axis in 0..2 {
+        let (lo, hi) = (a[axis].min(b[axis]), a[axis].max(b[axis]));
+        let shift = if lo < 0 {
+            -lo
+        } else if hi > i64::from(CANVAS_COORD_MAX) {
+            i64::from(CANVAS_COORD_MAX) - hi
+        } else {
+            0
+        };
+        transform.offset[axis] =
+            transform.offset[axis].saturating_add(i32::try_from(shift).unwrap_or(0));
+    }
+    if transform.same_geometry(&current) {
+        return current;
+    }
+    transform
 }
 
 /// One text label on a board: typed text placed at a
@@ -561,6 +909,47 @@ pub fn shape_hit_distance_sq(
         .map(|pair| segment_distance_sq(pair[0], pair[1], point))
         .min()
         .unwrap_or(i64::MAX)
+}
+
+/// Squared distance from `point` to a stroke's painted
+/// edge: 0 anywhere on the ink (centreline distance within
+/// half the stroke width), else to the nearest point of
+/// the polyline minus that half width, so a tap on a thick
+/// stroke's edge still grabs it and competes fairly with
+/// shape/image interiors (also 0). A single-point stroke
+/// is a dot; an empty stroke is never hit. Segment
+/// boundaries are crossed in draw order — the split into
+/// wire segments is invisible to the finger, and points
+/// are measured under the stroke's move/resize transform
+/// at its painted width. Hit-testing
+/// for the move tool only — never on the wire.
+#[must_use]
+pub fn stroke_hit_distance_sq(stroke: &CanvasStroke, point: CanvasPoint) -> i64 {
+    let mut centreline_sq = i64::MAX;
+    let mut previous: Option<CanvasPoint> = None;
+    for segment in stroke.segments.values() {
+        for &raw in segment {
+            let current = stroke.transformed_point(raw);
+            centreline_sq = match previous {
+                Some(prev) => centreline_sq.min(segment_distance_sq(prev, current, point)),
+                None => {
+                    let dx = i64::from(current[0] - point[0]);
+                    let dy = i64::from(current[1] - point[1]);
+                    dx * dx + dy * dy
+                }
+            };
+            previous = Some(current);
+        }
+    }
+    if centreline_sq == i64::MAX {
+        return i64::MAX;
+    }
+    #[expect(clippy::cast_precision_loss)]
+    let centreline = (centreline_sq as f64).sqrt();
+    let edge = (centreline - f64::from(stroke.effective_width()) / 2.0).max(0.0);
+    #[expect(clippy::cast_possible_truncation)]
+    let out = (edge * edge).round() as i64;
+    out
 }
 
 /// Whether `point` lies inside a closed shape's area
@@ -1225,6 +1614,31 @@ pub enum CanvasOp {
         /// Unix millis the stroke started.
         started_millis: u64,
     },
+    /// Move and/or resize one stroke (author only).
+    /// Carries the whole affine transform (anchor, offset,
+    /// uniform scale), so one frame moves a stroke of any
+    /// length and segments arriving later land already
+    /// transformed; last-writer-wins by
+    /// `transform_millis` with a deterministic tie-break.
+    /// Points/colour/width never change here.
+    StrokeTransform {
+        /// Conversation the board belongs to.
+        conversation_id: Uuid,
+        /// Stroke id.
+        stroke_id: Uuid,
+        /// Author peer id (must equal the frame sender).
+        author: String,
+        /// Epoch the stroke lives in.
+        epoch: u64,
+        /// Raw-coordinate anchor the scale pivots on.
+        anchor: CanvasPoint,
+        /// Translation after scaling (may be negative).
+        offset: CanvasPoint,
+        /// Uniform scale, permille (1000 = drawn size).
+        scale_permille: u32,
+        /// Unix millis the transform was made.
+        transform_millis: u64,
+    },
     /// One piece of a text label (piece 0 creates it).
     TextPiece {
         /// Conversation the board belongs to.
@@ -1492,6 +1906,9 @@ impl CanvasOp {
             Self::Segment {
                 conversation_id, ..
             }
+            | Self::StrokeTransform {
+                conversation_id, ..
+            }
             | Self::TextPiece {
                 conversation_id, ..
             }
@@ -1537,6 +1954,7 @@ impl CanvasOp {
     pub fn author(&self) -> &str {
         match self {
             Self::Segment { author, .. }
+            | Self::StrokeTransform { author, .. }
             | Self::TextPiece { author, .. }
             | Self::TextTransform { author, .. }
             | Self::Shape { author, .. }
@@ -1588,6 +2006,9 @@ impl CanvasOp {
 pub enum CanvasOutcome {
     /// A segment was stored (new stroke or continuation).
     SegmentApplied,
+    /// A stroke move/resize was applied (or held pending
+    /// its stroke's segments).
+    StrokeTransformed,
     /// A text piece was stored (new label or continuation).
     TextApplied,
     /// A label move/resize was applied (or held pending
@@ -1652,6 +2073,11 @@ pub struct CanvasBoard {
     /// erased stroke cannot resurrect it. Cleared with
     /// the epoch (old-epoch strokes drop by epoch anyway).
     pub tombstones: BTreeSet<Uuid>,
+    /// Moves/resizes waiting for their stroke to arrive,
+    /// by stroke id. Defaulted for pre-transform saved
+    /// boards; cleared with the epoch and on erase.
+    #[serde(default)]
+    pub pending_stroke_transforms: HashMap<Uuid, CanvasStrokeTransform>,
     /// Moves/resizes waiting for their label to arrive,
     /// by text id. Defaulted for pre-move saved boards;
     /// cleared with the epoch and on erase.
@@ -1688,6 +2114,7 @@ impl CanvasBoard {
         self.shapes.clear();
         self.images.clear();
         self.tombstones.clear();
+        self.pending_stroke_transforms.clear();
         self.pending_transforms.clear();
         self.pending_shape_transforms.clear();
         self.pending_image_transforms.clear();
@@ -1744,6 +2171,183 @@ impl CanvasBoard {
                 .then_with(|| a.id.cmp(&b.id))
         });
         images
+    }
+
+    /// Author of a live item, whichever kind it is.
+    #[must_use]
+    pub fn item_author(&self, item_id: Uuid) -> Option<&str> {
+        if let Some(item) = self.strokes.get(&item_id) {
+            return Some(&item.author);
+        }
+        if let Some(item) = self.texts.get(&item_id) {
+            return Some(&item.author);
+        }
+        if let Some(item) = self.shapes.get(&item_id) {
+            return Some(&item.author);
+        }
+        self.images.get(&item_id).map(|item| item.author.as_str())
+    }
+
+    /// Every live item in unified paint order, back to
+    /// front — the one order screen, PNG and SVG all use.
+    /// Explicit author layers win; items never re-layered
+    /// keep the legacy order (images, then strokes/shapes
+    /// interleaved by placed time, then texts), so boards
+    /// from before z-order render pixel-identical.
+    #[must_use]
+    pub fn ordered_items(&self) -> Vec<CanvasItemRef> {
+        let legacy = |layer: i64, started_millis: u64| {
+            vec![layer, i64::try_from(started_millis).unwrap_or(i64::MAX)]
+        };
+        let mut items: Vec<CanvasItemRef> = Vec::new();
+        let mut push =
+            |id: Uuid, kind: CanvasItemKind, author: &str, started_millis: u64, layer: i64| {
+                // A held layer applies only from the item's own
+                // author; a foreign planted entry is inert.
+                let z_key = match self.z_orders.get(&id) {
+                    Some(entry) if entry.author == author && canvas_z_key_ok(&entry.key) => {
+                        entry.key.clone()
+                    }
+                    _ => legacy(layer, started_millis),
+                };
+                items.push(CanvasItemRef {
+                    id,
+                    kind,
+                    author: author.to_string(),
+                    started_millis,
+                    z_key,
+                });
+            };
+        for image in self.images.values() {
+            push(
+                image.id,
+                CanvasItemKind::Image,
+                &image.author,
+                image.started_millis,
+                0,
+            );
+        }
+        for stroke in self.strokes.values() {
+            push(
+                stroke.id,
+                CanvasItemKind::Stroke,
+                &stroke.author,
+                stroke.started_millis,
+                1,
+            );
+        }
+        for shape in self.shapes.values() {
+            push(
+                shape.id,
+                CanvasItemKind::Shape,
+                &shape.author,
+                shape.started_millis,
+                1,
+            );
+        }
+        for text in self.texts.values() {
+            push(
+                text.id,
+                CanvasItemKind::Text,
+                &text.author,
+                text.started_millis,
+                2,
+            );
+        }
+        items.sort_by(|a, b| {
+            a.z_key
+                .cmp(&b.z_key)
+                .then_with(|| a.started_millis.cmp(&b.started_millis))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        items
+    }
+
+    /// Build the op that re-layers our own item, or `None`
+    /// when the item is not ours / already at that edge.
+    /// The new key is chosen between the neighbours the
+    /// item will sit between, so one frame moves exactly
+    /// one item and concurrent moves of other items merge
+    /// untouched. A key grown too deep by repeated one-step
+    /// moves renormalises to the front/back short key.
+    #[must_use]
+    pub fn reorder_op(
+        &self,
+        conversation_id: Uuid,
+        item_id: Uuid,
+        author: &str,
+        direction: CanvasZDirection,
+        z_millis: u64,
+    ) -> Option<CanvasOp> {
+        let items = self.ordered_items();
+        let index = items.iter().position(|item| item.id == item_id)?;
+        if items[index].author != author || items.len() < 2 {
+            return None;
+        }
+        let millis = i64::try_from(z_millis).unwrap_or(i64::MAX);
+        let front_key = || vec![4, millis];
+        let back_key = || vec![-1, millis.saturating_neg()];
+        let key = match direction {
+            CanvasZDirection::Front => {
+                if index + 1 == items.len() {
+                    return None;
+                }
+                let key = canvas_z_key_between(Some(&items[items.len() - 1].z_key), None);
+                if canvas_z_key_ok(&key) {
+                    key
+                } else {
+                    front_key()
+                }
+            }
+            CanvasZDirection::Back => {
+                if index == 0 {
+                    return None;
+                }
+                let key = canvas_z_key_between(None, Some(&items[0].z_key));
+                if canvas_z_key_ok(&key) {
+                    key
+                } else {
+                    back_key()
+                }
+            }
+            CanvasZDirection::Forward => {
+                let neighbour = items.get(index + 1)?;
+                let beyond = items.get(index + 2);
+                let key = canvas_z_key_between(
+                    Some(&neighbour.z_key),
+                    beyond.map(|item| item.z_key.as_slice()),
+                );
+                if canvas_z_key_ok(&key) {
+                    key
+                } else {
+                    front_key()
+                }
+            }
+            CanvasZDirection::Backward => {
+                if index == 0 {
+                    return None;
+                }
+                let neighbour = &items[index - 1];
+                let beyond = index.checked_sub(2).map(|i| &items[i]);
+                let key = canvas_z_key_between(
+                    beyond.map(|item| item.z_key.as_slice()),
+                    Some(&neighbour.z_key),
+                );
+                if canvas_z_key_ok(&key) {
+                    key
+                } else {
+                    back_key()
+                }
+            }
+        };
+        Some(z_order_op(
+            conversation_id,
+            item_id,
+            author,
+            self.epoch,
+            key,
+            z_millis,
+        ))
     }
 
     /// The author's most recent live stroke, for undo.
@@ -1976,26 +2580,76 @@ impl CanvasBoard {
             chunks.push((Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()));
         }
         let snapshot_id = Uuid::new_v4();
-        let total = u32::try_from(chunks.len()).unwrap_or(u32::MAX);
-        chunks
+        let mut ops: Vec<CanvasOp> = chunks
             .into_iter()
-            .enumerate()
             .map(
-                |(index, (strokes, texts, shapes, images, tombstones))| CanvasOp::SnapshotChunk {
+                |(strokes, texts, shapes, images, tombstones)| CanvasOp::SnapshotChunk {
                     conversation_id,
                     author: author.to_string(),
                     epoch: self.epoch,
                     snapshot_id,
-                    index: u32::try_from(index).unwrap_or(u32::MAX),
-                    total,
+                    index: 0,
+                    total: 0,
                     strokes,
                     texts,
                     shapes,
                     images,
                     tombstones,
+                    z_orders: Vec::new(),
                 },
             )
-            .collect()
+            .collect();
+        // Explicit layers chunk after the items, so a
+        // requester that already holds the items still
+        // converges its paint order; entries for items in
+        // later chunks would simply be held until they land.
+        let mut entries: Vec<CanvasZOrderEntry> = self
+            .z_orders
+            .iter()
+            .filter(|(id, entry)| {
+                !self.tombstones.contains(id)
+                    && canvas_z_key_ok(&entry.key)
+                    && self
+                        .item_author(**id)
+                        .is_none_or(|item_author| item_author == entry.author)
+            })
+            .map(|(id, entry)| CanvasZOrderEntry {
+                item_id: *id,
+                author: entry.author.clone(),
+                key: entry.key.clone(),
+                z_millis: entry.z_millis,
+            })
+            .collect();
+        entries.sort_by_key(|entry| entry.item_id);
+        for group in entries.chunks(SNAPSHOT_Z_ORDERS_PER_CHUNK) {
+            ops.push(CanvasOp::SnapshotChunk {
+                conversation_id,
+                author: author.to_string(),
+                epoch: self.epoch,
+                snapshot_id,
+                index: 0,
+                total: 0,
+                strokes: Vec::new(),
+                texts: Vec::new(),
+                shapes: Vec::new(),
+                images: Vec::new(),
+                tombstones: Vec::new(),
+                z_orders: group.to_vec(),
+            });
+        }
+        let total = u32::try_from(ops.len()).unwrap_or(u32::MAX);
+        for (index, op) in ops.iter_mut().enumerate() {
+            if let CanvasOp::SnapshotChunk {
+                index: chunk_index,
+                total: chunk_total,
+                ..
+            } = op
+            {
+                *chunk_index = u32::try_from(index).unwrap_or(u32::MAX);
+                *chunk_total = total;
+            }
+        }
+        ops
     }
 
     /// Legacy whole-board snapshot op in one frame. Kept
@@ -2013,6 +2667,16 @@ impl CanvasBoard {
             shapes: self.ordered_shapes().into_iter().cloned().collect(),
             images: self.ordered_images().into_iter().cloned().collect(),
             tombstones: self.tombstones.iter().copied().collect(),
+            z_orders: self
+                .z_orders
+                .iter()
+                .map(|(id, entry)| CanvasZOrderEntry {
+                    item_id: *id,
+                    author: entry.author.clone(),
+                    key: entry.key.clone(),
+                    z_millis: entry.z_millis,
+                })
+                .collect(),
         }
     }
 
@@ -2044,6 +2708,24 @@ impl CanvasBoard {
                 *segment,
                 points,
                 *started_millis,
+            ),
+            CanvasOp::StrokeTransform {
+                stroke_id,
+                author,
+                epoch,
+                anchor,
+                offset,
+                scale_permille,
+                transform_millis,
+                ..
+            } => self.apply_stroke_transform(
+                *stroke_id,
+                author,
+                *epoch,
+                *anchor,
+                *offset,
+                *scale_permille,
+                *transform_millis,
             ),
             CanvasOp::TextPiece {
                 text_id,
@@ -2168,6 +2850,14 @@ impl CanvasBoard {
                 *end,
                 *transform_millis,
             ),
+            CanvasOp::ZOrder {
+                item_id,
+                author,
+                epoch,
+                key,
+                z_millis,
+                ..
+            } => self.apply_z_order(*item_id, author, *epoch, key, *z_millis),
             CanvasOp::Erase {
                 stroke_id, author, ..
             } => {
@@ -2200,9 +2890,11 @@ impl CanvasBoard {
                 self.texts.remove(stroke_id);
                 self.shapes.remove(stroke_id);
                 self.images.remove(stroke_id);
+                self.pending_stroke_transforms.remove(stroke_id);
                 self.pending_transforms.remove(stroke_id);
                 self.pending_shape_transforms.remove(stroke_id);
                 self.pending_image_transforms.remove(stroke_id);
+                self.z_orders.remove(stroke_id);
                 if self.tombstones.insert(*stroke_id) {
                     CanvasOutcome::Erased
                 } else {
@@ -2226,12 +2918,13 @@ impl CanvasBoard {
                 shapes,
                 images,
                 tombstones,
+                z_orders,
                 ..
             } => {
                 if *total == 0 || index >= total {
                     return CanvasOutcome::Invalid;
                 }
-                self.merge_snapshot(*epoch, strokes, texts, shapes, images, tombstones)
+                self.merge_snapshot(*epoch, strokes, texts, shapes, images, tombstones, z_orders)
             }
             CanvasOp::Snapshot {
                 epoch,
@@ -2240,8 +2933,9 @@ impl CanvasBoard {
                 shapes,
                 images,
                 tombstones,
+                z_orders,
                 ..
-            } => self.merge_snapshot(*epoch, strokes, texts, shapes, images, tombstones),
+            } => self.merge_snapshot(*epoch, strokes, texts, shapes, images, tombstones, z_orders),
         }
     }
 
@@ -2279,6 +2973,7 @@ impl CanvasBoard {
         if self.tombstones.contains(&stroke_id) {
             return CanvasOutcome::Duplicate;
         }
+        let is_new = !self.strokes.contains_key(&stroke_id);
         let stroke = self
             .strokes
             .entry(stroke_id)
@@ -2290,7 +2985,22 @@ impl CanvasBoard {
                 width,
                 segments: BTreeMap::new(),
                 started_millis,
+                transform_millis: 0,
+                transform_anchor: [0, 0],
+                transform_offset: [0, 0],
+                transform_scale_permille: default_stroke_scale_permille(),
             });
+        if is_new
+            && stroke.author == author
+            && let Some(pending) = self.pending_stroke_transforms.remove(&stroke_id)
+            && pending.author == author
+            && canvas_stroke_transform_ok(pending.anchor, pending.offset, pending.scale_permille)
+        {
+            stroke.transform_anchor = pending.anchor;
+            stroke.transform_offset = pending.offset;
+            stroke.transform_scale_permille = pending.scale_permille;
+            stroke.transform_millis = pending.transform_millis;
+        }
         if stroke.author != author {
             return CanvasOutcome::NotAuthor;
         }
@@ -2299,6 +3009,66 @@ impl CanvasBoard {
         }
         stroke.segments.insert(segment, points.to_vec());
         CanvasOutcome::SegmentApplied
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn apply_stroke_transform(
+        &mut self,
+        stroke_id: Uuid,
+        author: &str,
+        epoch: u64,
+        anchor: CanvasPoint,
+        offset: CanvasPoint,
+        scale_permille: u32,
+        transform_millis: u64,
+    ) -> CanvasOutcome {
+        if !canvas_stroke_transform_ok(anchor, offset, scale_permille) {
+            return CanvasOutcome::Invalid;
+        }
+        if epoch < self.epoch {
+            return CanvasOutcome::StaleEpoch;
+        }
+        if epoch > self.epoch {
+            self.adopt_epoch(epoch);
+        }
+        if self.tombstones.contains(&stroke_id) {
+            return CanvasOutcome::Duplicate;
+        }
+        let incoming = CanvasStrokeTransform {
+            author: author.to_string(),
+            anchor,
+            offset,
+            scale_permille,
+            transform_millis,
+        };
+        match self.strokes.get_mut(&stroke_id) {
+            Some(stroke) => {
+                if stroke.author != author {
+                    return CanvasOutcome::NotAuthor;
+                }
+                if incoming.key() <= stroke.transform().key() {
+                    return CanvasOutcome::Duplicate;
+                }
+                stroke.transform_anchor = anchor;
+                stroke.transform_offset = offset;
+                stroke.transform_scale_permille = scale_permille;
+                stroke.transform_millis = transform_millis;
+                CanvasOutcome::StrokeTransformed
+            }
+            None => {
+                // Segments still in flight: hold the newest
+                // transform; author is re-checked against
+                // the stroke when it lands, so a foreign
+                // pending transform never applies.
+                match self.pending_stroke_transforms.get(&stroke_id) {
+                    Some(existing) if existing.key() >= incoming.key() => CanvasOutcome::Duplicate,
+                    _ => {
+                        self.pending_stroke_transforms.insert(stroke_id, incoming);
+                        CanvasOutcome::StrokeTransformed
+                    }
+                }
+            }
+        }
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -2437,6 +3207,7 @@ impl CanvasBoard {
         shapes: &[CanvasShape],
         images: &[CanvasImage],
         tombstones: &[Uuid],
+        z_orders: &[CanvasZOrderEntry],
     ) -> CanvasOutcome {
         if epoch < self.epoch {
             return CanvasOutcome::StaleEpoch;
@@ -2450,9 +3221,11 @@ impl CanvasBoard {
             self.texts.remove(id);
             self.shapes.remove(id);
             self.images.remove(id);
+            self.pending_stroke_transforms.remove(id);
             self.pending_transforms.remove(id);
             self.pending_shape_transforms.remove(id);
             self.pending_image_transforms.remove(id);
+            self.z_orders.remove(id);
         }
         for incoming in strokes {
             if incoming.epoch != self.epoch || self.tombstones.contains(&incoming.id) {
@@ -2463,6 +3236,11 @@ impl CanvasBoard {
             // strokes must not poison the board.
             if incoming.width == 0
                 || incoming.width > CANVAS_WIDTH_MAX
+                || !canvas_stroke_transform_ok(
+                    incoming.transform_anchor,
+                    incoming.transform_offset,
+                    incoming.effective_scale_permille(),
+                )
                 || incoming.segments.values().any(|points| {
                     points.is_empty()
                         || points.len() > POINTS_PER_SEGMENT
@@ -2483,10 +3261,36 @@ impl CanvasBoard {
                                 .entry(*index)
                                 .or_insert_with(|| points.clone());
                         }
+                        // Transform is last-writer-wins: a
+                        // snapshot must not rewind a newer
+                        // move/resize, and must carry one the
+                        // requester missed.
+                        if incoming.transform().key() > existing.transform().key() {
+                            existing.transform_anchor = incoming.transform_anchor;
+                            existing.transform_offset = incoming.transform_offset;
+                            existing.transform_scale_permille = incoming.effective_scale_permille();
+                            existing.transform_millis = incoming.transform_millis;
+                        }
                     }
                 }
                 None => {
-                    self.strokes.insert(incoming.id, incoming.clone());
+                    let mut stroke = incoming.clone();
+                    stroke.transform_scale_permille = stroke.effective_scale_permille();
+                    if let Some(pending) = self.pending_stroke_transforms.remove(&incoming.id)
+                        && pending.author == stroke.author
+                        && pending.key() > stroke.transform().key()
+                        && canvas_stroke_transform_ok(
+                            pending.anchor,
+                            pending.offset,
+                            pending.scale_permille,
+                        )
+                    {
+                        stroke.transform_anchor = pending.anchor;
+                        stroke.transform_offset = pending.offset;
+                        stroke.transform_scale_permille = pending.scale_permille;
+                        stroke.transform_millis = pending.transform_millis;
+                    }
+                    self.strokes.insert(incoming.id, stroke);
                 }
             }
         }
@@ -2674,7 +3478,71 @@ impl CanvasBoard {
                 }
             }
         }
+        for entry in z_orders {
+            if self.tombstones.contains(&entry.item_id) || !canvas_z_key_ok(&entry.key) {
+                continue;
+            }
+            // Held for a not-yet-arrived item, but never
+            // applied over someone else's item.
+            if let Some(item_author) = self.item_author(entry.item_id)
+                && item_author != entry.author
+            {
+                continue;
+            }
+            let incoming = CanvasZOrder {
+                author: entry.author.clone(),
+                key: entry.key.clone(),
+                z_millis: entry.z_millis,
+            };
+            match self.z_orders.get(&entry.item_id) {
+                Some(existing) if existing.order_key() >= incoming.order_key() => {}
+                _ => {
+                    self.z_orders.insert(entry.item_id, incoming);
+                }
+            }
+        }
         CanvasOutcome::SnapshotMerged
+    }
+
+    fn apply_z_order(
+        &mut self,
+        item_id: Uuid,
+        author: &str,
+        epoch: u64,
+        key: &[i64],
+        z_millis: u64,
+    ) -> CanvasOutcome {
+        if !canvas_z_key_ok(key) {
+            return CanvasOutcome::Invalid;
+        }
+        if epoch < self.epoch {
+            return CanvasOutcome::StaleEpoch;
+        }
+        if epoch > self.epoch {
+            self.adopt_epoch(epoch);
+        }
+        if self.tombstones.contains(&item_id) {
+            return CanvasOutcome::Duplicate;
+        }
+        if let Some(item_author) = self.item_author(item_id)
+            && item_author != author
+        {
+            return CanvasOutcome::NotAuthor;
+        }
+        let incoming = CanvasZOrder {
+            author: author.to_string(),
+            key: key.to_vec(),
+            z_millis,
+        };
+        match self.z_orders.get(&item_id) {
+            Some(existing) if existing.order_key() >= incoming.order_key() => {
+                CanvasOutcome::Duplicate
+            }
+            _ => {
+                self.z_orders.insert(item_id, incoming);
+                CanvasOutcome::ZOrdered
+            }
+        }
     }
 
     fn apply_shape(&mut self, shape: CanvasShape) -> CanvasOutcome {
@@ -3005,6 +3873,32 @@ pub fn segment_ops(
         .collect()
 }
 
+/// Build one move/resize op for a stroke (whole affine
+/// transform; author-only, last-writer-wins).
+#[must_use]
+#[expect(clippy::too_many_arguments)]
+pub fn stroke_transform_op(
+    conversation_id: Uuid,
+    stroke_id: Uuid,
+    author: &str,
+    epoch: u64,
+    anchor: CanvasPoint,
+    offset: CanvasPoint,
+    scale_permille: u32,
+    transform_millis: u64,
+) -> CanvasOp {
+    CanvasOp::StrokeTransform {
+        conversation_id,
+        stroke_id,
+        author: author.to_string(),
+        epoch,
+        anchor,
+        offset,
+        scale_permille,
+        transform_millis,
+    }
+}
+
 /// Split a finished text label into piece ops. Unlimited
 /// length: more characters, more pieces. Splitting is on
 /// character boundaries, so Bengali conjuncts and emoji
@@ -3180,6 +4074,29 @@ pub fn image_transform_op(
         start,
         end,
         transform_millis,
+    }
+}
+
+/// Build one re-layer op for an item (author-only,
+/// last-writer-wins). Prefer
+/// [`CanvasBoard::reorder_op`], which chooses the key
+/// between the item's current neighbours.
+#[must_use]
+pub fn z_order_op(
+    conversation_id: Uuid,
+    item_id: Uuid,
+    author: &str,
+    epoch: u64,
+    key: Vec<i64>,
+    z_millis: u64,
+) -> CanvasOp {
+    CanvasOp::ZOrder {
+        conversation_id,
+        item_id,
+        author: author.to_string(),
+        epoch,
+        key,
+        z_millis,
     }
 }
 
@@ -3510,6 +4427,7 @@ mod tests {
             shapes: Vec::new(),
             images: Vec::new(),
             tombstones: Vec::new(),
+            z_orders: Vec::new(),
         };
         assert_eq!(board.apply("alice", &bad), CanvasOutcome::Invalid);
         assert_eq!(board.ordered_strokes().len(), 1);
@@ -4379,12 +5297,269 @@ mod tests {
         forged.pieces.clear();
         forged.verified = true;
         let mut carol = CanvasBoard::default();
-        carol.merge_snapshot(0, &[], &[], &[], &[forged], &[]);
+        carol.merge_snapshot(0, &[], &[], &[], &[forged], &[], &[]);
         assert!(!carol.ordered_images()[0].is_complete());
         // Pre-image saved board (no `images` field) loads.
         let board: CanvasBoard =
             serde_json::from_str("{\"epoch\":2,\"strokes\":{},\"tombstones\":[]}")
                 .expect("old board");
         assert!(board.images.is_empty());
+    }
+
+    fn z_board() -> (CanvasBoard, Uuid, Uuid, Uuid, Uuid) {
+        // Image (legacy back), stroke + shape (middle,
+        // placed order), text (legacy front) — all alice.
+        let mut board = CanvasBoard::default();
+        let image = Uuid::new_v4();
+        let stroke = Uuid::new_v4();
+        let shape = Uuid::new_v4();
+        let text = Uuid::new_v4();
+        for op in image_ops(
+            Uuid::nil(),
+            image,
+            "alice",
+            0,
+            CanvasImageFormat::Png,
+            [0, 0],
+            [5000, 5000],
+            &fake_png(64),
+            100,
+        ) {
+            board.apply("alice", &op);
+        }
+        board.apply(
+            "alice",
+            &CanvasOp::Segment {
+                conversation_id: Uuid::nil(),
+                stroke_id: stroke,
+                author: "alice".to_string(),
+                epoch: 0,
+                color: 1,
+                width: 60,
+                segment: 0,
+                points: vec![[0, 0], [10, 10]],
+                started_millis: 200,
+            },
+        );
+        board.apply(
+            "alice",
+            &shape_op(
+                Uuid::nil(),
+                shape,
+                "alice",
+                0,
+                CanvasShapeKind::Rectangle,
+                2,
+                60,
+                true,
+                [0, 0],
+                [1000, 1000],
+                300,
+            ),
+        );
+        for op in text_ops(Uuid::nil(), text, "alice", 0, 3, 420, [0, 0], "hi", 400) {
+            board.apply("alice", &op);
+        }
+        (board, image, stroke, shape, text)
+    }
+
+    fn z_ids(board: &CanvasBoard) -> Vec<Uuid> {
+        board.ordered_items().iter().map(|item| item.id).collect()
+    }
+
+    #[test]
+    fn z_order_legacy_then_front_back_and_steps() {
+        let (mut board, image, stroke, shape, text) = z_board();
+        // Legacy paint order unchanged before any reorder.
+        assert_eq!(z_ids(&board), vec![image, stroke, shape, text]);
+        // Bring the backdrop image to the very front.
+        let op = board
+            .reorder_op(Uuid::nil(), image, "alice", CanvasZDirection::Front, 1000)
+            .expect("front op");
+        assert_eq!(board.apply("alice", &op), CanvasOutcome::ZOrdered);
+        assert_eq!(z_ids(&board), vec![stroke, shape, text, image]);
+        // Already front: no op. Send the text to the back.
+        assert!(
+            board
+                .reorder_op(Uuid::nil(), image, "alice", CanvasZDirection::Front, 1001)
+                .is_none()
+        );
+        let op = board
+            .reorder_op(Uuid::nil(), text, "alice", CanvasZDirection::Back, 1002)
+            .expect("back op");
+        board.apply("alice", &op);
+        assert_eq!(z_ids(&board), vec![text, stroke, shape, image]);
+        // One step forward / backward swaps with neighbour.
+        let op = board
+            .reorder_op(
+                Uuid::nil(),
+                stroke,
+                "alice",
+                CanvasZDirection::Forward,
+                1003,
+            )
+            .expect("forward op");
+        board.apply("alice", &op);
+        assert_eq!(z_ids(&board), vec![text, shape, stroke, image]);
+        let op = board
+            .reorder_op(
+                Uuid::nil(),
+                stroke,
+                "alice",
+                CanvasZDirection::Backward,
+                1004,
+            )
+            .expect("backward op");
+        board.apply("alice", &op);
+        assert_eq!(z_ids(&board), vec![text, stroke, shape, image]);
+        // Only the author re-layers.
+        assert!(
+            board
+                .reorder_op(Uuid::nil(), stroke, "bob", CanvasZDirection::Front, 1005)
+                .is_none()
+        );
+        let foreign = z_order_op(Uuid::nil(), stroke, "bob", 0, vec![9, 9], 1006);
+        assert_eq!(board.apply("bob", &foreign), CanvasOutcome::NotAuthor);
+        assert_eq!(z_ids(&board), vec![text, stroke, shape, image]);
+    }
+
+    #[test]
+    fn z_order_converges_pending_and_snapshot() {
+        let (mut alice, image, stroke, shape, text) = z_board();
+        let front = alice
+            .reorder_op(Uuid::nil(), image, "alice", CanvasZDirection::Front, 2000)
+            .expect("front");
+        let back = alice
+            .reorder_op(Uuid::nil(), text, "alice", CanvasZDirection::Back, 2001)
+            .expect("back");
+        alice.apply("alice", &front);
+        alice.apply("alice", &back);
+        // Bob receives layers before items, in reverse
+        // order, then the snapshot: same paint order.
+        let mut bob = CanvasBoard::default();
+        assert_eq!(bob.apply("alice", &back), CanvasOutcome::ZOrdered);
+        assert_eq!(bob.apply("alice", &front), CanvasOutcome::ZOrdered);
+        for op in alice.snapshot_ops(Uuid::nil(), "alice").iter().rev() {
+            bob.apply("alice", op);
+        }
+        assert_eq!(z_ids(&bob), z_ids(&alice));
+        assert_eq!(z_ids(&bob), vec![text, stroke, shape, image]);
+        // Stale layer never rewinds a newer one.
+        let stale = z_order_op(Uuid::nil(), image, "alice", 0, vec![-5], 1999);
+        assert_eq!(bob.apply("alice", &stale), CanvasOutcome::Duplicate);
+        assert_eq!(z_ids(&bob), vec![text, stroke, shape, image]);
+        // Erase drops the layer; clear drops every layer.
+        bob.apply(
+            "alice",
+            &CanvasOp::Erase {
+                conversation_id: Uuid::nil(),
+                stroke_id: image,
+                author: "alice".to_string(),
+            },
+        );
+        assert!(!bob.z_orders.contains_key(&image));
+        bob.apply(
+            "alice",
+            &CanvasOp::Clear {
+                conversation_id: Uuid::nil(),
+                author: "alice".to_string(),
+                epoch: 1,
+            },
+        );
+        assert!(bob.z_orders.is_empty());
+        // Foreign planted layer for a future item is inert.
+        let (mut carol, image2, _, _, _) = z_board();
+        let planted = z_order_op(Uuid::nil(), image2, "bob", 0, vec![99], 3000);
+        // Known item, wrong author: refused outright.
+        assert_eq!(carol.apply("bob", &planted), CanvasOutcome::NotAuthor);
+        assert_eq!(z_ids(&carol)[0], image2);
+    }
+
+    #[test]
+    fn stroke_hit_distance_ink_edge_dot_and_empty() {
+        let mut stroke = CanvasStroke {
+            id: Uuid::new_v4(),
+            author: "alice".to_string(),
+            width: 200,
+            ..CanvasStroke::default()
+        };
+        // Empty stroke is never hit.
+        assert_eq!(stroke_hit_distance_sq(&stroke, [0, 0]), i64::MAX);
+        // Two wire segments; the join between them is ink.
+        stroke.segments.insert(0, vec![[1000, 1000], [3000, 1000]]);
+        stroke.segments.insert(1, vec![[3000, 3000], [5000, 3000]]);
+        // On the centreline and on the painted edge: 0.
+        assert_eq!(stroke_hit_distance_sq(&stroke, [2000, 1000]), 0);
+        assert_eq!(stroke_hit_distance_sq(&stroke, [2000, 1100]), 0);
+        // 300 past the centreline, half width 100: 200 out.
+        assert_eq!(stroke_hit_distance_sq(&stroke, [2000, 1300]), 200 * 200);
+        // The segment join (3000,1000)-(3000,3000) is ink too.
+        assert_eq!(stroke_hit_distance_sq(&stroke, [3000, 2000]), 0);
+        // Past the end cap measures to the endpoint.
+        assert_eq!(stroke_hit_distance_sq(&stroke, [5600, 3000]), 500 * 500);
+        // Single-point dot: inside its radius is 0.
+        let mut dot = CanvasStroke {
+            width: 200,
+            ..CanvasStroke::default()
+        };
+        dot.segments.insert(0, vec![[5000, 5000]]);
+        assert_eq!(stroke_hit_distance_sq(&dot, [5050, 5000]), 0);
+        assert_eq!(stroke_hit_distance_sq(&dot, [5300, 5000]), 200 * 200);
+    }
+
+    #[test]
+    fn stroke_relayer_front_over_text_and_back_under_image() {
+        // The move-tool selection scenario: a stroke starts
+        // between image and shape/text in legacy order and
+        // the author moves it to both extremes.
+        let (mut board, image, stroke, shape, text) = z_board();
+        let front = board
+            .reorder_op(Uuid::nil(), stroke, "alice", CanvasZDirection::Front, 5000)
+            .expect("stroke front");
+        assert_eq!(board.apply("alice", &front), CanvasOutcome::ZOrdered);
+        assert_eq!(z_ids(&board), vec![image, shape, text, stroke]);
+        let back = board
+            .reorder_op(Uuid::nil(), stroke, "alice", CanvasZDirection::Back, 5001)
+            .expect("stroke back");
+        assert_eq!(board.apply("alice", &back), CanvasOutcome::ZOrdered);
+        assert_eq!(z_ids(&board), vec![stroke, image, shape, text]);
+    }
+
+    #[test]
+    fn z_key_between_properties_and_old_frames_parse() {
+        let cases: Vec<(Option<Vec<i64>>, Option<Vec<i64>>)> = vec![
+            (None, None),
+            (Some(vec![2, 400]), None),
+            (None, Some(vec![0, 100])),
+            (Some(vec![1, 200]), Some(vec![1, 300])),
+            (Some(vec![1, 200]), Some(vec![2, 400])),
+            (Some(vec![1, 200, 0]), Some(vec![1, 200, 0, 5])),
+            (Some(vec![1, 200]), Some(vec![1, 201])),
+        ];
+        for (before, after) in cases {
+            let key = canvas_z_key_between(before.as_deref(), after.as_deref());
+            assert!(canvas_z_key_ok(&key), "{key:?}");
+            if let Some(before) = &before {
+                assert!(&key > before, "{key:?} > {before:?}");
+            }
+            if let Some(after) = &after {
+                assert!(&key < after, "{key:?} < {after:?}");
+            }
+        }
+        assert!(!canvas_z_key_ok(&[]));
+        assert!(!canvas_z_key_ok(&vec![0; CANVAS_Z_KEY_MAX_LEN + 1]));
+        // Pre-z-order saved board + snapshot chunk parse.
+        let board: CanvasBoard =
+            serde_json::from_str("{\"epoch\":1,\"strokes\":{},\"tombstones\":[]}")
+                .expect("old board");
+        assert!(board.z_orders.is_empty());
+        let frame = CustomFrame {
+            kind: CANVAS_FRAME_KIND.to_string(),
+            payload_json: "{\"op\":\"snapshot_chunk\",\"conversation_id\":\"00000000-0000-0000-0000-000000000000\",\"author\":\"alice\",\"epoch\":0,\"snapshot_id\":\"00000000-0000-0000-0000-000000000000\",\"index\":0,\"total\":1,\"strokes\":[],\"tombstones\":[]}".to_string(),
+        };
+        assert!(matches!(
+            CanvasOp::from_custom_frame(&frame).expect("parse"),
+            Some(CanvasOp::SnapshotChunk { .. })
+        ));
     }
 }

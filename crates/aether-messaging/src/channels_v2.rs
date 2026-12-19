@@ -23,8 +23,13 @@
 //! - No fixed subscriber limit (Jami-style): every post fans
 //!   out per subscriber over 1:1 ratchets, so reach adapts to
 //!   members' devices and networks instead of a hard cap.
-//! - View counts are self-reported by subscribers (signed receipt),
-//!   deduplicated per peer; they are not server-verified.
+//! - View counts are self-reported by subscribers, deduplicated
+//!   per peer; they are not server-verified. Privacy: a view
+//!   report (viewer identity) goes only to admins, who need it
+//!   to dedupe; subscribers only ever receive the aggregate
+//!   count ([`ChannelAction::ViewCount`], history extras), never
+//!   who viewed. Sending is gated by the read-receipts toggle
+//!   in the app layer, with the same reciprocity as seen times.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -47,7 +52,11 @@ pub const CHANNEL_JOIN_DECISION_KIND: &str = "channel_join_decision";
 /// `CustomFrame.kind`: subscriber leaves.
 pub const CHANNEL_LEAVE_KIND: &str = "channel_leave";
 /// `CustomFrame.kind`: subscriber reports viewing a post.
+/// Sent only to admins (it names the viewer, for dedupe).
 pub const CHANNEL_VIEW_KIND: &str = "channel_view";
+/// `CustomFrame.kind`: admin broadcasts an aggregate view
+/// count. Count only — never viewer identities.
+pub const CHANNEL_VIEW_COUNT_KIND: &str = "channel_view_count";
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -121,7 +130,15 @@ pub struct ChannelState {
     /// Banned peer ids.
     pub banned: BTreeSet<String>,
     /// `post_id` -> viewer peer ids (deduped view count).
+    /// Only admins accumulate this (view reports go to admins
+    /// only); it is never synced to subscribers.
     pub views: BTreeMap<String, BTreeSet<String>>,
+    /// `post_id` -> aggregate count learned from an admin
+    /// (live count frame or history sync). Count only, no
+    /// identities. Monotonic: merges keep the maximum, so a
+    /// stale/partial admin snapshot can never shrink a count.
+    #[serde(default)]
+    pub reported_view_counts: BTreeMap<String, u64>,
 }
 
 impl ChannelState {
@@ -235,6 +252,7 @@ impl ChannelState {
             peer_id: caller.to_string(),
             join_secret: Some(self.meta().join_secret.clone()),
             post_id: None,
+            view_count: None,
             approved: None,
             created_millis: crate::now_millis(),
         })
@@ -448,18 +466,49 @@ impl ChannelState {
         true
     }
 
-    /// Record a signed view receipt; returns deduped view count.
+    /// Record a view report; returns the deduped view count.
+    /// Only current, non-banned subscribers count. Callers
+    /// must only invoke this on an admin's state: a subscriber
+    /// recording views would learn who viewed what.
     pub fn record_view(&mut self, post_id: &str, viewer: &str) -> usize {
-        if !self.subscribers.contains(viewer) {
+        if !self.subscribers.contains(viewer) || self.banned.contains(viewer) {
             return self.view_count(post_id);
         }
         let set = self.views.entry(post_id.to_string()).or_default();
         set.insert(viewer.to_string());
-        set.len()
+        let count = set.len();
+        let reported = self
+            .reported_view_counts
+            .entry(post_id.to_string())
+            .or_default();
+        *reported = (*reported).max(count as u64);
+        self.view_count(post_id)
     }
+    /// Deduped view count: the larger of locally recorded
+    /// viewers (admins) and the admin-reported aggregate
+    /// (subscribers), so neither source can shrink the other.
     #[must_use]
     pub fn view_count(&self, post_id: &str) -> usize {
-        self.views.get(post_id).map_or(0, BTreeSet::len)
+        let local = self.views.get(post_id).map_or(0, BTreeSet::len);
+        let reported = self.reported_view_counts.get(post_id).copied().unwrap_or(0);
+        local.max(usize::try_from(reported).unwrap_or(usize::MAX))
+    }
+    /// Merge an admin-reported aggregate count (monotonic).
+    /// Returns true when the count grew.
+    pub fn merge_reported_view_count(&mut self, post_id: &str, count: u64) -> bool {
+        if count == 0 {
+            return false;
+        }
+        let entry = self
+            .reported_view_counts
+            .entry(post_id.to_string())
+            .or_default();
+        if count > *entry {
+            *entry = count;
+            true
+        } else {
+            false
+        }
     }
 
     /// Honest view summary: the count is deduplicated
@@ -517,6 +566,8 @@ pub enum ChannelAction {
     Leave,
     /// Subscriber -> admins: I viewed this post.
     View,
+    /// Admin -> subscribers: aggregate count for a post.
+    ViewCount,
 }
 
 impl ChannelAction {
@@ -529,6 +580,7 @@ impl ChannelAction {
             Self::JoinDecision => CHANNEL_JOIN_DECISION_KIND,
             Self::Leave => CHANNEL_LEAVE_KIND,
             Self::View => CHANNEL_VIEW_KIND,
+            Self::ViewCount => CHANNEL_VIEW_COUNT_KIND,
         }
     }
 }
@@ -548,9 +600,12 @@ pub struct ChannelFrame {
     /// Link secret (invite + join request only).
     #[serde(default)]
     pub join_secret: Option<SecretString>,
-    /// Post id (view only).
+    /// Post id (view / view-count only).
     #[serde(default)]
     pub post_id: Option<String>,
+    /// Aggregate count (view-count only; never identities).
+    #[serde(default)]
+    pub view_count: Option<u64>,
     /// Decision (join decision only).
     #[serde(default)]
     pub approved: Option<bool>,
@@ -579,6 +634,7 @@ impl ChannelFrame {
             peer_id,
             join_secret: Some(SecretString::new(secret)),
             post_id: None,
+            view_count: None,
             approved: None,
             created_millis: crate::now_millis(),
         }
@@ -593,6 +649,23 @@ impl ChannelFrame {
             peer_id,
             join_secret: None,
             post_id: Some(post_id.to_string()),
+            view_count: None,
+            approved: None,
+            created_millis: crate::now_millis(),
+        }
+    }
+
+    /// Build an aggregate view-count frame (admin ->
+    /// subscribers). Carries the count only.
+    #[must_use]
+    pub fn view_count(channel_id: String, peer_id: String, post_id: &str, count: u64) -> Self {
+        Self {
+            action: ChannelAction::ViewCount,
+            channel_id,
+            peer_id,
+            join_secret: None,
+            post_id: Some(post_id.to_string()),
+            view_count: Some(count),
             approved: None,
             created_millis: crate::now_millis(),
         }
@@ -623,6 +696,7 @@ impl ChannelFrame {
             CHANNEL_JOIN_DECISION_KIND => ChannelAction::JoinDecision,
             CHANNEL_LEAVE_KIND => ChannelAction::Leave,
             CHANNEL_VIEW_KIND => ChannelAction::View,
+            CHANNEL_VIEW_COUNT_KIND => ChannelAction::ViewCount,
             _ => return Ok(None),
         };
         let parsed: Self = serde_json::from_str(&frame.payload_json)?;
@@ -644,6 +718,7 @@ impl ChannelState {
     /// auto-joined for public/open/invited peers).
     pub fn apply_remote_frame(
         &mut self,
+        local_peer: &str,
         envelope_sender: &str,
         frame: &ChannelFrame,
     ) -> &'static str {
@@ -671,13 +746,44 @@ impl ChannelState {
                     "ignored: not a subscriber (or owner)"
                 }
             }
-            ChannelAction::View => match &frame.post_id {
-                Some(post_id) => {
-                    self.record_view(post_id, envelope_sender);
-                    "view recorded"
+            // View reports name the viewer: only an admin's
+            // state may record them. A subscriber receiving
+            // one (misrouted or forged fan-out) learns nothing.
+            ChannelAction::View => {
+                if !self.is_admin(local_peer) {
+                    return "ignored: views go to admins only";
                 }
-                None => "ignored: view without post id",
-            },
+                match &frame.post_id {
+                    Some(post_id) => {
+                        let before = self.view_count(post_id);
+                        let after = self.record_view(post_id, envelope_sender);
+                        if after > before {
+                            "view recorded"
+                        } else {
+                            "view already counted"
+                        }
+                    }
+                    None => "ignored: view without post id",
+                }
+            }
+            // Aggregate counts: only from a current admin
+            // (a subscriber inflating counts is refused),
+            // monotonic merge, identities never involved.
+            ChannelAction::ViewCount => {
+                if !self.can_post(envelope_sender) {
+                    return "ignored: view count from non-admin";
+                }
+                match (&frame.post_id, frame.view_count) {
+                    (Some(post_id), Some(count)) => {
+                        if self.merge_reported_view_count(post_id, count) {
+                            "view count updated"
+                        } else {
+                            "view count already known"
+                        }
+                    }
+                    _ => "ignored: view count without post id/count",
+                }
+            }
             // Invite/decision are consumed by the invitee/joiner
             // side, not applied to the admin's channel state.
             ChannelAction::Invite | ChannelAction::JoinDecision => {
@@ -808,22 +914,28 @@ mod tests {
         assert_eq!(custom.kind, CHANNEL_JOIN_REQUEST_KIND);
         let parsed = ChannelFrame::from_custom_frame(&custom).unwrap().unwrap();
         assert_eq!(parsed, join);
-        assert_eq!(s.apply_remote_frame("alice", &parsed), "joined");
+        assert_eq!(s.apply_remote_frame("owner", "alice", &parsed), "joined");
         // Forged sender and wrong channel change nothing.
         assert!(
-            s.apply_remote_frame("mallory", &parsed)
+            s.apply_remote_frame("owner", "mallory", &parsed)
                 .starts_with("ignored")
         );
         let wrong = ChannelFrame {
             channel_id: "other".into(),
             ..parsed.clone()
         };
-        assert!(s.apply_remote_frame("alice", &wrong).starts_with("ignored"));
+        assert!(
+            s.apply_remote_frame("owner", "alice", &wrong)
+                .starts_with("ignored")
+        );
         // Views: deduped, subscriber-only, labelled self-reported.
         let post = Uuid::now_v7();
         let view = ChannelFrame::view("chan-1".into(), "alice".into(), post);
-        assert_eq!(s.apply_remote_frame("alice", &view), "view recorded");
-        s.apply_remote_frame("alice", &view);
+        assert_eq!(
+            s.apply_remote_frame("owner", "alice", &view),
+            "view recorded"
+        );
+        s.apply_remote_frame("owner", "alice", &view);
         let summary = s.view_summary(&post.to_string());
         assert_eq!(summary.count, 1);
         assert!(summary.self_reported);
@@ -835,10 +947,11 @@ mod tests {
             peer_id: "alice".into(),
             join_secret: None,
             post_id: None,
+            view_count: None,
             approved: None,
             created_millis: 2,
         };
-        assert_eq!(s.apply_remote_frame("alice", &leave), "left");
+        assert_eq!(s.apply_remote_frame("owner", "alice", &leave), "left");
         let json = serde_json::to_string(&s).unwrap();
         assert_eq!(serde_json::from_str::<ChannelState>(&json).unwrap(), s);
     }
@@ -863,5 +976,55 @@ mod tests {
         assert!(s.set_title_description("alice", " News BD ", "desc"));
         assert_eq!(s.meta.as_ref().unwrap().title, "News BD");
         assert!(!s.set_title_description("alice", "  ", "x"));
+    }
+
+    #[test]
+    fn view_counts_sync_without_viewer_identities() {
+        let mut admin = state(ChannelVisibility::Public, JoinPolicy::Open);
+        admin.request_join("alice", "s3cret");
+        admin.request_join("bob", "s3cret");
+        let post = Uuid::now_v7();
+        for viewer in ["alice", "bob", "alice"] {
+            let view = ChannelFrame::view("chan-1".into(), viewer.into(), post);
+            admin.apply_remote_frame("owner", viewer, &view);
+        }
+        assert_eq!(admin.view_count(&post.to_string()), 2);
+        // A subscriber state refuses to record who viewed.
+        let mut sub = admin.clone();
+        sub.views.clear();
+        sub.reported_view_counts.clear();
+        let view = ChannelFrame::view("chan-1".into(), "bob".into(), post);
+        assert_eq!(
+            sub.apply_remote_frame("alice", "bob", &view),
+            "ignored: views go to admins only"
+        );
+        assert!(sub.views.is_empty());
+        // Aggregate count from the admin merges monotonically
+        // and carries no identity on the wire.
+        let count = ChannelFrame::view_count("chan-1".into(), "owner".into(), &post.to_string(), 2);
+        let wire = count.to_custom_frame().unwrap();
+        assert_eq!(wire.kind, CHANNEL_VIEW_COUNT_KIND);
+        assert!(!wire.payload_json.contains("alice"));
+        assert!(!wire.payload_json.contains("bob"));
+        assert_eq!(
+            sub.apply_remote_frame("alice", "owner", &count),
+            "view count updated"
+        );
+        assert_eq!(sub.view_count(&post.to_string()), 2);
+        // Stale/smaller and non-admin counts never shrink it.
+        let stale = ChannelFrame::view_count("chan-1".into(), "owner".into(), &post.to_string(), 1);
+        assert_eq!(
+            sub.apply_remote_frame("alice", "owner", &stale),
+            "view count already known"
+        );
+        let forged = ChannelFrame::view_count("chan-1".into(), "bob".into(), &post.to_string(), 99);
+        assert_eq!(
+            sub.apply_remote_frame("alice", "bob", &forged),
+            "ignored: view count from non-admin"
+        );
+        assert_eq!(sub.view_count(&post.to_string()), 2);
+        // Banned viewers do not count.
+        admin.ban("owner", "bob");
+        assert_eq!(admin.record_view(&post.to_string(), "bob"), 2);
     }
 }
