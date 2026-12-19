@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 description = "aether desktop app: Slint UI, pure Rust, no central server"
+# Library-only package (see below): never auto-discover src/main.rs
+# as a bin artifact — a stale copy on the branch broke CI #11 and a
+# bin artifact panics cargo-apk2.
+autobins = false
 
 # This package contains ONLY the library target, on purpose. There
 # is no `[[bin]]` here: `cargo apk2 build` iterates *every* artifact

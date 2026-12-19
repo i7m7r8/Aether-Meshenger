@@ -56,7 +56,11 @@ opt-level = 0
 debug = true
 
 [profile.release]
-opt-level = "z"
+# Smoothness over size (measured 2026-12-19, docs/audit/performance.md):
+# opt-level "z" made generic code (sort/iterator-heavy list building)
+# ~4.6x slower in a proxy bench for only ~2.8% smaller binary.
+# Fat LTO + one codegen unit + strip keep the size cost bounded.
+opt-level = 2
 lto = "fat"
 codegen-units = 1
 panic = "unwind"

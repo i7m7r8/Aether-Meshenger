@@ -1,22 +1,23 @@
 //! Android entry point and platform support for the aether Slint app.
 //!
-//! Wiring (done by the coordinator, not here): add `mod android;` to
-//! `main.rs` (no `cfg` on the declaration: this module gates its
-//! Android-only items itself, and its host-visible helpers and tests
-//! compile and run on desktop too), and add the cdylib library target
-//! to `crates/aether-app/Cargo.toml`
-//! (`[lib] crate-type = ["cdylib"]`, name `aether`, so the produced
-//! library is `libaether.so` and matches `android.app.lib_name` in
-//! `android/AndroidManifest.xml`). Once that is in place, `android_main`
-//! below is the activity entry point and the app that runs is the real
-//! aether app: `android_main` prepares the Android environment and then
-//! calls the crate's `main`, which starts the store, identity, P2P node
+//! Wiring: `mod android;` is declared in `src/lib.rs` (no `cfg` on
+//! the declaration: this module gates its Android-only items itself,
+//! and its host-visible helpers and tests compile and run on desktop
+//! too), and `crates/aether-app/Cargo.toml` declares the cdylib
+//! library target (name `aether`, so the produced library is
+//! `libaether.so` and matches `android.app.lib_name` in
+//! `android/AndroidManifest.xml`). This package is library-only
+//! (`autobins = false`); the desktop binary lives in
+//! `crates/aether-desktop`. `android_main` below is the activity
+//! entry point and the app that runs is the real aether app:
+//! `android_main` prepares the Android environment and then calls
+//! the crate's `run_app`, which starts the store, identity, P2P node
 //! and the Slint UI from `ui/app.slint` exactly as on desktop.
 //!
 //! What this module does, in order:
 //! 1. Resolves the data directory to the app's private internal data
 //!    directory (`AndroidApp::internal_data_path`) and publishes it as
-//!    `AETHER_DATA_DIR`, which `main.rs` reads first when resolving its
+//!    `AETHER_DATA_DIR`, which `src/lib.rs` reads first when resolving its
 //!    data directory. Nothing is stored on shared storage.
 //! 2. Initialises the Slint Android backend
 //!    (`slint::android::init`, `backend-android-activity-06` feature)
@@ -77,7 +78,7 @@
 //!    manual/paste path only.
 //!
 //! Store key and the OS keychain: the app's store key handling lives in
-//! `main.rs` (`obtain_store_key`). The OS keychain is the primary
+//! `src/lib.rs` (`obtain_store_key`). The OS keychain is the primary
 //! backend there: on Android it is the Android Keystore, wired
 //! through `keyring-core` + `android-native-keyring-store`
 //! (`keychain_entry` in `lib.rs` — the `keyring` v1 API has no
@@ -211,7 +212,7 @@ pub const INSTALL_TIME_PERMISSIONS: &[&str] = &[
     "android.permission.WAKE_LOCK",
 ];
 /// File name of the encrypted-file fallback for the store key, as used
-/// by `obtain_store_key` in `main.rs`.
+/// by `obtain_store_key` in `src/lib.rs`.
 pub const STORE_KEY_FILE_NAME: &str = "store-key.bin";
 
 /// Path of the encrypted-file fallback for the store key inside the
@@ -227,7 +228,7 @@ pub fn store_key_fallback_path(data_dir: &Path) -> PathBuf {
 /// directory itself, with no extra subdirectory. `dirs::data_dir`
 /// cannot be relied on under Android, so `android_main` publishes
 /// this path as `AETHER_DATA_DIR` and the shared `resolve_data_dir`
-/// in `main.rs` picks it up. Returns `None` when the activity reports
+/// in `src/lib.rs` picks it up. Returns `None` when the activity reports
 /// no internal data path, in which case the caller leaves the
 /// environment unset and the desktop fallback applies.
 #[must_use]
