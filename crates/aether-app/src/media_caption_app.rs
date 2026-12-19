@@ -9,12 +9,11 @@
 //! the staged copies and keeps composer text, reply quote
 //! and view-once toggle as they were.
 //!
-//! Album: the desktop picker multi-selects natively, and
-//! "Add more" appends further picks on every platform
-//! (the Android system picker behind robius is
-//! single-file, so there each tap adds one — the sheet
-//! note says so by describing Add more, never by claiming
-//! a multi-select that is not there). Item count is
+//! Album: the desktop picker multi-selects natively and
+//! Android multi-selects through the system document
+//! picker with `EXTRA_ALLOW_MULTIPLE`
+//! (`org.aether.MultiPickActivity`); "Add more" appends
+//! further picks on every platform. Item count is
 //! unlimited. Each item carries its own caption: tap a
 //! thumbnail to select it, the caption field edits that
 //! item, and a caption marker shows which items have one.

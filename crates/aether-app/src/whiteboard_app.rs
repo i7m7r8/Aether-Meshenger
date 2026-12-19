@@ -27,10 +27,10 @@ use uuid::Uuid;
 
 use aether_messaging::envelope::{CustomFrame, Envelope};
 use aether_messaging::whiteboard::{
-    CANVAS_TEXT_SIZE_MAX, CANVAS_TEXT_SIZE_MIN, CanvasBook, CanvasImageCrop, CanvasImageFormat,
-    CanvasItemKind, CanvasOp, CanvasOutcome, CanvasPoint, CanvasShapeKind, CanvasStrokeTransform,
-    CanvasZDirection, box_centre, canvas_shape_geometry_ok, canvas_text_box_size,
-    canvas_text_centre, canvas_text_char_ok, clamp_point, dragged_image_crop,
+    CANVAS_IMAGE_CROP_ASPECT_PRESETS, CANVAS_TEXT_SIZE_MAX, CANVAS_TEXT_SIZE_MIN, CanvasBook,
+    CanvasImageCrop, CanvasImageFormat, CanvasItemKind, CanvasOp, CanvasOutcome, CanvasPoint,
+    CanvasShapeKind, CanvasStrokeTransform, CanvasZDirection, box_centre, canvas_shape_geometry_ok,
+    canvas_text_box_size, canvas_text_centre, canvas_text_char_ok, clamp_point, dragged_image_crop,
     image_hit_distance_sq, image_ops, image_transform_op, moved_shape_geometry,
     moved_stroke_transform, resized_shape_geometry, resized_stroke_transform, segment_ops,
     shape_hit_distance_sq, shape_op, shape_path_commands, shape_path_commands_rotated,
@@ -1211,6 +1211,108 @@ fn crop_item(app: &AppWindow, state: &Arc<AppState>, direction: i32) {
                     "ইতিমধ্যে সেই ক্রপেই আছে।"
                 } else {
                     "Already at that crop."
+                }));
+            } else {
+                select_only(None, None, None, None);
+                paint(app, state, conversation_id);
+                app.set_canvas_status(SharedString::from(select_first));
+            }
+        }
+    }
+}
+
+/// Aspect preset chips (index into
+/// `CANVAS_IMAGE_CROP_ASPECT_PRESETS`): fit the
+/// selected own image's crop window to that pixel
+/// ratio, shrinking inside the current window around
+/// its centre. The decoded source size comes from the
+/// paint cache — permille edges are per-axis, so the
+/// true ratio needs real pixels; an image that has
+/// not decoded yet says so instead of guessing.
+fn crop_aspect_item(app: &AppWindow, state: &Arc<AppState>, preset: i32) {
+    let Some(conversation_id) = open_conversation_id(state) else {
+        return;
+    };
+    let bn = is_bn(state);
+    let Some(&(ratio_width, ratio_height)) = usize::try_from(preset)
+        .ok()
+        .and_then(|index| CANVAS_IMAGE_CROP_ASPECT_PRESETS.get(index))
+    else {
+        return;
+    };
+    let selected = SELECTED_IMAGE.lock().ok().and_then(|guard| *guard);
+    let select_first = if bn {
+        "আগে নিজের ছবি বেছে নিন।"
+    } else {
+        "Select your own image first."
+    };
+    let Some(image_id) = selected else {
+        app.set_canvas_status(SharedString::from(select_first));
+        return;
+    };
+    let source_size = IMAGE_CACHE.lock().ok().and_then(|cache| {
+        cache
+            .iter()
+            .find(|(id, _, _)| *id == image_id)
+            .map(|(_, _, image)| image.size())
+    });
+    let Some(source_size) = source_size else {
+        app.set_canvas_status(SharedString::from(if bn {
+            "ছবি এখনো তৈরি নয় — পুরো ছবি এলে অনুপাতে ক্রপ করা যাবে।"
+        } else {
+            "Image not ready yet — aspect crop needs the full picture."
+        }));
+        return;
+    };
+    let op = {
+        let _guard = BOOK_LOCK.lock();
+        let mut book = load_book(state);
+        let op = book.board(conversation_id).and_then(|board| {
+            board.crop_aspect_op_for(
+                conversation_id,
+                image_id,
+                &state.local_peer_id,
+                source_size.width,
+                source_size.height,
+                ratio_width,
+                ratio_height,
+                now_millis(),
+            )
+        });
+        if let Some(op) = &op {
+            book.apply(&state.local_peer_id, op);
+            save_book(state, &book);
+        }
+        op
+    };
+    match op {
+        Some(op) => {
+            fan_out_op(state, &op);
+            paint(app, state, conversation_id);
+            let (width, height) = load_book(state)
+                .board(conversation_id)
+                .and_then(|board| board.image_crop(image_id))
+                .map_or((100, 100), |(crop, _)| {
+                    (crop.width_permille() / 10, crop.height_permille() / 10)
+                });
+            app.set_canvas_status(SharedString::from(if bn {
+                format!(
+                    "{ratio_width}:{ratio_height} অনুপাতে ক্রপ — ছবির {width}% × {height}% দেখা যাচ্ছে।"
+                )
+            } else {
+                format!("Cropped to {ratio_width}:{ratio_height} — showing {width}% × {height}%.")
+            }));
+        }
+        None => {
+            let still_ours = load_book(state)
+                .board(conversation_id)
+                .and_then(|board| board.images.get(&image_id))
+                .is_some_and(|image| image.author == state.local_peer_id);
+            if still_ours {
+                app.set_canvas_status(SharedString::from(if bn {
+                    "ইতিমধ্যে সেই অনুপাতেই আছে।"
+                } else {
+                    "Already at that aspect ratio."
                 }));
             } else {
                 select_only(None, None, None, None);
@@ -2507,6 +2609,13 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
     app.on_canvas_crop(move |direction| {
         if let Some(app) = weak.upgrade() {
             crop_item(&app, &state_clone, direction);
+        }
+    });
+    let weak: Weak<AppWindow> = app.as_weak();
+    let state_clone = state.clone();
+    app.on_canvas_crop_aspect(move |preset| {
+        if let Some(app) = weak.upgrade() {
+            crop_aspect_item(&app, &state_clone, preset);
         }
     });
     let weak: Weak<AppWindow> = app.as_weak();
