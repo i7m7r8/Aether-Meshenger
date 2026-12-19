@@ -65,6 +65,22 @@ pub const LIVE_LOCATION_DURATIONS_SECS: &[u64] = &[900, 3_600, 28_800];
 /// it is refused instead of shared.
 pub const MAX_LOCATION_ACCURACY_METERS: f64 = 100_000.0;
 
+/// Plausible elevation range, metres above sea level: below
+/// the Dead Sea shore (-430 m) to above Everest (8 849 m),
+/// with headroom for a pressurised cabin reading. A value
+/// outside it is a broken sensor or a forged frame, never a
+/// place a person is standing, so it is refused/dropped
+/// rather than drawn on an elevation profile.
+pub const MIN_ELEVATION_METERS: f64 = -1_000.0;
+/// See [`MIN_ELEVATION_METERS`].
+pub const MAX_ELEVATION_METERS: f64 = 12_000.0;
+
+/// Whether an elevation reading is usable at all.
+#[must_use]
+pub fn valid_elevation_m(elevation_m: f64) -> bool {
+    elevation_m.is_finite() && (MIN_ELEVATION_METERS..=MAX_ELEVATION_METERS).contains(&elevation_m)
+}
+
 /// Where a shared position came from. This travels in the frame
 /// payload, so the receiver labels the share honestly too: a
 /// pasted coordinate is never shown as a GPS fix.
@@ -148,6 +164,11 @@ pub struct LocationFix {
     pub accuracy_meters: f64,
     /// Where the position came from.
     pub source: LocationSource,
+    /// Elevation in metres above sea level, when the fix
+    /// carried one (Android `Location.getAltitude`). `None`
+    /// is unknown — never rendered as 0 m. Manual fixes
+    /// never carry one.
+    pub elevation_m: Option<f64>,
 }
 
 impl LocationFix {
@@ -172,6 +193,7 @@ impl LocationFix {
             lon,
             accuracy_meters,
             source: LocationSource::Gps,
+            elevation_m: None,
         })
     }
 
@@ -195,6 +217,7 @@ impl LocationFix {
             lon,
             accuracy_meters,
             source: LocationSource::Network,
+            elevation_m: None,
         })
     }
 
@@ -213,7 +236,23 @@ impl LocationFix {
             lon,
             accuracy_meters: MAX_LOCATION_ACCURACY_METERS,
             source: LocationSource::Manual,
+            elevation_m: None,
         })
+    }
+
+    /// Attach a measured elevation (metres above sea level)
+    /// to a real fix. An implausible or non-finite reading,
+    /// and any elevation on a manual fix (pasted coordinates
+    /// have no measured height), is dropped to `None` —
+    /// unknown, never a fabricated 0 m.
+    #[must_use]
+    pub fn with_elevation(mut self, elevation_m: Option<f64>) -> Self {
+        self.elevation_m = match (self.source, elevation_m) {
+            (LocationSource::Manual, _) => None,
+            (_, Some(elevation)) if valid_elevation_m(elevation) => Some(elevation),
+            _ => None,
+        };
+        self
     }
 
     /// Whether this fix is the position the user is about to
@@ -289,6 +328,14 @@ pub struct LiveLocationShare {
     /// accuracy, so that is the honest reading).
     #[serde(default)]
     pub source: LocationSource,
+    /// Elevation in metres above sea level when the fix
+    /// carried one. Absent in older payloads (decodes as
+    /// `None`, unknown) and omitted when unknown, so an
+    /// older peer simply never sees the field. Manual
+    /// shares never carry one; a snapped-precision share
+    /// drops it sender-side (height can name a floor).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elevation_m: Option<f64>,
     /// Unix millis when the share ends.
     pub expires_at_millis: u64,
 }
@@ -362,6 +409,7 @@ impl LiveLocationShare {
             lon,
             accuracy_meters,
             source: LocationSource::Manual,
+            elevation_m: None,
             expires_at_millis: now_millis.saturating_add(duration_secs.saturating_mul(1000)),
         })
     }
@@ -404,6 +452,7 @@ impl LiveLocationShare {
             lon,
             accuracy_meters,
             source,
+            elevation_m: None,
             expires_at_millis: now_millis.saturating_add(duration_secs.saturating_mul(1000)),
         })
     }
@@ -424,7 +473,7 @@ impl LiveLocationShare {
         duration_secs: u64,
         now_millis: u64,
     ) -> Result<Self> {
-        Self::start_share_with_source(
+        let mut share = Self::start_share_with_source(
             conversation_id,
             peer_id,
             fix.lat,
@@ -433,7 +482,12 @@ impl LiveLocationShare {
             duration_secs,
             now_millis,
             fix.source,
-        )
+        )?;
+        share.elevation_m = fix.elevation_m.filter(|e| valid_elevation_m(*e));
+        if share.source == LocationSource::Manual {
+            share.elevation_m = None;
+        }
+        Ok(share)
     }
 
     /// Honest one-line description of where this share's
@@ -478,6 +532,9 @@ impl LiveLocationShare {
         self.lat = lat;
         self.lon = lon;
         self.accuracy_meters = accuracy_meters;
+        // Legacy manual update: no measured height exists,
+        // so a stale elevation must not ride along.
+        self.elevation_m = None;
         Ok(())
     }
 
@@ -510,6 +567,7 @@ impl LiveLocationShare {
         self.lon = lon;
         self.accuracy_meters = accuracy_meters;
         self.source = source;
+        self.elevation_m = None;
         Ok(())
     }
 
@@ -525,7 +583,13 @@ impl LiveLocationShare {
             fix.accuracy_meters,
             now_millis,
             fix.source,
-        )
+        )?;
+        self.elevation_m = if fix.source == LocationSource::Manual {
+            None
+        } else {
+            fix.elevation_m.filter(|e| valid_elevation_m(*e))
+        };
+        Ok(())
     }
 
     /// Encode this share as a frame payload: `(kind,
@@ -565,9 +629,18 @@ impl LiveLocationShare {
                 "expected a {LIVE_LOCATION_FRAME_KIND} frame, got {kind:?}"
             )));
         }
-        let share: Self = serde_json::from_str(payload_json)?;
+        let mut share: Self = serde_json::from_str(payload_json)?;
         Self::validate_position(share.lat, share.lon, share.accuracy_meters)?;
         validate_source_accuracy(share.source, share.accuracy_meters)?;
+        // Elevation is decoration on a valid position: an
+        // implausible value, or one claimed by a manual
+        // share, is dropped rather than trusted or used to
+        // reject an otherwise honest share.
+        if share.source == LocationSource::Manual
+            || share.elevation_m.is_some_and(|e| !valid_elevation_m(e))
+        {
+            share.elevation_m = None;
+        }
         Ok(share)
     }
 }
@@ -640,6 +713,7 @@ impl LiveLocationTracker {
             lon: share.lon,
             accuracy_meters: share.accuracy_meters,
             source: share.source,
+            elevation_m: share.elevation_m,
             at_millis: now_millis,
         };
         self.shares.insert(share_id, share);
@@ -1181,6 +1255,7 @@ mod tests {
             lon: 0.0,
             accuracy_meters: 5.0,
             source: LocationSource::Manual,
+            elevation_m: None,
         };
         assert!(tracker.update_from_fix(id, bad, now + 2000).is_err());
         assert_eq!(tracker.get(id).unwrap().accuracy_meters, 8.0);

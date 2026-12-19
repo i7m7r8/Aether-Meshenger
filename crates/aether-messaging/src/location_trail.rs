@@ -32,6 +32,13 @@
 //!   Area-snapped coordinates, no timestamps, trimmed ends;
 //!   exact/times are opt-in, and identifiers, geofences,
 //!   accuracy and source never enter the file.
+//! * **Elevation profile, honestly sourced.** Heights come
+//!   only from GPS altitude on the fix or a GPX `<ele>` on
+//!   import; unknown is `None`, never 0 m, gain/loss uses a
+//!   3 m hysteresis against vertical jitter, and snapped
+//!   precision drops elevation sender-side (height can name
+//!   a floor). No DEM/tile lookup ever fills a gap — that
+//!   would send the position to a server.
 //! * **Sender-side precision.** The sharer may snap their
 //!   position to a neighbourhood/city grid *before* it is
 //!   encrypted and sent, with the accuracy honestly inflated to
@@ -46,7 +53,9 @@
 
 use uuid::Uuid;
 
-use crate::location::{LocationFix, LocationSource, MAX_LOCATION_ACCURACY_METERS};
+use crate::location::{
+    LocationFix, LocationSource, MAX_LOCATION_ACCURACY_METERS, valid_elevation_m,
+};
 use crate::{MessagingError, Result};
 
 /// Mean Earth radius for haversine distances, metres.
@@ -167,6 +176,10 @@ impl SharePrecision {
             lon: snap(fix.lon, lon_step).clamp(-180.0, 180.0),
             accuracy_meters: accuracy,
             source: fix.source,
+            // Snapped precision drops elevation too: height
+            // can name a floor or a hillside house even when
+            // the horizontal position is a neighbourhood.
+            elevation_m: None,
         }
     }
 }
@@ -185,6 +198,10 @@ pub struct TrailPoint {
     pub accuracy_meters: f64,
     /// Source as reported by the sharer.
     pub source: LocationSource,
+    /// Elevation in metres above sea level when the point
+    /// carried one (GPS altitude, or a GPX `<ele>` on
+    /// import). `None` is unknown, never 0 m.
+    pub elevation_m: Option<f64>,
     /// When this device received the point, unix millis.
     pub at_millis: u64,
 }
@@ -293,6 +310,7 @@ impl LocationTrail {
                     && point.accuracy_meters != MAX_LOCATION_ACCURACY_METERS)
                 || (point.source != LocationSource::Manual
                     && point.accuracy_meters >= MAX_LOCATION_ACCURACY_METERS)
+                || point.elevation_m.is_some_and(|e| !valid_elevation_m(e))
                 || previous_at.is_some_and(|at| point.at_millis < at)
             {
                 return None;
@@ -534,7 +552,7 @@ pub fn write_gpx<W: std::io::Write>(
     };
     // Transform first (snap + trim + dedupe), still without
     // writing, so TrimmedAway also writes nothing.
-    let mut export_points: Vec<(f64, f64, u64)> = Vec::new();
+    let mut export_points: Vec<(f64, f64, u64, Option<f64>)> = Vec::new();
     let mut omitted = 0usize;
     for point in points {
         if options.trim_ends_m > 0.0
@@ -567,12 +585,20 @@ pub fn write_gpx<W: std::io::Write>(
         if !options.include_timestamps
             && export_points
                 .last()
-                .is_some_and(|(lat, lon, _)| *lat == snapped_lat && *lon == snapped_lon)
+                .is_some_and(|(lat, lon, _, _)| *lat == snapped_lat && *lon == snapped_lon)
         {
             omitted += 1;
             continue;
         }
-        export_points.push((snapped_lat, snapped_lon, point.at_millis));
+        // Elevation exports only at exact precision, like
+        // the sender-side snap: a neighbourhood trail must
+        // not keep the height that names a floor.
+        let elevation = if options.precision == SharePrecision::Exact {
+            point.elevation_m.filter(|e| valid_elevation_m(*e))
+        } else {
+            None
+        };
+        export_points.push((snapped_lat, snapped_lon, point.at_millis, elevation));
     }
     if export_points.is_empty() {
         return Err(GpxExportError::TrimmedAway);
@@ -591,7 +617,7 @@ pub fn write_gpx<W: std::io::Write>(
         segments: 0,
     };
     let mut previous_at: Option<u64> = None;
-    for (lat, lon, at_millis) in &export_points {
+    for (lat, lon, at_millis, elevation) in &export_points {
         let new_segment = previous_at
             .is_none_or(|previous| at_millis.saturating_sub(previous) > GPX_SEGMENT_GAP_MILLIS);
         if new_segment {
@@ -601,6 +627,7 @@ pub fn write_gpx<W: std::io::Write>(
             writeln!(writer, "    <trkseg>")?;
             stats.segments += 1;
         }
+        let ele = elevation.map_or_else(String::new, |e| format!("<ele>{e:.1}</ele>"));
         if options.include_timestamps {
             // Validated above; the fallback is unreachable
             // and writes no fabricated time.
@@ -608,12 +635,18 @@ pub fn write_gpx<W: std::io::Write>(
             writeln!(
                 writer,
                 "      <trkpt lat=\"{lat:.decimals$}\" lon=\"{lon:.decimals$}\">\
-                 <time>{time}</time></trkpt>"
+                 {ele}<time>{time}</time></trkpt>"
+            )?;
+        } else if ele.is_empty() {
+            writeln!(
+                writer,
+                "      <trkpt lat=\"{lat:.decimals$}\" lon=\"{lon:.decimals$}\"/>"
             )?;
         } else {
             writeln!(
                 writer,
-                "      <trkpt lat=\"{lat:.decimals$}\" lon=\"{lon:.decimals$}\"/>"
+                "      <trkpt lat=\"{lat:.decimals$}\" lon=\"{lon:.decimals$}\">\
+                 {ele}</trkpt>"
             )?;
         }
         stats.points_written += 1;
@@ -1267,6 +1300,12 @@ pub fn read_gpx<R: std::io::BufRead>(
             // never fire a geofence.
             accuracy_meters: MAX_LOCATION_ACCURACY_METERS,
             source: LocationSource::Manual,
+            // The file's `<ele>` is kept (implausible values
+            // dropped): it is what the elevation profile of
+            // an imported trail is drawn from. It never
+            // leaves this device except in an explicit
+            // exact-precision GPX export.
+            elevation_m: raw.elevation_m.filter(|e| valid_elevation_m(*e)),
             at_millis,
         };
         let segment_end = idx + 1 == total;
@@ -1487,6 +1526,132 @@ pub fn trail_map_projection(
     })
 }
 
+/// One point of an [`ElevationProfile`]: how far along the
+/// kept trail, and how high.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ElevationSample {
+    /// Cumulative distance along the kept trail, metres.
+    pub distance_m: f64,
+    /// Elevation, metres above sea level.
+    pub elevation_m: f64,
+}
+
+/// Elevation profile of a trail, computed locally from the
+/// points that actually carried a height (GPS altitude or
+/// GPX `<ele>`). Points without elevation are skipped, never
+/// interpolated or read as 0 m, and the coverage counts say
+/// how much of the trail the profile really rests on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ElevationProfile {
+    /// Samples in trail order, distance ascending.
+    pub samples: Vec<ElevationSample>,
+    /// Lowest sampled elevation, metres.
+    pub min_m: f64,
+    /// Highest sampled elevation, metres.
+    pub max_m: f64,
+    /// Total ascent, metres, with a 3 m hysteresis so GPS
+    /// vertical jitter on flat ground does not accumulate
+    /// into a mountain.
+    pub gain_m: f64,
+    /// Total descent, metres, same hysteresis.
+    pub loss_m: f64,
+    /// Most recent sampled elevation, metres.
+    pub current_m: f64,
+    /// Steepest ascent between samples at least 20 m apart
+    /// horizontally, percent (rise / run * 100), when any
+    /// such segment climbs.
+    pub steepest_ascent_percent: Option<f64>,
+    /// Steepest descent, percent, negative, same rule.
+    pub steepest_descent_percent: Option<f64>,
+    /// Kept points that carried a usable elevation.
+    pub points_with_elevation: usize,
+    /// Kept points in total.
+    pub points_total: usize,
+}
+
+/// Vertical change that must accumulate before it counts as
+/// gain/loss. Phone GPS altitude wanders by metres while
+/// standing still; without this, a flat walk "climbs"
+/// hundreds of metres.
+const ELEVATION_HYSTERESIS_M: f64 = 3.0;
+/// Shortest horizontal run a grade is computed over, so two
+/// noisy fixes 11 m apart cannot claim a 40% wall.
+const GRADE_MIN_RUN_M: f64 = 20.0;
+
+/// Build the elevation profile of a trail, or `None` when
+/// fewer than two kept points carry a usable elevation —
+/// one height is a fact for the caption, not a profile, and
+/// no height at all must render nothing rather than a flat
+/// line at sea level.
+#[must_use]
+pub fn elevation_profile(trail: &LocationTrail) -> Option<ElevationProfile> {
+    let points = trail.points();
+    let mut samples: Vec<ElevationSample> = Vec::new();
+    let mut distance_m = 0.0;
+    let mut previous: Option<&TrailPoint> = None;
+    for point in points {
+        if let Some(prev) = previous {
+            distance_m += haversine_m(prev.lat, prev.lon, point.lat, point.lon);
+        }
+        previous = Some(point);
+        if let Some(elevation) = point.elevation_m.filter(|e| valid_elevation_m(*e)) {
+            samples.push(ElevationSample {
+                distance_m,
+                elevation_m: elevation,
+            });
+        }
+    }
+    if samples.len() < 2 {
+        return None;
+    }
+    let mut min_m = f64::INFINITY;
+    let mut max_m = f64::NEG_INFINITY;
+    for sample in &samples {
+        min_m = min_m.min(sample.elevation_m);
+        max_m = max_m.max(sample.elevation_m);
+    }
+    // Hysteresis gain/loss: only a swing of at least the
+    // threshold from the last counted height counts, and
+    // the anchor moves to the new height when it does.
+    let (mut gain_m, mut loss_m) = (0.0, 0.0);
+    let mut anchor = samples[0].elevation_m;
+    for sample in &samples[1..] {
+        let delta = sample.elevation_m - anchor;
+        if delta >= ELEVATION_HYSTERESIS_M {
+            gain_m += delta;
+            anchor = sample.elevation_m;
+        } else if delta <= -ELEVATION_HYSTERESIS_M {
+            loss_m += -delta;
+            anchor = sample.elevation_m;
+        }
+    }
+    let (mut steepest_ascent, mut steepest_descent): (Option<f64>, Option<f64>) = (None, None);
+    for pair in samples.windows(2) {
+        let run = pair[1].distance_m - pair[0].distance_m;
+        if run < GRADE_MIN_RUN_M {
+            continue;
+        }
+        let grade = (pair[1].elevation_m - pair[0].elevation_m) / run * 100.0;
+        if grade > 0.0 {
+            steepest_ascent = Some(steepest_ascent.map_or(grade, |best: f64| best.max(grade)));
+        } else if grade < 0.0 {
+            steepest_descent = Some(steepest_descent.map_or(grade, |best: f64| best.min(grade)));
+        }
+    }
+    Some(ElevationProfile {
+        current_m: samples[samples.len() - 1].elevation_m,
+        points_with_elevation: samples.len(),
+        points_total: points.len(),
+        samples,
+        min_m,
+        max_m,
+        gain_m,
+        loss_m,
+        steepest_ascent_percent: steepest_ascent,
+        steepest_descent_percent: steepest_descent,
+    })
+}
+
 /// Which crossing an arrival alert watches for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GeofenceTrigger {
@@ -1701,6 +1866,7 @@ mod tests {
             lon,
             accuracy_meters: accuracy,
             source: LocationSource::Gps,
+            elevation_m: None,
             at_millis: at,
         }
     }
@@ -1806,6 +1972,7 @@ mod tests {
             lon: 90.4125,
             accuracy_meters: MAX_LOCATION_ACCURACY_METERS,
             source: LocationSource::Manual,
+            elevation_m: None,
             at_millis: 300_000,
         };
         assert_eq!(w.evaluate(&manual), None);

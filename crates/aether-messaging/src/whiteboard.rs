@@ -145,18 +145,19 @@ impl CanvasStroke {
     /// with round caps in the UI).
     #[must_use]
     pub fn path_commands(&self) -> String {
+        use std::fmt::Write as _;
         let points = self.points();
         let mut out = String::new();
         for (index, [x, y]) in points.iter().enumerate() {
             if index == 0 {
-                out.push_str(&format!("M {x} {y}"));
+                let _ = write!(out, "M {x} {y}");
             } else {
-                out.push_str(&format!(" L {x} {y}"));
+                let _ = write!(out, " L {x} {y}");
             }
         }
         if points.len() == 1 {
             let [x, y] = points[0];
-            out.push_str(&format!(" L {x} {y}"));
+            let _ = write!(out, " L {x} {y}");
         }
         out
     }
@@ -187,6 +188,14 @@ pub struct CanvasText {
     pub pieces: BTreeMap<u32, String>,
     /// Unix millis the text was placed (render order).
     pub started_millis: u64,
+    /// Unix millis of the newest applied move/resize
+    /// (0 = never moved). Last-writer-wins key with a
+    /// deterministic (position, size) tie-break, so
+    /// concurrent transforms converge on every member.
+    /// Defaulted so boards/snapshots from before the
+    /// move tool still load.
+    #[serde(default)]
+    pub transform_millis: u64,
 }
 
 impl CanvasText {
@@ -220,6 +229,32 @@ pub fn canvas_text_piece_ok(piece: &str) -> bool {
     !piece.is_empty()
         && piece.chars().count() <= TEXT_CHARS_PER_PIECE
         && piece.chars().all(canvas_text_char_ok)
+}
+
+/// A move/resize that arrived before its label's pieces.
+/// Held on the board and applied when the label lands
+/// (author must match), so transform-before-text delivery
+/// converges instead of dropping the move.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanvasTextTransform {
+    /// Author peer id (must equal the label author).
+    pub author: String,
+    /// New top-left position, normalised coordinates.
+    pub position: CanvasPoint,
+    /// New font size, normalised units.
+    pub size: u32,
+    /// Unix millis the transform was made (LWW key).
+    pub transform_millis: u64,
+}
+
+impl CanvasTextTransform {
+    /// Deterministic ordering key: newest wins; equal
+    /// millis break by (position, size) so two members
+    /// applying concurrent transforms in opposite orders
+    /// still land on the same label geometry.
+    fn key(&self) -> (u64, CanvasPoint, u32) {
+        (self.transform_millis, self.position, self.size)
+    }
 }
 
 /// One whiteboard operation on the wire.
@@ -269,6 +304,26 @@ pub enum CanvasOp {
         text: String,
         /// Unix millis the text was placed.
         started_millis: u64,
+    },
+    /// Move and/or resize one text label (author only).
+    /// Carries the full new geometry, so one frame is the
+    /// whole transform; last-writer-wins by
+    /// `transform_millis` with a deterministic tie-break.
+    TextTransform {
+        /// Conversation the board belongs to.
+        conversation_id: Uuid,
+        /// Text id.
+        text_id: Uuid,
+        /// Author peer id (must equal the frame sender).
+        author: String,
+        /// Epoch the label lives in.
+        epoch: u64,
+        /// New top-left position, normalised coordinates.
+        position: CanvasPoint,
+        /// New font size, normalised units.
+        size: u32,
+        /// Unix millis the transform was made.
+        transform_millis: u64,
     },
     /// Erase one stroke or text label (author only).
     Erase {
@@ -358,6 +413,9 @@ impl CanvasOp {
             | Self::TextPiece {
                 conversation_id, ..
             }
+            | Self::TextTransform {
+                conversation_id, ..
+            }
             | Self::Erase {
                 conversation_id, ..
             }
@@ -383,6 +441,7 @@ impl CanvasOp {
         match self {
             Self::Segment { author, .. }
             | Self::TextPiece { author, .. }
+            | Self::TextTransform { author, .. }
             | Self::Erase { author, .. }
             | Self::Clear { author, .. }
             | Self::SyncRequest { author, .. }
@@ -429,6 +488,9 @@ pub enum CanvasOutcome {
     SegmentApplied,
     /// A text piece was stored (new label or continuation).
     TextApplied,
+    /// A label move/resize was applied (or held pending
+    /// its label's pieces).
+    TextTransformed,
     /// The stroke was erased (tombstone recorded).
     Erased,
     /// The board cleared to a newer epoch.
@@ -466,6 +528,11 @@ pub struct CanvasBoard {
     /// erased stroke cannot resurrect it. Cleared with
     /// the epoch (old-epoch strokes drop by epoch anyway).
     pub tombstones: BTreeSet<Uuid>,
+    /// Moves/resizes waiting for their label to arrive,
+    /// by text id. Defaulted for pre-move saved boards;
+    /// cleared with the epoch and on erase.
+    #[serde(default)]
+    pub pending_transforms: HashMap<Uuid, CanvasTextTransform>,
 }
 
 impl CanvasBoard {
@@ -704,6 +771,22 @@ impl CanvasBoard {
                 text,
                 *started_millis,
             ),
+            CanvasOp::TextTransform {
+                text_id,
+                author,
+                epoch,
+                position,
+                size,
+                transform_millis,
+                ..
+            } => self.apply_text_transform(
+                *text_id,
+                author,
+                *epoch,
+                *position,
+                *size,
+                *transform_millis,
+            ),
             CanvasOp::Erase {
                 stroke_id, author, ..
             } => {
@@ -712,18 +795,19 @@ impl CanvasBoard {
                 // the tombstone (segments may be in flight),
                 // but a known stroke by someone else is
                 // refused.
-                if let Some(stroke) = self.strokes.get(stroke_id) {
-                    if stroke.author != *author {
-                        return CanvasOutcome::NotAuthor;
-                    }
+                if let Some(stroke) = self.strokes.get(stroke_id)
+                    && stroke.author != *author
+                {
+                    return CanvasOutcome::NotAuthor;
                 }
-                if let Some(text) = self.texts.get(stroke_id) {
-                    if text.author != *author {
-                        return CanvasOutcome::NotAuthor;
-                    }
+                if let Some(text) = self.texts.get(stroke_id)
+                    && text.author != *author
+                {
+                    return CanvasOutcome::NotAuthor;
                 }
                 self.strokes.remove(stroke_id);
                 self.texts.remove(stroke_id);
+                self.pending_transforms.remove(stroke_id);
                 if self.tombstones.insert(*stroke_id) {
                     CanvasOutcome::Erased
                 } else {
@@ -738,6 +822,7 @@ impl CanvasBoard {
                 self.strokes.clear();
                 self.texts.clear();
                 self.tombstones.clear();
+                self.pending_transforms.clear();
                 CanvasOutcome::Cleared
             }
             CanvasOp::SyncRequest { .. } => CanvasOutcome::SyncRequested,
@@ -798,6 +883,7 @@ impl CanvasBoard {
             self.strokes.clear();
             self.texts.clear();
             self.tombstones.clear();
+            self.pending_transforms.clear();
         }
         if self.tombstones.contains(&stroke_id) {
             return CanvasOutcome::Duplicate;
@@ -854,10 +940,12 @@ impl CanvasBoard {
             self.strokes.clear();
             self.texts.clear();
             self.tombstones.clear();
+            self.pending_transforms.clear();
         }
         if self.tombstones.contains(&text_id) {
             return CanvasOutcome::Duplicate;
         }
+        let is_new = !self.texts.contains_key(&text_id);
         let label = self.texts.entry(text_id).or_insert_with(|| CanvasText {
             id: text_id,
             author: author.to_string(),
@@ -867,7 +955,17 @@ impl CanvasBoard {
             position,
             pieces: BTreeMap::new(),
             started_millis,
+            transform_millis: 0,
         });
+        if is_new
+            && label.author == author
+            && let Some(pending) = self.pending_transforms.remove(&text_id)
+            && pending.author == author
+        {
+            label.position = pending.position;
+            label.size = pending.size;
+            label.transform_millis = pending.transform_millis;
+        }
         if label.author != author {
             return CanvasOutcome::NotAuthor;
         }
@@ -876,6 +974,75 @@ impl CanvasBoard {
         }
         label.pieces.insert(piece, text.to_string());
         CanvasOutcome::TextApplied
+    }
+
+    fn apply_text_transform(
+        &mut self,
+        text_id: Uuid,
+        author: &str,
+        epoch: u64,
+        position: CanvasPoint,
+        size: u32,
+        transform_millis: u64,
+    ) -> CanvasOutcome {
+        if !(CANVAS_TEXT_SIZE_MIN..=CANVAS_TEXT_SIZE_MAX).contains(&size)
+            || !(0..=CANVAS_COORD_MAX).contains(&position[0])
+            || !(0..=CANVAS_COORD_MAX).contains(&position[1])
+        {
+            return CanvasOutcome::Invalid;
+        }
+        if epoch < self.epoch {
+            return CanvasOutcome::StaleEpoch;
+        }
+        if epoch > self.epoch {
+            self.epoch = epoch;
+            self.strokes.clear();
+            self.texts.clear();
+            self.tombstones.clear();
+            self.pending_transforms.clear();
+        }
+        if self.tombstones.contains(&text_id) {
+            return CanvasOutcome::Duplicate;
+        }
+        let incoming = CanvasTextTransform {
+            author: author.to_string(),
+            position,
+            size,
+            transform_millis,
+        };
+        match self.texts.get_mut(&text_id) {
+            Some(label) => {
+                if label.author != author {
+                    return CanvasOutcome::NotAuthor;
+                }
+                let current = CanvasTextTransform {
+                    author: label.author.clone(),
+                    position: label.position,
+                    size: label.size,
+                    transform_millis: label.transform_millis,
+                };
+                if incoming.key() <= current.key() {
+                    return CanvasOutcome::Duplicate;
+                }
+                label.position = position;
+                label.size = size;
+                label.transform_millis = transform_millis;
+                CanvasOutcome::TextTransformed
+            }
+            None => {
+                // Label pieces still in flight: hold the
+                // newest transform; author is re-checked
+                // against the label when it lands, so a
+                // foreign pending transform never applies.
+                match self.pending_transforms.get(&text_id) {
+                    Some(existing) if existing.key() >= incoming.key() => CanvasOutcome::Duplicate,
+                    _ => {
+                        self.pending_transforms.insert(text_id, incoming);
+                        CanvasOutcome::TextTransformed
+                    }
+                }
+            }
+        }
     }
 
     fn merge_snapshot(
@@ -893,11 +1060,13 @@ impl CanvasBoard {
             self.strokes.clear();
             self.texts.clear();
             self.tombstones.clear();
+            self.pending_transforms.clear();
         }
         for id in tombstones {
             self.tombstones.insert(*id);
             self.strokes.remove(id);
             self.texts.remove(id);
+            self.pending_transforms.remove(id);
         }
         for incoming in strokes {
             if incoming.epoch != self.epoch || self.tombstones.contains(&incoming.id) {
@@ -958,10 +1127,32 @@ impl CanvasBoard {
                                 .entry(*index)
                                 .or_insert_with(|| piece.clone());
                         }
+                        // Geometry is last-writer-wins: a
+                        // snapshot must not rewind a newer
+                        // move/resize, and must carry one
+                        // the requester missed.
+                        let incoming_key =
+                            (incoming.transform_millis, incoming.position, incoming.size);
+                        let existing_key =
+                            (existing.transform_millis, existing.position, existing.size);
+                        if incoming_key > existing_key {
+                            existing.position = incoming.position;
+                            existing.size = incoming.size;
+                            existing.transform_millis = incoming.transform_millis;
+                        }
                     }
                 }
                 None => {
-                    self.texts.insert(incoming.id, incoming.clone());
+                    let mut label = incoming.clone();
+                    if let Some(pending) = self.pending_transforms.remove(&incoming.id)
+                        && pending.author == label.author
+                        && pending.key() > (label.transform_millis, label.position, label.size)
+                    {
+                        label.position = pending.position;
+                        label.size = pending.size;
+                        label.transform_millis = pending.transform_millis;
+                    }
+                    self.texts.insert(incoming.id, label);
                 }
             }
         }
@@ -1069,6 +1260,29 @@ pub fn text_ops(
         .collect()
 }
 
+/// Build one move/resize op for a label (full new
+/// geometry; author-only, last-writer-wins).
+#[must_use]
+pub fn text_transform_op(
+    conversation_id: Uuid,
+    text_id: Uuid,
+    author: &str,
+    epoch: u64,
+    position: CanvasPoint,
+    size: u32,
+    transform_millis: u64,
+) -> CanvasOp {
+    CanvasOp::TextTransform {
+        conversation_id,
+        text_id,
+        author: author.to_string(),
+        epoch,
+        position,
+        size,
+        transform_millis,
+    }
+}
+
 /// Simplify raw pointer points: drop points closer than
 /// `min_distance` (normalised units) to the last kept
 /// point, always keeping the final point. Keeps frames
@@ -1089,10 +1303,10 @@ pub fn simplify_points(points: &[CanvasPoint], min_distance: i32) -> Vec<CanvasP
             }
         }
     }
-    if let Some(last) = points.last() {
-        if kept.last() != Some(last) {
-            kept.push(*last);
-        }
+    if let Some(last) = points.last()
+        && kept.last() != Some(last)
+    {
+        kept.push(*last);
     }
     kept
 }
@@ -1470,7 +1684,7 @@ mod tests {
                 epoch: 1,
             },
         );
-        assert!(board.ordered_texts().is_empty());
+        assert_eq!(board.ordered_texts().len(), 0);
         assert_eq!(
             board.apply("alice", &text_op("alice", Uuid::new_v4(), 0, 0, "old")),
             CanvasOutcome::StaleEpoch
@@ -1563,6 +1777,63 @@ mod tests {
                 .expect("old board");
         assert_eq!(board.epoch, 2);
         assert!(board.texts.is_empty());
+    }
+
+    #[test]
+    fn text_move_resize_lww_pending_and_author_only() {
+        let id = Uuid::new_v4();
+        // Transform before pieces: held, then applied.
+        let mut board = CanvasBoard::default();
+        let mv = text_transform_op(Uuid::nil(), id, "alice", 0, [3000, 4000], 700, 5000);
+        assert_eq!(board.apply("alice", &mv), CanvasOutcome::TextTransformed);
+        assert_eq!(board.apply("alice", &mv), CanvasOutcome::Duplicate);
+        board.apply("alice", &text_op("alice", id, 0, 0, "লেবেল"));
+        let label = board.ordered_texts()[0];
+        assert_eq!(label.position, [3000, 4000]);
+        assert_eq!(label.size, 700);
+        // Older transform cannot rewind; newer resize wins.
+        let old = text_transform_op(Uuid::nil(), id, "alice", 0, [0, 0], 260, 4000);
+        assert_eq!(board.apply("alice", &old), CanvasOutcome::Duplicate);
+        let resize = text_transform_op(Uuid::nil(), id, "alice", 0, [3000, 4000], 900, 6000);
+        assert_eq!(
+            board.apply("alice", &resize),
+            CanvasOutcome::TextTransformed
+        );
+        assert_eq!(board.ordered_texts()[0].size, 900);
+        // Foreign move refused; invalid geometry refused.
+        let foreign = text_transform_op(Uuid::nil(), id, "bob", 0, [0, 0], 260, 7000);
+        assert_eq!(board.apply("bob", &foreign), CanvasOutcome::NotAuthor);
+        let bad = text_transform_op(Uuid::nil(), id, "alice", 0, [10_001, 0], 260, 7000);
+        assert_eq!(board.apply("alice", &bad), CanvasOutcome::Invalid);
+        // Concurrent same-millis transforms converge either order.
+        let a = text_transform_op(Uuid::nil(), id, "alice", 0, [1000, 1000], 420, 8000);
+        let b = text_transform_op(Uuid::nil(), id, "alice", 0, [2000, 1000], 420, 8000);
+        let mut one = board.clone();
+        let mut two = board.clone();
+        one.apply("alice", &a);
+        one.apply("alice", &b);
+        two.apply("alice", &b);
+        two.apply("alice", &a);
+        assert_eq!(
+            one.ordered_texts()[0].position,
+            two.ordered_texts()[0].position
+        );
+        // Snapshot carries geometry and never rewinds newer.
+        let mut fresh = CanvasBoard::default();
+        for op in one.snapshot_ops(Uuid::nil(), "alice") {
+            fresh.apply("alice", &op);
+        }
+        assert_eq!(fresh.ordered_texts()[0].position, [2000, 1000]);
+        // Erased label: late transform is a duplicate.
+        board.apply(
+            "alice",
+            &CanvasOp::Erase {
+                conversation_id: Uuid::nil(),
+                stroke_id: id,
+                author: "alice".to_string(),
+            },
+        );
+        assert_eq!(board.apply("alice", &resize), CanvasOutcome::Duplicate);
     }
 
     #[test]
