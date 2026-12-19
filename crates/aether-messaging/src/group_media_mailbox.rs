@@ -36,8 +36,23 @@
 //!   sender never re-seeds, the deposit is gone and the sender
 //!   marks it expired honestly.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use zeroize::Zeroize;
+
+use crate::media_mailbox::{
+    MEDIA_MAILBOX_KINDS, valid_blake3_hex, valid_media_file_name, valid_uuid_id,
+};
+
+/// BEP 44 mutable-item value limit, bytes.
+const MAX_RECORD_VALUE_BYTES: usize = 1000;
+/// AEAD overhead per sealed record (12 nonce + 16 tag).
+const AEAD_OVERHEAD_BYTES: usize = 28;
+/// Clock-skew allowance for a manifest's sent time and
+/// deposit lifetime (same bound as the generic mailbox).
+const MAX_SKEW_MILLIS: u64 = 5 * 60 * 1000;
 
 /// Plaintext bytes per DHT chunk record. AEAD overhead is
 /// 28 bytes (12 nonce + 16 tag), so the sealed value stays
@@ -49,6 +64,9 @@ pub const CHUNK_PLAIN_BYTES: usize = 900;
 /// size: further deposits queue locally until a slot frees
 /// (ack/expiry), exactly like a mailbox with finite slots.
 pub const SLOT_COUNT: u32 = 16;
+
+// `free_slot` tracks used slots in a `u64` bitmask.
+const _: () = assert!(SLOT_COUNT <= 64);
 
 /// Default deposit lifetime: 7 days of keeper re-seeding.
 /// After this the sender stops and marks the copy expired.
@@ -63,7 +81,7 @@ pub const RESEED_AFTER_MILLIS: u64 = 60 * 60 * 1000;
 /// receiver rebuilds the exact live-transfer header from this,
 /// so a DHT-fetched file finalizes through the same
 /// hash-verify/download path as a live one.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GroupMediaManifest {
     /// Always `"aether-group-media-manifest-v1"`.
     pub kind: String,
@@ -109,6 +127,43 @@ pub struct GroupMediaManifest {
     pub album: Option<crate::media_album::AlbumRef>,
 }
 
+impl fmt::Debug for GroupMediaManifest {
+    /// Redacted: file name and caption are user content
+    /// and must never reach a log line.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GroupMediaManifest")
+            .field("kind", &self.kind)
+            .field("transfer_id", &self.transfer_id)
+            .field("group_id", &self.group_id)
+            .field("sender_id", &self.sender_id)
+            .field(
+                "file_name",
+                &format_args!("[{} bytes redacted]", self.file_name.len()),
+            )
+            .field("media_kind", &self.media_kind)
+            .field("size_bytes", &self.size_bytes)
+            .field(
+                "blake3_hex",
+                &format_args!("[{} bytes redacted]", self.blake3_hex.len()),
+            )
+            .field("chunk_count", &self.chunk_count)
+            .field("view_once", &self.view_once)
+            .field("expires_at_millis", &self.expires_at_millis)
+            .field(
+                "caption",
+                &self
+                    .caption
+                    .as_ref()
+                    .map(|caption| format!("[{} bytes redacted]", caption.len())),
+            )
+            .field("reply_to", &self.reply_to)
+            .field("sent_millis", &self.sent_millis)
+            .field("deposit_expires_millis", &self.deposit_expires_millis)
+            .field("album", &self.album)
+            .finish()
+    }
+}
+
 impl GroupMediaManifest {
     /// Chunk count for `size_bytes` (empty file = one chunk,
     /// matching the live transfer shape).
@@ -117,21 +172,60 @@ impl GroupMediaManifest {
         size_bytes.div_ceil(CHUNK_PLAIN_BYTES as u64).max(1)
     }
 
-    /// Validate shape before fetching anything: kind tag,
-    /// chunk-count/size agreement, hash shape, sane expiry.
-    /// A forged/corrupt manifest must not make the receiver
-    /// fetch unbounded records.
+    /// Time-independent shape: kind tag, non-nil ids,
+    /// media-kind allowlist, safe single-component file
+    /// name, canonical hash, chunk-count/size agreement,
+    /// parseable reply target, caption that can fit one
+    /// record, sane expiry ordering. Enforced on seal and
+    /// on open, so neither side can publish or accept a
+    /// manifest the other must refuse. File size itself
+    /// is uncapped.
+    #[must_use]
+    pub fn is_structurally_valid(&self) -> bool {
+        self.kind == "aether-group-media-manifest-v1"
+            && !self.transfer_id.is_nil()
+            && valid_uuid_id(&self.group_id)
+            && !self.sender_id.is_empty()
+            && self.sender_id.len() <= 256
+            && !self.sender_id.chars().any(char::is_control)
+            && valid_media_file_name(&self.file_name)
+            && MEDIA_MAILBOX_KINDS.contains(&self.media_kind.as_str())
+            && self.chunk_count == Self::chunk_count_for(self.size_bytes)
+            && valid_blake3_hex(&self.blake3_hex)
+            && self
+                .caption
+                .as_ref()
+                .is_none_or(|caption| caption.len() <= MAX_RECORD_VALUE_BYTES)
+            && self.reply_to.as_deref().is_none_or(valid_uuid_id)
+            && self.expires_at_millis.is_none_or(|expiry| expiry > 0)
+            && self.deposit_expires_millis > self.sent_millis
+            && self.album.as_ref().is_none_or(|album| album.is_valid())
+    }
+
+    /// Validate before fetching anything: structural shape
+    /// plus liveness at `now_millis`. A deposit whose
+    /// disappearing expiry has passed is dead even while
+    /// its DHT lifetime remains (a stale manifest must
+    /// never resurrect expired media), a future-dated
+    /// manifest beyond clock skew is refused, and the
+    /// deposit lifetime is bounded by
+    /// [`DEFAULT_TTL_MILLIS`] plus skew so a pair member
+    /// cannot pin a slot (and the receiver's polling) to
+    /// a manifest expiring years out. Chunk fetching is
+    /// bounded by records actually present, and the final
+    /// BLAKE3 check binds the bytes.
     #[must_use]
     pub fn is_well_formed(&self, now_millis: u64) -> bool {
-        self.kind == "aether-group-media-manifest-v1"
-            && self.chunk_count == Self::chunk_count_for(self.size_bytes)
-            && self.blake3_hex.len() == 64
-            && self.blake3_hex.bytes().all(|b| b.is_ascii_hexdigit())
-            && Uuid::parse_str(&self.group_id).is_ok()
-            && !self.sender_id.is_empty()
-            && !self.file_name.is_empty()
+        self.is_structurally_valid()
             && self.deposit_expires_millis > now_millis
-            && self.album.as_ref().is_none_or(|album| album.is_valid())
+            && self.deposit_expires_millis
+                <= now_millis
+                    .saturating_add(DEFAULT_TTL_MILLIS)
+                    .saturating_add(MAX_SKEW_MILLIS)
+            && self.sent_millis <= now_millis.saturating_add(MAX_SKEW_MILLIS)
+            && self
+                .expires_at_millis
+                .is_none_or(|expiry| expiry > now_millis)
     }
 }
 
@@ -143,6 +237,26 @@ pub struct PairKeys {
     aead_key: [u8; 32],
     signing_seed: [u8; 32],
     public_key: [u8; 32],
+}
+
+impl Drop for PairKeys {
+    /// Pair keys are bearer secrets for the mailbox (read,
+    /// publish, ack): wipe them instead of leaving copies
+    /// in freed heap for the process lifetime.
+    fn drop(&mut self) {
+        self.aead_key.zeroize();
+        self.signing_seed.zeroize();
+        self.public_key.zeroize();
+    }
+}
+
+/// Whether `slot` names a manifest slot receivers probe.
+/// Sealing/opening outside `0..SLOT_COUNT` would publish
+/// records nobody ever fetches or acks (a corrupt or
+/// legacy persisted slot), so every seal/open refuses it
+/// and the deposit fails honestly instead.
+fn valid_slot(slot: u32) -> bool {
+    slot < SLOT_COUNT
 }
 
 impl PairKeys {
@@ -218,32 +332,48 @@ impl PairKeys {
         format!("aether group media mailbox {what} v1\0{slot}\0{index}").into_bytes()
     }
 
-    /// Seal a manifest for publication. `None` when the sealed
-    /// JSON would exceed the BEP 44 value limit (pathological
-    /// file name) — the caller must not publish a truncated
-    /// manifest.
+    /// Seal a manifest for publication. `None` when the
+    /// slot is out of range, the manifest is structurally
+    /// invalid, or the sealed JSON would exceed the BEP 44
+    /// value limit (long caption) — the caller must not
+    /// publish a truncated or unfetchable manifest.
     #[must_use]
     pub fn seal_manifest(&self, slot: u32, manifest: &GroupMediaManifest) -> Option<Vec<u8>> {
+        if !valid_slot(slot) || !manifest.is_structurally_valid() {
+            return None;
+        }
         let plain = serde_json::to_vec(manifest).ok()?;
         let sealed =
             aether_crypto::aead::encrypt(&self.aead_key, &plain, &self.aad("manifest", slot, 0))
                 .ok()?;
-        (sealed.len() <= 1000).then_some(sealed)
+        (sealed.len() <= MAX_RECORD_VALUE_BYTES).then_some(sealed)
     }
 
-    /// Open a fetched manifest record.
+    /// Open a fetched manifest record. The sealed length
+    /// is bounded by the BEP 44 value limit before any
+    /// decrypt/parse allocation, and the parsed manifest
+    /// must be structurally valid (liveness is
+    /// [`GroupMediaManifest::is_well_formed`], which needs
+    /// the receiver's clock).
     #[must_use]
     pub fn open_manifest(&self, slot: u32, sealed: &[u8]) -> Option<GroupMediaManifest> {
+        if !valid_slot(slot)
+            || sealed.len() < AEAD_OVERHEAD_BYTES
+            || sealed.len() > MAX_RECORD_VALUE_BYTES
+        {
+            return None;
+        }
         let plain =
             aether_crypto::aead::decrypt(&self.aead_key, sealed, &self.aad("manifest", slot, 0))
                 .ok()?;
-        serde_json::from_slice(&plain).ok()
+        let manifest: GroupMediaManifest = serde_json::from_slice(&plain).ok()?;
+        manifest.is_structurally_valid().then_some(manifest)
     }
 
     /// Seal one media chunk (≤ [`CHUNK_PLAIN_BYTES`]).
     #[must_use]
     pub fn seal_chunk(&self, slot: u32, index: u64, plain: &[u8]) -> Option<Vec<u8>> {
-        if plain.len() > CHUNK_PLAIN_BYTES {
+        if !valid_slot(slot) || plain.len() > CHUNK_PLAIN_BYTES {
             return None;
         }
         aether_crypto::aead::encrypt(&self.aead_key, plain, &self.aad("chunk", slot, index)).ok()
@@ -251,14 +381,30 @@ impl PairKeys {
 
     /// Open one fetched chunk record. AAD binds slot+index, so
     /// a chunk replayed at another position never decrypts.
+    /// The sealed length is bounded before decrypting.
     #[must_use]
     pub fn open_chunk(&self, slot: u32, index: u64, sealed: &[u8]) -> Option<Vec<u8>> {
+        if !valid_slot(slot)
+            || sealed.len() < AEAD_OVERHEAD_BYTES
+            || sealed.len() > CHUNK_PLAIN_BYTES + AEAD_OVERHEAD_BYTES
+        {
+            return None;
+        }
         aether_crypto::aead::decrypt(&self.aead_key, sealed, &self.aad("chunk", slot, index)).ok()
     }
 
     /// Seal the receiver ack for `transfer_id` in `slot`.
+    /// The ack is authenticated to the pair: a DHT outsider
+    /// can neither forge nor alter one (AEAD + BEP 44
+    /// signature under pair-derived keys), and the sender
+    /// only retires a deposit when the acked id matches
+    /// that deposit, so a replayed ack for an earlier
+    /// transfer in the same slot retires nothing.
     #[must_use]
     pub fn seal_ack(&self, slot: u32, transfer_id: Uuid) -> Option<Vec<u8>> {
+        if !valid_slot(slot) || transfer_id.is_nil() {
+            return None;
+        }
         aether_crypto::aead::encrypt(
             &self.aead_key,
             transfer_id.as_bytes(),
@@ -268,17 +414,26 @@ impl PairKeys {
     }
 
     /// Open an ack record; returns the acked transfer id.
+    /// Exact sealed length only (16-byte id + AEAD
+    /// overhead); anything else is not an ack.
     #[must_use]
     pub fn open_ack(&self, slot: u32, sealed: &[u8]) -> Option<Uuid> {
+        if !valid_slot(slot) || sealed.len() != 16 + AEAD_OVERHEAD_BYTES {
+            return None;
+        }
         let plain =
             aether_crypto::aead::decrypt(&self.aead_key, sealed, &self.aad("ack", slot, 0)).ok()?;
-        Uuid::from_slice(&plain).ok()
+        let transfer_id = Uuid::from_slice(&plain).ok()?;
+        (!transfer_id.is_nil()).then_some(transfer_id)
     }
 
     /// Tombstone value that replaces a manifest after ack or
     /// expiry (sealed empty marker; receivers ignore it).
     #[must_use]
     pub fn seal_tombstone(&self, slot: u32) -> Option<Vec<u8>> {
+        if !valid_slot(slot) {
+            return None;
+        }
         aether_crypto::aead::encrypt(&self.aead_key, b"tombstone", &self.aad("manifest", slot, 0))
             .ok()
     }
@@ -313,8 +468,12 @@ pub struct GroupMediaDeposit {
 
 impl GroupMediaDeposit {
     /// Whether the keeper should (re)publish now: never
-    /// published, ageing past the re-seed horizon, or expiry
-    /// approaching — and not inside a failure backoff.
+    /// published or ageing past the re-seed horizon, and
+    /// not inside a failure backoff. Expiry approaching
+    /// alone is *not* due: a deposit published minutes ago
+    /// is as seeded as it gets, and treating its last
+    /// hour as perpetually due would re-publish every
+    /// chunk on every keeper tick until expiry.
     #[must_use]
     pub fn publish_due(&self, now_millis: u64) -> bool {
         if now_millis >= self.expires_millis || now_millis < self.next_retry_millis {
@@ -322,7 +481,6 @@ impl GroupMediaDeposit {
         }
         self.last_published_millis == 0
             || now_millis.saturating_sub(self.last_published_millis) >= RESEED_AFTER_MILLIS
-            || self.expires_millis.saturating_sub(now_millis) <= RESEED_AFTER_MILLIS
     }
 
     /// Next BEP 44 seq: strictly greater than the last, seeded
@@ -340,11 +498,19 @@ impl GroupMediaDeposit {
 /// stays queued, never dropped.
 #[must_use]
 pub fn free_slot(deposits: &[GroupMediaDeposit], member_id: &str) -> Option<u32> {
-    (0..SLOT_COUNT).find(|slot| {
-        !deposits
-            .iter()
-            .any(|d| d.member_id == member_id && d.slot == Some(*slot))
-    })
+    // Single pass into a slot bitmask: the deposit list is
+    // uncapped (every member × queued media), so this must
+    // not rescan it once per slot on every publish.
+    let mut used: u64 = 0;
+    for deposit in deposits {
+        if deposit.member_id == member_id
+            && let Some(slot) = deposit.slot
+            && slot < SLOT_COUNT
+        {
+            used |= 1_u64 << slot;
+        }
+    }
+    (0..SLOT_COUNT).find(|slot| used & (1_u64 << slot) == 0)
 }
 
 #[cfg(test)]
@@ -460,5 +626,103 @@ mod tests {
         d.slot = Some(0);
         assert_eq!(free_slot(&[d.clone()], "bob"), Some(1));
         assert_eq!(free_slot(&[d], "carol"), Some(0));
+    }
+
+    #[test]
+    fn manifest_liveness_and_shape_blockers() {
+        let now = 2_000;
+        // Disappearing expiry passed: dead even though the
+        // DHT deposit lifetime remains.
+        let mut disappearing = manifest(10);
+        disappearing.expires_at_millis = Some(now);
+        assert!(!disappearing.is_well_formed(now));
+        disappearing.expires_at_millis = Some(now + 1);
+        assert!(disappearing.is_well_formed(now));
+        // Deposit lifetime pinned years out is refused.
+        let mut pinned = manifest(10);
+        pinned.deposit_expires_millis = now + DEFAULT_TTL_MILLIS + MAX_SKEW_MILLIS + 1;
+        assert!(!pinned.is_well_formed(now));
+        // Future-dated beyond skew is refused.
+        let mut future = manifest(10);
+        future.sent_millis = now + MAX_SKEW_MILLIS + 1;
+        future.deposit_expires_millis = future.sent_millis + DEFAULT_TTL_MILLIS;
+        assert!(!future.is_well_formed(now));
+        // Hostile shapes never seal or open.
+        let keys = PairKeys::derive(&[3u8; 32], "alice", "bob");
+        let mutators: [fn(&mut GroupMediaManifest); 5] = [
+            |m: &mut GroupMediaManifest| m.media_kind = "executable".into(),
+            |m: &mut GroupMediaManifest| m.file_name = "../store-key.bin".into(),
+            |m: &mut GroupMediaManifest| m.blake3_hex = "A".repeat(64),
+            |m: &mut GroupMediaManifest| m.transfer_id = Uuid::nil(),
+            |m: &mut GroupMediaManifest| m.reply_to = Some("not-a-uuid".into()),
+        ];
+        for mutate in mutators {
+            let mut bad = manifest(10);
+            mutate(&mut bad);
+            assert!(!bad.is_structurally_valid(), "{bad:?}");
+            assert!(keys.seal_manifest(0, &bad).is_none(), "{bad:?}");
+        }
+        let shown = format!("{:?}", manifest(10));
+        assert!(
+            shown.contains("redacted") && !shown.contains("photo.jpg"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn out_of_range_slots_and_oversized_records_refused() {
+        let keys = PairKeys::derive(&[3u8; 32], "alice", "bob");
+        let m = manifest(10);
+        assert!(keys.seal_manifest(SLOT_COUNT, &m).is_none());
+        assert!(keys.seal_chunk(SLOT_COUNT, 0, b"x").is_none());
+        assert!(keys.seal_ack(SLOT_COUNT, m.transfer_id).is_none());
+        assert!(keys.seal_tombstone(SLOT_COUNT).is_none());
+        assert!(keys.seal_ack(0, Uuid::nil()).is_none());
+        let sealed = keys.seal_manifest(0, &m).unwrap();
+        assert!(keys.open_manifest(SLOT_COUNT, &sealed).is_none());
+        assert!(
+            keys.open_manifest(0, &vec![0u8; MAX_RECORD_VALUE_BYTES + 1])
+                .is_none()
+        );
+        assert!(
+            keys.open_chunk(
+                0,
+                0,
+                &vec![0u8; CHUNK_PLAIN_BYTES + AEAD_OVERHEAD_BYTES + 1]
+            )
+            .is_none()
+        );
+        let ack = keys.seal_ack(0, m.transfer_id).unwrap();
+        assert_eq!(ack.len(), 16 + AEAD_OVERHEAD_BYTES);
+        assert!(keys.open_ack(0, &ack[..ack.len() - 1]).is_none());
+        let mut long_ack = ack.clone();
+        long_ack.push(0);
+        assert!(keys.open_ack(0, &long_ack).is_none());
+    }
+
+    #[test]
+    fn expiry_approaching_alone_never_reseeds() {
+        // Published a minute ago, expiring in a minute:
+        // already seeded; re-publishing every chunk on
+        // every tick until expiry is a self-DoS.
+        let deposit = GroupMediaDeposit {
+            group_id: Uuid::now_v7().to_string(),
+            transfer_id: Uuid::now_v7(),
+            member_id: "bob".to_string(),
+            slot: Some(0),
+            last_seq: 10,
+            last_published_millis: 9_940_000,
+            expires_millis: 10_000_000,
+            attempts: 0,
+            next_retry_millis: 0,
+            created_millis: 0,
+        };
+        assert!(!deposit.publish_due(9_999_000));
+        // Ageing past the horizon still re-seeds.
+        let ageing = GroupMediaDeposit {
+            last_published_millis: 10_000_000 - RESEED_AFTER_MILLIS - 60_000,
+            ..deposit
+        };
+        assert!(ageing.publish_due(10_000_000 - 60_000));
     }
 }

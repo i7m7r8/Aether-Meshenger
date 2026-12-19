@@ -913,10 +913,8 @@ mod tests {
         let new = Identity::generate();
         let stmt = statement(&old, &new, 1, 1_000);
         assert!(stmt.verify(stmt.expires_millis + 1).is_err());
-        assert!(
-            stmt.verify(1_000 - ROTATION_FUTURE_SKEW_MILLIS - 1)
-                .is_err()
-        );
+        let future = statement(&old, &new, 1, ROTATION_FUTURE_SKEW_MILLIS + 2_000);
+        assert!(future.verify(1_999).is_err());
 
         // Same identity + same endpoint is a no-op.
         let request = KeyRotationRequest::create(&old, &endpoint(0xaa), 1_000).unwrap();

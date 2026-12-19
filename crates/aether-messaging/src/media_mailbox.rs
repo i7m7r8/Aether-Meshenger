@@ -17,6 +17,7 @@
 //! per BEP 44 record (100 MiB ≈ 105k records), sender must
 //! keep the local file until ack/expiry for re-seeds.
 
+use std::fmt;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 
 use serde::{Deserialize, Serialize};
@@ -39,8 +40,46 @@ pub const MEDIA_MAILBOX_KINDS: &[&str] = &[
     "video-note",
 ];
 
+/// Whether `name` is a single safe file-name component:
+/// non-empty, at most 255 bytes (the filesystem component
+/// limit — a longer name can never finalize, so depositing
+/// it would retry forever), no path separators, no leading
+/// dot (dotfiles are refused at finalize), no control
+/// characters (NUL/newline break paths and logs). The name
+/// is peer-controlled text; finalize also basenames it, but
+/// a mailbox header must not carry a path at all (privacy:
+/// a sender-side path must never travel).
+#[must_use]
+pub(crate) fn valid_media_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && !name.starts_with('.')
+        && !name.contains(['/', '\\'])
+        && !name.chars().any(char::is_control)
+}
+
+/// Whether `hash` is canonical BLAKE3 hex: 64 lowercase
+/// hex digits. Uppercase is refused because every
+/// downstream comparison (keeper verify, finalize) is an
+/// exact match against the lowercase `to_hex` form — an
+/// uppercase header would deposit bytes that can never
+/// verify.
+#[must_use]
+pub(crate) fn valid_blake3_hex(hash: &str) -> bool {
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Whether `id` parses as a non-nil UUID.
+#[must_use]
+pub(crate) fn valid_uuid_id(id: &str) -> bool {
+    Uuid::parse_str(id).is_ok_and(|uuid| !uuid.is_nil())
+}
+
 /// Header length-prefixed before the raw media bytes.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MediaMailboxHeader {
     /// Transfer id == message id on both sides.
     pub transfer_id: Uuid,
@@ -81,24 +120,102 @@ pub struct MediaMailboxHeader {
     pub album: Option<crate::media_album::AlbumRef>,
 }
 
+impl fmt::Debug for MediaMailboxHeader {
+    /// Redacted: file name, caption and forward source are
+    /// user content and must never reach a log line.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MediaMailboxHeader")
+            .field("transfer_id", &self.transfer_id)
+            .field(
+                "file_name",
+                &format_args!("[{} bytes redacted]", self.file_name.len()),
+            )
+            .field("media_kind", &self.media_kind)
+            .field("conversation_id", &self.conversation_id)
+            .field("size_bytes", &self.size_bytes)
+            .field(
+                "blake3_hex",
+                &format_args!("[{} bytes redacted]", self.blake3_hex.len()),
+            )
+            .field("view_once", &self.view_once)
+            .field("expires_at_millis", &self.expires_at_millis)
+            .field(
+                "caption",
+                &self
+                    .caption
+                    .as_ref()
+                    .map(|caption| format!("[{} bytes redacted]", caption.len())),
+            )
+            .field("reply_to", &self.reply_to)
+            .field(
+                "forwarded_from",
+                &self
+                    .forwarded_from
+                    .as_ref()
+                    .map(|forwarded| format!("[{} bytes redacted]", forwarded.len())),
+            )
+            .field("sent_millis", &self.sent_millis)
+            .field("album", &self.album)
+            .finish()
+    }
+}
+
 impl MediaMailboxHeader {
     /// Shape validation: kind allowlist, parseable
-    /// conversation id, sane name/hash. Size unbounded.
+    /// conversation/reply ids, safe single-component file
+    /// name, canonical hash, bounded text fields (each at
+    /// most the header bound, so serialising a hostile or
+    /// buggy header cannot allocate without limit before
+    /// the prefix check runs), parseable forward source,
+    /// sane expiry. Media size itself is unbounded.
     ///
     /// # Errors
     /// Human-readable refusal reason.
     pub fn validate(&self) -> Result<(), String> {
-        if !MEDIA_MAILBOX_KINDS.contains(&self.media_kind.as_str()) {
-            return Err(format!("unknown media kind {:?}", self.media_kind));
+        if self.transfer_id.is_nil() {
+            return Err("transfer id is nil".into());
         }
-        if Uuid::parse_str(&self.conversation_id).is_err() {
+        if !MEDIA_MAILBOX_KINDS.contains(&self.media_kind.as_str()) {
+            return Err("unknown media kind".into());
+        }
+        if !valid_uuid_id(&self.conversation_id) {
             return Err("conversation id is not a uuid".into());
         }
-        if self.file_name.is_empty() || self.file_name.len() > 1024 {
+        if !valid_media_file_name(&self.file_name) {
             return Err("file name out of shape".into());
         }
-        if self.blake3_hex.len() != 64 || !self.blake3_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !valid_blake3_hex(&self.blake3_hex) {
             return Err("blake3 hash out of shape".into());
+        }
+        if let Some(caption) = &self.caption
+            && caption.len() > MAX_MEDIA_MAILBOX_HEADER_BYTES as usize
+        {
+            return Err("caption too large for mailbox header".into());
+        }
+        if let Some(reply_to) = &self.reply_to
+            && !valid_uuid_id(reply_to)
+        {
+            return Err("reply target is not a uuid".into());
+        }
+        if let Some(forwarded_from) = &self.forwarded_from {
+            if forwarded_from.len() > MAX_MEDIA_MAILBOX_HEADER_BYTES as usize {
+                return Err("forward source too large for mailbox header".into());
+            }
+            let forward: crate::types::ForwardInfo = serde_json::from_str(forwarded_from)
+                .map_err(|_| "forward source is not a forward record".to_string())?;
+            if forward.from_peer_id.is_empty()
+                || forward.from_peer_id.len() > 256
+                || forward.from_peer_id.chars().any(char::is_control)
+                || forward.from_name.len() > 4096
+                || forward.from_name.chars().any(char::is_control)
+            {
+                return Err("forward source out of shape".into());
+            }
+        }
+        if let Some(expires_at) = self.expires_at_millis
+            && (expires_at == 0 || (self.sent_millis > 0 && expires_at <= self.sent_millis))
+        {
+            return Err("media expiry out of shape".into());
         }
         if let Some(album) = &self.album {
             album.validate()?;
@@ -111,6 +228,8 @@ impl MediaMailboxHeader {
     /// # Errors
     /// Serialisation failure or over-bound header.
     pub fn prefix_bytes(&self) -> io::Result<Vec<u8>> {
+        self.validate()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let json =
             serde_json::to_vec(self).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let len = u32::try_from(json.len())
@@ -125,12 +244,54 @@ impl MediaMailboxHeader {
 
 /// Sender outbox source: local path + header only, never
 /// bytes. Keeper re-opens/re-verifies this file to re-seed.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MailboxMediaSource {
     /// Local file the bytes stream from.
     pub local_path: String,
     /// Header deposited ahead of the bytes.
     pub header: MediaMailboxHeader,
+}
+
+impl fmt::Debug for MailboxMediaSource {
+    /// Redacted: the local path is sender-device layout
+    /// (user name, app dirs) and must never reach a log.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MailboxMediaSource")
+            .field(
+                "local_path",
+                &format_args!("[{} bytes redacted]", self.local_path.len()),
+            )
+            .field("header", &self.header)
+            .finish()
+    }
+}
+
+/// Open `path` only when it is a regular file of exactly
+/// `size_bytes`. The metadata check runs *before* the
+/// open: opening a FIFO blocks until a writer appears and
+/// opening a device such as `/dev/zero` never ends, so a
+/// persisted source pointing at either (corrupt store,
+/// restored backup) must fail fast instead of hanging the
+/// keeper or hashing forever. The opened file is
+/// re-checked so a swap between the two calls is caught
+/// by size/type; content is the caller's hash check.
+fn open_exact_regular_file(path: &str, size_bytes: u64) -> io::Result<std::fs::File> {
+    let metadata = std::fs::metadata(path)?;
+    if !metadata.is_file() || metadata.len() != size_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "media source is not a regular file of the promised size",
+        ));
+    }
+    let file = std::fs::File::open(path)?;
+    let opened = file.metadata()?;
+    if !opened.is_file() || opened.len() != size_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "media source changed while opening",
+        ));
+    }
+    Ok(file)
 }
 
 /// Streaming reader: prefix, then exactly `size_bytes`.
@@ -149,7 +310,7 @@ impl MediaMailboxReader {
             .header
             .validate()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let file = std::fs::File::open(&source.local_path)?;
+        let file = open_exact_regular_file(&source.local_path, source.header.size_bytes)?;
         Ok(Self {
             prefix: Cursor::new(source.header.prefix_bytes()?),
             file: file.take(source.header.size_bytes),
@@ -168,11 +329,15 @@ impl Read for MediaMailboxReader {
 }
 
 /// Parse header prefix from a fetched spool; returns
-/// header + offset where media bytes begin. Caller checks
-/// `offset + size_bytes == manifest.payload_len` exactly.
+/// header + offset where media bytes begin. The spool
+/// must hold exactly `offset + size_bytes` bytes — no
+/// truncated media, no trailing smuggled bytes — checked
+/// here so no caller can forget it (callers still check
+/// against the manifest payload length).
 ///
 /// # Errors
-/// Truncated/over-bound prefix, malformed JSON, invalid header.
+/// Truncated/over-bound prefix, malformed JSON, invalid
+/// header, or spool length disagreeing with the header.
 pub fn read_media_mailbox_header(
     spool: &mut std::fs::File,
 ) -> io::Result<(MediaMailboxHeader, u64)> {
@@ -193,7 +358,15 @@ pub fn read_media_mailbox_header(
     header
         .validate()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    Ok((header, 4 + u64::from(len)))
+    let offset = 4 + u64::from(len);
+    let spool_len = spool.metadata()?.len();
+    if offset.checked_add(header.size_bytes) != Some(spool_len) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "media spool length disagrees with header",
+        ));
+    }
+    Ok((header, offset))
 }
 
 /// Streaming size + BLAKE3 verification of the promised
@@ -201,20 +374,20 @@ pub fn read_media_mailbox_header(
 /// deleted/changed file fails honestly.
 #[must_use]
 pub fn verify_media_source(source: &MailboxMediaSource) -> bool {
-    let Ok(mut file) = std::fs::File::open(&source.local_path) else {
-        return false;
-    };
-    let Ok(metadata) = file.metadata() else {
-        return false;
-    };
-    if metadata.len() != source.header.size_bytes {
+    if source.header.validate().is_err() {
         return false;
     }
+    let Ok(file) = open_exact_regular_file(&source.local_path, source.header.size_bytes) else {
+        return false;
+    };
     let mut hasher = blake3::Hasher::new();
-    if io::copy(&mut file, &mut hasher).is_err() {
+    // Hash at most the promised bytes: a file growing
+    // under the keeper must fail, never hash without end.
+    let Ok(copied) = io::copy(&mut file.take(source.header.size_bytes), &mut hasher) else {
         return false;
-    }
-    hasher.finalize().to_hex().as_str() == source.header.blake3_hex
+    };
+    copied == source.header.size_bytes
+        && hasher.finalize().to_hex().as_str() == source.header.blake3_hex
 }
 
 #[cfg(test)]
@@ -334,5 +507,82 @@ mod tests {
         let bad3 = TempFile::new(&[0, 0, 0, 10, b'{']);
         let mut bad3_file = std::fs::File::open(&bad3.0).unwrap();
         assert!(read_media_mailbox_header(&mut bad3_file).is_err());
+    }
+
+    #[test]
+    fn hostile_header_shapes_are_refused() {
+        let hash = blake3::hash(b"x").to_hex().to_string();
+        let good = header(1, &hash);
+        assert!(good.validate().is_ok());
+        let mutators: [fn(&mut MediaMailboxHeader); 11] = [
+            |h: &mut MediaMailboxHeader| h.transfer_id = Uuid::nil(),
+            |h: &mut MediaMailboxHeader| h.file_name = "../store-key.bin".into(),
+            |h: &mut MediaMailboxHeader| h.file_name = "a/b.jpg".into(),
+            |h: &mut MediaMailboxHeader| h.file_name = ".hidden.jpg".into(),
+            |h: &mut MediaMailboxHeader| h.file_name = "x".repeat(256),
+            |h: &mut MediaMailboxHeader| h.file_name = "a\nb.jpg".into(),
+            |h: &mut MediaMailboxHeader| h.blake3_hex = "A".repeat(64),
+            |h: &mut MediaMailboxHeader| h.reply_to = Some("not-a-uuid".into()),
+            |h: &mut MediaMailboxHeader| h.forwarded_from = Some("{\"x\":1}".into()),
+            |h: &mut MediaMailboxHeader| {
+                h.caption = Some("c".repeat(MAX_MEDIA_MAILBOX_HEADER_BYTES as usize + 1));
+            },
+            |h: &mut MediaMailboxHeader| h.expires_at_millis = Some(h.sent_millis),
+        ];
+        for mutate in mutators {
+            let mut bad = good.clone();
+            mutate(&mut bad);
+            assert!(bad.validate().is_err(), "{bad:?}");
+            assert!(bad.prefix_bytes().is_err(), "{bad:?}");
+        }
+        // Debug never carries user content or local paths.
+        let shown = format!("{good:?}");
+        assert!(
+            !shown.contains("caption\"") && shown.contains("redacted"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn reader_and_verify_refuse_wrong_size_and_non_files() {
+        let bytes = b"hello media";
+        let hash = blake3::hash(bytes).to_hex().to_string();
+        let file = TempFile::new(bytes);
+        // Header promises more than the file holds: the
+        // reader must refuse, not stream a truncated
+        // deposit the receiver can never verify.
+        let mut source = MailboxMediaSource {
+            local_path: file.shown(),
+            header: header(bytes.len() as u64 + 1, &hash),
+        };
+        assert!(MediaMailboxReader::open(&source).is_err());
+        assert!(!verify_media_source(&source));
+        // A directory is not media, even at size 0 with
+        // the empty hash (devices/FIFOs take this path too
+        // and must fail before any blocking open).
+        source.local_path = std::env::temp_dir().to_string_lossy().into_owned();
+        source.header = header(0, &blake3::hash(&[]).to_hex().to_string());
+        assert!(MediaMailboxReader::open(&source).is_err());
+        assert!(!verify_media_source(&source));
+        let shown = format!("{source:?}");
+        assert!(shown.contains("redacted"), "{shown}");
+    }
+
+    #[test]
+    fn spool_with_trailing_bytes_is_refused() {
+        let bytes = b"abc";
+        let hash = blake3::hash(bytes).to_hex().to_string();
+        let file = TempFile::new(bytes);
+        let source = MailboxMediaSource {
+            local_path: file.shown(),
+            header: header(bytes.len() as u64, &hash),
+        };
+        let mut reader = MediaMailboxReader::open(&source).unwrap();
+        let mut spool_bytes = Vec::new();
+        reader.read_to_end(&mut spool_bytes).unwrap();
+        spool_bytes.push(0);
+        let spool_file = TempFile::new(&spool_bytes);
+        let mut spool = std::fs::File::open(&spool_file.0).unwrap();
+        assert!(read_media_mailbox_header(&mut spool).is_err());
     }
 }

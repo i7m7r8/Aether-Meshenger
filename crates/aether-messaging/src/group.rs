@@ -155,6 +155,15 @@ impl GroupSession {
     /// Panics if the OS random source is unavailable.
     #[must_use]
     pub fn new(group_id: Uuid, members: Vec<String>) -> Self {
+        // Dedupe (order-preserving) and drop empty ids: a
+        // duplicated roster entry would fan every message/key
+        // out twice and inflate the member count, and an empty
+        // id is never a reachable peer.
+        let mut seen = std::collections::HashSet::new();
+        let members: Vec<String> = members
+            .into_iter()
+            .filter(|member| !member.is_empty() && seen.insert(member.clone()))
+            .collect();
         let mut group_key = Zeroizing::new([0u8; 32]);
         SysRng
             .try_fill_bytes(&mut *group_key)
@@ -178,7 +187,12 @@ impl GroupSession {
             .expect("OS random source unavailable");
         self.group_key.zeroize();
         self.group_key = key;
-        self.epoch += 1;
+        // Saturate, never wrap/panic: epoch is peer-influenced
+        // state, and wrapping to a previously used epoch would
+        // make receivers accept a replayed old-epoch key frame.
+        // At u32::MAX the key still rotates; only the counter
+        // stops, so the group must be recreated to rekey again.
+        self.epoch = self.epoch.saturating_add(1);
     }
 
     /// Encrypt a group message under the current group key.
@@ -217,6 +231,13 @@ impl GroupSession {
     }
 
     /// Distribute the current group key to every member at once.
+    ///
+    /// On error the messages encrypted before the failure are
+    /// lost to the caller while those ratchets already
+    /// advanced, which desynchronises those receivers; large
+    /// or failure-prone fan-outs must use
+    /// [`Self::distribute_key_in_batches`], which returns the
+    /// partial messages for sending.
     ///
     /// `member_ratchets` holds one 1:1 ratchet per remaining
     /// member, in the same order as the returned messages, so the
@@ -319,14 +340,29 @@ impl GroupSession {
         let key: [u8; 32] = (*key_bytes).clone().try_into().map_err(|_| {
             MessagingError::Invalid("distributed group key must be 32 bytes".into())
         })?;
+        // An all-zero key is known to everyone: accepting one
+        // (buggy or malicious distributor) would make every
+        // later group message readable by any outsider.
+        if key == [0u8; 32] {
+            return Err(MessagingError::Invalid(
+                "distributed group key must not be all zero".into(),
+            ));
+        }
         Ok(Zeroizing::new(key))
     }
 
     /// Remove a member and rotate the key, so the removed member
-    /// cannot read later messages.
-    pub fn remove_member(&mut self, peer_id: &str) {
+    /// cannot read later messages. Returns `false` without
+    /// rotating when the peer is not a member: a replayed or
+    /// stale removal must not fork the epoch/key away from the
+    /// rest of the group.
+    pub fn remove_member(&mut self, peer_id: &str) -> bool {
+        if !self.members.iter().any(|m| m == peer_id) {
+            return false;
+        }
         self.members.retain(|m| m != peer_id);
         self.rotate_key();
+        true
     }
 
     /// Drop a member from the roster WITHOUT rotating: used
@@ -335,17 +371,23 @@ impl GroupSession {
     /// key, and a second local rotation at the same epoch
     /// would fork it. The leaver is excluded from fan-out
     /// immediately either way.
-    pub fn forget_member(&mut self, peer_id: &str) {
+    pub fn forget_member(&mut self, peer_id: &str) -> bool {
+        let before = self.members.len();
         self.members.retain(|m| m != peer_id);
+        self.members.len() != before
     }
 
     /// Add a member and rotate the key, so the new member cannot
-    /// read earlier messages.
-    pub fn add_member(&mut self, peer_id: &str) {
-        if !self.members.iter().any(|m| m == peer_id) {
-            self.members.push(peer_id.to_string());
+    /// read earlier messages. Returns `false` without rotating
+    /// for an empty id or an existing member: a replayed add
+    /// must not fork the epoch/key.
+    pub fn add_member(&mut self, peer_id: &str) -> bool {
+        if peer_id.is_empty() || self.members.iter().any(|m| m == peer_id) {
+            return false;
         }
+        self.members.push(peer_id.to_string());
         self.rotate_key();
+        true
     }
 
     /// Replace a member with their key-rotation successor and
@@ -356,19 +398,26 @@ impl GroupSession {
     /// When both are already members the predecessor is
     /// simply removed, still with one rotation.
     pub fn replace_member(&mut self, old_peer_id: &str, new_peer_id: &str) -> bool {
-        if old_peer_id == new_peer_id || !self.members.iter().any(|m| m == old_peer_id) {
+        if old_peer_id == new_peer_id
+            || new_peer_id.is_empty()
+            || !self.members.iter().any(|m| m == old_peer_id)
+        {
             return false;
         }
         let successor_present = self.members.iter().any(|m| m == new_peer_id);
         let mut replaced = false;
+        // HashSet dedupe: a linear `contains` scan per member
+        // is quadratic on an unlimited-size roster.
+        let mut seen = std::collections::HashSet::new();
         let mut members = Vec::with_capacity(self.members.len());
         for member in std::mem::take(&mut self.members) {
             if member == old_peer_id {
                 if !successor_present && !replaced {
+                    seen.insert(new_peer_id.to_string());
                     members.push(new_peer_id.to_string());
                     replaced = true;
                 }
-            } else if !members.contains(&member) {
+            } else if seen.insert(member.clone()) {
                 members.push(member);
             }
         }
@@ -734,6 +783,35 @@ mod tests {
         assert_eq!(page_of_member(&members, "nobody", MEMBER_PAGE_SIZE), None);
         assert_eq!(page_of_member(&members, "member-00", 0), None);
     }
+    #[test]
+    fn replayed_add_remove_do_not_rotate_and_epoch_saturates() {
+        let mut group = GroupSession::new(
+            Uuid::now_v7(),
+            vec!["alice".into(), "alice".into(), String::new(), "bob".into()],
+        );
+        assert_eq!(group.members, vec!["alice", "bob"]);
+        let key = group.group_key.clone();
+        assert!(!group.add_member("alice"));
+        assert!(!group.add_member(""));
+        assert!(!group.remove_member("mallory"));
+        assert_eq!(group.epoch, 0);
+        assert_eq!(group.group_key, key);
+        assert!(group.remove_member("bob"));
+        assert_eq!(group.epoch, 1);
+        group.epoch = u32::MAX;
+        group.rotate_key();
+        assert_eq!(group.epoch, u32::MAX);
+    }
+
+    #[test]
+    fn zero_distributed_key_is_refused() {
+        let (mut alice_ratchet, mut bob_ratchet) = ratchet_pair();
+        let msg = alice_ratchet.encrypt(&[0u8; 32], b"group key").unwrap();
+        assert!(
+            GroupSession::receive_distributed_key(&msg, &mut bob_ratchet, b"group key").is_err()
+        );
+    }
+
     #[test]
     fn debug_never_prints_group_key() {
         let session = GroupSession::new(Uuid::new_v4(), vec!["a".to_string()]);

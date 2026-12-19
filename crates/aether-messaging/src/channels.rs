@@ -39,9 +39,14 @@ pub fn create_channel(name: &str, creator_id: &str, subscribers: Vec<String>) ->
     if name.is_empty() {
         return Err(MessagingError::Invalid("enter a channel name".into()));
     }
+    if creator_id.is_empty() {
+        return Err(MessagingError::Invalid(
+            "a channel creator peer id must not be empty".into(),
+        ));
+    }
     let mut members: Vec<String> = subscribers
         .into_iter()
-        .filter(|subscriber| subscriber != creator_id)
+        .filter(|subscriber| !subscriber.is_empty() && subscriber != creator_id)
         .collect();
     members.sort();
     members.dedup();
@@ -226,6 +231,13 @@ mod tests {
             ch.members,
             vec!["owner".to_string(), "alice".to_string(), "bob".to_string()]
         );
+    }
+
+    #[test]
+    fn create_channel_rejects_empty_creator_and_drops_empty_subscribers() {
+        assert!(create_channel("news", "", vec![]).is_err());
+        let ch = create_channel("news", "owner", vec![String::new(), "alice".into()]).unwrap();
+        assert_eq!(ch.members, vec!["owner".to_string(), "alice".to_string()]);
     }
 
     #[test]

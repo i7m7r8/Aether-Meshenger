@@ -43,6 +43,20 @@
 //! at [`DEFAULT_MAILBOX_TTL_MILLIS`] expiry is marked failed,
 //! never delivered. Anyone learning the handshake hash can
 //! find/read/overwrite the slots — it is a session secret.
+//! The same holds for the peer: slot keys derive from the
+//! shared secret, so either side can forge the other's
+//! manifest or ack tombstone; only the sealed payload's
+//! inner session envelope authenticates the sender, and an
+//! ack is trusted because forging one only harms the
+//! forger's own delivery bookkeeping. A TTL past roughly
+//! two epochs ([`MAX_MAILBOX_TTL_MILLIS`] is 30 days, an
+//! epoch 7) stays findable only while the sender keeps
+//! republishing into the current epoch; a sender who goes
+//! offline for good leaves a deposit the recipient's
+//! current+previous-epoch poll stops seeing long before a
+//! 30-day expiry. Storing nodes see ciphertext sizes,
+//! publish/lookup timing and IPs, and the BEP 44 seq is a
+//! publish timestamp.
 //! Cost scales linearly (~1000 sealed bytes per BEP 44
 //! record): unlimited means no artificial refusal, not
 //! instant/free at any size, and one missing chunk retries
@@ -67,8 +81,10 @@ pub const DEFAULT_MAILBOX_TTL_MILLIS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// Longest TTL a caller may request.
 pub const MAX_MAILBOX_TTL_MILLIS: u64 = 30 * 24 * 60 * 60 * 1000;
 /// Epoch length (7 days = default TTL; recipient polls
-/// current + previous epoch, so a deposit stays findable
-/// its whole life even if the sender then goes offline).
+/// current + previous epoch, so a default-TTL deposit
+/// stays findable its whole life even if the sender then
+/// goes offline — longer TTLs need sender republication
+/// into each new epoch, see module docs).
 pub const MAILBOX_EPOCH_MILLIS: u64 = 7 * 24 * 60 * 60 * 1000;
 /// Recipient poll cadence while online.
 pub const MAILBOX_POLL_INTERVAL_MILLIS: u64 = 60 * 1000;
@@ -261,16 +277,25 @@ impl MailboxSegmentManifest {
     /// filled by the sealer). `None` out of range / legacy.
     #[must_use]
     pub fn expected(root: &MailboxManifest, segment_index: u32) -> Option<Self> {
-        if root.segment_count == 0 || segment_index >= root.segment_count {
+        // A crafted/deserialized root must never panic here
+        // (chunk-count underflow) or yield a zero-length
+        // link: only a geometrically exact root has links.
+        if root.segment_count == 0
+            || segment_index >= root.segment_count
+            || !root.is_structurally_valid()
+        {
             return None;
         }
         let start_chunk = segment_index.checked_mul(SEGMENT_CHUNKS)?;
-        let chunk_count = SEGMENT_CHUNKS.min(root.chunk_count - start_chunk);
+        let chunk_count = SEGMENT_CHUNKS.min(root.chunk_count.checked_sub(start_chunk)?);
         let start_byte = u64::from(segment_index) * SEGMENT_PLAINTEXT_BYTES as u64;
         let payload_len = root
             .payload_len
             .saturating_sub(start_byte)
             .min(SEGMENT_PLAINTEXT_BYTES as u64);
+        if chunk_count == 0 || payload_len == 0 {
+            return None;
+        }
         Some(Self {
             message_id: root.message_id,
             segment_index,
@@ -279,7 +304,9 @@ impl MailboxSegmentManifest {
             payload_len,
             sealed_len: payload_len + AEAD_OVERHEAD,
             sealed_hash: [0u8; 32],
-            next_segment: (segment_index + 1 < root.segment_count).then_some(segment_index + 1),
+            next_segment: segment_index
+                .checked_add(1)
+                .filter(|next| *next < root.segment_count),
             expires_millis: root.expires_millis,
         })
     }
@@ -333,10 +360,17 @@ impl MailboxManifest {
     /// never follows the claimed length alone.
     #[must_use]
     pub fn is_structurally_valid(&self) -> bool {
+        // Slot and lifetime are geometry too: a manifest
+        // claiming a slot that does not exist, or a TTL past
+        // the promised maximum (replayable long after the
+        // recipient's dedupe retention), is not a deposit
+        // this build ever seals and must not be fetched.
         if self.payload_len == 0
             || self.chunk_count == 0
+            || self.slot >= MANIFEST_SLOTS
             || u64::from(self.chunk_count) != mailbox_chunk_count(self.sealed_len)
             || self.expires_millis <= self.created_millis
+            || self.expires_millis - self.created_millis > MAX_MAILBOX_TTL_MILLIS
         {
             return false;
         }
@@ -533,6 +567,11 @@ impl MailboxOutboxEntry {
     pub fn republish_due(&self, now_millis: u64) -> bool {
         !self.is_expired(now_millis)
             && (self.last_published_millis == 0
+                // A future publish stamp (clock rollback)
+                // says nothing about record age; the copies
+                // may already have churned out.
+                || self.last_published_millis
+                    > now_millis.saturating_add(MAILBOX_MAX_SKEW_MILLIS)
                 || now_millis.saturating_sub(self.last_published_millis)
                     >= MAILBOX_REPUBLISH_INTERVAL_MILLIS
                 || self.epoch != mailbox_epoch(now_millis))
@@ -562,8 +601,14 @@ impl MailboxOutboxBook {
                 .any(|e| e.to_peer == peer_id && e.slot == *slot)
         })
     }
-    /// Insert or replace by message id.
+    /// Insert or replace by message id. One manifest slot
+    /// holds one deposit: an entry taking a peer+slot
+    /// another entry still claims supersedes it, instead
+    /// of both keeper-seeding over each other until expiry.
     pub fn upsert(&mut self, entry: MailboxOutboxEntry) {
+        self.entries.retain(|e| {
+            e.message_id == entry.message_id || e.to_peer != entry.to_peer || e.slot != entry.slot
+        });
         if let Some(existing) = self
             .entries
             .iter_mut()
@@ -1161,8 +1206,17 @@ fn decode_slot_plaintext(bytes: &[u8], expected_slot: u8) -> Result<ManifestSlot
     let mut id_bytes = [0u8; 16];
     id_bytes.copy_from_slice(&bytes[8..24]);
     let message_id = Uuid::from_bytes(id_bytes);
+    // Padding is part of the format, not a covert channel:
+    // every byte the encoder leaves zero must read zero,
+    // so one logical slot state has exactly one plaintext.
+    let padding_zero = |from: usize| bytes[from..].iter().all(|byte| *byte == 0);
     match bytes[7] {
-        STATE_TOMBSTONE => Ok(ManifestSlotState::Tombstone { message_id }),
+        STATE_TOMBSTONE => {
+            if version != VERSION || !padding_zero(24) {
+                return Err(invalid("mailbox tombstone layout inconsistent"));
+            }
+            Ok(ManifestSlotState::Tombstone { message_id })
+        }
         STATE_MANIFEST => {
             let kind = MailboxPayloadKind::from_byte(bytes[24])?;
             if bytes[25] != expected_slot {
@@ -1210,11 +1264,17 @@ fn decode_slot_plaintext(bytes: &[u8], expected_slot: u8) -> Result<ManifestSlot
                     segment_count: 0,
                 }
             };
-            // Geometry cross-check before any fetch. No size
-            // cap: counts must exactly cover the lengths,
-            // and fetch allocation never follows the claimed
-            // length alone.
-            if !manifest.is_structurally_valid() {
+            // Version and shape must agree (v2 is exactly
+            // the chained layout), padding must be zero,
+            // and geometry is cross-checked before any
+            // fetch. No size cap: counts must exactly cover
+            // the lengths, and fetch allocation never
+            // follows the claimed length alone.
+            let padding_from = if version == VERSION_CHAINED { 98 } else { 80 };
+            if !padding_zero(padding_from)
+                || (version == VERSION_CHAINED) != manifest.is_chained()
+                || !manifest.is_structurally_valid()
+            {
                 return Err(invalid("mailbox manifest geometry inconsistent"));
             }
             Ok(ManifestSlotState::Manifest(manifest))
@@ -1263,6 +1323,12 @@ fn decode_segment_plaintext(bytes: &[u8]) -> Result<MailboxSegmentManifest> {
         buf.copy_from_slice(&bytes[range]);
         u32::from_be_bytes(buf)
     };
+    if !matches!(bytes[52], 0 | 1)
+        || (bytes[52] == 0 && bytes[53..57].iter().any(|byte| *byte != 0))
+        || bytes[97..].iter().any(|byte| *byte != 0)
+    {
+        return Err(invalid("mailbox segment layout inconsistent"));
+    }
     let mut id_bytes = [0u8; 16];
     id_bytes.copy_from_slice(&bytes[8..24]);
     let mut sealed_hash = [0u8; 32];
@@ -1346,24 +1412,56 @@ fn receipt_of(role: MailboxRecordRole, receipt: RecordReceipt) -> MailboxRecordR
     }
 }
 
-/// Probe the manifest slot and compute a seq beating
-/// whatever occupies it (previous ack/message), despite
-/// clock skew.
-async fn seq_beating_slot(
+/// Probe the manifest slot: compute a seq beating
+/// whatever occupies it (previous ack/message) despite
+/// clock skew, and decode the occupant so callers never
+/// blindly overwrite it — a publish must not resurrect
+/// its own ack tombstone, an ack must not clobber a
+/// newer live deposit that reused the slot. `None` state
+/// means the probe timed out and says nothing.
+#[allow(clippy::too_many_arguments)]
+async fn probe_slot(
     dht: &RendezvousDht,
-    slot_seed: &[u8; 32],
+    secret: &[u8; 32],
+    sender: &str,
+    recipient: &str,
+    epoch: u64,
+    slot: u8,
     last_seq: i64,
     now_millis: u64,
-) -> i64 {
-    let slot_public = SigningKey::from_bytes(slot_seed).verifying_key().to_bytes();
-    let existing_seq = match dht
-        .lookup_record(&slot_public, None, SEQ_PROBE_TIMEOUT)
-        .await
-    {
-        RecordLookup::Found(record) => Some(record.seq),
-        RecordLookup::NotFound | RecordLookup::TimedOut => None,
+    timeout: Duration,
+) -> (i64, Option<ManifestSlotState>) {
+    let slot_seed = manifest_signing_seed(secret, sender, recipient, epoch, slot);
+    let slot_public = SigningKey::from_bytes(&slot_seed)
+        .verifying_key()
+        .to_bytes();
+    let (existing_seq, state) = match dht.lookup_record(&slot_public, None, timeout).await {
+        RecordLookup::Found(record) => {
+            let key = manifest_aead_key(secret, sender, recipient, epoch, slot);
+            let state = decrypt(
+                &key,
+                &record.value,
+                &manifest_aad(sender, recipient, epoch, slot),
+            )
+            .ok()
+            .and_then(|plaintext| decode_slot_plaintext(&plaintext, slot).ok())
+            .unwrap_or(ManifestSlotState::Invalid);
+            (Some(record.seq), Some(state))
+        }
+        RecordLookup::NotFound => (None, Some(ManifestSlotState::Empty)),
+        RecordLookup::TimedOut => (None, None),
     };
-    next_seq(now_millis, last_seq, existing_seq)
+    (next_seq(now_millis, last_seq, existing_seq), state)
+}
+
+/// Whether the probed slot already acked `message_id`:
+/// publishing over that tombstone would resurrect a
+/// delivered deposit and burn a full re-upload.
+fn slot_acked(state: &Option<ManifestSlotState>, message_id: Uuid) -> bool {
+    matches!(
+        state,
+        Some(ManifestSlotState::Tombstone { message_id: acked }) if *acked == message_id
+    )
 }
 
 /// Publish chunk records `start_index..` in bounded
@@ -1388,8 +1486,13 @@ async fn publish_chunks(
     let mut offset = 0usize;
     while offset < chunks.len() {
         let batch_end = (offset + PUBLISH_BATCH).min(chunks.len());
+        // Indexes are checked by callers against the u32
+        // wire bound; saturate rather than wrap/panic if a
+        // future caller forgets.
         let publishes = (offset..batch_end).map(|i| {
-            let chunk_index = start_index + u32::try_from(i).unwrap_or(u32::MAX);
+            let chunk_index = start_index
+                .checked_add(u32::try_from(i).unwrap_or(u32::MAX))
+                .unwrap_or(u32::MAX);
             let chunk_seed = chunk_signing_seed(secret, sender, recipient, message_id, chunk_index);
             let chunk = &chunks[i];
             async move {
@@ -1467,19 +1570,57 @@ pub async fn publish_payload(
 ) -> Result<(MailboxPublishReceipt, i64)> {
     check_parties(sender, recipient)?;
     check_slot(sealed.manifest.slot)?;
+    // The whole sealed shape must match the manifest
+    // before anything publishes: exact chunk lengths
+    // summing to `sealed_len`, segment links in order
+    // matching the root, fixed-size segment values. A
+    // root over records that can never reassemble is a
+    // deposit the recipient polls until expiry.
+    let chunk_lengths_exact = sealed.chunks.iter().enumerate().all(|(index, chunk)| {
+        let expected = if index + 1 == sealed.chunks.len() {
+            usize::try_from(sealed.manifest.sealed_len.saturating_sub(
+                (sealed.chunks.len() as u64).saturating_sub(1) * MAX_RECORD_VALUE_BYTES as u64,
+            ))
+            .unwrap_or(0)
+        } else {
+            MAX_RECORD_VALUE_BYTES
+        };
+        chunk.len() == expected
+    });
+    let segments_exact = sealed.segments.iter().enumerate().all(|(index, segment)| {
+        u32::try_from(index).is_ok_and(|index| segment.index == index)
+            && segment.manifest.matches_root(&sealed.manifest)
+            && segment.value.len() == SLOT_PLAINTEXT_BYTES + AEAD_OVERHEAD as usize
+    });
     if !sealed.manifest.is_structurally_valid()
+        || !sealed.manifest.is_live(now_millis)
         || sealed.chunks.len() as u64 != u64::from(sealed.manifest.chunk_count)
         || sealed.segments.len() as u64 != u64::from(sealed.manifest.segment_count)
-        || sealed
-            .chunks
-            .iter()
-            .any(|c| c.is_empty() || c.len() > MAX_RECORD_VALUE_BYTES)
+        || !chunk_lengths_exact
+        || !segments_exact
     {
         return Err(invalid("sealed payload inconsistent with manifest"));
     }
     let epoch = mailbox_epoch(now_millis);
     let slot_seed = manifest_signing_seed(secret, sender, recipient, epoch, sealed.manifest.slot);
-    let seq = seq_beating_slot(dht, &slot_seed, last_seq, now_millis).await;
+    let (seq, occupant) = probe_slot(
+        dht,
+        secret,
+        sender,
+        recipient,
+        epoch,
+        sealed.manifest.slot,
+        last_seq,
+        now_millis,
+        SEQ_PROBE_TIMEOUT,
+    )
+    .await;
+    if slot_acked(&occupant, sealed.manifest.message_id) {
+        // Already delivered and acked: stored nowhere on
+        // purpose, `min_stored_at == 0` is the retry/stop
+        // signal callers already honour.
+        return Ok((ReceiptBuilder::new().finish(), seq));
+    }
     let mut builder = ReceiptBuilder::new();
     let mut all_stored = publish_chunks(
         dht,
@@ -1598,7 +1739,23 @@ pub async fn publish_payload_streaming(
         epoch,
         deposit.slot,
     );
-    let seq = seq_beating_slot(dht, &slot_seed, deposit.last_seq, deposit.now_millis).await;
+    let (seq, occupant) = probe_slot(
+        dht,
+        deposit.secret,
+        deposit.from_peer,
+        deposit.to_peer,
+        epoch,
+        deposit.slot,
+        deposit.last_seq,
+        deposit.now_millis,
+        SEQ_PROBE_TIMEOUT,
+    )
+    .await;
+    if slot_acked(&occupant, deposit.message_id) {
+        // Acked already: do not even read the stream, let
+        // alone re-upload it over the tombstone.
+        return Ok((ReceiptBuilder::new().finish(), seq, None));
+    }
     let expires_millis = deposit.now_millis.saturating_add(deposit.ttl_millis);
     let mut builder = ReceiptBuilder::new();
     // Legacy probe: read up to the legacy bound + 1 byte.
@@ -1619,7 +1776,7 @@ pub async fn publish_payload_streaming(
             deposit.ttl_millis,
         )?;
         let manifest = sealed.manifest.clone();
-        let mut all_stored = publish_chunks(
+        let all_stored = publish_chunks(
             dht,
             deposit.secret,
             deposit.from_peer,
@@ -1631,20 +1788,24 @@ pub async fn publish_payload_streaming(
             &mut builder,
         )
         .await?;
-        if all_stored {
-            let value = manifest_slot_value(
-                deposit.secret,
-                deposit.from_peer,
-                deposit.to_peer,
-                epoch,
-                &manifest,
-            )?;
-            let receipt = dht.publish_record(&slot_seed, None, &value, seq).await?;
-            builder.add(receipt_of(MailboxRecordRole::Manifest, receipt));
-            all_stored = receipt.stored_at >= 1;
+        if !all_stored {
+            return Ok((builder.finish(), seq, None));
         }
-        let _ = all_stored;
-        return Ok((builder.finish(), seq, Some(manifest)));
+        let value = manifest_slot_value(
+            deposit.secret,
+            deposit.from_peer,
+            deposit.to_peer,
+            epoch,
+            &manifest,
+        )?;
+        let receipt = dht.publish_record(&slot_seed, None, &value, seq).await?;
+        builder.add(receipt_of(MailboxRecordRole::Manifest, receipt));
+        // A root that stored nowhere committed nothing:
+        // report no manifest, exactly like an aborted
+        // chained deposit, so no caller registers a
+        // deposit the recipient cannot see.
+        let committed = (receipt.stored_at >= 1).then_some(manifest);
+        return Ok((builder.finish(), seq, committed));
     }
     // Chained path: `first` holds legacy-bound+1 bytes;
     // top it up to a full segment, then lookahead segments.
@@ -1674,11 +1835,7 @@ pub async fn publish_payload_streaming(
             sealed_len: 0,
             sealed_hash: [0u8; 32],
             payload_len: 0,
-            segment_count: if is_last {
-                segment_index + 1
-            } else {
-                segment_index + 2
-            },
+            segment_count: segment_index.saturating_add(if is_last { 1 } else { 2 }),
         };
         let (sealed_segment, segment) = seal_segment(
             deposit.secret,
@@ -1746,7 +1903,7 @@ pub async fn publish_payload_streaming(
         sealed_len,
         sealed_hash: *sealed_hasher.finalize().as_bytes(),
         payload_len,
-        segment_count: segment_index + 1,
+        segment_count: segment_index.saturating_add(1),
     };
     let value = manifest_slot_value(
         deposit.secret,
@@ -1757,7 +1914,8 @@ pub async fn publish_payload_streaming(
     )?;
     let receipt = dht.publish_record(&slot_seed, None, &value, seq).await?;
     builder.add(receipt_of(MailboxRecordRole::Manifest, receipt));
-    Ok((builder.finish(), seq, Some(manifest)))
+    let committed = (receipt.stored_at >= 1).then_some(manifest);
+    Ok((builder.finish(), seq, committed))
 }
 
 /// Read one manifest slot. Expired → `Expired`, forged/corrupt
@@ -1831,6 +1989,90 @@ async fn fetch_segment_manifest(
     }
 }
 
+/// Bounded presence probe for the storage keeper: every
+/// chained segment link verifies against the root, and
+/// the first/last chunk of every segment is present with
+/// its exact length. That is ~3 lookups per 128 chunk
+/// records, so verifying a huge deposit never downloads
+/// it whole; the keeper's unconditional auto-seed still
+/// republishes every record on its cadence, which is
+/// what repairs a non-sampled missing chunk. `false`
+/// covers missing, timed-out and tampered alike — the
+/// keeper re-seeds, which is safe in all three cases.
+pub(crate) async fn deposit_links_present(
+    dht: &RendezvousDht,
+    secret: &[u8; 32],
+    sender: &str,
+    recipient: &str,
+    root: &MailboxManifest,
+    timeout: Duration,
+) -> bool {
+    if check_parties(sender, recipient).is_err() || !root.is_structurally_valid() {
+        return false;
+    }
+    // Sample indexes are generated per batch, never
+    // collected: RAM must not scale with the claimed
+    // segment count of a manifest from the DHT.
+    let segment_total = if root.is_chained() {
+        root.segment_count
+    } else {
+        1
+    };
+    let mut offset = 0u32;
+    while offset < segment_total {
+        let batch_end = offset
+            .saturating_add(PUBLISH_BATCH as u32)
+            .min(segment_total);
+        if root.is_chained() {
+            let lookups = futures::future::join_all((offset..batch_end).map(|index| {
+                fetch_segment_manifest(dht, secret, sender, recipient, root, index, timeout)
+            }))
+            .await;
+            if lookups.into_iter().any(|link| !matches!(link, Ok(Some(_)))) {
+                return false;
+            }
+        }
+        let mut sample_chunks: Vec<u32> = Vec::with_capacity(PUBLISH_BATCH * 2);
+        for index in offset..batch_end {
+            let (start_chunk, chunk_count) = if root.is_chained() {
+                let Some(segment) = MailboxSegmentManifest::expected(root, index) else {
+                    return false;
+                };
+                (segment.start_chunk, segment.chunk_count)
+            } else {
+                (0, root.chunk_count)
+            };
+            sample_chunks.push(start_chunk);
+            if chunk_count > 1 {
+                sample_chunks.push(start_chunk + chunk_count - 1);
+            }
+        }
+        let lookups = futures::future::join_all(sample_chunks.into_iter().map(|index| {
+            let seed = chunk_signing_seed(secret, sender, recipient, root.message_id, index);
+            let public = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+            async move { (index, dht.lookup_record(&public, None, timeout).await) }
+        }))
+        .await;
+        for (index, found) in lookups {
+            let expected = if index.checked_add(1) == Some(root.chunk_count) {
+                usize::try_from(
+                    root.sealed_len
+                        .saturating_sub(u64::from(index) * MAX_RECORD_VALUE_BYTES as u64),
+                )
+                .unwrap_or(0)
+            } else {
+                MAX_RECORD_VALUE_BYTES
+            };
+            match found {
+                RecordLookup::Found(record) if record.value.len() == expected => {}
+                _ => return false,
+            }
+        }
+        offset = batch_end;
+    }
+    true
+}
+
 /// Fetch a deposit segment-by-segment into `writer` (spool
 /// file for large payloads, `std::io::sink()` to verify
 /// storage). Each segment's chunks fetch in bounded
@@ -1868,6 +2110,30 @@ pub async fn fetch_payload_to_writer(
     } else {
         1
     };
+    // Preflight the chain links before downloading any
+    // chunk: a deposit whose segment manifest churned out
+    // must cost a few small lookups per poll, not a full
+    // re-download of every present segment until the gap.
+    // Links are re-fetched in the main loop (bounded RAM,
+    // ~1 extra lookup per 128 chunk records).
+    if manifest.is_chained() {
+        for segment_index in 0..segment_total {
+            if fetch_segment_manifest(
+                dht,
+                secret,
+                sender,
+                recipient,
+                manifest,
+                segment_index,
+                timeout,
+            )
+            .await?
+            .is_none()
+            {
+                return Ok(None);
+            }
+        }
+    }
     let mut sealed_hasher = blake3::Hasher::new();
     let mut written: u64 = 0;
     for segment_index in 0..segment_total {
@@ -1900,12 +2166,21 @@ pub async fn fetch_payload_to_writer(
             }
         };
         // Fetch this segment's chunks in bounded batches.
-        let mut sealed = Vec::with_capacity(segment.sealed_len as usize);
+        // Capacity is capped at one segment whatever the
+        // manifest claims; geometry already bounds it, the
+        // cap keeps that true if validation ever loosens.
+        let mut sealed = Vec::with_capacity(
+            usize::try_from(segment.sealed_len)
+                .unwrap_or(SEGMENT_SEALED_BYTES)
+                .min(SEGMENT_SEALED_BYTES),
+        );
         let mut offset = 0u32;
         while offset < segment.chunk_count {
-            let batch_end = (offset + PUBLISH_BATCH as u32).min(segment.chunk_count);
+            let batch_end = offset
+                .saturating_add(PUBLISH_BATCH as u32)
+                .min(segment.chunk_count);
             let lookups = futures::future::join_all((offset..batch_end).map(|within| {
-                let index = segment.start_chunk + within;
+                let index = segment.start_chunk.saturating_add(within);
                 let seed =
                     chunk_signing_seed(secret, sender, recipient, manifest.message_id, index);
                 let public = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
@@ -1922,13 +2197,17 @@ pub async fn fetch_payload_to_writer(
                 }
             }
             for (position, value) in batch.into_iter().enumerate() {
-                let within = offset + u32::try_from(position).unwrap_or(u32::MAX);
+                let within = offset.saturating_add(u32::try_from(position).unwrap_or(u32::MAX));
                 let Some(value) = value else {
                     return Ok(None);
                 };
-                let expected = if within + 1 == segment.chunk_count {
-                    (segment.sealed_len as usize)
-                        .saturating_sub(within as usize * MAX_RECORD_VALUE_BYTES)
+                let expected = if within.checked_add(1) == Some(segment.chunk_count) {
+                    usize::try_from(
+                        segment
+                            .sealed_len
+                            .saturating_sub(u64::from(within) * MAX_RECORD_VALUE_BYTES as u64),
+                    )
+                    .unwrap_or(0)
                 } else {
                     MAX_RECORD_VALUE_BYTES
                 };
@@ -2022,6 +2301,9 @@ pub async fn fetch_payload(
 
 /// Ack a deposit: sealed tombstone over its manifest slot,
 /// seq probed so it beats the manifest despite clock skew.
+/// If the slot has since been reused by a different live
+/// deposit, nothing is published (`items == 0`): acking
+/// the old message must not tombstone the new one.
 /// Best-effort: a lost ack only means republish + dedupe.
 ///
 /// # Errors
@@ -2040,12 +2322,23 @@ pub async fn ack_manifest_slot(
     check_parties(sender, recipient)?;
     check_slot(slot)?;
     let seed = manifest_signing_seed(secret, sender, recipient, epoch, slot);
-    let public = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
-    let existing_seq = match dht.lookup_record(&public, None, ACK_PROBE_TIMEOUT).await {
-        RecordLookup::Found(record) => Some(record.seq),
-        RecordLookup::NotFound | RecordLookup::TimedOut => None,
-    };
-    let seq = next_seq(now_millis, 0, existing_seq);
+    let (seq, occupant) = probe_slot(
+        dht,
+        secret,
+        sender,
+        recipient,
+        epoch,
+        slot,
+        0,
+        now_millis,
+        ACK_PROBE_TIMEOUT,
+    )
+    .await;
+    if let Some(ManifestSlotState::Manifest(manifest)) = &occupant {
+        if manifest.message_id != message_id && manifest.is_live(now_millis) {
+            return Ok(ReceiptBuilder::new().finish());
+        }
+    }
     let value = tombstone_slot_value(secret, sender, recipient, epoch, slot, message_id)?;
     let receipt = dht.publish_record(&seed, None, &value, seq).await?;
     let record = receipt_of(MailboxRecordRole::Tombstone, receipt);
@@ -2477,6 +2770,68 @@ mod tests {
         assert_eq!(book.entries.len(), MAX_INBOX_ENTRIES);
         book.prune(NOW + INBOX_RETENTION_MILLIS);
         assert!(book.entries.is_empty());
+    }
+
+    #[test]
+    fn manifest_geometry_bounds_slot_and_lifetime() {
+        let sealed = seal(b"hello mailbox");
+        let mut bad_slot = sealed.manifest.clone();
+        bad_slot.slot = MANIFEST_SLOTS;
+        assert!(!bad_slot.is_structurally_valid());
+        let mut eternal = sealed.manifest.clone();
+        eternal.expires_millis = eternal.created_millis + MAX_MAILBOX_TTL_MILLIS + 1;
+        assert!(!eternal.is_structurally_valid());
+        // A crafted root yields no segment link and no
+        // panic (chunk-count underflow), however broken.
+        let mut broken = sealed.manifest.clone();
+        broken.segment_count = 3;
+        broken.chunk_count = 1;
+        assert_eq!(MailboxSegmentManifest::expected(&broken, 2), None);
+        assert!(!broken.is_structurally_valid());
+    }
+
+    #[test]
+    fn slot_plaintext_padding_is_strict() {
+        let sealed = seal(b"hello mailbox");
+        let mut plain = encode_slot_plaintext(
+            STATE_MANIFEST,
+            Some(&sealed.manifest),
+            sealed.manifest.message_id,
+        );
+        assert!(decode_slot_plaintext(&plain, 1).is_ok());
+        plain[127] = 1;
+        assert!(decode_slot_plaintext(&plain, 1).is_err());
+        let mut tombstone =
+            encode_slot_plaintext(STATE_TOMBSTONE, None, sealed.manifest.message_id);
+        assert!(decode_slot_plaintext(&tombstone, 1).is_ok());
+        tombstone[24] = 1;
+        assert!(decode_slot_plaintext(&tombstone, 1).is_err());
+        tombstone[24] = 0;
+        tombstone[6] = VERSION_CHAINED;
+        assert!(decode_slot_plaintext(&tombstone, 1).is_err());
+    }
+
+    #[test]
+    fn outbox_upsert_supersedes_same_slot() {
+        let entry = |id: u128, slot: u8| MailboxOutboxEntry {
+            to_peer: "bob".into(),
+            message_id: Uuid::from_u128(id),
+            slot,
+            epoch: mailbox_epoch(NOW),
+            last_seq: 1,
+            last_published_millis: NOW,
+            expires_millis: NOW + DEFAULT_MAILBOX_TTL_MILLIS,
+            payload: b"x".to_vec(),
+            kind: MailboxPayloadKind::Envelope,
+            media: None,
+        };
+        let mut book = MailboxOutboxBook::default();
+        book.upsert(entry(1, 0));
+        book.upsert(entry(2, 0));
+        assert_eq!(book.entries.len(), 1);
+        assert!(book.contains(Uuid::from_u128(2)));
+        book.upsert(entry(3, 1));
+        assert_eq!(book.entries.len(), 2);
     }
 
     #[test]

@@ -42,8 +42,16 @@ const ENVELOPE_AAD_PREFIX: &[u8] = b"aether envelope v2";
 /// Magic prefix of a sealed-sender (v2) envelope.
 pub const SEALED_ENVELOPE_MAGIC: &[u8; 6] = b"AESE02";
 
-/// Build the AAD for an envelope: the fixed prefix, then the
-/// conversation id bytes, then the sender bytes.
+/// Build the legacy (v1) AAD for an envelope: the fixed prefix,
+/// then the conversation id bytes, then the sender bytes.
+///
+/// This is **not** the AAD [`encrypt_envelope`] uses: sealed-sender
+/// v2 encrypts with the fixed prefix alone, because the sender and
+/// conversation id live inside the ciphertext and are unknown to
+/// the receiver before decryption. Sender/conversation binding in
+/// v2 comes from the authenticated contents plus the caller's
+/// sender check (`MessagingSession::handle_envelope`), never from
+/// this helper. Retained for v1 interop code that still names it.
 #[must_use]
 pub fn envelope_aad(conversation_id: Uuid, sender: &str) -> Vec<u8> {
     let mut aad = ENVELOPE_AAD_PREFIX.to_vec();
@@ -171,7 +179,7 @@ impl Drop for CustomFrame {
 /// options, ballots and closed flag (see `polls`). The poll id
 /// is the id of the poll message, so a create for a poll the
 /// receiver already knows is a duplicate and is ignored.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PollCreateFrame {
     /// Poll id (= the poll message id).
     pub poll_id: Uuid,
@@ -185,6 +193,33 @@ pub struct PollCreateFrame {
     pub multiple_choice: bool,
     /// Unix millis when the poll was created.
     pub created_millis: u64,
+}
+
+impl fmt::Debug for PollCreateFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PollCreateFrame")
+            .field("poll_id", &self.poll_id)
+            .field("conversation_id", &self.conversation_id)
+            .field(
+                "question",
+                &format_args!("[{} bytes redacted]", self.question.len()),
+            )
+            .field(
+                "options",
+                &format_args!("[{} redacted]", self.options.len()),
+            )
+            .field("multiple_choice", &self.multiple_choice)
+            .field("created_millis", &self.created_millis)
+            .finish()
+    }
+}
+impl Drop for PollCreateFrame {
+    fn drop(&mut self) {
+        self.question.zeroize();
+        for option in &mut self.options {
+            option.zeroize();
+        }
+    }
 }
 
 /// One ballot in a poll, carried in [`Envelope::poll_vote`].
@@ -220,7 +255,7 @@ pub struct PollCloseFrame {
 }
 
 /// A wire envelope (before encryption).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Envelope {
     /// Envelope version (currently 1).
     pub version: u32,
@@ -516,6 +551,127 @@ impl Envelope {
     }
 }
 
+impl fmt::Debug for Envelope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Never print the sender or any payload contents: an
+        // envelope in a log line must not become a plaintext copy
+        // of the message it carries.
+        let payload = if self.message.is_some() {
+            "message"
+        } else if self.receipt.is_some() {
+            "receipt"
+        } else if self.typing.is_some() {
+            "typing"
+        } else if self.reaction.is_some() {
+            "reaction"
+        } else if self.edit.is_some() {
+            "edit"
+        } else if self.delete.is_some() {
+            "delete"
+        } else if self.pin_state.is_some() {
+            "pin_state"
+        } else if self.custom.is_some() {
+            "custom"
+        } else if self.poll_create.is_some() {
+            "poll_create"
+        } else if self.poll_vote.is_some() {
+            "poll_vote"
+        } else if self.poll_close.is_some() {
+            "poll_close"
+        } else {
+            "empty"
+        };
+        f.debug_struct("Envelope")
+            .field("version", &self.version)
+            .field("conversation_id", &self.conversation_id)
+            .field("payload", &payload)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Envelope {
+    /// Structural validity every envelope must satisfy before it
+    /// is encrypted, or after it is decrypted and before any of
+    /// it is applied: known version, a named sender, **exactly
+    /// one** payload, and every payload that names a conversation
+    /// naming the envelope's conversation.
+    ///
+    /// Exactly-one matters: the receiver dispatches on the first
+    /// payload it finds, so an envelope smuggling a second
+    /// payload (message + receipt, edit + delete, ...) would have
+    /// the rest silently ignored — ambiguous wire data must be
+    /// refused, never partially applied. Inner/outer conversation
+    /// agreement stops a payload being filed under a conversation
+    /// the envelope (and the receiver's conversation gate) never
+    /// named.
+    ///
+    /// # Errors
+    ///
+    /// [`MessagingError::Invalid`] naming the violated rule.
+    pub fn validate(&self) -> Result<()> {
+        if self.version != 1 {
+            return Err(MessagingError::Invalid(format!(
+                "unsupported envelope version {}",
+                self.version
+            )));
+        }
+        if self.sender.is_empty() {
+            return Err(MessagingError::Invalid(
+                "envelope sender must not be empty".into(),
+            ));
+        }
+        let payloads = usize::from(self.message.is_some())
+            + usize::from(self.receipt.is_some())
+            + usize::from(self.typing.is_some())
+            + usize::from(self.reaction.is_some())
+            + usize::from(self.edit.is_some())
+            + usize::from(self.delete.is_some())
+            + usize::from(self.pin_state.is_some())
+            + usize::from(self.custom.is_some())
+            + usize::from(self.poll_create.is_some())
+            + usize::from(self.poll_vote.is_some())
+            + usize::from(self.poll_close.is_some());
+        if payloads != 1 {
+            return Err(MessagingError::Invalid(format!(
+                "envelope must carry exactly one payload, carries {payloads}"
+            )));
+        }
+        let inner = if let Some(message) = &self.message {
+            if message.sender_id != self.sender {
+                return Err(MessagingError::Invalid(
+                    "envelope sender does not match message sender".into(),
+                ));
+            }
+            Some(message.conversation_id)
+        } else if let Some(typing) = &self.typing {
+            if typing.peer_id != self.sender {
+                return Err(MessagingError::Invalid(
+                    "envelope sender does not match typing peer".into(),
+                ));
+            }
+            Some(typing.conversation_id)
+        } else if let Some(pin_state) = &self.pin_state {
+            Some(pin_state.conversation_id)
+        } else if let Some(poll_create) = &self.poll_create {
+            Some(poll_create.conversation_id)
+        } else if let Some(poll_vote) = &self.poll_vote {
+            Some(poll_vote.conversation_id)
+        } else if let Some(poll_close) = &self.poll_close {
+            Some(poll_close.conversation_id)
+        } else {
+            None
+        };
+        if let Some(inner) = inner
+            && inner != self.conversation_id
+        {
+            return Err(MessagingError::Invalid(
+                "envelope conversation does not match payload conversation".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Encrypt an envelope with a 32-byte session key.
 ///
 /// Sealed sender: the output is only the v2 magic plus AEAD
@@ -526,6 +682,7 @@ impl Envelope {
 ///
 /// Returns an error if the operation fails.
 pub fn encrypt_envelope(session_key: &[u8; 32], envelope: &Envelope) -> Result<Vec<u8>> {
+    envelope.validate()?;
     let json = Zeroizing::new(serde_json::to_vec(envelope)?);
     let ciphertext =
         encrypt(session_key, &json, ENVELOPE_AAD_PREFIX).map_err(MessagingError::Crypto)?;
@@ -538,6 +695,14 @@ pub fn encrypt_envelope(session_key: &[u8; 32], envelope: &Envelope) -> Result<V
 /// Decrypt a sealed-sender (v2) envelope with a 32-byte session
 /// key. Legacy v1 plaintext-header envelopes are rejected: the
 /// header leaked sender + conversation to every relay/carrier.
+/// The decrypted envelope must pass [`Envelope::validate`].
+///
+/// Direction/reflection note: this is a bare symmetric-key AEAD,
+/// so with the *same* key in both directions an envelope can be
+/// reflected back to its sender and will decrypt; the sender
+/// check on receipt is what refuses it. The ratchet path
+/// (`MessagingSession`) is direction-separated and does not have
+/// this property — prefer it for peer traffic.
 ///
 /// # Errors
 ///
@@ -552,6 +717,7 @@ pub fn decrypt_envelope(session_key: &[u8; 32], ciphertext: &[u8]) -> Result<Env
         decrypt(session_key, body, ENVELOPE_AAD_PREFIX).map_err(MessagingError::Crypto)?,
     );
     let envelope: Envelope = serde_json::from_slice(&json)?;
+    envelope.validate()?;
     Ok(envelope)
 }
 
@@ -932,5 +1098,29 @@ mod tests {
             parsed.receipt.unwrap().status,
             crate::types::DeliveryStatus::Unknown
         );
+    }
+
+    #[test]
+    fn validate_refuses_multi_payload_version_and_conversation_mismatch() {
+        let conversation_id = Uuid::now_v7();
+        let message =
+            crate::types::Message::text(conversation_id, "peer-a".to_string(), "hi".to_string());
+        let mut envelope = Envelope::for_message("peer-a".to_string(), message);
+        assert!(envelope.validate().is_ok());
+        // Second payload smuggled alongside the message.
+        envelope.receipt = Some(Receipt {
+            message_id: Uuid::now_v7(),
+            peer_id: "peer-a".to_string(),
+            status: crate::types::DeliveryStatus::Read,
+            created_millis: 1,
+        });
+        assert!(envelope.validate().is_err());
+        assert!(encrypt_envelope(&[7u8; 32], &envelope).is_err());
+        envelope.receipt = None;
+        envelope.version = 2;
+        assert!(envelope.validate().is_err());
+        envelope.version = 1;
+        envelope.conversation_id = Uuid::now_v7();
+        assert!(envelope.validate().is_err());
     }
 }

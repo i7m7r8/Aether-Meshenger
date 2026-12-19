@@ -57,6 +57,13 @@ pub const CHANNEL_VIEW_KIND: &str = "channel_view";
 /// `CustomFrame.kind`: admin broadcasts an aggregate view
 /// count. Count only — never viewer identities.
 pub const CHANNEL_VIEW_COUNT_KIND: &str = "channel_view_count";
+/// Largest channel-frame JSON accepted from a peer. A channel
+/// frame carries ids and at most one secret, never post
+/// bodies, so this is an anti-flood bound, not a product cap.
+pub const CHANNEL_FRAME_MAX_PAYLOAD_BYTES: usize = 64 * 1024;
+/// How far a channel frame's creation time may be ahead of
+/// the receiver's clock before it is refused as future-dated.
+pub const CHANNEL_FRAME_MAX_SKEW_MILLIS: u64 = 5 * 60 * 1000;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -154,12 +161,31 @@ impl ChannelState {
         }
         s
     }
-    fn meta(&self) -> &ChannelMeta {
-        self.meta.as_ref().expect("channel meta set")
+    fn owner_id(&self) -> Option<&str> {
+        self.meta.as_ref().map(|meta| meta.owner_id.as_str())
+    }
+    /// Whether `peer` is the owner *and* a current, non-banned
+    /// subscriber. A crafted/legacy state naming a removed or
+    /// banned owner must not keep handing them owner powers,
+    /// and a default state (`meta == None`, e.g. deserialised
+    /// peer/store input) must fail closed, never panic.
+    #[must_use]
+    pub fn is_owner(&self, peer: &str) -> bool {
+        !peer.is_empty()
+            && self.owner_id() == Some(peer)
+            && self.subscribers.contains(peer)
+            && !self.banned.contains(peer)
     }
     #[must_use]
     pub fn is_admin(&self, peer: &str) -> bool {
-        self.admins.contains(peer)
+        // Admin powers require current, non-banned
+        // subscription: a banned or removed peer left in the
+        // admin set by a crafted roster could otherwise still
+        // invite, approve, ban and rotate the join secret.
+        !peer.is_empty()
+            && self.admins.contains(peer)
+            && self.subscribers.contains(peer)
+            && !self.banned.contains(peer)
     }
     #[must_use]
     pub fn can_post(&self, peer: &str) -> bool {
@@ -167,7 +193,8 @@ impl ChannelState {
     }
     #[must_use]
     pub fn can_comment(&self, peer: &str) -> bool {
-        self.meta.as_ref().is_some_and(|m| m.comments_enabled)
+        !peer.is_empty()
+            && self.meta.as_ref().is_some_and(|m| m.comments_enabled)
             && self.subscribers.contains(peer)
             && !self.banned.contains(peer)
     }
@@ -177,11 +204,14 @@ impl ChannelState {
     /// regardless of policy — link alone never grants the group key.
     #[must_use]
     pub fn join_link(&self) -> String {
+        let Some(meta) = &self.meta else {
+            return String::new();
+        };
         format!(
             "{}{}?s={}",
             CHANNEL_LINK_PREFIX,
-            self.meta().channel_id,
-            self.meta().join_secret.expose_secret()
+            meta.channel_id,
+            meta.join_secret.expose_secret()
         )
     }
 
@@ -191,7 +221,16 @@ impl ChannelState {
         let rest = link.trim().strip_prefix(CHANNEL_LINK_PREFIX)?;
         let (id, query) = rest.split_once('?')?;
         let secret = query.strip_prefix("s=")?;
-        if id.is_empty() || secret.is_empty() {
+        // Delimiters/control/whitespace would make the link
+        // ambiguous (extra query params, fragments, smuggled
+        // path segments); real ids/secrets never contain them.
+        let clean = |value: &str| {
+            !value.is_empty()
+                && !value
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace() || "/?#&".contains(c))
+        };
+        if !clean(id) || !clean(secret) {
             return None;
         }
         Some((id.to_string(), secret.to_string()))
@@ -202,18 +241,35 @@ impl ChannelState {
     /// on `Joined`, an admin distributes the group key to `peer`
     /// via the existing `distribute_group_key_best_effort` path.
     pub fn request_join(&mut self, peer: &str, presented_secret: &str) -> JoinOutcome {
+        let Some(meta) = &self.meta else {
+            return JoinOutcome::Rejected("unknown channel");
+        };
+        // An empty stored secret is no secret: presenting ""
+        // must never match it and join. Secret is checked
+        // before ban status so a link-less probe learns
+        // nothing about who is banned.
+        if peer.is_empty() || meta.join_secret.is_empty() || presented_secret != meta.join_secret {
+            return JoinOutcome::Rejected("invalid or revoked channel link");
+        }
         if self.banned.contains(peer) {
             return JoinOutcome::Rejected("banned from this channel");
         }
-        if presented_secret != self.meta().join_secret {
-            return JoinOutcome::Rejected("invalid or revoked channel link");
-        }
         if self.subscribers.contains(peer) {
+            // Clear stale invite/pending markers so they cannot
+            // skip approval on a later rejoin after leaving.
+            self.invited.remove(peer);
+            self.pending_join.remove(peer);
             return JoinOutcome::Joined;
         }
+        if !self.admins.iter().any(|admin| self.is_admin(admin)) {
+            // Dissolved/ownerless with no admin to distribute
+            // the key or moderate: joining would resurrect a
+            // channel nobody can run.
+            return JoinOutcome::Rejected("channel has no admin");
+        }
         let needs_approval = !self.invited.contains(peer)
-            && (self.meta().visibility == ChannelVisibility::Private
-                || self.meta().join_policy == JoinPolicy::Approval);
+            && (meta.visibility == ChannelVisibility::Private
+                || meta.join_policy == JoinPolicy::Approval);
         if needs_approval {
             self.pending_join.insert(peer.to_string());
             JoinOutcome::PendingApproval
@@ -240,22 +296,34 @@ impl ChannelState {
                 "only channel admins can invite".into(),
             ));
         }
-        if self.banned.contains(peer) {
+        if peer.is_empty() || self.banned.contains(peer) {
             return Err(MessagingError::Invalid(
                 "peer is banned from this channel".into(),
             ));
         }
-        self.invited.insert(peer.to_string());
-        Ok(ChannelFrame {
+        if self.subscribers.contains(peer) {
+            // Already in: handing them the join secret would
+            // let a plain subscriber invite others past
+            // approval.
+            return Err(MessagingError::Invalid(
+                "peer is already a subscriber".into(),
+            ));
+        }
+        let Some(meta) = &self.meta else {
+            return Err(MessagingError::Invalid("unknown channel".into()));
+        };
+        let frame = ChannelFrame {
             action: ChannelAction::Invite,
-            channel_id: self.meta().channel_id.clone(),
+            channel_id: meta.channel_id.clone(),
             peer_id: caller.to_string(),
-            join_secret: Some(self.meta().join_secret.clone()),
+            join_secret: Some(meta.join_secret.clone()),
             post_id: None,
             view_count: None,
             approved: None,
             created_millis: crate::now_millis(),
-        })
+        };
+        self.invited.insert(peer.to_string());
+        Ok(frame)
     }
 
     /// Admin rejects a pending join (accept is enough to join;
@@ -269,15 +337,22 @@ impl ChannelState {
     /// pending/invited, future joins rejected. Caller rotates
     /// the group key so the banned peer cannot read new posts.
     pub fn ban(&mut self, caller: &str, peer: &str) -> bool {
-        if !self.is_admin(caller) || peer == self.meta().owner_id {
+        if !self.is_admin(caller) || peer.is_empty() || self.is_owner(peer) {
             return false;
         }
-        self.subscribers.remove(peer);
-        self.admins.remove(peer);
-        self.pending_join.remove(peer);
-        self.invited.remove(peer);
-        self.banned.insert(peer.to_string());
-        true
+        // Fellow admins are owner-only to ban, exactly as for
+        // removal; otherwise any admin could purge the rest.
+        if self.admins.contains(peer) && !self.is_owner(caller) {
+            return false;
+        }
+        let changed = self.subscribers.remove(peer)
+            | self.admins.remove(peer)
+            | self.pending_join.remove(peer)
+            | self.invited.remove(peer)
+            | self.banned.insert(peer.to_string());
+        // `false` on a replayed ban so the caller does not
+        // rotate the group key (and fork the epoch) again.
+        changed
     }
 
     /// Admin lifts a ban (peer must still join normally).
@@ -322,7 +397,7 @@ impl ChannelState {
     /// Going private stops new link joins; existing subscribers
     /// keep reading until removed/banned.
     pub fn set_visibility(&mut self, caller: &str, visibility: ChannelVisibility) -> bool {
-        if caller != self.meta().owner_id {
+        if !self.is_owner(caller) {
             return false;
         }
         if let Some(m) = &mut self.meta {
@@ -333,7 +408,7 @@ impl ChannelState {
 
     /// Owner toggles subscriber comments.
     pub fn set_comments_enabled(&mut self, caller: &str, enabled: bool) -> bool {
-        if caller != self.meta().owner_id {
+        if !self.is_owner(caller) {
             return false;
         }
         if let Some(m) = &mut self.meta {
@@ -344,7 +419,11 @@ impl ChannelState {
 
     /// Owner/admin approves a pending join (accept is enough).
     pub fn approve_join(&mut self, caller: &str, peer: &str) -> bool {
-        if !self.is_admin(caller) || !self.pending_join.contains(peer) {
+        if !self.is_admin(caller)
+            || peer.is_empty()
+            || self.banned.contains(peer)
+            || !self.pending_join.contains(peer)
+        {
             return false;
         }
         self.pending_join.remove(peer);
@@ -360,8 +439,9 @@ impl ChannelState {
     /// the channel dissolves with them.
     #[must_use]
     pub fn can_leave(&self, peer: &str) -> bool {
-        self.subscribers.contains(peer)
-            && !(peer == self.meta().owner_id && self.subscribers.len() > 1)
+        self.meta.is_some()
+            && self.subscribers.contains(peer)
+            && !(self.is_owner(peer) && self.subscribers.len() > 1)
     }
 
     /// Subscriber leaves on their own. The designated rotator
@@ -385,19 +465,29 @@ impl ChannelState {
     /// admin remains (sole owner leaving).
     #[must_use]
     pub fn leave_rotator(&self, leaver: &str) -> Option<String> {
-        let owner = &self.meta().owner_id;
-        if owner != leaver && self.subscribers.contains(owner) {
-            return Some(owner.clone());
+        if let Some(owner) = self.owner_id()
+            && owner != leaver
+            && self.is_owner(owner)
+        {
+            return Some(owner.to_string());
         }
         self.admins
             .iter()
-            .find(|admin| admin.as_str() != leaver && self.subscribers.contains(*admin))
+            .find(|admin| admin.as_str() != leaver && self.is_admin(admin))
             .cloned()
     }
 
     /// Revoke all outstanding links (admin only).
     pub fn rotate_join_secret(&mut self, caller: &str, new_secret: SecretString) -> bool {
-        if !self.is_admin(caller) || new_secret.is_empty() {
+        if !self.is_admin(caller)
+            || new_secret.is_empty()
+            || self
+                .meta
+                .as_ref()
+                .is_some_and(|meta| meta.join_secret == new_secret)
+        {
+            // Rotating to the same secret revokes nothing;
+            // report failure instead of false assurance.
             return false;
         }
         if let Some(m) = &mut self.meta {
@@ -409,11 +499,12 @@ impl ChannelState {
     /// Local role of `peer` in this channel, if any.
     #[must_use]
     pub fn role_of(&self, peer: &str) -> Option<ChannelRole> {
-        if self.meta.as_ref().is_some_and(|m| m.owner_id == peer) {
+        if self.is_owner(peer) {
             Some(ChannelRole::Owner)
-        } else if self.admins.contains(peer) {
+        } else if self.is_admin(peer) {
             Some(ChannelRole::Admin)
-        } else if self.subscribers.contains(peer) {
+        } else if !peer.is_empty() && self.subscribers.contains(peer) && !self.banned.contains(peer)
+        {
             Some(ChannelRole::Subscriber)
         } else {
             None
@@ -432,25 +523,29 @@ impl ChannelState {
 
     /// Owner promotes a subscriber to admin (can post/invite).
     pub fn promote_admin(&mut self, caller: &str, peer: &str) -> bool {
-        caller == self.meta().owner_id
+        self.is_owner(caller)
             && self.subscribers.contains(peer)
             && !self.banned.contains(peer)
             && self.admins.insert(peer.to_string())
     }
     /// Owner demotes an admin back to subscriber (owner exempt).
     pub fn demote_admin(&mut self, caller: &str, peer: &str) -> bool {
-        caller == self.meta().owner_id && peer != self.meta().owner_id && self.admins.remove(peer)
+        self.is_owner(caller) && !self.is_owner(peer) && self.admins.remove(peer)
     }
     /// Owner transfers ownership; new owner must be a subscriber
     /// and becomes admin, old owner stays admin. Caller then
     /// re-signs the public descriptor under the new owner key.
     pub fn transfer_ownership(&mut self, caller: &str, peer: &str) -> bool {
-        if caller != self.meta().owner_id
+        if !self.is_owner(caller)
+            || peer.is_empty()
             || !self.subscribers.contains(peer)
             || self.banned.contains(peer)
         {
             return false;
         }
+        // Old owner stays admin even if a legacy/crafted
+        // state never listed them in the admin set.
+        self.admins.insert(caller.to_string());
         self.admins.insert(peer.to_string());
         if let Some(m) = &mut self.meta {
             m.owner_id = peer.to_string();
@@ -460,20 +555,23 @@ impl ChannelState {
     /// Admin removes a subscriber (not owner, not fellow admin
     /// unless caller is owner). Caller rotates the group key.
     pub fn remove_subscriber(&mut self, caller: &str, peer: &str) -> bool {
-        if !self.is_admin(caller) || peer == self.meta().owner_id {
+        if !self.is_admin(caller) || peer.is_empty() || self.is_owner(peer) {
             return false;
         }
-        if self.admins.contains(peer) && caller != self.meta().owner_id {
+        if self.admins.contains(peer) && !self.is_owner(caller) {
             return false;
         }
-        self.admins.remove(peer);
-        self.pending_join.remove(peer);
-        self.invited.remove(peer);
-        self.subscribers.remove(peer)
+        // True when any roster set changed (a ghost admin /
+        // pending / invited entry included), so the caller
+        // rotates the group key; false on a replayed removal.
+        self.admins.remove(peer)
+            | self.pending_join.remove(peer)
+            | self.invited.remove(peer)
+            | self.subscribers.remove(peer)
     }
     /// Owner sets join policy (open vs approval).
     pub fn set_join_policy(&mut self, caller: &str, policy: JoinPolicy) -> bool {
-        if caller != self.meta().owner_id {
+        if !self.is_owner(caller) {
             return false;
         }
         if let Some(m) = &mut self.meta {
@@ -481,12 +579,10 @@ impl ChannelState {
         }
         true
     }
-    /// Owner edits title/description (non-empty title; the
-    /// length bounds are anti-flood safety bounds for the
-    /// signed descriptor, not product caps).
+    /// Owner edits title/description (non-empty title).
     pub fn set_title_description(&mut self, caller: &str, title: &str, description: &str) -> bool {
         let title = title.trim();
-        if caller != self.meta().owner_id || title.is_empty() {
+        if !self.is_owner(caller) || title.is_empty() {
             return false;
         }
         if let Some(m) = &mut self.meta {
@@ -501,7 +597,11 @@ impl ChannelState {
     /// must only invoke this on an admin's state: a subscriber
     /// recording views would learn who viewed what.
     pub fn record_view(&mut self, post_id: &str, viewer: &str) -> usize {
-        if !self.subscribers.contains(viewer) || self.banned.contains(viewer) {
+        if post_id.is_empty()
+            || viewer.is_empty()
+            || !self.subscribers.contains(viewer)
+            || self.banned.contains(viewer)
+        {
             return self.view_count(post_id);
         }
         let set = self.views.entry(post_id.to_string()).or_default();
@@ -526,7 +626,7 @@ impl ChannelState {
     /// Merge an admin-reported aggregate count (monotonic).
     /// Returns true when the count grew.
     pub fn merge_reported_view_count(&mut self, post_id: &str, count: u64) -> bool {
-        if count == 0 {
+        if post_id.is_empty() || count == 0 {
             return false;
         }
         let entry = self
@@ -744,10 +844,65 @@ impl ChannelFrame {
             CHANNEL_VIEW_COUNT_KIND => ChannelAction::ViewCount,
             _ => return Ok(None),
         };
+        if frame.payload_json.len() > CHANNEL_FRAME_MAX_PAYLOAD_BYTES {
+            return Err(MessagingError::Invalid(
+                "channel frame payload too large".into(),
+            ));
+        }
         let parsed: Self = serde_json::from_str(&frame.payload_json)?;
         if parsed.action != expected {
             return Err(MessagingError::Invalid(
                 "channel frame action does not match its kind".into(),
+            ));
+        }
+        // Per-action shape: fields belonging to another action
+        // (a leave carrying a join secret, a view carrying an
+        // approval, ...) are smuggling/confusion, never legit.
+        let has_secret = parsed
+            .join_secret
+            .as_ref()
+            .is_some_and(|secret| !secret.is_empty());
+        let has_post = parsed
+            .post_id
+            .as_ref()
+            .is_some_and(|post_id| !post_id.is_empty());
+        let well_formed = !parsed.channel_id.is_empty()
+            && !parsed.peer_id.is_empty()
+            && match parsed.action {
+                ChannelAction::Invite | ChannelAction::JoinRequest => {
+                    has_secret
+                        && parsed.post_id.is_none()
+                        && parsed.view_count.is_none()
+                        && parsed.approved.is_none()
+                }
+                ChannelAction::JoinDecision => {
+                    parsed.approved.is_some()
+                        && parsed.join_secret.is_none()
+                        && parsed.post_id.is_none()
+                        && parsed.view_count.is_none()
+                }
+                ChannelAction::Leave => {
+                    parsed.join_secret.is_none()
+                        && parsed.post_id.is_none()
+                        && parsed.view_count.is_none()
+                        && parsed.approved.is_none()
+                }
+                ChannelAction::View => {
+                    has_post
+                        && parsed.join_secret.is_none()
+                        && parsed.view_count.is_none()
+                        && parsed.approved.is_none()
+                }
+                ChannelAction::ViewCount => {
+                    has_post
+                        && parsed.view_count.is_some()
+                        && parsed.join_secret.is_none()
+                        && parsed.approved.is_none()
+                }
+            };
+        if !well_formed {
+            return Err(MessagingError::Invalid(
+                "channel frame is malformed for its action".into(),
             ));
         }
         Ok(Some(parsed))
@@ -770,8 +925,15 @@ impl ChannelState {
         if frame.peer_id != envelope_sender {
             return "ignored: frame peer does not match authenticated sender";
         }
-        if frame.channel_id != self.meta().channel_id {
+        let Some(meta) = &self.meta else {
+            return "ignored: unknown channel";
+        };
+        if frame.channel_id != meta.channel_id {
             return "ignored: wrong channel";
+        }
+        if frame.created_millis > crate::now_millis().saturating_add(CHANNEL_FRAME_MAX_SKEW_MILLIS)
+        {
+            return "ignored: frame is future-dated";
         }
         match frame.action {
             ChannelAction::JoinRequest => {
@@ -844,18 +1006,23 @@ impl ChannelState {
 /// Private channels publish NOTHING.
 #[must_use]
 pub fn signing_bytes(meta: &ChannelMeta) -> Vec<u8> {
-    format!(
-        "aether-channel-v2|{}|{}|{}|{}|{:?}|{:?}|{}|{}",
-        meta.channel_id,
-        meta.owner_id,
-        meta.title,
-        meta.description,
-        meta.visibility,
-        meta.join_policy,
-        meta.comments_enabled,
-        meta.created_millis
-    )
-    .into_bytes()
+    // Length-prefixed fields: a plain `|` join is ambiguous
+    // when a title/description/id itself contains `|`, which
+    // would let one signed descriptor be re-read as another.
+    let mut out = b"aether-channel-v3".to_vec();
+    let mut field = |bytes: &[u8]| {
+        out.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+        out.extend_from_slice(bytes);
+    };
+    field(meta.channel_id.as_bytes());
+    field(meta.owner_id.as_bytes());
+    field(meta.title.as_bytes());
+    field(meta.description.as_bytes());
+    field(format!("{:?}", meta.visibility).as_bytes());
+    field(format!("{:?}", meta.join_policy).as_bytes());
+    field(&[u8::from(meta.comments_enabled)]);
+    field(&meta.created_millis.to_be_bytes());
+    out
 }
 
 #[cfg(test)]
@@ -1021,6 +1188,62 @@ mod tests {
         assert!(s.set_title_description("alice", " News BD ", "desc"));
         assert_eq!(s.meta.as_ref().unwrap().title, "News BD");
         assert!(!s.set_title_description("alice", "  ", "x"));
+    }
+
+    #[test]
+    fn default_and_ghost_states_fail_closed_without_panic() {
+        let mut empty = ChannelState::default();
+        assert_eq!(empty.join_link(), "");
+        assert!(matches!(
+            empty.request_join("alice", ""),
+            JoinOutcome::Rejected(_)
+        ));
+        assert!(!empty.can_leave("alice"));
+        assert_eq!(empty.leave_rotator("alice"), None);
+        assert!(!empty.set_visibility("alice", ChannelVisibility::Public));
+        let frame = ChannelFrame::leave("chan-1".into(), "alice".into());
+        assert!(
+            empty
+                .apply_remote_frame("alice", "alice", &frame)
+                .starts_with("ignored")
+        );
+
+        // Banned/ghost admins and a non-subscriber owner keep
+        // no powers; an admin cannot ban a fellow admin.
+        let mut s = state(ChannelVisibility::Public, JoinPolicy::Open);
+        s.request_join("alice", "s3cret");
+        s.request_join("bob", "s3cret");
+        assert!(s.promote_admin("owner", "alice"));
+        assert!(!s.ban("alice", "owner"));
+        assert!(s.promote_admin("owner", "bob"));
+        assert!(!s.ban("alice", "bob"), "admin cannot ban fellow admin");
+        s.banned.insert("alice".into());
+        assert!(!s.is_admin("alice") && !s.can_post("alice"));
+        assert!(s.invite("alice", "carol").is_err());
+        s.subscribers.remove("owner");
+        assert!(!s.is_owner("owner"));
+        assert!(!s.set_visibility("owner", ChannelVisibility::Private));
+        // Empty stored secret never matches an empty presentation.
+        let mut no_secret = state(ChannelVisibility::Public, JoinPolicy::Open);
+        no_secret.meta.as_mut().unwrap().join_secret = "".into();
+        assert!(matches!(
+            no_secret.request_join("mallory", ""),
+            JoinOutcome::Rejected(_)
+        ));
+        // Signing bytes are field-unambiguous.
+        let mut a = state(ChannelVisibility::Public, JoinPolicy::Open)
+            .meta
+            .unwrap();
+        let mut b = a.clone();
+        a.title = "x|y".into();
+        a.description = "z".into();
+        b.title = "x".into();
+        b.description = "y|z".into();
+        assert_ne!(signing_bytes(&a), signing_bytes(&b));
+        // A leave frame smuggling a join secret is malformed.
+        let mut smuggled = ChannelFrame::leave("chan-1".into(), "alice".into());
+        smuggled.join_secret = Some("s3cret".into());
+        assert!(ChannelFrame::from_custom_frame(&smuggled.to_custom_frame().unwrap()).is_err());
     }
 
     #[test]

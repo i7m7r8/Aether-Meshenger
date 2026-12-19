@@ -441,7 +441,7 @@ mod tests {
         assert_eq!(report.sent, vec![due.id.clone()]);
         assert_eq!(report.sent_count(), 1);
         assert_eq!(report.failed_count(), 0);
-        assert_eq!(*sent.borrow(), vec![due.id]);
+        assert_eq!(*sent.borrow(), vec![due.id.clone()]);
         // The sent row is gone; the future one is untouched.
         assert_eq!(list_scheduled(&store).unwrap().len(), 1);
         assert_eq!(list_scheduled(&store).unwrap()[0].id, later.id);
@@ -504,7 +504,7 @@ mod tests {
         assert_eq!(row.send_at_millis, 150);
         // Due again, and this time it sends.
         let report = send_due_with(&store, 200, |_| Ok(())).unwrap();
-        assert_eq!(report.sent, vec![due.id]);
+        assert_eq!(report.sent, vec![due.id.clone()]);
         cleanup(&path);
     }
 

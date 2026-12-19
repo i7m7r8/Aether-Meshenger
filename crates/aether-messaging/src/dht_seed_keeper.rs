@@ -39,10 +39,17 @@ pub fn story_reseed_due(
     expires_millis: u64,
     now_millis: u64,
 ) -> bool {
-    now_millis <= expires_millis
+    // Strictly before expiry, matching the mailbox
+    // `is_expired`/`is_live` boundary: at the expiry
+    // instant the deposit is already dead and re-seeding
+    // it would resurrect it past its promised lifetime.
+    now_millis < expires_millis
         && now_millis >= next_attempt_millis
         && (last_published_millis == 0
             || published_epoch != current_epoch
+            // Future publish stamp (clock rollback): age
+            // is unknown, copies may have churned out.
+            || last_published_millis > now_millis
             || now_millis.saturating_sub(last_published_millis)
                 >= STORY_DHT_REPUBLISH_INTERVAL_MILLIS)
 }
@@ -64,14 +71,21 @@ pub fn next_keeper_wake_millis(
         let fallback = StorageHealth::new(entry.message_id, None);
         let record = health.get(entry.message_id).unwrap_or(&fallback);
         match assess(entry, record, env, now_millis) {
-            StorageAction::Wait { until_millis } => consider(until_millis),
+            // A wait already in the past is due now, never
+            // a wake time the scheduler sleeps through.
+            StorageAction::Wait { until_millis } => consider(until_millis.max(now_millis)),
             StorageAction::CheckNow { .. } | StorageAction::ReseedNow => consider(now_millis),
-            StorageAction::Expired => {}
+            // Expired is work due (retire + mark failed),
+            // not idle: sleeping past it leaves the deposit
+            // neither seeded nor honestly failed.
+            StorageAction::Expired => consider(now_millis),
         }
     }
     for &(next_attempt, expires) in story_deadlines {
-        if now_millis <= expires {
+        if now_millis < expires {
             consider(next_attempt.max(now_millis).min(expires));
+        } else {
+            consider(now_millis);
         }
     }
     if rendezvous_pending {
@@ -99,6 +113,17 @@ mod tests {
         ));
         assert!(!story_reseed_due(NOW, 1, 1, 0, NOW + 1, NOW));
         assert!(!story_reseed_due(0, 1, 1, 0, NOW - 1, NOW));
+        // At the expiry instant the deposit is dead.
+        assert!(!story_reseed_due(0, 1, 1, 0, NOW, NOW));
+        // Future publish stamp (clock rollback) is due.
+        assert!(story_reseed_due(
+            NOW + 60_000,
+            1,
+            1,
+            0,
+            NOW + 86_400_000,
+            NOW
+        ));
     }
     #[test]
     fn wake_is_earliest_across_families_and_none_when_idle() {
@@ -139,6 +164,25 @@ mod tests {
                 NOW
             ),
             Some(NOW + 60_000)
+        );
+        // Expired work wakes now for retirement, in both
+        // families; it is never reported idle.
+        let mut expired = entry.clone();
+        expired.expires_millis = NOW;
+        assert_eq!(
+            next_keeper_wake_millis(&[expired], &book, &[], false, env, NOW),
+            Some(NOW)
+        );
+        assert_eq!(
+            next_keeper_wake_millis(
+                &[],
+                &StorageHealthBook::default(),
+                &[(NOW + 60_000, NOW)],
+                false,
+                env,
+                NOW
+            ),
+            Some(NOW)
         );
     }
 }

@@ -46,8 +46,8 @@ use uuid::Uuid;
 
 use crate::dht_mailbox::{
     MailboxError, MailboxOutboxEntry, MailboxPublishReceipt, MailboxRecordReceipt,
-    MailboxStreamingDeposit, ManifestSlotState, fetch_payload_to_writer, mailbox_epoch,
-    publish_payload_streaming, read_manifest_slot,
+    MailboxStreamingDeposit, ManifestSlotState, SEGMENT_PLAINTEXT_BYTES, deposit_links_present,
+    fetch_payload_to_writer, mailbox_epoch, publish_payload_streaming, read_manifest_slot,
 };
 
 /// How often a healthy deposit is re-verified on the DHT.
@@ -243,6 +243,16 @@ pub enum StorageAction {
 
 /// Pure keeper policy. Order matters: expiry first,
 /// environment second, measured damage before schedule.
+///
+/// Re-seeds are spaced: a deposit that stays thin or
+/// at-risk after a re-seed (DHT unreachable, replication
+/// stuck at 1-2 nodes) must not re-upload its whole
+/// payload every keeper tick until expiry. Damage waits
+/// [`OFFLINE_RETRY_MILLIS`] between attempts, schedule
+/// re-seeds a full check interval. Waits never run past
+/// expiry or past the next auto-seed deadline, and a
+/// future check/publish stamp (clock rollback) counts as
+/// stale, never as fresh.
 #[must_use]
 pub fn assess(
     entry: &SeedEntry,
@@ -255,39 +265,63 @@ pub fn assess(
     }
     if !env.can_run() {
         return StorageAction::Wait {
-            until_millis: now_millis.saturating_add(OFFLINE_RETRY_MILLIS),
+            until_millis: now_millis
+                .saturating_add(OFFLINE_RETRY_MILLIS)
+                .min(entry.expires_millis),
         };
     }
+    // Earliest re-seed attempt the spacing rules allow.
+    let reseed_not_before = |spacing: u64| {
+        health
+            .last_reseed_millis
+            .map_or(0, |at| at.saturating_add(spacing))
+    };
+    let reseed_or_wait = |spacing: u64| {
+        let not_before = reseed_not_before(spacing);
+        if now_millis >= not_before {
+            StorageAction::ReseedNow
+        } else {
+            StorageAction::Wait {
+                until_millis: not_before.min(entry.expires_millis),
+            }
+        }
+    };
     if health.at_risk() {
-        return StorageAction::ReseedNow;
+        return reseed_or_wait(OFFLINE_RETRY_MILLIS);
     }
     let min_stored_at = health.min_stored_at.or_else(|| entry.min_stored_at());
     let thin = min_stored_at.is_some_and(|n| n < MIN_HEALTHY_STORED_AT);
     let to_expiry = entry.expires_millis.saturating_sub(now_millis);
+    let stale_check = health.last_checked_millis.is_none_or(|at| {
+        at > now_millis || now_millis.saturating_sub(at) >= STORAGE_CHECK_INTERVAL_MILLIS
+    });
     if to_expiry <= EXPIRY_REFRESH_WINDOW_MILLIS {
         if thin {
-            return StorageAction::ReseedNow;
+            return reseed_or_wait(STORAGE_CHECK_INTERVAL_MILLIS);
         }
-        let stale_check = health
-            .last_checked_millis
-            .is_none_or(|at| now_millis.saturating_sub(at) >= STORAGE_CHECK_INTERVAL_MILLIS);
         if stale_check {
             return StorageAction::CheckNow { urgent: true };
         }
     }
     if entry.last_published_millis == 0
+        || entry.last_published_millis > now_millis
         || now_millis.saturating_sub(entry.last_published_millis) >= AUTO_SEED_INTERVAL_MILLIS
     {
-        return StorageAction::ReseedNow;
+        return reseed_or_wait(STORAGE_CHECK_INTERVAL_MILLIS);
     }
-    match health.last_checked_millis {
-        None => StorageAction::CheckNow { urgent: thin },
-        Some(at) if now_millis.saturating_sub(at) >= STORAGE_CHECK_INTERVAL_MILLIS => {
-            StorageAction::CheckNow { urgent: thin }
-        }
-        Some(at) => StorageAction::Wait {
-            until_millis: at.saturating_add(STORAGE_CHECK_INTERVAL_MILLIS),
-        },
+    if stale_check {
+        return StorageAction::CheckNow { urgent: thin };
+    }
+    let checked_at = health.last_checked_millis.unwrap_or(now_millis);
+    StorageAction::Wait {
+        until_millis: checked_at
+            .saturating_add(STORAGE_CHECK_INTERVAL_MILLIS)
+            .min(
+                entry
+                    .last_published_millis
+                    .saturating_add(AUTO_SEED_INTERVAL_MILLIS),
+            )
+            .min(entry.expires_millis),
     }
 }
 
@@ -382,14 +416,15 @@ pub fn health_summary(summary: &StorageHealthSummary, bn: bool) -> String {
 /// in place; the caller persists all three encrypted and
 /// retires acked/expired deposits. A re-seed that stores
 /// nowhere is not an error: health records
-/// `min_stored_at = 0`, so the next assessment retries
-/// immediately and the UI summary says so.
+/// `min_stored_at = 0` and the UI summary says so; the
+/// next attempt is spaced by [`assess`], never immediate.
 ///
-/// Callers must retire acked entries before keeper rounds
-/// (the app's poll does, plus a per-deposit ack guard):
-/// verification treats a tombstone as not-whole, and
-/// re-seeding over an ack would resurrect a delivered
-/// message.
+/// An ack tombstone, a replacement deposit or an expired
+/// manifest in the slot blocks seeding from inside this
+/// function (the caller's ack guard still retires the
+/// entry): re-seeding over an ack would resurrect a
+/// delivered message. A slot lookup timeout is
+/// inconclusive and triggers no upload.
 ///
 /// # Errors
 /// On mismatched entry ids, sealing failure, or DHT
@@ -405,45 +440,139 @@ pub async fn ensure_seeded(
     env: StorageCheckEnv,
     now_millis: u64,
 ) -> Result<StorageAction, MailboxError> {
-    if outbox.message_id != seed.message_id || outbox.message_id != health.message_id {
+    if outbox.message_id != seed.message_id
+        || outbox.message_id != health.message_id
+        || outbox.to_peer != seed.to_peer
+        || outbox.expires_millis != seed.expires_millis
+    {
         return Err(MailboxError::Invalid(
-            "storage check entries describe different messages".into(),
+            "storage check entries describe different deposits".into(),
         ));
     }
     let action = assess(seed, health, env, now_millis);
     match action {
         StorageAction::Wait { .. } | StorageAction::Expired => Ok(action),
         StorageAction::CheckNow { urgent } => {
-            if verify_deposit(dht, secret, sender, outbox, now_millis).await {
-                health.missing_chunks = 0;
-                health.last_checked_millis = Some(now_millis);
-                if health.min_stored_at.is_none() {
-                    // Fetchable proves at least one copy.
-                    health.min_stored_at = Some(1);
+            match verify_deposit(dht, secret, sender, outbox, now_millis).await {
+                VerifyOutcome::Whole => {
+                    health.missing_chunks = 0;
+                    health.last_checked_millis = Some(now_millis);
+                    if health.min_stored_at.is_none() {
+                        // Fetchable proves at least one copy.
+                        health.min_stored_at = Some(1);
+                    }
+                    Ok(StorageAction::CheckNow { urgent })
                 }
-                Ok(StorageAction::CheckNow { urgent })
-            } else {
-                health.missing_chunks = health.missing_chunks.max(1);
-                reseed(dht, secret, sender, outbox, seed, health, now_millis).await?;
-                Ok(StorageAction::ReseedNow)
+                VerifyOutcome::Missing => {
+                    health.missing_chunks = health.missing_chunks.max(1);
+                    reseed(dht, secret, sender, outbox, seed, health, now_millis).await?;
+                    Ok(StorageAction::ReseedNow)
+                }
+                // Acked, superseded or expired in the slot:
+                // seeding over it would resurrect a delivered
+                // deposit or clobber its replacement. The
+                // caller's ack guard retires the entry; until
+                // then this deposit costs one slot lookup per
+                // check interval, never a re-upload.
+                VerifyOutcome::Blocked => {
+                    health.missing_chunks = 0;
+                    health.last_checked_millis = Some(now_millis);
+                    Ok(StorageAction::Wait {
+                        until_millis: outbox.expires_millis,
+                    })
+                }
+                // The slot lookup itself timed out: that says
+                // nothing about the deposit, so it must not
+                // trigger a whole-payload re-upload. Re-check
+                // next interval; the auto-seed cadence still
+                // republishes on schedule.
+                VerifyOutcome::Inconclusive => {
+                    health.last_checked_millis = Some(now_millis);
+                    Ok(StorageAction::CheckNow { urgent })
+                }
             }
         }
         StorageAction::ReseedNow => {
-            reseed(dht, secret, sender, outbox, seed, health, now_millis).await?;
-            Ok(StorageAction::ReseedNow)
+            // Same guard on the direct re-seed path: an ack
+            // or replacement that landed since the caller's
+            // own guard must not be seeded over. Only the
+            // manifest slot is read, never the payload.
+            match slot_outcome(dht, secret, sender, outbox, now_millis).await {
+                VerifyOutcome::Blocked => {
+                    health.missing_chunks = 0;
+                    health.last_checked_millis = Some(now_millis);
+                    Ok(StorageAction::Wait {
+                        until_millis: outbox.expires_millis,
+                    })
+                }
+                _ => {
+                    reseed(dht, secret, sender, outbox, seed, health, now_millis).await?;
+                    Ok(StorageAction::ReseedNow)
+                }
+            }
         }
     }
 }
 
+/// What a deposit verification found.
+enum VerifyOutcome {
+    /// Manifest is ours and the deposit verifies.
+    Whole,
+    /// Manifest/chunks missing or corrupt: re-seed.
+    Missing,
+    /// Slot acked, reused by another deposit, or expired:
+    /// never seed over it.
+    Blocked,
+    /// Slot lookup timed out: no information.
+    Inconclusive,
+}
+
+/// Classify the manifest slot alone (no payload traffic).
+async fn slot_outcome(
+    dht: &RendezvousDht,
+    secret: &[u8; 32],
+    sender: &str,
+    outbox: &MailboxOutboxEntry,
+    now_millis: u64,
+) -> VerifyOutcome {
+    match read_manifest_slot(
+        dht,
+        secret,
+        sender,
+        &outbox.to_peer,
+        outbox.epoch,
+        outbox.slot,
+        now_millis,
+        CHECK_LOOKUP_TIMEOUT,
+    )
+    .await
+    {
+        ManifestSlotState::Manifest(manifest) if manifest.message_id == outbox.message_id => {
+            VerifyOutcome::Whole
+        }
+        ManifestSlotState::Manifest(_)
+        | ManifestSlotState::Tombstone { .. }
+        | ManifestSlotState::Expired { .. } => VerifyOutcome::Blocked,
+        ManifestSlotState::Empty | ManifestSlotState::Invalid => VerifyOutcome::Missing,
+        ManifestSlotState::TimedOut => VerifyOutcome::Inconclusive,
+    }
+}
+
 /// Verify the manifest slot still holds this deposit and
-/// every chunk fetches and hash-verifies.
+/// the deposit is whole. Small deposits verify exactly
+/// (every chunk fetched and hash-verified into a sink);
+/// large ones use the bounded links+samples probe, so a
+/// routine check never downloads gigabytes — the
+/// unconditional auto-seed cadence republishes every
+/// record anyway, which repairs anything the probe
+/// cannot see.
 async fn verify_deposit(
     dht: &RendezvousDht,
     secret: &[u8; 32],
     sender: &str,
     outbox: &MailboxOutboxEntry,
     now_millis: u64,
-) -> bool {
+) -> VerifyOutcome {
     let state = read_manifest_slot(
         dht,
         secret,
@@ -455,28 +584,50 @@ async fn verify_deposit(
         CHECK_LOOKUP_TIMEOUT,
     )
     .await;
-    let ManifestSlotState::Manifest(manifest) = state else {
-        return false;
+    let manifest = match state {
+        ManifestSlotState::Manifest(manifest) if manifest.message_id == outbox.message_id => {
+            manifest
+        }
+        ManifestSlotState::Manifest(_)
+        | ManifestSlotState::Tombstone { .. }
+        | ManifestSlotState::Expired { .. } => return VerifyOutcome::Blocked,
+        ManifestSlotState::Empty | ManifestSlotState::Invalid => return VerifyOutcome::Missing,
+        ManifestSlotState::TimedOut => return VerifyOutcome::Inconclusive,
     };
-    if manifest.message_id != outbox.message_id {
-        return false;
-    }
-    // Stream-verify into a sink: chained deposits of any
-    // size verify segment-by-segment, RAM never scales.
-    matches!(
-        fetch_payload_to_writer(
+    // Exact whole-payload verification up to ~1 MiB;
+    // bounded probe beyond that.
+    const EXACT_VERIFY_MAX_PAYLOAD_BYTES: u64 = 8 * SEGMENT_PLAINTEXT_BYTES as u64;
+    let whole = if manifest.payload_len <= EXACT_VERIFY_MAX_PAYLOAD_BYTES {
+        matches!(
+            fetch_payload_to_writer(
+                dht,
+                secret,
+                sender,
+                &outbox.to_peer,
+                outbox.epoch,
+                &manifest,
+                CHECK_LOOKUP_TIMEOUT,
+                &mut std::io::sink(),
+            )
+            .await,
+            Ok(Some(_))
+        )
+    } else {
+        deposit_links_present(
             dht,
             secret,
             sender,
             &outbox.to_peer,
-            outbox.epoch,
             &manifest,
             CHECK_LOOKUP_TIMEOUT,
-            &mut std::io::sink(),
         )
-        .await,
-        Ok(Some(_))
-    )
+        .await
+    };
+    if whole {
+        VerifyOutcome::Whole
+    } else {
+        VerifyOutcome::Missing
+    }
 }
 
 async fn reseed(
@@ -489,6 +640,16 @@ async fn reseed(
     now_millis: u64,
 ) -> Result<(), MailboxError> {
     let ttl = outbox.expires_millis.saturating_sub(now_millis);
+    if ttl == 0 {
+        return Err(MailboxError::Invalid(
+            "mailbox deposit expired; not re-seeding".into(),
+        ));
+    }
+    // Stamp the attempt before any IO: a failing re-seed
+    // (transport error, missing media file, stored
+    // nowhere) must still space the next attempt via
+    // `assess`, not retry a whole upload every tick.
+    health.last_reseed_millis = Some(now_millis);
     let epoch = mailbox_epoch(now_millis);
     // Streaming re-seed: chained segment manifests, u32
     // indexes, no payload cap, bounded RAM at any size.
@@ -496,7 +657,7 @@ async fn reseed(
     // from the local file, re-verified (size + BLAKE3)
     // first: a deleted/changed file fails honestly
     // instead of seeding wrong bytes under the header.
-    let mut reader: Box<dyn std::io::Read> = match &outbox.media {
+    let mut reader: Box<dyn std::io::Read + Send> = match &outbox.media {
         Some(source) => {
             if !crate::media_mailbox::verify_media_source(source) {
                 return Err(MailboxError::Invalid(
@@ -525,19 +686,23 @@ async fn reseed(
     .await?;
     health.min_stored_at = Some(receipt.min_stored_at);
     health.last_checked_millis = Some(now_millis);
-    health.last_reseed_millis = Some(now_millis);
     health.reseed_count = health.reseed_count.saturating_add(1);
+    // The seq advances even when nothing stored: orphan
+    // chunk records from this attempt carry it, and the
+    // retry must beat them (re-sealed values differ, so
+    // an equal seq would keep the orphan bytes and the
+    // new root hash would never match).
+    outbox.last_seq = seq;
+    seed.last_seq = seq;
     if receipt.min_stored_at >= 1 {
         health.missing_chunks = 0;
         outbox.epoch = epoch;
-        outbox.last_seq = seq;
         outbox.last_published_millis = now_millis;
-        seed.last_seq = seq;
         seed.last_published_millis = now_millis;
         seed.records.clone_from(&receipt.records);
     } else {
         // Stored nowhere: keep old publish stamps so the
-        // next assessment retries immediately.
+        // deposit stays due, spaced by the attempt stamp.
         health.missing_chunks = health.missing_chunks.max(1);
     }
     Ok(())
@@ -650,6 +815,65 @@ mod tests {
         assert_eq!(
             assess(&expired, &missing, offline, NOW),
             StorageAction::Expired
+        );
+    }
+
+    #[test]
+    fn assess_spaces_reseeds_and_caps_waits() {
+        // At-risk right after a failed re-seed waits out
+        // the retry spacing instead of re-uploading every
+        // keeper tick.
+        let mut missing = healthy(1);
+        missing.missing_chunks = 1;
+        missing.last_reseed_millis = Some(NOW);
+        assert_eq!(
+            assess(
+                &entry(1),
+                &missing,
+                StorageCheckEnv::default(),
+                NOW + 60_000
+            ),
+            StorageAction::Wait {
+                until_millis: NOW + OFFLINE_RETRY_MILLIS
+            }
+        );
+        assert_eq!(
+            assess(
+                &entry(1),
+                &missing,
+                StorageCheckEnv::default(),
+                NOW + OFFLINE_RETRY_MILLIS
+            ),
+            StorageAction::ReseedNow
+        );
+        // Thin near expiry after a re-seed waits a check
+        // interval, not one tick.
+        let mut near = entry(1);
+        near.expires_millis = NOW + EXPIRY_REFRESH_WINDOW_MILLIS - 1;
+        let mut thin = StorageHealth::new(Uuid::from_u128(1), Some(1));
+        thin.last_reseed_millis = Some(NOW);
+        assert_eq!(
+            assess(&near, &thin, StorageCheckEnv::default(), NOW + 60_000),
+            StorageAction::Wait {
+                until_millis: NOW + STORAGE_CHECK_INTERVAL_MILLIS
+            }
+        );
+        // A healthy wait never runs past the auto-seed
+        // deadline or expiry.
+        let mut soon = entry(1);
+        soon.last_published_millis = NOW - AUTO_SEED_INTERVAL_MILLIS + 60_000;
+        assert_eq!(
+            assess(&soon, &healthy(1), StorageCheckEnv::default(), NOW),
+            StorageAction::Wait {
+                until_millis: NOW + 60_000
+            }
+        );
+        // Future stamps (clock rollback) are stale.
+        let mut future = healthy(1);
+        future.last_checked_millis = Some(NOW + DAY);
+        assert_eq!(
+            assess(&entry(1), &future, StorageCheckEnv::default(), NOW),
+            StorageAction::CheckNow { urgent: false }
         );
     }
 

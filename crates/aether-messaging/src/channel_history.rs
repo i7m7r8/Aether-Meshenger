@@ -113,10 +113,18 @@ impl HistoryPost {
     /// Whether this post may travel in a history page at `now`.
     fn syncable(&self, state: &ChannelState, now_millis: u64) -> bool {
         (self.kind == "text" || self.kind == "reply" || self.kind == "poll")
+            && !self.id.is_empty()
             && state.can_post(&self.sender_id)
             && !self
                 .expires_at_millis
                 .is_some_and(|expiry| expiry <= now_millis)
+            // An edit dated before the post, or far in the
+            // future, would poison merge order forever (every
+            // later legitimate edit would compare older).
+            && self.edited_millis.is_none_or(|edited| {
+                edited >= self.sent_millis
+                    && edited <= now_millis.saturating_add(HISTORY_CLOCK_SKEW_MILLIS)
+            })
     }
 }
 
@@ -241,6 +249,7 @@ fn valid_poll(state: &ChannelState, post: &HistoryPost, poll: &HistoryPoll) -> O
         || !state.can_post(&poll.creator_id)
         || poll.question.trim().is_empty()
         || poll.options.len() < 2
+        || poll.options.len() > HISTORY_REACTIONS_MAX
         || poll.options.iter().any(|o| o.trim().is_empty())
     {
         return None;
@@ -253,8 +262,12 @@ fn valid_poll(state: &ChannelState, post: &HistoryPost, poll: &HistoryPoll) -> O
     }
     let mut seen_voters = std::collections::BTreeSet::new();
     let mut votes = Vec::new();
-    for vote in &poll.votes {
-        if !state.subscribers.contains(&vote.peer_id)
+    // Examine at most the retained-ballot bound: a hostile
+    // snapshot with millions of invalid ballots must not make
+    // validation unbounded (retained votes cap there anyway).
+    for vote in poll.votes.iter().take(HISTORY_REACTIONS_MAX) {
+        if vote.option_indexes.len() > poll.options.len()
+            || !state.subscribers.contains(&vote.peer_id)
             || state.banned.contains(&vote.peer_id)
             || !seen_voters.insert(vote.peer_id.clone())
             || vote.option_indexes.is_empty()
@@ -418,7 +431,10 @@ pub fn serve_page_with_extras(
         })
         .collect();
     eligible.sort_by(|a, b| b.cursor().cmp(&a.cursor()));
-    eligible.dedup_by(|a, b| a.id == b.id);
+    // Dedupe by id across the whole page, not just adjacent
+    // rows: the same id at two send times is one post.
+    let mut seen_ids = std::collections::BTreeSet::new();
+    eligible.retain(|post| seen_ids.insert(post.id.clone()));
     let complete = eligible.len() <= page_size;
     eligible.truncate(page_size);
     let next_before = if complete {
@@ -481,7 +497,8 @@ pub fn validate_batch(
         .cloned()
         .collect();
     posts.sort_by(|a, b| a.cursor().cmp(&b.cursor()));
-    posts.dedup_by(|a, b| a.id == b.id);
+    let mut seen_ids = std::collections::BTreeSet::new();
+    posts.retain(|post| seen_ids.insert(post.id.clone()));
     posts
 }
 
@@ -546,7 +563,18 @@ pub enum MergeDecision {
 pub fn merge_decision(existing: Option<&HistoryPost>, incoming: &HistoryPost) -> MergeDecision {
     match existing {
         None => MergeDecision::Insert,
-        Some(local) if incoming.edited_millis > local.edited_millis => MergeDecision::UpdateEdited,
+        // An "edit" may change the body, never the author,
+        // kind, send time or reply target: a same-id copy
+        // with different attribution is a forgery, not an edit.
+        Some(local)
+            if incoming.sender_id == local.sender_id
+                && incoming.kind == local.kind
+                && incoming.sent_millis == local.sent_millis
+                && incoming.reply_to == local.reply_to
+                && incoming.edited_millis > local.edited_millis =>
+        {
+            MergeDecision::UpdateEdited
+        }
         Some(_) => MergeDecision::Skip,
     }
 }
@@ -573,7 +601,18 @@ impl HistoryRequest {
         if frame.kind != CHANNEL_HISTORY_REQUEST_KIND {
             return Ok(None);
         }
-        Ok(Some(serde_json::from_str(&frame.payload_json)?))
+        if frame.payload_json.len() > crate::channels_v2::CHANNEL_FRAME_MAX_PAYLOAD_BYTES {
+            return Err(MessagingError::Invalid(
+                "channel history request too large".into(),
+            ));
+        }
+        let request: Self = serde_json::from_str(&frame.payload_json)?;
+        if request.channel_id.is_empty() || request.peer_id.is_empty() {
+            return Err(MessagingError::Invalid(
+                "channel history request is malformed".into(),
+            ));
+        }
+        Ok(Some(request))
     }
 }
 
@@ -603,7 +642,9 @@ impl HistoryBatch {
             return Ok(None);
         }
         let batch: Self = serde_json::from_str(&frame.payload_json)?;
-        if batch.posts.len() > HISTORY_PAGE_MAX as usize
+        if batch.channel_id.is_empty()
+            || batch.peer_id.is_empty()
+            || batch.posts.len() > HISTORY_PAGE_MAX as usize
             || batch.polls.len() > batch.posts.len()
             || batch.reactions.len() > HISTORY_REACTIONS_MAX
             || batch.pinned_message_ids.len() > HISTORY_PINS_MAX
@@ -828,6 +869,40 @@ mod tests {
             .map(|i| post(&format!("p{i}"), "owner", u64::from(i)))
             .collect();
         assert!(HistoryBatch::from_custom_frame(&huge.to_custom_frame().unwrap()).is_err());
+    }
+
+    #[test]
+    fn duplicate_ids_and_poisoned_edits_never_sync_or_merge() {
+        let s = state();
+        let mut future_edit = post("p3", "owner", 30);
+        future_edit.edited_millis = Some(u64::MAX);
+        let batch = HistoryBatch {
+            channel_id: "chan-1".into(),
+            peer_id: "owner".into(),
+            // Same id at non-adjacent send times + poisoned edit.
+            posts: vec![
+                post("p1", "owner", 10),
+                post("p2", "owner", 20),
+                post("p1", "owner", 40),
+                future_edit,
+            ],
+            next_before: None,
+            complete: true,
+            polls: Vec::new(),
+            reactions: Vec::new(),
+            pinned_message_ids: Vec::new(),
+            view_counts: Vec::new(),
+        };
+        let ok = validate_batch(&s, "owner", &batch, 100);
+        assert_eq!(
+            ok.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            ["p1", "p2"]
+        );
+        // Same-id "edit" changing the author is a forgery.
+        let local = post("p1", "owner", 10);
+        let mut forged = post("p1", "bob", 10);
+        forged.edited_millis = Some(50);
+        assert_eq!(merge_decision(Some(&local), &forged), MergeDecision::Skip);
     }
 
     #[test]

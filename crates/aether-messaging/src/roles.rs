@@ -138,9 +138,19 @@ impl GroupShapeMut for GroupRecord {
 /// (first in the admin list). `None` when the group has neither.
 #[must_use]
 pub fn effective_owner(group: &impl GroupShape) -> Option<&str> {
+    // Membership is required: a roster that names an owner or
+    // admin who is not a member (removed, or forged by a peer)
+    // must not keep handing that peer owner powers.
+    if let Some(owner) = group.owner_id()
+        && group.members().iter().any(|member| member == owner)
+    {
+        return Some(owner);
+    }
     group
-        .owner_id()
-        .or_else(|| group.admins().first().map(String::as_str))
+        .admins()
+        .iter()
+        .find(|admin| group.members().iter().any(|member| member == *admin))
+        .map(String::as_str)
 }
 
 /// The role of `peer` in `group`: [`Role::Owner`] for the effective
@@ -148,14 +158,15 @@ pub fn effective_owner(group: &impl GroupShape) -> Option<&str> {
 /// a plain member, `None` for a peer who is not a member at all.
 #[must_use]
 pub fn role_of(group: &impl GroupShape, peer: &str) -> Option<Role> {
+    if peer.is_empty() || !group.members().iter().any(|member| member == peer) {
+        return None;
+    }
     if effective_owner(group) == Some(peer) {
         Some(Role::Owner)
     } else if group.admins().iter().any(|admin| admin == peer) {
         Some(Role::Admin)
-    } else if group.members().iter().any(|member| member == peer) {
-        Some(Role::Member)
     } else {
-        None
+        Some(Role::Member)
     }
 }
 
@@ -344,6 +355,11 @@ pub fn apply_add_member(
             "only the group owner or an admin can add members".into(),
         ));
     }
+    if new_member.is_empty() {
+        return Err(MessagingError::Invalid(
+            "a member peer id must not be empty".into(),
+        ));
+    }
     if is_member(group, new_member) {
         return Err(MessagingError::Invalid(
             "that peer is already a member of the group".into(),
@@ -396,7 +412,10 @@ pub fn apply_remove_member(
 /// dissolves with them).
 #[must_use]
 pub fn can_leave(group: &impl GroupShape, peer: &str) -> bool {
-    is_member(group, peer) && !(is_owner(group, peer) && group.members().len() > 1)
+    // Distinct other members, not roster length: a duplicated
+    // sole-owner entry must not strand the owner forever.
+    is_member(group, peer)
+        && !(is_owner(group, peer) && group.members().iter().any(|member| member != peer))
 }
 
 /// Leave `group`: remove `peer` from members and admins,
@@ -415,7 +434,7 @@ pub fn apply_leave(group: &mut impl GroupShapeMut, peer: &str) -> Result<()> {
             "only a member of the group can leave it".into(),
         ));
     }
-    if is_owner(group, peer) && group.members().len() > 1 {
+    if is_owner(group, peer) && group.members().iter().any(|member| member != peer) {
         return Err(MessagingError::Invalid(
             "the group owner cannot leave while members remain; transfer ownership first".into(),
         ));
@@ -696,6 +715,27 @@ mod tests {
         assert_eq!(leave_rotator(&g, "owner"), None);
         apply_leave(&mut g, "owner").unwrap();
         assert!(g.members.is_empty() && g.owner_id.is_none());
+    }
+
+    #[test]
+    fn ghost_owner_or_admin_without_membership_has_no_role() {
+        let mut g = group();
+        g.members
+            .retain(|member| member != "owner" && member != "admin");
+        assert_eq!(role_of(&g, "owner"), None);
+        assert_eq!(role_of(&g, "admin"), None);
+        assert!(!can_post(&g, "owner"));
+        assert!(!can_add_member(&g, "admin"));
+        assert!(promote(&mut g, "owner", "member").is_err());
+        assert!(apply_remove_member(&mut g, "owner", "member").is_err());
+        assert_eq!(effective_owner(&g), None);
+        // Duplicated sole owner can still leave/dissolve.
+        let mut sole = group();
+        sole.members = vec!["owner".to_string(), "owner".to_string()];
+        sole.admins.clear();
+        assert!(can_leave(&sole, "owner"));
+        apply_leave(&mut sole, "owner").unwrap();
+        assert!(sole.members.is_empty() && sole.owner_id.is_none());
     }
 
     #[test]

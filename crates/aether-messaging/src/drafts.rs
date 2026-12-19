@@ -680,10 +680,8 @@ mod tests {
         // descriptor beats lesser, identical re-delivery
         // no-ops even if preview bytes differ.
         let plain = StoryDraft::local_edit(None, "", 0, 6_000);
-        let with_media = StoryDraft {
-            updated_millis: 6_000,
-            ..staged.clone()
-        };
+        let mut with_media = staged.clone();
+        with_media.updated_millis = 6_000;
         assert!(plain.synced_wins(&with_media));
         assert!(!with_media.synced_wins(&plain));
         let mut other_preview = with_media.clone();

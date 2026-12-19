@@ -90,6 +90,11 @@ impl GroupLeaveFrame {
         if frame.kind != GROUP_LEAVE_KIND {
             return Ok(None);
         }
+        if frame.payload_json.len() > crate::channels_v2::CHANNEL_FRAME_MAX_PAYLOAD_BYTES {
+            return Err(MessagingError::Invalid(
+                "group leave frame payload too large".into(),
+            ));
+        }
         let parsed: Self = serde_json::from_str(&frame.payload_json)?;
         if !parsed.is_well_formed() {
             return Err(MessagingError::Invalid(
@@ -104,11 +109,10 @@ impl GroupLeaveFrame {
 pub const LEAVE_MAILBOX_KIND: crate::dht_mailbox::MailboxPayloadKind =
     crate::dht_mailbox::MailboxPayloadKind::LeaveFrame;
 
-/// How long a leave deposit stays valid. Bounded well
-/// inside the mailbox maximum: a leave is roster news, and
-/// a very stale copy fetched after the leaver rejoined must
-/// not kick them out again, so deposits expire instead of
-/// lingering for a month.
+/// How long a leave deposit stays valid (the mailbox
+/// default): a leave is roster news, and a very stale copy
+/// fetched after the leaver rejoined must not kick them out
+/// again, so deposits expire instead of lingering.
 pub const LEAVE_DEPOSIT_TTL_MILLIS: u64 = crate::dht_mailbox::DEFAULT_MAILBOX_TTL_MILLIS;
 
 /// Clock-skew allowance for a fetched leave frame's
@@ -176,6 +180,9 @@ pub fn leave_mailbox_payload(frame: &CustomFrame) -> Option<Vec<u8>> {
 /// kind — never surfaced to the leave handler.
 #[must_use]
 pub fn parse_leave_mailbox_payload(payload: &[u8]) -> Option<CustomFrame> {
+    if payload.len() > crate::channels_v2::CHANNEL_FRAME_MAX_PAYLOAD_BYTES {
+        return None;
+    }
     let frame: CustomFrame = serde_json::from_slice(payload).ok()?;
     is_leave_frame(&frame).then_some(frame)
 }
@@ -247,7 +254,7 @@ mod tests {
             .to_custom_frame()
             .unwrap();
         let payload = leave_mailbox_payload(&group).unwrap();
-        assert_eq!(parse_leave_mailbox_payload(&payload), Some(group));
+        assert_eq!(parse_leave_mailbox_payload(&payload), Some(group.clone()));
         assert_eq!(leave_frame_created_millis(&group), Some(1_000));
         assert_eq!(
             LEAVE_MAILBOX_KIND,
@@ -275,8 +282,27 @@ mod tests {
     }
 
     #[test]
+    fn oversized_leave_payloads_are_refused() {
+        let huge = CustomFrame {
+            kind: GROUP_LEAVE_KIND.into(),
+            payload_json: "x".repeat(crate::channels_v2::CHANNEL_FRAME_MAX_PAYLOAD_BYTES + 1),
+        };
+        assert!(GroupLeaveFrame::from_custom_frame(&huge).is_err());
+        assert!(
+            parse_leave_mailbox_payload(&vec![
+                b'x';
+                crate::channels_v2::CHANNEL_FRAME_MAX_PAYLOAD_BYTES
+                    + 1
+            ])
+            .is_none()
+        );
+    }
+
+    #[test]
     fn leave_deposit_expiry_bounds_stale_and_future_frames() {
-        let now = 10_000_000;
+        // Past one full TTL so `now - LEAVE_DEPOSIT_TTL_MILLIS`
+        // is a real (non-overflowing) creation instant.
+        let now = LEAVE_DEPOSIT_TTL_MILLIS + 10_000_000;
         assert_eq!(
             leave_deposit_expires_millis(now, now),
             Some(now + LEAVE_DEPOSIT_TTL_MILLIS)

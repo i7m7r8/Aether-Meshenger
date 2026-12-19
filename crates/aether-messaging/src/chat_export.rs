@@ -301,7 +301,9 @@ pub fn write_chat_export<W: Write>(
             utc_iso_millis(message.sent_millis)
         );
         if !kind.is_empty() && kind != "text" && kind != "reply" {
-            prefix.push_str(&format!(" ({kind})"));
+            prefix.push_str(" (");
+            prefix.push_str(&kind);
+            prefix.push(')');
         }
         prefix.push(':');
         stats.bytes += write_line(writer, &prefix)?;
@@ -755,6 +757,7 @@ mod tests {
                     kind: "image".to_string(),
                     mime_type: Some("image/jpeg".to_string()),
                     size_bytes: 42,
+                    bundle_name: None,
                 }),
                 omission: Some(ChatExportOmission::ViewOnce),
                 reactions: vec![("Bob".to_string(), "🔥".to_string())],
@@ -790,6 +793,7 @@ mod tests {
                     kind: "file".to_string(),
                     mime_type: Some("application/pdf".to_string()),
                     size_bytes: 1234,
+                    bundle_name: None,
                 }),
                 ..ChatExportMessage::default()
             },

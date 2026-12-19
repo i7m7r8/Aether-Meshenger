@@ -21,19 +21,31 @@
 //! fallback key: sending to a peer with no established session is an
 //! error naming that peer.
 //!
+//! Prekey (PQXDH) sessions: when a verified bundle was fetched,
+//! [`MessagingSession::establish_session_with_prekey`] carries the
+//! encapsulation as a trailer on the Initiate frame and mixes the
+//! combined signed/one-time secret into the ratchet root; the
+//! responder decapsulates against its installed
+//! [`crate::prekeys::PrekeyStore`], consuming the one-time secret
+//! only after the initiator authenticates. Sessions without a
+//! one-time prekey are flagged, never silent
+//! ([`MessagingSession::peer_used_one_time_prekey`]). Replayed
+//! Initiate frames never reinstall a ratchet.
+//!
 //! Rekeying: [`MessagingSession::rekey`] rotates the ratchet's DH
 //! keys in place (see `Ratchet::rekey`), automatically also after
 //! [`REKEY_AFTER_MESSAGES`](aether_crypto::ratchet::REKEY_AFTER_MESSAGES) messages in a chain; a full rekey — a
 //! fresh handshake with new session keys — is
 //! [`MessagingSession::rekey_via_handshake`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use aether_crypto::noise::{InitiatorSessionHandshake, SESSION_PROLOGUE};
 use aether_crypto::ratchet::{Ratchet, RatchetMessage};
 use aether_crypto::{
-    HybridKemKeypair, HybridKemPublicKey, HybridSigningKeypair, HybridVerifyingKey, Identity,
+    HybridKemKeypair, HybridKemPublicKey, HybridSignature, HybridSigningKeypair,
+    HybridVerifyingKey, Identity,
 };
 use aether_p2p::{EndpointAddr, HandshakeFrame, IncomingFrame, Node};
 use aether_store::Store;
@@ -49,6 +61,7 @@ use crate::envelope::{
 };
 use crate::group::GroupSession;
 use crate::polls::PollOutcome;
+use crate::prekeys::{PrekeyEncapsulation, PrekeyStore};
 use crate::queue::OnlineRetryQueue;
 use crate::types::{
     Conversation, ConversationKind, DeliveryStatus, Message, MessageKind, Receipt, TypingIndicator,
@@ -57,6 +70,17 @@ use crate::{Result, now_millis};
 
 /// AAD bound into every ratchet-encrypted 1:1 message envelope.
 const RATCHET_MESSAGE_AAD: &[u8] = b"aether ratchet message v1";
+
+/// Magic prefix of a prekey-carrying Initiate payload:
+/// `magic || u32be msg1_len || msg1 || prekey encapsulation`.
+/// A legacy Initiate payload is the bare msg1 (fixed length,
+/// starting with ML-KEM ciphertext bytes); the magic makes the
+/// two forms unambiguous, and stripping the trailer derives a
+/// different ratchet root on the responder, so a downgrade to
+/// the legacy root is never silent — messages simply do not
+/// decrypt, and the session is flagged
+/// ([`MessagingSession::peer_used_one_time_prekey`]).
+const PREKEY_INITIATE_MAGIC: &[u8; 6] = b"AEPI01";
 
 /// Incoming text has no fixed size limit (Jami-style):
 /// transport frame/fragment bounds and device storage are
@@ -76,6 +100,37 @@ fn lock_error<T>(err: &std::sync::PoisonError<T>) -> crate::MessagingError {
     crate::MessagingError::Invalid(format!("session lock poisoned: {err}"))
 }
 
+/// Split an Initiate payload into `(msg1_bytes, prekey trailer)`.
+/// Legacy payloads are the bare msg1; prekey payloads are
+/// `PREKEY_INITIATE_MAGIC || u32be msg1_len || msg1 || trailer`
+/// (see the magic's documentation). Strict: a magic-prefixed
+/// payload that does not parse exactly is an error, never a
+/// fallback to the legacy form.
+fn parse_initiate_payload(payload: &[u8]) -> Result<(&[u8], Option<PrekeyEncapsulation>)> {
+    let Some(rest) = payload.strip_prefix(PREKEY_INITIATE_MAGIC.as_slice()) else {
+        return Ok((payload, None));
+    };
+    let Some((len_bytes, rest)) = rest.split_first_chunk::<4>() else {
+        return Err(crate::MessagingError::Invalid(
+            "prekey initiate frame truncated before msg1 length".into(),
+        ));
+    };
+    let msg1_len = u32::from_be_bytes(*len_bytes) as usize;
+    let Some((msg1, trailer)) = rest.split_at_checked(msg1_len) else {
+        return Err(crate::MessagingError::Invalid(
+            "prekey initiate frame msg1 length exceeds the frame".into(),
+        ));
+    };
+    let encapsulation =
+        PrekeyEncapsulation::from_bytes(trailer).map_err(crate::MessagingError::from)?;
+    if !encapsulation.one_time_consistent() {
+        return Err(crate::MessagingError::Invalid(
+            "prekey encapsulation one-time id/ciphertext mismatch".into(),
+        ));
+    }
+    Ok((msg1, Some(encapsulation)))
+}
+
 /// This session's local key material, extracted from the local
 /// [`Identity`] by [`MessagingSession::set_local_identity`]: the
 /// hybrid KEM keypair (decapsulation + Noise IK static key) and the
@@ -91,29 +146,51 @@ struct PeerSessionKeys {
     kem_public: HybridKemPublicKey,
     sig_public: HybridVerifyingKey,
     handshake_hash: Option<[u8; 32]>,
+    /// Whether the installed session mixed in a one-time prekey
+    /// secret. `None` until a session completes; `Some(false)` is
+    /// the flagged legacy/signed-only mode, never silent.
+    used_one_time_prekey: Option<bool>,
+}
+
+/// A handshake this side initiated: the Noise/KEM state, the exact
+/// msg1 bytes sent (to pre-verify the responder's signature over
+/// them before the pending state is consumed), and the prekey
+/// secret to mix into the ratchet root on completion.
+struct PendingHandshake {
+    state: InitiatorSessionHandshake,
+    msg1_bytes: Vec<u8>,
+    prekey_secret: Option<Zeroizing<[u8; 32]>>,
+    used_one_time_prekey: bool,
 }
 
 /// Read one u32 little-endian length-prefixed field from serialised
 /// identity bytes, as produced by [`Identity::to_bytes`].
-fn read_identity_field(bytes: &[u8], offset: &mut usize) -> Result<Vec<u8>> {
-    if bytes.len() < *offset + 4 {
+fn read_identity_field(bytes: &[u8], offset: &mut usize) -> Result<Zeroizing<Vec<u8>>> {
+    // Checked arithmetic throughout: `offset + len` must not wrap
+    // (32-bit targets) into a passing bounds check.
+    let len_end = offset.checked_add(4).ok_or_else(|| {
+        crate::MessagingError::Invalid("identity field offset overflow".to_string())
+    })?;
+    if bytes.len() < len_end {
         return Err(crate::MessagingError::Invalid(
             "truncated identity: missing field length".to_string(),
         ));
     }
     let len = u32::from_le_bytes(
-        bytes[*offset..*offset + 4]
+        bytes[*offset..len_end]
             .try_into()
             .map_err(|_| crate::MessagingError::Invalid("bad identity field length".into()))?,
     ) as usize;
-    *offset += 4;
-    if bytes.len() < *offset + len {
+    let field_end = len_end.checked_add(len).ok_or_else(|| {
+        crate::MessagingError::Invalid("identity field length overflow".to_string())
+    })?;
+    if bytes.len() < field_end {
         return Err(crate::MessagingError::Invalid(
             "truncated identity: field extends past the end".to_string(),
         ));
     }
-    let field = bytes[*offset..*offset + len].to_vec();
-    *offset += len;
+    let field = Zeroizing::new(bytes[len_end..field_end].to_vec());
+    *offset = field_end;
     Ok(field)
 }
 
@@ -131,17 +208,19 @@ fn local_keys_from_identity(
     identity: &Identity,
 ) -> Result<(HybridKemKeypair, HybridSigningKeypair)> {
     // Serialised identity = all long-term secrets: wiped on drop.
-    let bytes = identity.to_bytes();
+    // (This was a plain Vec: the comment claimed wiping the code
+    // did not do, leaving every long-term secret in freed heap.)
+    let bytes = Zeroizing::new(identity.to_bytes());
     if bytes.len() < 6 || &bytes[..6] != b"YZID02" {
         return Err(crate::MessagingError::Invalid(
             "bad identity magic (expected YZID02)".into(),
         ));
     }
     let mut offset = 6;
-    let ed25519_field = Zeroizing::new(read_identity_field(&bytes, &mut offset)?);
-    let mldsa_field = Zeroizing::new(read_identity_field(&bytes, &mut offset)?);
-    let mlkem_field = Zeroizing::new(read_identity_field(&bytes, &mut offset)?);
-    let x25519_field = Zeroizing::new(read_identity_field(&bytes, &mut offset)?);
+    let ed25519_field = read_identity_field(&bytes, &mut offset)?;
+    let mldsa_field = read_identity_field(&bytes, &mut offset)?;
+    let mlkem_field = read_identity_field(&bytes, &mut offset)?;
+    let x25519_field = read_identity_field(&bytes, &mut offset)?;
     if offset != bytes.len() {
         return Err(crate::MessagingError::Invalid(
             "trailing bytes after identity".into(),
@@ -169,8 +248,11 @@ pub struct MessagingSession {
     pub local_peer_id: String,
     store: Arc<Store>,
     queue: Mutex<OnlineRetryQueue>,
-    /// One Double Ratchet per peer id.
-    ratchets: Mutex<HashMap<String, Ratchet>>,
+    /// One Double Ratchet per peer id, each behind its own lock:
+    /// decrypting one peer's frame (trial-copy + AEAD, and the
+    /// skipped-key store can be large) must not block every other
+    /// peer's send/receive behind one global mutex.
+    ratchets: Mutex<HashMap<String, Arc<Mutex<Ratchet>>>>,
     /// One group session per group id.
     groups: Mutex<HashMap<Uuid, GroupSession>>,
     /// Local key material for handshakes, set by
@@ -178,7 +260,29 @@ pub struct MessagingSession {
     local_keys: Mutex<Option<LocalKeys>>,
     /// Handshakes this side initiated and is waiting to complete,
     /// keyed by peer id.
-    pending_handshakes: Mutex<HashMap<String, InitiatorSessionHandshake>>,
+    pending_handshakes: Mutex<HashMap<String, PendingHandshake>>,
+    /// Own signed/one-time prekey secrets, installed by
+    /// [`MessagingSession::set_prekey_store`]. Initiations carrying
+    /// a prekey trailer decapsulate against this store; without
+    /// one, a trailer is refused rather than silently ignored.
+    prekey_store: Mutex<Option<PrekeyStore>>,
+    /// Persists a prekey-store snapshot after one-time
+    /// consumption, so consumption survives restart. The snapshot
+    /// contains secrets: the callback must store it encrypted.
+    prekey_persist: Mutex<Option<Arc<dyn Fn(&[u8]) + Send + Sync>>>,
+    /// BLAKE3 hashes of Initiate payloads already accepted, per
+    /// peer. A captured Initiate replayed later must not reset
+    /// the installed ratchet (session rollback / denial of
+    /// service) or re-consume a one-time prekey. In-memory only:
+    /// after a restart, one-time consumption still blocks prekey
+    /// replays, but a legacy Initiate replay is only stopped
+    /// once it has been accepted again in this process.
+    accepted_initiates: Mutex<HashMap<String, HashSet<[u8; 32]>>>,
+    /// The most recent Respond frame per peer, with the hash of
+    /// the Initiate it answered: a retransmitted Initiate (the
+    /// Respond was lost) gets the same Respond back, without
+    /// reinstalling the ratchet or re-consuming a prekey.
+    last_respond: Mutex<HashMap<String, ([u8; 32], Vec<u8>)>>,
     /// Peers' public keys (and handshake hashes) for established or
     /// in-progress sessions, keyed by peer id.
     peer_keys: Mutex<HashMap<String, PeerSessionKeys>>,
@@ -289,6 +393,32 @@ impl HandledFrame {
 }
 
 impl MessagingSession {
+    /// The per-peer ratchet lock for `peer_id`, if a session is
+    /// installed. The map lock is released before the ratchet
+    /// lock is taken, so peers never block each other.
+    fn ratchet_for(&self, peer_id: &str) -> Result<Option<Arc<Mutex<Ratchet>>>> {
+        let ratchets = self.ratchets.lock().map_err(|e| lock_error(&e))?;
+        Ok(ratchets.get(peer_id).cloned())
+    }
+
+    /// Refuse a session with ourselves: a reflected handshake or
+    /// ratchet frame naming our own endpoint is never a peer.
+    /// (Own *other* devices have different endpoint ids and are
+    /// unaffected.)
+    fn reject_self_peer(&self, peer_id: &str) -> Result<()> {
+        if peer_id.is_empty() {
+            return Err(crate::MessagingError::Invalid(
+                "peer id must not be empty".into(),
+            ));
+        }
+        if peer_id == self.local_peer_id {
+            return Err(crate::MessagingError::Invalid(
+                "refusing a session with our own endpoint id (reflected frame)".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Create a session backed by `store`.
     #[must_use]
     pub fn new(local_peer_id: String, store: Arc<Store>) -> Self {
@@ -300,6 +430,10 @@ impl MessagingSession {
             groups: Mutex::new(HashMap::new()),
             local_keys: Mutex::new(None),
             pending_handshakes: Mutex::new(HashMap::new()),
+            prekey_store: Mutex::new(None),
+            prekey_persist: Mutex::new(None),
+            accepted_initiates: Mutex::new(HashMap::new()),
+            last_respond: Mutex::new(HashMap::new()),
             peer_keys: Mutex::new(HashMap::new()),
             device_identity: Mutex::new(HashMap::new()),
         }
@@ -314,7 +448,9 @@ impl MessagingSession {
         if let Ok(mut map) = self.device_identity.lock() {
             *map = aliases
                 .into_iter()
-                .filter(|(device, identity)| device != identity)
+                .filter(|(device, identity)| {
+                    device != identity && !device.is_empty() && !identity.is_empty()
+                })
                 .collect();
         }
     }
@@ -355,18 +491,96 @@ impl MessagingSession {
     /// [`MessagingSession::establish_session`] or
     /// [`MessagingSession::accept_session`].
     ///
+    /// Installing a *different* identity (key rotation) drops
+    /// every ratchet, pending handshake and peer-key record:
+    /// sessions established under the old identity must never be
+    /// silently continued under the new one.
+    ///
     /// # Errors
     ///
     /// Returns an error if the identity bytes cannot be parsed.
     pub fn set_local_identity(&self, identity: &Identity) -> Result<()> {
         let (kem, signing) = local_keys_from_identity(identity)?;
-        *self.local_keys.lock().map_err(|e| lock_error(&e))? = Some(LocalKeys { kem, signing });
+        let changed = {
+            let mut keys = self.local_keys.lock().map_err(|e| lock_error(&e))?;
+            let changed = keys.as_ref().is_some_and(|old| {
+                old.kem.public_key().to_bytes() != kem.public_key().to_bytes()
+                    || old.signing.verifying_key() != signing.verifying_key()
+            });
+            *keys = Some(LocalKeys { kem, signing });
+            changed
+        };
+        if changed {
+            self.ratchets.lock().map_err(|e| lock_error(&e))?.clear();
+            self.pending_handshakes
+                .lock()
+                .map_err(|e| lock_error(&e))?
+                .clear();
+            self.peer_keys.lock().map_err(|e| lock_error(&e))?.clear();
+            self.accepted_initiates
+                .lock()
+                .map_err(|e| lock_error(&e))?
+                .clear();
+            self.last_respond
+                .lock()
+                .map_err(|e| lock_error(&e))?
+                .clear();
+        }
         Ok(())
     }
 
     /// Whether [`MessagingSession::set_local_identity`] has been called.
+    #[must_use]
     pub fn has_local_identity(&self) -> bool {
         self.local_keys.lock().is_ok_and(|keys| keys.is_some())
+    }
+
+    /// Install the own prekey store plus the callback that
+    /// persists its snapshot (encrypted at rest — snapshots
+    /// contain secret keys) after every mutation: one-time
+    /// consumption, bundle allocation and signed-prekey rotation
+    /// must all survive restart, or a consumed one-time prekey
+    /// could be resurrected from a stale snapshot. The callback
+    /// must not call back into this session.
+    pub fn set_prekey_store(&self, store: PrekeyStore, persist: Arc<dyn Fn(&[u8]) + Send + Sync>) {
+        if let Ok(mut guard) = self.prekey_store.lock() {
+            *guard = Some(store);
+        }
+        if let Ok(mut guard) = self.prekey_persist.lock() {
+            *guard = Some(persist);
+        }
+    }
+
+    /// Whether a prekey store is installed.
+    #[must_use]
+    pub fn has_prekey_store(&self) -> bool {
+        self.prekey_store.lock().is_ok_and(|store| store.is_some())
+    }
+
+    /// Run `f` against the own prekey store, persisting the
+    /// snapshot afterwards (allocation/rotation/consumption are
+    /// mutations even when `f` looks read-only). `None` when no
+    /// store is installed.
+    pub fn with_prekey_store<T>(&self, f: impl FnOnce(&mut PrekeyStore) -> T) -> Option<T> {
+        let mut guard = self.prekey_store.lock().ok()?;
+        let store = guard.as_mut()?;
+        let out = f(store);
+        self.persist_prekey_snapshot(store);
+        Some(out)
+    }
+
+    /// Persist the current prekey-store snapshot via the callback
+    /// installed with [`MessagingSession::set_prekey_store`].
+    fn persist_prekey_snapshot(&self, store: &PrekeyStore) {
+        let persist = self
+            .prekey_persist
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        if let Some(persist) = persist {
+            let snapshot = store.to_bytes();
+            persist(&snapshot);
+        }
     }
 
     /// Run `f` with the local key material, or an error naming the
@@ -390,6 +604,13 @@ impl MessagingSession {
     /// shared secret is reused: every call generates fresh KEM and
     /// ephemeral material, so every session has fresh keys.
     ///
+    /// This is the legacy form with no prekey secret mixed into
+    /// the ratchet root; the resulting session is flagged
+    /// ([`MessagingSession::peer_used_one_time_prekey`] returns
+    /// `Some(false)`). Prefer
+    /// [`MessagingSession::establish_session_with_prekey`] when a
+    /// verified bundle was fetched.
+    ///
     /// Returns the [`HandshakeFrame::Initiate`] frame to send to the
     /// peer (over the node, or in memory via `Node::inject_frame`).
     /// The ratchet is installed only when the peer's reply is
@@ -405,29 +626,107 @@ impl MessagingSession {
         peer_kem_pub: &HybridKemPublicKey,
         peer_sig_pub: &HybridVerifyingKey,
     ) -> Result<HandshakeFrame> {
-        let frame = self.with_local_keys(|keys| {
-            let (msg1, state) = aether_crypto::noise::initiator_begin_session(
+        self.establish_session_with_prekey(peer_id, peer_kem_pub, peer_sig_pub, None)
+    }
+
+    /// Begin a session handshake mixing a prekey secret into the
+    /// ratchet root (PQXDH-style forward secrecy): `prekey` is the
+    /// `(secret, encapsulation)` pair from
+    /// `prekeys::encapsulate_to_bundle` against the peer's
+    /// verified bundle. The encapsulation travels as a trailer on
+    /// the Initiate frame; the responder decapsulates it against
+    /// its [`PrekeyStore`] and mixes the same secret in, so both
+    /// roots agree. Stripping or substituting the trailer derives
+    /// a different root — never a silently weaker same root.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no local identity is set, the peer is
+    /// ourselves, the encapsulation is mismatched, or the
+    /// handshake cannot be started. On error no pending state is
+    /// installed and any previous session is untouched.
+    pub fn establish_session_with_prekey(
+        &self,
+        peer_id: &str,
+        peer_kem_pub: &HybridKemPublicKey,
+        peer_sig_pub: &HybridVerifyingKey,
+        prekey: Option<(Zeroizing<[u8; 32]>, PrekeyEncapsulation)>,
+    ) -> Result<HandshakeFrame> {
+        self.reject_self_peer(peer_id)?;
+        if let Some((_, encapsulation)) = &prekey
+            && !encapsulation.one_time_consistent()
+        {
+            return Err(crate::MessagingError::Invalid(
+                "prekey encapsulation one-time id/ciphertext mismatch".into(),
+            ));
+        }
+        let (msg1, state) = self.with_local_keys(|keys| {
+            aether_crypto::noise::initiator_begin_session(
                 &keys.kem,
                 peer_kem_pub,
                 &keys.signing,
                 SESSION_PROLOGUE,
             )
-            .map_err(crate::MessagingError::Crypto)?;
-            self.pending_handshakes
-                .lock()
-                .map_err(|e| lock_error(&e))?
-                .insert(peer_id.to_string(), state);
-            self.peer_keys.lock().map_err(|e| lock_error(&e))?.insert(
+            .map_err(crate::MessagingError::Crypto)
+        })?;
+        let msg1_bytes = msg1.to_bytes();
+        let (payload, prekey_secret, used_one_time_prekey) = match prekey {
+            Some((secret, encapsulation)) => {
+                let used = encapsulation.used_one_time_prekey();
+                let mut payload =
+                    Vec::with_capacity(PREKEY_INITIATE_MAGIC.len() + 4 + msg1_bytes.len() + 2_300);
+                payload.extend_from_slice(PREKEY_INITIATE_MAGIC);
+                payload.extend_from_slice(
+                    &u32::try_from(msg1_bytes.len())
+                        .map_err(|_| {
+                            crate::MessagingError::Invalid("handshake message too long".into())
+                        })?
+                        .to_be_bytes(),
+                );
+                payload.extend_from_slice(&msg1_bytes);
+                payload.extend_from_slice(&encapsulation.to_bytes());
+                (payload, Some(secret), used)
+            }
+            None => (msg1_bytes.clone(), None, false),
+        };
+        self.pending_handshakes
+            .lock()
+            .map_err(|e| lock_error(&e))?
+            .insert(
                 peer_id.to_string(),
-                PeerSessionKeys {
-                    kem_public: peer_kem_pub.clone(),
-                    sig_public: peer_sig_pub.clone(),
-                    handshake_hash: None,
+                PendingHandshake {
+                    state,
+                    msg1_bytes,
+                    prekey_secret,
+                    used_one_time_prekey,
                 },
             );
-            Ok(HandshakeFrame::Initiate(msg1.to_bytes()))
-        })?;
-        Ok(frame)
+        // Record the peer keys, but keep the installed session's
+        // handshake hash / one-time flag until the new handshake
+        // actually completes — a failed rekey must not erase the
+        // evidence of the session still in use. Different keys
+        // (rotation) clear them: the old hash names a session
+        // with a different identity.
+        let mut peer_keys = self.peer_keys.lock().map_err(|e| lock_error(&e))?;
+        let (handshake_hash, used) = peer_keys
+            .get(peer_id)
+            .filter(|old| {
+                old.kem_public.to_bytes() == peer_kem_pub.to_bytes()
+                    && old.sig_public == *peer_sig_pub
+            })
+            .map_or((None, None), |old| {
+                (old.handshake_hash, old.used_one_time_prekey)
+            });
+        peer_keys.insert(
+            peer_id.to_string(),
+            PeerSessionKeys {
+                kem_public: peer_kem_pub.clone(),
+                sig_public: peer_sig_pub.clone(),
+                handshake_hash,
+                used_one_time_prekey: used,
+            },
+        );
+        Ok(HandshakeFrame::Initiate(payload))
     }
 
     /// Accept a session handshake from a peer, as responder.
@@ -440,6 +739,19 @@ impl MessagingSession {
     /// ratchet is installed immediately, so this side can decrypt
     /// messages as soon as the initiator completes its side.
     ///
+    /// A prekey trailer on the Initiate frame is decapsulated
+    /// against the installed [`PrekeyStore`] and mixed into the
+    /// ratchet root; the one-time secret is consumed (and the
+    /// snapshot persisted) only after the initiator's signature
+    /// and static key verify, so a captured bundle cannot be used
+    /// to burn one-time prekeys with garbage initiations. A
+    /// trailer with no store installed is refused, never ignored.
+    ///
+    /// Replay: an Initiate payload already accepted from this
+    /// peer never reinstalls a ratchet. A retransmission of the
+    /// most recent one gets the same Respond frame back; an older
+    /// replay is an error.
+    ///
     /// Returns the [`HandshakeFrame::Respond`] frame to send back to
     /// the peer.
     ///
@@ -447,7 +759,8 @@ impl MessagingSession {
     ///
     /// Returns an error if no local identity is set, the frame is
     /// not an initiate frame, or the signature, decapsulation, or
-    /// Noise handshake fails.
+    /// Noise handshake fails. On error the installed session (if
+    /// any) and the one-time prekey pool are untouched.
     pub fn accept_session(
         &self,
         peer_id: &str,
@@ -455,49 +768,130 @@ impl MessagingSession {
         peer_sig_pub: &HybridVerifyingKey,
         frame: &HandshakeFrame,
     ) -> Result<HandshakeFrame> {
+        self.reject_self_peer(peer_id)?;
         let HandshakeFrame::Initiate(payload) = frame else {
             return Err(crate::MessagingError::Invalid(format!(
                 "expected an initiate handshake frame from peer {peer_id}, got a respond frame"
             )));
         };
-        let msg1 = aether_crypto::noise::SessionHandshakeMessage1::from_bytes(payload)
+        let payload_hash = *blake3::hash(payload).as_bytes();
+        // Replay / retransmission handling before any crypto or
+        // state mutation.
+        {
+            let last = self.last_respond.lock().map_err(|e| lock_error(&e))?;
+            if let Some((hash, respond)) = last.get(peer_id)
+                && *hash == payload_hash
+            {
+                return Ok(HandshakeFrame::Respond(respond.clone()));
+            }
+        }
+        {
+            let accepted = self.accepted_initiates.lock().map_err(|e| lock_error(&e))?;
+            if accepted
+                .get(peer_id)
+                .is_some_and(|hashes| hashes.contains(&payload_hash))
+            {
+                return Err(crate::MessagingError::Invalid(format!(
+                    "replayed initiate handshake frame from peer {peer_id} refused"
+                )));
+            }
+        }
+        let (msg1_bytes, encapsulation) = parse_initiate_payload(payload)?;
+        let msg1 = aether_crypto::noise::SessionHandshakeMessage1::from_bytes(msg1_bytes)
             .map_err(crate::MessagingError::Crypto)?;
+        // Trial-decapsulate the prekey trailer without consuming
+        // the one-time secret; consumption happens below, after
+        // the initiator is authenticated. The store lock is held
+        // across the accept so a concurrent initiation cannot
+        // consume the same one-time prekey in between.
+        // Legacy initiations never touch the store: do not hold
+        // its lock across signature verification.
+        let mut prekey_guard = match &encapsulation {
+            Some(_) => Some(self.prekey_store.lock().map_err(|e| lock_error(&e))?),
+            None => None,
+        };
+        let (prekey_secret, used_one_time_prekey, consume_id) = match &encapsulation {
+            Some(encapsulation) => {
+                let Some(store) = prekey_guard.as_ref().and_then(|guard| guard.as_ref()) else {
+                    return Err(crate::MessagingError::Invalid(
+                        "initiate frame carries a prekey trailer but no prekey store is installed"
+                            .into(),
+                    ));
+                };
+                let secret = store
+                    .decapsulate_trial(encapsulation, now_millis(), false)
+                    .map_err(crate::MessagingError::from)?;
+                (
+                    Some(secret),
+                    encapsulation.used_one_time_prekey(),
+                    encapsulation.one_time_prekey_id,
+                )
+            }
+            None => (None, false, None),
+        };
         let (msg2, established) = self.with_local_keys(|keys| {
-            aether_crypto::noise::responder_accept_session(
+            aether_crypto::noise::responder_accept_session_with_prekey(
                 &msg1,
                 &keys.kem,
                 &keys.signing,
                 peer_kem_pub,
                 peer_sig_pub,
                 SESSION_PROLOGUE,
+                prekey_secret.as_deref(),
             )
             .map_err(crate::MessagingError::Crypto)
         })?;
+        // Initiator authenticated: now burn the one-time secret
+        // and persist, so consumption survives restart.
+        if let Some(store) = prekey_guard.as_mut().and_then(|guard| guard.as_mut()) {
+            store.consume_one_time(consume_id);
+            if consume_id.is_some() {
+                self.persist_prekey_snapshot(store);
+            }
+        }
+        drop(prekey_guard);
         let handshake_hash = established.handshake_hash;
-        self.ratchets
-            .lock()
-            .map_err(|e| lock_error(&e))?
-            .insert(peer_id.to_string(), established.into_ratchet());
+        let respond_bytes = msg2.to_bytes();
+        self.ratchets.lock().map_err(|e| lock_error(&e))?.insert(
+            peer_id.to_string(),
+            Arc::new(Mutex::new(established.into_ratchet())),
+        );
         self.peer_keys.lock().map_err(|e| lock_error(&e))?.insert(
             peer_id.to_string(),
             PeerSessionKeys {
                 kem_public: peer_kem_pub.clone(),
                 sig_public: peer_sig_pub.clone(),
                 handshake_hash: Some(handshake_hash),
+                used_one_time_prekey: Some(used_one_time_prekey),
             },
         );
-        Ok(HandshakeFrame::Respond(msg2.to_bytes()))
+        self.accepted_initiates
+            .lock()
+            .map_err(|e| lock_error(&e))?
+            .entry(peer_id.to_string())
+            .or_default()
+            .insert(payload_hash);
+        self.last_respond
+            .lock()
+            .map_err(|e| lock_error(&e))?
+            .insert(peer_id.to_string(), (payload_hash, respond_bytes.clone()));
+        Ok(HandshakeFrame::Respond(respond_bytes))
     }
 
     /// Complete a session handshake this side initiated, processing
     /// the responder's reply frame.
     ///
-    /// Verifies the responder's hybrid signature against
-    /// `peer_sig_pub` and installs the Double Ratchet (see
-    /// `aether-crypto` `noise::InitiatorSessionHandshake::finish`).
-    /// The previous ratchet for the peer, if any, is replaced only
-    /// here, on success — a failed or replayed reply leaves the old
-    /// session untouched.
+    /// The responder's hybrid signature is verified against
+    /// `peer_sig_pub` (which must match the key recorded at
+    /// [`MessagingSession::establish_session`] time) **before**
+    /// the pending handshake is consumed, so a forged or replayed
+    /// Respond frame cannot destroy a pending handshake or the
+    /// installed session. The previous ratchet for the peer, if
+    /// any, is replaced only on success. (A Respond that passes
+    /// the signature check but fails the Noise static-key check
+    /// does consume the pending handshake: that failure is
+    /// authenticated-peer behaviour, and a fresh
+    /// [`MessagingSession::establish_session`] recovers.)
     ///
     /// # Errors
     ///
@@ -510,6 +904,7 @@ impl MessagingSession {
         peer_sig_pub: &HybridVerifyingKey,
         frame: &HandshakeFrame,
     ) -> Result<()> {
+        self.reject_self_peer(peer_id)?;
         let HandshakeFrame::Respond(payload) = frame else {
             return Err(crate::MessagingError::Invalid(format!(
                 "expected a respond handshake frame from peer {peer_id}, got an initiate frame"
@@ -517,7 +912,43 @@ impl MessagingSession {
         };
         let msg2 = aether_crypto::noise::SessionHandshakeMessage2::from_bytes(payload)
             .map_err(crate::MessagingError::Crypto)?;
-        let state = self
+        // The completing key must be the key the handshake was
+        // begun against; a caller swapping keys mid-handshake
+        // would otherwise rebind the session to another identity.
+        {
+            let peer_keys = self.peer_keys.lock().map_err(|e| lock_error(&e))?;
+            if let Some(keys) = peer_keys.get(peer_id)
+                && keys.sig_public != *peer_sig_pub
+            {
+                return Err(crate::MessagingError::Invalid(format!(
+                    "respond frame for peer {peer_id} presented with a different signing key than the handshake began with"
+                )));
+            }
+        }
+        let msg1_bytes = {
+            let pending = self.pending_handshakes.lock().map_err(|e| lock_error(&e))?;
+            let Some(pending) = pending.get(peer_id) else {
+                return Err(crate::MessagingError::Invalid(format!(
+                    "no pending handshake for peer {peer_id}; establish a session before completing one"
+                )));
+            };
+            pending.msg1_bytes.clone()
+        };
+        // Pre-verify the responder signature over
+        // prologue || msg1 || msg2 fields (the exact bytes
+        // `noise` signs) while the pending state is still
+        // installed. finish_with_prekey verifies again; this
+        // pass exists so a bad signature mutates nothing.
+        let mut signed = Vec::with_capacity(SESSION_PROLOGUE.len() + msg1_bytes.len() + 92);
+        signed.extend_from_slice(SESSION_PROLOGUE);
+        signed.extend_from_slice(&msg1_bytes);
+        signed.extend_from_slice(&msg2.noise.ephemeral_public);
+        signed.extend_from_slice(&msg2.noise.encrypted_static);
+        let signature =
+            HybridSignature::from_bytes(&msg2.signature).map_err(crate::MessagingError::Crypto)?;
+        HybridSigningKeypair::verify(peer_sig_pub, &signed, &signature)
+            .map_err(crate::MessagingError::Crypto)?;
+        let pending = self
             .pending_handshakes
             .lock()
             .map_err(|e| lock_error(&e))?
@@ -527,18 +958,21 @@ impl MessagingSession {
                     "no pending handshake for peer {peer_id}; establish a session before completing one"
                 ))
             })?;
-        let established = state
-            .finish(&msg2, peer_sig_pub)
+        let used_one_time_prekey = pending.used_one_time_prekey;
+        let established = pending
+            .state
+            .finish_with_prekey(&msg2, peer_sig_pub, pending.prekey_secret.as_deref())
             .map_err(crate::MessagingError::Crypto)?;
         let handshake_hash = established.handshake_hash;
-        self.ratchets
-            .lock()
-            .map_err(|e| lock_error(&e))?
-            .insert(peer_id.to_string(), established.into_ratchet());
+        self.ratchets.lock().map_err(|e| lock_error(&e))?.insert(
+            peer_id.to_string(),
+            Arc::new(Mutex::new(established.into_ratchet())),
+        );
         if let Ok(mut peer_keys) = self.peer_keys.lock()
             && let Some(keys) = peer_keys.get_mut(peer_id)
         {
             keys.handshake_hash = Some(handshake_hash);
+            keys.used_one_time_prekey = Some(used_one_time_prekey);
         }
         Ok(())
     }
@@ -564,6 +998,19 @@ impl MessagingSession {
             })
     }
 
+    /// Whether the session installed for `peer_id` mixed in a
+    /// one-time prekey secret: `Some(true)` full PQXDH forward
+    /// secrecy, `Some(false)` legacy long-term-KEM or
+    /// signed-prekey-only (flagged, never silent), `None` no
+    /// completed session.
+    #[must_use]
+    pub fn peer_used_one_time_prekey(&self, peer_id: &str) -> Option<bool> {
+        self.peer_keys
+            .lock()
+            .ok()
+            .and_then(|keys| keys.get(peer_id).and_then(|k| k.used_one_time_prekey))
+    }
+
     /// Hybrid signing (verifying) key the session with
     /// `peer_id` was established against. Call signalling
     /// verifies the peer's detached hybrid signature against
@@ -583,6 +1030,7 @@ impl MessagingSession {
     }
 
     /// Whether a ratchet session exists for `peer_id`.
+    #[must_use]
     pub fn has_session(&self, peer_id: &str) -> bool {
         self.ratchets.lock().is_ok_and(|r| r.contains_key(peer_id))
     }
@@ -596,13 +1044,12 @@ impl MessagingSession {
     ///
     /// Returns an error when there is no session for the peer.
     pub fn rekey(&self, peer_id: &str) -> Result<()> {
-        let mut ratchets = self.ratchets.lock().map_err(|e| lock_error(&e))?;
-        let Some(ratchet) = ratchets.get_mut(peer_id) else {
+        let Some(ratchet) = self.ratchet_for(peer_id)? else {
             return Err(crate::MessagingError::Invalid(format!(
                 "no ratchet session established for peer {peer_id}; establish one before rekeying"
             )));
         };
-        ratchet.rekey();
+        ratchet.lock().map_err(|e| lock_error(&e))?.rekey();
         Ok(())
     }
 
@@ -637,12 +1084,13 @@ impl MessagingSession {
     /// current chain it is rekeyed (DH rotation) first, so long
     /// conversations rotate keys automatically.
     fn encrypt_for_peer(&self, peer_id: &str, plaintext: &[u8]) -> Result<Vec<u8>> {
-        let mut ratchets = self.ratchets.lock().map_err(|e| lock_error(&e))?;
-        let Some(ratchet) = ratchets.get_mut(peer_id) else {
+        self.reject_self_peer(peer_id)?;
+        let Some(ratchet) = self.ratchet_for(peer_id)? else {
             return Err(crate::MessagingError::Invalid(format!(
                 "no ratchet session established for peer {peer_id}; establish one before sending"
             )));
         };
+        let mut ratchet = ratchet.lock().map_err(|e| lock_error(&e))?;
         if ratchet.should_rekey() {
             ratchet.rekey();
         }
@@ -661,20 +1109,42 @@ impl MessagingSession {
     ///
     /// Returns an error if the operation fails.
     pub fn encrypt_envelope_for_peer(&self, peer_id: &str, envelope: &Envelope) -> Result<Vec<u8>> {
+        envelope.validate()?;
+        // Recipient binding: never encrypt a conversation's
+        // envelope to a peer who is not in that conversation
+        // (a wrong-address bug would otherwise leak the message
+        // to a third party under a conversation id they can
+        // file it into). Linked devices count as their identity;
+        // custom frames are exempt (contact/channel flows name
+        // conversations the recipient is not yet a member of),
+        // as are conversations with no local record yet.
+        if envelope.custom.is_none()
+            && !self.conversation_allows_peer(envelope.conversation_id, peer_id)?
+        {
+            return Err(crate::MessagingError::Invalid(format!(
+                "peer {peer_id} is not a member of conversation {}; refusing to encrypt its envelope to them",
+                envelope.conversation_id
+            )));
+        }
         let plaintext = zeroize::Zeroizing::new(serde_json::to_vec(envelope)?);
         self.encrypt_for_peer(peer_id, &plaintext)
     }
 
-    /// Decrypt ratchet bytes received from a peer.
+    /// Decrypt ratchet bytes received from a peer. The ratchet
+    /// itself is verify-before-mutate (trial copy, committed only
+    /// on AEAD success), so a forged or reflected frame cannot
+    /// advance the session.
     fn decrypt_for_peer(&self, peer_id: &str, bytes: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+        self.reject_self_peer(peer_id)?;
         let message = RatchetMessage::from_bytes(bytes).map_err(crate::MessagingError::Crypto)?;
-        let mut ratchets = self.ratchets.lock().map_err(|e| lock_error(&e))?;
-        let Some(ratchet) = ratchets.get_mut(peer_id) else {
+        let Some(ratchet) = self.ratchet_for(peer_id)? else {
             return Err(crate::MessagingError::Invalid(format!(
                 "no ratchet session established for peer {peer_id}; cannot decrypt their message"
             )));
         };
         ratchet
+            .lock()
+            .map_err(|e| lock_error(&e))?
             .decrypt(&message, RATCHET_MESSAGE_AAD)
             .map(zeroize::Zeroizing::new)
             .map_err(crate::MessagingError::Crypto)
@@ -843,10 +1313,23 @@ impl MessagingSession {
                     "unknown group {group_id}"
                 )));
             };
+            // Never hand the group key to a non-member: the
+            // recipient must be a member, or a linked device of
+            // one (canonical identity in the member list — this
+            // also covers our own other devices).
+            let canonical = self.canonical_identity(member_id);
+            if !group
+                .members
+                .iter()
+                .any(|member| member == member_id || member == &canonical)
+            {
+                return Err(crate::MessagingError::Invalid(format!(
+                    "peer {member_id} is not a member of group {group_id}; refusing to distribute its key"
+                )));
+            }
             (group.epoch, group.clone())
         };
-        let mut ratchets = self.ratchets.lock().map_err(|e| lock_error(&e))?;
-        let Some(ratchet) = ratchets.get_mut(member_id) else {
+        let Some(ratchet) = self.ratchet_for(member_id)? else {
             return Err(crate::MessagingError::Invalid(format!(
                 "no ratchet session established for peer {member_id}; establish one before sending"
             )));
@@ -854,14 +1337,23 @@ impl MessagingSession {
         // Sealed sender: AAD carries no group id. The receiver
         // learns which group this is only from the group-key-sealed
         // metadata, never from a plaintext frame field.
-        let message = group.distribute_key_for(ratchet, b"aether group-key v2")?;
+        let mut ratchet = ratchet.lock().map_err(|e| lock_error(&e))?;
+        let message = group.distribute_key_for(&mut ratchet, b"aether group-key v2")?;
         Ok((epoch, message.to_bytes()))
     }
 
     /// Accept a group key distributed by `sender_id` for `group_id`
     /// at `epoch`: decrypt it under the sender's 1:1 ratchet and
-    /// store a group session for the new key. Overwrites any older
-    /// session for the group.
+    /// store a group session for the new key. Never downgrades:
+    /// an epoch older than the installed one is refused before
+    /// the ratchet is touched, exactly like
+    /// [`MessagingSession::install_group_key`] — this path
+    /// previously overwrote a newer key with a replayed older
+    /// one. Prefer the sealed-metadata path
+    /// ([`MessagingSession::open_group_key_frame`] +
+    /// [`MessagingSession::install_group_key`]), where group id
+    /// and epoch are authenticated inside the frame; here they
+    /// are caller-supplied.
     ///
     /// # Errors
     ///
@@ -874,26 +1366,49 @@ impl MessagingSession {
         sender_id: &str,
         ratchet_bytes: &[u8],
     ) -> Result<()> {
+        self.reject_self_peer(sender_id)?;
+        if self
+            .group_epoch(group_id)
+            .is_some_and(|installed| epoch < installed)
+        {
+            return Err(crate::MessagingError::Invalid(format!(
+                "group key epoch {epoch} is older than the installed epoch"
+            )));
+        }
         let message =
             RatchetMessage::from_bytes(ratchet_bytes).map_err(crate::MessagingError::Crypto)?;
-        let mut ratchets = self.ratchets.lock().map_err(|e| lock_error(&e))?;
-        let Some(ratchet) = ratchets.get_mut(sender_id) else {
+        let Some(ratchet) = self.ratchet_for(sender_id)? else {
             return Err(crate::MessagingError::Invalid(format!(
                 "no ratchet session established for peer {sender_id}; cannot receive their group key"
             )));
         };
-        let key = GroupSession::receive_distributed_key(&message, ratchet, b"aether group-key v2")?;
-        drop(ratchets);
+        let key = {
+            let mut ratchet = ratchet.lock().map_err(|e| lock_error(&e))?;
+            GroupSession::receive_distributed_key(&message, &mut ratchet, b"aether group-key v2")?
+        };
         let mut group = GroupSession::new(
             group_id,
             vec![self.local_peer_id.clone(), sender_id.to_string()],
         );
         group.epoch = epoch;
         group.group_key = key;
-        self.groups
-            .lock()
-            .map_err(|e| lock_error(&e))?
-            .insert(group_id, group);
+        let mut groups = self.groups.lock().map_err(|e| lock_error(&e))?;
+        // Re-check under the lock: a newer epoch may have been
+        // installed while the ratchet decrypt ran.
+        if groups
+            .get(&group_id)
+            .is_some_and(|existing| epoch < existing.epoch)
+        {
+            return Err(crate::MessagingError::Invalid(format!(
+                "group key epoch {epoch} is older than the installed epoch"
+            )));
+        }
+        // Preserve the known member list on re-distribution
+        // instead of collapsing it to [us, sender].
+        if let Some(existing) = groups.get(&group_id) {
+            group.members.clone_from(&existing.members);
+        }
+        groups.insert(group_id, group);
         Ok(())
     }
 
@@ -957,16 +1472,17 @@ impl MessagingSession {
         ratchet_bytes: &[u8],
         metadata_ciphertext: &[u8],
     ) -> Result<(Zeroizing<[u8; 32]>, Vec<u8>)> {
+        self.reject_self_peer(sender_id)?;
         let message =
             RatchetMessage::from_bytes(ratchet_bytes).map_err(crate::MessagingError::Crypto)?;
+        let Some(ratchet) = self.ratchet_for(sender_id)? else {
+            return Err(crate::MessagingError::Invalid(format!(
+                "no ratchet session established for peer {sender_id}; cannot receive their group key"
+            )));
+        };
         let key = {
-            let mut ratchets = self.ratchets.lock().map_err(|e| lock_error(&e))?;
-            let Some(ratchet) = ratchets.get_mut(sender_id) else {
-                return Err(crate::MessagingError::Invalid(format!(
-                    "no ratchet session established for peer {sender_id}; cannot receive their group key"
-                )));
-            };
-            GroupSession::receive_distributed_key(&message, ratchet, b"aether group-key v2")?
+            let mut ratchet = ratchet.lock().map_err(|e| lock_error(&e))?;
+            GroupSession::receive_distributed_key(&message, &mut ratchet, b"aether group-key v2")?
         };
         let metadata =
             aether_crypto::aead::decrypt(&key, metadata_ciphertext, b"aether group metadata v2")
@@ -987,6 +1503,7 @@ impl MessagingSession {
         sender_id: &str,
         key: Zeroizing<[u8; 32]>,
     ) -> Result<()> {
+        self.reject_self_peer(sender_id)?;
         let mut groups = self.groups.lock().map_err(|e| lock_error(&e))?;
         // Never downgrade: a replayed key frame from an older
         // epoch (e.g. from a since-removed member) must not
@@ -1007,6 +1524,9 @@ impl MessagingSession {
         );
         group.epoch = epoch;
         group.group_key = key;
+        if let Some(existing) = groups.get(&group_id) {
+            group.members.clone_from(&existing.members);
+        }
         groups.insert(group_id, group);
         Ok(())
     }
@@ -1132,21 +1652,28 @@ impl MessagingSession {
         }
     }
 
-    /// The remote peer of a conversation (the member that is not us).
+    /// The remote peer of a direct conversation (the member that
+    /// is not us or one of our own devices). Group/channel
+    /// conversations have no single remote peer and are an error
+    /// here: callers must fan out per member or use the group
+    /// key, never encrypt a 1:1 envelope to an arbitrary member.
     fn remote_peer_of(&self, conversation_id: Uuid) -> Result<String> {
-        let conversations = self.store.list_conversations()?;
-        let Some(conversation) = conversations
-            .iter()
-            .find(|c| c.id == conversation_id.to_string())
-        else {
+        let Some(conversation) = self.store.get_conversation(&conversation_id.to_string())? else {
             return Err(crate::MessagingError::Invalid(format!(
                 "unknown conversation {conversation_id}"
             )));
         };
+        if conversation.kind != "direct" {
+            return Err(crate::MessagingError::Invalid(format!(
+                "conversation {conversation_id} is a {}, not a direct conversation; it has no single remote peer",
+                conversation.kind
+            )));
+        }
+        let canonical_local = self.canonical_identity(&self.local_peer_id);
         conversation
             .members
             .iter()
-            .find(|m| *m != &self.local_peer_id)
+            .find(|m| *m != &self.local_peer_id && self.canonical_identity(m) != canonical_local)
             .cloned()
             .ok_or_else(|| {
                 crate::MessagingError::Invalid(format!(
@@ -1394,19 +1921,60 @@ impl MessagingSession {
         self.handle_envelope(&peer_id, envelope)
     }
 
+    /// Whether `peer_id` may act in `conversation_id` at the
+    /// session layer: a conversation we hold a record for admits
+    /// only its members (a linked device counts as its identity)
+    /// and our own other devices; Saved Messages admits only our
+    /// own devices. A conversation with no record yet is allowed
+    /// through — the first direct message creates it, and the
+    /// app's accepted-contact gate decides whether the peer may
+    /// open one. This is defence in depth under that gate: a
+    /// peer must never inject into an existing conversation they
+    /// are not part of (a group they left, a direct chat with
+    /// someone else) even if a caller forgets the app gate.
+    fn conversation_allows_peer(&self, conversation_id: Uuid, peer_id: &str) -> Result<bool> {
+        let Some(record) = self.store.get_conversation(&conversation_id.to_string())? else {
+            return Ok(true);
+        };
+        let canonical_peer = self.canonical_identity(peer_id);
+        if canonical_peer == self.canonical_identity(&self.local_peer_id) {
+            return Ok(true);
+        }
+        if record.is_saved_messages {
+            return Ok(false);
+        }
+        Ok(record
+            .members
+            .iter()
+            .any(|member| member == peer_id || member == &canonical_peer))
+    }
+
     /// Ingest an already-authenticated envelope from `peer_id`.
     /// The live path decrypts the ratchet frame first; the DHT
-    /// Either way the envelope
-    /// sender must be the authenticated peer.
+    /// mailbox path authenticates the deposit. Either way the
+    /// envelope sender must be the authenticated peer, the
+    /// envelope must be structurally valid (exactly one payload,
+    /// inner/outer conversation agreement), and the peer must
+    /// belong to the conversation it acts in. Custom frames are
+    /// the one exemption from the conversation check: their
+    /// kinds carry their own authorisation in the app
+    /// (contact/channel/ephemeral-room flows name conversations
+    /// the sender is not yet a member of).
     ///
     /// # Errors
-    /// On sender mismatch or store failure.
+    /// On sender mismatch, invalid envelope, foreign
+    /// conversation, message-id collision, or store failure.
     pub fn handle_envelope(&self, peer_id: &str, envelope: Envelope) -> Result<HandledFrame> {
+        self.reject_self_peer(peer_id)?;
+        envelope.validate()?;
         let peer_id = peer_id.to_string();
         if envelope.sender != peer_id {
             return Err(crate::MessagingError::Invalid(
                 "envelope sender does not match the sending peer".into(),
             ));
+        }
+        if let Some(custom) = envelope.custom {
+            return Ok(HandledFrame::with_custom(custom));
         }
         if let Some(receipt) = envelope.receipt {
             // Only the authenticated peer may receipt, and only
@@ -1420,10 +1988,36 @@ impl MessagingSession {
             {
                 return Ok(HandledFrame::default());
             }
+            // A receipt is only meaningful for a message *we*
+            // sent, in the conversation the envelope names, from
+            // a member of it. Anything else (unknown id, another
+            // conversation's message, a message the peer sent
+            // themselves) is dropped, never surfaced as seen
+            // state.
+            let Some(record) = self.store.get_message(&receipt.message_id.to_string())? else {
+                return Ok(HandledFrame::default());
+            };
+            if record.conversation_id != envelope.conversation_id.to_string()
+                || self.canonical_identity(&record.sender_id)
+                    != self.canonical_identity(&self.local_peer_id)
+                || !self.conversation_allows_peer(envelope.conversation_id, &peer_id)?
+            {
+                return Ok(HandledFrame::default());
+            }
             self.mark_status(&receipt.message_id, receipt.status)?;
             return Ok(HandledFrame::with_receipt(receipt));
         }
         if let Some(reaction) = envelope.reaction {
+            // Unknown message (deleted for me, never arrived):
+            // drop quietly instead of erroring the receive loop.
+            let Some(record) = self.store.get_message(&reaction.message_id.to_string())? else {
+                return Ok(HandledFrame::default());
+            };
+            if let Ok(conversation_id) = Uuid::parse_str(&record.conversation_id)
+                && !self.conversation_allows_peer(conversation_id, &peer_id)?
+            {
+                return Ok(HandledFrame::default());
+            }
             self.apply_remote_reaction(
                 &peer_id,
                 reaction.message_id,
@@ -1433,6 +2027,9 @@ impl MessagingSession {
             return Ok(HandledFrame::default());
         }
         if let Some(edit) = envelope.edit {
+            if !self.message_conversation_allows_peer(edit.message_id, &peer_id)? {
+                return Ok(HandledFrame::default());
+            }
             // Authorised by identity, not endpoint: an edit
             // from any linked device of the author's identity
             // applies, exactly like a reaction copy. Without
@@ -1444,15 +2041,25 @@ impl MessagingSession {
             return Ok(HandledFrame::with_edit(outcome));
         }
         if let Some(delete) = envelope.delete {
+            if !self.message_conversation_allows_peer(delete.message_id, &peer_id)? {
+                return Ok(HandledFrame::default());
+            }
             let author = self.authorised_author(delete.message_id, &peer_id);
             let outcome = crate::delete::apply_remote_delete(&self.store, &author, &delete)?;
             if matches!(outcome, DeleteOutcome::Applied { .. }) {
                 // The message was tombstoned: drop it from the
                 // online retry queue too, so a message deleted before
                 // it was ever sent never goes out afterwards.
-                self.drop_queued(delete.message_id);
+                let _ = self.drop_queued(delete.message_id);
             }
             return Ok(HandledFrame::with_delete(outcome));
+        }
+        // Remaining payloads act in the envelope's conversation.
+        if !self.conversation_allows_peer(envelope.conversation_id, &peer_id)? {
+            return Err(crate::MessagingError::Invalid(format!(
+                "peer {peer_id} is not a member of conversation {}",
+                envelope.conversation_id
+            )));
         }
         if let Some(poll_create) = envelope.poll_create {
             let outcome =
@@ -1471,26 +2078,50 @@ impl MessagingSession {
             crate::pins::apply_remote_pin_state(&self.store, &pin_state)?;
             return Ok(HandledFrame::with_pin_state(pin_state));
         }
-        if let Some(custom) = envelope.custom {
-            return Ok(HandledFrame::with_custom(custom));
-        }
         if let Some(typing) = envelope.typing {
-            // The claimed typer must be the authenticated peer.
-            if typing.peer_id != peer_id {
-                return Ok(HandledFrame::default());
-            }
             return Ok(HandledFrame::with_typing(typing));
         }
         let Some(message) = envelope.message else {
             return Ok(HandledFrame::default());
         };
-        if message.sender_id != envelope.sender {
-            return Err(crate::MessagingError::Invalid(
-                "envelope sender does not match message sender".into(),
-            ));
+        // Duplicate / replay / id-collision guard. The store is
+        // an upsert: without this, re-delivering a message id
+        // overwrites the stored body (an edit that bypasses the
+        // edit frame, its window and its edited marker),
+        // resurrects a tombstone, or — with an id colliding
+        // with one of our own messages — flips its authorship
+        // to the peer. A genuine duplicate (same author
+        // identity, same conversation: per-device fan-out copies
+        // and mailbox re-delivery) is dropped quietly; a
+        // collision is refused.
+        if let Some(existing) = self.store.get_message(&message.id.to_string())? {
+            if self.canonical_identity(&existing.sender_id)
+                == self.canonical_identity(&message.sender_id)
+                && existing.conversation_id == message.conversation_id.to_string()
+            {
+                return Ok(HandledFrame::default());
+            }
+            return Err(crate::MessagingError::Invalid(format!(
+                "message id {} already exists with a different author or conversation",
+                message.id
+            )));
         }
         self.persist_message(&message, DeliveryStatus::Delivered)?;
         Ok(HandledFrame::with_message(message))
+    }
+
+    /// [`MessagingSession::conversation_allows_peer`] for the
+    /// conversation a stored message belongs to. Unknown message
+    /// is allowed through so the edit/delete handlers can report
+    /// their `UnknownMessage` outcome.
+    fn message_conversation_allows_peer(&self, message_id: Uuid, peer_id: &str) -> Result<bool> {
+        let Some(record) = self.store.get_message(&message_id.to_string())? else {
+            return Ok(true);
+        };
+        match Uuid::parse_str(&record.conversation_id) {
+            Ok(conversation_id) => self.conversation_allows_peer(conversation_id, peer_id),
+            Err(_) => Ok(false),
+        }
     }
 
     /// Persist a message record in the store.
@@ -1793,7 +2424,7 @@ impl MessagingSession {
     pub fn prepare_delete(&self, message_id: Uuid) -> Result<(MessageRecord, DeleteFrame)> {
         let (record, frame) =
             crate::delete::delete_message(&self.store, &self.local_peer_id, message_id)?;
-        self.drop_queued(message_id);
+        let _ = self.drop_queued(message_id);
         Ok((record, frame))
     }
 
@@ -1808,7 +2439,7 @@ impl MessagingSession {
     /// Returns an error only when the store itself fails.
     pub fn delete_for_me(&self, message_id: Uuid) -> Result<bool> {
         let deleted = crate::delete::delete_for_me(&self.store, message_id)?;
-        self.drop_queued(message_id);
+        let _ = self.drop_queued(message_id);
         Ok(deleted)
     }
 
@@ -2082,6 +2713,7 @@ impl MessagingSession {
     }
 
     /// Number of messages waiting in the online retry queue.
+    #[must_use]
     pub fn queued_count(&self) -> usize {
         self.queue.lock().map_or(0, |q| q.len())
     }
@@ -2090,6 +2722,7 @@ impl MessagingSession {
     /// send order, without removing them. The app's flush sends
     /// each one (see [`MessagingSession::send_existing_via_node`])
     /// and drops it from the queue on success.
+    #[must_use]
     pub fn queued_messages(&self) -> Vec<Message> {
         self.queue
             .lock()
@@ -2099,6 +2732,7 @@ impl MessagingSession {
     /// Drop one message from the in-memory online retry queue by id
     /// (after a store-based flush re-sent it). Returns `true`
     /// when a message was removed.
+    #[must_use]
     pub fn drop_queued(&self, message_id: Uuid) -> bool {
         self.queue.lock().is_ok_and(|mut q| q.remove(message_id))
     }
@@ -2122,6 +2756,7 @@ impl MessagingSession {
     }
 
     /// Current Unix time, for the UI.
+    #[must_use]
     pub fn now_millis(&self) -> u64 {
         now_millis()
     }
@@ -2962,6 +3597,7 @@ mod tests {
             .find(|m| m.id == id.to_string())
             .expect("sent message in history")
             .status
+            .clone()
     }
 
     #[tokio::test]
@@ -3845,5 +4481,182 @@ mod tests {
         assert_eq!(session.queued_count(), 1);
         assert_eq!(session.queued_messages()[0].id, forwarded.id);
         cleanup(&path);
+    }
+
+    #[test]
+    fn prekey_handshake_mixes_one_time_secret_and_replay_is_refused() {
+        use crate::prekeys::{PrekeyStore, encapsulate_to_bundle};
+        let (store_a, path_a) = temp_store("prekey-hs-a");
+        let (store_b, path_b) = temp_store("prekey-hs-b");
+        let (session_a, identity_a, session_b, identity_b) = two_sessions(&store_a, &store_b);
+        let now = now_millis();
+        let mut prekeys = PrekeyStore::new(&identity_b, now);
+        let bundle = prekeys.bundle(&identity_b, now, 3).unwrap();
+        assert_eq!(bundle.one_time_prekeys.len(), 3);
+        session_b.set_prekey_store(prekeys, Arc::new(|_: &[u8]| {}));
+        let prekey = encapsulate_to_bundle(&bundle, now, Some(&identity_b.fingerprint())).unwrap();
+        let frame1 = session_a
+            .establish_session_with_prekey(
+                "bob",
+                &identity_b.kem_public(),
+                &identity_b.signing_public(),
+                Some(prekey),
+            )
+            .unwrap();
+        let frame2 = session_b
+            .accept_session(
+                "alice",
+                &identity_a.kem_public(),
+                &identity_a.signing_public(),
+                &frame1,
+            )
+            .unwrap();
+        // Retransmitted Initiate: same Respond back, no ratchet
+        // reinstall, no second one-time consumption.
+        let frame2_again = session_b
+            .accept_session(
+                "alice",
+                &identity_a.kem_public(),
+                &identity_a.signing_public(),
+                &frame1,
+            )
+            .unwrap();
+        assert_eq!(frame2.payload(), frame2_again.payload());
+        session_a
+            .complete_session("bob", &identity_b.signing_public(), &frame2)
+            .unwrap();
+        assert_eq!(session_a.peer_used_one_time_prekey("bob"), Some(true));
+        assert_eq!(session_b.peer_used_one_time_prekey("alice"), Some(true));
+        // Exactly one one-time prekey was consumed.
+        assert_eq!(
+            session_b.with_prekey_store(|store| store.one_time_count()),
+            Some(19)
+        );
+        let conv = session_a.create_direct_conversation("bob", "chat").unwrap();
+        let bytes = session_a
+            .send_text(conv.id, "pqxdh hello", &[0u8; 32])
+            .unwrap();
+        let plain = session_b.decrypt_for_peer("alice", &bytes).unwrap();
+        let envelope: Envelope = serde_json::from_slice(&plain).unwrap();
+        assert_eq!(envelope.message.unwrap().text_body(), Some("pqxdh hello"));
+        // A fresh handshake supersedes; replaying the old Initiate
+        // afterwards is refused, not a session rollback.
+        handshake_pair(&session_a, &identity_a, &session_b, &identity_b);
+        assert_eq!(session_b.peer_used_one_time_prekey("alice"), Some(false));
+        assert!(
+            session_b
+                .accept_session(
+                    "alice",
+                    &identity_a.kem_public(),
+                    &identity_a.signing_public(),
+                    &frame1,
+                )
+                .is_err()
+        );
+        cleanup(&path_a);
+        cleanup(&path_b);
+    }
+
+    #[test]
+    fn forged_or_replayed_respond_does_not_destroy_pending_handshake() {
+        let (store_a, path_a) = temp_store("forged-respond-a");
+        let (store_b, path_b) = temp_store("forged-respond-b");
+        let (session_a, identity_a, session_b, identity_b) = two_sessions(&store_a, &store_b);
+        let frame1 = session_a
+            .establish_session(
+                "bob",
+                &identity_b.kem_public(),
+                &identity_b.signing_public(),
+            )
+            .unwrap();
+        let stale_respond = session_b
+            .accept_session(
+                "alice",
+                &identity_a.kem_public(),
+                &identity_a.signing_public(),
+                &frame1,
+            )
+            .unwrap();
+        // Alice starts a fresh handshake; the stale Respond must
+        // fail signature pre-verification and leave the new
+        // pending handshake intact.
+        let frame1_new = session_a
+            .establish_session(
+                "bob",
+                &identity_b.kem_public(),
+                &identity_b.signing_public(),
+            )
+            .unwrap();
+        assert!(
+            session_a
+                .complete_session("bob", &identity_b.signing_public(), &stale_respond)
+                .is_err()
+        );
+        let frame2_new = session_b
+            .accept_session(
+                "alice",
+                &identity_a.kem_public(),
+                &identity_a.signing_public(),
+                &frame1_new,
+            )
+            .unwrap();
+        session_a
+            .complete_session("bob", &identity_b.signing_public(), &frame2_new)
+            .unwrap();
+        assert!(session_a.has_session("bob"));
+        cleanup(&path_a);
+        cleanup(&path_b);
+    }
+
+    #[test]
+    fn handle_envelope_refuses_foreign_conversation_and_id_overwrite() {
+        let (store_a, path_a) = temp_store("foreign-conv-a");
+        let (store_b, path_b) = temp_store("foreign-conv-b");
+        let (session_a, identity_a, session_b, identity_b) = two_sessions(&store_a, &store_b);
+        handshake_pair(&session_a, &identity_a, &session_b, &identity_b);
+        let conv = session_b
+            .create_direct_conversation("alice", "chat")
+            .unwrap();
+        let foreign = session_b
+            .create_direct_conversation("carol", "not alice")
+            .unwrap();
+        // Alice injects into Bob's conversation with Carol.
+        let injected = Message::text(foreign.id, "alice".to_string(), "injected".to_string());
+        assert!(
+            session_b
+                .handle_envelope("alice", Envelope::for_message("alice".into(), injected))
+                .is_err()
+        );
+        // Legit message, then a same-id overwrite attempt: the
+        // duplicate is dropped and the stored body is unchanged.
+        let message = Message::text(conv.id, "alice".to_string(), "original".to_string());
+        let message_id = message.id;
+        let handled = session_b
+            .handle_envelope("alice", Envelope::for_message("alice".into(), message))
+            .unwrap();
+        assert!(handled.message.is_some());
+        let mut overwrite = Message::text(conv.id, "alice".to_string(), "rewritten".to_string());
+        overwrite.id = message_id;
+        let handled = session_b
+            .handle_envelope("alice", Envelope::for_message("alice".into(), overwrite))
+            .unwrap();
+        assert!(handled.message.is_none(), "duplicate must be dropped");
+        let history = session_b.history(conv.id).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].body, "original");
+        // Multi-payload envelope is refused, never partially applied.
+        let mut smuggled = Envelope::for_message(
+            "alice".into(),
+            Message::text(conv.id, "alice".to_string(), "smuggled".to_string()),
+        );
+        smuggled.receipt = Some(Receipt {
+            message_id,
+            peer_id: "alice".to_string(),
+            status: DeliveryStatus::Read,
+            created_millis: 1,
+        });
+        assert!(session_b.handle_envelope("alice", smuggled).is_err());
+        cleanup(&path_a);
+        cleanup(&path_b);
     }
 }

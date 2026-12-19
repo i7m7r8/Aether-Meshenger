@@ -270,29 +270,46 @@ impl PrekeyBundle {
         {
             return Err(invalid("prekey bundle fingerprint mismatch"));
         }
-        HybridVerifyingKey::from_bytes(&self.identity.signing_public)?;
-        HybridKemPublicKey::from_bytes(&self.identity.kem_public)?;
-        HybridKemPublicKey::from_bytes(&self.signed_prekey.kem_public)?;
-        self.verify_freshness(now_millis)?;
         if self.one_time_prekeys.len() > MAX_ONE_TIME_PREKEYS {
             return Err(invalid(format!(
                 "bundle carries {} one-time prekeys, max {MAX_ONE_TIME_PREKEYS}",
                 self.one_time_prekeys.len()
             )));
         }
-        let mut seen = std::collections::HashSet::new();
-        for prekey in &self.one_time_prekeys {
-            if prekey.id == 0 || !seen.insert(prekey.id) {
-                return Err(invalid("duplicate or zero one-time prekey id"));
-            }
-            HybridKemPublicKey::from_bytes(&prekey.kem_public)?;
-        }
         if self.signed_prekey.id == 0 {
             return Err(invalid("zero signed prekey id"));
         }
-        let signature = HybridSignature::from_bytes(&self.signature)?;
+        self.verify_freshness(now_millis)?;
+        // Signature first, before parsing every one-time key: a
+        // bundle is peer-supplied, and key-shape parsing of up to
+        // MAX_ONE_TIME_PREKEYS keys must not be reachable with an
+        // unauthenticated bundle (CPU denial of service). Only the
+        // identity keys needed to verify are parsed before this.
         let verifying = HybridVerifyingKey::from_bytes(&self.identity.signing_public)?;
+        let signature = HybridSignature::from_bytes(&self.signature)?;
         HybridSigningKeypair::verify(&verifying, &self.signing_bytes(), &signature)?;
+        HybridKemPublicKey::from_bytes(&self.identity.kem_public)?;
+        HybridKemPublicKey::from_bytes(&self.signed_prekey.kem_public)?;
+        if self.signed_prekey.kem_public == self.identity.kem_public {
+            return Err(invalid(
+                "signed prekey reuses the identity KEM key (no forward secrecy)",
+            ));
+        }
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut seen_keys = std::collections::HashSet::new();
+        seen_keys.insert(self.identity.kem_public.as_slice());
+        seen_keys.insert(self.signed_prekey.kem_public.as_slice());
+        for prekey in &self.one_time_prekeys {
+            if prekey.id == 0 || !seen_ids.insert(prekey.id) {
+                return Err(invalid("duplicate or zero one-time prekey id"));
+            }
+            if !seen_keys.insert(prekey.kem_public.as_slice()) {
+                return Err(invalid(
+                    "one-time prekey reuses another prekey/identity KEM key",
+                ));
+            }
+            HybridKemPublicKey::from_bytes(&prekey.kem_public)?;
+        }
         Ok(())
     }
 
@@ -403,7 +420,15 @@ impl PrekeyEncapsulation {
     /// this; never let it pass silently.
     #[must_use]
     pub fn used_one_time_prekey(&self) -> bool {
-        self.one_time_prekey_id.is_some()
+        self.one_time_prekey_id.is_some() && self.one_time_ciphertext.is_some()
+    }
+
+    /// Whether the one-time id and ciphertext agree (both present
+    /// or both absent). A mismatch is malformed, never a silent
+    /// downgrade to signed-only.
+    #[must_use]
+    pub fn one_time_consistent(&self) -> bool {
+        self.one_time_prekey_id.is_some() == self.one_time_ciphertext.is_some()
     }
 
     /// Serialise for transport to the responder (in practice inside
@@ -738,12 +763,21 @@ impl PrekeyStore {
     /// [`PrekeyError::Invalid`] if `owner` is not this store's
     /// identity — a bundle signed by the wrong identity would
     /// verify against the wrong fingerprint.
+    /// [`PrekeyError::ExpiredBundle`] if the signed prekey has
+    /// expired (rotate via [`PrekeyStore::maintain`] first). A
+    /// failed handout allocates nothing.
     pub fn bundle(
         &mut self,
         owner: &Identity,
         now_millis: u64,
         max_one_time: usize,
     ) -> Result<PrekeyBundle> {
+        if owner.fingerprint() != self.owner_fingerprint {
+            return Err(invalid("prekey store belongs to a different identity"));
+        }
+        if now_millis >= self.signed.expires_at_millis {
+            return Err(PrekeyError::ExpiredBundle);
+        }
         let unallocated: Vec<u32> = self
             .one_time
             .keys()
@@ -751,10 +785,14 @@ impl PrekeyStore {
             .take(max_one_time.min(MAX_ONE_TIME_PREKEYS))
             .copied()
             .collect();
+        let bundle = self.build_bundle(owner, &unallocated)?;
+        // Allocate only once the bundle actually built: a failed
+        // handout must not block these one-time prekeys for the
+        // allocation TTL.
         for id in &unallocated {
             self.allocated_at.insert(*id, now_millis);
         }
-        self.build_bundle(owner, &unallocated)
+        Ok(bundle)
     }
 
     fn build_bundle(&self, owner: &Identity, one_time_ids: &[u32]) -> Result<PrekeyBundle> {
@@ -808,6 +846,28 @@ impl PrekeyStore {
         now_millis: u64,
         require_one_time: bool,
     ) -> Result<Zeroizing<[u8; 32]>> {
+        let root = self.decapsulate_trial(encapsulation, now_millis, require_one_time)?;
+        self.consume_one_time(encapsulation.one_time_prekey_id);
+        Ok(root)
+    }
+
+    /// [`PrekeyStore::decapsulate`] without consuming the one-time
+    /// secret. The session layer runs this first, authenticates
+    /// the initiator's handshake, and only then calls
+    /// [`PrekeyStore::consume_one_time`] — otherwise anyone who
+    /// captured a bundle could burn its one-time prekeys by
+    /// attaching the encapsulation to a garbage initiation, since
+    /// hybrid decapsulation of a well-formed-length ciphertext
+    /// succeeds (implicit rejection) for arbitrary bytes.
+    pub(crate) fn decapsulate_trial(
+        &self,
+        encapsulation: &PrekeyEncapsulation,
+        now_millis: u64,
+        require_one_time: bool,
+    ) -> Result<Zeroizing<[u8; 32]>> {
+        if !encapsulation.one_time_consistent() {
+            return Err(invalid("one-time id/ciphertext mismatch"));
+        }
         if require_one_time && !encapsulation.used_one_time_prekey() {
             return Err(PrekeyError::OneTimePrekeyRequired);
         }
@@ -824,25 +884,38 @@ impl PrekeyStore {
                     .ok_or(PrekeyError::UnknownPrekey(id))?;
                 Some(keypair.decapsulate(ciphertext)?)
             }
-            (None, None) => None,
-            _ => return Err(invalid("one-time id/ciphertext mismatch")),
+            _ => None,
         };
-        // Both decapsulations succeeded: consume the one-time secret.
-        if let Some(id) = encapsulation.one_time_prekey_id {
-            self.one_time.remove(&id);
-            self.allocated_at.remove(&id);
-        }
-        let root = combine_secrets(
-            &self.owner_fingerprint.clone(),
+        Ok(combine_secrets(
+            &self.owner_fingerprint,
             encapsulation,
             &signed_secret,
             one_time_secret.as_ref(),
-        );
-        Ok(root)
+        ))
+    }
+
+    /// Delete a one-time secret after the session it seeded has
+    /// been authenticated. Idempotent; `None` is a no-op.
+    pub(crate) fn consume_one_time(&mut self, one_time_prekey_id: Option<u32>) {
+        if let Some(id) = one_time_prekey_id {
+            self.one_time.remove(&id);
+            self.allocated_at.remove(&id);
+        }
     }
 
     fn signed_keypair(&self, id: u32, now_millis: u64) -> Result<&HybridKemKeypair> {
-        if self.signed.id == id {
+        // The current generation stays decapsulatable for the same
+        // grace the previous generation gets after rotation (an
+        // initiation made against a then-valid bundle may arrive
+        // after expiry), but not forever: if maintain() never ran,
+        // an ancient signed secret must stop seeding sessions.
+        if self.signed.id == id
+            && now_millis
+                < self
+                    .signed
+                    .expires_at_millis
+                    .saturating_add(PREVIOUS_SIGNED_PREKEY_GRACE_MILLIS)
+        {
             return Ok(&self.signed.keypair);
         }
         if let Some(previous) = &self.previous
@@ -895,12 +968,18 @@ impl PrekeyStore {
         reader.expect_magic(STORE_MAGIC)?;
         let owner_fingerprint = String::from_utf8(reader.field()?)
             .map_err(|_| invalid("owner fingerprint is not UTF-8"))?;
+        decode_fingerprint(&owner_fingerprint)?;
         let signed = read_stored_signed(&mut reader)?;
         let previous = match reader.u8()? {
             0 => None,
             1 => Some(read_stored_signed(&mut reader)?),
             other => return Err(invalid(format!("bad previous flag {other}"))),
         };
+        if previous.as_ref().is_some_and(|prev| prev.id == signed.id) {
+            return Err(invalid(
+                "previous signed prekey id duplicates the current generation",
+            ));
+        }
         let count = reader.u32()?;
         if usize::try_from(count).unwrap_or(usize::MAX) > MAX_ONE_TIME_PREKEYS {
             return Err(invalid("one-time prekey count exceeds maximum"));
@@ -953,15 +1032,21 @@ fn read_stored_signed(reader: &mut Reader<'_>) -> Result<StoredSignedPrekey> {
     }
     let mlkem_secret = reader.field()?;
     let x25519_secret = reader.array::<32>()?;
+    let created_at_millis = reader.u64()?;
+    let expires_at_millis = reader.u64()?;
+    let retained_until_millis = reader.u64()?;
+    if expires_at_millis <= created_at_millis || retained_until_millis < created_at_millis {
+        return Err(invalid("stored signed prekey has inverted timestamps"));
+    }
     Ok(StoredSignedPrekey {
         id,
         keypair: HybridKemKeypair::from_secret_bytes(
             Zeroizing::new(mlkem_secret),
             Zeroizing::new(x25519_secret),
         )?,
-        created_at_millis: reader.u64()?,
-        expires_at_millis: reader.u64()?,
-        retained_until_millis: reader.u64()?,
+        created_at_millis,
+        expires_at_millis,
+        retained_until_millis,
     })
 }
 
@@ -994,6 +1079,10 @@ pub fn rendezvous_epoch(now_millis: u64) -> u64 {
 }
 
 fn derive_infohash(ikm: &[u8], epoch: u64, purpose: RendezvousPurpose) -> [u8; INFOHASH_LEN] {
+    debug_assert!(
+        ikm.len() >= 32,
+        "rendezvous ikm must carry at least 32 bytes of entropy"
+    );
     let mut info = RENDEZVOUS_INFO.to_vec();
     info.push(0);
     info.extend_from_slice(purpose.domain());
@@ -1076,7 +1165,9 @@ fn lookup_infohashes_from_ikm(
     purpose: RendezvousPurpose,
 ) -> Vec<(u64, [u8; INFOHASH_LEN])> {
     let epoch = rendezvous_epoch(now_millis);
-    [epoch.saturating_sub(1), epoch, epoch.saturating_add(1)]
+    let mut epochs = vec![epoch.saturating_sub(1), epoch, epoch.saturating_add(1)];
+    epochs.dedup();
+    epochs
         .into_iter()
         .map(|e| (e, derive_infohash(ikm, e, purpose)))
         .collect()
@@ -1125,7 +1216,9 @@ fn announce_infohashes_from_ikm(
     let into_epoch = now_millis % RENDEZVOUS_EPOCH_MILLIS;
     if RENDEZVOUS_EPOCH_MILLIS - into_epoch <= 10 * 60 * 1000 {
         let next = epoch.saturating_add(1);
-        out.push((next, derive_infohash(ikm, next, purpose)));
+        if next != epoch {
+            out.push((next, derive_infohash(ikm, next, purpose)));
+        }
     }
     out
 }
@@ -1134,15 +1227,29 @@ fn decode_fingerprint(fingerprint_hex: &str) -> Result<[u8; 32]> {
     if fingerprint_hex.len() != 64 {
         return Err(invalid("fingerprint must be 64 hex characters"));
     }
+    // Byte-wise, never &str slicing: a 64-byte multibyte string
+    // would slice across a char boundary and panic on peer input.
+    fn nibble(byte: u8) -> Result<u8> {
+        match byte {
+            b'0'..=b'9' => Ok(byte - b'0'),
+            b'a'..=b'f' => Ok(byte - b'a' + 10),
+            b'A'..=b'F' => Ok(byte - b'A' + 10),
+            _ => Err(invalid("fingerprint is not hex")),
+        }
+    }
+    let bytes = fingerprint_hex.as_bytes();
     let mut out = [0u8; 32];
     for (i, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&fingerprint_hex[i * 2..i * 2 + 2], 16)
-            .map_err(|_| invalid("fingerprint is not hex"))?;
+        *byte = (nibble(bytes[i * 2])? << 4) | nibble(bytes[i * 2 + 1])?;
     }
     Ok(out)
 }
 
 fn write_field(out: &mut Vec<u8>, field: &[u8]) {
+    debug_assert!(
+        u32::try_from(field.len()).is_ok(),
+        "field longer than u32::MAX would truncate its length prefix"
+    );
     out.extend_from_slice(&u32::try_from(field.len()).unwrap_or(u32::MAX).to_be_bytes());
     out.extend_from_slice(field);
 }
@@ -1433,5 +1540,43 @@ mod tests {
             announces[1].1,
             rendezvous_infohash(&fingerprint, epoch + 1, RendezvousPurpose::Presence).unwrap()
         );
+    }
+
+    #[test]
+    fn decode_fingerprint_multibyte_input_errors_instead_of_panicking() {
+        // 64 bytes, 32 chars: byte-offset &str slicing would panic.
+        let multibyte = "\u{e9}".repeat(32);
+        assert_eq!(multibyte.len(), 64);
+        assert!(decode_fingerprint(&multibyte).is_err());
+        assert!(rendezvous_infohash(&multibyte, 0, RendezvousPurpose::Presence).is_err());
+    }
+
+    #[test]
+    fn failed_bundle_handout_does_not_burn_allocation() {
+        let owner = Identity::generate();
+        let stranger = Identity::generate();
+        let now = 1_800_000_000_000;
+        let mut store = PrekeyStore::new(&owner, now);
+        assert!(store.bundle(&stranger, now, 3).is_err());
+        assert_eq!(store.allocated_one_time_count(), 0);
+        // Expired signed prekey: refuse to mint, allocate nothing.
+        let expired = now + SIGNED_PREKEY_VALIDITY_MILLIS;
+        assert!(matches!(
+            store.bundle(&owner, expired, 3),
+            Err(PrekeyError::ExpiredBundle)
+        ));
+        assert_eq!(store.allocated_one_time_count(), 0);
+    }
+
+    #[test]
+    fn verify_refuses_prekey_reusing_signed_or_identity_key() {
+        let owner = Identity::generate();
+        let now = 1_800_000_000_000;
+        let mut store = PrekeyStore::new(&owner, now);
+        let mut bundle = store.bundle(&owner, now, 2).unwrap();
+        bundle.one_time_prekeys[0].kem_public = bundle.signed_prekey.kem_public.clone();
+        bundle.signature = owner.sign(&bundle.signing_bytes()).to_bytes();
+        let err = bundle.verify(now, None).unwrap_err();
+        assert!(err.to_string().contains("reuses"), "error: {err}");
     }
 }
