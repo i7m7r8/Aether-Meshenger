@@ -32,7 +32,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use aether_crypto::aead::{decrypt, derive_key, encrypt};
 use aether_crypto::{
-    HybridKemPublicKey, HybridVerifyingKey, Identity, PublicIdentity, safety_number,
+    HybridKemPublicKey, HybridVerifyingKey, Identity, PublicIdentity, SecretString, safety_number,
 };
 #[cfg(target_os = "android")]
 use aether_media::ChannelScreenCapture;
@@ -102,6 +102,16 @@ mod invite_qr;
 #[allow(dead_code)]
 mod qr_scan;
 
+/// Call-screen geometry (`src/call_screen_geometry.rs`): stable
+/// camera-tile size + safe-area marking, pure and headlessly
+/// tested. Declared unconditionally so its tests run on host;
+/// the Slint layout mirrors these constants, so dead-code
+/// warnings are allowed here as for `mod invite_qr` above.
+/// (Found orphaned — file present, never declared — by the
+/// feature-tombstone guard audit, 2026-12-19.)
+#[allow(dead_code)]
+mod call_screen_geometry;
+
 /// libc++ `__hash_memory` compatibility shim (`src/libcxx_hash_memory.rs`):
 /// defines the one libc++ symbol the prebuilt Skia binary needs on
 /// Android (`std::__ndk1::__hash_memory`, missing from NDK 27.2's
@@ -157,6 +167,9 @@ mod call_coach_app;
 /// likely cause + next step, copyable report with no peer
 /// id / IP. Shown only after a failure, never on hangup.
 mod call_diagnostics_app;
+/// Call forking to a peer identity's linked devices,
+/// first answer wins (`src/call_fork_app.rs`).
+mod call_fork_app;
 /// Pre-call connection check (`src/call_readiness_app.rs`):
 /// local-facts pre-flight (route/session/presence/permissions/
 /// relay policy) before capture or WebRTC setup starts.
@@ -177,6 +190,7 @@ mod calls_app;
 mod capabilities_app;
 /// Contact-request + presence app wiring.
 mod channel_app;
+mod channel_history_app;
 mod constellation_app;
 mod contact_presence;
 /// Cover-traffic wiring (`src/cover_traffic_app.rs`): opt-in
@@ -207,6 +221,10 @@ mod file_transfer_app;
 /// Group-call app wiring (`src/group_call_app.rs`): manager,
 /// invite fan-out frames, per-leg PeerConnection registry.
 mod group_call_app;
+/// Group-call invite forking to every device of each
+/// roster identity, identity-level join dedupe
+/// (`src/group_fork_app.rs`).
+mod group_fork_app;
 mod group_media_app;
 /// Hybrid signatures for group invite / roster frames
 /// (`src/group_roster_signature_app.rs`): recipient-bound
@@ -232,6 +250,12 @@ mod linked_devices_app;
 /// alerts (`src/location_trail_app.rs`).
 mod location_trail_app;
 mod media_gallery_app;
+/// Storage usage manager (`src/storage_usage_app.rs`):
+/// measured data-dir breakdown, largest chats, and safe
+/// two-tap cleanup (cache / exports / orphans / chat media).
+/// Signal-style media send quality (`src/media_quality_app.rs`):
+/// Standard / High / Original photo + Android video transcode.
+mod media_quality_app;
 /// Chat media viewer (`src/media_viewer_app.rs`): full-screen
 /// photo/video, same in-app player as stories.
 mod media_viewer_app;
@@ -312,16 +336,17 @@ mod route_hops_app;
 /// persisted warning when an accepted contact's identity key
 /// changes (reinstall / impersonation), until re-verified.
 mod safety_change_app;
+/// Signal-style search filter chips (`src/search_filters_app.rs`):
+/// sender / date / kind codes from the chip bar under the
+/// search pill, resolved to matching conversations.
+mod search_filters_app;
 mod sos_app;
-/// Storage usage manager (`src/storage_usage_app.rs`):
-/// measured data-dir breakdown, largest chats, and safe
-/// two-tap cleanup (cache / exports / orphans / chat media).
 mod storage_usage_app;
 mod stories_app;
+mod story_dht_app;
 /// Emergency SOS mesh broadcast + trusted circle
 /// (`src/sos_app.rs`): signed alerts to the trusted circle,
 /// hop-by-hop relay through overlapping circles, ack/cancel.
-mod story_dht_app;
 /// Android TalkBack bridge (`src/talkback_bridge_app.rs`):
 /// Slint's Android backend ships no accessibility, so the
 /// accessible tree is snapshotted through `ElementHandle` and
@@ -1456,6 +1481,24 @@ pub struct ExtraSettings {
     /// pauses on metered links and low battery.
     #[serde(default)]
     pub cover_traffic: u8,
+    /// Signal-style auto-delete old media (Settings -> Data
+    /// & storage): delete this device's media files whose
+    /// newest referencing message is older than this many
+    /// days (0 = never, the default; 30 | 90 | 180 | 365).
+    /// Messages stay; only the local file goes, exactly like
+    /// the manual per-chat media cleanup. Sticker-pack,
+    /// scheduled-send and pinned-message media, files outside
+    /// the data directory, and files another record shares
+    /// are never swept (see `storage_usage_app`).
+    #[serde(default)]
+    pub auto_delete_media_days: u32,
+    /// Signal-style media send quality (Settings -> Data &
+    /// storage): "standard" (default, longest edge 2048,
+    /// JPEG q80) | "high" (4096, q90) | "original"
+    /// (untouched). Photos everywhere; video transcoded
+    /// on Android only (see `media_quality_app`).
+    #[serde(default = "default_media_send_quality")]
+    pub media_send_quality: String,
 }
 
 fn default_username_privacy() -> String {
@@ -1492,6 +1535,10 @@ fn default_presence_privacy() -> String {
 
 fn default_story_privacy() -> String {
     "contacts".to_string()
+}
+
+fn default_media_send_quality() -> String {
+    "standard".to_string()
 }
 
 fn default_strip_media_metadata() -> bool {
@@ -2739,6 +2786,8 @@ impl Default for ExtraSettings {
             rename_attachments: true,
             spatial_audio: false,
             cover_traffic: 0,
+            auto_delete_media_days: 0,
+            media_send_quality: default_media_send_quality(),
         }
     }
 }
@@ -3455,13 +3504,7 @@ struct PendingStreamingBackup {
     file: robius_file_picker::LocalFile,
     reg_lock: Option<registration_lock::RegistrationLockRecord>,
     expected: backup_stream_app::ExpectedBackup,
-    passphrase: String,
-}
-
-impl Drop for PendingStreamingBackup {
-    fn drop(&mut self) {
-        crate::app_lock::wipe_pin_string(&mut self.passphrase);
-    }
+    passphrase: SecretString,
 }
 
 static PENDING_STREAMING_BACKUP: std::sync::Mutex<Option<PendingStreamingBackup>> =
@@ -3727,6 +3770,10 @@ struct MessageWindow {
     shown: usize,
     /// A load-older is waiting for its refresh to anchor.
     anchor_pending: bool,
+    /// Search-result jump target: the next refresh grows the
+    /// window until this message is loaded, then anchors
+    /// scroll on its row instead of the bottom.
+    jump_message_id: Option<String>,
     /// Monotonic triggers the UI watches to scroll.
     bottom_trigger: i32,
     anchor_trigger: i32,
@@ -3926,6 +3973,11 @@ pub struct AppState {
     /// receiver, replay window, retired call ids). Retained
     /// after hangup until the next offer replaces it.
     call_signaling: Mutex<call_signaling_app::CallSignalingBook>,
+    /// Caller-side call fork: every known device of the
+    /// dialled identity ringing at once, first answer
+    /// wins, losers cancelled (see [`call_fork_app`]).
+    /// `None` when no outgoing 1:1 call is forked.
+    call_fork: Mutex<Option<call_fork_app::CallFork>>,
     /// Per-(peer, group call) hybrid-signed group-leg
     /// signalling state, disjoint from the 1:1 book above
     /// so a group leg can never retire or replay as a 1:1
@@ -5842,10 +5894,13 @@ pub fn create_channel(
         SysRng
             .try_fill_bytes(&mut secret)
             .expect("OS random source unavailable");
-        let join_secret = secret
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>();
+        let join_secret = SecretString::new(
+            secret
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>(),
+        );
+        secret.zeroize();
         channel_app::register_created(
             &state.store,
             &conversation.id.to_string(),
@@ -6688,12 +6743,14 @@ fn refresh_groups(app: &AppWindow, state: &AppState) {
 }
 
 /// Fresh CSPRNG join secret (hex) for a channel link.
-fn new_join_secret() -> String {
+fn new_join_secret() -> SecretString {
     let mut secret = [0u8; 32];
     SysRng
         .try_fill_bytes(&mut secret)
         .expect("OS random source unavailable");
-    secret.iter().map(|b| format!("{b:02x}")).collect()
+    let hex: String = secret.iter().map(|b| format!("{b:02x}")).collect();
+    secret.zeroize();
+    SecretString::new(hex)
 }
 
 /// Fill the channel-settings card for the group being edited
@@ -6840,6 +6897,9 @@ fn approve_channel_join(state: &AppState, channel_id: Uuid, peer: &str) -> anyho
     // live-retries first and re-seeds until ack/expiry, so a
     // subscriber who is offline now sees it on coming online.
     group_media_app::backfill_channel_media_for_subscriber(state, channel_id, peer);
+    // Late joiner text history: push every page beside the
+    // media backfill (admin-only serving, core-gated).
+    channel_history_app::push_history_to_subscriber(state, channel_id, peer);
     Ok(())
 }
 
@@ -8277,14 +8337,86 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
     // store's word index alone — this runs per keystroke, so it
     // must not decrypt every matching body just to read the
     // conversation id off it.
-    let matching_conversations: std::collections::HashSet<String> = if search.trim().is_empty() {
-        std::collections::HashSet::new()
+    // Signal-style filter chips (sender / date / kind). With
+    // no chip active the per-keystroke path stays the word
+    // index alone; with a chip active, matching conversations
+    // come from the filter resolver (smart search + exact
+    // post-filter, or a scan when browsing filters with no
+    // query typed).
+    let search_sender = app.get_search_sender_filter().to_string();
+    let search_date = app.get_search_date_filter().to_string();
+    let search_kind = app.get_search_kind_filter().to_string();
+    let search_filters_on =
+        search_filters_app::filters_active(&search_sender, &search_date, &search_kind);
+    let searching = !search.trim().is_empty() || search_filters_on;
+    // Per-message snippet results and the matching-conversation
+    // set come from one resolver pass, so chat rows and the
+    // Messages section can never disagree. Plain query (no
+    // chips) also rides it: smart search is the indexed path
+    // and gives the actual messages for snippets.
+    let matching_messages: Vec<MessageRecord> = if searching {
+        search_filters_app::matching_messages(
+            &state.store,
+            &search,
+            &search_sender,
+            &search_date,
+            &search_kind,
+            &state.local_peer_id,
+            now_millis(),
+        )
     } else {
-        state
-            .store
-            .search_conversation_ids(&search)
-            .unwrap_or_default()
+        Vec::new()
     };
+    let matching_conversations: std::collections::HashSet<String> = matching_messages
+        .iter()
+        .map(|message| message.conversation_id.clone())
+        .collect();
+    // Snippet rows: chat title/avatar from the conversation,
+    // sender name, highlighted snippet, time. Built before
+    // the folder/search retain below narrows `conversations`.
+    if searching {
+        let titles: std::collections::HashMap<&str, &ConversationRecord> = conversations
+            .iter()
+            .map(|conversation| (conversation.id.as_str(), conversation))
+            .collect();
+        let results: Vec<SearchResultItem> = matching_messages
+            .iter()
+            .filter_map(|message| {
+                let conversation = titles.get(message.conversation_id.as_str())?;
+                let (before, matched, after) =
+                    search_filters_app::snippet(&display_text(message), &search);
+                let sender = if message.sender_id == state.local_peer_id {
+                    tr(state, "You", "আপনি").to_string()
+                } else {
+                    display_name_for(state, &message.sender_id)
+                };
+                let peer_id = conversation
+                    .members
+                    .iter()
+                    .find(|member| *member != &state.local_peer_id);
+                let avatar_seed = peer_id.map_or(&conversation.title, |peer| peer);
+                let initial = conversation
+                    .title
+                    .chars()
+                    .next()
+                    .map_or_else(|| "?".to_string(), |c| c.to_uppercase().collect::<String>());
+                Some(SearchResultItem {
+                    message_id: SharedString::from(message.id.clone()),
+                    chat_name: SharedString::from(conversation.title.clone()),
+                    sender: SharedString::from(sender),
+                    snippet_before: SharedString::from(before),
+                    snippet_match: SharedString::from(matched),
+                    snippet_after: SharedString::from(after),
+                    time: SharedString::from(format_time(message.sent_millis)),
+                    initial: SharedString::from(initial),
+                    avatar_index: avatar_index(avatar_seed),
+                })
+            })
+            .collect();
+        app.set_search_results(ModelRc::new(VecModel::from(results)));
+    } else {
+        app.set_search_results(ModelRc::new(VecModel::from(Vec::<SearchResultItem>::new())));
+    }
     // Folder table: multi-folder membership + auto-include
     // rules resolve named-folder filters (legacy label is the
     // fallback inside the core matcher).
@@ -8301,10 +8433,16 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
         ) {
             return false;
         }
-        // Search filter (title or matching message).
-        search_lower.is_empty()
-            || conversation.title.to_lowercase().contains(&search_lower)
-            || matching_conversations.contains(&conversation.id)
+        // Search filter: title or matching message. Active
+        // chips are message filters, so a title match alone
+        // must not bypass them.
+        if search_filters_on {
+            matching_conversations.contains(&conversation.id)
+        } else {
+            search_lower.is_empty()
+                || conversation.title.to_lowercase().contains(&search_lower)
+                || matching_conversations.contains(&conversation.id)
+        }
     });
     // Saved Messages first, then most-recently-active first.
     conversations.sort_by(|a, b| {
@@ -9574,7 +9712,7 @@ fn refresh_messages_inner(app: &AppWindow, state: &AppState, cascade: bool) {
     // Paged history: only the newest `loaded` messages are
     // decrypted/rendered. Switching conversation resets the
     // window to one page and scrolls to the newest message.
-    let (loaded, switched) = {
+    let (mut loaded, switched, jump_message_id) = {
         let mut window = state
             .message_window
             .lock()
@@ -9585,16 +9723,37 @@ fn refresh_messages_inner(app: &AppWindow, state: &AppState, cascade: bool) {
             window.loaded = MESSAGE_PAGE_SIZE;
             window.shown = 0;
             window.anchor_pending = false;
+            // A pending search jump survives the switch it
+            // caused; it is consumed below once anchored.
         }
-        (window.loaded, switched)
+        (window.loaded, switched, window.jump_message_id.clone())
     };
-    let Ok((records, has_more)) =
+    let Ok((mut records, mut has_more)) =
         state
             .store
             .list_messages_for_before(&conversation_id.to_string(), None, loaded)
     else {
         return;
     };
+    // Search jump: grow the window (doubling, no cap) until
+    // the target message is loaded or history runs out.
+    if let Some(target) = &jump_message_id {
+        while has_more && !records.iter().any(|record| &record.id == target) {
+            loaded = loaded.saturating_mul(2);
+            let Ok((grown, grown_has_more)) =
+                state
+                    .store
+                    .list_messages_for_before(&conversation_id.to_string(), None, loaded)
+            else {
+                break;
+            };
+            records = grown;
+            has_more = grown_has_more;
+        }
+        if let Ok(mut window) = state.message_window.lock() {
+            window.loaded = loaded;
+        }
+    }
     // Reactions still undelivered (online retry window):
     // marked in the list, so the user sees the peer has not got
     // them yet instead of assuming they did.
@@ -9705,6 +9864,13 @@ fn refresh_messages_inner(app: &AppWindow, state: &AppState, cascade: bool) {
         }
     }
     let shown = items.len();
+    // Search jump landing row (if the target loaded).
+    let jump_row = jump_message_id
+        .as_ref()
+        .and_then(|target| items.iter().position(|item| item.id.as_str() == target));
+    if let Some(target) = &jump_message_id {
+        app.set_highlighted_message_id(SharedString::from(target.clone()));
+    }
     app.set_messages(ModelRc::new(VecModel::from(items)));
     app.set_messages_has_more(has_more);
     {
@@ -9713,7 +9879,20 @@ fn refresh_messages_inner(app: &AppWindow, state: &AppState, cascade: bool) {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         window.has_more = has_more;
-        if window.anchor_pending {
+        if jump_message_id.is_some() {
+            // Consumed whether found or not (deleted since
+            // the search): never re-jump on later refreshes.
+            window.jump_message_id = None;
+            window.anchor_pending = false;
+            if let Some(row) = jump_row {
+                window.anchor_trigger = window.anchor_trigger.wrapping_add(1);
+                app.set_messages_anchor_row(i32::try_from(row).unwrap_or(0));
+                app.set_messages_anchor_trigger(window.anchor_trigger);
+            } else if switched {
+                window.bottom_trigger = window.bottom_trigger.wrapping_add(1);
+                app.set_messages_bottom_trigger(window.bottom_trigger);
+            }
+        } else if window.anchor_pending {
             // Older page prepended: keep the previously first
             // visible row on screen instead of jumping to top.
             let anchor_row = shown.saturating_sub(window.shown);
@@ -11588,6 +11767,87 @@ pub(crate) fn rename_attachments_enabled(state: &AppState) -> bool {
     )
 }
 
+/// The chosen media send quality (Settings -> Data &
+/// storage, default Standard like Signal). An unreadable
+/// settings lock falls back to Standard.
+pub(crate) fn media_send_quality(state: &AppState) -> media_quality_app::MediaSendQuality {
+    state.extra_settings.lock().map_or_else(
+        |_| media_quality_app::MediaSendQuality::default(),
+        |guard| media_quality_app::MediaSendQuality::from_settings(&guard.media_send_quality),
+    )
+}
+
+/// Swap a file name's extension (media-quality re-encode
+/// may turn a PNG/WebP into a JPEG; the name must not lie
+/// about the bytes).
+fn with_extension(file_name: &str, extension: &str) -> String {
+    let stem = Path::new(file_name)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or("photo");
+    format!("{stem}.{extension}")
+}
+
+/// Attempt the Android `MediaCodec` video transcode for one
+/// outgoing video file at the chosen send quality. Returns
+/// the transcoded MP4 path (in `media-sent/`, so it becomes
+/// the local file the queued/DHT paths resend from) only
+/// when a plan exists, the transcode succeeds and the
+/// output is smaller than the original; every other outcome
+/// is `None` and the original goes exactly as picked.
+/// Desktop probes return `None`, so desktop sends are
+/// untouched. Blocking (hardware transcode of a long video
+/// takes a while): the send paths that reach here already
+/// run on worker threads, like the image re-encode.
+fn transcode_outgoing_video(
+    state: &AppState,
+    input: &Path,
+    quality: media_quality_app::MediaSendQuality,
+) -> Option<PathBuf> {
+    let mut probe = android::probe_video_file(input)?;
+    let input_len = std::fs::metadata(input).ok()?.len();
+    if probe.bitrate_bps == 0 && probe.duration_us > 0 {
+        // Container did not state a bitrate: estimate from
+        // file size over duration (audio included, which
+        // only makes the same-size re-encode decision
+        // slightly eager; the smaller-output check below
+        // is the real guard).
+        probe.bitrate_bps =
+            input_len.saturating_mul(8).saturating_mul(1_000_000) / probe.duration_us;
+    }
+    let plan = media_quality_app::plan_video_transcode(&probe, quality)?;
+    let dir = state.data_dir.join("media-sent");
+    std::fs::create_dir_all(&dir).ok()?;
+    let output = dir.join(format!("{}-video.mp4", Uuid::now_v7()));
+    let (rendered, dropped) = android::transcode_video_file(input, &output, &plan)?;
+    let output_len = std::fs::metadata(&output).map_or(0, |meta| meta.len());
+    if output_len == 0 || output_len >= input_len {
+        // Quality must never grow a file.
+        let _ = std::fs::remove_file(&output);
+        info!(
+            "media quality {}: video transcode {} -> {} bytes not smaller, sending original",
+            quality.as_str(),
+            input_len,
+            output_len
+        );
+        return None;
+    }
+    info!(
+        "media quality {}: video {}x{} -> {}x{} {} -> {} bytes ({} frames, {} dropped)",
+        quality.as_str(),
+        probe.width,
+        probe.height,
+        plan.width,
+        plan.height,
+        input_len,
+        output_len,
+        rendered,
+        dropped
+    );
+    Some(output)
+}
+
 /// The file name an outgoing attachment travels under: the
 /// generic privacy name when renaming is on (stickers keep
 /// their pack asset name), otherwise the original exactly
@@ -11883,6 +12143,7 @@ fn forward_message_stripped(
                             .strip_prefix(old_name)
                             .is_some_and(|rest| rest.starts_with(" (")))
                 {
+                    record.body.zeroize();
                     record.body = travel_name.clone();
                 }
                 state
@@ -12006,6 +12267,11 @@ enum MediaSource<'a> {
         bytes: &'a [u8],
         local_path: Option<String>,
     },
+    /// Owned bytes (media-quality re-encode output).
+    Owned {
+        bytes: Vec<u8>,
+        local_path: Option<String>,
+    },
     Path(PathBuf),
 }
 
@@ -12053,13 +12319,148 @@ fn send_media_source_to(
     // name from here on — media record, message body, wire
     // header, queued resend and any stripped copy on disk
     // all carry the renamed form, never the picked name.
-    let renamed = outgoing_file_name(state, file_name, kind);
+    let mut renamed = outgoing_file_name(state, file_name, kind);
+    // Media send quality (Signal, Settings -> Data &
+    // storage): still images are downscaled/re-encoded to
+    // Standard/High before hashing or sending; Original,
+    // animated and undecodable images go as picked. A
+    // re-encode drops EXIF (orientation is applied to the
+    // pixels first) — the Settings note says so.
+    let source = if kind == "image" {
+        let quality = media_send_quality(state);
+        match source {
+            MediaSource::Bytes { bytes, local_path } => {
+                match media_quality_app::transcode_image(bytes, quality) {
+                    Some((out, extension)) => {
+                        info!(
+                            "media quality {}: image {} -> {} bytes",
+                            quality.as_str(),
+                            bytes.len(),
+                            out.len()
+                        );
+                        renamed = with_extension(&renamed, extension);
+                        MediaSource::Owned {
+                            bytes: out,
+                            local_path: None,
+                        }
+                    }
+                    None => MediaSource::Bytes { bytes, local_path },
+                }
+            }
+            MediaSource::Path(path) => {
+                // Decode needs the bytes; only read files
+                // whose header says a sane pixel count, so a
+                // crafted giant cannot force a huge read.
+                // Anything else streams untouched as before.
+                let readable = image::image_dimensions(&path)
+                    .is_ok_and(|(w, h)| u64::from(w) * u64::from(h) <= 64 * 1024 * 1024)
+                    && std::fs::metadata(&path).is_ok_and(|m| m.len() <= 256 * 1024 * 1024);
+                let transcoded = readable
+                    .then(|| std::fs::read(&path).ok())
+                    .flatten()
+                    .and_then(|bytes| {
+                        media_quality_app::transcode_image(&bytes, quality)
+                            .map(|(out, extension)| (bytes.len(), out, extension))
+                    });
+                match transcoded {
+                    Some((before, out, extension)) => {
+                        info!(
+                            "media quality {}: image {} -> {} bytes",
+                            quality.as_str(),
+                            before,
+                            out.len()
+                        );
+                        renamed = with_extension(&renamed, extension);
+                        MediaSource::Owned {
+                            bytes: out,
+                            local_path: None,
+                        }
+                    }
+                    None => MediaSource::Path(path),
+                }
+            }
+            owned @ MediaSource::Owned { .. } => owned,
+        }
+    } else if kind == "video" {
+        // Media send quality for video (Android MediaCodec
+        // transcode to H.264/AAC MP4 at Standard/High; see
+        // `transcode_outgoing_video`). Original, desktop,
+        // HDR, already-inside-quality and any failure send
+        // the picked file exactly. The transcoded file
+        // carries no container metadata (fresh muxer), and
+        // the strip step below still runs on it.
+        let quality = media_send_quality(state);
+        match source {
+            MediaSource::Path(path) => match transcode_outgoing_video(state, &path, quality) {
+                Some(output) => {
+                    renamed = with_extension(&renamed, "mp4");
+                    MediaSource::Path(output)
+                }
+                None => MediaSource::Path(path),
+            },
+            MediaSource::Bytes { bytes, local_path } => {
+                // Bytes in RAM (scheduled media): stage to a
+                // temp file for the probe/transcode, then
+                // either send the transcoded path or fall
+                // back to the untouched bytes.
+                let staged = (quality != media_quality_app::MediaSendQuality::Original)
+                    .then(|| {
+                        let dir = state.data_dir.join("media-sent");
+                        std::fs::create_dir_all(&dir).ok()?;
+                        let staging = dir.join(format!("{}-video-src", Uuid::now_v7()));
+                        std::fs::write(&staging, bytes).ok()?;
+                        let output = transcode_outgoing_video(state, &staging, quality);
+                        let _ = std::fs::remove_file(&staging);
+                        output
+                    })
+                    .flatten();
+                match staged {
+                    Some(output) => {
+                        renamed = with_extension(&renamed, "mp4");
+                        MediaSource::Path(output)
+                    }
+                    None => MediaSource::Bytes { bytes, local_path },
+                }
+            }
+            owned @ MediaSource::Owned { .. } => owned,
+        }
+    } else {
+        source
+    };
     let file_name = renamed.as_str();
     // Privacy: strip EXIF/GPS/tags before anything is hashed,
     // stored or sent. A picked file stream-strips to a copy
     // in constant memory (the stripped copy becomes the
     // local file), documents included.
     let (prepared, mut local_path, size_bytes, hash) = match source {
+        MediaSource::Owned { bytes, local_path } => {
+            let stripped = strip_outgoing_media(state, kind, &bytes)?;
+            let owned = match stripped {
+                std::borrow::Cow::Owned(stripped) => stripped,
+                std::borrow::Cow::Borrowed(_) => bytes,
+            };
+            let mut local_path = local_path;
+            if local_path.is_none() {
+                let dir = state.data_dir.join("media-sent");
+                std::fs::create_dir_all(&dir)?;
+                let safe_name = Path::new(file_name)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .filter(|name| !name.is_empty() && !name.starts_with('.'))
+                    .unwrap_or_else(|| "media".to_string());
+                let path = dir.join(format!("{}-{safe_name}", Uuid::now_v7()));
+                std::fs::write(&path, &owned)?;
+                local_path = Some(path.to_string_lossy().into_owned());
+            }
+            let size = u64::try_from(owned.len()).unwrap_or(u64::MAX);
+            let hash = aether_crypto::blake3_hex(&owned);
+            (
+                PreparedMedia::Bytes(std::borrow::Cow::Owned(owned)),
+                local_path,
+                size,
+                hash,
+            )
+        }
         MediaSource::Bytes { bytes, local_path } => {
             let stripped = strip_outgoing_media(state, kind, bytes)?;
             let mut local_path = local_path;
@@ -13465,6 +13866,7 @@ fn startup_with_key(data_dir: PathBuf, store_key: Zeroizing<[u8; 32]>) -> anyhow
         early_ice: Mutex::new(early_ice_app::EarlyIceBuffer::default()),
         call_diagnostics: Mutex::new(None),
         call_signaling: Mutex::new(call_signaling_app::CallSignalingBook::default()),
+        call_fork: Mutex::new(None),
         group_leg_signaling: Mutex::new(call_signaling_app::GroupLegSignalingBook::default()),
         media_pipeline: Mutex::new(None),
         call_connected: Arc::new(AtomicBool::new(false)),
@@ -13858,6 +14260,12 @@ async fn setup_call_media(
 /// screen capture. The `CallSession` itself is ended by the
 /// caller (hangup paths differ); this only tears down the media.
 fn end_call_cleanup(state: &AppState) {
+    // The fork belongs to this call only: hangup paths
+    // capture their targets before cleanup, so clearing
+    // here can never strand a ringing device.
+    if let Ok(mut fork) = state.call_fork.lock() {
+        *fork = None;
+    }
     // Any ringtone still playing (peer hung up, call failed,
     // outgoing ring timed out) stops here: this is the single
     // funnel every call end passes through, and stopping is
@@ -14280,7 +14688,6 @@ async fn flush_queued_messages_forced(
             }
             Ok(Err(e)) => {
                 warn!("queued message {} could not be flushed: {e}", message.id);
-                dht_mailbox_app::publish_queued(state, &message, &peer_id).await;
                 // Direct path failed: try the live peer-relay
                 // fallback only. No DHT mailbox publish, no
                 // peer custody deposit.
@@ -14295,7 +14702,6 @@ async fn flush_queued_messages_forced(
             }
             Err(_) => {
                 warn!("queued message {} flush timed out", message.id);
-                dht_mailbox_app::publish_queued(state, &message, &peer_id).await;
                 for route in delivery_planner_app::planned_fallback_routes(state, &peer_id) {
                     match route {
                         aether_messaging::delivery_planner::RouteKind::Relay => {
@@ -14569,7 +14975,7 @@ async fn answer_call_offer(
         );
     }
     diag_with(state, |diag| diag.answer_millis = Some(now_millis()));
-    spawn_ice_forwarder(state, signalling_rx, addr.clone());
+    spawn_ice_forwarder(state, signalling_rx, vec![addr.clone()]);
     Ok(())
 }
 
@@ -14596,7 +15002,15 @@ async fn apply_call_answer(
                     call.mark_answered();
                 }
             }
-            calls_app::note_answered(state, peer_id);
+            // History is keyed by the dialled identity; a
+            // fork winner is one of its devices.
+            let history_peer = state
+                .call
+                .lock()
+                .ok()
+                .and_then(|guard| guard.as_ref().map(|call| call.peer_id.clone()))
+                .unwrap_or_else(|| peer_id.to_string());
+            calls_app::note_answered(state, &history_peer);
             diag_with(state, |diag| diag.answer_millis = Some(now_millis()));
             // Candidates that overtook the answer were held;
             // the remote description exists now.
@@ -14775,13 +15189,45 @@ fn end_call_from_peer(state: &Arc<AppState>, peer_id: &str) -> bool {
     true
 }
 
+/// Snapshot of the caller-side call fork, if an outgoing
+/// call is ringing a peer identity's devices.
+fn call_fork_snapshot(state: &AppState) -> Option<call_fork_app::CallFork> {
+    state.call_fork.lock().ok().and_then(|guard| guard.clone())
+}
+
+/// Addresses a local hangup / ring timeout must tell for
+/// the current call: the fork winner, or every still
+/// ringing fork device, or just the call peer when no
+/// fork is live. Captured before `end_call_cleanup`
+/// clears the fork.
+fn call_hangup_addrs(state: &AppState, peer_id: &str) -> Vec<iroh::EndpointAddr> {
+    if let Some(fork) = call_fork_snapshot(state) {
+        let addrs: Vec<iroh::EndpointAddr> = fork
+            .hangup_targets()
+            .iter()
+            .filter_map(|device_id| state.peer_addr(device_id))
+            .collect();
+        if !addrs.is_empty() {
+            return addrs;
+        }
+    }
+    state.peer_addr(peer_id).into_iter().collect()
+}
+
 /// Whether `peer_id` is the peer of the live 1:1 call (the
-/// one the stored peer connection belongs to).
+/// one the stored peer connection belongs to). The call
+/// itself is keyed by the dialled identity; when a linked
+/// device of that identity answered the fork, that device
+/// is the live endpoint.
 fn is_live_call_peer(state: &AppState, peer_id: &str) -> bool {
-    state
+    if state
         .call
         .lock()
         .is_ok_and(|guard| guard.as_ref().is_some_and(|call| call.peer_id == peer_id))
+    {
+        return true;
+    }
+    call_fork_snapshot(state).is_some_and(|fork| fork.winner() == Some(peer_id))
 }
 
 /// Handle one incoming call-signalling message (offer / answer /
@@ -14805,12 +15251,16 @@ async fn handle_call_signaling(
         // (call waiting, Signal style); only a third caller
         // is busy-declined.
         CallSignaling::Offer(offer) => {
-            let current_peer = state
-                .call
-                .lock()
-                .ok()
-                .and_then(|guard| guard.clone())
-                .map(|call| call.peer_id);
+            let current_peer = call_fork_snapshot(state)
+                .and_then(|fork| fork.winner().map(str::to_string))
+                .or_else(|| {
+                    state
+                        .call
+                        .lock()
+                        .ok()
+                        .and_then(|guard| guard.clone())
+                        .map(|call| call.peer_id)
+                });
             // Only an accepted contact may ring (see
             // `peer_may_call`). The one exception is a
             // renegotiation offer from the peer already in
@@ -14833,6 +15283,80 @@ async fn handle_call_signaling(
             // `open_signaling_envelope` before it can
             // replace the signalling-book state; the Keep
             // arm here is the race fallback.
+            // Call fork glare: a linked device of the
+            // identity we are ringing dialled us at the same
+            // time. Same deterministic tie-break as 1:1
+            // glare, computed against the identity: keep
+            // means ignore their offer (ours rings all
+            // their devices, they can answer it); yield
+            // means answer theirs and cancel our fork on
+            // every other device.
+            if let Some(fork) = call_fork_snapshot(state) {
+                if fork.is_leg(&peer_id) && fork.winner().is_none() && fork.identity_id() != peer_id
+                {
+                    let current_call = state.call.lock().ok().and_then(|guard| guard.clone());
+                    if let Some(call) =
+                        current_call.filter(|call| call.peer_id == fork.identity_id())
+                    {
+                        match call.glare_decision(&state.local_peer_id) {
+                            GlareDecision::KeepOwnOffer => {
+                                info!(
+                                    "call fork glare with {peer_id}: our offer wins, ignoring theirs"
+                                );
+                                return false;
+                            }
+                            GlareDecision::YieldToPeerOffer if !call.answered => {
+                                info!(
+                                    "call fork glare with {peer_id}: their offer wins, answering it"
+                                );
+                                let cancel: Vec<String> = fork
+                                    .ringing_devices()
+                                    .into_iter()
+                                    .filter(|device_id| device_id != &peer_id)
+                                    .collect();
+                                end_call_cleanup(state);
+                                for device_id in &cancel {
+                                    clear_early_ice(state, device_id);
+                                    if let Some(device_addr) = state.peer_addr(device_id) {
+                                        send_signaling_async(
+                                            state,
+                                            &device_addr,
+                                            &CallSignaling::Hangup,
+                                        )
+                                        .await;
+                                    }
+                                }
+                                return match answer_call_offer(
+                                    state,
+                                    &peer_id,
+                                    &addr,
+                                    &offer,
+                                    Some(call.media),
+                                )
+                                .await
+                                {
+                                    Ok(()) => {
+                                        calls_app::note_answered(state, fork.identity_id());
+                                        true
+                                    }
+                                    Err(message) => {
+                                        warn!("could not answer glare-winning offer: {message}");
+                                        calls_app::finish_peer(
+                                            state,
+                                            fork.identity_id(),
+                                            aether_messaging::call_history::CallEndReason::SetupFailed,
+                                        );
+                                        send_signaling_async(state, &addr, &CallSignaling::Hangup)
+                                            .await;
+                                        true
+                                    }
+                                };
+                            }
+                            GlareDecision::YieldToPeerOffer | GlareDecision::NotGlare => {}
+                        }
+                    }
+                }
+            }
             let current_call = state.call.lock().ok().and_then(|guard| guard.clone());
             if let Some(call) = current_call.filter(|call| call.peer_id == peer_id) {
                 match call.glare_decision(&state.local_peer_id) {
@@ -14856,7 +15380,25 @@ async fn handle_call_signaling(
                         info!(
                             "call glare with {peer_id}: their offer wins the tie-break, answering it"
                         );
+                        // Our fork may still ring their other
+                        // devices: cancel those legs, the
+                        // winning call is this one.
+                        let cancel: Vec<String> = call_fork_snapshot(state)
+                            .map(|fork| {
+                                fork.ringing_devices()
+                                    .into_iter()
+                                    .filter(|device_id| device_id != &peer_id)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
                         end_call_cleanup(state);
+                        for device_id in &cancel {
+                            clear_early_ice(state, device_id);
+                            if let Some(device_addr) = state.peer_addr(device_id) {
+                                send_signaling_async(state, &device_addr, &CallSignaling::Hangup)
+                                    .await;
+                            }
+                        }
                         return match answer_call_offer(
                             state,
                             &peer_id,
@@ -15157,6 +15699,42 @@ async fn handle_call_signaling(
         // addresses of their choosing) or an answer into a
         // live call with someone else.
         CallSignaling::Answer(answer) => {
+            // Call forking, first answer wins: claim the
+            // fork atomically, cancel every other ringing
+            // device, then apply this answer. A late
+            // answer from a losing device is told to hang
+            // up and never reaches the peer connection.
+            let fork_decision = state.call_fork.lock().ok().and_then(|mut guard| {
+                guard
+                    .as_mut()
+                    .filter(|fork| fork.is_leg(&peer_id))
+                    .map(|fork| fork.on_answer(&peer_id))
+            });
+            match fork_decision {
+                Some(call_fork_app::AnswerDecision::Winner { cancel }) => {
+                    info!(
+                        "call fork: {peer_id} answered first, cancelling {} device(s)",
+                        cancel.len()
+                    );
+                    for device_id in &cancel {
+                        clear_early_ice(state, device_id);
+                        if let Some(device_addr) = state.peer_addr(device_id) {
+                            send_signaling_async(state, &device_addr, &CallSignaling::Hangup).await;
+                        }
+                    }
+                }
+                Some(call_fork_app::AnswerDecision::LateAnswer) => {
+                    info!("call fork: late answer from {peer_id} told to hang up");
+                    clear_early_ice(state, &peer_id);
+                    send_signaling_async(state, &addr, &CallSignaling::Hangup).await;
+                    return false;
+                }
+                Some(call_fork_app::AnswerDecision::NotALeg) => {
+                    warn!("call answer from {peer_id} ignored: settled fork leg");
+                    return false;
+                }
+                None => {}
+            }
             if !is_live_call_peer(state, &peer_id) {
                 warn!("call answer from {peer_id} ignored: not the live call peer");
                 return false;
@@ -15185,6 +15763,20 @@ async fn handle_call_signaling(
             if ringing_or_waiting {
                 return buffer_early_ice(state, &peer_id, &json);
             }
+            // Call fork: a still-ringing device's candidates
+            // are held under that device (flushed only if it
+            // wins); a losing device's candidates are
+            // dropped, never injected into the winner's
+            // connection.
+            if let Some(fork) = call_fork_snapshot(state) {
+                if fork.is_leg(&peer_id) && fork.winner().is_none() {
+                    return buffer_early_ice(state, &peer_id, &json);
+                }
+                if fork.is_leg(&peer_id) && fork.winner() != Some(peer_id.as_str()) {
+                    info!("call fork: ICE from losing device {peer_id} dropped");
+                    return false;
+                }
+            }
             if !is_live_call_peer(state, &peer_id) {
                 warn!("ICE candidate from {peer_id} ignored: not the live call peer");
                 return false;
@@ -15196,7 +15788,8 @@ async fn handle_call_signaling(
             // description lands. Hold for `apply_call_answer`.
             let awaiting_answer = state.call.lock().is_ok_and(|guard| {
                 guard.as_ref().is_some_and(|call| {
-                    call.peer_id == peer_id && (!call.answered || call.local_offer_pending)
+                    (call.peer_id == peer_id || is_live_call_peer(state, &peer_id))
+                        && (!call.answered || call.local_offer_pending)
                 })
             });
             if awaiting_answer {
@@ -15204,7 +15797,70 @@ async fn handle_call_signaling(
             }
             apply_ice_candidate(state, &peer_id, &json).await
         }
-        CallSignaling::Hangup => end_call_from_peer(state, &peer_id),
+        CallSignaling::Hangup => {
+            // Call fork: one device declining keeps the
+            // others ringing; only every leg declining, or
+            // the winner hanging up, ends the call. A
+            // loser's racing hangup is ignored outright —
+            // it must not finish history or kill the call.
+            let fork_decision = state.call_fork.lock().ok().and_then(|mut guard| {
+                guard
+                    .as_mut()
+                    .filter(|fork| fork.is_leg(&peer_id))
+                    .map(|fork| (fork.identity_id().to_string(), fork.on_hangup(&peer_id)))
+            });
+            match fork_decision {
+                Some((_, call_fork_app::HangupDecision::Ignore)) => {
+                    info!("call fork: hangup from settled device {peer_id} ignored");
+                    false
+                }
+                Some((_, call_fork_app::HangupDecision::LegDeclined { still_ringing })) => {
+                    clear_early_ice(state, &peer_id);
+                    info!(
+                        "call fork: {peer_id} declined, {} device(s) still ringing",
+                        still_ringing.len()
+                    );
+                    true
+                }
+                Some((identity_id, call_fork_app::HangupDecision::AllDeclined)) => {
+                    clear_early_ice(state, &peer_id);
+                    calls_app::finish_peer(
+                        state,
+                        &identity_id,
+                        aether_messaging::call_history::CallEndReason::PeerHangup,
+                    );
+                    if let Ok(mut guard) = state.call.lock() {
+                        if let Some(call) = guard.as_mut() {
+                            call.end();
+                        }
+                        *guard = None;
+                    }
+                    end_call_cleanup(state);
+                    promote_waiting_call(state);
+                    info!("call fork: every device declined");
+                    true
+                }
+                Some((identity_id, call_fork_app::HangupDecision::WinnerHungUp)) => {
+                    calls_app::finish_peer(
+                        state,
+                        &identity_id,
+                        aether_messaging::call_history::CallEndReason::PeerHangup,
+                    );
+                    if let Ok(mut guard) = state.call.lock() {
+                        if let Some(call) = guard.as_mut() {
+                            call.end();
+                        }
+                        *guard = None;
+                    }
+                    clear_early_ice(state, &peer_id);
+                    end_call_cleanup(state);
+                    promote_waiting_call(state);
+                    info!("call fork: winning device {peer_id} hung up");
+                    true
+                }
+                None => end_call_from_peer(state, &peer_id),
+            }
+        }
         // The peer started / stopped sharing their screen: the
         // video itself arrives on the VP8 track either way, but
         // this tells our call screen which one is live, so it
@@ -15444,7 +16100,7 @@ pub fn accept_waiting_call(state: &Arc<AppState>) -> Result<bool, String> {
                 &peer_id,
                 aether_messaging::call_history::CallEndReason::LocalHangup,
             );
-            if let Some(addr) = state.peer_addr(&peer_id) {
+            for addr in call_hangup_addrs(state, &peer_id) {
                 send_signaling(state, &addr, &CallSignaling::Hangup);
             }
             if let Ok(mut guard) = state.call.lock() {
@@ -15510,7 +16166,7 @@ pub fn accept_waiting_call(state: &Arc<AppState>) -> Result<bool, String> {
             &peer_id,
             aether_messaging::call_history::CallEndReason::LocalHangup,
         );
-        if let Some(addr) = state.peer_addr(&peer_id) {
+        for addr in call_hangup_addrs(state, &peer_id) {
             send_signaling(state, &addr, &CallSignaling::Hangup);
         }
         if let Ok(mut guard) = state.call.lock() {
@@ -16225,6 +16881,9 @@ fn handle_custom_frame(
     if capabilities_app::handle_frame(state, peer, custom) {
         return FrameOutcome::Handled;
     }
+    if key_rotation_app::handle_frame(state, peer, custom) {
+        return FrameOutcome::Handled;
+    }
     if whiteboard_app::handle_frame(state, weak, peer, custom) {
         return FrameOutcome::Handled;
     }
@@ -16263,6 +16922,9 @@ fn handle_custom_frame(
     if linked_devices_app::handle_frame(state, weak, peer, custom) {
         return FrameOutcome::Handled;
     }
+    if channel_history_app::handle_frame(state, weak, peer, custom) {
+        return FrameOutcome::Handled;
+    }
     if let Some(outcome) = channel_app::handle_frame(&state.store, peer, custom) {
         info!("channel frame from {peer}: {outcome}");
         // Auto-joined (public/open or invited): distribute the
@@ -16299,12 +16961,33 @@ fn handle_custom_frame(
                                 channel_id,
                                 &peer_owned,
                             );
+                            channel_history_app::push_history_to_subscriber(
+                                &state_for_work,
+                                channel_id,
+                                &peer_owned,
+                            );
                         } else {
                             let _ = remove_group_member(&state_for_work, channel_id, &peer_owned);
                         }
                     });
                 }
             }
+        }
+        // Approved join (we are the joiner): pull text history
+        // from the approving admin. The admin also pushes
+        // proactively; merge-by-id makes the overlap harmless,
+        // and the pull covers approvals from older builds.
+        if let Ok(Some(frame)) =
+            aether_messaging::channels_v2::ChannelFrame::from_custom_frame(custom)
+            && frame.action == aether_messaging::channels_v2::ChannelAction::JoinDecision
+            && frame.approved == Some(true)
+            && let Ok(channel_id) = Uuid::parse_str(&frame.channel_id)
+        {
+            let state_for_work = state.clone();
+            let peer_owned = peer.to_string();
+            std::thread::spawn(move || {
+                channel_history_app::request_history(&state_for_work, channel_id, &peer_owned);
+            });
         }
         // Pending count / subscriber list changed: repaint the
         // Groups page (this handler is off the UI thread).
@@ -17836,8 +18519,13 @@ async fn poll_call_and_mdns(state: &Arc<AppState>, node: &Node) -> (bool, bool) 
             },
             None,
         );
-        if let Some(addr) = state.peer_addr(&peer_id) {
+        for addr in call_hangup_addrs(state, &peer_id) {
             send_signaling_async(state, &addr, &CallSignaling::Hangup).await;
+        }
+        if let Some(fork) = call_fork_snapshot(state) {
+            for device_id in fork.hangup_targets() {
+                clear_early_ice(state, &device_id);
+            }
         }
         clear_early_ice(state, &peer_id);
         end_call_cleanup(state);
@@ -17851,7 +18539,6 @@ async fn poll_call_and_mdns(state: &Arc<AppState>, node: &Node) -> (bool, bool) 
     // Battery policy first: it sets this tick's cadences.
     let schedule = refresh_battery_node_schedule(state, node);
     rendezvous_app::tick(state, node, schedule.announce_interval).await;
-    dht_mailbox_app::poll(state).await;
     contact_presence::send_presence_heartbeats_with_interval(
         state,
         aether_messaging::presence::PresenceState::Online,
@@ -17861,10 +18548,18 @@ async fn poll_call_and_mdns(state: &Arc<AppState>, node: &Node) -> (bool, bool) 
     reregister_mdns_if_needed(state, node);
     // Opt-in cover traffic: one decoy when a silence gap is due.
     cover_traffic_app::tick(state);
+    // Auto-delete old media (Signal style, off by default):
+    // at most one sweep a day, on a worker thread.
+    storage_usage_app::auto_delete_tick(state);
     // SOS location updates: while my alert is live, a fresh
     // signed fix about once a minute (throttled inside; the
     // GPS wait runs on a worker, never here).
     sos_app::tick(state);
+    // Generic + story DHT mailbox: fetch deposits
+    // addressed to us (accepted-contact gate inside),
+    // keeper re-seeds our deposits before expiry.
+    dht_mailbox_app::poll(state).await;
+    story_dht_app::poll(state).await;
     // Group-media DHT mailbox: keeper live-retry/publish/
     // re-seed/ack for our deposits, fetch deposits addressed
     // to us from accepted contacts / fellow group members
@@ -18740,6 +19435,44 @@ fn wire_send_message(app: &AppWindow, state: &Arc<AppState>) {
     });
 }
 
+/// Open a chat by title (chat-row tap and search-result tap
+/// share this): mark read, refresh, restore the draft.
+fn select_chat_by_name(app: &AppWindow, state: &Arc<AppState>, name: &str) {
+    let name = name.to_string();
+    let id = state
+        .chat_id
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(&name).copied());
+    // Leaving the previous chat: peers there stop seeing
+    // us type at once, not at TTL.
+    send_typing_stop(state);
+    if let Ok(mut current) = state.current_conversation.lock() {
+        *current = id;
+    }
+    // Opening a chat marks it read: the unread badge clears.
+    if let Some(id) = id {
+        clear_unread(state, id);
+        state.push.cancel_notification(id);
+    }
+    app.set_current_chat(SharedString::from(name));
+    let weak = app.as_weak();
+    clear_error(&weak);
+    refresh_chats(app, state);
+    refresh_messages(app, state);
+    // Draft restore: the composer's unsent text for this
+    // chat comes back (see the debounced save in
+    // `on_notify_typing`).
+    if let Some(id) = id {
+        let draft = aether_messaging::drafts::load_draft_text(&state.store, id)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        app.set_composer_sendable(!draft.trim().is_empty());
+        app.set_message_input(SharedString::from(draft));
+    }
+}
+
 fn wire_chat(app: &AppWindow, state: &Arc<AppState>) {
     // Paged history: grow the window by one page; the refresh
     // anchors scroll on the previously first visible row.
@@ -18777,39 +19510,23 @@ fn wire_chat(app: &AppWindow, state: &Arc<AppState>) {
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_select_chat(move |name| {
-        let name = name.to_string();
-        let id = state_clone
-            .chat_id
-            .lock()
-            .ok()
-            .and_then(|guard| guard.get(&name).copied());
-        // Leaving the previous chat: peers there stop seeing
-        // us type at once, not at TTL.
-        send_typing_stop(&state_clone);
-        if let Ok(mut current) = state_clone.current_conversation.lock() {
-            *current = id;
+        if let Some(app) = weak.upgrade() {
+            // A plain chat open clears any search highlight.
+            app.set_highlighted_message_id(SharedString::from(""));
+            select_chat_by_name(&app, &state_clone, name.as_str());
         }
-        // Opening a chat marks it read: the unread badge clears.
-        if let Some(id) = id {
-            clear_unread(&state_clone, id);
-            state_clone.push.cancel_notification(id);
+    });
+
+    // Search result tap: same open path, but the message
+    // window jumps to (and highlights) the tapped message.
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_open_search_result(move |name, message_id| {
+        if let Ok(mut window) = state_clone.message_window.lock() {
+            window.jump_message_id = Some(message_id.to_string());
         }
         if let Some(app) = weak.upgrade() {
-            app.set_current_chat(SharedString::from(name));
-            clear_error(&weak);
-            refresh_chats(&app, &state_clone);
-            refresh_messages(&app, &state_clone);
-            // Draft restore: the composer's unsent text for this
-            // chat comes back (see the debounced save in
-            // `on_notify_typing`).
-            if let Some(id) = id {
-                let draft = aether_messaging::drafts::load_draft_text(&state_clone.store, id)
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default();
-                app.set_composer_sendable(!draft.trim().is_empty());
-                app.set_message_input(SharedString::from(draft));
-            }
+            select_chat_by_name(&app, &state_clone, name.as_str());
         }
     });
 
@@ -24525,7 +25242,12 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
         }
         if let Ok(mut call) = state_clone.call.lock() {
             if let Some(call) = call.as_mut() {
-                if let Some(addr) = state_clone.peer_addr(&call.peer_id) {
+                // Fork-aware: the winner, or every device
+                // still ringing, gets the Hangup — a ringing
+                // tablet must not keep ringing after we hang
+                // up. Captured before cleanup clears the fork.
+                let addrs = call_hangup_addrs(&state_clone, &call.peer_id);
+                if !addrs.is_empty() {
                     // The Hangup dials the peer (`send_envelope`
                     // blocks on the dial): send it from a worker
                     // thread so ending a call cannot freeze the UI
@@ -24533,7 +25255,9 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
                     // call is ended locally regardless.
                     let state_for_hangup = state_clone.clone();
                     std::thread::spawn(move || {
-                        send_signaling(&state_for_hangup, &addr, &CallSignaling::Hangup);
+                        for addr in &addrs {
+                            send_signaling(&state_for_hangup, addr, &CallSignaling::Hangup);
+                        }
                     });
                 }
                 call.end();
@@ -24720,7 +25444,11 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
         // Tell the peer which source is live, best effort on a
         // worker thread (the dial blocks): their call screen
         // shows "Peer is sharing their screen".
-        if let Some(addr) = state_clone.peer_addr(&peer_id) {
+        let signal_addr = call_fork_snapshot(&state_clone)
+            .and_then(|fork| fork.winner().map(str::to_string))
+            .and_then(|winner| state_clone.peer_addr(&winner))
+            .or_else(|| state_clone.peer_addr(&peer_id));
+        if let Some(addr) = signal_addr {
             let state_for_signal = state_clone.clone();
             std::thread::spawn(move || {
                 send_signaling(
@@ -25260,8 +25988,30 @@ fn start_call_with_kind(
             }
             // The address was checked before setup, so it is known here.
             if let Some(addr) = &peer_addr {
+                // Call forking: ring every known device of
+                // this identity at once, first answer wins
+                // (see `call_fork_app`). A device forks in
+                // only with a secure session and a known
+                // address — signalling is sealed per device,
+                // and an unreachable tablet must not block
+                // the phone's ring.
+                let mut targets = vec![(peer_id.clone(), addr.clone())];
+                for device_id in linked_devices_app::peer_device_ids(state, &peer_id) {
+                    if device_id == peer_id || is_blocked(state, &device_id) {
+                        continue;
+                    }
+                    if !state.session.has_session(&device_id) {
+                        continue;
+                    }
+                    if let Some(device_addr) = state.peer_addr(&device_id) {
+                        targets.push((device_id, device_addr));
+                    }
+                }
+                if targets.len() > 1 {
+                    info!("call forking to {} devices of {peer_name}", targets.len());
+                }
                 if let Err(message) =
-                    send_call_offer(state, &mut call, peer_name, addr, offer, signalling_rx)
+                    send_call_offer(state, &mut call, peer_name, &targets, offer, signalling_rx)
                 {
                     if let Ok(mut guard) = state.call.lock() {
                         *guard = Some(call);
@@ -25311,24 +26061,47 @@ fn start_call_with_kind(
     Ok(())
 }
 
-/// Send a created call offer to the peer and start forwarding
-/// gathered ICE candidates. A definite delivery failure means the
-/// call can never connect: the call is failed, the media torn
-/// down, and the human reason returned, so the caller fails fast
-/// instead of showing Ringing until the 45 s timeout. A timeout
-/// is unconfirmed, not failed — the node task may still deliver
-/// the offer — so the call stays Connecting and the timeout
-/// bounds it.
+/// Send a created call offer to every fork target device
+/// of the peer identity (first answer wins, see
+/// [`call_fork_app`]) and start forwarding gathered ICE
+/// candidates. The call fails fast only when the offer
+/// reaches no device; one unreachable device settles its
+/// leg and the others keep ringing. A timeout is
+/// unconfirmed, not failed — the node task may still
+/// deliver the offer — so the call stays Connecting and
+/// the ring timeout bounds it.
 fn send_call_offer(
     state: &Arc<AppState>,
     call: &mut CallSession,
     peer_name: &str,
-    addr: &iroh::EndpointAddr,
+    targets: &[(String, iroh::EndpointAddr)],
     offer: aether_media::SdpOffer,
     signalling_rx: tokio::sync::mpsc::Receiver<CallSignaling>,
 ) -> Result<(), String> {
-    if send_signaling_outcome(state, addr, &CallSignaling::Offer(offer)) == SendOutcome::Failed {
-        warn!("call offer to {peer_name} could not be delivered: peer unreachable");
+    // Fork state first: an answer can race back before the
+    // last device's offer send returns, and it must find
+    // its leg to claim first-answer-wins.
+    let device_ids: Vec<String> = targets.iter().map(|(id, _)| id.clone()).collect();
+    if let Ok(mut fork) = state.call_fork.lock() {
+        *fork = Some(call_fork_app::CallFork::new(&call.peer_id, &device_ids));
+    }
+    let mut any_reachable = false;
+    for (device_id, addr) in targets {
+        if send_signaling_outcome(state, addr, &CallSignaling::Offer(offer.clone()))
+            == SendOutcome::Failed
+        {
+            warn!("call offer to {peer_name} device {device_id} could not be delivered");
+            if let Ok(mut fork) = state.call_fork.lock() {
+                if let Some(fork) = fork.as_mut() {
+                    fork.on_leg_failed(device_id);
+                }
+            }
+        } else {
+            any_reachable = true;
+        }
+    }
+    if !any_reachable {
+        warn!("call offer to {peer_name} could not be delivered to any device");
         diag_fail(
             state,
             call_diagnostics_app::FailureStage::OfferUndeliverable,
@@ -25347,7 +26120,11 @@ fn send_call_offer(
         );
     }
     diag_with(state, |diag| diag.offer_millis = Some(now_millis()));
-    spawn_ice_forwarder(state, signalling_rx, addr.clone());
+    spawn_ice_forwarder(
+        state,
+        signalling_rx,
+        targets.iter().map(|(_, addr)| addr.clone()).collect(),
+    );
     Ok(())
 }
 
@@ -25388,8 +26165,12 @@ fn seal_signaling_envelope(
     // already pending from `CallSession::outgoing`; this
     // covers ICE-restart offers) puts us in
     // have-local-offer, a sealed answer clears it.
+    let fork_winner = call_fork_snapshot(state).is_some_and(|fork| fork.winner() == Some(peer_id));
     if let Ok(mut guard) = state.call.lock() {
-        if let Some(call) = guard.as_mut().filter(|call| call.peer_id == peer_id) {
+        if let Some(call) = guard
+            .as_mut()
+            .filter(|call| call.peer_id == peer_id || fork_winner)
+        {
             match signal {
                 CallSignaling::Offer(_) => call.note_local_offer(),
                 CallSignaling::Answer(_) => call.mark_answered(),
@@ -25586,12 +26367,17 @@ async fn send_signaling_async_outcome(
     }
 }
 
-/// Forward gathered ICE candidates to the peer until the channel
-/// closes (call end drops the sender).
+/// Forward gathered ICE candidates until the channel
+/// closes (call end drops the sender). One address is the
+/// ordinary 1:1 path; several addresses are a call fork:
+/// candidates (and any ICE-restart offer) go to every
+/// still-ringing device so whichever answers already holds
+/// them, and to the winner only once one has answered —
+/// a losing device never receives further signalling.
 fn spawn_ice_forwarder(
     state: &Arc<AppState>,
     mut receiver: tokio::sync::mpsc::Receiver<CallSignaling>,
-    addr: iroh::EndpointAddr,
+    addrs: Vec<iroh::EndpointAddr>,
 ) {
     let state = state.clone();
     let runtime = state.runtime.handle().clone();
@@ -25600,19 +26386,35 @@ fn spawn_ice_forwarder(
             if let CallSignaling::IceCandidate(json) = &signal {
                 diag_with(&state, |diag| diag.note_local_candidate(json));
             }
-            // ICE candidates carry IP addresses: same
-            // hybrid-signed envelope inside the ratchet-sealed
-            // frame as every other signalling message. (This
-            // forwarder previously sent bare JSON, which the
-            // receiver rightly rejects as plaintext.)
-            let Some(bytes) = seal_signaling_envelope(&state, &addr.id.to_string(), &signal)
-                .and_then(|plain| seal_frame(&state, &addr.id.to_string(), &plain))
-            else {
-                warn!("could not seal ICE candidate (no session?)");
-                diag_with(&state, |diag| diag.local_send_failed += 1);
-                continue;
+            // Fork routing, decided per message: winner
+            // only after an answer, ringing legs before.
+            // No fork (callee side, or fork already settled
+            // and cleared) keeps the original addresses.
+            let targets: Vec<iroh::EndpointAddr> = match call_fork_snapshot(&state) {
+                Some(fork) if addrs.len() > 1 => {
+                    let wanted = fork.hangup_targets();
+                    addrs
+                        .iter()
+                        .filter(|addr| wanted.contains(&addr.id.to_string()))
+                        .cloned()
+                        .collect()
+                }
+                _ => addrs.clone(),
             };
-            state.send_envelope_async(&addr, &bytes).await;
+            for addr in &targets {
+                // ICE candidates carry IP addresses: same
+                // hybrid-signed envelope inside the
+                // ratchet-sealed frame as every other
+                // signalling message, sealed per device.
+                let Some(bytes) = seal_signaling_envelope(&state, &addr.id.to_string(), &signal)
+                    .and_then(|plain| seal_frame(&state, &addr.id.to_string(), &plain))
+                else {
+                    warn!("could not seal ICE candidate (no session?)");
+                    diag_with(&state, |diag| diag.local_send_failed += 1);
+                    continue;
+                };
+                state.send_envelope_async(addr, &bytes).await;
+            }
         }
     });
 }
@@ -25921,6 +26723,25 @@ fn wire_theme_settings(app: &AppWindow, state: &Arc<AppState>) {
         extra.rename_attachments = rename;
         if let Err(e) = save_extra_settings(&state_clone.store, &state_clone.data_dir, &extra) {
             warn!("failed to save rename-attachments: {e}");
+        }
+        if let Ok(mut guard) = state_clone.extra_settings.lock() {
+            *guard = extra;
+        }
+    });
+
+    // Media send quality (Signal, Settings -> Data &
+    // storage): persist at once; the next image send
+    // honours it via `media_send_quality`.
+    let state_clone = state.clone();
+    app.on_media_send_quality_changed(move |quality| {
+        let quality = media_quality_app::MediaSendQuality::from_settings(quality.as_str()).as_str();
+        let mut extra = state_clone
+            .extra_settings
+            .lock()
+            .map_or_else(|_| ExtraSettings::default(), |guard| guard.clone());
+        extra.media_send_quality = quality.to_string();
+        if let Err(e) = save_extra_settings(&state_clone.store, &state_clone.data_dir, &extra) {
+            warn!("failed to save media-send-quality: {e}");
         }
         if let Ok(mut guard) = state_clone.extra_settings.lock() {
             *guard = extra;
@@ -27096,7 +27917,7 @@ fn wire_backup_import(app: &AppWindow, state: &Arc<AppState>) {
                                         file: local,
                                         reg_lock,
                                         expected,
-                                        passphrase: passphrase.clone(),
+                                        passphrase: passphrase.clone().into(),
                                     });
                                 }
                             }
@@ -28003,7 +28824,7 @@ fn save_settings(state: &AppState, form: &SettingsForm<'_>) -> anyhow::Result<()
     settings.use_n0_relay = form.use_relay;
     settings.turn_url = turn_url.to_string();
     settings.turn_username = form.turn_username.to_string();
-    settings.turn_credential = form.turn_credential.to_string();
+    settings.turn_credential = form.turn_credential.into();
     settings.turn_relay_only = form.turn_relay_only;
     state.store.put_settings(&settings)?;
     let extra = ExtraSettings {
@@ -28115,6 +28936,16 @@ fn save_settings(state: &AppState, form: &SettingsForm<'_>) -> anyhow::Result<()
             .extra_settings
             .lock()
             .map_or(0, |guard| guard.cover_traffic),
+        auto_delete_media_days: state
+            .extra_settings
+            .lock()
+            .map_or(0, |guard| guard.auto_delete_media_days),
+        // Media quality persists immediately on its own
+        // callback; a Settings save must not reset it.
+        media_send_quality: state.extra_settings.lock().map_or_else(
+            |_| default_media_send_quality(),
+            |guard| guard.media_send_quality.clone(),
+        ),
         spatial_audio: state
             .extra_settings
             .lock()
@@ -28320,8 +29151,10 @@ fn init_app(app: &AppWindow, startup: Startup) {
     apply_incognito_keyboard(extra.incognito_keyboard);
     app.set_keep_chats_archived(extra.keep_chats_archived);
     app.set_strip_media_metadata(extra.strip_media_metadata);
+    app.set_media_send_quality(SharedString::from(extra.media_send_quality.clone()));
     app.set_rename_attachments(extra.rename_attachments);
     app.set_cover_traffic(i32::from(extra.cover_traffic.min(2)));
+    app.set_auto_delete_media_days(i32::try_from(extra.auto_delete_media_days).unwrap_or(0));
     app.set_peer_relay_volunteer(extra.peer_relay_volunteer);
     app.set_use_peer_help(extra.use_peer_help);
     {
@@ -28342,7 +29175,9 @@ fn init_app(app: &AppWindow, startup: Startup) {
     app.set_relay_url(SharedString::from(extra.relay_url.clone()));
     app.set_turn_url(SharedString::from(startup.settings.turn_url.clone()));
     app.set_turn_username(SharedString::from(startup.settings.turn_username.clone()));
-    app.set_turn_credential(SharedString::from(startup.settings.turn_credential.clone()));
+    app.set_turn_credential(SharedString::from(
+        startup.settings.turn_credential.expose_secret(),
+    ));
     app.set_turn_relay_only(startup.settings.turn_relay_only);
     let custom_relay_failed = startup.status_text.contains("Custom relay failed");
     app.set_relay_warning(SharedString::from(
@@ -28854,6 +29689,8 @@ mod tests {
             rename_attachments: false,
             spatial_audio: true,
             cover_traffic: 2,
+            auto_delete_media_days: 90,
+            media_send_quality: "high".to_string(),
         };
         let store = test_store(dir.path(), "extra.redb");
         save_extra_settings(&store, dir.path(), &settings).unwrap();
@@ -30811,6 +31648,7 @@ mod tests {
             early_ice: Mutex::new(early_ice_app::EarlyIceBuffer::default()),
             call_diagnostics: Mutex::new(None),
             call_signaling: Mutex::new(call_signaling_app::CallSignalingBook::default()),
+            call_fork: Mutex::new(None),
             group_leg_signaling: Mutex::new(call_signaling_app::GroupLegSignalingBook::default()),
             media_pipeline: Mutex::new(None),
             call_connected: Arc::new(AtomicBool::new(false)),
@@ -30876,6 +31714,64 @@ mod tests {
             .unwrap()
             .insert(old_peer.clone(), old.to_public_identity());
 
+        // A group the predecessor owns/admins and a channel
+        // they own: both seats must follow the successor.
+        let group = state
+            .session
+            .create_group("Crew", vec![old_peer.clone()])
+            .unwrap();
+        state
+            .store
+            .put_group_record(&GroupRecord {
+                id: group.id.to_string(),
+                name: "Crew".to_string(),
+                members: vec![local_id.clone(), old_peer.clone()],
+                admins: vec![old_peer.clone()],
+                owner_id: Some(old_peer.clone()),
+                is_channel: false,
+                created_millis: 7,
+            })
+            .unwrap();
+        let channel_id = Uuid::now_v7();
+        state
+            .store
+            .put_conversation(&ConversationRecord {
+                id: channel_id.to_string(),
+                kind: "channel".to_string(),
+                title: "News".to_string(),
+                members: vec![local_id.clone(), old_peer.clone()],
+                last_message_millis: 0,
+                unread_count: 0,
+                muted: false,
+                folder: None,
+                archived: false,
+                disappearing_timer_secs: None,
+                is_saved_messages: false,
+                pinned_message_ids: Vec::new(),
+            })
+            .unwrap();
+        state
+            .store
+            .put_group_record(&GroupRecord {
+                id: channel_id.to_string(),
+                name: "News".to_string(),
+                members: vec![local_id.clone(), old_peer.clone()],
+                admins: vec![old_peer.clone()],
+                owner_id: Some(old_peer.clone()),
+                is_channel: true,
+                created_millis: 7,
+            })
+            .unwrap();
+        channel_app::register_created(
+            &state.store,
+            &channel_id.to_string(),
+            "News",
+            &old_peer,
+            std::slice::from_ref(&local_id),
+            aether_crypto::SecretString::new("ab".repeat(32)),
+            7,
+        );
+
         let request = aether_messaging::key_rotation::KeyRotationRequest::create(
             &new,
             &new_peer,
@@ -30915,11 +31811,46 @@ mod tests {
         assert!(alert.signed_rotation);
         assert!(alert.was_verified);
 
+        // Group + channel seats followed the successor:
+        // members, admins and owner rewritten, group key
+        // rotated to a new epoch.
+        assert_eq!(linked.groups_rewritten, 2);
+        let group_record = state
+            .store
+            .get_group_record(&group.id.to_string())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            group_record.members,
+            vec![local_id.clone(), new_peer.clone()]
+        );
+        assert_eq!(group_record.admins, vec![new_peer.clone()]);
+        assert_eq!(group_record.owner_id.as_deref(), Some(new_peer.as_str()));
+        assert_eq!(
+            state.session.group_members(group.id).unwrap(),
+            vec![local_id.clone(), new_peer.clone()]
+        );
+        assert_eq!(state.session.group_epoch(group.id), Some(1));
+        let channel_record = state
+            .store
+            .get_group_record(&channel_id.to_string())
+            .unwrap()
+            .unwrap();
+        assert_eq!(channel_record.owner_id.as_deref(), Some(new_peer.as_str()));
+        let channel_state = channel_app::state_for(&state.store, &channel_id.to_string()).unwrap();
+        assert_eq!(channel_state.meta.as_ref().unwrap().owner_id, new_peer);
+        assert!(channel_state.admins.contains(&new_peer));
+        assert!(channel_state.subscribers.contains(&new_peer));
+        assert!(!channel_state.subscribers.contains(&old_peer));
+
         // Idempotent replay, then a same-sequence fork refused.
         let again = key_rotation_app::apply_statement_text(&state, &statement, Some(&new_peer))
             .unwrap()
             .unwrap();
         assert!(again.already_applied);
+        // Replay rewrites nothing and does not rotate again.
+        assert_eq!(again.groups_rewritten, 0);
+        assert_eq!(state.session.group_epoch(group.id), Some(1));
         let other = Identity::generate();
         let fork_request = aether_messaging::key_rotation::KeyRotationRequest::create(
             &other,
@@ -32514,7 +33445,7 @@ mod tests {
         let mut settings = state.store.settings().unwrap();
         settings.turn_url = "turn:turn.example.org:3478".to_string();
         settings.turn_username = "ada".to_string();
-        settings.turn_credential = "secret".to_string();
+        settings.turn_credential = "secret".into();
         settings.turn_relay_only = true;
         state.store.put_settings(&settings).unwrap();
         let ice = ice_config_from_settings(&state);
