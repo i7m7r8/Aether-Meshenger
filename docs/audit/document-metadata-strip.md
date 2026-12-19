@@ -3,8 +3,10 @@
 Same setting and paths as media stripping (Settings →
 Messages & privacy → Strip media metadata, default on):
 chat send, forward, share sheet and export all route through
-`strip_media_metadata`, which now dispatches documents by
-magic bytes to `aether-media::document_strip`.
+the metadata stripper, which dispatches documents by magic
+bytes to `aether-media::document_strip` (bytes already in
+memory) or `aether-media::document_strip_stream` (files on
+disk — see Streaming below).
 
 ## Audit finding
 
@@ -75,3 +77,39 @@ integrated fmt/clippy `-D warnings`/workspace test + the
 `flate2` dependency edge in `Cargo.lock` (already in the tree
 via aether-push) are the integrator's proof, plus a two-phone
 send of a real Word/PDF file with properties set.
+
+## Streaming (constant memory)
+
+Picked/forwarded/shared document files no longer read whole:
+`document_strip_stream::strip_document_metadata_streaming`
+produces byte-identical output to the whole-buffer stripper
+(equivalence-tested on every fixture above, plus deflated
+entries, a >8 MiB embedded JPEG, and a 3 MB PDF content
+stream with `/Info` straddling the scan chunk):
+
+- PDF/OLE edits are same-length, so a patch plan is built
+  from bounded reads (one chunked scan for keys/objects,
+  each object's dictionary region only — never its content
+  stream; OLE header/FAT/MiniFAT/directory sector by sector)
+  and one copy pass applies the patches through a fixed
+  64 KiB buffer.
+- OOXML/ODF is rewritten entry by entry from the central
+  directory: untouched parts stream through the
+  decompressor (source CRC/size still verified, dropped
+  parts included), local headers are patched by seeking
+  back, embedded media over 8 MiB spools to an app-private
+  temp file (exclusive create, deleted on drop, including
+  error paths) and stream-strips from there.
+- Two error kinds: `Refuse` is the fail-closed verdict
+  (encrypted/signed/object-stream/malformed — send/share
+  refused); `Fallback` means a bounded structure exceeded
+  its streaming cap (PDF dictionary > 8 MiB, XML part
+  > 64 MiB, > 2M structural items, unterminated PDF hex
+  string), and the app then runs the authoritative
+  whole-buffer stripper for that one file. Behaviour is
+  identical either way; only memory differs.
+- Known informational divergence: `removed_blocks` can
+  differ by a count in pathological overlaps (an orphan-XMP
+  packet inside an already-replaced metadata stream, an
+  `/ID` string inside the Info dictionary). Output bytes
+  are the same; the count is only logged.

@@ -45,20 +45,17 @@ These were being edited by parallel agents during this audit
 (minute-level mtimes), so they are flagged for the integrator
 instead of edited underneath them:
 
-- **DHT mailbox payload ~112 KiB** (`dht_mailbox.rs`:
-  `MAX_MAILBOX_CHUNKS = 128`, `chunk_count: u16`,
-  `MAX_MAILBOX_PAYLOAD_BYTES`, `TooLarge` refusal). Long text
-  past ~112 KiB cannot be deposited for an offline recipient,
-  and media bytes never enter the DHT (pointer only, bytes
-  wait for both-online P2P). Against the owner's "anything
-  sends instantly, receiver sees it on coming online, sender
-  may be offline" + unlimited directives this is the largest
-  remaining artificial cap. Fix shape: `u32` chunk count (or
-  chained manifests), streaming deposit/fetch so RAM does not
-  scale with payload, honest UI that large deposits take
-  proportionally many BEP44 puts and DHT retention is not
-  guaranteed. Raising 128 → `u16::MAX` alone (~57 MiB) is a
-  stopgap, not unlimited.
+- ~~**DHT mailbox payload ~112 KiB**~~ FIXED 2026-12-19
+  (chained-manifest slice): `MAX_MAILBOX_CHUNKS` /
+  `MAX_MAILBOX_PAYLOAD_BYTES` deleted, chunk/segment indexes
+  `u32`, chained segment manifests past one 128-chunk
+  segment, streaming deposit (`publish_payload_streaming`,
+  ≤2 segments resident) and streaming fetch
+  (`fetch_payload_to_writer`, segment-verified spool writes).
+  Long text of any size deposits for an offline recipient;
+  cost is proportionally many BEP44 puts and DHT retention
+  is still not guaranteed (see `dht-mailbox.md`). Media
+  bytes on the message path still travel as pointers.
 - **DHT mailbox concurrency/TTL**: `MANIFEST_SLOTS = 8` in
   flight per contact direction (more queue locally; no
   lifetime cap) and `MAX_MAILBOX_TTL_MILLIS = 30 d`
@@ -143,5 +140,5 @@ locks from parallel agents, zero compiler output. Integrator:
 integrated fmt/clippy `-D warnings`/workspace test + manual
 CI before push; include `smart_search.rs`, `stories_app.rs`
 and this doc. No solo push. Device proof owed: >50-result
-search, long-named story two-phone, and (after the mailbox
-fix) >112 KiB text to an offline recipient.
+search, long-named story two-phone, and >112 KiB text to an offline recipient via chained
+DHT mailbox deposit (sender offline, recipient returns).

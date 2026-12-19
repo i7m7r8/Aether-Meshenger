@@ -29,7 +29,7 @@ use crate::protocol::MAX_STREAMS_PER_CONNECTION;
 /// silently capped a busy peer (group fan-out, parallel
 /// media chunks, backlog sync) well below what the app
 /// layer admits.
-pub const MAX_BIDI_STREAMS: u32 = 1024;
+pub const MAX_BIDI_STREAMS: u32 = MAX_STREAMS_PER_CONNECTION as u32;
 /// Incoming unidirectional streams: the aether protocol is
 /// bidirectional-only (`accept_bi` is the only accept
 /// path), so uni streams are refused at the transport

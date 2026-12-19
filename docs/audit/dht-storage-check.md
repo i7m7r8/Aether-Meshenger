@@ -1,83 +1,82 @@
 # DHT storage check helper
 
-Owner directive 2026-12-19: check DHT storage; on expiry,
-instantly auto-upload / re-seed. This follows the same-day
-sequence: offline features removed (online P2P), then
-"instant send, receiver sees it as soon as online even if
-sender offline — possible without a server, using public
-DHT / FOSS BitTorrent nodes?", then this keeper. The
-keeper is the maintenance half of that DHT-mailbox design;
-integrator must resolve the directive order in favour of
-the latest (DHT mailbox + keeper), not the earlier
-online-only tombstones that parallel slices wrote into
-`dht_mailbox.rs` / `dht_storage_check.rs` during this work.
+Owner directive 2026-12-19 (latest): "DHT storage check
+helper বানাও, এক্সপায়ার হলে যেন ইনস্টান্ট অটো আপলোড বা
+সিড করে" — check DHT storage; on expiry, instantly
+auto-upload / re-seed. Directive order resolved in favour
+of the latest: public DHT mailbox + this keeper are
+preserved; only peer-custody offline delivery is removed.
+Earlier online-only tombstones over these files are
+superseded — do not re-delete them.
 
-## What shipped in this slice
+## What is wired
 
-- `crates/aether-messaging/src/dht_seed_keeper.rs` —
-  generic BEP 44 record keeper (mailbox chunks/manifests,
-  prekeys, any mutable item):
-  - `verify_presence`: manifest + every chunk looked up,
-    exact-value match; changed manifest = recipient
-    tombstone = acked; timeout = unknown, never loss.
-  - `ensure_seeded`: verify, then instantly re-upload if
-    missing, replication thin (<4 storing nodes), age
-    ≥45 min, or verification unknown while ageing;
-    age ≥90 min re-seeds blind (assumed node expiry ~2 h).
-    Chunks publish before manifest. `stored_at == 0` is
-    `ReseedFailed`, never claimed seeded.
-  - `assess`: pure cadence policy — routine check 10 min,
-    20 min on metered/battery-saver, charging restores
-    full cadence; missing/critical overrides deferral;
-    offline waits honestly.
-  - `StorageHealthBook` + `summarise` + EN/BN
-    `health_summary`: waiting count, thinnest replication,
-    at-risk count, re-seed total. No invented counts.
-- `crates/aether-app/src/dht_storage_health_app.rs` —
-  constellation health line paint + `due_actions`
-  (re-seeds outrank routine checks) for the node loop.
-- UI: constellation overlay "DHT storage health /
-  DHT স্টোরেজ স্বাস্থ্য" section, EN+BN note, accessible
-  label. `refresh_node_pill` paints the honest empty
-  aggregate until the mailbox wiring holds seeded entries.
-
-## Integrator wiring still owed
-
-1. Mailbox outbox entries → `SeedEntry` records (chunk
-   slot seeds + sealed values, manifest last) persisted in
-   the encrypted store with `StorageHealthBook`.
-2. Node-loop tick: build `StorageCheckEnv` from
-   battery/network state, run `due_actions` +
-   `ensure_seeded`, persist entry+health, repaint via
-   `dht_storage_health_app::refresh`, drop acked/expired.
-3. Resolve the online-only tombstone conflict (above)
-   and restore/land the DHT mailbox module this keeper
-   maintains.
+- Core `crates/aether-messaging/src/dht_storage_check.rs`:
+  - `assess`: pure keeper policy — expired stops seeding;
+    measured damage (missing chunks / stored nowhere)
+    re-seeds instantly; expiry within 6 h + thin
+    replication (<3 storing nodes) re-seeds, otherwise
+    urgent check; publish age ≥90 min re-seeds before
+    BEP 44 record churn (~2 h) can lose every copy;
+    routine verification every 30 min; offline / DHT-off
+    waits honestly.
+  - `ensure_seeded`: verify manifest + chunks fetch and
+    hash-verify, then instantly re-seal + republish when
+    missing/thin/ageing (chunks before manifest, strictly
+    newer seq, expiry never extended). `stored_at == 0`
+    records health 0 and retries next assessment — never
+    claimed seeded.
+  - `SeedEntry` (per-record publish receipts) +
+    `StorageHealthBook` + `summarise` + EN/BN
+    `health_summary`: waiting, weakest measured
+    replication, at-risk, re-seeds. No invented counts;
+    unmeasured says so.
+- App `crates/aether-app/src/dht_mailbox_app.rs`:
+  - Publish registers the deposit with the keeper in the
+    same encrypted persist as the outbox: seed entries
+    (`dht_mailbox_seed_entries`) and health
+    (`dht_storage_health`) go through `put_app_state`
+    (AEAD under the store key), like the outbox itself
+    (which holds plaintext envelope payloads for
+    re-sealing). No plaintext side files.
+  - Node loop: `dht_mailbox_app::poll` every tick
+    (throttled 60 s, spawned) runs maintain (ack tombstone
+    / expiry retire, dropping seed + health) then
+    `keeper_tick`: backfill seed entries for pre-keeper
+    deposits, prune ghosts, `due_actions` ranking
+    (re-seed > urgent check > routine > expired),
+    per-deposit ack guard immediately before
+    `ensure_seeded` (a tombstone or another deposit in the
+    slot is never re-seeded over), encrypted persist of
+    outbox + seed + health after every deposit, then
+    incoming fetch.
+  - Keeper env from platform facts: known-offline or
+    DHT-off waits; unknown network counts as online.
+  - Flush: no-address / dial-failure / timeout publishes
+    to the mailbox; a published deposit stays queued past
+    the 120 s online window until ack or mailbox expiry.
+- App `crates/aether-app/src/dht_storage_health_app.rs`:
+  constellation health line paint + `due_actions`.
+  `refresh_node_pill` paints the real aggregate from the
+  encrypted seed + health books.
 
 ## Honest limits
 
-- Replication is publish-receipt `stored_at`; lookups
-  cannot count replicas.
-- Node expiry ~2 h is an assumption for urgency, not a
-  retention promise. Sender offline for many hours can
-  still lose copies; the keeper only works while this
-  device is online periodically.
-- Compile/test not locally proven (parallel-agent build
-  contention); integrated fmt/clippy `-D warnings`/
-  workspace test + manual CI is the verdict. Two-phone
-  proof owed: publish, wait/expire, keeper re-seeds,
-  recipient fetches after sender offline.
-
-## Restore note
-
-The offline-removal slice tombstoned
-`dht_storage_check.rs`, `dht_seed_keeper.rs` and
-`dht_storage_health_app.rs` after this helper first
-landed. Per the owner's later directive ("DHT storage
-check helper বানাও, এক্সপায়ার হলে যেন ইনস্টান্ট অটো
-আপলোড বা সিড করে" + restore order), the helper is
-restored as `dht_storage_check.rs` (generic BEP 44 record
-keeper) with the constellation health UI. Integrator:
-include these files in the push so tombstones are
-overwritten; do not let the online-only slice re-delete
-them — latest directive wins.
+- Replication is publish-receipt `stored_at`; a later
+  check proves fetchability, not copy count.
+- Node expiry ~2 h is an urgency assumption, not a
+  retention promise. The keeper only runs while this
+  device is online periodically; a sender offline for
+  many hours can still lose copies before the recipient
+  returns. Mailbox expiry (7 d default) is a
+  recipient-enforced upper bound, never extended by
+  re-seeding.
+- Payloads over the core mailbox cap (64 KiB sealed
+  envelope) are refused at seal time and stay on the
+  live/queued path; media bytes never go on the DHT.
+- Two-phone proof owed: publish, sender offline,
+  recipient online fetches + ack returns; keeper
+  re-seed after record churn; health line counts match.
+  Integrated fmt/clippy `-D warnings`/workspace test +
+  manual CI is the compile verdict under parallel-agent
+  build contention.

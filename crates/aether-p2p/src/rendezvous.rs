@@ -4,8 +4,9 @@
 //!
 //! This is the transport half of the rotating rendezvous design in
 //! `aether_messaging::prekeys`: that module derives a fresh 20-byte
-//! infohash per 6 h epoch and per purpose (presence / prekey bundle
-//! / mailbox), so no permanent infohash ever names a peer. This
+//! infohash per 6 h epoch and per purpose (presence only —
+//! Aether is online-only, there is no mailbox purpose), so no
+//! permanent infohash ever names a peer. This
 //! module performs the actual DHT operations for those infohashes:
 //!
 //! - [`RendezvousDht::announce`] — `announce_peer` under an
@@ -20,10 +21,10 @@
 //!   (≤ 1000-byte value) signed by an Ed25519 key, under a
 //!   caller-supplied salt. Rotating the salt per epoch rotates the
 //!   record's DHT target, so the record is not parked at one
-//!   permanent, watchable location either. The messaging layer uses
-//!   this for the signed-prekey advertisement (bundle commitment +
-//!   signed-prekey id/expiry); the bundle itself is far too large
-//!   for BEP 44 and never goes on the DHT.
+//!   permanent, watchable location either. The messaging layer
+//!   uses this only for online discovery records (e.g. username
+//!   claims) — never for mail: Aether is online-only and nothing
+//!   is deposited on the DHT for a peer who returns later.
 //!
 //! # Privacy, stated plainly
 //!

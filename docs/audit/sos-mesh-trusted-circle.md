@@ -75,28 +75,37 @@ Aether now does, serverless:
   dedupe by acknowledger stops loops, and the acknowledger
   tries direct → parent link → mailbox. Retargeting an ack
   breaks its hybrid signature.
-- **DHT mailbox SOS** (`aether_messaging::sos_mailbox`):
-  alert/cancel copies for circle members not reached live,
-  and acks with no live route, are sealed (X25519 static DH
-  + ChaCha20-Poly1305 — hybrid KEM ciphertext does not fit a
-  1000-byte BEP 44 record; not PQ, no forward secrecy,
-  stated in code/UI status), chunked into BEP 44 records
-  under publisher-endpoint-key slots salted by
-  publisher+recipient, manifest last as commit point.
-  Cancel overwrites the alert slot. Recipients poll circle
-  slots every 60 s while online (DHT discovery on), so an
-  SOS surfaces when the recipient comes online even if the
-  sender is offline by then. SOS-only exception to the
-  online-only rule per owner directive 2026-12-19 (instant
-  send, receiver sees it on coming online, sender may be
-  offline; public DHT/FOSS BitTorrent nodes are the store).
-  Capability id `sos_mailbox`.
+- **DHT mailbox SOS + seeding helper** (`aether_messaging::sos_mailbox`,
+  `dht_mailbox_app::deposit_sos`): alert/cancel copies for
+  circle members not reached live (relays seed onward the
+  same way), and acks with no live route, are deposited as
+  `MailboxPayloadKind::SosFrame` payloads in the recipient's
+  pairwise DHT mailbox — AEAD chunks + sealed manifest,
+  BEP 44 records on public mainline nodes, manifest last,
+  tombstone ack on fetch. The recipient's normal mailbox
+  poll (60 s, current + previous epoch, DHT discovery on)
+  fetches it into the exact live SOS handler, so an SOS
+  surfaces when the recipient comes online even if the
+  sender is offline by then. The storage-check helper
+  (`dht_storage_check::ensure_seeded`, keeper tick in
+  `dht_mailbox_app`) verifies the deposit and instantly
+  re-seeds on loss/thin replication/churn age/near expiry,
+  until tombstone ack or the alert's own expiry; seed +
+  health persist encrypted and paint the constellation
+  DHT storage health line. Owner directive 2026-12-19
+  (latest): instant send, receiver sees it on coming
+  online, sender may be offline, public DHT/FOSS
+  BitTorrent nodes are the store, expiry auto-seed.
+  Capability id `sos_mailbox` (already advertised).
 - Honest limits: BEP 44 deposits live on volunteer nodes
-  and expire with churn (hours); stored counts are logged,
-  never "delivered". Poll only covers trusted-circle
-  publishers whose identity is known (seal needs their KEM
-  public key). Compile/test not locally proven (parallel
-  build-lock contention); manual CI is the verdict.
+  and expire with churn (hours); the keeper re-seeds only
+  while the sender/relay app is online periodically, so a
+  long-offline sender can still lose copies. Deposit needs
+  DHT on + an established session with the member; status
+  counts are live-reached + deposit-queued eligibility,
+  never "delivered". Compile/test not locally proven
+  (parallel build-lock contention); manual CI is the
+  verdict.
   Two-phone proof owed: offline recipient + sender goes
   offline → recipient online sees SOS; ack via relay parent
   link; ack via mailbox.

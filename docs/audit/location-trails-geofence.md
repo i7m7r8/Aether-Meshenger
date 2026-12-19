@@ -237,3 +237,45 @@ Follow-up slice, 2026-12-19. No solo push.
   contention). Two-phone proof owed: set alert, restart app,
   peer shares again, arrival fires; remove saved alert,
   next share does not alert.
+
+## Opt-in encrypted trail persistence
+
+Follow-up slice, 2026-12-19. No solo push.
+
+- Default **off**: with no `location_trail_book` in the
+  encrypted `app_state`, nothing is written and trails stay
+  memory-only exactly as before. The location panel gains
+  an Off/On chip pair with an EN/BN honesty note (encrypted
+  on this device, sharer not told, off deletes everything,
+  saved trails ride an encrypted backup).
+- When on, each observed point (incoming share, our own
+  share start, our 30 s GPS updates) snapshots the share's
+  kept points through an app-local DTO (`SavedTrail`) into
+  the AEAD-encrypted store — core `TrailPoint` still has no
+  `Serialize` impl and nothing is sent to the sharer.
+  Unchanged kept points skip the write, so thinned-only
+  updates do not rewrite the book every 30 s.
+- A still-live share reappearing after an app restart
+  reattaches its saved trail (`restore_saved_trail` →
+  tracker `seed_trail`, never over a live trail) before the
+  new point is observed, so the trail continues.
+- Saved trails list in the panel for the open chat, newest
+  first, each with schematic map, points/distance detail,
+  and its own Remove; Delete-all keeps the opt-in state.
+  Turning saving **off deletes every saved trail** in the
+  same write; a disabled book found holding trails is
+  purged on load. Unlimited saved trails/points (thinning
+  already bounded kept points); kept until deleted.
+- Core `LocationTrail::restore` re-validates every point
+  (range, accuracy, source/accuracy agreement, time order)
+  and refuses the whole restore on any bad point, so a
+  corrupted/hand-edited book entry is dropped, never drawn.
+- Honest limits: snapshot is of kept points only (thinned
+  jitter is not stored); a share that ended while the app
+  was dead stays a saved row, it does not resurrect as a
+  live share; anyone with the unlocked store/backup can
+  read saved trails — that is what the opt-in means.
+  Compile/test verdict is integrated fmt/clippy/test + CI;
+  two-phone proof owed: enable, receive trail, kill app,
+  reopen while share live (trail continues), disable
+  (rows gone), saved map renders EN/BN at 360 px.

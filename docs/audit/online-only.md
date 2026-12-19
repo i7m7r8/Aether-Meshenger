@@ -1,5 +1,14 @@
 # Online-only P2P (offline features removed)
 
+> SUPERSEDED IN PART (2026-12-19, latest directive): the
+> public DHT mailbox + DHT storage check/auto-seed helper
+> (and story DHT mailbox) are PRESERVED and wired — see
+> `dht-mailbox.md` and `dht-storage-check.md`. What stays
+> removed is peer-custody store-and-forward (deposits
+> carried by other peers), SOS DHT mailbox, and the other
+> offline paths below. The DHT-mailbox tombstone bullet
+> below is history, not current state.
+
 Date: 2026-12-19. Owner directive: "offline ফিচার বাদ দাও।
 এটা online p2p meshenger".
 

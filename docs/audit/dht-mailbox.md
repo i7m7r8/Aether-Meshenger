@@ -25,12 +25,16 @@ carrier who must be trusted to keep and forward it.
   because it derives the same slot key.
 - Payload: envelope JSON (or a media pointer) AEAD-sealed under
   a pairwise-derived key, split into ≤1000-byte BEP 44 values
-  (~880 payload bytes/chunk, up to 128 chunks ≈ 112 KiB).
+  (payload capped at 64 KiB — envelopes/media pointers fit,
+  media bytes do not; oversized seals are refused honestly).
   Chunks publish first, manifest last (commit point).
 - Replication: BEP 44 storage at the closest nodes; publish
   receipt `stored_at` is checked (0 = failure, never "sent").
-  Sender republishes every 30 min and on epoch rollover while
-  online, refreshing copies onto currently-closest nodes.
+  The DHT storage keeper (`dht_storage_check`) verifies
+  copies every 30 min and instantly re-seeds missing/thin/
+  ageing ones (publish age ≥90 min, before ~2 h record
+  churn), refreshing copies onto currently-closest nodes.
+  Seed entries + health persist encrypted with the outbox.
 - Fetch: recipient polls manifest slots every 60 s while online
   (current + previous epoch), fetches chunks, verifies BLAKE3,
   ingests through the same session envelope path as live
@@ -47,9 +51,15 @@ carrier who must be trusted to keep and forward it.
   retention. Instant-send/seen-on-next-online holds within
   DHT retention, typically minutes-to-hours, longer while the
   sender periodically republishes.
-- Media bytes never go on the DHT: pointer only, bytes P2P when
-  both online. Message visible instantly, media later.
-- 8 in-flight messages per contact direction (polling-cost
+- Cost scales linearly: ~880 payload bytes per BEP 44 record,
+  so a 10 MiB payload is ~12,000 records to publish, keep
+  seeded and fetch; one missing chunk retries next poll,
+  never a partial payload. Unlimited = no artificial
+  refusal, not instant/free at any size. Media bytes still
+  travel as pointers on the message path (bytes P2P when both
+  online); the mailbox itself now carries any payload size
+  a caller deposits.
+- 4 in-flight messages per contact direction (polling-cost
   window); more queue locally, no lifetime cap.
 - Requires an established session (pairwise secret) and DHT
   discovery enabled. First contact still needs live handshake.
@@ -61,7 +71,10 @@ carrier who must be trusted to keep and forward it.
 - `dht_mailbox_app::publish_queued` from the queued flush when
   no live address / dial failure / timeout.
 - `dht_mailbox_app::poll` every node tick (throttled 60 s):
-  outbox ack-check/republish/expiry + incoming fetch/ingest/ack.
+  ack/expiry retire, storage-keeper tick (`due_actions` +
+  `ensure_seeded`, encrypted persist after each deposit),
+  incoming fetch/ingest/ack. Constellation health line
+  paints the real seed/health aggregate.
 - `MessagingSession::handle_envelope` extracted so mailbox
   envelopes ingest identically to ratchet-decrypted live ones.
 - Legacy custody state remains purged by `relay_forward_app`;
@@ -70,10 +83,14 @@ carrier who must be trusted to keep and forward it.
 ## Verification
 
 Core unit tests: chunking round-trip + BEP 44 value cap,
-missing/tampered chunk, manifest decode + tombstone + wrong
-secret/direction/epoch/expiry, slot separation, oversized
-refusal, media pointer fits one chunk, outbox slot window /
-republish / expiry, inbox dedupe/prune. Integrated
+missing/tampered chunk, >112 KiB chained segment manifests
+(chain links, replay-at-wrong-position refusal, root fits
+one record), `u32::MAX`-chunk manifest structural validity,
+legacy manifest JSON decode, streaming reader segment
+bounds, receipt aggregation over 10k records, manifest
+decode + tombstone + wrong secret/direction/epoch/expiry,
+slot separation, media pointer fits one chunk, outbox slot
+window / republish / expiry, inbox dedupe/prune. Integrated
 fmt/clippy/workspace test + two-phone proof (sender sends,
 goes offline, recipient comes online and sees it; ack returns)
 owed in CI/device test.
