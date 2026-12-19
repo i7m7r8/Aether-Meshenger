@@ -925,8 +925,8 @@ async fn deposit_sos_one(
     // place); an older sequence arriving after a newer
     // deposit is dropped, never seeded — the receiver's
     // book would reject it as stale anyway.
-    let update_identity = parse_sos_mailbox_payload(&payload)
-        .and_then(|frame| sos_location_update_identity(&frame));
+    let update_identity =
+        parse_sos_mailbox_payload(&payload).and_then(|frame| sos_location_update_identity(&frame));
     let mut superseded_ids: Vec<Uuid> = Vec::new();
     let mut reused_slot: Option<u8> = None;
     let mut last_seq: i64 = 0;

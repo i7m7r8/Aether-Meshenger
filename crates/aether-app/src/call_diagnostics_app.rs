@@ -14,6 +14,11 @@
 //! Nothing here is persisted; the record lives in memory
 //! for the latest episode and is replaced by the next call.
 //!
+//! Group-call legs get the same treatment per neighbour
+//! leg (see [`GroupLegDiagBook`] below): a leg that fails
+//! while the call stays up names its stage instead of
+//! sitting at "connecting" forever.
+//!
 //! Honest scope: classification is from local facts only.
 //! "No answer" cannot distinguish peer-offline from
 //! peer-declined-silently from signalling loss, and the
@@ -429,6 +434,659 @@ fn fmt_secs(secs: Option<u64>) -> String {
     secs.map_or_else(|| "-".to_string(), |secs| secs.to_string())
 }
 
+// ---------------------------------------------------------------------
+// Group-call leg diagnostics
+// ---------------------------------------------------------------------
+//
+// A group call is one leg per relay-tree neighbour, and a
+// leg can fail while the call itself stays up: the roster
+// line said "failed" (or worse, "connecting" forever) and
+// nothing said which stage died — offer never delivered,
+// neighbour never answered, answered but ICE never
+// connected (the NAT case), or our own setup. This book
+// records the same measured facts as the 1:1 record, per
+// leg, so the call screen can name the failed leg and the
+// copyable report can carry the evidence.
+//
+// Privacy: peer ids key the records internally (the roster
+// already shows who failed on this device), but the
+// summary names are resolved by the caller and the
+// copyable report anonymises legs as `leg-1`, `leg-2`, …
+// in the order they were first noted — no peer id, name,
+// call id, IP, or candidate string ever reaches it. Error
+// text is scrubbed of the leg's own peer id before it is
+// stored. In-memory only; replaced by the next group call.
+
+/// How long an answered leg may stay unconnected before
+/// it is classified `ice-never-connected`. Matches the
+/// 1:1 ring/connect timeout.
+pub const LEG_ICE_DEADLINE_MILLIS: u64 = 45_000;
+/// How long an offered leg may go unanswered (or an
+/// awaited offer may fail to arrive) before classification.
+/// Longer than the ring timeout: the neighbour may still
+/// be ringing when our leg is created, and they get the
+/// full ring window plus slack to accept and answer.
+pub const LEG_ANSWER_DEADLINE_MILLIS: u64 = 60_000;
+
+/// The stage at which one group leg failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LegFailureStage {
+    /// Leg peer-connection / media setup failed here
+    /// (we were the offerer).
+    SetupFailed,
+    /// Our leg offer could not be delivered.
+    OfferUndeliverable,
+    /// Answering their leg offer failed here (leg setup
+    /// or `create_answer`), or no answer ever got out.
+    AnswerSetupFailed,
+    /// Our leg answer could not be delivered.
+    AnswerUndeliverable,
+    /// Their answer arrived but could not be applied.
+    AnswerApplyFailed,
+    /// We waited for their leg offer and it never came.
+    OfferNeverArrived,
+    /// Our offer went out; no answer came back.
+    NoAnswer,
+    /// Offer and answer exchanged; ICE never connected.
+    IceNeverConnected,
+}
+
+impl LegFailureStage {
+    #[must_use]
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::SetupFailed => "leg-setup-failed",
+            Self::OfferUndeliverable => "leg-offer-undeliverable",
+            Self::AnswerSetupFailed => "leg-answer-setup-failed",
+            Self::AnswerUndeliverable => "leg-answer-undeliverable",
+            Self::AnswerApplyFailed => "leg-answer-apply-failed",
+            Self::OfferNeverArrived => "leg-offer-never-arrived",
+            Self::NoAnswer => "leg-no-answer",
+            Self::IceNeverConnected => "leg-ice-never-connected",
+        }
+    }
+}
+
+/// Measured facts of one group leg episode.
+#[derive(Clone, Debug)]
+pub struct GroupLegDiag {
+    /// We create the offer (glare-free rule); otherwise we
+    /// answer theirs.
+    pub we_offer: bool,
+    /// This leg runs through the shared media pipeline.
+    pub first_leg: bool,
+    pub started_millis: u64,
+    /// Offer sent (we offer) / received (we answer).
+    pub offer_millis: Option<u64>,
+    /// Answer received (we offer) / sent (we answer).
+    pub answer_millis: Option<u64>,
+    pub connected_millis: Option<u64>,
+    pub failed_millis: Option<u64>,
+    pub failure: Option<LegFailureStage>,
+    /// App-generated error, peer id scrubbed out.
+    pub error: Option<String>,
+    pub local_candidates: CandidateCounts,
+    pub remote_candidates: CandidateCounts,
+    /// Remote candidates held for early-ICE flush.
+    pub remote_held: u32,
+    /// Held remote candidates the stack refused at flush.
+    pub remote_apply_failed: u32,
+    /// Remote candidates dropped (early-ICE buffer full).
+    pub remote_dropped: u32,
+    /// Local candidates that could not be sealed/sent.
+    pub local_send_failed: u32,
+    /// Video track failed; leg continued audio-only.
+    pub degraded_audio_only: bool,
+    /// No media pipeline existed to wire this leg into:
+    /// it can negotiate but carries no media.
+    pub media_unwired: bool,
+    /// The leg ended without failing (peer left, tree
+    /// repair moved it, call ended): never classified.
+    pub retired: bool,
+}
+
+impl GroupLegDiag {
+    #[must_use]
+    pub fn new(we_offer: bool, first_leg: bool, started_millis: u64) -> Self {
+        Self {
+            we_offer,
+            first_leg,
+            started_millis,
+            offer_millis: None,
+            answer_millis: None,
+            connected_millis: None,
+            failed_millis: None,
+            failure: None,
+            error: None,
+            local_candidates: CandidateCounts::default(),
+            remote_candidates: CandidateCounts::default(),
+            remote_held: 0,
+            remote_apply_failed: 0,
+            remote_dropped: 0,
+            local_send_failed: 0,
+            degraded_audio_only: false,
+            media_unwired: false,
+            retired: false,
+        }
+    }
+
+    pub fn note_local_candidate(&mut self, json: &str) {
+        self.local_candidates.note(candidate_kind(json));
+    }
+
+    pub fn note_remote_candidate(&mut self, json: &str, held: bool) {
+        self.remote_candidates.note(candidate_kind(json));
+        if held {
+            self.remote_held += 1;
+        }
+    }
+
+    /// Record a failure. First failure wins, and a leg
+    /// that already connected is never reclassified by a
+    /// later renegotiation error — the media path proved
+    /// itself; a dropped-after-connect stage would need a
+    /// disconnect signal the WebRTC layer does not expose
+    /// (its connected flag only latches on), so none is
+    /// invented here.
+    pub fn fail(
+        &mut self,
+        stage: LegFailureStage,
+        error: Option<String>,
+        peer_id: &str,
+        now_millis: u64,
+    ) {
+        if self.failure.is_none() && self.connected_millis.is_none() && !self.retired {
+            self.failure = Some(stage);
+            self.failed_millis = Some(now_millis);
+            if let Some(error) = error {
+                self.error = Some(scrub_peer_id(&error, peer_id));
+            }
+        }
+    }
+
+    /// Classify a leg that has been stuck past its
+    /// deadline. Returns `true` when this call newly
+    /// failed the leg. Connected / failed / retired legs
+    /// are never touched.
+    pub fn expire(&mut self, peer_id: &str, now_millis: u64) -> bool {
+        if self.failure.is_some() || self.connected_millis.is_some() || self.retired {
+            return false;
+        }
+        let stage = if let Some(answer) = self.answer_millis {
+            (now_millis.saturating_sub(answer) >= LEG_ICE_DEADLINE_MILLIS)
+                .then_some(LegFailureStage::IceNeverConnected)
+        } else if self.we_offer {
+            // Offer not even out after the answer deadline
+            // is our own setup stalling, not their silence.
+            let anchor = self.offer_millis.unwrap_or(self.started_millis);
+            (now_millis.saturating_sub(anchor) >= LEG_ANSWER_DEADLINE_MILLIS).then_some(
+                if self.offer_millis.is_some() {
+                    LegFailureStage::NoAnswer
+                } else {
+                    LegFailureStage::SetupFailed
+                },
+            )
+        } else if let Some(offer) = self.offer_millis {
+            (now_millis.saturating_sub(offer) >= LEG_ICE_DEADLINE_MILLIS)
+                .then_some(LegFailureStage::AnswerSetupFailed)
+        } else {
+            (now_millis.saturating_sub(self.started_millis) >= LEG_ANSWER_DEADLINE_MILLIS)
+                .then_some(LegFailureStage::OfferNeverArrived)
+        };
+        match stage {
+            Some(stage) => {
+                self.fail(stage, None, peer_id, now_millis);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Likely cause + next step, EN or BN, measured facts
+    /// only — the group-leg twin of `CallDiag::cause_and_next`.
+    #[must_use]
+    pub fn cause_and_next(&self, bn: bool) -> (&'static str, &'static str) {
+        let Some(stage) = self.failure else {
+            return ("", "");
+        };
+        match stage {
+            LegFailureStage::SetupFailed | LegFailureStage::AnswerSetupFailed => (
+                pick(
+                    bn,
+                    "This leg's call setup failed on this device (media/permission).",
+                    "এই সংযোগের কল সেটআপ এই ডিভাইসে ব্যর্থ হয়েছে (মিডিয়া/অনুমতি)।",
+                ),
+                pick(
+                    bn,
+                    "Check mic/camera permission; leaving and rejoining the call rebuilds the leg.",
+                    "মাইক/ক্যামেরার অনুমতি দেখুন; কল ছেড়ে আবার যোগ দিলে সংযোগ নতুন করে তৈরি হবে।",
+                ),
+            ),
+            LegFailureStage::OfferUndeliverable | LegFailureStage::AnswerUndeliverable => (
+                pick(
+                    bn,
+                    "That member could not be reached at all — they may be offline or on a network that blocks direct connections.",
+                    "ওই সদস্যের কাছে পৌঁছানোই যায়নি — অফলাইন থাকতে পারেন, বা নেটওয়ার্ক সরাসরি সংযোগ আটকাচ্ছে।",
+                ),
+                pick(
+                    bn,
+                    "Ask them to open AetherMesh and rejoin; the tree repairs around a missing leg.",
+                    "তাকে AetherMesh খুলে আবার যোগ দিতে বলুন; একটি সংযোগ না থাকলেও ট্রি নিজে মেরামত হয়।",
+                ),
+            ),
+            LegFailureStage::AnswerApplyFailed => (
+                pick(
+                    bn,
+                    "Their answer arrived but could not be applied — the two sides may be on incompatible builds.",
+                    "তাদের উত্তর এসেছে কিন্তু প্রয়োগ করা যায়নি — দুই দিকে অসামঞ্জস্যপূর্ণ বিল্ড থাকতে পারে।",
+                ),
+                pick(
+                    bn,
+                    "Both sides update the app, then rejoin the call.",
+                    "দুই দিকেই অ্যাপ আপডেট করে আবার কলে যোগ দিন।",
+                ),
+            ),
+            LegFailureStage::OfferNeverArrived => (
+                pick(
+                    bn,
+                    "Their leg offer never arrived. From here that looks the same whether they never joined, left early, or the signalling was lost.",
+                    "তাদের সংযোগের অফার আসেনি। তারা যোগ দেননি, আগেই ছেড়েছেন, নাকি সিগন্যালিং হারিয়েছে — এখান থেকে একই দেখায়।",
+                ),
+                pick(
+                    bn,
+                    "Check they are in the call; a message first can warm up the route.",
+                    "তারা কলে আছেন কিনা দেখুন; আগে মেসেজ পাঠালে রুট তৈরি হতে পারে।",
+                ),
+            ),
+            LegFailureStage::NoAnswer => (
+                pick(
+                    bn,
+                    "No answer came back for this leg. From here that looks the same whether they are offline, did not join, or the signalling was lost.",
+                    "এই সংযোগের কোনো উত্তর আসেনি। তারা অফলাইন, যোগ দেননি, নাকি সিগন্যালিং হারিয়েছে — এখান থেকে একই দেখায়।",
+                ),
+                pick(
+                    bn,
+                    "Send a message first to confirm they are online, then rejoin.",
+                    "আগে মেসেজ পাঠিয়ে অনলাইন কিনা নিশ্চিত হয়ে আবার যোগ দিন।",
+                ),
+            ),
+            LegFailureStage::IceNeverConnected => {
+                if self.remote_candidates.total() == 0 {
+                    (
+                        pick(
+                            bn,
+                            "They answered this leg, but no network candidates arrived from their side.",
+                            "তারা এই সংযোগের উত্তর দিয়েছেন, কিন্তু তাদের দিক থেকে কোনো নেটওয়ার্ক ক্যান্ডিডেট আসেনি।",
+                        ),
+                        pick(
+                            bn,
+                            "Ask them to update the app and rejoin; a message first can warm up the route.",
+                            "তাকে অ্যাপ আপডেট করে আবার যোগ দিতে বলুন; আগে মেসেজ পাঠালে রুট তৈরি হতে পারে।",
+                        ),
+                    )
+                } else if !self.local_candidates.has_public_path()
+                    && !self.remote_candidates.has_public_path()
+                {
+                    (
+                        pick(
+                            bn,
+                            "Both sides of this leg only had local-network addresses, so it could not cross between networks (NAT).",
+                            "এই সংযোগের দুই দিকেই শুধু লোকাল-নেটওয়ার্ক ঠিকানা ছিল, তাই এটি নেটওয়ার্ক পেরোতে পারেনি (NAT)।",
+                        ),
+                        pick(
+                            bn,
+                            "Turn on STUN in Settings, add a TURN relay, or join the same Wi-Fi and rejoin.",
+                            "Settings-এ STUN চালু করুন, TURN রিলে যোগ করুন, বা একই Wi-Fi-তে এসে আবার যোগ দিন।",
+                        ),
+                    )
+                } else {
+                    (
+                        pick(
+                            bn,
+                            "Both sides exchanged network candidates, but no pair could carry media — strict NAT/firewall on one side is likely.",
+                            "দুই দিকে ক্যান্ডিডেট বিনিময় হয়েছে, কিন্তু কোনো জোড়া মিডিয়া বহন করতে পারেনি — একদিকে কঠোর NAT/ফায়ারওয়াল সম্ভবত।",
+                        ),
+                        pick(
+                            bn,
+                            "Try the other network (Wi-Fi vs mobile data), or add a TURN relay in Settings.",
+                            "অন্য নেটওয়ার্কে (Wi-Fi বনাম মোবাইল ডেটা) চেষ্টা করুন, বা Settings-এ TURN রিলে যোগ করুন।",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Remove every occurrence of `peer_id` — and any
+/// IPv4-looking token an underlying stack error may have
+/// embedded — from an error string before it can reach a
+/// report. Empty ids scrub nothing (splitting on ""
+/// would mangle the text).
+fn scrub_peer_id(error: &str, peer_id: &str) -> String {
+    let without_peer = if peer_id.is_empty() {
+        error.to_string()
+    } else {
+        error.replace(peer_id, "<peer>")
+    };
+    // Scan maximal digit/dot runs; a run that parses as
+    // four 0..=255 octets is an address, not a version or
+    // a count, and is replaced whole.
+    let mut out = String::with_capacity(without_peer.len());
+    let mut run = String::new();
+    let flush = |run: &mut String, out: &mut String| {
+        if run.is_empty() {
+            return;
+        }
+        let octets: Vec<&str> = run.split('.').collect();
+        let is_ipv4 = octets.len() == 4
+            && octets
+                .iter()
+                .all(|octet| !octet.is_empty() && octet.parse::<u8>().is_ok());
+        out.push_str(if is_ipv4 { "<ip>" } else { run.as_str() });
+        run.clear();
+    };
+    for ch in without_peer.chars() {
+        if ch.is_ascii_digit() || ch == '.' {
+            run.push(ch);
+        } else {
+            flush(&mut run, &mut out);
+            out.push(ch);
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
+/// All leg records of the latest group call, keyed by
+/// peer id, in first-noted order for stable anonymised
+/// `leg-N` labels in the report.
+#[derive(Clone, Debug, Default)]
+pub struct GroupLegDiagBook {
+    /// Identity of the call these records belong to
+    /// (compared only, never rendered).
+    call_key: Option<u128>,
+    pub video: bool,
+    /// Roster size including us, when known.
+    pub roster_size: Option<usize>,
+    /// Invitees the invite definitely reached (host only).
+    pub invite_reached: Option<usize>,
+    pub use_stun: bool,
+    pub turn_configured: bool,
+    pub always_relay: bool,
+    order: Vec<String>,
+    legs: std::collections::HashMap<String, GroupLegDiag>,
+}
+
+impl GroupLegDiagBook {
+    /// Start records for a new group call. A different
+    /// call replaces the previous call's records whole —
+    /// a stale failure must never label a new call. The
+    /// same call (re-entry) keeps its records.
+    pub fn begin_call(&mut self, call_key: u128, video: bool, roster_size: Option<usize>) {
+        if self.call_key == Some(call_key) {
+            return;
+        }
+        *self = Self {
+            call_key: Some(call_key),
+            video,
+            roster_size,
+            ..Self::default()
+        };
+    }
+
+    /// Note a leg episode starting. A live (unfailed,
+    /// unconnected, unretired) record is kept — its start
+    /// clock is the honest deadline anchor. A failed /
+    /// connected / retired record is replaced: tree
+    /// repair rebuilt the leg, and the new episode is
+    /// what the panel must describe.
+    pub fn note_leg(&mut self, peer_id: &str, we_offer: bool, first_leg: bool, now_millis: u64) {
+        match self.legs.get_mut(peer_id) {
+            Some(existing)
+                if existing.failure.is_none()
+                    && existing.connected_millis.is_none()
+                    && !existing.retired =>
+            {
+                // Refresh role facts a pre-offer record may
+                // have guessed; keep the original clock.
+                existing.we_offer = we_offer;
+                existing.first_leg = existing.first_leg || first_leg;
+            }
+            Some(existing) => {
+                *existing = GroupLegDiag::new(we_offer, first_leg, now_millis);
+            }
+            None => {
+                self.order.push(peer_id.to_string());
+                self.legs.insert(
+                    peer_id.to_string(),
+                    GroupLegDiag::new(we_offer, first_leg, now_millis),
+                );
+            }
+        }
+    }
+
+    /// Mutate one leg's record, creating it (role unknown,
+    /// assumed answering) when signalling beats leg
+    /// creation — early candidates must count somewhere.
+    pub fn with_leg(&mut self, peer_id: &str, now_millis: u64, f: impl FnOnce(&mut GroupLegDiag)) {
+        if !self.legs.contains_key(peer_id) {
+            self.note_leg(peer_id, false, false, now_millis);
+        }
+        if let Some(leg) = self.legs.get_mut(peer_id) {
+            f(leg);
+        }
+    }
+
+    /// Record a leg failure (creating the record first if
+    /// signalling raced ahead of leg creation).
+    pub fn fail_leg(
+        &mut self,
+        peer_id: &str,
+        stage: LegFailureStage,
+        error: Option<String>,
+        now_millis: u64,
+    ) {
+        self.with_leg(peer_id, now_millis, |leg| {
+            leg.fail(stage, error, peer_id, now_millis);
+        });
+    }
+
+    /// Retire a leg that ended without failing (peer
+    /// left, tree repair, call end). Failed legs keep
+    /// their failure for the panel.
+    pub fn retire_leg(&mut self, peer_id: &str) {
+        if let Some(leg) = self.legs.get_mut(peer_id) {
+            if leg.failure.is_none() {
+                leg.retired = true;
+            }
+        }
+    }
+
+    /// Retire every unfailed leg (call ended normally);
+    /// failures stay for the post-call panel.
+    pub fn retire_all(&mut self) {
+        for leg in self.legs.values_mut() {
+            if leg.failure.is_none() {
+                leg.retired = true;
+            }
+        }
+    }
+
+    /// Classify every stuck leg past its deadline.
+    /// Returns the peer ids newly failed, in noted order.
+    pub fn expire(&mut self, now_millis: u64) -> Vec<String> {
+        let mut newly = Vec::new();
+        for peer_id in &self.order {
+            if let Some(leg) = self.legs.get_mut(peer_id) {
+                if leg.expire(peer_id, now_millis) {
+                    newly.push(peer_id.clone());
+                }
+            }
+        }
+        newly
+    }
+
+    #[must_use]
+    pub fn failed_count(&self) -> usize {
+        self.legs
+            .values()
+            .filter(|leg| leg.failure.is_some())
+            .count()
+    }
+
+    #[must_use]
+    pub fn should_show(&self) -> bool {
+        self.failed_count() > 0
+    }
+
+    /// Stage code of the first failed leg (panel icon /
+    /// machine channel), empty when none failed.
+    #[must_use]
+    pub fn first_failure_code(&self) -> &'static str {
+        self.order
+            .iter()
+            .filter_map(|peer_id| self.legs.get(peer_id))
+            .find_map(|leg| leg.failure)
+            .map_or("", LegFailureStage::code)
+    }
+
+    /// Panel text: how many legs failed of how many, each
+    /// failed leg named (display name resolved by the
+    /// caller — this device's roster already shows it)
+    /// with its stage, then the first failure's likely
+    /// cause + next step. Empty when nothing failed.
+    #[must_use]
+    pub fn summary_text(&self, bn: bool, name_of: impl Fn(&str) -> String) -> String {
+        if !self.should_show() {
+            return String::new();
+        }
+        let mut lines = vec![if bn {
+            format!(
+                "{}টি সংযোগের মধ্যে {}টি ব্যর্থ",
+                self.legs.len(),
+                self.failed_count()
+            )
+        } else {
+            format!(
+                "{} of {} leg(s) failed",
+                self.failed_count(),
+                self.legs.len()
+            )
+        }];
+        let mut first: Option<&GroupLegDiag> = None;
+        for peer_id in &self.order {
+            let Some(leg) = self.legs.get(peer_id) else {
+                continue;
+            };
+            if let Some(stage) = leg.failure {
+                lines.push(format!("{} · {}", name_of(peer_id), stage.code()));
+                if first.is_none() {
+                    first = Some(leg);
+                }
+            }
+        }
+        if let Some(leg) = first {
+            let (cause, next) = leg.cause_and_next(bn);
+            lines.push(cause.to_string());
+            lines.push(format!("{}: {next}", pick(bn, "Next", "পরবর্তী")));
+        }
+        lines.join("\n")
+    }
+
+    /// Copyable bug-report text. Legs are anonymised
+    /// `leg-1`, `leg-2`, … — no peer id, name, call id,
+    /// IP, or candidate string. `None` when no leg failed
+    /// (nothing to report; a healthy call copies nothing).
+    #[must_use]
+    pub fn report_text(&self, bn: bool) -> Option<String> {
+        if !self.should_show() {
+            return None;
+        }
+        let mut out = String::new();
+        out.push_str(pick(
+            bn,
+            "AetherMesh group-call leg diagnostics (no peer id / name / IP included)\n",
+            "AetherMesh গ্রুপ-কল সংযোগ ডায়াগনস্টিকস (পিয়ার আইডি / নাম / IP নেই)\n",
+        ));
+        out.push_str(&format!(
+            "media={} roster={} invite_reached={} legs={} failed={}\n",
+            if self.video { "video" } else { "audio" },
+            self.roster_size
+                .map_or_else(|| "-".to_string(), |n| n.to_string()),
+            self.invite_reached
+                .map_or_else(|| "-".to_string(), |n| n.to_string()),
+            self.legs.len(),
+            self.failed_count(),
+        ));
+        out.push_str(&format!(
+            "stun={} turn_configured={} always_relay={}\n",
+            self.use_stun, self.turn_configured, self.always_relay,
+        ));
+        for (index, peer_id) in self.order.iter().enumerate() {
+            let Some(leg) = self.legs.get(peer_id) else {
+                continue;
+            };
+            let secs = |to: Option<u64>| {
+                fmt_secs(to.map(|to| to.saturating_sub(leg.started_millis) / 1000))
+            };
+            out.push_str(&format!(
+                "leg-{} role={} first={} stage={} offer_at={} answer_at={} connected_at={} failed_at={} (seconds from leg start)\n",
+                index + 1,
+                if leg.we_offer { "offer" } else { "answer" },
+                leg.first_leg,
+                leg.failure.map_or("none", LegFailureStage::code),
+                secs(leg.offer_millis),
+                secs(leg.answer_millis),
+                secs(leg.connected_millis),
+                secs(leg.failed_millis),
+            ));
+            out.push_str(&format!(
+                "leg-{} local_candidates host={} srflx={} prflx={} relay={} unknown={} send_failed={}\n",
+                index + 1,
+                leg.local_candidates.host,
+                leg.local_candidates.srflx,
+                leg.local_candidates.prflx,
+                leg.local_candidates.relay,
+                leg.local_candidates.unknown,
+                leg.local_send_failed,
+            ));
+            out.push_str(&format!(
+                "leg-{} remote_candidates host={} srflx={} prflx={} relay={} unknown={} held_early={} apply_failed={} dropped={}\n",
+                index + 1,
+                leg.remote_candidates.host,
+                leg.remote_candidates.srflx,
+                leg.remote_candidates.prflx,
+                leg.remote_candidates.relay,
+                leg.remote_candidates.unknown,
+                leg.remote_held,
+                leg.remote_apply_failed,
+                leg.remote_dropped,
+            ));
+            if leg.degraded_audio_only || leg.media_unwired {
+                out.push_str(&format!(
+                    "leg-{} degraded_audio_only={} media_unwired={}\n",
+                    index + 1,
+                    leg.degraded_audio_only,
+                    leg.media_unwired,
+                ));
+            }
+            if let Some(error) = &leg.error {
+                out.push_str(&format!("leg-{} error={error}\n", index + 1));
+            }
+            if leg.failure.is_some() {
+                let (cause, next) = leg.cause_and_next(bn);
+                out.push_str(&format!(
+                    "leg-{} likely_cause={cause}\nleg-{} next_step={next}\n",
+                    index + 1,
+                    index + 1,
+                ));
+            }
+        }
+        Some(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -507,5 +1165,113 @@ mod tests {
         let summary = diag.summary_text(true);
         assert!(summary.contains("ধাপ"), "{summary}");
         assert!(summary.contains("no-answer"), "{summary}");
+    }
+
+    #[test]
+    fn group_leg_expire_classifies_by_milestone() {
+        let mut book = GroupLegDiagBook::default();
+        book.begin_call(7, false, Some(4));
+        // Offered, never answered.
+        book.note_leg("alice-peer", true, true, 0);
+        book.with_leg("alice-peer", 0, |leg| leg.offer_millis = Some(1_000));
+        // Answered, ICE never connected, host-only both sides.
+        book.note_leg("bob-peer", true, false, 0);
+        book.with_leg("bob-peer", 0, |leg| {
+            leg.offer_millis = Some(1_000);
+            leg.answer_millis = Some(3_000);
+            leg.note_local_candidate(&cand("host"));
+            leg.note_remote_candidate(&cand("host"), true);
+        });
+        // Awaited offer never arrived.
+        book.note_leg("carol-peer", false, false, 0);
+        // Connected leg and retired leg never expire.
+        book.note_leg("dave-peer", true, false, 0);
+        book.with_leg("dave-peer", 0, |leg| {
+            leg.offer_millis = Some(1_000);
+            leg.connected_millis = Some(2_000);
+        });
+        book.note_leg("erin-peer", true, false, 0);
+        book.retire_leg("erin-peer");
+        // Nothing is past deadline yet.
+        assert!(book.expire(40_000).is_empty());
+        let newly = book.expire(61_000);
+        assert_eq!(newly, vec!["alice-peer", "bob-peer", "carol-peer"]);
+        assert_eq!(book.failed_count(), 3);
+        assert_eq!(book.first_failure_code(), "leg-no-answer");
+        let summary = book.summary_text(false, |id| format!("Name({id})"));
+        assert!(summary.contains("3 of 5 leg(s) failed"), "{summary}");
+        assert!(summary.contains("leg-ice-never-connected"), "{summary}");
+        assert!(summary.contains("leg-offer-never-arrived"), "{summary}");
+        // Expiring again is a no-op (first failure wins).
+        assert!(book.expire(999_000).is_empty());
+    }
+
+    #[test]
+    fn group_leg_report_is_anonymised_and_scrubbed() {
+        let mut book = GroupLegDiagBook::default();
+        book.begin_call(42, true, Some(3));
+        book.invite_reached = Some(1);
+        book.note_leg("secret-peer-id", true, true, 10_000);
+        book.with_leg("secret-peer-id", 10_000, |leg| {
+            leg.offer_millis = Some(11_000);
+            leg.note_local_candidate(&cand("srflx"));
+            leg.note_remote_candidate(&cand("host"), true);
+        });
+        book.fail_leg(
+            "secret-peer-id",
+            LegFailureStage::IceNeverConnected,
+            Some("leg to secret-peer-id died at 192.168.0.5".to_string()),
+            55_000,
+        );
+        // A connected leg failing later (renegotiation) is
+        // not reclassified.
+        book.note_leg("other-peer", false, false, 10_000);
+        book.with_leg("other-peer", 10_000, |leg| {
+            leg.connected_millis = Some(12_000);
+        });
+        book.fail_leg(
+            "other-peer",
+            LegFailureStage::AnswerSetupFailed,
+            None,
+            60_000,
+        );
+        assert_eq!(book.failed_count(), 1);
+        let report = book.report_text(false).expect("failure report");
+        assert!(!report.contains("secret-peer-id"), "{report}");
+        assert!(!report.contains("other-peer"), "{report}");
+        assert!(!report.contains("192.168"), "{report}");
+        assert!(report.contains("leg-1 role=offer"), "{report}");
+        assert!(report.contains("leg-2 role=answer"), "{report}");
+        assert!(report.contains("error=leg to <peer> died"), "{report}");
+        assert!(report.contains("held_early=1"), "{report}");
+        assert!(report.contains("invite_reached=1"), "{report}");
+        // Bengali report + summary render.
+        let bn = book.report_text(true).expect("bn report");
+        assert!(bn.contains("গ্রুপ-কল"), "{bn}");
+        let summary = book.summary_text(true, |_| "আলিস".to_string());
+        assert!(summary.contains("ব্যর্থ"), "{summary}");
+        assert!(summary.contains("আলিস"), "{summary}");
+    }
+
+    #[test]
+    fn group_leg_book_resets_per_call_and_rebuilt_leg_replaces() {
+        let mut book = GroupLegDiagBook::default();
+        book.begin_call(1, false, Some(2));
+        book.note_leg("alice-peer", true, true, 0);
+        book.fail_leg("alice-peer", LegFailureStage::NoAnswer, None, 61_000);
+        assert!(book.should_show());
+        // Same call re-entry keeps records.
+        book.begin_call(1, false, Some(2));
+        assert!(book.should_show());
+        // Tree repair rebuilds the failed leg: fresh
+        // episode, panel clears until it fails again.
+        book.note_leg("alice-peer", true, true, 70_000);
+        assert!(!book.should_show());
+        assert!(book.report_text(false).is_none());
+        // A new call replaces everything.
+        book.fail_leg("alice-peer", LegFailureStage::SetupFailed, None, 71_000);
+        book.begin_call(2, true, Some(5));
+        assert!(!book.should_show());
+        assert_eq!(book.first_failure_code(), "");
     }
 }

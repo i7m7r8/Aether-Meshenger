@@ -334,6 +334,13 @@ pub struct GroupCallManager {
     /// First key wins per (call, peer): a conflicting second
     /// announcement is refused, never a silent re-pin.
     pinned_authorship: HashMap<Uuid, HashMap<String, [u8; 32]>>,
+    /// Per-leg failure diagnostics for the latest group
+    /// call (see `call_diagnostics_app::GroupLegDiagBook`):
+    /// which neighbour leg failed, at which stage, with
+    /// candidate-type counts. Survives `end()` so the
+    /// post-call panel can show it; replaced whole by the
+    /// next call. In-memory only, never persisted.
+    leg_diag: crate::call_diagnostics_app::GroupLegDiagBook,
 }
 
 /// Local ephemeral authorship keypair for one call.
@@ -1227,6 +1234,129 @@ impl GroupCallManager {
         self.media_key_frame().map(|frame| (frame, recipients))
     }
 
+    /// Begin leg-diagnostics records for a group call
+    /// (hosting or accept). Settings facts are attached
+    /// by the app wiring right after; legs are noted as
+    /// they are created.
+    pub fn diag_begin_call(&mut self, call_id: Uuid, video: bool, roster_size: Option<usize>) {
+        self.leg_diag
+            .begin_call(call_id.as_u128(), video, roster_size);
+    }
+
+    /// Attach STUN / TURN / always-relay settings facts
+    /// to the leg-diagnostics book (read once per call).
+    pub fn diag_set_settings(&mut self, use_stun: bool, turn_configured: bool, always_relay: bool) {
+        self.leg_diag.use_stun = use_stun;
+        self.leg_diag.turn_configured = turn_configured;
+        self.leg_diag.always_relay = always_relay;
+    }
+
+    /// Record how many invitees the invite reached (host).
+    pub fn diag_note_invite_reached(&mut self, reached: usize) {
+        self.leg_diag.invite_reached = Some(reached);
+    }
+
+    /// Note a leg episode starting (see
+    /// `GroupLegDiagBook::note_leg`).
+    pub fn diag_note_leg(
+        &mut self,
+        peer_id: &str,
+        we_offer: bool,
+        first_leg: bool,
+        now_millis: u64,
+    ) {
+        self.leg_diag
+            .note_leg(peer_id, we_offer, first_leg, now_millis);
+    }
+
+    /// Mutate one leg's diagnostics record.
+    pub fn diag_with_leg(
+        &mut self,
+        peer_id: &str,
+        now_millis: u64,
+        f: impl FnOnce(&mut crate::call_diagnostics_app::GroupLegDiag),
+    ) {
+        self.leg_diag.with_leg(peer_id, now_millis, f);
+    }
+
+    /// Record a leg failure and mirror it into the
+    /// session leg state, so roster, tiles and panel can
+    /// never disagree about a failed leg.
+    pub fn diag_fail_leg(
+        &mut self,
+        peer_id: &str,
+        stage: crate::call_diagnostics_app::LegFailureStage,
+        error: Option<String>,
+        now_millis: u64,
+    ) {
+        self.leg_diag.fail_leg(peer_id, stage, error, now_millis);
+        if let Some(session) = self.session.as_mut() {
+            // A connected leg keeps its state: the book
+            // already refused to reclassify it.
+            if session
+                .participant(peer_id)
+                .is_some_and(|p| matches!(p.leg, LegState::Invited | LegState::Connecting))
+            {
+                let _ = session.set_leg(peer_id, LegState::Failed);
+            }
+        }
+    }
+
+    /// Classify stuck legs past their deadline (offer
+    /// never arrived / no answer / ICE never connected)
+    /// and mirror them into session leg states. Legs
+    /// whose participant already left or connected are
+    /// retired / skipped, never failed after the fact.
+    /// Returns the peer ids newly failed.
+    pub fn diag_expire_legs(&mut self, now_millis: u64) -> Vec<String> {
+        // Retire legs that can no longer fail: participant
+        // gone/left, or leg slot already repaired away.
+        let leg_peers: Vec<String> = self.legs.keys().cloned().collect();
+        if let Some(session) = self.session.as_ref() {
+            for peer in &leg_peers {
+                let gone = session
+                    .participant(peer)
+                    .is_none_or(|p| p.leg == LegState::Left);
+                if gone {
+                    self.leg_diag.retire_leg(peer);
+                }
+            }
+        }
+        let newly = self.leg_diag.expire(now_millis);
+        if let Some(session) = self.session.as_mut() {
+            for peer in &newly {
+                if session
+                    .participant(peer)
+                    .is_some_and(|p| matches!(p.leg, LegState::Invited | LegState::Connecting))
+                {
+                    let _ = session.set_leg(peer, LegState::Failed);
+                }
+            }
+        }
+        newly
+    }
+
+    /// Panel state for leg diagnostics: (stage code,
+    /// localised summary), both empty when no leg failed.
+    #[must_use]
+    pub fn leg_diag_panel(
+        &self,
+        bn: bool,
+        name_of: impl Fn(&str) -> String,
+    ) -> (&'static str, String) {
+        (
+            self.leg_diag.first_failure_code(),
+            self.leg_diag.summary_text(bn, name_of),
+        )
+    }
+
+    /// Copyable anonymised leg-diagnostics report, when a
+    /// leg failed.
+    #[must_use]
+    pub fn leg_diag_report(&self, bn: bool) -> Option<String> {
+        self.leg_diag.report_text(bn)
+    }
+
     /// Sync leg slots to the current tree neighbours
     /// (join / leave repair): retained neighbours keep
     /// their leg (and its peer connection), new neighbours
@@ -1245,6 +1375,10 @@ impl GroupCallManager {
             self.legs.remove(peer);
             self.leg_health.remove(peer);
             self.leg_counters.remove(peer);
+            // Tree repair moved this leg away: it ended
+            // without failing, so its diagnostics record
+            // must never expire into a false failure.
+            self.leg_diag.retire_leg(peer);
         }
         let mut added = Vec::new();
         for neighbor in &neighbors {
@@ -1284,6 +1418,10 @@ impl GroupCallManager {
             self.media_keys.remove(&authorship.call_id);
         }
         self.reset_budget_state();
+        // Leg diagnostics survive the call (post-call
+        // panel); unfailed legs retire so none can expire
+        // into a failure after a normal hangup.
+        self.leg_diag.retire_all();
         // The waiting invite survives ending the live call:
         // it promotes to ringing next (or was taken out by
         // the accept-waiting path before this ran).
@@ -2670,6 +2808,18 @@ pub fn start_group_call(state: &Arc<AppState>, video: bool) -> Result<(), String
         state.local_peer_id.clone(),
         roster,
     );
+    // Foreground call service, same as a 1:1 call: without
+    // it a group call backgrounded mid-call loses mic/camera
+    // access and has no ongoing-call notification. Started
+    // now, while the hosting tap still has the app in the
+    // foreground (Android 14+ refuses a mic/camera service
+    // created from the background); stopped by
+    // `end_call_cleanup` on every end path, and below when
+    // no member was reached.
+    #[cfg(target_os = "android")]
+    {
+        let _ = crate::android::start_call_service(video);
+    }
     let state_for_work = state.clone();
     state.runtime.block_on(async move {
         let mut reached = 0usize;
@@ -2702,6 +2852,10 @@ pub fn start_group_call(state: &Arc<AppState>, video: bool) -> Result<(), String
             }
         }
         if reached == 0 {
+            #[cfg(target_os = "android")]
+            {
+                let _ = crate::android::stop_call_service();
+            }
             crate::calls_app::finish(
                 &state_for_work,
                 call_id,
@@ -2856,6 +3010,12 @@ pub fn accept_group_invite(state: &Arc<AppState>) -> Result<bool, String> {
         }
     };
     crate::calls_app::note_group_answered(state, invite.call_id);
+    // Foreground call service on join, same as hosting
+    // above and 1:1 answering.
+    #[cfg(target_os = "android")]
+    {
+        let _ = crate::android::start_call_service(invite.call_kind == GroupCallKind::Video);
+    }
     let state_for_work = state.clone();
     state.runtime.block_on(async move {
         let join = GroupCallFrame::signal(invite.call_id, GroupCallSignal::Join);

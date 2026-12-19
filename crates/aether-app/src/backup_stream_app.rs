@@ -579,6 +579,7 @@ impl ExpectedBackup {
     /// Space estimate bound at preview time (media that will
     /// actually be written, given what already sits in
     /// `downloads/`, plus store growth and margin).
+    #[must_use]
     pub(crate) fn space_estimate(&self) -> RestoreSpaceEstimate {
         self.space
     }
@@ -610,6 +611,7 @@ pub(crate) struct RestoreSpaceEstimate {
 /// Build a [`RestoreSpaceEstimate`] from observed parts.
 /// `media_bytes_to_write` already includes per-file slack;
 /// `row_bytes` is the plaintext row payload total.
+#[must_use]
 pub(crate) fn estimate_restore_space(
     media_bytes_to_write: u64,
     row_bytes: u64,
@@ -640,6 +642,8 @@ pub(crate) fn estimate_restore_space(
 }
 
 /// Human size for space messages (`1.5 GB`, `320 MB`).
+#[must_use]
+#[expect(clippy::cast_precision_loss)] // display only, 1 decimal
 pub(crate) fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut value = bytes as f64;
@@ -672,6 +676,7 @@ pub(crate) fn insufficient_space_message(required: u64, available: u64) -> Strin
 /// free space: an Android per-app quota below that is not
 /// visible to `statvfs`, so the check can pass and the write
 /// still fail, never the reverse.
+#[must_use]
 pub(crate) fn available_space_bytes(path: &Path) -> Option<u64> {
     let existing = path.ancestors().find(|ancestor| ancestor.exists())?;
     available_space_bytes_existing(existing)
@@ -742,6 +747,7 @@ fn available_space_bytes_existing(_path: &Path) -> Option<u64> {
 /// `data_dir` provably has less free space than the estimate
 /// requires; `None` when there is enough, or when free space
 /// cannot be determined on this platform.
+#[must_use]
 pub(crate) fn restore_space_shortfall(
     data_dir: &Path,
     estimate: RestoreSpaceEstimate,
@@ -830,6 +836,7 @@ fn restored_media_path(data_dir: &Path, header: &MediaHeader) -> Option<PathBuf>
 /// Restored-media target for one embedded file, shared with
 /// the legacy restore's space estimate so both formats agree
 /// on which files already exist and will not be rewritten.
+#[must_use]
 pub(crate) fn media_target_path(
     data_dir: &Path,
     blake3_hex: &str,

@@ -149,6 +149,8 @@ pub const MANIFEST_PERMISSIONS: &[&str] = &[
     "android.permission.WAKE_LOCK",
     "android.permission.VIBRATE",
     "android.permission.USE_FULL_SCREEN_INTENT",
+    "android.permission.MODIFY_AUDIO_SETTINGS",
+    "android.permission.USE_BIOMETRIC",
 ];
 /// Fine location: the precise GPS fix live location sharing uses.
 /// Declared in the manifest, but deliberately NOT in
@@ -223,6 +225,10 @@ pub const INSTALL_TIME_PERMISSIONS: &[&str] = &[
     // a per-app grant for non-calling apps, checked through
     // `PushNotifications.canUseFullScreenIntent`.
     "android.permission.USE_FULL_SCREEN_INTENT",
+    // Call audio routing (AudioManager mode / speakerphone).
+    "android.permission.MODIFY_AUDIO_SETTINGS",
+    // Screen-lock biometric prompt; the prompt is the consent.
+    "android.permission.USE_BIOMETRIC",
 ];
 /// File name of the encrypted-file fallback for the store key, as used
 /// by `obtain_store_key` in `src/lib.rs`.
