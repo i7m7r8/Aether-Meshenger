@@ -25,6 +25,7 @@ use aether_messaging::view_once::{
 use slint::Weak;
 use tracing::warn;
 use uuid::Uuid;
+use zeroize::Zeroize;
 
 use crate::{AppState, AppWindow, NodeRequest, now_millis, refresh_messages, show_error, tr};
 
@@ -187,6 +188,7 @@ pub fn burn_after_open(state: &Arc<AppState>, message_id: &str) -> bool {
         // The bubble becomes a tombstone label, not a preview:
         // body keeps only the kind word, never the file name.
         let mut record = message;
+        record.body.zeroize();
         record.body = record.kind.clone();
         let _ = state.store.put_message(&record);
     }

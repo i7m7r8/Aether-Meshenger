@@ -18,12 +18,13 @@ use crate::{AppState, AppWindow, is_bn};
 /// Human byte size, binary units, one decimal past KiB.
 fn human_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut value = bytes as f64;
+    let mut divisor = 1_u64;
     let mut unit = 0;
-    while value >= 1024.0 && unit < UNITS.len() - 1 {
-        value /= 1024.0;
+    while unit < UNITS.len() - 1 && bytes / divisor >= 1024 {
+        divisor *= 1024;
         unit += 1;
     }
+    let value = bytes as f64 / divisor as f64;
     if unit == 0 {
         format!("{bytes} B")
     } else {
@@ -34,12 +35,13 @@ fn human_bytes(bytes: u64) -> String {
 /// Human bit rate, decimal units (network convention).
 fn human_bps(bps: u64) -> String {
     const UNITS: [&str; 4] = ["bps", "Kbps", "Mbps", "Gbps"];
-    let mut value = bps as f64;
+    let mut divisor = 1_u64;
     let mut unit = 0;
-    while value >= 1000.0 && unit < UNITS.len() - 1 {
-        value /= 1000.0;
+    while unit < UNITS.len() - 1 && bps / divisor >= 1000 {
+        divisor *= 1000;
         unit += 1;
     }
+    let value = bps as f64 / divisor as f64;
     if unit == 0 {
         format!("{bps} bps")
     } else {
@@ -211,8 +213,13 @@ mod tests {
     #[test]
     fn human_units_scale() {
         assert_eq!(human_bytes(512), "512 B");
+        assert_eq!(human_bytes(1023), "1023 B");
+        assert_eq!(human_bytes(1024), "1.0 KiB");
         assert_eq!(human_bytes(2048), "2.0 KiB");
+        assert_eq!(human_bytes(1_048_576), "1.0 MiB");
         assert_eq!(human_bps(500), "500 bps");
+        assert_eq!(human_bps(999), "999 bps");
+        assert_eq!(human_bps(1000), "1.0 Kbps");
         assert_eq!(human_bps(1_500_000), "1.5 Mbps");
     }
 }

@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 
+use aether_crypto::SecretString;
 use aether_messaging::channels_v2::{
     ChannelAction, ChannelFrame, ChannelMeta, ChannelRole, ChannelState, ChannelVisibility,
     JoinPolicy,
@@ -54,7 +55,7 @@ pub fn register_created(
     title: &str,
     owner_id: &str,
     subscribers: &[String],
-    join_secret: String,
+    join_secret: SecretString,
     created_millis: u64,
 ) {
     let mut book = load_book(store);
@@ -94,7 +95,7 @@ pub fn ensure_registered(
     owner_id: &str,
     members: &[String],
     admins: &[String],
-    join_secret: String,
+    join_secret: SecretString,
     created_millis: u64,
 ) -> ChannelState {
     let mut book = load_book(store);

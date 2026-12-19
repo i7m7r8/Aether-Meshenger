@@ -16,6 +16,7 @@ crates/aether-app/android/
 │   ├── CallService.java       # foreground service for active calls
 │   ├── IncomingCallActivity.java # full-screen ringing-call surface
 │   ├── GpsFixHelper.java      # real GPS fix for live location sharing
+│   ├── VideoTranscoder.java    # MediaCodec video send-quality transcode
 │   └── ScreenCaptureActivity.java  # MediaProjection permission flow + frames
 └── res/
     └── mipmap-{mdpi,hdpi,xhdpi,xxhdpi,xxxhdpi}/
@@ -222,6 +223,16 @@ are compiled into DEX by cargo-apk2 (`java_sources =
   inventing a coordinate. Needs `ACCESS_FINE_LOCATION` /
   `ACCESS_COARSE_LOCATION`, requested on demand when the user
   taps "Use my location", never at startup.
+
+- `VideoTranscoder.java` — Signal-style video send quality:
+  `MediaExtractor` probe + hardware `MediaCodec`
+  decode/GLES scale-rotate/H.264 encode + AAC re-encode
+  into MP4, called from Rust (`probe_video_file` /
+  `transcode_video_file` in `src/android.rs`) on the chat
+  send path at Standard/High quality. Any failure returns
+  `null`, deletes the partial output, and the original
+  file is sent exactly as picked. No permission needed
+  (app-private files only).
 
 Both classes are `exported="false"`: only this app uses them. The
 Java cannot be compiled on a machine without a JDK (there is none

@@ -30,6 +30,23 @@ fn snapshot_contains_labelled_bounded_nodes() {
         snapshot.nodes.len()
     );
     assert_eq!(snapshot.nodes.len(), snapshot.handles.len());
+    assert_eq!(snapshot.nodes.len(), snapshot.scroll_handles.len());
+    // Nodes inside a Flickable/ListView (folder tabs, chat
+    // list) are scrollable and carry a container handle, so
+    // TalkBack two-finger scroll has somewhere to go.
+    assert!(
+        snapshot
+            .nodes
+            .iter()
+            .zip(&snapshot.scroll_handles)
+            .any(|(node, container)| node.scrollable && container.is_some()),
+        "a scrollable node with a container handle: {:?}",
+        snapshot
+            .nodes
+            .iter()
+            .map(|node| (&node.label, node.scrollable))
+            .collect::<Vec<_>>()
+    );
     for node in &snapshot.nodes {
         assert!(!node.label.is_empty() || !node.value.is_empty());
         assert!(

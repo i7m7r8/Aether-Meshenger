@@ -233,7 +233,7 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
                     && !record.body.is_empty()
                     && !aether_messaging::delete::is_deleted(record)
             })
-            .map(|record| record.body)
+            .map(|record| record.body.clone())
             .collect();
         if bodies.is_empty() {
             show_error(&weak, "only text messages can be copied");

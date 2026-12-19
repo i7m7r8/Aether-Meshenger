@@ -152,7 +152,7 @@ arboard = "3"
 # Android backend and must never enter the APK build. Already
 # in the lockfile transitively via robius (0.17.2).
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
-rfd = "0.17"
+rfd = "0.18"
 
 # Terminal echo control for the CLI passphrase prompt
 # (`TerminalEchoGuard` in src/lib.rs): tcgetattr/tcsetattr so
