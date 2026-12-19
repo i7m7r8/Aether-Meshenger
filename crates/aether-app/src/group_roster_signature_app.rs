@@ -28,7 +28,7 @@
 //! frame. Unsigned frames (empty signature), a signature from any
 //! other key, a tampered roster / host / recipient / kind /
 //! signal, an expired or implausibly long-lived frame, and a
-//! roster that is duplicated, over the mesh cap, or missing the
+//! roster that is duplicated or missing the
 //! host or the recipient are all rejected. The caller additionally
 //! remembers accepted `(sender, nonce)` pairs until expiry, so a
 //! signed frame cannot be replayed inside its validity window.
@@ -126,7 +126,7 @@ pub struct SignedGroupInvite {
     pub call_id: Uuid,
     /// Group conversation id, when known.
     pub group_id: Option<Uuid>,
-    /// Audio (cap 8) or video (cap 4).
+    /// Audio or video (neither has a participant cap).
     pub call_kind: GroupCallKind,
     /// Host peer id (the signer).
     pub host_id: String,
@@ -277,9 +277,10 @@ impl SignedGroupInvite {
         if self.host_id == self.recipient_id {
             return Err("group invite addressed to its host".to_string());
         }
-        let cap = self.call_kind.participant_cap();
-        if self.members.len() < 2 || self.members.len() > cap {
-            return Err("group invite roster size outside the mesh cap".to_string());
+        // No participant cap: any roster size signs and
+        // verifies; the relay tree absorbs growth in depth.
+        if self.members.len() < 2 {
+            return Err("group invite roster too small".to_string());
         }
         let mut seen = HashSet::with_capacity(self.members.len());
         for member in &self.members {
@@ -552,7 +553,7 @@ mod tests {
     }
 
     #[test]
-    fn unsigned_expired_and_over_cap_invites_are_rejected() {
+    fn unsigned_expired_invites_rejected_large_roster_ok() {
         let (host, invite) = invite();
         let public = host.signing_public();
         let mut unsigned = invite.clone();
@@ -568,21 +569,18 @@ mod tests {
                 )
                 .is_err()
         );
-        // Over the video cap (4): signing itself refuses.
-        let mut over_cap = SignedGroupInvite::unsigned(
+        // Large rosters sign fine: no fixed participant limit.
+        let mut large = SignedGroupInvite::unsigned(
             Uuid::now_v7(),
             None,
             GroupCallKind::Video,
             "host".into(),
-            vec![
-                "host".into(),
-                "alice".into(),
-                "bob".into(),
-                "carol".into(),
-                "dave".into(),
-            ],
+            std::iter::once("host".to_string())
+                .chain(std::iter::once("alice".to_string()))
+                .chain((0..60).map(|i| format!("peer{i}")))
+                .collect(),
         );
-        assert!(over_cap.sign_for(&host, "alice", NOW).is_err());
+        assert!(large.sign_for(&host, "alice", NOW).is_ok());
         // Duplicate roster member: signing refuses.
         let mut duplicate = SignedGroupInvite::unsigned(
             Uuid::now_v7(),

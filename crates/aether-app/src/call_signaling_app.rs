@@ -417,11 +417,11 @@ impl CallSignalingBook {
     }
 }
 
-/// Legs remembered across group calls. A live group call
-/// has at most 7 remote legs; retaining terminated legs
-/// (replay rejection) for the last few calls stays well
-/// inside this bound, and envelopes expire after 120 s.
-const MAX_GROUP_LEGS: usize = 32;
+/// Legs remembered across group calls for replay rejection.
+/// This is an internal cache bound, not a participant limit:
+/// it is sized far beyond a live mesh's leg count, evicts
+/// oldest-first, and envelopes expire after 120 s anyway.
+const MAX_GROUP_LEGS: usize = 4096;
 
 /// Per-(peer, group call) hybrid-signed leg signalling
 /// state, held in `AppState` beside the 1:1 book. A leg

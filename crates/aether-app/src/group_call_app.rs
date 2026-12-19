@@ -1,7 +1,7 @@
 //! Group-call app wiring: the manager that drives
 //! [`aether_media::GroupCallSession`] from the app.
 //!
-//! The deterministic core (roster, caps, glare-free offer
+//! The deterministic core (roster, glare-free offer
 //! direction, active speaker) lives in `aether-media`; this
 //! module owns the app-side state around it:
 //!
@@ -15,10 +15,9 @@
 //!   roster-signal frames are likewise recipient-bound
 //!   hybrid-signed (host / roster / kind / signal, expiry,
 //!   nonce) — see `group_roster_signature_app`;
-//! - invite planning: who gets invited, with the honest caps
-//!   (video 4 / audio 8 total) enforced *before* any invite is
-//!   sent — an over-cap group is told to pick fewer people,
-//!   never silently truncated;
+//! - invite planning: who gets invited — no fixed people
+//!   limit (Jami-style); capacity is dynamic and quality
+//!   adapts to device and network as the roster grows;
 //! - the per-leg `PeerConnection` registry (one leg per remote
 //!   participant) and each leg's ICE-connected flag;
 //! - roster text for the call screen (tile order from the
@@ -48,7 +47,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::group_roster_signature_app::{SignedGroupInvite, SignedGroupSignal};
-use crate::roster_gossip_app::{GossipVerdict, RosterGossipBook};
+use crate::roster_gossip_app::{EquivocationProof, GossipVerdict, RosterGossipBook};
 
 /// Wire frame for group calls, JSON over the P2P envelope
 /// channel. The `kind` tag keeps it disjoint from 1:1
@@ -221,6 +220,15 @@ pub struct EquivocationWarning {
     pub only_first: Vec<String>,
     /// Members shown in exactly one roster, per side.
     pub only_second: Vec<String>,
+    /// The transferable proof itself, kept with the warning
+    /// so the banner can copy/share it (see
+    /// `roster_gossip_app` export). Dismissing the banner
+    /// drops this copy; the gossip book keeps its own.
+    pub proof: EquivocationProof,
+    /// Host signing key the proof verified against (the
+    /// session-established key, never a frame-carried one),
+    /// bundled into the export so anyone can re-verify.
+    pub host_signing_public: aether_crypto::sig::HybridVerifyingKey,
 }
 
 /// App-side group-call state: at most one group call at a
@@ -347,6 +355,8 @@ impl GroupCallManager {
                 commitments: proof.commitment_pair(),
                 only_first,
                 only_second,
+                proof: (**proof).clone(),
+                host_signing_public: host_public.clone(),
             });
         }
         verdict
@@ -371,6 +381,47 @@ impl GroupCallManager {
         self.equivocation_warning = None;
     }
 
+    /// Share text for the latched proof (human summary +
+    /// verifiable JSON bundle), for the banner's copy
+    /// action. `None` when no warning is latched.
+    #[must_use]
+    pub fn equivocation_share_text(
+        &self,
+        bn: bool,
+        now_millis: u64,
+    ) -> Option<Result<String, String>> {
+        self.equivocation_warning.as_ref().map(|warning| {
+            warning
+                .proof
+                .share_text(bn, &warning.host_signing_public, now_millis)
+        })
+    }
+
+    /// `(file name, JSON)` for the latched proof, for the
+    /// banner's share-file action. The name carries the
+    /// call id so two proofs never collide on disk.
+    /// `None` when no warning is latched.
+    #[must_use]
+    pub fn equivocation_export_file(
+        &self,
+        now_millis: u64,
+    ) -> Option<Result<(String, String), String>> {
+        self.equivocation_warning.as_ref().map(|warning| {
+            warning
+                .proof
+                .export_json(&warning.host_signing_public, now_millis)
+                .map(|json| {
+                    (
+                        format!(
+                            "aether-equivocation-proof-{}.json",
+                            warning.proof.call_id.simple()
+                        ),
+                        json,
+                    )
+                })
+        })
+    }
+
     /// Pending invite, if any.
     #[must_use]
     pub fn pending_invite(&self) -> Option<&PendingGroupInvite> {
@@ -383,16 +434,14 @@ impl GroupCallManager {
         self.waiting_invite.as_ref()
     }
 
-    /// Plan an outgoing group call: validate the roster
-    /// against the cap and return the invitee peer ids
-    /// (everyone except local, deduplicated, sorted for
-    /// deterministic fan-out).
+    /// Plan an outgoing group call: return the invitee peer
+    /// ids (everyone except local, deduplicated, sorted for
+    /// deterministic fan-out). No fixed people limit: any
+    /// roster size is invited, quality adapts dynamically.
     ///
     /// # Errors
     ///
-    /// Human-readable reason when the roster is empty or
-    /// over the cap — with the exact cap, never a silent
-    /// truncation to fit.
+    /// Human-readable reason when the roster is empty.
     pub fn plan_invite(
         local_id: &str,
         members: &[String],
@@ -408,17 +457,10 @@ impl GroupCallManager {
         if invitees.is_empty() {
             return Err("This group has no other members to call.".to_string());
         }
-        let total = invitees.len() + 1;
-        let cap = kind.participant_cap();
-        if total > cap {
-            let label = match kind {
-                GroupCallKind::Video => "video",
-                GroupCallKind::Audio => "audio",
-            };
-            return Err(format!(
-                "Group {label} calls are peer-to-peer mesh (no server): up to {cap} people total, this group has {total}. Start the call from a smaller group."
-            ));
-        }
+        // No fixed people limit (Jami-style): any roster may
+        // be invited; capacity is dynamic — the mesh budget
+        // adapts quality to device and network as people join.
+        let _ = kind;
         Ok(invitees)
     }
 
@@ -462,8 +504,8 @@ impl GroupCallManager {
         Ok(events)
     }
 
-    /// Record an incoming invite (not auto-joined). Rejected
-    /// when a call is already live or the roster is over cap
+    /// Record an incoming invite (not auto-joined), whatever
+    /// the roster size. Rejected when a call is already live
     /// — the caller declines on our behalf then.
     ///
     /// # Errors
@@ -472,9 +514,6 @@ impl GroupCallManager {
     pub fn note_invite(&mut self, mut invite: PendingGroupInvite) -> Result<(), String> {
         if self.is_active() {
             return Err("already in a group call".to_string());
-        }
-        if invite.members.len() > invite.call_kind.participant_cap() {
-            return Err("invite roster exceeds the mesh cap".to_string());
         }
         // A re-invite for the same call refreshes the roster
         // but keeps the original ring clock (see
@@ -500,12 +539,8 @@ impl GroupCallManager {
     ///
     /// # Errors
     ///
-    /// Reason text when the roster is over cap or a
-    /// different invite already waits.
+    /// Reason text when a different invite already waits.
     pub fn note_waiting_invite(&mut self, mut invite: PendingGroupInvite) -> Result<(), String> {
-        if invite.members.len() > invite.call_kind.participant_cap() {
-            return Err("invite roster exceeds the mesh cap".to_string());
-        }
         if let Some(existing) = &self.waiting_invite {
             if existing.call_id == invite.call_id && existing.host_id == invite.host_id {
                 invite.received_millis = existing.received_millis;
@@ -876,13 +911,23 @@ impl GroupCallManager {
         true
     }
 
-    /// The honest cap notice for the live call (empty when
-    /// no call is live).
+    /// Dynamic-capacity line for the live call (empty when
+    /// no call is live): current headcount, no fixed limit,
+    /// quality adapting to device and network (Jami-style).
     #[must_use]
-    pub fn limit_notice(&self) -> String {
-        self.session
-            .as_ref()
-            .map_or_else(String::new, GroupCallSession::limit_notice)
+    pub fn capacity_notice(&self, bn: bool) -> String {
+        self.session.as_ref().map_or_else(String::new, |session| {
+            let people = session.participant_count();
+            if bn {
+                format!(
+                    "এই মেশ কলে {people} জন · কোনো নির্দিষ্ট সীমা নেই — ডিভাইস ও নেটওয়ার্ক অনুযায়ী মান মানিয়ে নেয়"
+                )
+            } else {
+                format!(
+                    "{people} people in this mesh call · no fixed limit — quality adapts to device and network"
+                )
+            }
+        })
     }
 }
 
@@ -895,8 +940,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_invite_enforces_caps_honestly() {
-        // Video: 4 total.
+    fn plan_invite_has_no_people_limit() {
         let ok = GroupCallManager::plan_invite(
             "me",
             &members(&["me", "a", "b", "c"]),
@@ -904,22 +948,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ok, members(&["a", "b", "c"]));
-        let err = GroupCallManager::plan_invite(
-            "me",
-            &members(&["me", "a", "b", "c", "d"]),
-            GroupCallKind::Video,
-        )
-        .unwrap_err();
-        assert!(err.contains("up to 4 people"), "{err}");
-        // Audio: 8 total, same roster fits.
-        assert!(
-            GroupCallManager::plan_invite(
-                "me",
-                &members(&["me", "a", "b", "c", "d"]),
-                GroupCallKind::Audio
-            )
-            .is_ok()
-        );
+        // Large rosters invite fine on video and audio alike;
+        // capacity adapts dynamically, nobody is turned away
+        // by a fixed cap.
+        let big: Vec<String> = std::iter::once("me".to_string())
+            .chain((0..60).map(|i| format!("peer{i}")))
+            .collect();
+        for kind in [GroupCallKind::Video, GroupCallKind::Audio] {
+            let invitees = GroupCallManager::plan_invite("me", &big, kind).unwrap();
+            assert_eq!(invitees.len(), 60);
+        }
         // Empty / self-only roster is an error, not a call.
         assert!(
             GroupCallManager::plan_invite("me", &members(&["me"]), GroupCallKind::Audio).is_err()
@@ -1019,7 +1057,8 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert!(host.is_active());
         assert_eq!(host.leg_peers(), invitees);
-        assert!(host.limit_notice().contains("up to 8 people"));
+        assert!(host.capacity_notice(false).contains("no fixed limit"));
+        assert!(host.capacity_notice(true).contains("কোনো নির্দিষ্ট সীমা নেই"));
         // Second start while live is refused.
         assert!(
             host.start_hosting(Uuid::now_v7(), GroupCallKind::Audio, "me", &invitees, 1_100)
@@ -1150,18 +1189,23 @@ mod tests {
     }
 
     #[test]
-    fn over_cap_invite_is_rejected_not_truncated() {
+    fn large_invite_is_accepted_not_truncated() {
+        // No fixed people limit: a big video roster rings
+        // as-is; capacity adapts dynamically in the mesh.
         let mut manager = GroupCallManager::new();
+        let roster: Vec<String> = std::iter::once("host".to_string())
+            .chain((0..40).map(|i| format!("peer{i}")))
+            .collect();
         let invite = PendingGroupInvite {
             host_id: "host".into(),
             group_id: None,
             call_id: Uuid::now_v7(),
             call_kind: GroupCallKind::Video,
-            members: members(&["host", "a", "b", "c", "d"]),
+            members: roster,
             received_millis: 1_000,
         };
-        assert!(manager.note_invite(invite).is_err());
-        assert!(manager.pending_invite().is_none());
+        assert!(manager.note_invite(invite).is_ok());
+        assert_eq!(manager.pending_invite().map(|i| i.members.len()), Some(41));
     }
 }
 
@@ -2616,7 +2660,7 @@ pub fn group_call_ui_text(state: &AppState) -> (String, String, String) {
             .join(", ");
         return (roster, String::new(), warning);
     }
-    let mut limit = manager.limit_notice();
+    let mut limit = manager.capacity_notice(crate::is_bn(state));
     // Mesh fan-out honesty: the rung everyone gets is the
     // uplink divided by copy count. Unmeasured uplink uses
     // the conservative assumption until stats land.
