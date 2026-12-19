@@ -1,4 +1,4 @@
-#![allow(clippy::result_large_err)]
+#![expect(clippy::result_large_err)]
 // MessagingError wraps StoreError, which wraps redb::TransactionError
 // (~160 bytes); boxing it would churn every messaging API for no benefit.
 //! Messaging for aether.
@@ -36,6 +36,9 @@ pub mod contact;
 pub mod cover;
 pub mod delete;
 pub mod delivery_planner;
+pub mod dht_mailbox;
+pub mod dht_seed_keeper;
+pub mod dht_storage_check;
 pub mod disappearing;
 pub mod drafts;
 pub mod edit;
@@ -44,7 +47,7 @@ pub mod ephemeral_room;
 pub mod folders;
 pub mod forward;
 pub mod group;
-pub mod group_media_mailbox;
+pub mod key_rotation;
 pub mod linked_devices;
 pub mod location;
 pub mod location_trail;
@@ -67,7 +70,9 @@ pub mod schedule;
 pub mod seen;
 pub mod session;
 pub mod sos;
+pub mod sos_mailbox;
 pub mod stories;
+pub mod story_dht_mailbox;
 pub mod transfer;
 pub mod types;
 pub mod typing;
@@ -97,6 +102,20 @@ pub use cover::{
     COVER_DECOY_KIND, CoverGates, CoverLevel, CoverScheduler, decoy_payload_json, is_cover_decoy,
 };
 pub use delete::{DeleteScope, delete_for_everyone, delete_for_me};
+pub use dht_mailbox::{
+    DEFAULT_MAILBOX_TTL_MILLIS, MAILBOX_EPOCH_MILLIS, MAILBOX_POLL_INTERVAL_MILLIS,
+    MAILBOX_REPUBLISH_INTERVAL_MILLIS, MANIFEST_SLOTS, MAX_MAILBOX_TTL_MILLIS, MailboxError,
+    MailboxInboxBook, MailboxManifest, MailboxOutboxBook, MailboxOutboxEntry, MailboxPayloadKind,
+    MailboxPublishReceipt, MailboxRecordReceipt, MailboxRecordRole, MailboxSegmentManifest,
+    MailboxStreamingDeposit, ManifestSlotState, SEGMENT_CHUNKS, SEGMENT_PLAINTEXT_BYTES,
+    SEGMENT_SEALED_BYTES, SealedPayload, SealedSegment, ack_manifest_slot, fetch_payload,
+    fetch_payload_to_writer, mailbox_epoch, publish_payload, publish_payload_streaming,
+    read_manifest_slot, seal_payload,
+};
+pub use dht_storage_check::{
+    SeedEntry, StorageAction, StorageCheckEnv, StorageHealth, StorageHealthBook,
+    StorageHealthSummary, assess as assess_storage, ensure_seeded, health_summary, summarise,
+};
 pub use disappearing::{
     DISAPPEARING_TIMER_FRAME_KIND, DISAPPEARING_TIMER_PRESETS_SECS, DisappearingTimerFrame,
     assign_expiry, expired_message_ids, expiry_for, is_expired, set_timer, sweep_expired,
@@ -119,6 +138,12 @@ pub use folders::{
     set_folder_rules, validate_folder_name,
 };
 pub use group::GroupSession;
+pub use key_rotation::{
+    AppliedKeyRotation, DEFAULT_ROTATION_TTL_MILLIS, KEY_ROTATION_REQUEST_PREFIX,
+    KEY_ROTATION_STATEMENT_PREFIX, KEY_ROTATION_VERSION, KeyRotationBook, KeyRotationDecision,
+    KeyRotationRequest, KeyRotationStatement, MAX_ROTATION_TEXT_LEN, MAX_ROTATION_TTL_MILLIS,
+    ROTATION_FUTURE_SKEW_MILLIS, VerifiedKeyRotation,
+};
 pub use location::{
     LIVE_LOCATION_DURATIONS_SECS, LIVE_LOCATION_FRAME_KIND, LiveLocationShare, LiveLocationTracker,
     MAX_LOCATION_ACCURACY_METERS,
@@ -172,14 +197,26 @@ pub use seen::{
 pub use session::{HandledFrame, MessagingSession};
 pub use sos::{
     SOS_ACK_DEFAULT_HOPS, SOS_ACK_FRAME_KIND, SOS_ALERT_FRAME_KIND, SOS_CANCEL_FRAME_KIND,
-    SOS_DEFAULT_HOPS, SOS_DEFAULT_TTL_MILLIS, SosAck, SosAckRoute, SosAlert, SosBook, SosCancel,
-    SosDecision, SosKind, SosLocation, SosRecord, TrustedCircle,
+    SOS_DEFAULT_HOPS, SOS_DEFAULT_TTL_MILLIS, SOS_LOCATION_UPDATE_FRAME_KIND,
+    SOS_MAX_ACCURACY_METERS, SOS_UPDATE_MIN_INTERVAL_MILLIS, SosAck, SosAckRoute, SosAlert,
+    SosBook, SosCancel, SosDecision, SosKind, SosLocation, SosLocationUpdate, SosRecord,
+    SosUpdateDecision, TrustedCircle,
+};
+pub use sos_mailbox::{
+    SOS_MAILBOX_KIND, is_sos_frame_kind, parse_sos_mailbox_payload, sos_deposit_ttl_millis,
+    sos_location_update_identity, sos_mailbox_payload,
 };
 pub use stories::{
     MAX_STORY_MEDIA_TOTAL_BYTES, MAX_STORY_PHOTO_BYTES, MAX_STORY_VIDEO_BYTES, STORY_CHUNK_BYTES,
     STORY_COLOR_COUNT, STORY_KIND, STORY_MAX_FUTURE_SKEW_MILLIS, STORY_TTL_MILLIS, Story,
     StoryAction, StoryBook, StoryFrame, StoryMedia, StoryMediaKind, StoryOutcome, StoryPrivacy,
     StoryRing, story_chunk_b64, story_chunk_bytes,
+};
+pub use story_dht_mailbox::{
+    STORY_DHT_EPOCH_MILLIS, STORY_DHT_POLL_INTERVAL_MILLIS, STORY_DHT_REPUBLISH_INTERVAL_MILLIS,
+    STORY_DHT_SLOTS, StoryDhtDeposit, StoryDhtError, StoryDhtManifest, StoryManifestSlotState,
+    ack_story_manifest_slot, fetch_story_deposit, publish_story_deposit, read_story_manifest_slot,
+    story_dht_epoch,
 };
 pub use transfer::{
     CHUNK_SIZE, Chunk, ChunkReader, DownloadState, FileTransfer, Reassembler, ResumeState,
@@ -208,16 +245,22 @@ pub use view_once::{
 };
 pub use whiteboard::{
     CANVAS_CAPABILITY, CANVAS_COORD_MAX, CANVAS_FRAME_KIND, CANVAS_TEXT_SIZE_MAX,
-    CANVAS_TEXT_SIZE_MIN, CANVAS_WIDTH_MAX, CanvasBoard, CanvasBook, CanvasOp, CanvasOutcome,
-    CanvasPoint, CanvasShape, CanvasShapeKind, CanvasShapeTransform, CanvasStroke, CanvasText,
-    CanvasTextTransform,
-    POINTS_PER_SEGMENT, SNAPSHOT_POINTS_PER_CHUNK, SNAPSHOT_SHAPES_PER_CHUNK,
-    SNAPSHOT_TEXT_CHARS_PER_CHUNK, SNAPSHOT_TOMBSTONES_PER_CHUNK, TEXT_CHARS_PER_PIECE,
+    CANVAS_TEXT_SIZE_MIN, CANVAS_WIDTH_MAX, CanvasBoard, CanvasBook, CanvasImage,
+    CanvasImageFormat, CanvasImageTransform, CanvasOp, CanvasOutcome, CanvasPoint, CanvasShape,
+    CanvasShapeKind, CanvasShapeTransform, CanvasStroke, CanvasText, CanvasTextTransform,
+    IMAGE_BYTES_PER_PIECE, POINTS_PER_SEGMENT, SNAPSHOT_IMAGE_CHARS_PER_CHUNK,
+    SNAPSHOT_POINTS_PER_CHUNK, SNAPSHOT_SHAPES_PER_CHUNK, SNAPSHOT_TEXT_CHARS_PER_CHUNK,
+    SNAPSHOT_TOMBSTONES_PER_CHUNK, TEXT_CHARS_PER_PIECE, canvas_base64_decode,
+    canvas_base64_encode, canvas_image_geometry_ok, canvas_image_metadata_ok,
     canvas_shape_geometry_ok, canvas_text_char_ok, canvas_text_piece_ok, clamp_point,
-    moved_shape_geometry, resized_shape_geometry, segment_ops, shape_hit_distance_sq, shape_op,
-    shape_outline_polylines, shape_path_commands, shape_transform_op, simplify_points, text_ops,
-    text_transform_op,
+    image_hit_distance_sq, image_ops, image_transform_op, moved_shape_geometry,
+    resized_shape_geometry, segment_ops, shape_hit_distance_sq, shape_op, shape_outline_polylines,
+    shape_path_commands, shape_transform_op, simplify_points, text_ops, text_transform_op,
 };
+/// Secret buffers handed across this crate's API boundary are
+/// wrapped so they are wiped on drop; re-exported so callers
+/// need no direct `zeroize` dependency to name the type.
+pub use zeroize::Zeroizing;
 
 /// Errors returned by this crate.
 #[derive(Debug, thiserror::Error)]

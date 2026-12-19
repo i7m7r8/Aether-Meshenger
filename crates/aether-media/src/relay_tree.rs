@@ -352,7 +352,7 @@ pub fn tag_payload(source: &str, payload: &[u8]) -> Option<Vec<u8>> {
     }
     let mut out = Vec::with_capacity(5 + source.len() + payload.len());
     out.extend_from_slice(RELAY_TAG_MAGIC);
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(clippy::cast_possible_truncation)]
     out.push(source.len() as u8);
     out.extend_from_slice(source);
     out.extend_from_slice(payload);

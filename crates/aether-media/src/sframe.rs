@@ -90,7 +90,7 @@ use std::collections::BTreeMap;
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, KeyInit, Nonce};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Magic prefix of a sealed SFrame payload. Inside the
 /// relay source tag this distinguishes sealed codec bytes
@@ -173,7 +173,7 @@ impl std::error::Error for SframeError {}
 /// One epoch's call secret. Zeroized on drop/rotation.
 struct EpochSecret {
     epoch: u32,
-    secret: [u8; 32],
+    secret: Zeroizing<[u8; 32]>,
 }
 
 impl Drop for EpochSecret {
@@ -226,7 +226,7 @@ impl ReplayState {
 /// secret arriving after the call starts) picks it up.
 pub struct SframeAuthorshipConfig {
     /// Local Ed25519 signing secret, when we sign.
-    pub signer_secret: Option<[u8; 32]>,
+    pub signer_secret: Option<Zeroizing<[u8; 32]>>,
     /// Pinned author verifying keys by participant id.
     pub verifiers: Vec<(String, [u8; 32])>,
     /// Refuse authors with no pinned key.
@@ -312,7 +312,7 @@ impl SframeContext {
     /// Arm a context for `call_id` at `epoch` with the
     /// host-distributed call `secret`.
     #[must_use]
-    pub fn new(call_id: [u8; 16], epoch: u32, secret: [u8; 32]) -> Self {
+    pub fn new(call_id: [u8; 16], epoch: u32, secret: Zeroizing<[u8; 32]>) -> Self {
         Self {
             call_id,
             current: EpochSecret { epoch, secret },
@@ -331,7 +331,7 @@ impl SframeContext {
     /// bound to this call, the claimed source and the media
     /// kind. Only enable once receivers have pinned the
     /// matching public key (see module docs).
-    pub fn set_authorship_signer(&mut self, secret: [u8; 32]) {
+    pub fn set_authorship_signer(&mut self, secret: Zeroizing<[u8; 32]>) {
         self.authorship_signer = Some(SigningKey::from_bytes(&secret));
     }
 
@@ -421,7 +421,7 @@ impl SframeContext {
     ///
     /// [`SframeError::UnknownEpoch`] when `epoch` does not
     /// advance.
-    pub fn rotate(&mut self, epoch: u32, secret: [u8; 32]) -> Result<(), SframeError> {
+    pub fn rotate(&mut self, epoch: u32, secret: Zeroizing<[u8; 32]>) -> Result<(), SframeError> {
         if epoch <= self.current.epoch {
             return Err(SframeError::UnknownEpoch);
         }
@@ -621,7 +621,7 @@ mod tests {
     const VIDEO: u8 = 2;
 
     fn context(epoch: u32, secret_byte: u8) -> SframeContext {
-        SframeContext::new(CALL, epoch, [secret_byte; 32])
+        SframeContext::new(CALL, epoch, Zeroizing::new([secret_byte; 32]))
     }
 
     #[test]
@@ -668,7 +668,7 @@ mod tests {
             Err(SframeError::AuthenticationFailed)
         );
         // Another call (different call id) cannot open it.
-        let mut other_call = SframeContext::new([8; 16], 1, [9; 32]);
+        let mut other_call = SframeContext::new([8; 16], 1, Zeroizing::new([9; 32]));
         assert_eq!(
             other_call.open("alice", AUDIO, &sealed),
             Err(SframeError::AuthenticationFailed)
@@ -707,8 +707,8 @@ mod tests {
         let mut alice = context(1, 9);
         let mut bob = context(1, 9);
         let old = alice.seal("alice", AUDIO, b"epoch-one").unwrap();
-        alice.rotate(2, [10; 32]).unwrap();
-        bob.rotate(2, [10; 32]).unwrap();
+        alice.rotate(2, Zeroizing::new([10; 32])).unwrap();
+        bob.rotate(2, Zeroizing::new([10; 32])).unwrap();
         // In-flight epoch-1 packet still opens after rotation.
         assert_eq!(bob.open("alice", AUDIO, &old).unwrap(), b"epoch-one");
         let new = alice.seal("alice", AUDIO, b"epoch-two").unwrap();
@@ -721,8 +721,8 @@ mod tests {
             Err(SframeError::UnknownEpoch)
         );
         // Next rotation drops epoch 1 entirely.
-        alice.rotate(3, [11; 32]).unwrap();
-        bob.rotate(3, [11; 32]).unwrap();
+        alice.rotate(3, Zeroizing::new([11; 32])).unwrap();
+        bob.rotate(3, Zeroizing::new([11; 32])).unwrap();
         let mut alice_old = context(1, 9);
         let stale = alice_old.seal("alice", AUDIO, b"stale").unwrap();
         assert_eq!(
@@ -730,7 +730,10 @@ mod tests {
             Err(SframeError::UnknownEpoch)
         );
         // Rollback rotation is refused.
-        assert_eq!(bob.rotate(2, [10; 32]), Err(SframeError::UnknownEpoch));
+        assert_eq!(
+            bob.rotate(2, Zeroizing::new([10; 32])),
+            Err(SframeError::UnknownEpoch)
+        );
     }
 
     #[test]
@@ -751,7 +754,7 @@ mod tests {
     fn signed_authorship_round_trip_and_member_forgery_rejected() {
         let (alice_secret, alice_public) = author_key(1);
         let mut alice = context(1, 9);
-        alice.set_authorship_signer(alice_secret);
+        alice.set_authorship_signer(Zeroizing::new(alice_secret));
         let mut bob = context(1, 9);
         bob.pin_authorship_key("alice", alice_public).unwrap();
         bob.set_authorship_required(true);
@@ -773,7 +776,7 @@ mod tests {
         );
         // Forgery signed with mallory's own key:
         let (mallory_secret, _) = author_key(2);
-        mallory.set_authorship_signer(mallory_secret);
+        mallory.set_authorship_signer(Zeroizing::new(mallory_secret));
         let forged_signed = mallory.seal("alice", AUDIO, b"forged").unwrap();
         assert_eq!(
             bob.open("alice", AUDIO, &forged_signed),
@@ -815,7 +818,7 @@ mod tests {
         // silently downgrade either: the trailing signature
         // is not valid ciphertext.
         let (carol_secret, _) = author_key(3);
-        carol.set_authorship_signer(carol_secret);
+        carol.set_authorship_signer(Zeroizing::new(carol_secret));
         let signed = carol.seal("carol", AUDIO, b"hi").unwrap();
         let mut unpinned = context(1, 9);
         assert_eq!(
@@ -828,7 +831,7 @@ mod tests {
     fn authorship_config_apply_is_validate_then_install() {
         let (alice_secret, alice_public) = author_key(1);
         let config = SframeAuthorshipConfig {
-            signer_secret: Some(alice_secret),
+            signer_secret: Some(Zeroizing::new(alice_secret)),
             verifiers: vec![("alice".to_string(), alice_public)],
             require: true,
         };
@@ -839,7 +842,7 @@ mod tests {
         assert!(alice.authorship_required());
         // An invalid pinned key installs nothing.
         let bad = SframeAuthorshipConfig {
-            signer_secret: Some(alice_secret),
+            signer_secret: Some(Zeroizing::new(alice_secret)),
             verifiers: vec![("mallory".to_string(), [0; 32])],
             require: true,
         };

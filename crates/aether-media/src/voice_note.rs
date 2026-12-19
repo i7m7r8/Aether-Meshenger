@@ -72,7 +72,7 @@ pub const MAX_VOICE_NOTE_SECONDS: u64 = 365 * 24 * 60 * 60;
 
 /// Legacy frame-count counterpart of
 /// [`MAX_VOICE_NOTE_SECONDS`]; not enforced anywhere.
-#[allow(clippy::cast_possible_truncation)]
+#[expect(clippy::cast_possible_truncation)]
 // 31_536_000 s * 1000 ms / 20 ms = 1_576_800_000 frames,
 // which fits even a 32-bit usize: the casts cannot truncate.
 pub const MAX_VOICE_NOTE_FRAMES: usize =
@@ -566,10 +566,10 @@ mod tests {
                     // Test helper on small frame counts: the
                     // usize/u32 -> f32 casts cannot lose precision
                     // here.
-                    #[allow(clippy::cast_precision_loss)]
+                    #[expect(clippy::cast_precision_loss)]
                     let phase = (n * per_channel + i) as f32 * 440.0 * 2.0 * std::f32::consts::PI
                         / rate as f32;
-                    #[allow(clippy::cast_possible_truncation)]
+                    #[expect(clippy::cast_possible_truncation)]
                     let sample = (phase.sin() * 12_000.0) as i16;
                     for _ in 0..channels {
                         frame.push(sample);

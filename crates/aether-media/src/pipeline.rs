@@ -871,7 +871,12 @@ impl MediaPipeline {
     /// packets), re-arming the same epoch is a no-op so a
     /// repeated key frame cannot reset counters/replay
     /// state. Returns whether sealing is armed afterwards.
-    pub fn arm_sframe(&self, call_id: [u8; 16], epoch: u32, secret: [u8; 32]) -> bool {
+    pub fn arm_sframe(
+        &self,
+        call_id: [u8; 16],
+        epoch: u32,
+        secret: zeroize::Zeroizing<[u8; 32]>,
+    ) -> bool {
         let Ok(mut relay) = self.relay.lock() else {
             return false;
         };
@@ -920,7 +925,7 @@ impl MediaPipeline {
         } else {
             // Validate now so a bad key fails at arm time,
             // not silently when the host secret arrives.
-            let mut probe = SframeContext::new([0; 16], 1, [0; 32]);
+            let mut probe = SframeContext::new([0; 16], 1, zeroize::Zeroizing::new([0; 32]));
             if config.apply(&mut probe).is_err() {
                 return false;
             }
@@ -1569,7 +1574,7 @@ fn png_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
 // them by value is the point, not a needless copy.
 // `pub(crate)`: the end-to-end audio tests in `webrtc.rs` drive
 // this loop directly with a fake microphone.
-#[allow(clippy::needless_pass_by_value)]
+#[expect(clippy::needless_pass_by_value)]
 pub(crate) fn mic_loop(
     pipeline: Arc<MediaPipeline>,
     mut mic: Box<dyn MicSource>,
@@ -1957,7 +1962,7 @@ fn queue_remote_audio(
     let state = sources.get_mut(source).expect("source just inserted");
     let sequence = sequence.unwrap_or(state.synthetic_sequence);
     state.synthetic_sequence = sequence.wrapping_add(1);
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(clippy::cast_possible_truncation)]
     let arrival_ms = started.elapsed().as_millis() as u64;
     state.jitter.push(sequence, codec.to_vec(), arrival_ms);
 }
@@ -1988,7 +1993,7 @@ fn play_pcm_to_speaker(
     }
 }
 
-#[allow(clippy::needless_pass_by_value)]
+#[expect(clippy::needless_pass_by_value)]
 pub(crate) async fn remote_media_loop(
     pipeline: Arc<MediaPipeline>,
     sink: RemoteTrackSink,
@@ -2071,7 +2076,7 @@ pub(crate) async fn remote_media_loop(
                 );
             }
             _ = tick.tick() => {
-                #[allow(clippy::cast_possible_truncation)]
+                #[expect(clippy::cast_possible_truncation)]
                 let now_ms = started.elapsed().as_millis() as u64;
                 let primary_peer = pipeline
                     .primary_peer
@@ -2436,7 +2441,7 @@ async fn leg_media_loop(
                 );
             }
             _ = tick.tick() => {
-                #[allow(clippy::cast_possible_truncation)]
+                #[expect(clippy::cast_possible_truncation)]
                 let now_ms = started.elapsed().as_millis() as u64;
                 for (source, state) in &mut sources {
                     let Some(pcm) = playout_pcm(
@@ -2862,12 +2867,12 @@ impl VideoTrackSender {
 // The loop owns the pipeline and the config for the thread's
 // lifetime (they are moved into the spawned thread), so passing
 // them by value is the point, not a needless copy.
-#[allow(clippy::needless_pass_by_value)]
+#[expect(clippy::needless_pass_by_value)]
 // The loop owns the source lifecycle (open / switch / retry /
 // stop) as one state machine; splitting it would scatter that
 // state across helpers and make the transitions harder to
 // follow, so the length is accepted.
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines)]
 fn video_loop(
     pipeline: Arc<MediaPipeline>,
     config: PipelineConfig,
@@ -3239,11 +3244,11 @@ mod tests {
         // 20 ms of 440 Hz mono at 44.1 kHz = 882 samples.
         let pcm: Vec<i16> = (0..882)
             .map(|n| {
-                #[allow(clippy::cast_precision_loss)]
+                #[expect(clippy::cast_precision_loss)]
                 // `n` is 0..882; the loss is far below the sample
                 // scale and this is test data.
                 let phase = n as f32 * 440.0 * 2.0 * std::f32::consts::PI / 44_100.0;
-                #[allow(clippy::cast_possible_truncation)]
+                #[expect(clippy::cast_possible_truncation)]
                 let sample = (phase.sin() * 12_000.0) as i16;
                 sample
             })
@@ -3449,7 +3454,7 @@ mod tests {
         let tone: Vec<i16> = (0i16..960)
             .flat_map(|n| {
                 let phase = f32::from(n) * 440.0 * 2.0 * std::f32::consts::PI / 48_000.0;
-                #[allow(clippy::cast_possible_truncation)]
+                #[expect(clippy::cast_possible_truncation)]
                 let sample = (phase.sin() * 12_000.0) as i16;
                 [sample, sample]
             })

@@ -253,7 +253,10 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_file(&path);
-        (Arc::new(Store::open(&path, [7u8; 32]).unwrap()), path)
+        (
+            Arc::new(Store::open(&path, zeroize::Zeroizing::new([7u8; 32])).unwrap()),
+            path,
+        )
     }
 
     fn cleanup(path: &PathBuf) {

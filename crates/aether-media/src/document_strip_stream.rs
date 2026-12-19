@@ -909,7 +909,7 @@ fn pdf_stream_changed<R: Read + Seek>(
     Ok(false)
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines)]
 fn strip_pdf_streaming<R: Read + Seek, W: Write>(
     reader: &mut R,
     writer: &mut W,
@@ -1238,7 +1238,7 @@ struct OleDirEntry {
 /// and directory are read sector by sector (never the whole
 /// file), summary streams become patches, then one copy
 /// pass applies them.
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines)]
 fn strip_ole_streaming<R: Read + Seek, W: Write>(
     reader: &mut R,
     writer: &mut W,
@@ -1954,7 +1954,7 @@ fn load_entry<R: Read + Seek>(
     Ok(data)
 }
 
-#[allow(
+#[expect(
     clippy::too_many_lines,
     clippy::case_sensitive_file_extension_comparisons
 )]

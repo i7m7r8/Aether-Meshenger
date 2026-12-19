@@ -58,13 +58,13 @@ pub fn seat_for(index: usize, count: usize) -> Seat {
             delay_left: false,
         };
     }
-    #[allow(clippy::cast_precision_loss)] // count <= 7 remote legs
+    #[expect(clippy::cast_precision_loss)] // count <= 7 remote legs
     let fraction = index as f32 / (count - 1) as f32; // 0..=1
     let spread = if count == 2 { 30.0 } else { MAX_SEAT_ANGLE_DEG };
     let angle_deg = (fraction * 2.0 - 1.0) * spread;
     let pan = angle_deg.to_radians().sin();
     // MAX_ITD_SAMPLES is 34, exact in f32.
-    #[allow(
+    #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         clippy::cast_precision_loss
@@ -120,7 +120,7 @@ impl SpatialVoice {
             // Mono downmix at -3 dB so a centred voice
             // keeps its level through the pan law.
             let mono = f32::midpoint(left, right);
-            #[allow(clippy::cast_possible_truncation)]
+            #[expect(clippy::cast_possible_truncation)]
             let mono_sample = mono.clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
             self.delay.push_back(mono_sample);
             let delayed = if self.delay.len() > seat.itd_samples {
@@ -133,7 +133,7 @@ impl SpatialVoice {
             while self.delay.len() > seat.itd_samples {
                 self.delay.pop_front();
             }
-            #[allow(clippy::cast_precision_loss)] // pairs <= 960
+            #[expect(clippy::cast_precision_loss)] // pairs <= 960
             let t = if pairs > 1 {
                 pair as f32 / (pairs - 1) as f32
             } else {
@@ -158,7 +158,7 @@ impl SpatialVoice {
                     f32::from(delayed) * gain_right,
                 )
             };
-            #[allow(clippy::cast_possible_truncation)]
+            #[expect(clippy::cast_possible_truncation)]
             {
                 frame[pair * 2] =
                     (sample_left * boost).clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;

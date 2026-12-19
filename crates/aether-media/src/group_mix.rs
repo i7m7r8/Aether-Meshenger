@@ -66,7 +66,7 @@ pub fn rms_level(pcm: &[i16]) -> f32 {
         .sum();
     // RMS of normalised samples is in 0..=1; a frame length
     // is far below f64's exact-integer range.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    #[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
     let level = (sum / pcm.len() as f64).sqrt() as f32;
     level.clamp(0.0, 1.0)
 }
@@ -78,7 +78,7 @@ pub fn rms_level(pcm: &[i16]) -> f32 {
 fn soft_clip(sum: i32) -> i16 {
     let x = f64::from(sum) / f64::from(i16::MAX);
     let y = x / (1.0 + x.abs());
-    #[allow(clippy::cast_possible_truncation)] // |y| < 1, scaled to i16 range
+    #[expect(clippy::cast_possible_truncation)] // |y| < 1, scaled to i16 range
     let sample = (y * f64::from(i16::MAX)) as i32;
     i16::try_from(sample.clamp(i32::from(i16::MIN), i32::from(i16::MAX))).unwrap_or(0)
 }
@@ -194,7 +194,7 @@ impl AudioMixer {
         // Headroom: scale by 1/sqrt(n) so uncorrelated voices
         // keep roughly constant loudness, then soft-clip the
         // peaks the scaling cannot prevent.
-        #[allow(clippy::cast_precision_loss)] // n <= 7 remote legs
+        #[expect(clippy::cast_precision_loss)] // n <= 7 remote legs
         let gain = 1.0 / (active.len() as f64).sqrt();
         let mut mixed = vec![0i16; OPUS_FRAME_SAMPLES_STEREO];
         for (index, out) in mixed.iter_mut().enumerate() {
@@ -202,7 +202,7 @@ impl AudioMixer {
                 .iter()
                 .map(|frame| i32::from(frame.get(index).copied().unwrap_or(0)))
                 .sum();
-            #[allow(clippy::cast_possible_truncation)] // gain <= 1, soft_clip clamps
+            #[expect(clippy::cast_possible_truncation)] // gain <= 1, soft_clip clamps
             let scaled = (f64::from(sum) * gain) as i32;
             *out = soft_clip(scaled);
         }

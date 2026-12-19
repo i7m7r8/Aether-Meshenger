@@ -420,6 +420,47 @@ impl ContactBook {
         }
     }
 
+    /// Mark a successor endpoint accepted because a signed
+    /// key-rotation statement linked it to an already-accepted
+    /// contact (see `key_rotation`). The caller must have
+    /// verified the statement and anchored the old identity
+    /// before calling this: it is the local half of that
+    /// decision, not a wire frame. A peer blocked or declined
+    /// in its own right is never resurrected by a rotation.
+    /// Returns `true` when the entry is accepted afterwards.
+    pub fn mark_accepted_via_rotation(
+        &mut self,
+        peer_id: &str,
+        conversation_id: Uuid,
+        display_name: Option<&str>,
+    ) -> bool {
+        if matches!(
+            self.state(peer_id),
+            Some(ContactState::Blocked | ContactState::Declined)
+        ) {
+            return false;
+        }
+        let entry = self
+            .entries
+            .entry(peer_id.to_string())
+            .or_insert_with(|| ContactEntry {
+                peer_id: peer_id.to_string(),
+                state: ContactState::Accepted,
+                request_id: Uuid::now_v7(),
+                conversation_id,
+                display_name: clean(display_name, MAX_CONTACT_NAME_CHARS),
+                greeting: None,
+                updated_millis: now_millis(),
+            });
+        entry.state = ContactState::Accepted;
+        entry.conversation_id = conversation_id;
+        if entry.display_name.is_none() {
+            entry.display_name = clean(display_name, MAX_CONTACT_NAME_CHARS);
+        }
+        entry.updated_millis = now_millis();
+        true
+    }
+
     /// Unblock: forget the relationship entirely, so a fresh
     /// request (either direction) starts clean.
     pub fn unblock(&mut self, peer_id: &str) -> bool {

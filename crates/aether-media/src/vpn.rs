@@ -49,7 +49,7 @@ use std::net::Ipv4Addr;
 
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{Key, KeyInit, XChaCha20Poly1305, XNonce};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{MediaError, Result};
 
@@ -211,8 +211,8 @@ struct PeerSession {
     peer_id: String,
     vip: Ipv4Addr,
     policy: VpnPeerPolicy,
-    send_key: [u8; 32],
-    recv_key: [u8; 32],
+    send_key: Zeroizing<[u8; 32]>,
+    recv_key: Zeroizing<[u8; 32]>,
     send_counter: u64,
     highest_recv: u64,
     recv_window: [u64; 4],
@@ -556,7 +556,7 @@ impl MeshVpn {
         header.extend_from_slice(&counter.to_be_bytes());
         header.extend_from_slice(&own_vip.octets());
         header.extend_from_slice(&peer_vip.octets());
-        let cipher = XChaCha20Poly1305::new(&Key::from(session.send_key));
+        let cipher = XChaCha20Poly1305::new(&Key::from(*session.send_key));
         let nonce = nonce_for(counter);
         let ciphertext = cipher
             .encrypt(
@@ -611,7 +611,7 @@ impl MeshVpn {
             .peers_by_vip
             .get_mut(&peer_vip)
             .ok_or(VpnDrop::MalformedDatagram)?;
-        let cipher = XChaCha20Poly1305::new(&Key::from(session.recv_key));
+        let cipher = XChaCha20Poly1305::new(&Key::from(*session.recv_key));
         let nonce = nonce_for(counter);
         let packet = cipher
             .decrypt(
@@ -646,13 +646,13 @@ impl MeshVpn {
     }
 }
 
-fn derive_key(session_secret: &[u8], sender: &str, recipient: &str) -> [u8; 32] {
+fn derive_key(session_secret: &[u8], sender: &str, recipient: &str) -> Zeroizing<[u8; 32]> {
     let mut hasher = blake3::Hasher::new_derive_key(KEY_CONTEXT);
     for field in [session_secret, sender.as_bytes(), recipient.as_bytes()] {
         hasher.update(&u64::try_from(field.len()).unwrap_or(u64::MAX).to_be_bytes());
         hasher.update(field);
     }
-    *hasher.finalize().as_bytes()
+    Zeroizing::new(*hasher.finalize().as_bytes())
 }
 
 /// Counter nonce: unique per (direction key, counter) pair.

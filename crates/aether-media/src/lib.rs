@@ -96,6 +96,11 @@ pub mod player;
 pub mod relay_tree;
 pub mod rotation;
 pub mod sframe;
+
+/// Secret buffers handed across this crate's API boundary are
+/// wrapped so they are wiped on drop; re-exported so callers
+/// need no direct `zeroize` dependency to name the type.
+pub use zeroize::Zeroizing;
 pub mod spatial;
 pub mod stickers;
 pub mod video;

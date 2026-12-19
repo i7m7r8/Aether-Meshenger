@@ -88,7 +88,10 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_file(&path);
-        (Arc::new(Store::open(&path, [7u8; 32]).unwrap()), path)
+        (
+            Arc::new(Store::open(&path, zeroize::Zeroizing::new([7u8; 32])).unwrap()),
+            path,
+        )
     }
 
     fn cleanup(path: &PathBuf) {
@@ -147,7 +150,7 @@ mod tests {
         put_conversation(&store, conv);
         save_draft(&store, conv, "still here").unwrap();
         drop(store);
-        let reopened = Store::open(&path, [7u8; 32]).unwrap();
+        let reopened = Store::open(&path, zeroize::Zeroizing::new([7u8; 32])).unwrap();
         assert_eq!(
             load_draft_text(&reopened, conv).unwrap().as_deref(),
             Some("still here")

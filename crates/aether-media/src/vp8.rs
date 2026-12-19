@@ -381,7 +381,7 @@ mod tests {
         frame
     }
 
-    #[allow(clippy::cast_precision_loss)]
+    #[expect(clippy::cast_precision_loss)]
     // Test helper on frame-sized inputs (at most a few million):
     // the u64/usize -> f64 casts cannot lose precision here.
     fn mean_abs_y_diff(a: &[u8], b: &[u8], y_len: usize) -> f64 {

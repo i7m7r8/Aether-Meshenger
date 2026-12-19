@@ -184,7 +184,7 @@ fn tkhd_rotation(tkhd: &[u8]) -> Option<i32> {
         return None; // not a right-angle rotation; don't guess
     }
     // Snapped to a right angle above: within -180..=180.
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(clippy::cast_possible_truncation)]
     let snapped_degrees = snapped as i32;
     Some(snapped_degrees.rem_euclid(360))
 }

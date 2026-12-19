@@ -604,7 +604,7 @@ fn local_track(
 /// Returns an error if the operation fails.
 // The future is large because it holds the peer-connection builder
 // state; it is awaited exactly once by the initiator.
-#[allow(clippy::large_futures)]
+#[expect(clippy::large_futures)]
 pub async fn create_peer_connection(
     signalling: Option<mpsc::Sender<CallSignaling>>,
 ) -> Result<Arc<dyn PeerConnection>> {
@@ -617,7 +617,7 @@ pub async fn create_peer_connection(
 /// # Errors
 ///
 /// Returns an error if the operation fails.
-#[allow(clippy::large_futures)]
+#[expect(clippy::large_futures)]
 pub async fn create_peer_connection_with_sink(
     signalling: Option<mpsc::Sender<CallSignaling>>,
     track_sink: Option<RemoteTrackSink>,
@@ -634,7 +634,7 @@ pub async fn create_peer_connection_with_sink(
 /// # Errors
 ///
 /// Returns an error if the operation fails.
-#[allow(clippy::large_futures)]
+#[expect(clippy::large_futures)]
 pub async fn create_peer_connection_configured(
     signalling: Option<mpsc::Sender<CallSignaling>>,
     track_sink: Option<RemoteTrackSink>,
@@ -806,7 +806,7 @@ pub async fn collect_counter_snapshot(
         if seconds.is_finite() && seconds > 0.0 {
             // Bounded before the cast: stats seconds are small,
             // and anything absurd clamps instead of wrapping.
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let millis = (seconds * 1000.0).round().clamp(0.0, f64::from(u32::MAX)) as u32;
             Some(millis)
         } else {
@@ -842,7 +842,7 @@ pub async fn collect_counter_snapshot(
                 {
                     // Finite and positive, checked just above;
                     // a bitrate estimate never nears u64 range.
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                     let bps = pair.available_outgoing_bitrate as u64;
                     snapshot.available_outgoing_bps = Some(bps);
                 }
@@ -1111,7 +1111,7 @@ mod tests {
 
     /// Two peer connections wired to signalling channels.
     /// Returns (initiator, responder, initiator signalling, responder signalling).
-    #[allow(clippy::large_futures)]
+    #[expect(clippy::large_futures)]
     async fn make_pair() -> (
         Arc<dyn PeerConnection>,
         Arc<dyn PeerConnection>,
@@ -1150,7 +1150,7 @@ mod tests {
     /// shared connected flags, plus their signalling receivers.
     /// The `direct_only` ICE config keeps gathering to host
     /// candidates (loopback), so no STUN server is contacted.
-    #[allow(clippy::large_futures)]
+    #[expect(clippy::large_futures)]
     async fn make_live_pair() -> (
         Arc<dyn PeerConnection>,
         Arc<dyn PeerConnection>,
@@ -1239,9 +1239,9 @@ mod tests {
         let mut opus = crate::audio::OpusAudio::new().unwrap();
         let pcm: Vec<i16> = (0..960)
             .flat_map(|n| {
-                #[allow(clippy::cast_precision_loss)]
+                #[expect(clippy::cast_precision_loss)]
                 let phase = n as f32 * 440.0 * 2.0 * std::f32::consts::PI / 48_000.0;
-                #[allow(clippy::cast_possible_truncation)]
+                #[expect(clippy::cast_possible_truncation)]
                 // Test data: a 440 Hz sine at amplitude 8000, well
                 // inside i16 range, so the truncation cannot fire.
                 let sample = (phase.sin() * 8000.0) as i16;
@@ -1322,7 +1322,7 @@ mod tests {
     /// gathered). Media flow and the connected state are *not*
     /// asserted here: they depend on network timing.
     #[tokio::test]
-    #[allow(clippy::large_futures)]
+    #[expect(clippy::large_futures)]
     async fn offer_answer_negotiates_opus_on_payload_type_111() {
         // The pipeline hardcodes Opus PT 111 when it writes RTP
         // (`pipeline::OPUS_PAYLOAD_TYPE`), so the SDP the stack
@@ -1352,7 +1352,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::large_futures)]
+    #[expect(clippy::large_futures)]
     async fn offer_answer_exchange_with_ice() {
         let (initiator, responder, mut initiator_rx, mut responder_rx) = make_pair().await;
         let audio = add_audio_track(&initiator).await.unwrap();
@@ -1444,7 +1444,7 @@ mod tests {
     /// [`webrtc::runtime::MockRuntime`] under a virtual clock.
     /// mDNS is disabled: two peers on one mock network would
     /// collide on the fixed port 5353.
-    #[allow(clippy::large_futures)]
+    #[expect(clippy::large_futures)]
     async fn make_mock_peer(network: &Arc<webrtc::runtime::MockUDPNetwork>) -> MockPeer {
         use webrtc::runtime::Runtime;
         let rt = Arc::new(webrtc::runtime::MockRuntime::with_network(Arc::clone(
@@ -1589,7 +1589,7 @@ mod tests {
     /// must reach ICE Connected on both sides and carry one Opus
     /// frame each way.
     #[tokio::test]
-    #[allow(clippy::large_futures)]
+    #[expect(clippy::large_futures)]
     async fn mock_audio_offer_video_answer_connects_and_carries_opus() {
         let network = Arc::new(webrtc::runtime::MockUDPNetwork::new());
         let mut initiator = make_mock_peer(&network).await;
@@ -1630,7 +1630,7 @@ mod tests {
     /// "Video" button takes). Must also reach Connected and carry
     /// Opus both ways.
     #[tokio::test]
-    #[allow(clippy::large_futures)]
+    #[expect(clippy::large_futures)]
     async fn mock_video_offer_video_answer_connects_and_carries_opus() {
         let network = Arc::new(webrtc::runtime::MockUDPNetwork::new());
         let mut initiator = make_mock_peer(&network).await;
@@ -1671,7 +1671,7 @@ mod tests {
     /// must have once it derives the media kind from the offer
     /// SDP.
     #[tokio::test]
-    #[allow(clippy::large_futures)]
+    #[expect(clippy::large_futures)]
     async fn mock_audio_offer_audio_answer_connects_and_carries_opus() {
         let network = Arc::new(webrtc::runtime::MockUDPNetwork::new());
         let mut initiator = make_mock_peer(&network).await;
@@ -1748,11 +1748,11 @@ mod tests {
             let channels = usize::from(self.channels);
             let pcm: Vec<i16> = (0..per_channel)
                 .flat_map(|_| {
-                    #[allow(clippy::cast_precision_loss)]
+                    #[expect(clippy::cast_precision_loss)]
                     let phase = self.phase as f32 * 440.0 * 2.0 * std::f32::consts::PI
                         / self.sample_rate as f32;
                     self.phase = self.phase.wrapping_add(1);
-                    #[allow(clippy::cast_possible_truncation)]
+                    #[expect(clippy::cast_possible_truncation)]
                     let sample = (phase.sin() * 8000.0) as i16;
                     (0..channels).map(move |_| sample)
                 })
@@ -1842,8 +1842,8 @@ mod tests {
     // The helper drives both directions, both pipelines, and
     // both wait loops; splitting it would scatter that setup
     // across helpers and make the assertions harder to follow.
-    #[allow(clippy::large_futures)]
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::large_futures)]
+    #[expect(clippy::too_many_lines)]
     async fn run_full_audio_chain(with_video: bool) {
         use crate::pipeline::{MediaPipeline, mic_loop, remote_media_loop};
         let network = Arc::new(webrtc::runtime::MockUDPNetwork::new());
@@ -2011,7 +2011,7 @@ mod tests {
     /// Audio-only call: the full chain carries a live tone both
     /// ways.
     #[tokio::test]
-    #[allow(clippy::large_futures)]
+    #[expect(clippy::large_futures)]
     async fn mock_full_audio_chain_audio_call_carries_tone() {
         run_full_audio_chain(false).await;
     }
@@ -2020,7 +2020,7 @@ mod tests {
     /// with VP8 tracks negotiated — adding video must not drop
     /// the audio.
     #[tokio::test]
-    #[allow(clippy::large_futures)]
+    #[expect(clippy::large_futures)]
     async fn mock_full_audio_chain_video_call_carries_tone() {
         run_full_audio_chain(true).await;
     }
@@ -2036,7 +2036,7 @@ mod tests {
     /// so packets leave, the peer hears the tone, and no encode
     /// error is counted. Same mechanism as a 22.05 kHz mic.
     #[tokio::test]
-    #[allow(clippy::large_futures)]
+    #[expect(clippy::large_futures)]
     async fn mock_44khz_mic_sends_audio() {
         use crate::pipeline::{MediaPipeline, mic_loop, remote_media_loop};
         let network = Arc::new(webrtc::runtime::MockUDPNetwork::new());
@@ -2171,7 +2171,7 @@ mod tests {
     /// while the mic frame counter keeps growing, and un-muting
     /// resumes sending.
     #[tokio::test]
-    #[allow(clippy::large_futures)]
+    #[expect(clippy::large_futures)]
     async fn mock_mute_freezes_send_but_keeps_draining_mic() {
         use crate::pipeline::{MediaPipeline, mic_loop};
         let network = Arc::new(webrtc::runtime::MockUDPNetwork::new());
@@ -2299,7 +2299,7 @@ mod tests {
     /// byte-exact / decodes assertions are unchanged, so a
     /// genuinely broken track still fails here.
     #[tokio::test]
-    #[allow(clippy::large_futures)]
+    #[expect(clippy::large_futures)]
     async fn real_udp_audio_offer_video_answer_connects_and_carries_opus() {
         if udp_unconnected_send_blocked() {
             eprintln!(
@@ -2351,7 +2351,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::large_futures)]
+    #[expect(clippy::large_futures)]
     async fn peer_connection_creation() {
         let pc = create_peer_connection(None).await.unwrap();
         assert!(pc.get_senders().await.is_empty());
@@ -2364,7 +2364,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::large_futures)]
+    #[expect(clippy::large_futures)]
     async fn add_tracks_registers_senders() {
         let pc = create_peer_connection(None).await.unwrap();
         let audio = add_audio_track(&pc).await.unwrap();
@@ -2377,7 +2377,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::large_futures)]
+    #[expect(clippy::large_futures)]
     async fn set_remote_offer_stores_description() {
         let (initiator, responder, _initiator_rx, _responder_rx) = make_pair().await;
         // An offer needs at least one media section to carry an
@@ -2393,7 +2393,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::large_futures)]
+    #[expect(clippy::large_futures)]
     async fn invalid_offer_and_candidate_are_rejected() {
         let pc = create_peer_connection(None).await.unwrap();
         let bad_offer = SdpOffer {
@@ -2412,7 +2412,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::large_futures)]
+    #[expect(clippy::large_futures)]
     async fn ice_restart_offer_has_new_ufrag_and_snapshot_collects() {
         let (initiator, responder, _initiator_rx, _responder_rx) = make_pair().await;
         let _audio = add_audio_track(&initiator).await.unwrap();
@@ -2435,7 +2435,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::large_futures)]
+    #[expect(clippy::large_futures)]
     async fn ice_candidate_json_round_trip() {
         let (initiator, responder, mut initiator_rx, _responder_rx) = make_pair().await;
         let _audio = add_audio_track(&initiator).await.unwrap();
@@ -2597,7 +2597,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::large_futures)]
+    #[expect(clippy::large_futures)]
     async fn peer_connection_with_opt_in_stun_still_exchanges_offers() {
         // A STUN server that cannot be reached (no network in
         // this sandbox) must not break offer/answer: host

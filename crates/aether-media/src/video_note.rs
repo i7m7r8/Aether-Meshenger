@@ -67,7 +67,7 @@ pub const VIDEO_NOTE_MAX_SECONDS: u64 = 365 * 24 * 60 * 60;
 
 /// Legacy frame-count counterpart of
 /// [`VIDEO_NOTE_MAX_SECONDS`]; not enforced anywhere.
-#[allow(clippy::cast_possible_truncation)]
+#[expect(clippy::cast_possible_truncation)]
 // 31_536_000 s at 30 fps = 946_080_000 frames, which fits
 // even a 32-bit usize: the `as` casts cannot truncate.
 pub const VIDEO_NOTE_MAX_FRAMES: usize = VIDEO_NOTE_MAX_SECONDS as usize * VIDEO_NOTE_FPS as usize;
@@ -859,7 +859,7 @@ impl VideoNotePlayerState {
     /// end, from the raw frame position (not the picture count:
     /// invisible reference-update frames still advance the note).
     #[must_use]
-    #[allow(clippy::cast_precision_loss)]
+    #[expect(clippy::cast_precision_loss)]
     pub fn progress(&self) -> f32 {
         let total = self.player.frame_count();
         if total == 0 {

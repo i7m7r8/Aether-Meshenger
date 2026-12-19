@@ -224,7 +224,7 @@ impl DeliveryPlanner {
         let outcome = if success { 1.0 } else { 0.0 };
         health.success_ewma += EWMA_ALPHA * (outcome - health.success_ewma);
         if success {
-            #[allow(clippy::cast_precision_loss)]
+            #[expect(clippy::cast_precision_loss)]
             let sample = latency_millis.max(1) as f64;
             health.latency_ewma_ms += EWMA_ALPHA * (sample - health.latency_ewma_ms);
             health.failure_streak = 0;
@@ -308,7 +308,7 @@ impl DeliveryPlanner {
         // Deterministic per-(peer, attempt) jitter ±25% so two
         // phones flushing to each other do not lockstep.
         let jitter = jitter_fraction(peer_id, attempt);
-        #[allow(
+        #[expect(
             clippy::cast_precision_loss,
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss
@@ -328,7 +328,7 @@ impl DeliveryPlanner {
     /// the prior guess is never dressed up as evidence.
     // Casts below are safe: success is clamped to 0..=100 and
     // latency to 0..=1h before conversion.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     #[must_use]
     pub fn explain(
         &self,
@@ -390,7 +390,7 @@ fn jitter_fraction(peer_id: &str, attempt: u32) -> f64 {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    #[allow(clippy::cast_precision_loss)]
+    #[expect(clippy::cast_precision_loss)]
     let fraction = (hash % 10_000) as f64 / 10_000.0;
     fraction
 }

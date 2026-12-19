@@ -581,7 +581,7 @@ pub(crate) const ANNOT_SUBTYPES: &[&str] = &[
     "XFAWidget",
 ];
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines)]
 fn strip_pdf(bytes: &[u8]) -> Result<StripOutcome<'_>, String> {
     if !find_all(bytes, b"/Encrypt").is_empty() {
         return Err("encrypted pdf: metadata cannot be stripped safely".to_string());
@@ -920,7 +920,7 @@ pub(crate) struct ZipEntry {
     pub(crate) dos_date: u16,
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines)]
 pub(crate) fn read_zip(bytes: &[u8]) -> Result<Vec<ZipEntry>, String> {
     let malformed = |what: &str| format!("malformed zip: {what}");
     // End of central directory (last 64 KiB + fixed part).
@@ -1054,7 +1054,7 @@ pub(crate) fn read_zip(bytes: &[u8]) -> Result<Vec<ZipEntry>, String> {
     Ok(entries)
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines)]
 pub(crate) fn write_zip(entries: &[ZipEntry]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut central = Vec::new();
@@ -1327,7 +1327,7 @@ fn strip_zip_document(bytes: &[u8]) -> Option<Result<StripOutcome<'_>, String>> 
     Some(strip_office_zip(bytes))
 }
 
-#[allow(
+#[expect(
     clippy::too_many_lines,
     clippy::case_sensitive_file_extension_comparisons
 )]
@@ -1431,7 +1431,7 @@ fn strip_office_zip(bytes: &[u8]) -> Result<StripOutcome<'_>, String> {
 
 // ---------------------------------------------------------------- OLE
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines)]
 fn strip_ole(bytes: &[u8]) -> Result<StripOutcome<'_>, String> {
     struct DirEntry {
         name: String,

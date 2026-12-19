@@ -44,7 +44,7 @@ use aether_crypto::{
 };
 use rand::{TryRng, rngs::SysRng};
 use uuid::Uuid;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{MessagingError, Result, now_millis};
 
@@ -128,7 +128,7 @@ pub struct GroupSession {
     /// Member peer ids.
     pub members: Vec<String>,
     /// Current shared group key.
-    pub group_key: [u8; 32],
+    pub group_key: Zeroizing<[u8; 32]>,
 }
 
 impl std::fmt::Debug for GroupSession {
@@ -155,9 +155,9 @@ impl GroupSession {
     /// Panics if the OS random source is unavailable.
     #[must_use]
     pub fn new(group_id: Uuid, members: Vec<String>) -> Self {
-        let mut group_key = [0u8; 32];
+        let mut group_key = Zeroizing::new([0u8; 32]);
         SysRng
-            .try_fill_bytes(&mut group_key)
+            .try_fill_bytes(&mut *group_key)
             .expect("OS random source unavailable");
         Self {
             group_id,
@@ -172,9 +172,9 @@ impl GroupSession {
     /// # Panics
     /// Panics if the OS random source is unavailable.
     pub fn rotate_key(&mut self) {
-        let mut key = [0u8; 32];
+        let mut key = Zeroizing::new([0u8; 32]);
         SysRng
-            .try_fill_bytes(&mut key)
+            .try_fill_bytes(&mut *key)
             .expect("OS random source unavailable");
         self.group_key.zeroize();
         self.group_key = key;
@@ -313,13 +313,13 @@ impl GroupSession {
         msg: &RatchetMessage,
         ratchet: &mut Ratchet,
         aad: &[u8],
-    ) -> Result<[u8; 32]> {
+    ) -> Result<Zeroizing<[u8; 32]>> {
         let key_bytes =
             zeroize::Zeroizing::new(ratchet.decrypt(msg, aad).map_err(MessagingError::Crypto)?);
-        let key: [u8; 32] = key_bytes.try_into().map_err(|_| {
+        let key: [u8; 32] = (*key_bytes).clone().try_into().map_err(|_| {
             MessagingError::Invalid("distributed group key must be 32 bytes".into())
         })?;
-        Ok(key)
+        Ok(Zeroizing::new(key))
     }
 
     /// Remove a member and rotate the key, so the removed member
@@ -419,7 +419,7 @@ mod tests {
     #[test]
     fn rekey_on_removal_blocks_old_key() {
         let mut group = GroupSession::new(Uuid::now_v7(), vec!["alice".into(), "bob".into()]);
-        let old_key = group.group_key;
+        let old_key = group.group_key.clone();
         let old_epoch = group.epoch;
         let before = group.encrypt_message(b"before removal", b"aad").unwrap();
         group.remove_member("bob");
@@ -444,7 +444,7 @@ mod tests {
     #[test]
     fn add_member_rotates_key() {
         let mut group = GroupSession::new(Uuid::now_v7(), vec!["alice".into()]);
-        let old_key = group.group_key;
+        let old_key = group.group_key.clone();
         group.add_member("carol");
         assert_ne!(group.group_key, old_key);
         assert!(group.members.contains(&"carol".to_string()));

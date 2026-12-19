@@ -182,7 +182,7 @@ pub struct YuvPlane<'a> {
 /// Returns `None` when a dimension is zero, a stride is zero,
 /// or a plane is too short for the pixels it is asked to provide.
 #[must_use]
-#[allow(clippy::many_single_char_names)]
+#[expect(clippy::many_single_char_names)]
 // Single letters are the standard YUV notation (`y`, `u`, `v`
 // planes; `c`, `d`, `e` chroma terms; `r`, `g`, `b` outputs);
 // longer names would make the BT.601 formula harder to read.
@@ -251,7 +251,7 @@ pub fn yuv420_to_rgba(
 /// `MediaCodec` encoder, which takes separate planes), so the two
 /// paths can never drift apart.
 #[must_use]
-#[allow(clippy::many_single_char_names)]
+#[expect(clippy::many_single_char_names)]
 // Single letters are the standard YUV notation (`y`, `u`, `v`
 // planes; `r`, `g`, `b` inputs); longer names would make the
 // BT.601 formula harder to read.
