@@ -56,7 +56,8 @@ class AetherTypeConverters {
         RatchetSessionEntity::class,
         OutboxEntity::class,
         GroupMemberEntity::class,
-        PendingMessageOpEntity::class
+        PendingMessageOpEntity::class,
+        MessageReadEntity::class
     ],
     version = 7,
     exportSchema = true
@@ -73,6 +74,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun outboxDao(): OutboxDao
     abstract fun groupMemberDao(): GroupMemberDao
     abstract fun pendingMessageOpDao(): PendingMessageOpDao
+    abstract fun messageReadDao(): MessageReadDao
 
     companion object {
         @Volatile
@@ -185,6 +187,18 @@ abstract class AppDatabase : RoomDatabase() {
                 db.execSQL("CREATE INDEX IF NOT EXISTS index_pending_message_ops_messageId ON pending_message_ops(messageId)")
                 db.execSQL("CREATE INDEX IF NOT EXISTS index_contact_requests_peerNodeId ON contact_requests(peerNodeId)")
                 db.execSQL("CREATE INDEX IF NOT EXISTS index_outbox_peer_nextRetry ON outbox(peerNodeId, nextRetryAt)")
+                db.execSQL("ALTER TABLE chats ADD COLUMN channelVisibility TEXT NOT NULL DEFAULT 'private'")
+                db.execSQL("ALTER TABLE messages ADD COLUMN deliveredAt INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE messages ADD COLUMN readAt INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE messages ADD COLUMN viewedAt INTEGER NOT NULL DEFAULT 0")
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS message_reads (" +
+                        "messageId TEXT NOT NULL, peerNodeId TEXT NOT NULL, " +
+                        "readAt INTEGER NOT NULL DEFAULT 0, " +
+                        "viewedAt INTEGER NOT NULL DEFAULT 0, " +
+                        "PRIMARY KEY(messageId, peerNodeId))"
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_message_reads_messageId ON message_reads(messageId)")
             }
         }
 

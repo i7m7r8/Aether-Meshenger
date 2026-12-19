@@ -28,6 +28,7 @@ import com.example.data.local.ContactRequestStatus
 import com.example.data.local.GroupMemberEntity
 import com.example.data.local.LocalIdentityEntity
 import com.example.data.local.MessageEntity
+import com.example.data.local.MessageReadEntity
 import com.example.data.local.MessageType
 import com.example.data.local.OutboxEntity
 import com.example.data.local.PeerEntity
@@ -2145,19 +2146,56 @@ class AetherRepository(
         return baseReason
     }
 
+    suspend fun markChatRead(chatId: String) = sendReadReceipts(chatId)
+
+    fun observeMessageReads(chatId: String) =
+        db.messageReadDao().observeForChat(chatId)
+
+    /** Media pic/video/audio viewed/played time receipt. */
+    suspend fun markMediaViewed(message: MessageEntity) {
+        val now = System.currentTimeMillis()
+        db.messageDao().markViewedAt(message.messageId, now)
+        val settings = settingsRepository.settingsFlow.first()
+        if (!settings.shareReadReceipts || message.isFromMe) return
+        val chat = db.chatDao().getChat(message.chatId) ?: return
+        val payload = JSONObject().put("kind", "receipt")
+            .put("messageId", message.messageId).put("status", "VIEWED")
+            .put("viewedAt", now).put("readAt", now)
+        when (chat.type) {
+            ChatType.DIRECT, ChatType.SECRET -> {
+                chat.peerNodeId?.let { db.peerDao().getPeer(it) }
+                    ?.let { sendSecurePayload(it, payload) }
+            }
+            ChatType.GROUP, ChatType.CHANNEL -> fanOutMessageOp(chat, payload)
+            ChatType.VAULT -> Unit
+        }
+    }
+
     private suspend fun sendReadReceipts(chatId: String) {
+        val settings = settingsRepository.settingsFlow.first()
+        // Reciprocity: if we do not share read receipts, we neither
+        // send them nor surface peer read times in the UI.
+        if (!settings.shareReadReceipts) return
         val chat = db.chatDao().getChat(chatId) ?: return
-        val peerNodeId = chat.peerNodeId ?: return
-        if (chat.type != ChatType.DIRECT) return
-        val peer = db.peerDao().getPeer(peerNodeId) ?: return
+        if (chat.type == ChatType.VAULT) return
+        val now = System.currentTimeMillis()
         val unread = db.messageDao().getMessagesForChatOnce(chatId)
-            .filter { !it.isFromMe }
-            .takeLast(20)
+            .filter { !it.isFromMe && it.readAt == 0L }
+            .takeLast(50)
         for (msg in unread) {
-            sendSecurePayload(
-                peer,
-                JSONObject().put("kind", "receipt").put("messageId", msg.messageId).put("status", "READ")
-            )
+            db.messageDao().markReadAt(msg.messageId, now)
+            val payload = JSONObject().put("kind", "receipt")
+                .put("messageId", msg.messageId).put("status", "READ")
+                .put("readAt", now)
+            when (chat.type) {
+                ChatType.DIRECT, ChatType.SECRET -> {
+                    chat.peerNodeId?.let { db.peerDao().getPeer(it) }
+                        ?.let { sendSecurePayload(it, payload) }
+                }
+                ChatType.GROUP, ChatType.CHANNEL ->
+                    fanOutMessageOp(chat, payload)
+                ChatType.VAULT -> Unit
+            }
         }
     }
 
@@ -2864,8 +2902,43 @@ class AetherRepository(
             "receipt" -> {
                 val messageId = payload.optString("messageId")
                 val status = payload.optString("status")
-                if (messageId.isNotBlank() && status in listOf("DELIVERED", "READ")) {
-                    db.messageDao().updateDeliveryStatus(messageId, status)
+                val now = System.currentTimeMillis()
+                if (messageId.isNotBlank() &&
+                    status in listOf("DELIVERED", "READ", "VIEWED")
+                ) {
+                    val deliveredAt = payload.optLong("deliveredAt", now)
+                    val readAt = payload.optLong("readAt", now)
+                    val viewedAt = payload.optLong("viewedAt", now)
+                    when (status) {
+                        "DELIVERED" ->
+                            db.messageDao().markDeliveredAt(messageId, deliveredAt)
+                        "READ" -> {
+                            db.messageDao().markDeliveredAt(messageId, deliveredAt)
+                            db.messageDao().markReadAt(messageId, readAt)
+                        }
+                        "VIEWED" -> {
+                            db.messageDao().markReadAt(messageId, readAt)
+                            db.messageDao().markViewedAt(messageId, viewedAt)
+                        }
+                    }
+                    if (status != "DELIVERED") {
+                        val existing = db.messageReadDao()
+                            .getForMessage(messageId)
+                            .firstOrNull { it.peerNodeId == senderPeer.nodeId }
+                        db.messageReadDao().upsert(
+                            MessageReadEntity(
+                                messageId = messageId,
+                                peerNodeId = senderPeer.nodeId,
+                                readAt = existing?.readAt
+                                    ?.takeIf { it > 0L } ?: readAt,
+                                viewedAt = if (status == "VIEWED") viewedAt
+                                else existing?.viewedAt ?: 0L
+                            )
+                        )
+                    }
+                    if (status != "VIEWED") {
+                        db.messageDao().updateDeliveryStatus(messageId, status)
+                    }
                     if (status == "DELIVERED" || status == "READ") {
                         db.outboxDao().deleteForMessage(messageId)
                     }

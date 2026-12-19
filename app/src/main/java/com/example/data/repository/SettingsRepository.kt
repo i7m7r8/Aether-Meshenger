@@ -48,7 +48,8 @@ data class SecurityAndNetworkSettings(
     val chatWallpaper: String = "none",
     val autoDownloadMedia: Boolean = true,
     val dataUsageTxBytes: Long = 0L,
-    val dataUsageRxBytes: Long = 0L
+    val dataUsageRxBytes: Long = 0L,
+    val shareReadReceipts: Boolean = true
 )
 
 class SettingsRepository(private val context: Context) {
@@ -76,6 +77,7 @@ class SettingsRepository(private val context: Context) {
         val AUTO_DOWNLOAD = booleanPreferencesKey("auto_download_media")
         val DATA_TX = longPreferencesKey("data_usage_tx_bytes")
         val DATA_RX = longPreferencesKey("data_usage_rx_bytes")
+        val READ_RECEIPTS = booleanPreferencesKey("share_read_receipts")
     }
 
     val settingsFlow: Flow<SecurityAndNetworkSettings> = context.dataStore.data
@@ -112,7 +114,8 @@ class SettingsRepository(private val context: Context) {
             chatWallpaper = prefs[Keys.WALLPAPER] ?: "none",
             autoDownloadMedia = prefs[Keys.AUTO_DOWNLOAD] ?: true,
             dataUsageTxBytes = prefs[Keys.DATA_TX] ?: 0L,
-            dataUsageRxBytes = prefs[Keys.DATA_RX] ?: 0L
+            dataUsageRxBytes = prefs[Keys.DATA_RX] ?: 0L,
+            shareReadReceipts = prefs[Keys.READ_RECEIPTS] ?: true
         )
     }
 
@@ -246,6 +249,10 @@ class SettingsRepository(private val context: Context) {
             it[Keys.DATA_TX] = (it[Keys.DATA_TX] ?: 0L) + txBytes.coerceAtLeast(0)
             it[Keys.DATA_RX] = (it[Keys.DATA_RX] ?: 0L) + rxBytes.coerceAtLeast(0)
         }
+    }
+
+    suspend fun setShareReadReceipts(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.READ_RECEIPTS] = enabled }
     }
 
     suspend fun resetDataUsage() {

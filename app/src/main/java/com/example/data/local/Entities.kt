@@ -79,7 +79,9 @@ data class ChatEntity(
     @ColumnInfo(defaultValue = "''") val draft: String = "",
     @ColumnInfo(defaultValue = "0") val mutedUntilMs: Long = 0L,
     @ColumnInfo(defaultValue = "''") val customFolder: String = "",
-    @ColumnInfo(defaultValue = "1") val notificationsEnabled: Boolean = true
+    @ColumnInfo(defaultValue = "1") val notificationsEnabled: Boolean = true,
+    /** private | public (channels) */
+    @ColumnInfo(defaultValue = "'private'") val channelVisibility: String = "private"
 )
 
 enum class MessageType {
@@ -119,7 +121,23 @@ data class MessageEntity(
     @ColumnInfo(defaultValue = "0") val deletedAt: Long = 0L,
     @ColumnInfo(defaultValue = "0") val hiddenForMe: Boolean = false,
     @ColumnInfo(defaultValue = "''") val forwardedFrom: String = "",
-    @ColumnInfo(defaultValue = "0") val scheduledAtMs: Long = 0L
+    @ColumnInfo(defaultValue = "0") val scheduledAtMs: Long = 0L,
+    @ColumnInfo(defaultValue = "0") val deliveredAt: Long = 0L,
+    @ColumnInfo(defaultValue = "0") val readAt: Long = 0L,
+    @ColumnInfo(defaultValue = "0") val viewedAt: Long = 0L
+)
+
+/** Per-peer read/view receipts (group read-by, channel views). */
+@Entity(
+    tableName = "message_reads",
+    primaryKeys = ["messageId", "peerNodeId"],
+    indices = [Index(value = ["messageId"], name = "index_message_reads_messageId")]
+)
+data class MessageReadEntity(
+    val messageId: String,
+    val peerNodeId: String,
+    val readAt: Long = 0L,
+    val viewedAt: Long = 0L
 )
 
 /** Edit/delete op received before its original message (applied on arrival). */

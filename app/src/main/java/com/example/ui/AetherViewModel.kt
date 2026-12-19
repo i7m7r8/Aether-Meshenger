@@ -1181,6 +1181,12 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
     fun setLanDiscovery(enabled: Boolean) =
         launchUi { settingsRepo.setLanDiscoveryEnabled(enabled) }
     fun resetDataUsage() = launchUi { settingsRepo.resetDataUsage() }
+    fun setShareReadReceipts(enabled: Boolean) =
+        launchUi { settingsRepo.setShareReadReceipts(enabled) }
+    fun markChatRead(chatId: String) = launchUi { repo.markChatRead(chatId) }
+    fun markMediaViewed(message: MessageEntity) =
+        launchUi { repo.markMediaViewed(message) }
+    fun observeMessageReads(chatId: String) = repo.observeMessageReads(chatId)
 
     /** Torrent streamer entry point (magnet / infohash). */
     fun playTorrentMagnet(magnetOrHash: String) {
@@ -1264,7 +1270,7 @@ class AetherViewModel(application: Application) : AndroidViewModel(application) 
         }
         val peerNodeId = chat.peerNodeId
         if (peerNodeId.isNullOrBlank() || chat.type != ChatType.DIRECT) {
-            _snackbarEvents.tryEmit("Calls are 1:1 with a direct contact")
+            _snackbarEvents.tryEmit("Group calls: audio-first mesh is limited by peer upload; unlimited group video is not possible without a server/relay")
             return
         }
         val callId = java.util.UUID.randomUUID().toString()

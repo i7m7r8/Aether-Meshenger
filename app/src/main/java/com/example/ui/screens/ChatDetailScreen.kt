@@ -178,8 +178,12 @@ fun ChatDetailScreen(
     onExportChat: () -> Unit = {},
     onLedgerCrossCheck: () -> Unit = {},
     onRetryMedia: (MessageEntity) -> Unit = {},
-    onGroupAdmin: (String, String?) -> Unit = { _, _ -> }
+    onGroupAdmin: (String, String?) -> Unit = { _, _ -> },
+    messageReads: List<com.example.data.local.MessageReadEntity> = emptyList(),
+    shareReadReceipts: Boolean = true,
+    onMediaViewed: (MessageEntity) -> Unit = {}
 ) {
+    var infoTarget by remember { mutableStateOf<MessageEntity?>(null) }
     var showStickerPicker by remember { mutableStateOf(false) }
     var showPollDialog by remember { mutableStateOf(false) }
     var showScheduleMenu by remember { mutableStateOf(false) }
@@ -958,11 +962,21 @@ fun ChatDetailScreen(
                                         msg.attachmentUri?.removePrefix("file://"),
                                     onLongPress = { selectedMessageForActions = msg },
                                     onToggleReaction = { emoji -> onToggleReaction(msg, emoji) },
-                                    onOpenImage = { uri -> previewImageUri = uri },
-                                    onPlayVideo = onPlayVideoInVlc,
+                                    onOpenImage = { uri ->
+                                        onMediaViewed(msg)
+                                        previewImageUri = uri
+                                    },
+                                    onPlayVideo = { path, title ->
+                                        onMediaViewed(msg)
+                                        onPlayVideoInVlc(path, title)
+                                    },
+                                    viewCount = messageReads.count {
+                                        it.messageId == msg.messageId && it.viewedAt > 0L
+                                    },
                                     onVotePoll = { idx -> onVotePoll(msg, idx) },
                                     onRetryMedia = { onRetryMedia(msg) },
                                     onToggleVoicePlay = { path ->
+                                        onMediaViewed(msg)
                                         val cleanPath = path.removePrefix("file://")
                                         val started = voiceRecorder.togglePlayback(cleanPath) {
                                             playingVoicePath = null
@@ -1091,6 +1105,15 @@ fun ChatDetailScreen(
                     ) {
                         Text(stringResource(R.string.msg_delete))
                     }
+                }
+                Button(
+                    onClick = {
+                        infoTarget = targetMsg
+                        selectedMessageForActions = null
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(stringResource(R.string.msg_info))
                 }
                 Button(
                     onClick = {
@@ -1278,6 +1301,29 @@ fun ChatDetailScreen(
                 )
                 if (chat.type == ChatType.CHANNEL) {
                     Text(
+                        stringResource(
+                            if (chat.channelVisibility == "public") {
+                                R.string.channel_public
+                            } else {
+                                R.string.channel_private
+                            }
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = scheme.onSurfaceVariant
+                    )
+                    TextButton(onClick = {
+                        clipboard.setText(
+                            AnnotatedString(
+                                "aethermesh://channel?id=${chat.chatId}" +
+                                    "&title=" + java.net.URLEncoder.encode(
+                                        chat.title, "UTF-8"
+                                    )
+                            )
+                        )
+                    }) {
+                        Text(stringResource(R.string.channel_invite_link))
+                    }
+                    Text(
                         stringResource(R.string.channel_admins_only),
                         style = MaterialTheme.typography.bodySmall,
                         color = scheme.onSurfaceVariant
@@ -1327,6 +1373,59 @@ fun ChatDetailScreen(
             title = { Text(stringResource(R.string.ledger_cross_check)) },
             text = { Text(ledgerWarning) },
             confirmButton = {}
+        )
+    }
+
+    infoTarget?.let { target ->
+        val reads = messageReads.filter { it.messageId == target.messageId }
+        fun fmt(at: Long): String = if (at <= 0L) "—" else
+            java.text.DateFormat.getDateTimeInstance().format(java.util.Date(at))
+        AlertDialog(
+            onDismissRequest = { infoTarget = null },
+            title = { Text(stringResource(R.string.msg_info)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(stringResource(R.string.msg_sent_at) + ": " + fmt(target.timestamp))
+                    if (shareReadReceipts) {
+                        Text(
+                            stringResource(R.string.msg_delivered_at) +
+                                ": " + fmt(target.deliveredAt)
+                        )
+                        Text(
+                            stringResource(R.string.msg_read_at) +
+                                ": " + fmt(target.readAt)
+                        )
+                        Text(
+                            stringResource(R.string.msg_viewed_at) +
+                                ": " + fmt(target.viewedAt)
+                        )
+                        if (reads.isNotEmpty()) {
+                            Text(
+                                stringResource(R.string.msg_read_by),
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            reads.forEach { read ->
+                                Text(
+                                    (peerNames[read.peerNodeId]
+                                        ?: read.peerNodeId.take(12)) +
+                                        " · " + fmt(read.readAt) +
+                                        if (read.viewedAt > 0L) {
+                                            " · " + fmt(read.viewedAt)
+                                        } else {
+                                            ""
+                                        },
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { infoTarget = null }) {
+                    Text(stringResource(R.string.crash_close))
+                }
+            }
         )
     }
 
@@ -1467,6 +1566,7 @@ private fun MessageBubble(
     onToggleReaction: (String) -> Unit,
     onOpenImage: (String) -> Unit,
     onPlayVideo: (String, String) -> Unit,
+    viewCount: Int = 0,
     onVotePoll: (Int) -> Unit = {},
     onRetryMedia: () -> Unit = {},
     onToggleVoicePlay: (String) -> Unit
@@ -1917,6 +2017,14 @@ private fun MessageBubble(
                             contentDescription = stringResource(R.string.common_disappearing_messages),
                             tint = metaColor,
                             modifier = Modifier.size(12.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                    }
+                    if (viewCount > 0) {
+                        Text(
+                            text = stringResource(R.string.msg_views, viewCount),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = metaColor
                         )
                         Spacer(Modifier.width(4.dp))
                     }

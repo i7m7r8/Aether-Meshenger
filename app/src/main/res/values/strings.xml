@@ -379,4 +379,17 @@
     <string name="channel_admins_only">Only admins can post</string>
     <string name="msg_scheduled">Scheduled</string>
     <string name="msg_forwarded_from">Forwarded from %1$s</string>
+    <string name="msg_info">Message info</string>
+    <string name="msg_sent_at">Sent</string>
+    <string name="msg_delivered_at">Delivered</string>
+    <string name="msg_read_at">Read</string>
+    <string name="msg_viewed_at">Viewed/played</string>
+    <string name="msg_read_by">Read by</string>
+    <string name="msg_views">%1$d views</string>
+    <string name="settings_read_receipts">Read receipts</string>
+    <string name="settings_read_receipts_desc">Share seen times; turning off hides peer seen times too</string>
+    <string name="channel_public">Public channel</string>
+    <string name="channel_private">Private channel</string>
+    <string name="channel_invite_link">Invite link</string>
+    <string name="group_call_limit">Group calls are audio-first mesh; unlimited video needs a relay/server</string>
 </resources>

@@ -379,4 +379,17 @@
     <string name="channel_admins_only">শুধু অ্যাডমিনরা পোস্ট করতে পারেন</string>
     <string name="msg_scheduled">শিডিউল করা</string>
     <string name="msg_forwarded_from">%1$s থেকে ফরোয়ার্ড করা</string>
+    <string name="msg_info">বার্তার তথ্য</string>
+    <string name="msg_sent_at">পাঠানো হয়েছে</string>
+    <string name="msg_delivered_at">পৌঁছেছে</string>
+    <string name="msg_read_at">পড়া হয়েছে</string>
+    <string name="msg_viewed_at">দেখা/শোনা হয়েছে</string>
+    <string name="msg_read_by">যারা পড়েছেন</string>
+    <string name="msg_views">%1$d বার দেখা হয়েছে</string>
+    <string name="settings_read_receipts">রিড রিসিপ্ট</string>
+    <string name="settings_read_receipts_desc">দেখার সময় শেয়ার করুন; বন্ধ করলে অন্যের দেখার সময়ও দেখা যাবে না</string>
+    <string name="channel_public">পাবলিক চ্যানেল</string>
+    <string name="channel_private">প্রাইভেট চ্যানেল</string>
+    <string name="channel_invite_link">আমন্ত্রণ লিংক</string>
+    <string name="group_call_limit">গ্রুপ কল অডিও-প্রথম মেশ; সীমাহীন ভিডিওর জন্য রিলে/সার্ভার লাগবে</string>
 </resources>

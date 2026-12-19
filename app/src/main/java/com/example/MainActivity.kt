@@ -217,9 +217,17 @@ private fun AetherMeshRoot(
     val peerSearchResults by vm.peerSearchResults.collectAsStateWithLifecycle()
     val pendingDeepLink by vm.pendingDeepLink.collectAsStateWithLifecycle()
     val ledgerWarning by vm.ledgerWarning.collectAsStateWithLifecycle()
-    val groupMembers by remember(activeChatId) {
+    val groupMembersState = remember(activeChatId) {
         vm.observeGroupMembers(activeChatId ?: "")
     }.collectAsStateWithLifecycle(initialValue = emptyList())
+    val groupMembers = groupMembersState.value
+    val messageReadsState = remember(activeChatId) {
+        vm.observeMessageReads(activeChatId ?: "")
+    }.collectAsStateWithLifecycle(initialValue = emptyList())
+    val messageReads = messageReadsState.value
+    LaunchedEffect(activeChatId, activeMessages.size) {
+        activeChatId?.let { vm.markChatRead(it) }
+    }
 
     var currentTab by rememberSaveable { mutableStateOf(RootTab.CHATS) }
     val snackbarHostState = remember { SnackbarHostState() }
@@ -540,6 +548,9 @@ private fun AetherMeshRoot(
                 wallpaper = settings.chatWallpaper,
                 fontScalePercent = settings.fontScalePercent,
                 ledgerWarning = ledgerWarning,
+                messageReads = messageReads,
+                shareReadReceipts = settings.shareReadReceipts,
+                onMediaViewed = vm::markMediaViewed,
                 groupMembers = groupMembers,
                 peerNames = peers.associate { it.nodeId to it.displayName },
                 onTyping = { typing -> vm.sendTyping(chat.chatId, typing) },
@@ -756,6 +767,9 @@ private fun AetherMeshRoot(
                                                     wallpaper = settings.chatWallpaper,
                                                     fontScalePercent = settings.fontScalePercent,
                                                     ledgerWarning = ledgerWarning,
+                messageReads = messageReads,
+                shareReadReceipts = settings.shareReadReceipts,
+                onMediaViewed = vm::markMediaViewed,
                                                     groupMembers = groupMembers,
                                                     peerNames = peers.associate { it.nodeId to it.displayName },
                                                     onTyping = { typing -> vm.sendTyping(chat.chatId, typing) },
@@ -925,7 +939,8 @@ private fun AetherMeshRoot(
                                     onToggleLanDiscovery = vm::setLanDiscovery,
                                     onClearCache = vm::clearCache,
                                     onStorageStats = vm::storageStats,
-                                    onResetDataUsage = vm::resetDataUsage
+                                    onResetDataUsage = vm::resetDataUsage,
+                                    onToggleReadReceipts = vm::setShareReadReceipts
                                 )
                             }
                         }

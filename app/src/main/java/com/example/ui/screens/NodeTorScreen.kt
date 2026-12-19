@@ -109,7 +109,8 @@ fun NodeTorScreen(
     onToggleLanDiscovery: (Boolean) -> Unit = {},
     onClearCache: () -> Unit = {},
     onStorageStats: ((String) -> Unit) -> Unit = {},
-    onResetDataUsage: () -> Unit = {}
+    onResetDataUsage: () -> Unit = {},
+    onToggleReadReceipts: (Boolean) -> Unit = {}
 ) {
     var storageLine by rememberSaveable { mutableStateOf("") }
     val scheme = MaterialTheme.colorScheme
@@ -677,6 +678,13 @@ fun NodeTorScreen(
 
         item {
             SettingsSection(title = stringResource(R.string.settings_theme)) {
+                ToggleRow(
+                    title = stringResource(R.string.settings_read_receipts),
+                    subtitle = stringResource(R.string.settings_read_receipts_desc),
+                    checked = settings.shareReadReceipts,
+                    onCheckedChange = onToggleReadReceipts
+                )
+                HorizontalDivider(color = scheme.outlineVariant)
                 ToggleRow(
                     title = stringResource(R.string.settings_typing),
                     subtitle = stringResource(R.string.settings_typing_desc),

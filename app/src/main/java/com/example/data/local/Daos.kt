@@ -195,6 +195,24 @@ interface MessageDao {
     suspend fun markScheduledDispatching(
         messageId: String, status: String, timestamp: Long
     ): Int
+
+    @Query(
+        "UPDATE messages SET deliveredAt = CASE WHEN deliveredAt = 0 " +
+            "THEN :at ELSE deliveredAt END WHERE messageId = :messageId"
+    )
+    suspend fun markDeliveredAt(messageId: String, at: Long)
+
+    @Query(
+        "UPDATE messages SET readAt = CASE WHEN readAt = 0 THEN :at " +
+            "ELSE readAt END, deliveryStatus = 'READ' WHERE messageId = :messageId"
+    )
+    suspend fun markReadAt(messageId: String, at: Long)
+
+    @Query(
+        "UPDATE messages SET viewedAt = CASE WHEN viewedAt = 0 THEN :at " +
+            "ELSE viewedAt END WHERE messageId = :messageId"
+    )
+    suspend fun markViewedAt(messageId: String, at: Long)
 }
 
 @Dao
@@ -358,4 +376,20 @@ interface GroupMemberDao {
 
     @Query("DELETE FROM group_members WHERE chatId = :chatId")
     suspend fun deleteForChat(chatId: String)
+}
+
+
+@Dao
+interface MessageReadDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(read: MessageReadEntity)
+
+    @Query("SELECT * FROM message_reads WHERE messageId = :messageId")
+    suspend fun getForMessage(messageId: String): List<MessageReadEntity>
+
+    @Query(
+        "SELECT r.* FROM message_reads r JOIN messages m " +
+            "ON r.messageId = m.messageId WHERE m.chatId = :chatId"
+    )
+    fun observeForChat(chatId: String): Flow<List<MessageReadEntity>>
 }
