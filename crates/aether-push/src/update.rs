@@ -183,9 +183,14 @@ pub struct UpdateManifest {
     pub version_name: String,
     /// Release tag, e.g. `v2.0.0`.
     pub tag: String,
-    /// Release notes, for display.
+    /// Release notes in English, for display.
     #[serde(default)]
     pub changelog: String,
+    /// Release notes in Bengali, for display. Empty in manifests
+    /// published before bilingual notes; the client then falls
+    /// back to `changelog`.
+    #[serde(default)]
+    pub changelog_bn: String,
     /// Per-ABI APK assets.
     pub assets: Vec<UpdateAsset>,
 }
@@ -202,6 +207,20 @@ pub struct UpdateOffer {
     /// True when the asset's delta patches exactly the installed
     /// APK and is smaller than the full download.
     pub use_delta: bool,
+}
+
+impl UpdateManifest {
+    /// Release notes for the UI language: Bengali when `bn` and
+    /// the manifest carries Bengali notes, English otherwise
+    /// (including pre-bilingual manifests).
+    #[must_use]
+    pub fn changelog_for(&self, bn: bool) -> &str {
+        if bn && !self.changelog_bn.trim().is_empty() {
+            &self.changelog_bn
+        } else {
+            &self.changelog
+        }
+    }
 }
 
 impl UpdateOffer {
@@ -1299,6 +1318,35 @@ mod tests {
         (format!("http://{addr}"), hits)
     }
 
+    #[test]
+    fn changelog_for_picks_bengali_with_english_fallback() {
+        let mut manifest: UpdateManifest = serde_json::from_value(serde_json::json!({
+            "applicationId": "com.example.aether",
+            "versionCode": 2,
+            "versionName": "2.0.0",
+            "tag": "v2.0.0",
+            "changelog": "English notes",
+            "changelogBn": "বাংলা নোট",
+            "assets": [],
+        }))
+        .unwrap();
+        assert_eq!(manifest.changelog_for(false), "English notes");
+        assert_eq!(manifest.changelog_for(true), "বাংলা নোট");
+        // Pre-bilingual manifest: no changelogBn field at all.
+        manifest.changelog_bn = String::new();
+        assert_eq!(manifest.changelog_for(true), "English notes");
+        let legacy: UpdateManifest = serde_json::from_value(serde_json::json!({
+            "applicationId": "com.example.aether",
+            "versionCode": 2,
+            "versionName": "2.0.0",
+            "tag": "v2.0.0",
+            "changelog": "English notes",
+            "assets": [],
+        }))
+        .unwrap();
+        assert_eq!(legacy.changelog_for(true), "English notes");
+    }
+
     fn manifest_json(
         base: &str,
         version_code: i64,
@@ -1472,6 +1520,7 @@ mod tests {
                 version_name: "2.0.0".to_string(),
                 tag: "v2.0.0".to_string(),
                 changelog: String::new(),
+                changelog_bn: String::new(),
                 assets: vec![],
             },
             asset: UpdateAsset {

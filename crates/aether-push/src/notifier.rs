@@ -52,6 +52,11 @@ pub enum NotificationKind {
     Sos,
     /// Live-location geofence arrival / departure.
     Geofence,
+    /// Unread-chat reminder timer fired (tap opens the
+    /// chat; never merged into its message notification,
+    /// so the reminder alerts even when the chat's
+    /// message notification is already in the shade).
+    Reminder,
 }
 
 impl NotificationKind {
@@ -63,6 +68,7 @@ impl NotificationKind {
             Self::ContactRequest => 1,
             Self::Sos => 2,
             Self::Geofence => 3,
+            Self::Reminder => 4,
         }
     }
 
@@ -74,6 +80,7 @@ impl NotificationKind {
             Self::ContactRequest => "contact:",
             Self::Sos => "sos:",
             Self::Geofence => "geofence:",
+            Self::Reminder => "reminder:",
         }
     }
 }
