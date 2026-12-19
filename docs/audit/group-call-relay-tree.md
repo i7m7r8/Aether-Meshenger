@@ -66,19 +66,21 @@ audio because full mesh costs every phone n-1 uploads.
 
 ## Honest limits
 
-- The source tag is authenticated only as far as the
-  leg's DTLS-SRTP: a relay neighbour could forge another
-  participant's tag on its own leg. Origin authentication
-  needs the SFrame-style layer below; not claimed here.
+- Source-tag forgery / relay plaintext: closed by the
+  SFrame layer (`docs/audit/sframe-media.md`) once the
+  host secret is armed — payloads are sealed per sender
+  with source/kind/call bound into the AEAD AAD, and
+  armed receivers refuse unsealed payloads. Before the
+  secret arrives (and with pre-SFrame peers) media is
+  tagged-only inside per-leg DTLS-SRTP.
 - Forwarded video does not yet get weak-leg frame shed
   (only local capture fan-out does), and capacities are
   the defaults on every phone (measured-uplink fan-out
   would make neighbour sets disagree without a capacity
   gossip round).
-- Relay nodes see forwarded RTP (DTLS-SRTP per leg, as with
-  any SFU): content is encrypted per hop, not end-to-end
-  across the tree. A future SFrame-style layer would close
-  that; it is not claimed here.
+- Relay nodes copy SFrame ciphertext across the tree
+  (see `docs/audit/sframe-media.md` for the exact
+  guarantees and the member-forgery limit).
 - Depth adds latency per hop; active-speaker tiles should be
   subscribed preferentially (existing video_subscriptions).
 - Multi-phone large-call device proof is owed.

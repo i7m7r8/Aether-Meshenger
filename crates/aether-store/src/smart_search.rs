@@ -35,11 +35,13 @@ use serde::{Deserialize, Serialize};
 use crate::records::MessageRecord;
 use crate::{Result, Store};
 
-/// Filters and limits for a smart search. Defaults: at most
-/// 50 results, no filters.
+/// Filters and limits for a smart search. Defaults: every
+/// matching result (no fixed result cap, Jami-style), no
+/// filters. A caller that pages sets `limit` explicitly.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SmartSearchOptions {
-    /// Maximum results returned. Zero returns none.
+    /// Maximum results returned. Zero returns none;
+    /// `usize::MAX` (the default) returns every match.
     pub limit: usize,
     /// Only this conversation id.
     pub conversation_id: Option<String>,
@@ -56,7 +58,7 @@ pub struct SmartSearchOptions {
 impl Default for SmartSearchOptions {
     fn default() -> Self {
         Self {
-            limit: 50,
+            limit: usize::MAX,
             conversation_id: None,
             sender_id: None,
             kind: None,
@@ -1008,6 +1010,17 @@ mod tests {
             ..SmartSearchOptions::default()
         };
         assert_eq!(rank_messages("report", &messages, &options, NOW).len(), 1);
+    }
+
+    #[test]
+    fn default_options_return_every_match_past_the_old_fifty_cap() {
+        let messages: Vec<MessageRecord> = (0..500)
+            .map(|i| message(&format!("m{i}"), "report body", NOW - i))
+            .collect();
+        assert_eq!(
+            rank_messages("report", &messages, &SmartSearchOptions::default(), NOW).len(),
+            500
+        );
     }
 
     #[test]

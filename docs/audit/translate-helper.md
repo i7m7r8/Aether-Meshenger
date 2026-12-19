@@ -12,10 +12,10 @@ is serverless, so nothing leaves the device.
 - Bundled tables compiled into the app
   (`crates/aether-app/src/translate_app.rs`): 306 curated
   English chat headwords with Bengali meanings (reverse
-  lookup scans the same table), 49 whole-message
-  English<->Bengali phrases, 205 romanised-Bangla
-  ("Banglish") words and 45 Banglish phrases — the way many
-  Bangladeshi users actually type.
+  lookup scans the same table), 200 English<->Bengali
+  phrases, 295 romanised-Bangla ("Banglish") words and 171
+  Banglish phrases — the way many Bangladeshi users
+  actually type.
 - Expanded table (`crates/aether-app/src/translate_dict_bn.rs`,
   generated, do not hand-edit): **2,000 Bengali headwords**
   with short English glosses, plus **493 English headwords**
@@ -24,11 +24,46 @@ is serverless, so nothing leaves the device.
   expanded tables are sorted and binary-searched.
 - Direction is detected from script; Latin text is decided
   by which table (English vs Banglish) matches more words.
+- Phrases match embedded in a message, not only as the
+  whole message: greedy longest-match scan over the token
+  stream ("hi friend, how are you today" glosses the
+  phrase as one row; "thank you very much" beats its
+  "thank you" prefix). Bengali pronoun variants
+  (`তুমি কোথায়/আপনি কোথায়`) are separate candidates;
+  single-token Bengali variants are excluded so a lone
+  `আছেন` never becomes "how are you". Phrase-covered
+  words count toward coverage; the summary says "phrase
+  matched", not "whole phrase".
+- Token trimming keeps the whole Bengali block: combining
+  marks (া ি য় ং) are not `is_alphabetic`, and trimming
+  on that alone mutilated কোথায় to কোথায (found by the
+  expansion harness, fixed).
 - Stem-lite retries: English `-ing`/`-ed`/`-s`/`'s`,
   Bengali suffixes (`গুলোকে`, `টা`, `কে`, `তে`, `এর`, ...),
   longest first. Stemmed matches are marked `~` approximate.
 - Copy-gloss button puts the gloss on the clipboard
   (sensitive-marked on Android via the existing path).
+- Compose suggestion chips (2026-12-19): while typing in
+  the chat composer, a horizontally scrolling chip row
+  above the composer offers, from the same on-device
+  tables, phrase completions (`tha` -> `thank you`,
+  `kemon ac` -> `kemon acho`, `how are ` -> `how are
+  you`), exact-word translation (`thanks` -> `ধন্যবাদ`;
+  variants such as `you` -> `তুমি` / `আপনি` are separate
+  chips, never slash text inserted), whole-phrase
+  translation, and dictionary prefix completions in
+  English, Bengali and Banglish, each chip glossed.
+  Latin ranking follows the draft's own English-vs-
+  Banglish table hits. Tapping a chip replaces only the
+  matched draft suffix and adds a space; a stale chip
+  (draft changed since render) refuses to overwrite
+  newer typing. Unknown text and finished sentences
+  (trailing punctuation) show no chips — nothing is
+  guessed. Chips clear on send; the row is 44px targets
+  with EN/BN accessible labels. Display shows the
+  best-ranked 18 matches per keystroke (rendering bound,
+  not a dictionary cap: all tables are searched and one
+  more letter re-ranks the full set).
 
 ## Expanded dictionary source (FOSS, honest)
 
@@ -79,7 +114,7 @@ is serverless, so nothing leaves the device.
   gloss keeps the original word order.
 - Unknown words are shown as "not in dictionary", never
   guessed. The summary reports real coverage
-  (`known/total` words) and whether a whole phrase matched.
+  (`known/total` words) and whether a phrase matched.
 - Banglish spelling varies; unlisted variants stay unknown.
 - Numbers, emoji and links are skipped, so coverage is
   about words only.
@@ -99,11 +134,29 @@ is serverless, so nothing leaves the device.
   with no duplicate headwords (asserted in unit tests),
   spot-checked glosses (কি = what, বড় = big,
   সমালোচনা = review/criticism, হাতিয়ার = weapon,
-  key = চাবি, star = তারকা).
+  key = চাবি, star = তারকা). Re-running the generator is
+  byte-identical (idempotent), and a standalone rustc
+  harness including the generated table passes count,
+  sortedness and binary-search probe assertions. That
+  harness also caught that the generated header must use
+  plain `//` comments, not `//!`, because the file is
+  `include!`d mid-module.
 - Pure gloss logic: standalone rustc harness, all assertions
   pass (phrase match, Bengali suffix stemming, Banglish
   detection, English stemming, unknown/wordless honesty,
   no duplicate headwords in either table).
+- Phrase expansion (2026-12-19, same day): 49 -> 200
+  EN<->BN phrases, 45 -> 171 Banglish phrases, 205 -> 295
+  Banglish words (chat logistics, time/plans, travel,
+  food/health/feelings, money/work/study, family, weather,
+  emergency; polite আপনি variants added to older
+  তুমি-only entries). Standalone rustc harness over the
+  real tables passes: embedded EN/BN/Banglish phrase rows,
+  longest-match, lone-আছেন honesty, new-phrase round-trip
+  both directions, plus every earlier assertion. Unit
+  tests added for embedded matching and phrase-table
+  duplicate keys; integrated cargo test still owed to the
+  coordinator (parallel build locks).
 - `rustfmt --edition 2024` clean; Slint brace balance 0 in
   `app.slint`/`strings.slint`; no missing `S.*` keys.
 - Integrated compile/test NOT locally proven:
@@ -115,6 +168,25 @@ is serverless, so nothing leaves the device.
   `on_copy_translation`, `set_translate_rows/original/
   summary/for/visible`, `TranslateRowItem` fields, new
   `translate` icon) before push.
+- Compose chips: standalone rustc harness over the real
+  tables passes (EN partial/phrase, exact translation,
+  variant chips, Banglish partial-tail phrase, after-
+  space continuation, Bengali prefix, unknown/finished
+  honesty, suffix-only apply, stale-chip refusal). The
+  harness caught a real bug: a partial tail covering
+  every phrase token (`kemon ac`) produced no phrase
+  chip; fixed and re-verified. Unit tests added
+  (`compose_chips_complete_translate_and_phrase`,
+  `compose_chip_apply_replaces_only_the_matched_suffix`).
+  Integrator: Slint generation (`TranslateChipItem`,
+  `set_translate_chips`, `on_compose_draft_changed`,
+  `on_apply_translate_chip`, `get/set_message_input`)
+  in integrated fmt/clippy/test. Honest limit: chips
+  key off the draft end, so mid-text cursor edits do
+  not get suggestions; programmatic draft loads (edit
+  message, scheduled edit) refresh on the next keystroke.
 - Device proof owed: long-press an English, a Bengali and
   a Banglish message; check gloss rows, coverage line,
-  copy, and the sheet at 360px in EN and BN.
+  copy, and the sheet at 360px in EN and BN. Type `tha`,
+  `kemon ac`, `আমি ভাল` in the composer; check chip row,
+  tap-to-replace, send clears chips, 360px EN/BN.

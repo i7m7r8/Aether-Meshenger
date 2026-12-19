@@ -55,14 +55,12 @@ Generated kinds (voice/video notes, stickers) skip stripping.
 
 ## Honest limits
 
-- HEIC/AVIF: EXIF lives inside the `meta` box that also
-  describes the image; not stripped yet (Settings note says
-  so). Document files (PDF/Office/ZIP) likewise.
-- Forwarding a *received* photo reuses its media record; if
-  the sender didn't strip, forwarding can carry their
-  metadata onward (chunk resend reads the stored file).
-  Stripping at forward time needs a new media record/hash —
-  follow-up slice.
+- Documents (PDF, OOXML/ODF, legacy OLE Office) strip too —
+  see `document-metadata-strip.md`. HEIC/AVIF EXIF/XMP items
+  are zeroed in place through `iinf`/`iloc` (the `meta` box
+  itself is kept, it describes the image).
+- Forwarding a *received* file strips at forward time into a
+  new media record; the original message/file is untouched.
 - File name itself can leak (e.g. `IMG_20261219_…jpg` keeps
   its timestamp name); renaming on send is a separate option.
 - Backup export includes stored media as-is — which is the
@@ -76,3 +74,30 @@ fmt/clippy/workspace test + Slint generation
 (`on_strip_media_metadata_changed` /
 `set_strip_media_metadata`) and a two-phone GPS-photo test
 are the integrator/device proof still owed.
+
+## Streaming stripper (no whole buffer)
+
+`aether-media::metadata_strip_stream::strip_media_metadata_streaming`
+strips every media container above (JPEG/PNG/WebP/GIF/MP4-MOV/
+HEIC-AVIF/MP3/FLAC) from a `Read + Seek` source to a
+`Write + Seek` sink through one fixed 64 KiB buffer
+(`STREAM_STRIP_BUFFER_BYTES`): metadata blocks are seeked
+over or zeroed while copying, payloads stream past, EXIF
+orientation is read entry-by-entry from the TIFF block, and
+the WebP RIFF size is patched by seeking back. Peak memory
+is independent of file size, so unlimited-size media strips
+without ever being read whole. Output must match the
+whole-buffer stripper byte for byte (equivalence tests with
+payloads several times the buffer); malformed containers
+fail closed and the partial copy is deleted by the caller.
+
+Wired paths: picked-file chat send, forward of a received
+file, and share/export all stream-strip media containers
+copy-to-copy (`strip_media_file_streaming` in the app);
+unknown files share/send without being read at all. Only
+documents (PDF/OOXML/OLE) still take the whole-buffer
+document path — their rewrites (ZIP rebuild, in-place PDF
+blanking, OLE sector chains) are not streamable the same
+way — and bytes already in RAM (story/camera capture) keep
+the in-memory stripper. The streaming entry point itself
+errors on document magic rather than copying it unstripped.

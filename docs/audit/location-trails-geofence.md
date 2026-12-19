@@ -114,3 +114,126 @@ Follow-up slice, 2026-12-19. No solo push.
   `LiveLocationItem` fields. Two-phone proof owed: trail
   map grows with updates, fence circle + scale bar match
   the ground, dark theme legible.
+
+## Geofence editor (radius / label / trigger)
+
+Follow-up slice, 2026-12-19. No solo push.
+
+- The panel previously armed a fixed fence: label
+  "here"/"এখানে", 250 m, trigger Both. The core already
+  supported any label, any radius >= 25 m (no upper cap),
+  and Arrive/Leave/Both — only the editor was missing.
+- Panel editor (`app.slint` + `strings.slint`, EN+BN):
+  place-label field ("this device only"), radius chips
+  50 m / 100 m / 250 m / 500 m / 1 km / 5 km plus a custom
+  metres field that overrides the chip when non-empty,
+  and Arrive / Leave / Both trigger chips. All 44 px,
+  accessible button role + checked state + labels.
+  Editor values live in panel properties, so reopening the
+  panel shows the last fence and re-arming edits it
+  (one fence per share, replaced not stacked).
+- App (`location_trail_app.rs`): pure
+  `parse_geofence_editor` — empty label falls back to
+  "here", custom radius must parse and meet the 25 m GPS
+  minimum, unknown trigger code refused; errors are
+  EN/BN status text and arm nothing. The fence is
+  validated before any share is touched, so a bad edit
+  never clears a working alert. Success status and the
+  row's fence line now state label · radius · trigger.
+- Privacy unchanged: label/radius/trigger exist only in
+  the receiver's in-memory tracker, never serialised or
+  sent; the sharer still learns nothing.
+- Verification: editor logic passes a standalone rustc
+  harness (defaults preserve old behaviour, custom
+  override, 50 km radius admitted — no upper cap,
+  unparseable/sub-minimum/unknown-trigger refused);
+  unit test `geofence_editor_parses_label_radius_trigger`
+  written; rustfmt edition-2024 clean; Slint brace
+  balance 0, missing `S.*` keys 0. Integrated
+  compile/test not locally proven (240 s build-directory
+  lock, parallel contention) — manual CI is the verdict,
+  especially Slint generation for `geofence-label` /
+  `geofence-radius-m` / `geofence-radius-custom` /
+  `geofence-trigger`. Two-phone proof owed: custom
+  label/radius/leave-only fence fires only on leaving,
+  row shows the edited values, BN rendering at 360 px.
+
+## Multiple geofences per share
+
+Follow-up slice, 2026-12-19. No solo push.
+
+- Gap: core already held `Vec<GeofenceWatch>` per share and
+  the map/row already rendered every fence, but the panel
+  cleared before adding — one fence per share in practice.
+- Core (`location.rs`): `add_geofence` appends with no cap
+  and returns `false` for an exact duplicate (same label,
+  centre, radius, trigger) instead of stacking a double
+  alert; new `remove_geofence(share, fence_id)` removes one
+  fence leaving the others watching. Clear-all unchanged.
+- App (`location_trail_app.rs`): Add arms the fence on every
+  incoming share without touching existing fences; status
+  reports the total watching (or that the exact alert is
+  already on). New `refresh_geofence_items` feeds the panel
+  list (label, peer, side, radius, trigger) on the same
+  cadence as live locations; `on_remove_arrival_alert`
+  removes one fence by local id.
+- UI (`app.slint`/`strings.slint`, EN+BN): "Add alert for
+  this place", armed-alert list with per-fence 44 px Remove,
+  "Clear all", note states adding never removes others.
+  Privacy unchanged: fences exist only in the receiver's
+  in-memory tracker, never serialised or sent.
+- Tests written: core
+  `multiple_geofences_per_share_alert_and_remove_independently`
+  (Home arrive + Office leave fire from the same points,
+  third fence coexists, duplicate refused, single remove,
+  clear-all) and app `fence_text` multi-fence EN/BN.
+- Verification: rustfmt edition-2024 clean on touched Rust
+  files; Slint brace/paren balance 0, missing `S.*` keys 0.
+  Integrated compile/test not locally proven — cargo test
+  blocked 200 s on package-cache/build-directory lock
+  (parallel contention), no compiler output; manual CI is
+  the verdict, especially Slint generation for
+  `GeofenceItem`/`geofence-items`/`remove-arrival-alert`.
+  Two-phone proof owed: Home + Office on one share both
+  alert, removing one leaves the other, BN list at 360 px.
+
+## Encrypted receiver-only persistence
+
+Follow-up slice, 2026-12-19. No solo push.
+
+- Gap: fences lived only in the in-memory tracker, so an app
+  restart or a new share silently dropped every arrival
+  alert the user had set.
+- App (`location_trail_app.rs`): `GeofenceBook` of
+  `SavedGeofence` DTOs in the encrypted store (`app_state`
+  key `geofence_book`, AEAD at rest — never a plaintext side
+  file), keyed conversation+peer with a stable fence id.
+  Core `Geofence` still has no `Serialize` impl, so a fence
+  cannot ride a frame by accident; only this module writes
+  the DTO, only to the encrypted store, never on the wire.
+- Add saves for live incoming peers, or for every other chat
+  member when no share is live yet (the fence waits);
+  exact duplicates are not stacked; unlimited count.
+  Remove deletes the saved entry first (so it cannot
+  reattach) then the live watch; Clear-all clears the
+  conversation's saved fences too. Panel lists saved fences
+  with no live share as "saved — waiting for their next
+  share" EN/BN, still removable.
+- Reattach: incoming-share handler (`lib.rs`) calls
+  `attach_saved_geofences` on a share's first point, before
+  `observe`, so the first proven side still never alerts.
+  Entries re-validate on load (centre/radius/trigger);
+  corrupted or duplicate entries are dropped, never armed.
+  Fence contents are never logged.
+- Privacy unchanged where it matters: the sharer is still
+  not told a fence exists, where it is, or that it fired;
+  the trail remains in-memory only and dies with the share.
+  Honest change: the fence itself now persists on the
+  receiver's device (encrypted) until the user removes it.
+- Tests written: book add/dedupe/remove/clear/per-peer
+  lookup, invalid-entry sanitising, DTO round-trip keeping
+  the stable id. Integrated compile/test verdict is the
+  integrator's fmt/clippy/test + manual CI (parallel build
+  contention). Two-phone proof owed: set alert, restart app,
+  peer shares again, arrival fires; remove saved alert,
+  next share does not alert.

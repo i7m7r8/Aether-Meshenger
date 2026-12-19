@@ -6,14 +6,31 @@ Date: 2026-12-19. Owner directive: "offline ফিচার বাদ দাও�
 Removed/disabled:
 - Store-and-forward custody deposit/carrier receipt
   (`store_forward.rs`, `mesh_sync.rs` tombstoned, out of build).
-- DHT offline mailbox + storage keeper (`dht_mailbox.rs`,
-  `dht_storage_check.rs` tombstoned, out of build) — no
-  publish-now/fetch-when-online.
+- DHT offline mailbox + storage keeper/health
+  (`dht_mailbox.rs`, `dht_storage_check.rs`,
+  `dht_seed_keeper.rs`, app `dht_mailbox_app.rs`,
+  `dht_storage_health_app.rs` tombstoned, out of build) — no
+  publish-now/fetch-when-online, no re-seeding records for
+  later fetch, no storage-health surface.
+- SOS DHT mailbox (`sos_mailbox.rs` tombstoned, out of
+  build; deposit/poll unwired from `sos_app`, `sos_mailbox`
+  capability removed): SOS alert/cancel/ack travel the live
+  mesh only, like everything else. No SOS exception.
+- Prekey offline paths: BEP 44 signed-prekey advertisement
+  publish/lookup removed (`prekey_dht` is rendezvous
+  announce/lookup for online peers only), `RendezvousPurpose::
+  Mailbox` removed, bundle commitment + signed-only public
+  posting removed. Bundles move only over the live direct
+  connection; DHT rendezvous for online peers stays.
 - Legacy `aether-store-forward-v1` frames are not parsed;
   legacy app-state custody keys are purged on load;
-  `custody_carry` is forced false, toggle row removed.
+  `custody_carry` setting field + toggle row removed
+  (old settings JSON keys are ignored on load).
 - Delivery planner routes: LAN / direct / live relay only;
-  persisted custody health is priced out and never planned.
+  legacy custody rows in persisted planner/hop books parse
+  as `Unknown`, are priced out, and are never planned or
+  recorded again. The relay map is `relay_map_app`
+  (renamed from `mailbox_map_app`).
 - `OfflineQueue` -> `OnlineRetryQueue`: in-memory, 120 s
   expiry; queued records older than the window are marked
   failed on flush (including leftovers from a previous run).
@@ -24,7 +41,12 @@ Removed/disabled:
   peer-help note, schedule note, retry chip, message journey.
 
 Kept: presence, direct/LAN delivery, consenting live peer
-relay while both peers are online, receipts/typing/seen.
+relay while both peers are online, receipts/typing/seen,
+DHT rendezvous announce/lookup for online peers, direct
+prekey-bundle fetch + encapsulation at handshake, contact
+flow, calls. Push wake pings remain only as a live-fetch
+nudge inside the online window (no mail is stored for a
+peer who returns later).
 
 Superseded historical audit docs (custody/mailbox designs)
 remain as history only; this file is the current truth.

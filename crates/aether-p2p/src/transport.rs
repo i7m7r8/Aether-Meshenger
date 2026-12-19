@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use iroh::endpoint::{AckFrequencyConfig, QuicTransportConfig, VarInt};
 
+#[cfg(test)]
 use crate::protocol::MAX_STREAMS_PER_CONNECTION;
 
 /// Incoming bidirectional streams per connection. Matches
@@ -143,6 +144,76 @@ pub fn aether_transport_config() -> QuicTransportConfig {
         .build()
 }
 
+/// Live QUIC/BBR3 diagnostics snapshot for the UI.
+///
+/// Every number is read from real connection state (iroh
+/// `Connection::stats`, selected-path `PathStats`, and the
+/// BBR3 controller's own `metrics()`); nothing is estimated
+/// by the app layer. Scope is honest: per-path figures cover
+/// the warm pooled outbound connections this node holds —
+/// inbound connections are counted (`inbound_connections`)
+/// but their paths are not retained by the protocol handler,
+/// so no RTT/window is invented for them. `None` fields mean
+/// "no selected path has reported this yet", never zero.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QuicDiagnostics {
+    /// Warm pooled outbound connections currently held.
+    pub pooled_connections: usize,
+    /// Inbound connections currently admitted.
+    pub inbound_connections: usize,
+    /// Outbound dials in flight right now.
+    pub dials_in_flight: usize,
+    /// Selected paths across pooled connections.
+    pub selected_paths: usize,
+    /// Selected paths that are direct IP paths.
+    pub direct_paths: usize,
+    /// Selected paths that go through a relay.
+    pub relay_paths: usize,
+    /// Lowest RTT among selected paths, milliseconds.
+    pub best_rtt_ms: Option<u64>,
+    /// Highest RTT among selected paths, milliseconds.
+    pub worst_rtt_ms: Option<u64>,
+    /// Sum of BBR3 congestion windows over selected paths.
+    pub total_cwnd_bytes: u64,
+    /// Best (highest) BBR3 bottleneck-bandwidth estimate
+    /// among selected paths, bits per second.
+    pub max_bandwidth_bps: Option<u64>,
+    /// Sum of BBR3 pacing rates over selected paths,
+    /// bits per second.
+    pub total_pacing_bps: Option<u64>,
+    /// Smallest current path MTU among selected paths.
+    pub min_mtu: Option<u16>,
+    /// QUIC packets sent on pooled connections (all paths).
+    pub sent_packets: u64,
+    /// QUIC packets declared lost on pooled connections.
+    pub lost_packets: u64,
+    /// QUIC bytes sent on pooled connections (all paths).
+    pub sent_bytes: u64,
+    /// QUIC bytes declared lost on pooled connections.
+    pub lost_bytes: u64,
+    /// Congestion events on selected paths.
+    pub congestion_events: u64,
+}
+
+impl QuicDiagnostics {
+    /// Packet loss in permille (parts per thousand) over
+    /// pooled connections, or `None` before anything was
+    /// sent — a fresh node has no loss rate, not 0%.
+    #[must_use]
+    pub fn loss_permille(&self) -> Option<u64> {
+        if self.sent_packets == 0 {
+            return None;
+        }
+        Some(self.lost_packets.saturating_mul(1000) / self.sent_packets)
+    }
+
+    /// Whether any selected path has reported live figures.
+    #[must_use]
+    pub fn has_live_path(&self) -> bool {
+        self.selected_paths > 0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,6 +235,21 @@ mod tests {
         // Connection window holds several full streams.
         assert!(RECEIVE_WINDOW >= 4 * STREAM_RECEIVE_WINDOW);
         assert_eq!(SEND_WINDOW, u64::from(RECEIVE_WINDOW));
+    }
+
+    #[test]
+    fn diagnostics_loss_is_honest_before_any_send() {
+        let fresh = QuicDiagnostics::default();
+        assert_eq!(fresh.loss_permille(), None);
+        assert!(!fresh.has_live_path());
+        let busy = QuicDiagnostics {
+            selected_paths: 2,
+            sent_packets: 2000,
+            lost_packets: 10,
+            ..QuicDiagnostics::default()
+        };
+        assert_eq!(busy.loss_permille(), Some(5));
+        assert!(busy.has_live_path());
     }
 
     #[test]

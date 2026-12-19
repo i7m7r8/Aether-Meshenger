@@ -64,3 +64,39 @@ Aether now does, serverless:
 - Two/three-phone device proof owed: circle send, relay
   hop to a non-circle phone, ack count, cancel clearing a
   relayed banner, GPS attach, BN labels.
+
+## Ack return route + DHT mailbox (2026-12-19, later slice)
+
+- **Ack mesh return route**: `SosAck` now names its target
+  origin (signed) and carries an unsigned hop budget
+  (default 16). Each book record remembers the peer the
+  alert first arrived from (`received_from`); relays forward
+  a new ack back along that parent link (`SosBook::ack_route`),
+  dedupe by acknowledger stops loops, and the acknowledger
+  tries direct → parent link → mailbox. Retargeting an ack
+  breaks its hybrid signature.
+- **DHT mailbox SOS** (`aether_messaging::sos_mailbox`):
+  alert/cancel copies for circle members not reached live,
+  and acks with no live route, are sealed (X25519 static DH
+  + ChaCha20-Poly1305 — hybrid KEM ciphertext does not fit a
+  1000-byte BEP 44 record; not PQ, no forward secrecy,
+  stated in code/UI status), chunked into BEP 44 records
+  under publisher-endpoint-key slots salted by
+  publisher+recipient, manifest last as commit point.
+  Cancel overwrites the alert slot. Recipients poll circle
+  slots every 60 s while online (DHT discovery on), so an
+  SOS surfaces when the recipient comes online even if the
+  sender is offline by then. SOS-only exception to the
+  online-only rule per owner directive 2026-12-19 (instant
+  send, receiver sees it on coming online, sender may be
+  offline; public DHT/FOSS BitTorrent nodes are the store).
+  Capability id `sos_mailbox`.
+- Honest limits: BEP 44 deposits live on volunteer nodes
+  and expire with churn (hours); stored counts are logged,
+  never "delivered". Poll only covers trusted-circle
+  publishers whose identity is known (seal needs their KEM
+  public key). Compile/test not locally proven (parallel
+  build-lock contention); manual CI is the verdict.
+  Two-phone proof owed: offline recipient + sender goes
+  offline → recipient online sees SOS; ack via relay parent
+  link; ack via mailbox.

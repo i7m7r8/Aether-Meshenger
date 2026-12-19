@@ -64,8 +64,9 @@ integrated fmt/clippy/test + manual CI verdict.
   retain the text; the UI note says to clear the clipboard.
 - The handoff sheet is informed consent, not protection: once
   the user continues, the receiving app/storage has plaintext
-  forever. Metadata is not stripped (stripping would need a
-  re-encode path per format; not claimed).
+  forever. Open/share/export now apply the metadata-strip +
+  rename settings first (see `system-viewer-privacy.md`), but
+  the content itself is never protected once handed out.
 - Compile/test not locally proven (parallel-agent build-lock
   contention; manual CI is the verdict per owner rule).
   Integrator: integrated fmt/clippy `-D warnings`/workspace
