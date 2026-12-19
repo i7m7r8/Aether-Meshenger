@@ -382,8 +382,17 @@ impl GroupCallManager {
         invite: SignedGroupInvite,
         host_public: &aether_crypto::sig::HybridVerifyingKey,
         now_millis: u64,
+        local_peer_id: &str,
     ) -> GossipVerdict {
-        let verdict = self.roster_gossip.observe(invite, host_public, now_millis);
+        // Local id decides the admission tier: our own
+        // invite is pinned in the gossip book, foreign
+        // gossip floods can never evict it.
+        let verdict = self.roster_gossip.observe_for_local(
+            invite,
+            host_public,
+            now_millis,
+            Some(local_peer_id),
+        );
         if let GossipVerdict::Equivocation(proof) = &verdict {
             let (only_first, only_second) = proof.differing_members();
             self.equivocation_warning = Some(EquivocationWarning {
@@ -589,6 +598,7 @@ impl GroupCallManager {
                 return Err("another group invite already ringing".to_string());
             }
         }
+        self.roster_gossip.pin_call(invite.call_id, &invite.host_id);
         self.pending_invite = Some(invite);
         Ok(())
     }
@@ -610,6 +620,7 @@ impl GroupCallManager {
                 return Err("another group invite already waiting".to_string());
             }
         }
+        self.roster_gossip.pin_call(invite.call_id, &invite.host_id);
         self.waiting_invite = Some(invite);
         Ok(())
     }
@@ -2411,12 +2422,20 @@ pub async fn handle_group_call_frame(
                     .group_call
                     .lock()
                     .map_or(GossipVerdict::Consistent, |mut m| {
-                        m.observe_roster(invite.clone(), &public, now_millis())
+                        m.observe_roster(
+                            invite.clone(),
+                            &public,
+                            now_millis(),
+                            &state.local_peer_id,
+                        )
                     });
-                if let GossipVerdict::Equivocation(proof) = verdict {
+                if matches!(
+                    verdict,
+                    GossipVerdict::Equivocation(_) | GossipVerdict::AlreadyEquivocated
+                ) {
                     warn!(
                         "group invite from {peer_id} dropped: host equivocated on roster {}",
-                        proof.call_id
+                        invite.call_id
                     );
                     let decline = GroupCallFrame::signal(invite.call_id, GroupCallSignal::Decline);
                     send_frame(state, peer_id, &decline).await;
@@ -2791,14 +2810,11 @@ pub async fn handle_group_call_frame(
                 .group_call
                 .lock()
                 .map_or(GossipVerdict::Consistent, |mut m| {
-                    m.observe_roster(invite, &public, now_millis())
+                    m.observe_roster(invite, &public, now_millis(), &state.local_peer_id)
                 });
             match verdict {
-                GossipVerdict::Equivocation(proof) => {
-                    warn!(
-                        "roster equivocation by {host_id} on call {call_id}: {}",
-                        proof.warning_text()
-                    );
+                GossipVerdict::Equivocation(_) | GossipVerdict::AlreadyEquivocated => {
+                    warn!("roster equivocation by {host_id} on call {call_id}");
                     // Never mesh into a split roster: drop a
                     // ringing/waiting invite for this call, or
                     // leave the live call if we already joined.

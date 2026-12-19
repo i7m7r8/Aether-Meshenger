@@ -5,9 +5,9 @@
 //! round live in `crate::dht_mailbox_app`.
 //!
 //! Owner directive (2026-12-19, latest): the DHT mailbox +
-//! expiry auto-seed helper are preserved — this surface is
-//! restored over the earlier online-only tombstone. Only
-//! peer-custody offline delivery stays removed.
+//! expiry auto-seed helper are preserved — restored over
+//! the earlier online-only tombstone. Only peer-custody
+//! offline delivery stays removed.
 
 use aether_messaging::dht_storage_check::{
     SeedEntry, StorageAction, StorageCheckEnv, StorageHealth, StorageHealthBook,
@@ -17,8 +17,7 @@ use slint::SharedString;
 
 use crate::AppWindow;
 
-/// Paint the health line from live seed entries + the
-/// persisted health book.
+/// Paint the health line from live seed entries + health.
 pub(crate) fn refresh(app: &AppWindow, bn: bool, entries: &[SeedEntry], book: &StorageHealthBook) {
     app.set_dht_storage_health(SharedString::from(health_summary(
         &summarise(entries, book),
@@ -26,15 +25,14 @@ pub(crate) fn refresh(app: &AppWindow, bn: bool, entries: &[SeedEntry], book: &S
     )));
 }
 
-/// Paint from a precomputed summary (the node pill reads
-/// the encrypted seed/health books once per repaint).
+/// Paint from a precomputed summary (node pill path).
 pub(crate) fn refresh_summary(app: &AppWindow, bn: bool, summary: &StorageHealthSummary) {
     app.set_dht_storage_health(SharedString::from(health_summary(summary, bn)));
 }
 
-/// Entries due a keeper round now, instant re-seeds first,
-/// then urgent checks, routine checks, and expiry retire
-/// last. `Wait` entries are not due. The node loop
+/// Entries due a keeper round now: instant re-seeds first,
+/// then urgent checks, routine checks, expiry retire last.
+/// `Wait` entries are not due. The node loop
 /// (`dht_mailbox_app::keeper_tick`) runs `ensure_seeded`
 /// per due entry, persists outbox + seed + health
 /// encrypted, and drops acked/expired deposits.
@@ -98,19 +96,19 @@ mod tests {
     #[test]
     fn offline_env_makes_nothing_due_except_expiry() {
         let now = 1_700_000_000_000;
-        let mut expired = SeedEntry {
+        let live = SeedEntry {
             message_id: uuid::Uuid::from_u128(3),
             to_peer: "bob".into(),
             last_seq: 1,
             last_published_millis: now - 86_400_000,
-            expires_millis: now - 1,
+            expires_millis: now + 86_400_000,
             records: Vec::new(),
         };
-        let live = SeedEntry {
-            expires_millis: now + 86_400_000,
-            ..expired.clone()
+        let expired = SeedEntry {
+            message_id: uuid::Uuid::from_u128(4),
+            expires_millis: now - 1,
+            ..live.clone()
         };
-        expired.message_id = uuid::Uuid::from_u128(4);
         let offline = StorageCheckEnv {
             online: false,
             dht_enabled: true,

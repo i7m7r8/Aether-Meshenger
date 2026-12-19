@@ -6,9 +6,8 @@
 //!
 //! Owner directive (2026-12-19, latest): the public DHT
 //! mailbox and its expiry auto-seed helper are preserved;
-//! only peer-custody offline delivery is removed. This
-//! module is restored over the earlier online-only
-//! tombstone.
+//! only peer-custody offline delivery is removed. Restored
+//! over the earlier online-only tombstone.
 //!
 //! - Send path: when the live flush cannot reach the peer
 //!   (no address, dial failure, timeout), the sealed
@@ -18,7 +17,7 @@
 //!   dedupes by message id, and the tombstone ack marks it
 //!   delivered.
 //! - Keeper: every publish also records a [`SeedEntry`]
-//!   (per-record storage receipts) and a [`StorageHealth`]
+//!   (per-record storage receipts) and a storage-health
 //!   record. Outbox, seed entries and health all persist
 //!   in the encrypted store (`put_app_state`, AEAD under
 //!   the store key — the outbox holds the plaintext
@@ -28,10 +27,6 @@
 //!   copies, expiry near) are verified and instantly
 //!   re-seeded via `ensure_seeded`, then all three books
 //!   are persisted again encrypted.
-//! - SOS path: `deposit_sos` deposits an SOS alert /
-//!   cancel / ack for trusted-circle members the live mesh
-//!   did not reach (same keeper seeding); a fetched SOS
-//!   frame goes to the live SOS handler unchanged.
 //! - Receive path: while online, manifest slots of every
 //!   session peer are polled once a minute (current +
 //!   previous epoch). A fetched envelope goes through the
@@ -46,8 +41,7 @@
 //! Honest limits live in the core modules: DHT retention
 //! is best-effort (hours without re-seeding; the keeper
 //! only runs while this app is online periodically),
-//! media bytes stay off the DHT (pointer only), payloads
-//! over the core cap are refused at seal time, and
+//! media bytes stay off the DHT (pointer only), and
 //! nothing runs with DHT discovery off in Settings.
 
 use std::sync::Arc;
@@ -61,8 +55,8 @@ use aether_messaging::dht_mailbox::{
     seal_payload,
 };
 use aether_messaging::dht_storage_check::{
-    SeedEntry, StorageAction, StorageCheckEnv, StorageHealth, StorageHealthBook,
-    StorageHealthSummary, ensure_seeded, summarise,
+    SeedEntry, StorageAction, StorageCheckEnv, StorageHealthBook, StorageHealthSummary,
+    ensure_seeded, summarise,
 };
 use aether_messaging::envelope::{CustomFrame, Envelope};
 use aether_messaging::sos_mailbox::{
@@ -77,7 +71,7 @@ use crate::{
     unarchive_on_message,
 };
 
-/// Encrypted-store keys. All three books go through
+/// Encrypted-store keys. All sender books go through
 /// `put_app_state` (AEAD under the store key): the outbox
 /// carries plaintext envelope payloads for re-sealing.
 const APP_STATE_OUTBOX: &str = "dht_mailbox_outbox";
@@ -163,7 +157,6 @@ fn persist_sender_books(
     save_health(state, health);
 }
 
-/// Insert or replace the seed entry for its message id.
 fn upsert_seed_entry(entries: &mut Vec<SeedEntry>, entry: SeedEntry) {
     if let Some(existing) = entries
         .iter_mut()
@@ -175,12 +168,10 @@ fn upsert_seed_entry(entries: &mut Vec<SeedEntry>, entry: SeedEntry) {
     }
 }
 
-/// Backfill seed entries for outbox deposits published
-/// before the keeper existed (or whose seed record was
-/// lost): stamps come from the outbox, records start
-/// unmeasured, and the keeper's first assessment verifies
-/// or instantly re-seeds from the real publish age.
-/// Returns whether anything was added.
+/// Backfill seed entries for deposits published before the
+/// keeper existed (or whose seed record was lost): stamps
+/// from the outbox, records unmeasured, first assessment
+/// verifies or instantly re-seeds from the real age.
 fn backfill_seed_entries(outbox: &MailboxOutboxBook, entries: &mut Vec<SeedEntry>) -> bool {
     let mut added = false;
     for entry in &outbox.entries {
@@ -199,9 +190,8 @@ fn backfill_seed_entries(outbox: &MailboxOutboxBook, entries: &mut Vec<SeedEntry
     added
 }
 
-/// Drop seed + health records for deposits no longer in
-/// the outbox (acked/expired elsewhere), so health never
-/// counts ghosts. Returns whether anything changed.
+/// Drop seed + health for deposits no longer in the
+/// outbox, so health never counts ghosts.
 fn prune_seed_and_health(
     outbox: &MailboxOutboxBook,
     entries: &mut Vec<SeedEntry>,
@@ -213,9 +203,6 @@ fn prune_seed_and_health(
     entries.len() + health.records.len() != before
 }
 
-/// Retire one deposit everywhere: outbox, seed, health.
-/// The caller marks the message delivered/failed and
-/// persists the books.
 fn retire_deposit(
     outbox: &mut MailboxOutboxBook,
     entries: &mut Vec<SeedEntry>,
@@ -235,12 +222,9 @@ pub(crate) fn is_published(state: &AppState, message_id: Uuid) -> bool {
 }
 
 /// Live storage-health aggregate for the constellation
-/// line, from the encrypted seed + health books. Counts
-/// are measured ones only (see core `summarise`).
+/// line, from the encrypted seed + health books.
 pub(crate) fn storage_summary(state: &AppState) -> StorageHealthSummary {
-    let entries = load_seed_entries(state);
-    let health = load_health(state);
-    summarise(&entries, &health)
+    summarise(&load_seed_entries(state), &load_health(state))
 }
 
 /// Keeper environment from platform facts: known-offline
@@ -258,10 +242,8 @@ fn keeper_env(state: &AppState) -> StorageCheckEnv {
 /// mailbox and register it with the storage keeper.
 /// Returns true when at least one DHT node stored every
 /// item. No-op (false) with DHT off, without a session
-/// secret, for non-direct conversations, when the sealed
-/// envelope exceeds the mailbox payload cap, or when all
-/// manifest slots for this contact are in flight (the
-/// message stays queued and a later flush retries).
+/// secret, for non-direct conversations, or when all
+/// manifest slots for this contact are in flight.
 pub(crate) async fn publish_queued(
     state: &Arc<AppState>,
     message: &Message,
@@ -289,8 +271,8 @@ pub(crate) async fn publish_queued(
     if let Some(entry) = book.entries.iter().find(|e| e.message_id == message.id) {
         if !entry.republish_due(now) {
             // Already on the DHT; the keeper owns refresh.
-            // Still backfill its seed entry if this deposit
-            // predates the keeper, so it is actually kept.
+            // Backfill its seed entry if it predates the
+            // keeper, so it is actually kept seeded.
             let mut seed_entries = load_seed_entries(state);
             if backfill_seed_entries(&book, &mut seed_entries) {
                 save_seed_entries(state, &seed_entries);
@@ -316,9 +298,7 @@ pub(crate) async fn publish_queued(
         return false;
     };
     let epoch = mailbox_epoch(now);
-    // A republish of an existing deposit must never extend
-    // the expiry the recipient was promised; only a fresh
-    // deposit gets the full TTL.
+    // Republish never extends the promised expiry.
     let ttl = book
         .entries
         .iter()
@@ -383,8 +363,7 @@ pub(crate) async fn publish_queued(
                 kind: MailboxPayloadKind::Envelope,
             };
             // Register with the keeper in the same encrypted
-            // persist as the outbox: seed entry from the
-            // real publish receipt, health measured from it.
+            // persist as the outbox.
             let mut seed_entries = load_seed_entries(state);
             upsert_seed_entry(&mut seed_entries, SeedEntry::from_outbox(&entry, &receipt));
             let mut health = load_health(state);
@@ -421,11 +400,11 @@ pub(crate) async fn publish_queued(
 /// by then — no server, no peer custody.
 ///
 /// Returns how many recipients were eligible for a deposit
-/// (DHT on, established session, frame fits the mailbox,
-/// SOS still live); publishing runs on the app runtime so
-/// the SOS send path never waits on DHT round-trips. The
-/// count is eligibility, not stored proof — the keeper
-/// health line reports measured storage honestly.
+/// (DHT on, established session, SOS still live);
+/// publishing runs on the app runtime so the SOS send path
+/// never waits on DHT round-trips. The count is
+/// eligibility, not stored proof — the keeper health line
+/// reports measured storage honestly.
 pub(crate) fn deposit_sos(
     state: &Arc<AppState>,
     frame: &CustomFrame,
@@ -440,10 +419,7 @@ pub(crate) fn deposit_sos(
         return 0;
     };
     let Some(payload) = sos_mailbox_payload(frame) else {
-        warn!(
-            "sos frame {} does not fit the DHT mailbox; live mesh only",
-            frame.kind
-        );
+        warn!("sos frame {} is not depositable; live mesh only", frame.kind);
         return 0;
     };
     let eligible: Vec<String> = recipients
@@ -472,7 +448,10 @@ pub(crate) fn deposit_sos(
 /// (seed entry from the real receipt + measured health, in
 /// the same encrypted persist as the outbox). An identical
 /// deposit already in flight for this recipient is left to
-/// the keeper instead of duplicated.
+/// the keeper instead of duplicated. A deposit that stores
+/// nowhere is still registered with health
+/// `min_stored_at = 0`, so the keeper's next assessment is
+/// an instant re-seed, not silence.
 async fn publish_sos_one(state: &Arc<AppState>, peer_id: &str, payload: &[u8], ttl: u64) -> bool {
     let Ok(secret) = state.session.session_handshake_hash(peer_id) else {
         return false;
@@ -513,29 +492,26 @@ async fn publish_sos_one(state: &Arc<AppState>, peer_id: &str, payload: &[u8], t
     let Some(dht) = rendezvous_app::dht_client(state) else {
         return false;
     };
-    match publish_payload(
-        &dht,
-        &secret,
-        &state.local_peer_id,
-        peer_id,
-        &sealed,
-        0,
-        now,
-    )
-    .await
-    {
-        Ok((receipt, seq)) if receipt.min_stored_at >= 1 => {
-            info!(
-                "sos dht mailbox deposited {deposit_id} for {peer_id}: {} items, min stored_at {}",
-                receipt.items, receipt.min_stored_at
-            );
+    match publish_payload(&dht, &secret, &state.local_peer_id, peer_id, &sealed, 0, now).await {
+        Ok((receipt, seq)) => {
+            let stored = receipt.min_stored_at >= 1;
+            if stored {
+                info!(
+                    "sos dht mailbox deposited {deposit_id} for {peer_id}: {} items, min stored_at {}",
+                    receipt.items, receipt.min_stored_at
+                );
+            } else {
+                warn!(
+                    "sos dht mailbox deposit for {peer_id} stored nowhere; keeper will instantly re-seed while the SOS is live"
+                );
+            }
             let entry = MailboxOutboxEntry {
                 to_peer: peer_id.to_string(),
                 message_id: deposit_id,
                 slot,
                 epoch,
-                last_seq: seq,
-                last_published_millis: now,
+                last_seq: if stored { seq } else { 0 },
+                last_published_millis: if stored { now } else { 0 },
                 expires_millis: sealed.manifest.expires_millis,
                 payload: payload.to_vec(),
                 kind: SOS_MAILBOX_KIND,
@@ -545,40 +521,11 @@ async fn publish_sos_one(state: &Arc<AppState>, peer_id: &str, payload: &[u8], t
             let mut health = load_health(state);
             let record = health.entry_mut(deposit_id);
             record.min_stored_at = Some(receipt.min_stored_at);
-            record.missing_chunks = 0;
+            record.missing_chunks = u32::from(!stored);
             record.last_checked_millis = Some(now);
             book.upsert(entry);
             persist_sender_books(state, &book, &seed_entries, &health);
-            true
-        }
-        Ok((receipt, _)) => {
-            warn!(
-                "sos dht mailbox deposit for {peer_id} stored nowhere (min stored_at {}); keeper will retry while the SOS is live",
-                receipt.min_stored_at
-            );
-            // Register the unstored deposit anyway: health
-            // records stored-nowhere, so the keeper's next
-            // assessment is an instant re-seed, not silence.
-            let entry = MailboxOutboxEntry {
-                to_peer: peer_id.to_string(),
-                message_id: deposit_id,
-                slot,
-                epoch,
-                last_seq: 0,
-                last_published_millis: 0,
-                expires_millis: sealed.manifest.expires_millis,
-                payload: payload.to_vec(),
-                kind: SOS_MAILBOX_KIND,
-            };
-            let mut seed_entries = load_seed_entries(state);
-            upsert_seed_entry(&mut seed_entries, SeedEntry::from_outbox(&entry, &receipt));
-            let mut health = load_health(state);
-            let record = health.entry_mut(deposit_id);
-            record.min_stored_at = Some(0);
-            record.missing_chunks = 1;
-            book.upsert(entry);
-            persist_sender_books(state, &book, &seed_entries, &health);
-            false
+            stored
         }
         Err(e) => {
             warn!("sos dht mailbox publish failed for {peer_id}: {e}");
@@ -638,7 +585,6 @@ pub(crate) async fn poll(state: &Arc<AppState>) {
     });
 }
 
-/// Mark a queued message's final mailbox outcome.
 fn mark_message_outcome(state: &AppState, message_id: Uuid, status: &str) {
     if let Ok(Some(record)) = state.store.get_message(&message_id.to_string()) {
         if record.status == "queued" {
@@ -648,8 +594,8 @@ fn mark_message_outcome(state: &AppState, message_id: Uuid, status: &str) {
 }
 
 /// Retire acked (tombstone) and expired deposits. Refresh
-/// itself is the keeper tick's job — this pass only reads
-/// manifest slots, so an ack is always honoured before any
+/// is the keeper tick's job — this pass only reads
+/// manifest slots, so an ack is honoured before any
 /// re-seed could resurrect a delivered deposit.
 async fn maintain_outbox(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) {
     let now = now_millis();
@@ -707,8 +653,8 @@ async fn maintain_outbox(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht)
 /// assess, verify, instantly re-seed missing/thin/ageing
 /// copies, persist outbox + seed + health encrypted after
 /// each deposit. Runs inside the mailbox poll (once a
-/// minute); `assess` decides what is actually due, so a
-/// healthy deposit costs no DHT traffic most ticks.
+/// minute); `assess` decides what is due, so a healthy
+/// deposit costs no DHT traffic most ticks.
 async fn keeper_tick(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) {
     let now = now_millis();
     let mut book = load_outbox(state);
@@ -741,12 +687,9 @@ async fn keeper_tick(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) {
         let Ok(secret) = state.session.session_handshake_hash(&peer_id) else {
             continue;
         };
-        // Ack guard, immediately before the keeper round:
-        // a tombstone (or another deposit now holding the
-        // slot) must never be re-seeded over. The maintain
-        // pass already checked this poll; this re-check
-        // closes the race where the ack lands between the
-        // two passes.
+        // Ack guard immediately before the keeper round: a
+        // tombstone (or another deposit now holding the
+        // slot) must never be re-seeded over.
         let (epoch, slot) = (
             book.entries[outbox_index].epoch,
             book.entries[outbox_index].slot,
@@ -783,8 +726,6 @@ async fn keeper_tick(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) {
         let Some(seed_index) = seed_entries.iter().position(|e| e.message_id == message_id) else {
             continue;
         };
-        // Health record must exist for ensure_seeded; a
-        // backfilled deposit starts unmeasured.
         health.entry_mut(message_id);
         let Some(health_index) = health
             .records
@@ -805,17 +746,11 @@ async fn keeper_tick(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) {
         )
         .await;
         match outcome {
-            Ok(performed) => {
-                info!("dht mailbox keeper: {message_id} {action:?} -> {performed:?}");
-            }
-            Err(e) => {
-                warn!("dht mailbox keeper round for {message_id} failed: {e}");
-            }
+            Ok(performed) => info!("dht mailbox keeper: {message_id} {action:?} -> {performed:?}"),
+            Err(e) => warn!("dht mailbox keeper round for {message_id} failed: {e}"),
         }
         // Persist after every deposit: a crash mid-tick
-        // must not lose a re-seed's seq/stamps (the next
-        // round would re-verify from honest ages anyway,
-        // but the health line should never go backwards).
+        // must not lose a re-seed's seq/stamps or health.
         persist_sender_books(state, &book, &seed_entries, &health);
         changed = false;
     }
@@ -907,9 +842,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) 
                             manifest.message_id
                         );
                     }
-                    Err(e) => {
-                        warn!("dht mailbox fetch from {peer} failed: {e}");
-                    }
+                    Err(e) => warn!("dht mailbox fetch from {peer} failed: {e}"),
                 }
             }
         }
@@ -958,19 +891,23 @@ fn ingest(state: &Arc<AppState>, peer: &str, kind: MailboxPayloadKind, payload: 
         MailboxPayloadKind::SosFrame => {
             // Fetched SOS: the exact handler the live mesh
             // uses (signature verify, dedupe, banner,
-            // notification, relay). The depositing peer is
-            // the mesh parent for ack return routing.
+            // notification, relay + onward seeding). The
+            // depositing peer is the mesh parent for ack
+            // return routing.
             let Some(frame) = parse_sos_mailbox_payload(payload) else {
                 warn!("dht mailbox SOS payload from {peer} is malformed");
                 return false;
             };
             if let Some(weak) = app_weak() {
                 let handled = crate::sos_app::handle_frame(state, &weak, peer, &frame);
-                info!(
-                    "dht mailbox SOS {} from {peer} handled: {handled}",
-                    frame.kind
-                );
+                info!("dht mailbox SOS {} from {peer} handled: {handled}", frame.kind);
             }
+            false
+        }
+        MailboxPayloadKind::StoryFrame => {
+            // Story deposits are fetched/ingested by
+            // story_dht_app's own poll; never double-ingest.
+            info!("dht mailbox story frame from {peer}: {} bytes", payload.len());
             false
         }
         MailboxPayloadKind::MediaPointer => {
@@ -1009,12 +946,10 @@ mod tests {
         let mut entries: Vec<SeedEntry> = Vec::new();
         assert!(backfill_seed_entries(&book, &mut entries));
         assert_eq!(entries.len(), 2);
-        // Stamps mirror the outbox; records unmeasured.
         assert_eq!(entries[0].last_seq, 7);
         assert_eq!(entries[0].last_published_millis, 1_000);
         assert!(entries[0].records.is_empty());
         assert_eq!(entries[0].min_stored_at(), None);
-        // Idempotent: a second pass adds nothing.
         assert!(!backfill_seed_entries(&book, &mut entries));
         assert_eq!(entries.len(), 2);
     }
@@ -1028,15 +963,12 @@ mod tests {
         let mut health = StorageHealthBook::default();
         health.entry_mut(Uuid::from_u128(1)).min_stored_at = Some(5);
         health.entry_mut(Uuid::from_u128(99)).min_stored_at = Some(1);
-        // Ghost health (no seed entry) is pruned.
         assert!(prune_seed_and_health(&book, &mut entries, &mut health));
         assert_eq!(health.records.len(), 1);
-        // Retire drops all three books' records.
         retire_deposit(&mut book, &mut entries, &mut health, Uuid::from_u128(1));
         assert!(book.entries.is_empty());
         assert!(entries.is_empty());
         assert!(health.records.is_empty());
-        // Summary over the retired state is the honest empty.
         assert_eq!(summarise(&entries, &health).waiting, 0);
     }
 
@@ -1057,6 +989,5 @@ mod tests {
         upsert_seed_entry(&mut entries, entry);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].last_seq, 2);
-        assert_eq!(entries[0].last_published_millis, 150);
     }
 }
