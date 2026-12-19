@@ -321,11 +321,11 @@ impl IdentityStore {
         let plain = decrypt(&key, &ciphertext, FILE_KEY_AAD)
             .map(Zeroizing::new)
             .map_err(|_| {
-            CryptoError::VerificationFailed(
-                "cannot decrypt the stored identity: wrong passphrase or wrong keychain key"
-                    .to_string(),
-            )
-        })?;
+                CryptoError::VerificationFailed(
+                    "cannot decrypt the stored identity: wrong passphrase or wrong keychain key"
+                        .to_string(),
+                )
+            })?;
         Identity::from_bytes(&plain)
     }
 

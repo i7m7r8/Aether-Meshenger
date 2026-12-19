@@ -916,8 +916,11 @@ pub fn responder_accept_session_with_prekey(
         signature: signature2,
     };
     let hash = handshake_hash(prologue, &msg1.to_bytes(), &msg2.to_bytes(), &kem_secret);
-    let root_key =
-        Zeroizing::new(derive_ratchet_root_key_with_prekey(&hash, &kem_secret, prekey_secret));
+    let root_key = Zeroizing::new(derive_ratchet_root_key_with_prekey(
+        &hash,
+        &kem_secret,
+        prekey_secret,
+    ));
     let ratchet = Ratchet::new_responder(&root_key, ephemeral_secret, msg1.noise.ephemeral_public);
     Ok((
         msg2,

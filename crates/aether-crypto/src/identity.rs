@@ -163,7 +163,10 @@ impl Identity {
         // Intermediate secret copies are wiped; `out` itself holds
         // the secrets by design — callers must encrypt it promptly
         // and wipe their copy (persist.rs does).
-        write_field(&mut out, &Zeroizing::new(self.signing.ed25519_secret_bytes()));
+        write_field(
+            &mut out,
+            &Zeroizing::new(self.signing.ed25519_secret_bytes()),
+        );
         write_field(&mut out, &Zeroizing::new(self.signing.mldsa_secret_bytes()));
         write_field(&mut out, &Zeroizing::new(self.kem.mlkem_secret_bytes()));
         write_field(&mut out, &Zeroizing::new(self.kem.x25519_secret_bytes()));
@@ -340,5 +343,13 @@ mod tests {
         assert_eq!(parsed.fingerprint(), id.fingerprint());
         assert!(PublicIdentity::from_bytes(b"junk").is_err());
         assert!(PublicIdentity::from_bytes(&bytes[..10]).is_err());
+    }
+    #[test]
+    fn debug_never_prints_secret_material() {
+        let id = Identity::generate();
+        let shown = format!("{id:?} {:?} {:?}", id.signing, id.kem);
+        assert!(shown.contains("[redacted]"));
+        // No long byte-array dump of any secret half.
+        assert!(!shown.contains(", 0,") && shown.len() < 200, "{shown}");
     }
 }

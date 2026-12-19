@@ -35,8 +35,8 @@
 use std::collections::{HashMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
-use zeroize::{Zeroize, Zeroizing};
 use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::aead::{decrypt, derive_key, encrypt};
 use crate::{CryptoError, Result};
