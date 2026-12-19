@@ -110,27 +110,29 @@ fn tiff_orientation(tiff: &[u8]) -> Option<u8> {
 /// MP4/MOV container. `None` when absent/unparseable.
 #[must_use]
 pub fn mp4_rotation_degrees(bytes: &[u8]) -> Option<i32> {
+    // Scan every trak; the video track carries the rotation
+    // (audio tkhd matrices are identity, so a non-zero wins,
+    // otherwise the first tkhd decides).
     let moov = find_box(bytes, b"moov")?;
-    let mut rest = moov;
-    while let Some(trak) = find_box(rest, b"trak") {
-        if let Some(tkhd) = find_box(trak, b"tkhd")
-            && let Some(degrees) = tkhd_rotation(tkhd)
-        {
-            return Some(degrees);
-        }
-        // Advance past this trak to look at the next one.
-        let consumed = rest.len() - trak.len();
-        if consumed == 0 {
+    let mut first = None;
+    let mut at = 0usize;
+    while at + 8 <= moov.len() {
+        let size = u32::from_be_bytes(moov[at..at + 4].try_into().ok()?) as usize;
+        if size < 8 || at + size > moov.len() {
             break;
         }
-        rest = &rest[consumed..];
-        // find_box returns the payload; step beyond its end by
-        // re-scanning from just after the trak header is not
-        // possible here, so stop after the first trak with a
-        // tkhd (the video track in practice).
-        break;
+        if &moov[at + 4..at + 8] == b"trak"
+            && let Some(degrees) =
+                find_box(&moov[at + 8..at + size], b"tkhd").and_then(tkhd_rotation)
+        {
+            if degrees != 0 {
+                return Some(degrees);
+            }
+            first = first.or(Some(degrees));
+        }
+        at += size;
     }
-    None
+    first
 }
 
 /// Payload of the first top-level box of `kind` in `bytes`.
