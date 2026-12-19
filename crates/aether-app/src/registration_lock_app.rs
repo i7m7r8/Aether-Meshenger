@@ -13,11 +13,12 @@
 //! requires the current PIN, with persisted lockout.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use slint::SharedString;
 use tracing::warn;
 
-use crate::app_lock::PinAttempt;
+use crate::app_lock::{PinAttempt, wipe_pin_string};
 use crate::registration_lock::{
     RegPinError, RegistrationLockRecord, create_registration_lock, validate_reg_pin,
 };
@@ -25,6 +26,22 @@ use crate::{AppState, AppWindow, is_bn, now_millis, tr};
 
 /// Encrypted-store app-state key for the record.
 pub const APP_STATE_REGISTRATION_LOCK: &str = "registration_lock";
+
+/// One Argon2 PIN verification at a time (same reason as
+/// the screen lock's guard): a double submit must not
+/// double-count lockout failures or keep a second PIN copy.
+static VERIFY_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+/// Clear the registration-lock PIN fields on submit, so a
+/// rejected entry never sits in Settings / the reminder
+/// overlay waiting to be read.
+fn clear_pin_fields(app: &AppWindow) {
+    let empty = SharedString::default();
+    app.set_reg_lock_current_pin(empty.clone());
+    app.set_reg_lock_new_pin(empty.clone());
+    app.set_reg_lock_confirm_pin(empty.clone());
+    app.set_reg_lock_reminder_pin(empty);
+}
 
 pub fn load_record(state: &AppState) -> Option<RegistrationLockRecord> {
     match state
@@ -110,24 +127,33 @@ fn pin_error_text(error: RegPinError) -> (&'static str, &'static str) {
 /// Verify `pin` on a worker thread (Argon2id is slow),
 /// persist counters, then run `on_result` on the UI thread.
 /// `None` outcome = no record exists.
-fn verify_async<F>(app: &AppWindow, state: &Arc<AppState>, pin: String, on_result: F)
+fn verify_async<F>(app: &AppWindow, state: &Arc<AppState>, pin: String, on_result: F) -> bool
 where
     F: FnOnce(&AppWindow, &Arc<AppState>, Option<PinAttempt>) + Send + 'static,
 {
+    if VERIFY_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        let mut pin = pin;
+        wipe_pin_string(&mut pin);
+        return false;
+    }
     let weak = app.as_weak();
     let state = state.clone();
     std::thread::spawn(move || {
+        let mut pin = pin;
         let outcome = load_record(&state).map(|mut record| {
             let attempt = record.attempt(&pin, now_millis());
             save_record(&state, &record);
             attempt
         });
+        wipe_pin_string(&mut pin);
         let _ = slint::invoke_from_event_loop(move || {
+            VERIFY_IN_FLIGHT.store(false, Ordering::SeqCst);
             if let Some(app) = weak.upgrade() {
                 on_result(&app, &state, outcome);
             }
         });
     });
+    true
 }
 
 fn wrong_pin_status(app: &AppWindow, state: &AppState, outcome: Option<PinAttempt>) {
@@ -183,6 +209,7 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
             return;
         }
         let current = app.get_reg_lock_current_pin().to_string();
+        app.set_reg_lock_current_pin(SharedString::default());
         if current.is_empty() {
             refresh_ui(&app, &state_clone);
             set_status(
@@ -220,12 +247,15 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
     let state_clone = state.clone();
     app.on_reg_lock_set_pin(move |current, new_pin, confirm, alphanumeric| {
         let Some(app) = weak.upgrade() else { return };
-        let (current, new_pin, confirm) = (
+        let (current, mut new_pin, mut confirm) = (
             current.to_string(),
             new_pin.to_string(),
             confirm.to_string(),
         );
+        clear_pin_fields(&app);
         if new_pin != confirm {
+            wipe_pin_string(&mut new_pin);
+            wipe_pin_string(&mut confirm);
             set_status(
                 &app,
                 &state_clone,
@@ -234,7 +264,9 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
             );
             return;
         }
+        wipe_pin_string(&mut confirm);
         if let Err(error) = validate_reg_pin(&new_pin, alphanumeric) {
+            wipe_pin_string(&mut new_pin);
             let (en, bn) = pin_error_text(error);
             set_status(&app, &state_clone, en, bn);
             return;
@@ -243,6 +275,7 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
             let weak = app.as_weak();
             let state = state.clone();
             std::thread::spawn(move || {
+                let mut new_pin = new_pin;
                 let now = now_millis();
                 let result = match load_record(&state) {
                     Some(mut record) => record
@@ -250,6 +283,7 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
                         .map(|()| record),
                     None => create_registration_lock(&new_pin, alphanumeric, now),
                 };
+                wipe_pin_string(&mut new_pin);
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(app) = weak.upgrade() else { return };
                     match result {
@@ -281,6 +315,8 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
         };
         if load_record(&state_clone).is_some() {
             if current.is_empty() {
+                let mut new_pin = new_pin;
+                wipe_pin_string(&mut new_pin);
                 set_status(
                     &app,
                     &state_clone,
@@ -289,10 +325,19 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
                 );
                 return;
             }
-            verify_async(&app, &state_clone, current, move |app, state, outcome| {
+            if VERIFY_IN_FLIGHT.load(Ordering::SeqCst) {
+                let mut new_pin = new_pin;
+                wipe_pin_string(&mut new_pin);
+                let mut current = current;
+                wipe_pin_string(&mut current);
+                return;
+            }
+            let _ = verify_async(&app, &state_clone, current, move |app, state, outcome| {
                 if outcome == Some(PinAttempt::Unlocked) {
                     apply(app, state, new_pin);
                 } else {
+                    let mut new_pin = new_pin;
+                    wipe_pin_string(&mut new_pin);
                     wrong_pin_status(app, state, outcome);
                 }
             });
@@ -321,10 +366,11 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
     app.on_reg_lock_reminder_verify(move |pin| {
         let Some(app) = weak.upgrade() else { return };
         let pin = pin.to_string();
+        app.set_reg_lock_reminder_pin(SharedString::default());
         if pin.is_empty() {
             return;
         }
-        verify_async(&app, &state_clone, pin, |app, state, outcome| {
+        let _ = verify_async(&app, &state_clone, pin, |app, state, outcome| {
             if outcome == Some(PinAttempt::Unlocked) {
                 if let Some(mut record) = load_record(state) {
                     record.note_reminder(now_millis());

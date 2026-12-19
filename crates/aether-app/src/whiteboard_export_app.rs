@@ -8,7 +8,13 @@
 //!   on a white "paper" background, so the near-black pen
 //!   stays visible whatever theme the board was drawn in.
 //! - SVG: exact vector copy (normalised coordinates are the
-//!   viewBox), for lossless scaling / editing elsewhere.
+//!   viewBox), strokes and text labels, for lossless
+//!   scaling / editing elsewhere.
+//!
+//! Honest limit: the PNG rasteriser has no font engine
+//! (no bundled font in the APK), so text labels appear in
+//! the SVG export and on the board, but not in the PNG.
+//! The audit doc states this; nothing is silently faked.
 //!
 //! Privacy: the file name carries only a timestamp — no
 //! conversation id, no member names, no peer ids — and the
@@ -70,7 +76,55 @@ pub fn render_svg(board: &CanvasBoard) -> String {
             stroke.width
         );
     }
+    for text in board.ordered_texts() {
+        let content = text.text();
+        if content.trim().is_empty() {
+            continue;
+        }
+        // Multi-line labels: one tspan per line, baseline
+        // offset by the font size so the top-left matches
+        // the on-screen label position.
+        let _ = write!(
+            out,
+            "<text x=\"{}\" y=\"{}\" font-size=\"{}\" fill=\"#{:06x}\">",
+            text.position[0],
+            text.position[1].saturating_add(i32::try_from(text.size).unwrap_or(0)),
+            text.size,
+            text.color & 0xFF_FFFF
+        );
+        for (index, line) in content.lines().enumerate() {
+            if index == 0 {
+                let _ = write!(out, "{}", escape_xml(line));
+            } else {
+                let _ = write!(
+                    out,
+                    "<tspan x=\"{}\" dy=\"{}\">{}</tspan>",
+                    text.position[0],
+                    text.size,
+                    escape_xml(line)
+                );
+            }
+        }
+        out.push_str("</text>\n");
+    }
     out.push_str("</svg>\n");
+    out
+}
+
+/// Escape text for XML content (labels are user input —
+/// never let one break out of its `<text>` element).
+fn escape_xml(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
     out
 }
 
@@ -271,6 +325,31 @@ mod tests {
             render_svg(&CanvasBoard::default()).matches("<path").count(),
             0
         );
+    }
+
+    #[test]
+    fn svg_carries_text_labels_escaped() {
+        let mut board = CanvasBoard::default();
+        let ops = aether_messaging::whiteboard::text_ops(
+            Uuid::nil(),
+            Uuid::new_v4(),
+            "alice",
+            0,
+            0xE5_39_35,
+            420,
+            [1000, 2000],
+            "হ্যালো <script> & \"x\"\nদ্বিতীয় লাইন",
+            5,
+        );
+        for op in &ops {
+            board.apply("alice", op);
+        }
+        let svg = render_svg(&board);
+        assert!(svg.contains("<text x=\"1000\" y=\"2420\" font-size=\"420\" fill=\"#e53935\">"));
+        assert!(svg.contains("হ্যালো &lt;script&gt; &amp; &quot;x&quot;"));
+        assert!(svg.contains("<tspan x=\"1000\" dy=\"420\">দ্বিতীয় লাইন</tspan>"));
+        assert!(!svg.contains("<script>"));
+        assert!(!svg.contains("alice"));
     }
 
     #[test]

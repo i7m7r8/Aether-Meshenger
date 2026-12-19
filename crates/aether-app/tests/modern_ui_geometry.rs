@@ -154,6 +154,7 @@ fn message(id: &str, sender: &str, text: &str, is_mine: bool, status: &str) -> M
         video_note_has_image: false,
         video_note_progress: -1.0,
         seen_label: SharedString::from(""),
+        pinned: false,
         retry_label: SharedString::from(""),
     }
 }

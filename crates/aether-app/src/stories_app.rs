@@ -199,6 +199,7 @@ fn fan_out(state: &AppState, frame: &StoryFrame) -> usize {
     // mailbox, so an audience member who is offline now sees
     // the story when they next come online (within DHT
     // retention; the recipient dedupes against live delivery).
+    crate::story_dht_app::queue_story(state, frame, &peers, None);
     peers.len()
 }
 
@@ -428,6 +429,7 @@ pub fn post_media_story(state: &AppState, path: &Path, caption: &str) -> anyhow:
             }
         }
     }
+    crate::story_dht_app::queue_story(state, &frame, &peers, Some(&spool));
     Ok(peers.len())
 }
 
@@ -1058,6 +1060,98 @@ pub fn handle_frame(
         });
     }
     true
+}
+
+/// Ingest a story frame fetched from the public DHT
+/// mailbox (`story_dht_app`): same blocked / non-contact /
+/// hidden-privacy gates as live delivery. `media_path` is
+/// the verified spool copy of a chunked medium; its size
+/// and BLAKE3 are re-verified here before the story enters
+/// the book. Returns the outcome, or `None` when rejected
+/// (the caller then does not ack the deposit).
+pub(crate) fn ingest_dht_frame(
+    state: &Arc<AppState>,
+    peer: &str,
+    frame: &StoryFrame,
+    media_path: Option<std::path::PathBuf>,
+) -> Option<StoryOutcome> {
+    if frame.peer_id != peer
+        || peer_is_blocked(state, peer)
+        || !story_privacy(state).may_see(peer_is_accepted_contact(state, peer))
+    {
+        if let Some(path) = &media_path {
+            let _ = std::fs::remove_file(path);
+        }
+        return None;
+    }
+    let mut frame = frame.clone();
+    match (&mut frame.action, &media_path) {
+        (
+            StoryAction::Post {
+                media: Some(media), ..
+            },
+            Some(path),
+        ) => {
+            let size_ok = std::fs::metadata(path).is_ok_and(|meta| meta.len() == media.size_bytes);
+            let hash_ok = std::fs::File::open(path)
+                .ok()
+                .and_then(|file| aether_crypto::hash::blake3_hex_reader(file).ok())
+                .is_some_and(|hash| hash == media.blake3_hex);
+            if !media.chunked || !size_ok || !hash_ok {
+                let _ = std::fs::remove_file(path);
+                return None;
+            }
+            media.local_path = Some(path.to_string_lossy().into_owned());
+        }
+        (
+            StoryAction::Post {
+                media: Some(media), ..
+            },
+            None,
+        ) if media.chunked => return None,
+        _ => {}
+    }
+    let outcome = state
+        .story_book
+        .lock()
+        .map_or(StoryOutcome::Ignored, |mut book| {
+            book.apply_remote(peer, &state.local_peer_id, &frame, now_millis())
+        });
+    if outcome == StoryOutcome::Ignored {
+        // Duplicate live delivery also lands here; the
+        // deposit is still acked by the caller only when we
+        // return Some, so distinguish: a story already in
+        // the book (or tombstoned by its author) is done,
+        // anything else was rejected.
+        let known = matches!(frame.action, StoryAction::Delete)
+            || state
+                .story_book
+                .lock()
+                .is_ok_and(|book| book.live_story_ids(now_millis()).contains(&frame.story_id));
+        if !known {
+            if let Some(path) = &media_path {
+                let _ = std::fs::remove_file(path);
+            }
+            return None;
+        }
+        if let Some(path) = &media_path {
+            let _ = std::fs::remove_file(path);
+        }
+        return Some(outcome);
+    }
+    save_book(state);
+    if let Some(weak) = app_weak() {
+        let state = state.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(app) = weak.upgrade() {
+                refresh_stories_row(&app, &state);
+                if app.get_story_viewer_visible() {
+                    show_current(&app, &state);
+                }
+            }
+        });
+    }
+    Some(outcome)
 }
 
 pub fn refresh_stories_row(app: &AppWindow, state: &AppState) {

@@ -262,7 +262,12 @@ pub fn start_push(state: &Arc<AppState>) {
         });
         // Actions taken while the process was dead (queued by the
         // Java receiver) and a cold-start notification tap (launch
-        // extra) replay now that the store is open and unlocked.
+        // extra) replay now that the store is open. The screen
+        // lock gate in `handle_notification_action` still
+        // applies: with the PIN lock on, a cold start begins
+        // locked, so a replayed reply is refused (and an
+        // "unlock first" notice reposted) instead of sending
+        // before the PIN pad is ever shown.
         for (kind, conversation_id, text) in consume_pending_notification_actions() {
             match kind.as_str() {
                 "reply" => forward_notification_action(NotificationAction::Reply {
@@ -580,7 +585,13 @@ pub fn notify_for_incoming_message(
             // Channels are admin-post-only: a subscriber replying
             // from the shade would only error, so no Reply action
             // there (Mark as read still applies via the tap).
+            // Screen lock engaged (or due past the relock
+            // timeout): no Reply / Mark-as-read actions either —
+            // the shade must not become a way around the PIN
+            // pad. The action handler re-checks at tap time,
+            // because the lock can engage after posting.
             let is_channel = record.as_ref().is_some_and(|r| r.kind == "channel");
+            let app_lock_blocked = crate::app_lock_app::notification_action_blocked(state);
             state.push.notify_request(NotificationRequest {
                 title,
                 body: crate::tr(state, "New message", "নতুন বার্তা").to_string(),
@@ -588,7 +599,7 @@ pub fn notify_for_incoming_message(
                 sender_name,
                 is_group,
                 unread_count: record.map_or(1, |r| r.unread_count.max(1)),
-                allow_reply: !is_channel,
+                allow_reply: !is_channel && !app_lock_blocked,
                 silent_update: alert == crate::message_flood_app::MessageAlert::SilentUpdate,
                 labels: NotificationLabels {
                     reply: crate::tr(state, "Reply", "উত্তর দিন").to_string(),
@@ -1501,12 +1512,69 @@ fn forward_notification_action(action: NotificationAction) {
     }
 }
 
+/// Repost a conversation notification without actions after
+/// a shade Reply / Mark-as-read was refused by the screen
+/// lock: the Java receiver already cancelled the original,
+/// so without this the refusal would be silent and the
+/// unread conversation would vanish from the shade. The
+/// body says to unlock first (EN/BN); tapping opens the app
+/// onto the PIN pad. Silent update — no second alert sound
+/// for a refusal the user just caused.
+#[cfg(target_os = "android")]
+fn repost_locked_conversation_notice(state: &Arc<AppState>, conversation_id: Uuid) {
+    let Some(record) = crate::conversation_record(state, conversation_id) else {
+        return;
+    };
+    state.push.notify_request(NotificationRequest {
+        title: record.title.clone(),
+        body: crate::tr(state, "Unlock AetherMesh first", "আগে AetherMesh আনলক করুন").to_string(),
+        conversation_id: conversation_id.to_string(),
+        sender_name: record.title.clone(),
+        is_group: matches!(record.kind.as_str(), "group" | "channel"),
+        unread_count: record.unread_count.max(1),
+        allow_reply: false,
+        silent_update: true,
+        labels: NotificationLabels {
+            reply: crate::tr(state, "Reply", "উত্তর দিন").to_string(),
+            reply_hint: crate::tr(state, "Reply…", "উত্তর লিখুন…").to_string(),
+            mark_read: crate::tr(state, "Mark as read", "পঠিত হিসেবে চিহ্নিত করুন").to_string(),
+            summary: crate::tr(state, "New messages", "নতুন বার্তা").to_string(),
+        },
+    });
+}
+
 /// Apply one notification action on the action thread. Reply
 /// sends through the same path as the composer (persisted
-/// Queued at worst, never dropped) and settles the unread badge;
-/// Mark as read and tap-to-open settle badge + shade + UI.
+/// Queued at worst) and settles the unread badge; Mark as
+/// read and tap-to-open settle badge + shade + UI.
+///
+/// Screen lock first: while the PIN lock is engaged — or
+/// due, backgrounded past the relock timeout — every shade
+/// action is refused and dropped. Reply must not send as
+/// the user, Mark as read must not emit read receipts, Call
+/// back must not dial, and tap-to-open must not clear unread
+/// behind the PIN pad. Dropped, never deferred: running an
+/// unauthenticated shade action after a later unlock would
+/// still act as the user without their review. Reply /
+/// Mark-as-read refusals repost an action-less "unlock
+/// first" notice so the refusal is visible, not silent.
 #[cfg(target_os = "android")]
 fn handle_notification_action(state: &Arc<AppState>, action: NotificationAction) {
+    if crate::app_lock_app::notification_action_blocked(state) {
+        match &action {
+            NotificationAction::Reply {
+                conversation_id, ..
+            }
+            | NotificationAction::MarkRead { conversation_id } => {
+                if let Ok(conversation_id) = Uuid::parse_str(conversation_id) {
+                    repost_locked_conversation_notice(state, conversation_id);
+                }
+            }
+            _ => {}
+        }
+        info!("push: notification action refused while screen lock is on");
+        return;
+    }
     match action {
         NotificationAction::Reply {
             conversation_id,

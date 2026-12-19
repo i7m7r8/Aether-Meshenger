@@ -29,11 +29,14 @@
 //!   it first received the alert from). The origin's banner
 //!   counts acknowledgers. Cancel: origin-signed, fanned
 //!   out like the alert, clears banners it reaches.
-//! - Online-only (owner directive, 2026-12-19): there is no
-//!   DHT mailbox deposit or poll, SOS included. An SOS,
-//!   cancel or ack for a member who is not reachable now is
-//!   not stored anywhere for later delivery; the status
-//!   line says who was actually reached live.
+//! - DHT mailbox seeding (owner directive, 2026-12-19,
+//!   latest): a member the live mesh does not reach gets
+//!   the signed frame deposited on their pairwise public-
+//!   DHT mailbox (`dht_mailbox_app::deposit_sos`), kept
+//!   seeded by the storage-check helper until they come
+//!   online and ack it or the alert expires — even if the
+//!   sender goes offline meanwhile. Only peer-custody
+//!   offline delivery is removed; this DHT path is it.
 //!
 //! Honest limits: delivery needs at least one circle member
 //! reachable (directly or through relaying circles) — with
@@ -54,8 +57,8 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::{
-    AppState, AppWindow, NodeRequest, app_weak, display_name_for, is_blocked, now_millis,
-    run_in_background, show_error, tr,
+    AppState, AppWindow, NodeRequest, app_weak, dht_mailbox_app, display_name_for, is_blocked,
+    now_millis, run_in_background, show_error, tr,
 };
 
 const CIRCLE_KEY: &str = "sos_circle";
@@ -143,17 +146,16 @@ fn send_frame_to(state: &Arc<AppState>, peer: &str, frame: CustomFrame) -> bool 
 
 /// Fan a frame out live to my trusted circle (minus
 /// `except` / `also_except`, e.g. the alert origin on a
-/// relay). Returns how many members it was actually queued
-/// to. Members not reached live get nothing stored for
-/// later — online-only, SOS included.
-fn fan_out(
+/// relay). Returns (queued live, members not reached).
+fn fan_out_reached(
     state: &Arc<AppState>,
     frame: &CustomFrame,
     except: Option<&str>,
     also_except: Option<&str>,
-) -> usize {
+) -> (usize, Vec<String>) {
     let members = with_circle(state, |circle| circle.members.clone());
     let mut queued = 0_usize;
+    let mut unreached = Vec::new();
     for member in members {
         if Some(member.as_str()) == except
             || Some(member.as_str()) == also_except
@@ -166,9 +168,28 @@ fn fan_out(
         }
         if send_frame_to(state, &member, frame.clone()) {
             queued += 1;
+        } else {
+            unreached.push(member);
         }
     }
-    queued
+    (queued, unreached)
+}
+
+/// Live fan-out + DHT mailbox deposit for everyone the
+/// live mesh did not reach, kept seeded by the storage
+/// keeper until ack or `expires_millis`. Returns
+/// (queued live, deposit-eligible) — eligibility, not
+/// stored proof; the health line carries measured state.
+fn fan_out_and_deposit(
+    state: &Arc<AppState>,
+    frame: &CustomFrame,
+    except: Option<&str>,
+    also_except: Option<&str>,
+    expires_millis: u64,
+) -> (usize, usize) {
+    let (queued, unreached) = fan_out_reached(state, frame, except, also_except);
+    let deposited = dht_mailbox_app::deposit_sos(state, frame, &unreached, expires_millis);
+    (queued, deposited)
 }
 
 fn kind_label(state: &AppState, kind: SosKind) -> &'static str {
@@ -309,7 +330,7 @@ fn send_sos(
         book.record_alert(alert.clone(), true, now_millis());
     });
     let circle_size = with_circle(state, |c| c.members.len());
-    let queued = fan_out(state, &frame, None, None);
+    let (queued, deposited) = fan_out_and_deposit(state, &frame, None, None, alert.expires_millis);
     Ok(if circle_size == 0 {
         tr(
             state,
@@ -317,21 +338,27 @@ fn send_sos(
             "SOS রেকর্ড হয়েছে, কিন্তু বিশ্বস্ত বৃত্ত খালি — কারো কাছে পৌঁছায়নি। বৃত্তে মানুষ যোগ করুন।",
         )
         .to_string()
-    } else if queued == 0 {
+    } else if queued == 0 && deposited == 0 {
         tr(
             state,
-            "SOS recorded, but no circle member is reachable right now. Aether is online-only — nothing is stored for later delivery. Send again when someone is online.",
-            "SOS রেকর্ড হয়েছে, কিন্তু এখন বৃত্তের কাউকে পাওয়া যাচ্ছে না। Aether শুধু অনলাইন — পরে পৌঁছানোর জন্য কিছু জমা থাকে না। কেউ অনলাইনে এলে আবার পাঠান।",
+            "SOS recorded, but no circle member is reachable now and no DHT deposit could be seeded (DHT off, or no established session with them). Turn DHT discovery on, or send again when someone is online.",
+            "SOS রেকর্ড হয়েছে, কিন্তু এখন বৃত্তের কাউকে পাওয়া যাচ্ছে না এবং DHT-তে জমাও রাখা যায়নি (DHT বন্ধ, অথবা তাঁদের সঙ্গে প্রতিষ্ঠিত সেশন নেই)। DHT আবিষ্কার চালু করুন, অথবা কেউ অনলাইনে এলে আবার পাঠান।",
         )
         .to_string()
     } else {
         format!(
-            "{} {queued}/{circle_size} {}",
+            "{} {queued}/{circle_size} {}; {} {deposited} {}",
             tr(state, "SOS sent live to", "SOS সরাসরি পাঠানো হয়েছে"),
             tr(
                 state,
-                "trusted-circle members; they can relay it onward.",
-                "জন বিশ্বস্ত-বৃত্ত সদস্যকে; তাঁরা এটি এগিয়ে পাঠাতে পারবেন।",
+                "trusted-circle members; they can relay it onward",
+                "জন বিশ্বস্ত-বৃত্ত সদস্যকে; তাঁরা এটি এগিয়ে পাঠাতে পারবেন",
+            ),
+            tr(state, "deposit-queued for", "জমা-সারিতে রাখা হয়েছে"),
+            tr(
+                state,
+                "unreached member(s) on the public DHT — kept seeded until they come online and see it, even if you go offline.",
+                "জন না-পৌঁছানো সদস্যের জন্য পাবলিক DHT-তে — আপনি অফলাইন গেলেও, তাঁরা অনলাইনে এসে দেখা পর্যন্ত এটি সিড করা থাকবে।",
             )
         )
     })
@@ -417,16 +444,36 @@ fn handle_ack(state: &Arc<AppState>, weak: &Weak<AppWindow>, peer: &str, ack: So
     match route {
         SosAckRoute::DeliverLocal => refresh_from_event_loop(state, weak),
         SosAckRoute::Forward(next) => {
-            let forwarded = ack
+            let frame = ack
                 .relay_copy()
-                .and_then(|copy| copy.to_custom_frame().ok())
+                .and_then(|copy| copy.to_custom_frame().ok());
+            let forwarded = frame
+                .clone()
                 .is_some_and(|frame| send_frame_to(state, &next, frame));
             if !forwarded {
-                info!("sos ack live return route to {next} broken; not stored for later");
+                let deposited = frame.map_or(0, |frame| {
+                    dht_mailbox_app::deposit_sos(
+                        state,
+                        &frame,
+                        std::slice::from_ref(&ack.target_peer_id),
+                        ack_expiry(state, ack.alert_id),
+                    )
+                });
+                info!(
+                    "sos ack live return route to {next} broken; DHT deposit eligible={deposited}"
+                );
             }
         }
         SosAckRoute::NoRoute => {
-            info!("sos ack has no live route to origin; not stored for later");
+            let deposited = ack.to_custom_frame().map_or(0, |frame| {
+                dht_mailbox_app::deposit_sos(
+                    state,
+                    &frame,
+                    std::slice::from_ref(&ack.target_peer_id),
+                    ack_expiry(state, ack.alert_id),
+                )
+            });
+            info!("sos ack has no live route to origin; DHT deposit eligible={deposited}");
         }
     }
 }
@@ -475,12 +522,19 @@ fn handle_alert(state: &Arc<AppState>, weak: &Weak<AppWindow>, peer: &str, alert
             &conversation_id,
         ));
     // Mesh relay: forward live to my circle with one hop
-    // spent. Members not reached live get nothing stored.
+    // spent; members not reached live get a DHT mailbox
+    // deposit seeded onward (except sender + origin).
     let relay = with_circle(state, |c| c.relay_enabled);
     if relay && let Some(copy) = alert.relay_copy() {
         if let Ok(frame) = copy.to_custom_frame() {
-            let queued = fan_out(state, &frame, Some(peer), Some(&alert.origin_peer_id));
-            info!("sos alert relayed live to {queued} circle member(s)");
+            let (queued, deposited) = fan_out_and_deposit(
+                state,
+                &frame,
+                Some(peer),
+                Some(&alert.origin_peer_id),
+                alert.expires_millis,
+            );
+            info!("sos alert relayed live to {queued}, DHT-deposit-queued for {deposited}");
         }
     }
     refresh_from_event_loop(state, weak);
@@ -527,7 +581,13 @@ fn handle_cancel(state: &Arc<AppState>, weak: &Weak<AppWindow>, peer: &str, canc
     let relay = with_circle(state, |c| c.relay_enabled);
     if relay && let Some(copy) = cancel.relay_copy() {
         if let Ok(frame) = copy.to_custom_frame() {
-            fan_out(state, &frame, Some(peer), Some(&cancel.origin_peer_id));
+            fan_out_and_deposit(
+                state,
+                &frame,
+                Some(peer),
+                Some(&cancel.origin_peer_id),
+                ack_expiry(state, cancel.alert_id),
+            );
         }
     }
     refresh_from_event_loop(state, weak);
@@ -610,18 +670,26 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
         with_book(&state_clone, |book| {
             book.record_cancel(&cancel, now_millis());
         });
-        let queued = cancel
+        let (queued, deposited) = cancel
             .to_custom_frame()
-            .map(|frame| fan_out(&state_clone, &frame, None, None))
+            .map(|frame| {
+                fan_out_and_deposit(&state_clone, &frame, None, None, alert.expires_millis)
+            })
             .unwrap_or_default();
         app.set_sos_status(SharedString::from(format!(
-            "{} {queued} {}",
+            "{} {queued} {}; {} {deposited} {}",
             tr(
                 &state_clone,
                 "SOS cancelled; sent live to",
                 "SOS বাতিল; সরাসরি পাঠানো হয়েছে"
             ),
-            tr(&state_clone, "circle member(s).", "জন বৃত্ত সদস্যকে।"),
+            tr(&state_clone, "circle member(s)", "জন বৃত্ত সদস্যকে"),
+            tr(&state_clone, "deposit-queued for", "জমা-সারিতে রাখা হয়েছে"),
+            tr(
+                &state_clone,
+                "unreached member(s) on the public DHT, kept seeded until they come online.",
+                "জন না-পৌঁছানো সদস্যের জন্য পাবলিক DHT-তে, তাঁরা অনলাইনে আসা পর্যন্ত সিড করা থাকবে।",
+            ),
         )));
         refresh(&app, &state_clone);
     });
@@ -668,6 +736,18 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
                         .clone()
                         .is_some_and(|f| send_frame_to(&state_clone, parent, f))
                 });
+        let deposited = if !sent_direct && !sent_return {
+            frame.clone().map_or(0, |frame| {
+                dht_mailbox_app::deposit_sos(
+                    &state_clone,
+                    &frame,
+                    std::slice::from_ref(&record.alert.origin_peer_id),
+                    record.alert.expires_millis,
+                )
+            })
+        } else {
+            0
+        };
         app.set_sos_status(SharedString::from(if sent_direct {
             tr(
                 &state_clone,
@@ -680,11 +760,17 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
                 "Response sent back through the mesh — it travels relay to relay toward them.",
                 "সাড়া মেশের পথে ফেরত পাঠানো হয়েছে — রিলে হয়ে তাঁর কাছে যাবে।",
             )
+        } else if deposited > 0 {
+            tr(
+                &state_clone,
+                "Response deposit-queued on the public DHT — kept seeded until they come online and see you are responding.",
+                "সাড়া পাবলিক DHT-তে জমা-সারিতে রাখা হয়েছে — তাঁরা অনলাইনে এসে আপনার সাড়া দেখা পর্যন্ত এটি সিড করা থাকবে।",
+            )
         } else {
             tr(
                 &state_clone,
-                "Marked as responding here, but no path to them right now — open their chat to reach them.",
-                "এখানে সাড়া দেওয়া হিসেবে চিহ্নিত, কিন্তু এখন তাঁর কাছে পৌঁছানোর পথ নেই — তাঁর চ্যাট খুলে যোগাযোগ করুন।",
+                "Marked as responding here, but no live path and no DHT deposit possible right now (DHT off, or no established session) — open their chat to reach them.",
+                "এখানে সাড়া দেওয়া হিসেবে চিহ্নিত, কিন্তু এখন সরাসরি পথ নেই এবং DHT-তে জমাও সম্ভব নয় (DHT বন্ধ, অথবা প্রতিষ্ঠিত সেশন নেই) — তাঁর চ্যাট খুলে যোগাযোগ করুন।",
             )
         }));
         refresh(&app, &state_clone);

@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::app_lock::{
     PinAttempt, PinError, argon2_verifier, from_hex, lockout_millis, to_hex, validate_pin,
+    wipe_bytes,
 };
 
 /// Longest accepted alphanumeric PIN (Signal caps PIN length;
@@ -62,20 +63,24 @@ pub fn validate_reg_pin(pin: &str, alphanumeric: bool) -> Result<(), RegPinError
     if !alphanumeric {
         return validate_pin(pin).map_err(RegPinError::Numeric);
     }
-    let chars: Vec<char> = pin.chars().collect();
-    if chars.len() < ALPHANUMERIC_PIN_MIN_LEN {
-        return Err(RegPinError::TooShort);
+    let mut chars: Vec<char> = pin.chars().collect();
+    let result = if chars.len() < ALPHANUMERIC_PIN_MIN_LEN {
+        Err(RegPinError::TooShort)
+    } else if chars.len() > ALPHANUMERIC_PIN_MAX_LEN {
+        Err(RegPinError::TooLong)
+    } else if chars.iter().all(|c| *c == chars[0]) {
+        Err(RegPinError::TooWeak)
+    } else if !chars.iter().any(|c| c.is_alphabetic()) || !chars.iter().any(|c| c.is_ascii_digit())
+    {
+        Err(RegPinError::NeedsLetterAndDigit)
+    } else {
+        Ok(())
+    };
+    for c in &mut chars {
+        *c = '\0';
     }
-    if chars.len() > ALPHANUMERIC_PIN_MAX_LEN {
-        return Err(RegPinError::TooLong);
-    }
-    if chars.iter().all(|c| *c == chars[0]) {
-        return Err(RegPinError::TooWeak);
-    }
-    if !chars.iter().any(|c| c.is_alphabetic()) || !chars.iter().any(|c| c.is_ascii_digit()) {
-        return Err(RegPinError::NeedsLetterAndDigit);
-    }
-    Ok(())
+    std::hint::black_box(&chars);
+    result
 }
 
 /// Stored registration-lock record. Serialised into the
@@ -145,11 +150,13 @@ pub fn create_registration_lock(
     SysRng
         .try_fill_bytes(&mut salt)
         .map_err(|e| anyhow::anyhow!("system RNG failed: {e}"))?;
-    let verifier = argon2_verifier(pin, &salt)?;
+    let mut verifier = argon2_verifier(pin, &salt)?;
+    let verifier_hex = to_hex(&verifier);
+    wipe_bytes(&mut verifier);
     Ok(RegistrationLockRecord {
         version: 1,
         salt_hex: to_hex(&salt),
-        verifier_hex: to_hex(&verifier),
+        verifier_hex,
         alphanumeric,
         lock_enabled: true,
         reminders_enabled: true,
@@ -171,18 +178,24 @@ impl RegistrationLockRecord {
                 remaining_millis: self.locked_until_millis - now_millis,
             };
         }
-        let correct = from_hex(&self.salt_hex)
-            .zip(from_hex(&self.verifier_hex))
-            .is_some_and(|(salt, expected)| {
-                argon2_verifier(pin, &salt).is_ok_and(|actual| {
-                    actual.len() == expected.len()
+        let correct = match (from_hex(&self.salt_hex), from_hex(&self.verifier_hex)) {
+            (Some(mut salt), Some(mut expected)) => {
+                let matched = argon2_verifier(pin, &salt).is_ok_and(|mut actual| {
+                    let equal = actual.len() == expected.len()
                         && actual
                             .iter()
                             .zip(expected.iter())
                             .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-                            == 0
-                })
-            });
+                            == 0;
+                    wipe_bytes(&mut actual);
+                    equal
+                });
+                wipe_bytes(&mut salt);
+                wipe_bytes(&mut expected);
+                matched
+            }
+            _ => false,
+        };
         if correct {
             self.failed_attempts = 0;
             self.locked_until_millis = 0;

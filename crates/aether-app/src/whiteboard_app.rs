@@ -27,12 +27,13 @@ use uuid::Uuid;
 
 use aether_messaging::envelope::{CustomFrame, Envelope};
 use aether_messaging::whiteboard::{
-    CanvasBook, CanvasOp, CanvasOutcome, CanvasPoint, clamp_point, segment_ops, simplify_points,
+    CanvasBook, CanvasOp, CanvasOutcome, CanvasPoint, canvas_text_char_ok, clamp_point,
+    segment_ops, simplify_points, text_ops,
 };
 
 use crate::{
-    AppState, AppWindow, CanvasStrokeItem, conversation_members, fan_out_envelope, is_bn,
-    local_file_from_picked, now_millis, open_conversation_id, run_picker_blocking,
+    AppState, AppWindow, CanvasStrokeItem, CanvasTextItem, conversation_members, fan_out_envelope,
+    is_bn, local_file_from_picked, now_millis, open_conversation_id, run_picker_blocking,
     send_envelope_to_peer,
 };
 
@@ -52,6 +53,9 @@ const PALETTE: [u32; 6] = [
 /// Width choices shared with the Slint width chips, by
 /// index, in normalised units.
 const WIDTHS: [u32; 3] = [30, 60, 130];
+/// Text sizes shared with the Slint size chips, by index,
+/// in normalised units (420 = 4.2% of board width).
+const TEXT_SIZES: [u32; 3] = [260, 420, 700];
 /// Minimum distance between kept pointer points.
 const MIN_POINT_DISTANCE: i32 = 35;
 
@@ -88,12 +92,14 @@ fn fan_out_op(state: &AppState, op: &CanvasOp) {
 fn paint(app: &AppWindow, state: &AppState, conversation_id: Uuid) {
     let book = load_book(state);
     let bn = is_bn(state);
-    let (items, status) = match book.board(conversation_id) {
+    let (items, text_items, status) = match book.board(conversation_id) {
         Some(board) => {
             let strokes = board.ordered_strokes();
+            let texts = board.ordered_texts();
             let authors: std::collections::BTreeSet<&str> = strokes
                 .iter()
                 .map(|stroke| stroke.author.as_str())
+                .chain(texts.iter().map(|text| text.author.as_str()))
                 .collect();
             let items: Vec<CanvasStrokeItem> = strokes
                 .iter()
@@ -107,14 +113,39 @@ fn paint(app: &AppWindow, state: &AppState, conversation_id: Uuid) {
                     width: f32::from(u16::try_from(stroke.width).unwrap_or(u16::MAX)),
                 })
                 .collect();
+            let text_items: Vec<CanvasTextItem> = texts
+                .iter()
+                .map(|text| CanvasTextItem {
+                    text: SharedString::from(text.text()),
+                    color: slint::Color::from_rgb_u8(
+                        u8::try_from((text.color >> 16) & 0xFF).unwrap_or(0),
+                        u8::try_from((text.color >> 8) & 0xFF).unwrap_or(0),
+                        u8::try_from(text.color & 0xFF).unwrap_or(0),
+                    ),
+                    x: f32::from(u16::try_from(text.position[0]).unwrap_or(0)),
+                    y: f32::from(u16::try_from(text.position[1]).unwrap_or(0)),
+                    size: f32::from(u16::try_from(text.size).unwrap_or(u16::MAX)),
+                })
+                .collect();
             let status = if bn {
-                format!("{}টি স্ট্রোক · {} জন এঁকেছেন", strokes.len(), authors.len())
+                format!(
+                    "{}টি স্ট্রোক · {}টি লেখা · {} জন এঁকেছেন",
+                    strokes.len(),
+                    texts.len(),
+                    authors.len()
+                )
             } else {
-                format!("{} strokes · {} people drew", strokes.len(), authors.len())
+                format!(
+                    "{} strokes · {} texts · {} people drew",
+                    strokes.len(),
+                    texts.len(),
+                    authors.len()
+                )
             };
-            (items, status)
+            (items, text_items, status)
         }
         None => (
+            Vec::new(),
             Vec::new(),
             if bn {
                 "এখনো কিছু আঁকা হয়নি — আঁকা শুরু করুন".to_string()
@@ -124,6 +155,7 @@ fn paint(app: &AppWindow, state: &AppState, conversation_id: Uuid) {
         ),
     };
     app.set_canvas_strokes(ModelRc::new(VecModel::from(items)));
+    app.set_canvas_texts(ModelRc::new(VecModel::from(text_items)));
     app.set_canvas_status(SharedString::from(status));
     app.set_canvas_preview(SharedString::default());
 }
@@ -176,6 +208,7 @@ pub(crate) fn handle_frame(
         if matches!(
             outcome,
             CanvasOutcome::SegmentApplied
+                | CanvasOutcome::TextApplied
                 | CanvasOutcome::Erased
                 | CanvasOutcome::Cleared
                 | CanvasOutcome::SnapshotMerged
@@ -211,6 +244,7 @@ pub(crate) fn handle_frame(
             });
         }
         CanvasOutcome::SegmentApplied
+        | CanvasOutcome::TextApplied
         | CanvasOutcome::Erased
         | CanvasOutcome::Cleared
         | CanvasOutcome::SnapshotMerged => {
@@ -294,6 +328,80 @@ fn finish_stroke(app: &AppWindow, state: &Arc<AppState>, color_index: i32, width
     paint(app, state, conversation_id);
 }
 
+/// Place a typed text label where the user tapped with
+/// the text tool: trim, refuse empty/control/bidi text
+/// with a localised status (nothing is sent), otherwise
+/// apply locally and fan the pieces out like a stroke.
+/// Length is unlimited — a long label is more pieces.
+#[allow(clippy::too_many_arguments)]
+fn place_text(
+    app: &AppWindow,
+    state: &Arc<AppState>,
+    text: &str,
+    color_index: i32,
+    size_index: i32,
+    x: f32,
+    y: f32,
+    board_width: f32,
+    board_height: f32,
+) {
+    let Some(conversation_id) = open_conversation_id(state) else {
+        return;
+    };
+    let bn = is_bn(state);
+    let trimmed = text.trim();
+    if trimmed.is_empty() || !trimmed.chars().all(canvas_text_char_ok) {
+        app.set_canvas_status(SharedString::from(if bn {
+            "আগে লেখা লিখুন, তারপর বোর্ডে চাপ দিয়ে বসান।"
+        } else {
+            "Type the text first, then tap the board to place it."
+        }));
+        return;
+    }
+    if board_width <= 0.0 || board_height <= 0.0 {
+        return;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let position = clamp_point(
+        (x / board_width * 10_000.0) as i32,
+        (y / board_height * 10_000.0) as i32,
+    );
+    let color = PALETTE
+        .get(usize::try_from(color_index).unwrap_or(usize::MAX))
+        .copied()
+        .unwrap_or(PALETTE[1]);
+    let size = TEXT_SIZES
+        .get(usize::try_from(size_index).unwrap_or(usize::MAX))
+        .copied()
+        .unwrap_or(TEXT_SIZES[1]);
+    let epoch = load_book(state)
+        .board(conversation_id)
+        .map_or(0, |board| board.epoch);
+    let ops = text_ops(
+        conversation_id,
+        Uuid::new_v4(),
+        &state.local_peer_id,
+        epoch,
+        color,
+        size,
+        position,
+        trimmed,
+        now_millis(),
+    );
+    {
+        let _guard = BOOK_LOCK.lock();
+        let mut book = load_book(state);
+        for op in &ops {
+            book.apply(&state.local_peer_id, op);
+        }
+        save_book(state, &book);
+    }
+    for op in &ops {
+        fan_out_op(state, op);
+    }
+    paint(app, state, conversation_id);
+}
+
 /// Export the open board as an image file (`save-png`,
 /// `share-png` or `save-svg` from the overlay row).
 /// Rendering runs on a background thread (a full board at
@@ -316,7 +424,9 @@ fn export_board(state: &Arc<AppState>, weak: &Weak<AppWindow>, kind: &str) {
         return;
     };
     let board = load_book(state).board(conversation_id).cloned();
-    let Some(board) = board.filter(|board| !board.ordered_strokes().is_empty()) else {
+    let Some(board) = board
+        .filter(|board| !board.ordered_strokes().is_empty() || !board.ordered_texts().is_empty())
+    else {
         set_status(
             weak,
             "Nothing drawn yet — draw something before exporting.",
@@ -606,7 +716,28 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
         }
     });
 
-    // Undo: erase our own most recent stroke.
+    // Text tool: tap places the typed label there.
+    let weak: Weak<AppWindow> = app.as_weak();
+    let state_clone = state.clone();
+    app.on_canvas_text_place(
+        move |text, color_index, size_index, x, y, board_width, board_height| {
+            if let Some(app) = weak.upgrade() {
+                place_text(
+                    &app,
+                    &state_clone,
+                    text.as_str(),
+                    color_index,
+                    size_index,
+                    x,
+                    y,
+                    board_width,
+                    board_height,
+                );
+            }
+        },
+    );
+
+    // Undo: erase our own most recent stroke or text.
     let weak: Weak<AppWindow> = app.as_weak();
     let state_clone = state.clone();
     app.on_canvas_undo(move || {
@@ -615,7 +746,7 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
         };
         let stroke_id = load_book(&state_clone)
             .board(conversation_id)
-            .and_then(|board| board.last_stroke_by(&state_clone.local_peer_id));
+            .and_then(|board| board.last_item_by(&state_clone.local_peer_id));
         let Some(stroke_id) = stroke_id else {
             return;
         };
@@ -689,6 +820,7 @@ mod tests {
         // index; keep both sides in sync.
         assert_eq!(PALETTE.len(), 6);
         assert_eq!(WIDTHS, [30, 60, 130]);
+        assert_eq!(TEXT_SIZES, [260, 420, 700]);
         assert_eq!(PALETTE[1], 0x2C_6BED);
     }
 }
