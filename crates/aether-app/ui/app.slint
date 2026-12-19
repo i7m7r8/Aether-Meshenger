@@ -607,6 +607,26 @@ struct EmojiRowItem {
     cells: [EmojiCellItem],
 }
 
+// One measured storage category (Settings → Data & storage):
+// localised label, "size · N files" detail from Rust, and the
+// share of the total for the usage bar (0..1).
+struct StorageCategoryItem {
+    label: string,
+    detail: string,
+    fraction: float,
+}
+
+// One chat in the largest-chats list: title, "size · N
+// messages" detail, media sub-line ("" when none), and
+// whether the delete-media button shows at all.
+struct StorageChatItem {
+    chat-id: string,
+    title: string,
+    detail: string,
+    media-detail: string,
+    has-media: bool,
+}
+
 export component AppWindow inherits Window {
     title: S.app-title;
     preferred-width: 1100px;
@@ -965,6 +985,13 @@ export component AppWindow inherits Window {
     // decline. Empty hides the panel.
     in-out property <string> call-diagnostics-code: "";
     in-out property <string> call-diagnostics-text: "";
+    // Group-leg failure diagnostics panel (Rust
+    // `GroupLegDiagBook`): stage code + localised summary
+    // naming each failed neighbour leg, set while the
+    // group call is live (and kept after it ends) until
+    // the next group call replaces it. Empty hides it.
+    in-out property <string> group-leg-diagnostics-code: "";
+    in-out property <string> group-leg-diagnostics-text: "";
     in-out property <string> settings-error: "";
     in-out property <string> busy-text: "";
     in-out property <string> relay-warning: "";
@@ -1228,6 +1255,8 @@ export component AppWindow inherits Window {
 
     // settings (loaded from the store, saved on Save)
     in-out property <string> display-name: "";
+    // Signed key-rotation handover paste field (Settings).
+    in-out property <string> key-rotation-input: "";
     in-out property <bool> notifications: true;
     // Notification profiles (Settings): list + editor state,
     // filled by Rust from the encrypted profile book.
@@ -1428,6 +1457,20 @@ export component AppWindow inherits Window {
     // one marked. `active-reaction-emoji` is the emoji the
     // reaction picker shows, taken from the active set.
     in-out property <[EmojiSetItem]> emoji-sets: [];
+    // Data & storage (Settings): measured totals, category
+    // bars, largest chats and cleanup sizes from Rust
+    // (`storage_usage_app`). `storage-armed` is the cleanup
+    // kind awaiting its confirming second tap ("" = none;
+    // "cache" | "exports" | "orphans" | "chat-media:<id>").
+    in-out property <string> storage-total-text: "";
+    in-out property <string> storage-free-text: "";
+    in-out property <string> storage-status: "";
+    in-out property <[StorageCategoryItem]> storage-categories: [];
+    in-out property <[StorageChatItem]> storage-chats: [];
+    in-out property <string> storage-cache-text: "";
+    in-out property <string> storage-exports-text: "";
+    in-out property <string> storage-orphan-text: "";
+    in-out property <string> storage-armed: "";
     in-out property <[string]> active-reaction-emoji: ["❤", "👍", "😂", "😮", "😢", "🙏"];
     // New-set form fields (Settings): the name and the emoji
     // list (emoji separated by spaces).
@@ -1504,6 +1547,10 @@ export component AppWindow inherits Window {
     callback rename-emoji-set(string, string);
     callback delete-emoji-set(string);
     callback set-active-emoji-set(string);
+    // Data & storage: re-measure, and run a confirmed cleanup
+    // ("cache" | "exports" | "orphans" | "chat-media:<id>").
+    callback refresh-storage-usage();
+    callback storage-cleanup(string);
     // Full emoji sheet: open (true = reaction mode), search,
     // category tab, skin-tone selector, pick bookkeeping
     // (recents), and the composer backspace key.
@@ -1550,12 +1597,14 @@ export component AppWindow inherits Window {
     callback toggle-screen-share();
     callback toggle-speakerphone();
     callback copy-call-diagnostics();
+    callback copy-group-leg-diagnostics();
     callback save-settings(string, bool, bool, bool, string, string, bool, string, string, string, bool, bool, bool);
     callback register-push();
     callback unregister-push();
     callback copy-push-endpoint();
     callback open-notification-settings();
     callback open-full-screen-settings();
+    callback open-app-permissions();
     callback dismiss-dht-notice();
     callback dismiss-equivocation-warning();
     callback copy-equivocation-proof();
@@ -1575,6 +1624,9 @@ export component AppWindow inherits Window {
     callback copy-safety-number();
     callback unmark-safety-verified();
     callback copy-invite();
+    callback copy-rotation-request();
+    callback sign-rotation-statement(string);
+    callback import-rotation-statement(string);
     // QR scanner + instant S.my-qr (Contacts page).
     callback start-qr-scan();
     callback cancel-qr-scan();
@@ -6812,6 +6864,62 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                 }
+                                // Group-leg failure diagnostics:
+                                // which neighbour leg failed and
+                                // at which stage, while the call
+                                // stays up. Copyable anonymised
+                                // report (leg-1, leg-2, …).
+                                if group-leg-diagnostics-text != "": Rectangle {
+                                    width: parent.width;
+                                    background: col-scrim;
+                                    border-radius: 12px;
+                                    VerticalLayout {
+                                        padding: 12px;
+                                        spacing: 6px;
+                                        Text {
+                                            text: S.group-leg-diagnostics;
+                                            font-size: 13px * Theme.font-scale;
+                                            font-weight: 700;
+                                            color: white;
+                                            wrap: word-wrap;
+                                        }
+                                        Text {
+                                            text: group-leg-diagnostics-text;
+                                            accessible-role: text;
+                                            accessible-live-region: polite;
+                                            accessible-label: group-leg-diagnostics-text;
+                                            font-size: 12px * Theme.font-scale;
+                                            color: col-on-dark-2;
+                                            wrap: word-wrap;
+                                        }
+                                        Text {
+                                            text: S.call-diagnostics-note;
+                                            font-size: 11px * Theme.font-scale;
+                                            color: col-on-dark-2;
+                                            wrap: word-wrap;
+                                        }
+                                        Rectangle {
+                                            height: 44px;
+                                            border-radius: 22px;
+                                            background: col-accent;
+                                            Text {
+                                                text: S.call-diagnostics-copy;
+                                                font-size: 13px * Theme.font-scale;
+                                                font-weight: 700;
+                                                color: col-on-accent;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                                wrap: word-wrap;
+                                            }
+                                            TouchArea {
+                                                accessible-role: button;
+                                                accessible-label: S.call-diagnostics-copy;
+                                                accessible-action-default => { root.copy-group-leg-diagnostics(); }
+                                                clicked => { root.copy-group-leg-diagnostics(); }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -7137,6 +7245,57 @@ export component AppWindow inherits Window {
                                 selection-foreground-color: col-on-accent;
                             }
                         }
+                        Text { text: S.key-rotation-heading; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; wrap: word-wrap; }
+                        Text { text: S.key-rotation-note; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        Rectangle {
+                            height: 48px;
+                            background: col-accent;
+                            border-radius: 8px;
+                            Text { text: S.key-rotation-copy-request; font-size: 14px * Theme.font-scale; font-weight: 600; color: white; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                            TouchArea {
+                                accessible-role: button;
+                                accessible-label: S.key-rotation-copy-request;
+                                accessible-action-default => { root.copy-rotation-request(); } clicked => { root.copy-rotation-request(); } }
+                        }
+                        Text { text: S.key-rotation-input-label; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; }
+                        Rectangle {
+                            height: 48px;
+                            background: col-raised;
+                            border-radius: 12px;
+                            key-rotation-field := TextInput {
+                                accessible-label: S.key-rotation-input-label;
+                                x: 12px;
+                                width: parent.width - 24px;
+                                height: parent.height;
+                                min-width: 0px;
+                                text <=> key-rotation-input;
+                                font-size: 13px * Theme.font-scale;
+                                color: col-text;
+                                vertical-alignment: center;
+                                selection-background-color: col-accent;
+                                selection-foreground-color: col-on-accent;
+                            }
+                        }
+                        Rectangle {
+                            height: 48px;
+                            background: col-btn;
+                            border-radius: 8px;
+                            Text { text: S.key-rotation-sign; font-size: 14px * Theme.font-scale; font-weight: 600; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                            TouchArea {
+                                accessible-role: button;
+                                accessible-label: S.key-rotation-sign;
+                                accessible-action-default => { root.sign-rotation-statement(key-rotation-input); } clicked => { root.sign-rotation-statement(key-rotation-input); } }
+                        }
+                        Rectangle {
+                            height: 48px;
+                            background: col-btn;
+                            border-radius: 8px;
+                            Text { text: S.key-rotation-import; font-size: 14px * Theme.font-scale; font-weight: 600; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                            TouchArea {
+                                accessible-role: button;
+                                accessible-label: S.key-rotation-import;
+                                accessible-action-default => { root.import-rotation-statement(key-rotation-input); } clicked => { root.import-rotation-statement(key-rotation-input); } }
+                        }
                     }
                     // --- Calls & media ---
                     VerticalLayout {
@@ -7379,6 +7538,15 @@ export component AppWindow inherits Window {
                                 accessible-label: S.open-full-screen-settings;
                                 accessible-action-default => { root.open-full-screen-settings(); } clicked => { root.open-full-screen-settings(); } }
                         }
+                        if is-android: Rectangle {
+                            height: 48px; background: col-btn; border-radius: 8px;
+                            Text { text: S.open-app-permissions; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                            TouchArea {
+                                accessible-role: button;
+                                accessible-label: S.open-app-permissions;
+                                accessible-action-default => { root.open-app-permissions(); } clicked => { root.open-app-permissions(); } }
+                        }
+                        if is-android: Text { text: S.open-app-permissions-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         if push-endpoint != "": Text { text: S.push-endpoint-label + push-endpoint; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         HorizontalLayout {
                             spacing: 8px;
@@ -8411,6 +8579,99 @@ export component AppWindow inherits Window {
                                 : equivocation-import-code == "unconfirmed" ? col-amber
                                 : col-text2;
                             accessible-label: equivocation-import-result;
+                        }
+                    }
+                    // --- Data & storage ---
+                    VerticalLayout {
+                        spacing: 8px;
+                        Text { text: S.storage-heading; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-text2; }
+                        Rectangle { height: 1px; background: col-hairline; }
+                        Text { text: S.storage-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        if storage-total-text != "": Text { text: storage-total-text; font-size: 18px * Theme.font-scale; font-weight: 600; color: col-text; wrap: word-wrap; }
+                        if storage-free-text != "": Text { text: storage-free-text; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        for cat in storage-categories: VerticalLayout {
+                            spacing: 4px;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Text { text: cat.label; font-size: 13px * Theme.font-scale; color: col-text; horizontal-stretch: 1; min-width: 0px; overflow: elide; }
+                                Text { text: cat.detail; font-size: 12px * Theme.font-scale; color: col-text2; }
+                            }
+                            Rectangle {
+                                height: 6px; background: col-raised; border-radius: 3px;
+                                accessible-role: progress-indicator;
+                                accessible-label: cat.label + " — " + cat.detail;
+                                accessible-value: Math.round(cat.fraction * 100) + "%";
+                                accessible-value-minimum: 0;
+                                accessible-value-maximum: 100;
+                                Rectangle { x: 0px; width: parent.width * cat.fraction; height: parent.height; background: col-accent; border-radius: 3px; }
+                            }
+                        }
+                        Rectangle {
+                            width: 180px; height: 48px; background: col-btn; border-radius: 8px;
+                            Text { text: S.storage-refresh; font-size: 14px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; }
+                            TouchArea {
+                                accessible-role: button;
+                                accessible-label: S.storage-refresh;
+                                accessible-action-default => { storage-armed = ""; root.refresh-storage-usage(); }
+                                clicked => { storage-armed = ""; root.refresh-storage-usage(); } }
+                        }
+                        if storage-status != "": Text { text: storage-status; accessible-role: text; accessible-live-region: polite; font-size: 12px * Theme.font-scale; color: col-success; wrap: word-wrap; }
+                        // Cleanup actions: first tap arms, second
+                        // tap runs (Rust reports measured freed
+                        // bytes). Sizes are Rust-measured.
+                        Text { text: S.storage-clear-cache-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        Rectangle {
+                            height: 48px; background: storage-armed == "cache" ? col-danger-bg : col-btn; border-radius: 8px;
+                            Text { text: (storage-armed == "cache" ? S.storage-confirm : S.storage-clear-cache) + " · " + storage-cache-text; font-size: 14px * Theme.font-scale; color: storage-armed == "cache" ? col-danger : col-on-chip; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+                            TouchArea {
+                                accessible-role: button;
+                                accessible-label: S.storage-clear-cache;
+                                accessible-action-default => { if storage-armed == "cache" { root.storage-cleanup("cache"); } else { storage-armed = "cache"; } }
+                                clicked => { if storage-armed == "cache" { root.storage-cleanup("cache"); } else { storage-armed = "cache"; } } }
+                        }
+                        Text { text: S.storage-clear-exports-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        Rectangle {
+                            height: 48px; background: storage-armed == "exports" ? col-danger-bg : col-btn; border-radius: 8px;
+                            Text { text: (storage-armed == "exports" ? S.storage-confirm : S.storage-clear-exports) + " · " + storage-exports-text; font-size: 14px * Theme.font-scale; color: storage-armed == "exports" ? col-danger : col-on-chip; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+                            TouchArea {
+                                accessible-role: button;
+                                accessible-label: S.storage-clear-exports;
+                                accessible-action-default => { if storage-armed == "exports" { root.storage-cleanup("exports"); } else { storage-armed = "exports"; } }
+                                clicked => { if storage-armed == "exports" { root.storage-cleanup("exports"); } else { storage-armed = "exports"; } } }
+                        }
+                        Text { text: S.storage-delete-orphans-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        Rectangle {
+                            height: 48px; background: storage-armed == "orphans" ? col-danger-bg : col-btn; border-radius: 8px;
+                            Text { text: (storage-armed == "orphans" ? S.storage-confirm : S.storage-delete-orphans) + " · " + storage-orphan-text; font-size: 14px * Theme.font-scale; color: storage-armed == "orphans" ? col-danger : col-on-chip; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+                            TouchArea {
+                                accessible-role: button;
+                                accessible-label: S.storage-delete-orphans;
+                                accessible-action-default => { if storage-armed == "orphans" { root.storage-cleanup("orphans"); } else { storage-armed = "orphans"; } }
+                                clicked => { if storage-armed == "orphans" { root.storage-cleanup("orphans"); } else { storage-armed = "orphans"; } } }
+                        }
+                        Text { text: S.storage-largest-chats; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; }
+                        Text { text: S.storage-chats-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        Text { text: S.storage-delete-chat-media-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        for chat in storage-chats: Rectangle {
+                            height: 56px; background: col-raised; border-radius: 12px;
+                            HorizontalLayout {
+                                spacing: 8px; padding-left: 12px; padding-right: 12px;
+                                VerticalLayout {
+                                    horizontal-stretch: 1; min-width: 0px; alignment: center;
+                                    Text { text: chat.title; font-size: 14px * Theme.font-scale; color: col-text; overflow: elide; }
+                                    Text { text: chat.detail + (chat.media-detail != "" ? " · " + chat.media-detail : ""); font-size: 11px * Theme.font-scale; color: col-text2; overflow: elide; }
+                                }
+                                if chat.has-media: Rectangle {
+                                    width: 112px; height: 40px; background: storage-armed == "chat-media:" + chat.chat-id ? col-danger-bg : col-btn; border-radius: 20px;
+                                    Text { text: storage-armed == "chat-media:" + chat.chat-id ? S.storage-confirm : S.storage-delete-chat-media; font-size: 12px * Theme.font-scale; color: storage-armed == "chat-media:" + chat.chat-id ? col-danger : col-on-chip; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+                                    TouchArea {
+                                        y: -4px; height: 48px;
+                                        accessible-role: button;
+                                        accessible-label: S.storage-delete-chat-media + " — " + chat.title;
+                                        accessible-action-default => { if storage-armed == "chat-media:" + chat.chat-id { root.storage-cleanup("chat-media:" + chat.chat-id); } else { storage-armed = "chat-media:" + chat.chat-id; } }
+                                        clicked => { if storage-armed == "chat-media:" + chat.chat-id { root.storage-cleanup("chat-media:" + chat.chat-id); } else { storage-armed = "chat-media:" + chat.chat-id; } } }
+                                }
+                            }
                         }
                     }
                     // --- Backup & security ---

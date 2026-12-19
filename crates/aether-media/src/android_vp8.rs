@@ -5,7 +5,7 @@
 //! is built against: the pipeline's Android video sender
 //! (`pipeline.rs`, `VideoTrackSender`) creates this encoder for
 //! the resolved tier — resolved by `video_send::resolve_video_tier`
-//! against [`platform_video_caps`], which probes the device
+//! against [`platform_video_caps`](crate::video_send::platform_video_caps), which probes the device
 //! through [`vp8_encoder_supported`] /
 //! [`max_supported_resolution`] below — and feeds it planar YUV,
 //! packetising the output as RFC 7741 packets on the video track.

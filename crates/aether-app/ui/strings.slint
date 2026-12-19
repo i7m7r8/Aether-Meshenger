@@ -326,6 +326,7 @@ export global S {
     out property <string> call-diagnostics: bn ? "কেন কলটি যুক্ত হলো না" : "Why the call didn't connect";
     out property <string> call-diagnostics-copy: bn ? "ডায়াগনস্টিক রিপোর্ট কপি করুন" : "Copy diagnostics report";
     out property <string> call-diagnostics-note: bn ? "রিপোর্টে পিয়ার আইডি বা IP থাকে না।" : "The report contains no peer id or IP.";
+    out property <string> group-leg-diagnostics: bn ? "কেন গ্রুপ সংযোগটি যুক্ত হলো না" : "Why a group leg didn't connect";
     out property <string> incoming-hint: bn ? "উত্তর দিতে গ্রহণ করুন, অথবা কেটে দিতে প্রত্যাখ্যান করুন। আপনি বেছে না নেওয়া পর্যন্ত কল ধরা হবে না।" : "Accept to answer, or decline to hang up. The call is not answered until you choose.";
     out property <string> peer-sharing-screen: bn ? "পিয়ার স্ক্রিন শেয়ার করছেন" : "Peer is sharing their screen";
     out property <string> peer-sharing-waiting: bn ? "পিয়ার স্ক্রিন শেয়ার করছেন — ভিডিওর অপেক্ষায়…" : "Peer is sharing their screen — waiting for video…";
@@ -546,6 +547,12 @@ export global S {
     out property <string> create-set: bn ? "সেট তৈরি করুন" : "Create set";
     out property <string> profile-identity-heading: bn ? "প্রোফাইল ও পরিচয়" : "PROFILE & IDENTITY";
     out property <string> display-name-label: bn ? "প্রদর্শন নাম:" : "Display name:";
+    out property <string> key-rotation-heading: bn ? "Reinstall / নতুন ফোনে পরিচয় handover" : "Reinstall / new-phone identity handover";
+    out property <string> key-rotation-note: bn ? "নতুন ফোনে: rotation request কপি করে পুরনো ফোনে দিন। পুরনো ফোনে: request পেস্ট করে statement সই করুন, তারপর statement নতুন ফোনে পেস্ট করে import করুন। যোগাযোগরা তখন নতুন ফোনকে পুরনো যোগাযোগ হিসেবে চিনবেন; সেফটি নম্বর বদলালে তাঁদের আবার মেলাতে হবে। পুরনো ফোন হারিয়ে গেলে সই করা যায় না।" : "On the new phone: copy a rotation request and give it to the old phone. On the old phone: paste the request and sign a statement, then paste that statement back on the new phone and import it. Contacts then recognise the new phone as the old contact; if the safety number changed they must compare it again. A lost old phone cannot sign.";
+    out property <string> key-rotation-copy-request: bn ? "Rotation request কপি করুন (নতুন ফোন)" : "Copy rotation request (new phone)";
+    out property <string> key-rotation-input-label: bn ? "Rotation request / statement পেস্ট করুন:" : "Paste rotation request / statement:";
+    out property <string> key-rotation-sign: bn ? "Statement সই করে কপি করুন (পুরনো ফোন)" : "Sign statement and copy (old phone)";
+    out property <string> key-rotation-import: bn ? "Statement import করুন (নতুন ফোন)" : "Import statement (new phone)";
     out property <string> calls-media-heading: bn ? "কল ও মিডিয়া" : "CALLS & MEDIA";
     out property <string> max-video-quality-note: bn ? "সর্বোচ্চ ভিডিও মান — কল এনকোডার এটি ব্যবহার করে, ডিভাইসের সক্ষমতা অনুযায়ী মানিয়ে নেয় (4K-এর জন্য এনকোড করতে পারে এমন ডিভাইস লাগবে; নাহলে কল সর্বোচ্চ সম্ভব স্তরে চলবে এবং তা জানাবে):" : "Max video quality — the call encoder uses this, adapting to what the device can do (4K needs a device that can encode it; otherwise the call runs the highest tier it can and says so):";
     out property <string> network-discovery-heading: bn ? "নেটওয়ার্ক ও আবিষ্কার" : "NETWORK & DISCOVERY";
@@ -601,6 +608,8 @@ export global S {
     out property <string> register-push: bn ? "পুশ নিবন্ধন করুন" : "Register push";
     out property <string> open-notification-settings: bn ? "নোটিফিকেশন সেটিংস খুলুন" : "Open notification settings";
     out property <string> open-full-screen-settings: bn ? "ফুল-স্ক্রিন কল অনুমতি দিন" : "Allow full-screen calls";
+    out property <string> open-app-permissions: bn ? "অ্যাপ অনুমতি (ক্যামেরা, মাইক, লোকেশন)" : "App permissions (camera, mic, location)";
+    out property <string> open-app-permissions-note: bn ? "কোনো অনুমতি স্থায়ীভাবে বন্ধ থাকলে সিস্টেম আর জিজ্ঞেস করবে না — এখান থেকে Android সেটিংসে গিয়ে চালু করুন।" : "If a permission was permanently denied, Android will not ask again — turn it back on in system Settings from here.";
     out property <string> unregister: bn ? "নিবন্ধন বাতিল করুন" : "Unregister";
     out property <string> copy-endpoint: bn ? "এন্ডপয়েন্ট কপি করুন" : "Copy endpoint";
     out property <string> read-receipts: bn ? "পড়ার রসিদ" : "Read receipts";
@@ -751,6 +760,21 @@ export global S {
     out property <string> local-network-rationale: bn ? "একই Wi-Fi-তে কাছের পিয়ার খুঁজতে ও সরাসরি LAN সংযোগের জন্য স্থানীয় নেটওয়ার্ক অনুমতি লাগবে (Android 17)। না দিলেও ইন্টারনেট P2P চলবে, শুধু LAN আবিষ্কার বন্ধ থাকবে।" : "Local network permission (Android 17) lets Aether find nearby peers on your Wi-Fi and connect directly over LAN. Denying it only turns off LAN discovery — internet P2P keeps working.";
     out property <string> local-network-denied: bn ? "LAN আবিষ্কার বন্ধ — স্থানীয় নেটওয়ার্ক অনুমতি দেওয়া হয়নি। সেটিংস → অ্যাপ → AetherMesh → অনুমতি → কাছের ডিভাইস থেকে চালু করুন, অথবা invite দিয়ে পিয়ার যোগ করুন।" : "LAN discovery is off — local network permission was not granted. Enable it in Settings → Apps → AetherMesh → Permissions → Nearby devices, or add peers with an invite instead.";
     out property <string> loading-identity: bn ? "পরিচয় লোড হচ্ছে…" : "loading identity…";
+    // Data & storage (Settings): measured usage + safe cleanup.
+    out property <string> storage-heading: bn ? "ডেটা ও স্টোরেজ" : "DATA & STORAGE";
+    out property <string> storage-note: bn ? "এই ডিভাইসে Aether আসলে যতটা জায়গা নিয়েছে, মেপে দেখানো হচ্ছে। পরিচয়, চাবি আর ডেটাবেস এখান থেকে কখনো মোছা হয় না। মোছার আগে আবার চাপ দিয়ে নিশ্চিত করতে হয়।" : "Measured on this device — what Aether actually holds here. Identity, keys and the database are never deleted from here. Every cleanup asks for a second tap to confirm.";
+    out property <string> storage-refresh: bn ? "আবার মাপুন" : "Measure again";
+    out property <string> storage-largest-chats: bn ? "সবচেয়ে বড় চ্যাট" : "Largest chats";
+    out property <string> storage-chats-note: bn ? "চ্যাট অনুযায়ী হিসাব বার্তার লেখা আর সেই চ্যাটের মিডিয়ার আকার যোগ করে; একই মিডিয়া দুই চ্যাটে থাকলে দুই জায়গাতেই ধরা হয়। উপরের মোট হিসাব ডিস্কের আসল মাপ।" : "Per-chat figures add message text and the size of media that chat references; media in two chats counts in both. The total above is the real on-disk measure.";
+    out property <string> storage-delete-chat-media: bn ? "মিডিয়া মুছুন" : "Delete media";
+    out property <string> storage-delete-chat-media-note: bn ? "চ্যাটের মিডিয়া মুছলে বার্তাগুলো থেকে যায়, শুধু এই ডিভাইসের ফাইলগুলো যায়। অন্য চ্যাটে বা স্টিকার প্যাকে দরকারি ফাইল, আর ডেটা ফোল্ডারের বাইরের আপনার নিজের ফাইল, কখনো মোছা হয় না।" : "Deleting a chat's media keeps its messages and removes only this device's files. Files another chat or a sticker pack still needs, and your own files outside the data folder, are never deleted.";
+    out property <string> storage-clear-cache: bn ? "ক্যাশ ও অস্থায়ী ফাইল মুছুন" : "Clear cache & temporary files";
+    out property <string> storage-clear-cache-note: bn ? "স্টোরি ভিডিওর ক্যাশ, শেয়ারের কপি আর এক দিনের বেশি পুরনো অসমাপ্ত ডাউনলোড। চলমান ডাউনলোডে হাত পড়ে না।" : "Story-video cache, share copies and unfinished downloads older than a day. A download in progress is never touched.";
+    out property <string> storage-clear-exports: bn ? "রপ্তানির কপি মুছুন" : "Delete export copies";
+    out property <string> storage-clear-exports-note: bn ? "প্রমাণ, হোয়াইটবোর্ড আর ট্রেইল রপ্তানির কপি — যেই অ্যাপে পাঠিয়েছেন, তার কাছে কপি আগেই আছে।" : "Proof, whiteboard and trail export copies — the app you sent them to already has its copy.";
+    out property <string> storage-delete-orphans: bn ? "অব্যবহৃত মিডিয়া ফাইল মুছুন" : "Delete unused media files";
+    out property <string> storage-delete-orphans-note: bn ? "কোনো বার্তার সঙ্গে যুক্ত নয় এমন মিডিয়া ফাইল, অন্তত এক ঘণ্টা পুরনো হলেই কেবল।" : "Media files no message references, only once they are at least an hour old.";
+    out property <string> storage-confirm: bn ? "নিশ্চিত? আবার চাপুন" : "Sure? Tap again";
     out property <string> app-title: bn ? "aether — বিশুদ্ধ P2P মেসেঞ্জার" : "aether — pure P2P messenger";
 
     // App updates (Settings → About, Signal style)
