@@ -129,7 +129,7 @@ pub fn advertise_addr() -> Ipv4Addr {
 /// the endpoint has no IPv4 direct address yet (its direct
 /// addresses are populated asynchronously after bind, so this can
 /// happen at startup in relay mode); the caller logs that fallback
-/// instead of inventing a port. Kept separate from [`Node::addr`]
+/// instead of inventing a port. Kept separate from [`Node::addr`](crate::node::Node::addr)
 /// so the choice is unit-testable with a fake endpoint address.
 #[must_use]
 pub fn advertise_port(addr: &EndpointAddr) -> u16 {

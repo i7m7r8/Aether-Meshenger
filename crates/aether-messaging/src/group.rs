@@ -187,7 +187,7 @@ impl GroupSession {
     ///
     /// Returns an error if encryption fails.
     pub fn encrypt_message(&self, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
-        encrypt(&self.group_key, plaintext, aad).map_err(MessagingError::Crypto)
+        encrypt(&*self.group_key, plaintext, aad).map_err(MessagingError::Crypto)
     }
 
     /// Decrypt a group message under the current group key.
@@ -212,7 +212,7 @@ impl GroupSession {
         aad: &[u8],
     ) -> Result<RatchetMessage> {
         member_ratchet
-            .encrypt(&self.group_key, aad)
+            .encrypt(&*self.group_key, aad)
             .map_err(MessagingError::Crypto)
     }
 
@@ -239,7 +239,7 @@ impl GroupSession {
         for ratchet in member_ratchets.iter_mut() {
             out.push(
                 ratchet
-                    .encrypt(&self.group_key, aad)
+                    .encrypt(&*self.group_key, aad)
                     .map_err(MessagingError::Crypto)?,
             );
         }
@@ -283,7 +283,7 @@ impl GroupSession {
             let mut messages = Vec::with_capacity(chunk.len());
             let mut error = None;
             for ratchet in chunk.iter_mut() {
-                match ratchet.encrypt(&self.group_key, aad) {
+                match ratchet.encrypt(&*self.group_key, aad) {
                     Ok(message) => messages.push(message),
                     Err(crypto_error) => {
                         error = Some(MessagingError::Crypto(crypto_error));
@@ -498,8 +498,8 @@ mod tests {
         let mut keys = Vec::with_capacity(receivers.len());
         for (msg, receiver) in distributed.iter().zip(receivers.iter_mut()) {
             let key = GroupSession::receive_distributed_key(msg, receiver, b"group key").unwrap();
-            assert_eq!(key, group.group_key);
-            keys.push(key);
+            assert_eq!(*key, *group.group_key);
+            keys.push(*key);
         }
         let ct = group.encrypt_message(b"hello everyone", b"aad").unwrap();
         for key in &keys {

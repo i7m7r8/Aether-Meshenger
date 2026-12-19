@@ -1050,7 +1050,7 @@ pub fn read_gpx<R: std::io::BufRead>(
     let mut mode = Mode::Text;
     let mut tag: Vec<u8> = Vec::new();
     let mut text: Vec<u8> = Vec::new();
-    let mut tail: Vec<u8> = Vec::new(); // comment/CDATA end watch
+    let mut end_watch: Vec<u8> = Vec::new(); // comment/CDATA end watch
 
     let process_text = |raw: &[u8],
                         current: &mut Option<(GpxPointKind, RawGpxPoint)>,
@@ -1219,10 +1219,10 @@ pub fn read_gpx<R: std::io::BufRead>(
                         tag.push(byte);
                         if tag == b"!--" {
                             mode = Mode::Comment;
-                            tail.clear();
+                            end_watch.clear();
                         } else if tag == b"![CDATA[" {
                             mode = Mode::Cdata;
-                            tail.clear();
+                            end_watch.clear();
                         } else if tag.len() > MAX_TAG_BYTES {
                             // Junk tag: drop it and resync on
                             // the next '<' as text.
@@ -1232,25 +1232,25 @@ pub fn read_gpx<R: std::io::BufRead>(
                     }
                 }
                 Mode::Comment => {
-                    tail.push(byte);
-                    if tail.len() > 3 {
-                        tail.remove(0);
+                    end_watch.push(byte);
+                    if end_watch.len() > 3 {
+                        end_watch.remove(0);
                     }
-                    if tail == b"-->" {
-                        tail.clear();
+                    if end_watch == b"-->" {
+                        end_watch.clear();
                         mode = Mode::Text;
                     }
                 }
                 Mode::Cdata => {
-                    tail.push(byte);
-                    if tail.len() > 3 {
-                        let overflow = tail.remove(0);
+                    end_watch.push(byte);
+                    if end_watch.len() > 3 {
+                        let overflow = end_watch.remove(0);
                         if text.len() < MAX_TEXT_BYTES {
                             text.push(overflow);
                         }
                     }
-                    if tail == b"]]>" {
-                        tail.clear();
+                    if end_watch == b"]]>" {
+                        end_watch.clear();
                         mode = Mode::Text;
                     }
                 }
@@ -1918,7 +1918,7 @@ mod tests {
         // distance, one kept point.
         for i in 0..10u32 {
             trail.record(point(
-                23.8103 + f64::from(i) * 0.000005,
+                23.8103 + f64::from(i) * 0.000_005,
                 90.4125,
                 15.0,
                 u64::from(i) * 5_000,

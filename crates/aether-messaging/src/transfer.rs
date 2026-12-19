@@ -33,7 +33,6 @@ pub const CHUNK_SIZE: usize = 64 * 1024;
 /// No fixed file-size limit: `total_chunks_for` only fails
 /// when the chunk count itself overflows the `u32` wire field
 /// (past ~256 TiB at 64 KiB chunks).
-
 /// Byte offset of chunk `index` in the reassembled file / partial
 /// blob: chunks are fixed-size, so a resumed download writes each
 /// chunk at its own offset and the partial file is always

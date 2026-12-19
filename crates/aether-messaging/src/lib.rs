@@ -22,7 +22,8 @@
 //!   key distributed over each member's 1:1 ratchet — see
 //!   `group.rs`); large Telegram-scale groups (thousands of members,
 //!   with a server fan-out) are a known limitation — see README.md.
-//! - Delivery / read receipts, typing indicators, online retry.
+//! - Delivery / read receipts, typing indicators, online retry,
+//!   public-DHT mailbox delivery for unreachable recipients.
 //!
 //! Message editing / deletion propagation and disappearing messages
 //! are implemented in `edit`, `delete`, `pins` and `disappearing` (Telegram
@@ -36,9 +37,6 @@ pub mod contact;
 pub mod cover;
 pub mod delete;
 pub mod delivery_planner;
-pub mod dht_mailbox;
-pub mod dht_seed_keeper;
-pub mod dht_storage_check;
 pub mod disappearing;
 pub mod drafts;
 pub mod edit;
@@ -70,9 +68,7 @@ pub mod schedule;
 pub mod seen;
 pub mod session;
 pub mod sos;
-pub mod sos_mailbox;
 pub mod stories;
-pub mod story_dht_mailbox;
 pub mod transfer;
 pub mod types;
 pub mod typing;
@@ -102,20 +98,6 @@ pub use cover::{
     COVER_DECOY_KIND, CoverGates, CoverLevel, CoverScheduler, decoy_payload_json, is_cover_decoy,
 };
 pub use delete::{DeleteScope, delete_for_everyone, delete_for_me};
-pub use dht_mailbox::{
-    DEFAULT_MAILBOX_TTL_MILLIS, MAILBOX_EPOCH_MILLIS, MAILBOX_POLL_INTERVAL_MILLIS,
-    MAILBOX_REPUBLISH_INTERVAL_MILLIS, MANIFEST_SLOTS, MAX_MAILBOX_TTL_MILLIS, MailboxError,
-    MailboxInboxBook, MailboxManifest, MailboxOutboxBook, MailboxOutboxEntry, MailboxPayloadKind,
-    MailboxPublishReceipt, MailboxRecordReceipt, MailboxRecordRole, MailboxSegmentManifest,
-    MailboxStreamingDeposit, ManifestSlotState, SEGMENT_CHUNKS, SEGMENT_PLAINTEXT_BYTES,
-    SEGMENT_SEALED_BYTES, SealedPayload, SealedSegment, ack_manifest_slot, fetch_payload,
-    fetch_payload_to_writer, mailbox_epoch, publish_payload, publish_payload_streaming,
-    read_manifest_slot, seal_payload,
-};
-pub use dht_storage_check::{
-    SeedEntry, StorageAction, StorageCheckEnv, StorageHealth, StorageHealthBook,
-    StorageHealthSummary, assess as assess_storage, ensure_seeded, health_summary, summarise,
-};
 pub use disappearing::{
     DISAPPEARING_TIMER_FRAME_KIND, DISAPPEARING_TIMER_PRESETS_SECS, DisappearingTimerFrame,
     assign_expiry, expired_message_ids, expiry_for, is_expired, set_timer, sweep_expired,
@@ -202,21 +184,11 @@ pub use sos::{
     SosBook, SosCancel, SosDecision, SosKind, SosLocation, SosLocationUpdate, SosRecord,
     SosUpdateDecision, TrustedCircle,
 };
-pub use sos_mailbox::{
-    SOS_MAILBOX_KIND, is_sos_frame_kind, parse_sos_mailbox_payload, sos_deposit_ttl_millis,
-    sos_location_update_identity, sos_mailbox_payload,
-};
 pub use stories::{
     MAX_STORY_MEDIA_TOTAL_BYTES, MAX_STORY_PHOTO_BYTES, MAX_STORY_VIDEO_BYTES, STORY_CHUNK_BYTES,
     STORY_COLOR_COUNT, STORY_KIND, STORY_MAX_FUTURE_SKEW_MILLIS, STORY_TTL_MILLIS, Story,
     StoryAction, StoryBook, StoryFrame, StoryMedia, StoryMediaKind, StoryOutcome, StoryPrivacy,
     StoryRing, story_chunk_b64, story_chunk_bytes,
-};
-pub use story_dht_mailbox::{
-    STORY_DHT_EPOCH_MILLIS, STORY_DHT_POLL_INTERVAL_MILLIS, STORY_DHT_REPUBLISH_INTERVAL_MILLIS,
-    STORY_DHT_SLOTS, StoryDhtDeposit, StoryDhtError, StoryDhtManifest, StoryManifestSlotState,
-    ack_story_manifest_slot, fetch_story_deposit, publish_story_deposit, read_story_manifest_slot,
-    story_dht_epoch,
 };
 pub use transfer::{
     CHUNK_SIZE, Chunk, ChunkReader, DownloadState, FileTransfer, Reassembler, ResumeState,

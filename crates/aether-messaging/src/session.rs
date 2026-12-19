@@ -23,7 +23,7 @@
 //!
 //! Rekeying: [`MessagingSession::rekey`] rotates the ratchet's DH
 //! keys in place (see `Ratchet::rekey`), automatically also after
-//! [`REKEY_AFTER_MESSAGES`] messages in a chain; a full rekey — a
+//! [`REKEY_AFTER_MESSAGES`](aether_crypto::ratchet::REKEY_AFTER_MESSAGES) messages in a chain; a full rekey — a
 //! fresh handshake with new session keys — is
 //! [`MessagingSession::rekey_via_handshake`].
 
@@ -61,7 +61,6 @@ const RATCHET_MESSAGE_AAD: &[u8] = b"aether ratchet message v1";
 /// Incoming text has no fixed size limit (Jami-style):
 /// transport frame/fragment bounds and device storage are
 /// the only limits, never an artificial product cap.
-
 fn status_str(status: DeliveryStatus) -> &'static str {
     match status {
         DeliveryStatus::Queued => "queued",
@@ -148,10 +147,10 @@ fn local_keys_from_identity(
             "trailing bytes after identity".into(),
         ));
     }
-    let ed25519_secret: [u8; 32] = ed25519_field
+    let ed25519_secret: [u8; 32] = ed25519_field.as_slice()
         .try_into()
         .map_err(|_| crate::MessagingError::Invalid("Ed25519 secret must be 32 bytes".into()))?;
-    let x25519_secret: [u8; 32] = x25519_field
+    let x25519_secret: [u8; 32] = x25519_field.as_slice()
         .try_into()
         .map_err(|_| crate::MessagingError::Invalid("X25519 secret must be 32 bytes".into()))?;
     let signing =
@@ -632,7 +631,7 @@ impl MessagingSession {
     }
 
     /// Encrypt `plaintext` for a peer under their ratchet. When the
-    /// ratchet has sent [`REKEY_AFTER_MESSAGES`] messages in the
+    /// ratchet has sent [`REKEY_AFTER_MESSAGES`](aether_crypto::ratchet::REKEY_AFTER_MESSAGES) messages in the
     /// current chain it is rekeyed (DH rotation) first, so long
     /// conversations rotate keys automatically.
     fn encrypt_for_peer(&self, peer_id: &str, plaintext: &[u8]) -> Result<Vec<u8>> {

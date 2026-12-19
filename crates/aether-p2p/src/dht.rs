@@ -35,7 +35,7 @@
 //!   task that `PUT`s the signed packet to the DHT nodes closest to
 //!   our key, and re-publishes it hourly (or immediately when our
 //!   addresses change). Publishing is wired into the endpoint in
-//!   [`Node::bind_with_dht`]: the discovery handle is registered on
+//!   [`Node::bind_with_dht`](crate::node::Node::bind_with_dht): the discovery handle is registered on
 //!   the endpoint's address-lookup services, so iroh publishes our
 //!   current addresses automatically, and re-publishes on every
 //!   address change.
@@ -45,7 +45,7 @@
 //!   [`DhtLookup::NotFound`] — never a fake address. A lookup that
 //!   cannot reach the DHT at all returns [`DhtLookup::Unavailable`]
 //!   with an honest reason, and the status is visible via
-//!   [`DhtDiscovery::status`] / [`Node::dht_status`].
+//!   [`DhtDiscovery::status`] / [`Node::dht_status`](crate::node::Node::dht_status).
 //!
 //! # Why `pkarr` + `mainline`, not `iroh-mainline-address-lookup`
 //!
@@ -111,7 +111,7 @@
 //! public, signed record on a public DHT, visible to anyone who
 //! knows (or guesses) our endpoint id. That is the price of being
 //! findable without a server, and it is on by default: DHT
-//! discovery runs in [`NodeMode::WithDht`], which the app binds
+//! discovery runs in [`NodeMode::WithDht`](crate::node::NodeMode::WithDht), which the app binds
 //! unless the user turns DHT off in Settings — the trade-off is
 //! stated on the Settings page and in the first-run notice shown
 //! to users whose settings predate the default. Turning DHT off
@@ -430,11 +430,11 @@ fn format_ago_millis(millis: u64) -> String {
 /// is a `mainline` DHT node on its own UDP socket) plus the
 /// publish / resolve logic. Build it with [`DhtDiscovery::new`]
 /// (resolve-only) or [`DhtDiscovery::with_secret`] (also publishes
-/// our own address); [`Node::bind_with_dht`] builds one from the
+/// our own address); [`Node::bind_with_dht`](crate::node::Node::bind_with_dht) builds one from the
 /// node's secret key and registers it on the endpoint, so
 /// publishing is automatic. It also implements iroh's
 /// [`AddressLookup`] trait, which is how the endpoint publishes
-/// through it and how [`Node::connect_by_id`] resolves ids.
+/// through it and how [`Node::connect_by_id`](crate::node::Node::connect_by_id) resolves ids.
 ///
 /// All constructors must run inside a Tokio runtime: the DHT
 /// client's async machinery is registered with the Tokio reactor

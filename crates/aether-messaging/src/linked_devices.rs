@@ -236,6 +236,16 @@ pub enum LinkedDeviceFrame {
         /// Read-up-to time (Unix millis).
         read_up_to_millis: u64,
     },
+    /// Own device → own devices: a contact-book entry
+    /// changed here (request sent, accepted, declined,
+    /// blocked). Accept is per identity: accepting on the
+    /// phone must unlock the tablet without a second
+    /// accept, and blocking anywhere blocks everywhere.
+    /// Applied last-writer-wins by `updated_millis`.
+    SyncContact {
+        /// The synced entry.
+        entry: crate::contact::ContactEntry,
+    },
 }
 
 impl LinkedDeviceFrame {

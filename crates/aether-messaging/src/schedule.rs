@@ -34,10 +34,8 @@ const SCHEDULED_KINDS: [&str; 8] = [
 /// Scheduled messages per conversation and scheduling
 /// horizon have no fixed limits (Jami-style); local storage
 /// is the only bound.
-
 /// Scheduled body has no fixed size limit, like an
 /// immediate text send.
-
 /// What one run of the due-message driver did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SendDueReport {

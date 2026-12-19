@@ -94,7 +94,7 @@ use aether_crypto::sig::{HybridSignature, HybridSigningKeypair, HybridVerifyingK
 use aether_crypto::{CryptoError, Identity, PublicIdentity};
 use rand::TryRng;
 use rand::rngs::SysRng;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 /// Wire version of a [`PrekeyBundle`].
 pub const PREKEY_BUNDLE_VERSION: u8 = 1;
@@ -466,7 +466,7 @@ fn combine_secrets(
 ) -> Zeroizing<[u8; 32]> {
     let mut ikm = Zeroizing::new(signed_secret.to_vec());
     if let Some(secret) = one_time_secret {
-        ikm.extend_from_slice(secret);
+        ikm.extend_from_slice(&**secret);
     }
     let mut transcript = Vec::new();
     write_field(&mut transcript, owner_fingerprint.as_bytes());
