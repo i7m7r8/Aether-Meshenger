@@ -6,12 +6,15 @@
 //! A message is a JSON envelope, encrypted with the Double Ratchet
 //! session for its conversation (see `aether-crypto`), then sent as a
 //! single P2P frame (see `aether-p2p`). There is no message server
-//! and no offline delivery (owner directive, 2026-12-19): a
-//! message moves only while the recipient is reachable now —
-//! direct, LAN, or a live peer relay — with a short in-session
-//! online retry, then it is marked failed for manual resend.
-//! Nothing is published to a DHT mailbox, deposited with a
-//! carrier, or held for a peer who returns later.
+//! and no peer-custody offline delivery (owner directive,
+//! 2026-12-19): no carrier holds a deposit for a later peer.
+//! The public DHT mailbox IS preserved (owner directive,
+//! 2026-12-19 latest): an unreachable recipient's sealed
+//! envelope is deposited as BEP 44 records on the public
+//! mainline DHT (`dht_mailbox`), kept seeded by the expiry
+//! auto-seed helper (`dht_storage_check`) while the sender
+//! is online, fetched when the recipient next comes online,
+//! and marked failed — never delivered — at mailbox expiry.
 //!
 //! Feature scope in v1:
 //! - Text, replies, reactions, images/video, voice notes, files,
@@ -37,6 +40,9 @@ pub mod contact;
 pub mod cover;
 pub mod delete;
 pub mod delivery_planner;
+pub mod dht_mailbox;
+pub mod dht_seed_keeper;
+pub mod dht_storage_check;
 pub mod disappearing;
 pub mod drafts;
 pub mod edit;
@@ -45,11 +51,13 @@ pub mod ephemeral_room;
 pub mod folders;
 pub mod forward;
 pub mod group;
+pub mod group_media_mailbox;
 pub mod key_rotation;
 pub mod linked_devices;
 pub mod location;
 pub mod location_trail;
 pub mod media;
+pub mod media_mailbox;
 // Mesh VPN lives in `aether_media::vpn` (AEAD-sealed core);
 // the unauthenticated encapsulation duplicate that used to be
 // `mesh_vpn` here was deleted — do not re-add a second core.
@@ -68,7 +76,9 @@ pub mod schedule;
 pub mod seen;
 pub mod session;
 pub mod sos;
+pub mod sos_mailbox;
 pub mod stories;
+pub mod story_dht_mailbox;
 pub mod transfer;
 pub mod types;
 pub mod typing;
@@ -98,6 +108,32 @@ pub use cover::{
     COVER_DECOY_KIND, CoverGates, CoverLevel, CoverScheduler, decoy_payload_json, is_cover_decoy,
 };
 pub use delete::{DeleteScope, delete_for_everyone, delete_for_me};
+pub use dht_mailbox::{
+    DEFAULT_MAILBOX_TTL_MILLIS, MAILBOX_EPOCH_MILLIS, MAILBOX_POLL_INTERVAL_MILLIS,
+    MAILBOX_REPUBLISH_INTERVAL_MILLIS, MANIFEST_SLOTS, MAX_MAILBOX_PAYLOAD_BYTES,
+    MAX_MAILBOX_TTL_MILLIS, MailboxError, MailboxInboxBook, MailboxManifest, MailboxOutboxBook,
+    MailboxOutboxEntry, MailboxPayloadKind, MailboxPublishReceipt, ManifestSlotState,
+    SealedPayload, ack_manifest_slot, fetch_payload, mailbox_epoch, publish_payload,
+    read_manifest_slot, seal_payload,
+};
+pub use dht_mailbox::{
+    DEFAULT_MAILBOX_TTL_MILLIS, MAILBOX_EPOCH_MILLIS, MAILBOX_POLL_INTERVAL_MILLIS,
+    MAILBOX_REPUBLISH_INTERVAL_MILLIS, MANIFEST_SLOTS, MAX_MAILBOX_TTL_MILLIS, MailboxError,
+    MailboxInboxBook, MailboxManifest, MailboxOutboxBook, MailboxOutboxEntry, MailboxPayloadKind,
+    MailboxPublishReceipt, MailboxRecordReceipt, MailboxRecordRole, MailboxSegmentManifest,
+    MailboxStreamingDeposit, ManifestSlotState, SEGMENT_CHUNKS, SEGMENT_PLAINTEXT_BYTES,
+    SEGMENT_SEALED_BYTES, SealedPayload, SealedSegment, ack_manifest_slot, fetch_payload,
+    fetch_payload_to_writer, mailbox_epoch, publish_payload, publish_payload_streaming,
+    read_manifest_slot, seal_payload,
+};
+pub use dht_storage_check::{
+    SeedEntry, StorageAction, StorageCheckEnv, StorageHealth, StorageHealthBook,
+    StorageHealthSummary, assess as assess_storage, ensure_seeded, health_summary, summarise,
+};
+pub use dht_storage_check::{
+    SeedEntry, StorageAction, StorageCheckEnv, StorageHealth, StorageHealthBook,
+    StorageHealthSummary, assess as assess_storage, ensure_seeded, health_summary, summarise,
+};
 pub use disappearing::{
     DISAPPEARING_TIMER_FRAME_KIND, DISAPPEARING_TIMER_PRESETS_SECS, DisappearingTimerFrame,
     assign_expiry, expired_message_ids, expiry_for, is_expired, set_timer, sweep_expired,
@@ -139,6 +175,10 @@ pub use location_trail::{
 pub use media::{
     MediaFrame, MediaKind, MediaReceiver, REPLAY_WINDOW, decrypt_media_frame,
     derive_group_media_key, derive_media_key, encrypt_media_frame, media_frame_aad,
+};
+pub use media_mailbox::{
+    MAX_MEDIA_MAILBOX_HEADER_BYTES, MEDIA_MAILBOX_KINDS, MailboxMediaSource, MediaMailboxHeader,
+    MediaMailboxReader, read_media_mailbox_header, verify_media_source,
 };
 pub use mute::{MuteBook, MuteDuration, MuteState};
 pub use notification_profiles::{NotificationProfile, NotificationProfileBook};

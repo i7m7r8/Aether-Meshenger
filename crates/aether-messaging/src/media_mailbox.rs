@@ -1,5 +1,323 @@
-// Removed 2026-12-19 by owner directive: Aether is an ONLINE
-// P2P messenger. The media DHT mailbox (deposit media chunks on the DHT for a recipient who is offline now) is deleted from the build; this
-// tombstone overwrites legacy copies on snapshot push,
-// which cannot delete files. Delivery is direct / LAN /
-// live peer relay with a short online retry, then failed.
+//! 1:1 media bytes via the public DHT mailbox.
+//!
+//! Owner direction (2026-12-19, latest): anything sent is
+//! seen the moment the receiver comes online, even if the
+//! sender has gone offline by then — no server, public
+//! BitTorrent DHT (BEP 44) only, expiry auto-seed helper
+//! keeps copies alive. Payload shape for the media bytes
+//! themselves (not a pointer): length-prefixed
+//! [`MediaMailboxHeader`] + raw file bytes, streamed both
+//! ways so RAM never scales with file size. Generic mailbox
+//! ([`crate::dht_mailbox`]) seals/chunks/re-seeds it under
+//! `MailboxPayloadKind::MediaBytes`.
+//!
+//! Honest limits: DHT retention best-effort (churn within
+//! hours without republication; keeper runs only while the
+//! sender app is online periodically), ~1000 sealed bytes
+//! per BEP 44 record (100 MiB ≈ 105k records), sender must
+//! keep the local file until ack/expiry for re-seeds.
+
+use std::io::{self, Cursor, Read, Seek, SeekFrom};
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// Header prefix bound: shape check vs hostile length
+/// prefix, not a file cap (bytes uncapped, chained
+/// segment manifests in the mailbox core).
+pub const MAX_MEDIA_MAILBOX_HEADER_BYTES: u32 = 64 * 1024;
+
+/// Media kinds a deposit may carry (live transfer kinds).
+pub const MEDIA_MAILBOX_KINDS: &[&str] = &[
+    "file",
+    "image",
+    "video",
+    "voice",
+    "gif",
+    "sticker",
+    "video_note",
+    "video-note",
+];
+
+/// Header length-prefixed before the raw media bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaMailboxHeader {
+    /// Transfer id == message id on both sides.
+    pub transfer_id: Uuid,
+    /// Privacy-renamed file name (never the picked name).
+    pub file_name: String,
+    /// One of [`MEDIA_MAILBOX_KINDS`].
+    pub media_kind: String,
+    /// Shared direct conversation id.
+    pub conversation_id: String,
+    /// Exact byte size of the media that follows.
+    pub size_bytes: u64,
+    /// BLAKE3 of the media bytes, hex.
+    pub blake3_hex: String,
+    /// View-once photo/video.
+    #[serde(default)]
+    pub view_once: bool,
+    /// Disappearing-message expiry (millis), if any.
+    #[serde(default)]
+    pub expires_at_millis: Option<u64>,
+    /// Reply target message id, if any.
+    #[serde(default)]
+    pub reply_to: Option<String>,
+    /// Forward source JSON, when forwarded.
+    #[serde(default)]
+    pub forwarded_from: Option<String>,
+    /// Sender sent time, Unix millis (0 = arrival time).
+    #[serde(default)]
+    pub sent_millis: u64,
+}
+
+impl MediaMailboxHeader {
+    /// Shape validation: kind allowlist, parseable
+    /// conversation id, sane name/hash. Size unbounded.
+    ///
+    /// # Errors
+    /// Human-readable refusal reason.
+    pub fn validate(&self) -> Result<(), String> {
+        if !MEDIA_MAILBOX_KINDS.contains(&self.media_kind.as_str()) {
+            return Err(format!("unknown media kind {:?}", self.media_kind));
+        }
+        if Uuid::parse_str(&self.conversation_id).is_err() {
+            return Err("conversation id is not a uuid".into());
+        }
+        if self.file_name.is_empty() || self.file_name.len() > 1024 {
+            return Err("file name out of shape".into());
+        }
+        if self.blake3_hex.len() != 64 || !self.blake3_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("blake3 hash out of shape".into());
+        }
+        Ok(())
+    }
+
+    /// Length-prefixed JSON prefix bytes.
+    ///
+    /// # Errors
+    /// Serialisation failure or over-bound header.
+    pub fn prefix_bytes(&self) -> io::Result<Vec<u8>> {
+        let json =
+            serde_json::to_vec(self).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let len = u32::try_from(json.len())
+            .ok()
+            .filter(|len| *len <= MAX_MEDIA_MAILBOX_HEADER_BYTES)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "media header too large"))?;
+        let mut out = len.to_be_bytes().to_vec();
+        out.extend_from_slice(&json);
+        Ok(out)
+    }
+}
+
+/// Sender outbox source: local path + header only, never
+/// bytes. Keeper re-opens/re-verifies this file to re-seed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailboxMediaSource {
+    /// Local file the bytes stream from.
+    pub local_path: String,
+    /// Header deposited ahead of the bytes.
+    pub header: MediaMailboxHeader,
+}
+
+/// Streaming reader: prefix, then exactly `size_bytes`.
+pub struct MediaMailboxReader {
+    prefix: Cursor<Vec<u8>>,
+    file: io::Take<std::fs::File>,
+}
+
+impl MediaMailboxReader {
+    /// Open `source.local_path` for deposit/re-seed.
+    ///
+    /// # Errors
+    /// Header validation/serialisation or open failure.
+    pub fn open(source: &MailboxMediaSource) -> io::Result<Self> {
+        source
+            .header
+            .validate()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let file = std::fs::File::open(&source.local_path)?;
+        Ok(Self {
+            prefix: Cursor::new(source.header.prefix_bytes()?),
+            file: file.take(source.header.size_bytes),
+        })
+    }
+}
+
+impl Read for MediaMailboxReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.prefix.read(buf)?;
+        if read > 0 {
+            return Ok(read);
+        }
+        self.file.read(buf)
+    }
+}
+
+/// Parse header prefix from a fetched spool; returns
+/// header + offset where media bytes begin. Caller checks
+/// `offset + size_bytes == manifest.payload_len` exactly.
+///
+/// # Errors
+/// Truncated/over-bound prefix, malformed JSON, invalid header.
+pub fn read_media_mailbox_header(
+    spool: &mut std::fs::File,
+) -> io::Result<(MediaMailboxHeader, u64)> {
+    spool.seek(SeekFrom::Start(0))?;
+    let mut len_bytes = [0_u8; 4];
+    spool.read_exact(&mut len_bytes)?;
+    let len = u32::from_be_bytes(len_bytes);
+    if len == 0 || len > MAX_MEDIA_MAILBOX_HEADER_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "media header length out of bound",
+        ));
+    }
+    let mut json = vec![0_u8; len as usize];
+    spool.read_exact(&mut json)?;
+    let header: MediaMailboxHeader =
+        serde_json::from_slice(&json).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    header
+        .validate()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok((header, 4 + u64::from(len)))
+}
+
+/// Streaming size + BLAKE3 verification of the promised
+/// local file. Keeper runs this before every re-seed; a
+/// deleted/changed file fails honestly.
+#[must_use]
+pub fn verify_media_source(source: &MailboxMediaSource) -> bool {
+    let Ok(mut file) = std::fs::File::open(&source.local_path) else {
+        return false;
+    };
+    let Ok(metadata) = file.metadata() else {
+        return false;
+    };
+    if metadata.len() != source.header.size_bytes {
+        return false;
+    }
+    let mut hasher = blake3::Hasher::new();
+    if io::copy(&mut file, &mut hasher).is_err() {
+        return false;
+    }
+    hasher.finalize().to_hex().as_str() == source.header.blake3_hex
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header(size: u64, hash: &str) -> MediaMailboxHeader {
+        MediaMailboxHeader {
+            transfer_id: Uuid::from_u128(7),
+            file_name: "photo-abc.jpg".into(),
+            media_kind: "image".into(),
+            conversation_id: Uuid::from_u128(9).to_string(),
+            size_bytes: size,
+            blake3_hex: hash.into(),
+            view_once: false,
+            expires_at_millis: None,
+            reply_to: None,
+            forwarded_from: None,
+            sent_millis: 123,
+        }
+    }
+
+    struct TempFile(std::path::PathBuf);
+    impl TempFile {
+        fn new(bytes: &[u8]) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "aether-media-mailbox-{}-{}.bin",
+                std::process::id(),
+                Uuid::now_v7()
+            ));
+            std::fs::write(&path, bytes).unwrap();
+            Self(path)
+        }
+        fn shown(&self) -> String {
+            self.0.to_string_lossy().into_owned()
+        }
+    }
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn reader_streams_prefix_then_exact_bytes() {
+        let bytes = vec![42_u8; 300_000];
+        let hash = blake3::hash(&bytes).to_hex().to_string();
+        let file = TempFile::new(&bytes);
+        let source = MailboxMediaSource {
+            local_path: file.shown(),
+            header: header(bytes.len() as u64, &hash),
+        };
+        assert!(verify_media_source(&source));
+        let mut reader = MediaMailboxReader::open(&source).unwrap();
+        let mut spool_bytes = Vec::new();
+        reader.read_to_end(&mut spool_bytes).unwrap();
+        let spool_file = TempFile::new(&spool_bytes);
+        let mut spool = std::fs::File::open(&spool_file.0).unwrap();
+        let (parsed, offset) = read_media_mailbox_header(&mut spool).unwrap();
+        assert_eq!(parsed, source.header);
+        assert_eq!(offset + parsed.size_bytes, spool_bytes.len() as u64);
+        spool.seek(SeekFrom::Start(offset)).unwrap();
+        let mut media = Vec::new();
+        spool.read_to_end(&mut media).unwrap();
+        assert_eq!(media, bytes);
+    }
+
+    #[test]
+    fn changed_or_missing_file_fails_verification() {
+        let bytes = b"hello media";
+        let hash = blake3::hash(bytes).to_hex().to_string();
+        let file = TempFile::new(bytes);
+        let mut source = MailboxMediaSource {
+            local_path: file.shown(),
+            header: header(bytes.len() as u64, &hash),
+        };
+        assert!(verify_media_source(&source));
+        std::fs::write(&file.0, b"hello MEDIA").unwrap();
+        assert!(!verify_media_source(&source));
+        std::fs::write(&file.0, b"short").unwrap();
+        assert!(!verify_media_source(&source));
+        source.local_path = format!("{}.gone", file.shown());
+        assert!(!verify_media_source(&source));
+    }
+
+    #[test]
+    fn empty_media_and_malformed_prefixes() {
+        let hash = blake3::hash(&[]).to_hex().to_string();
+        let file = TempFile::new(&[]);
+        let source = MailboxMediaSource {
+            local_path: file.shown(),
+            header: header(0, &hash),
+        };
+        assert!(verify_media_source(&source));
+        let mut reader = MediaMailboxReader::open(&source).unwrap();
+        let mut out = Vec::new();
+        reader.read_to_end(&mut out).unwrap();
+        let spool_file = TempFile::new(&out);
+        let mut spool = std::fs::File::open(&spool_file.0).unwrap();
+        let (parsed, offset) = read_media_mailbox_header(&mut spool).unwrap();
+        assert_eq!(parsed.size_bytes, 0);
+        assert_eq!(offset, out.len() as u64);
+        let bad = TempFile::new(&u32::MAX.to_be_bytes());
+        let mut bad_file = std::fs::File::open(&bad.0).unwrap();
+        assert!(read_media_mailbox_header(&mut bad_file).is_err());
+        let mut bad_header = header(0, &hash);
+        bad_header.media_kind = "executable".into();
+        assert!(bad_header.validate().is_err());
+        let json = serde_json::to_vec(&bad_header).unwrap();
+        let mut prefix = (json.len() as u32).to_be_bytes().to_vec();
+        prefix.extend_from_slice(&json);
+        let bad2 = TempFile::new(&prefix);
+        let mut bad2_file = std::fs::File::open(&bad2.0).unwrap();
+        assert!(read_media_mailbox_header(&mut bad2_file).is_err());
+        let bad3 = TempFile::new(&[0, 0, 0, 10, b'{']);
+        let mut bad3_file = std::fs::File::open(&bad3.0).unwrap();
+        assert!(read_media_mailbox_header(&mut bad3_file).is_err());
+    }
+}
