@@ -30,7 +30,7 @@ audio because full mesh costs every phone n-1 uploads.
 
 ## Verification
 
-- Standalone `rustc --test relay_tree.rs`: 6/6 pass —
+- Standalone `rustc --test relay_tree.rs`: 7/7 pass —
   1,000 participants bounded degree + log depth, flood reaches
   200/200 exactly once, unwilling nodes are leaves and nobody
   is rejected even if everyone opts out, fan-out follows
@@ -39,17 +39,42 @@ audio because full mesh costs every phone n-1 uploads.
 - Integrated cargo/clippy not locally proven (parallel-agent
   build-lock contention); manual CI is the verdict.
 
+## App wiring (leg creation + RTP forwarding)
+
+- Legs are created only for tree neighbours
+  (parent + children): `GroupCallManager` leg slots sync
+  to `tree_neighbors()` on host / accept / join / leave,
+  start and accept create neighbour legs only (first
+  neighbour = pipeline leg, which for a deep node is its
+  parent, not the host), and `reconcile_legs` creates
+  legs repair adds and closes legs repair removes (never
+  the primary pipeline leg). Leg signalling from a
+  non-neighbour with no existing leg is dropped — the
+  tree is deterministic from the signed roster with
+  default capacities, so both sides agree on neighbours.
+  Leave still fans out to the whole roster.
+- RTP forwarding is packet copy in the pipeline: local
+  capture is source-tagged (`AER1 || len || source ||
+  payload`, `relay_tree::tag_payload`), each leg demuxes
+  per source (own jitter buffer / Opus decoder / VP8
+  assembler / tile per participant), and every received
+  packet is forwarded to every other neighbour with its
+  tag intact, sequence rewritten per (target, source,
+  kind), timestamp + marker preserved. Untagged packets
+  (pre-relay / 1:1) are the leg peer's own stream.
+  `relay_forwarded_packets` counts forwarded copies.
+
 ## Honest limits
 
-- Topology, forwarding decisions, repair and budget are
-  implemented and tested in core. The app's per-leg media
-  wiring still creates legs per roster member and forwards
-  capture to each; switching leg creation to tree neighbours
-  plus RTP packet-copy forwarding between neighbour legs is
-  the remaining app wiring. Until it lands, very large calls
-  adapt quality down via the mesh budget instead of being
-  rejected — nobody is turned away, but the full tree upload
-  saving is not yet realised on device.
+- The source tag is authenticated only as far as the
+  leg's DTLS-SRTP: a relay neighbour could forge another
+  participant's tag on its own leg. Origin authentication
+  needs the SFrame-style layer below; not claimed here.
+- Forwarded video does not yet get weak-leg frame shed
+  (only local capture fan-out does), and capacities are
+  the defaults on every phone (measured-uplink fan-out
+  would make neighbour sets disagree without a capacity
+  gossip round).
 - Relay nodes see forwarded RTP (DTLS-SRTP per leg, as with
   any SFU): content is encrypted per hop, not end-to-end
   across the tree. A future SFrame-style layer would close

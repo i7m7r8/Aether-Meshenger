@@ -53,9 +53,9 @@ could not be claimed at all once the pending deposit was dropped.
   retry queue, so nothing records a fake `Queued`. A
   recipient list that cannot be resolved is one peer-less
   `Failed` hop. Reactions record their real
-  pending-delivery lifecycle: `Queued` at toggle,
-  `Sent`/`Failed`/`Expired` (retry budget spent) from both
-  the immediate node send and `flush_pending_reactions`,
+  pending-delivery lifecycle: `Queued` at toggle (one per
+  recipient), `Sent`/`Failed` from both the immediate node
+  send and `flush_pending_reactions`,
   with measured latency. Journey labels EN/BN name the frame
   ("Delete frame could not reach peer" + name).
 - UI: message-journey sheet renders hops oldest-first EN/BN
@@ -79,12 +79,14 @@ could not be claimed at all once the pending deposit was dropped.
   wired at all, so there is no group-media hop to record.
   Edit/delete/reaction hops share the same 32-hop cap.
   Poll/pin/live-location fan-out hops are not recorded.
-  Group reactions still only reach the first remote member
-  (`toggle_reaction` uses `peer_of_conversation`; the
-  pending-reaction store key is message+emoji with no peer),
-  so a group reaction records exactly one peer's lifecycle —
-  the record now makes that limit visible instead of hiding
-  it; fixing the fan-out needs a store-key migration.
+  Group reactions now fan out to every member (no size
+  limit): `toggle_reaction` resolves all recipients, the
+  pending-reaction store key is (message, peer, emoji) with
+  legacy (message, emoji) rows re-keyed on store open, and
+  each member's copy retries independently inside the online
+  window —
+  so a group reaction records each member's lifecycle,
+  subject to the same 32-hop cap above.
 - Incoming messages have no hop record on this device (the
   sender's path is theirs to record).
 - Compile/test not locally proven (parallel-agent build-lock

@@ -279,6 +279,7 @@ impl Store {
     pub fn open(path: impl AsRef<Path>, key: [u8; 32]) -> Result<Self> {
         let store = Self::open_unverified(path, key)?;
         store.verify_or_seal_header(&key)?;
+        store.migrate_pending_reaction_keys()?;
         Ok(store)
     }
 
@@ -436,6 +437,7 @@ impl Store {
                 return Err(crate::StoreError::Invalid("wrong passphrase".into()));
             }
             *store.lock_key() = key;
+            store.migrate_pending_reaction_keys()?;
             return Ok(store);
         }
         // No header: fresh database, or a legacy HKDF-passphrase one.
@@ -469,6 +471,7 @@ impl Store {
         }
         *store.lock_key() = legacy_key;
         store.rekey_with_header(new_key, &header)?;
+        store.migrate_pending_reaction_keys()?;
         Ok(store)
     }
 
@@ -1318,25 +1321,97 @@ impl Store {
         self.list(REACTIONS)
     }
 
-    /// Key for one pending reaction: one row per (message,
-    /// emoji), so toggling the same reaction again supersedes
-    /// the pending row instead of queueing a second delivery.
-    fn pending_reaction_key(message_id: &str, emoji: &str) -> String {
+    /// Key for one pending reaction: one row per (message, peer,
+    /// emoji), so a group reaction fans out to every member with
+    /// an independent retry row per member — no member's row can
+    /// supersede another's, however large the group. Toggling the
+    /// same reaction again supersedes each member's own row (the
+    /// `added` flag flips) instead of queueing a second delivery
+    /// to that member.
+    fn pending_reaction_key(message_id: &str, peer_id: &str, emoji: &str) -> String {
+        format!("{message_id}:{peer_id}:{emoji}")
+    }
+
+    /// Pre-fan-out key: one row per (message, emoji). Rows still
+    /// stored under it (written by an older build, or restored
+    /// from an older backup) are re-keyed by
+    /// [`Store::migrate_pending_reaction_keys`] on open; the
+    /// accessors below also honour it until then, matching on the
+    /// record's own `peer_id` so a legacy row is never read or
+    /// removed as another member's delivery.
+    fn legacy_pending_reaction_key(message_id: &str, emoji: &str) -> String {
         format!("{message_id}:{emoji}")
     }
 
-    /// Store (or supersede) a pending reaction delivery.
+    /// Re-key legacy pending-reaction rows (see
+    /// [`Store::legacy_pending_reaction_key`]) to the per-member
+    /// key, in one write transaction. Values are AEAD-bound to
+    /// their key (the AAD is `table:key`), so each moved row is
+    /// decrypted under the old key and re-encrypted under the
+    /// new one; the record itself is unchanged. A legacy row
+    /// whose per-member row already exists is dropped — the
+    /// newer row supersedes it, exactly as a re-toggle would.
+    /// Idempotent: rows already under the per-member key are
+    /// left untouched.
+    fn migrate_pending_reaction_keys(&self) -> Result<()> {
+        let guard = self.lock_key();
+        let entries = self.list_raw(PENDING_REACTIONS, &guard)?;
+        let mut moves: Vec<(String, String, Vec<u8>)> = Vec::new();
+        for (key, json) in &entries {
+            let record: PendingReactionRecord = serde_json::from_slice(json)?;
+            let new_key =
+                Self::pending_reaction_key(&record.message_id, &record.peer_id, &record.emoji);
+            if *key == new_key {
+                continue;
+            }
+            moves.push((key.clone(), new_key, json.clone()));
+        }
+        if moves.is_empty() {
+            return Ok(());
+        }
+        let txn = self.db.begin_write()?;
+        {
+            let mut t = txn.open_table(PENDING_REACTIONS)?;
+            for (old_key, new_key, json) in &moves {
+                // Only write the moved row when no per-member row
+                // already holds this delivery; either way the
+                // legacy key goes away.
+                if t.get(new_key.as_str())?.is_none() {
+                    let mut aad = PENDING_REACTIONS.name().as_bytes().to_vec();
+                    aad.push(b':');
+                    aad.extend_from_slice(new_key.as_bytes());
+                    let ciphertext = encrypt(&guard, json, &aad)?;
+                    t.insert(new_key.as_str(), ciphertext.as_slice())?;
+                }
+                t.remove(old_key.as_str())?;
+            }
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// Store (or supersede) one member's pending reaction
+    /// delivery. A legacy row for the same member is removed, so
+    /// the delivery lives under exactly one key.
     ///
     /// # Errors
     ///
     /// Returns an error if the operation fails.
     pub fn put_pending_reaction(&self, pending: &PendingReactionRecord) -> Result<()> {
-        let key = Self::pending_reaction_key(&pending.message_id, &pending.emoji);
-        self.put(PENDING_REACTIONS, &key, pending)
+        let key = Self::pending_reaction_key(&pending.message_id, &pending.peer_id, &pending.emoji);
+        self.put(PENDING_REACTIONS, &key, pending)?;
+        let legacy_key = Self::legacy_pending_reaction_key(&pending.message_id, &pending.emoji);
+        if let Some(legacy) = self.get::<PendingReactionRecord>(PENDING_REACTIONS, &legacy_key)?
+            && legacy.peer_id == pending.peer_id
+        {
+            self.remove_key(PENDING_REACTIONS, &legacy_key)?;
+        }
+        Ok(())
     }
 
-    /// The pending reaction delivery for one (message, emoji),
-    /// if any.
+    /// The pending reaction delivery for one (message, peer,
+    /// emoji), if any. Falls back to a not-yet-migrated legacy
+    /// row only when that row belongs to this peer.
     ///
     /// # Errors
     ///
@@ -1344,38 +1419,118 @@ impl Store {
     pub fn get_pending_reaction(
         &self,
         message_id: &str,
+        peer_id: &str,
         emoji: &str,
     ) -> Result<Option<PendingReactionRecord>> {
-        let key = Self::pending_reaction_key(message_id, emoji);
-        self.get(PENDING_REACTIONS, &key)
+        let key = Self::pending_reaction_key(message_id, peer_id, emoji);
+        if let Some(record) = self.get(PENDING_REACTIONS, &key)? {
+            return Ok(Some(record));
+        }
+        let legacy_key = Self::legacy_pending_reaction_key(message_id, emoji);
+        Ok(self
+            .get::<PendingReactionRecord>(PENDING_REACTIONS, &legacy_key)?
+            .filter(|record| record.peer_id == peer_id))
     }
 
-    /// All pending reaction deliveries, oldest first.
+    /// All pending reaction deliveries, oldest first — one row
+    /// per (message, peer, emoji), so every group member's
+    /// undelivered copy is listed. A legacy row shadowed by its
+    /// per-member row (migration not yet run) is listed once,
+    /// as the per-member row.
     ///
     /// # Errors
     ///
     /// Returns an error if the operation fails.
     pub fn list_pending_reactions(&self) -> Result<Vec<PendingReactionRecord>> {
-        let mut pending: Vec<PendingReactionRecord> = self.list(PENDING_REACTIONS)?;
+        let guard = self.lock_key();
+        let entries = self.list_raw(PENDING_REACTIONS, &guard)?;
+        let mut by_delivery: BTreeMap<(String, String, String), (bool, PendingReactionRecord)> =
+            BTreeMap::new();
+        for (key, json) in entries {
+            let record: PendingReactionRecord = serde_json::from_slice(&json)?;
+            let is_current_key = key
+                == Self::pending_reaction_key(&record.message_id, &record.peer_id, &record.emoji);
+            let delivery = (
+                record.message_id.clone(),
+                record.peer_id.clone(),
+                record.emoji.clone(),
+            );
+            match by_delivery.get(&delivery) {
+                Some((existing_is_current, _)) if *existing_is_current && !is_current_key => {}
+                _ => {
+                    by_delivery.insert(delivery, (is_current_key, record));
+                }
+            }
+        }
+        let mut pending: Vec<PendingReactionRecord> = by_delivery
+            .into_values()
+            .map(|(_, record)| record)
+            .collect();
         pending.sort_by_key(|record| record.created_millis);
         Ok(pending)
     }
 
-    /// Remove a pending reaction delivery (delivered, or
-    /// superseded by a newer toggle of the same reaction).
+    /// Remove one key from a value table.
+    fn remove_key(&self, table: TableDefinition<&str, &[u8]>, key: &str) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        {
+            let mut t = txn.open_table(table)?;
+            t.remove(key)?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// Remove one member's pending reaction delivery (delivered,
+    /// or superseded by a newer toggle of the same reaction).
+    /// Other members' rows for the same message and emoji are
+    /// untouched. A legacy row is removed only when it belongs
+    /// to this peer.
     ///
     /// # Errors
     ///
     /// Returns an error if the operation fails.
-    pub fn remove_pending_reaction(&self, message_id: &str, emoji: &str) -> Result<()> {
-        let key = Self::pending_reaction_key(message_id, emoji);
-        let txn = self.db.begin_write()?;
+    pub fn remove_pending_reaction(
+        &self,
+        message_id: &str,
+        peer_id: &str,
+        emoji: &str,
+    ) -> Result<()> {
+        let key = Self::pending_reaction_key(message_id, peer_id, emoji);
+        self.remove_key(PENDING_REACTIONS, &key)?;
+        let legacy_key = Self::legacy_pending_reaction_key(message_id, emoji);
+        if let Some(legacy) = self.get::<PendingReactionRecord>(PENDING_REACTIONS, &legacy_key)?
+            && legacy.peer_id == peer_id
         {
-            let mut t = txn.open_table(PENDING_REACTIONS)?;
-            t.remove(key.as_str())?;
+            self.remove_key(PENDING_REACTIONS, &legacy_key)?;
         }
-        txn.commit()?;
         Ok(())
+    }
+
+    /// Remove one member's pending reaction delivery only when
+    /// it still carries the `added` state that was just sent.
+    /// Returns whether a row was removed. A toggle that landed
+    /// while the send was in flight flips the row; removing it
+    /// then would silently drop the newer state, so the flipped
+    /// row stays queued for its own delivery.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn remove_pending_reaction_if_matches(
+        &self,
+        message_id: &str,
+        peer_id: &str,
+        emoji: &str,
+        added: bool,
+    ) -> Result<bool> {
+        match self.get_pending_reaction(message_id, peer_id, emoji)? {
+            Some(record) if record.added == added => {
+                self.remove_pending_reaction(message_id, peer_id, emoji)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 
     /// Key for one pending group delivery: one row per (group,
@@ -2293,7 +2448,7 @@ mod tests {
     }
 
     #[test]
-    fn pending_reactions_supersede_per_message_and_emoji() {
+    fn pending_reactions_supersede_per_message_peer_and_emoji() {
         let (_dir, path) = temp_db("pending-reactions");
         let store = Store::open(&path, [7u8; 32]).unwrap();
         // Toggling the same reaction twice supersedes the row: the
@@ -2311,7 +2466,10 @@ mod tests {
             .unwrap();
         let all = store.list_pending_reactions().unwrap();
         assert_eq!(all.len(), 2);
-        let current = store.get_pending_reaction("m1", "❤️").unwrap().unwrap();
+        let current = store
+            .get_pending_reaction("m1", "peer-b", "❤️")
+            .unwrap()
+            .unwrap();
         assert!(!current.added);
         assert_eq!(current.attempts, 2);
         assert_eq!(current.last_error.as_deref(), Some("dial failed"));
@@ -2321,9 +2479,110 @@ mod tests {
         assert!(!raw.windows(11).any(|w| w == b"dial failed"));
         let reopened = Store::open(&path, [7u8; 32]).unwrap();
         assert_eq!(reopened.list_pending_reactions().unwrap().len(), 2);
-        reopened.remove_pending_reaction("m1", "❤️").unwrap();
+        reopened
+            .remove_pending_reaction("m1", "peer-b", "❤️")
+            .unwrap();
         assert_eq!(reopened.list_pending_reactions().unwrap().len(), 1);
-        assert!(reopened.get_pending_reaction("m1", "❤️").unwrap().is_none());
+        assert!(
+            reopened
+                .get_pending_reaction("m1", "peer-b", "❤️")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn pending_reactions_are_per_member_for_group_fan_out() {
+        let (_dir, path) = temp_db("pending-reactions-members");
+        let store = Store::open(&path, [7u8; 32]).unwrap();
+        // The same reaction on the same message, owed to three
+        // group members: three independent rows, none superseding
+        // another however the toggles interleave.
+        for peer in ["peer-b", "peer-c", "peer-d"] {
+            let mut record = pending_reaction("m1", "❤️", true);
+            record.peer_id = peer.into();
+            store.put_pending_reaction(&record).unwrap();
+        }
+        assert_eq!(store.list_pending_reactions().unwrap().len(), 3);
+        // One member's delivery landing (or flipping) leaves the
+        // other members' rows exactly as they were.
+        assert!(
+            store
+                .remove_pending_reaction_if_matches("m1", "peer-c", "❤️", true)
+                .unwrap()
+        );
+        assert_eq!(store.list_pending_reactions().unwrap().len(), 2);
+        let mut flipped = pending_reaction("m1", "❤️", false);
+        flipped.peer_id = "peer-b".into();
+        store.put_pending_reaction(&flipped).unwrap();
+        // A stale in-flight send of the old state must not remove
+        // the flipped row.
+        assert!(
+            !store
+                .remove_pending_reaction_if_matches("m1", "peer-b", "❤️", true)
+                .unwrap()
+        );
+        let current = store
+            .get_pending_reaction("m1", "peer-b", "❤️")
+            .unwrap()
+            .unwrap();
+        assert!(!current.added);
+        let untouched = store
+            .get_pending_reaction("m1", "peer-d", "❤️")
+            .unwrap()
+            .unwrap();
+        assert!(untouched.added);
+    }
+
+    #[test]
+    fn legacy_pending_reaction_rows_migrate_to_per_member_key() {
+        let (_dir, path) = temp_db("pending-reactions-legacy");
+        let store = Store::open(&path, [7u8; 32]).unwrap();
+        // A row as an older build wrote it: keyed by
+        // (message, emoji) only, peer inside the record.
+        let legacy = pending_reaction("m1", "❤️", true);
+        store
+            .put(
+                PENDING_REACTIONS,
+                &Store::legacy_pending_reaction_key("m1", "❤️"),
+                &legacy,
+            )
+            .unwrap();
+        // Before migration the accessors honour it for its own
+        // peer only — never as another member's delivery.
+        assert_eq!(
+            store
+                .get_pending_reaction("m1", "peer-b", "❤️")
+                .unwrap()
+                .unwrap()
+                .peer_id,
+            "peer-b"
+        );
+        assert!(
+            store
+                .get_pending_reaction("m1", "peer-c", "❤️")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(store.list_pending_reactions().unwrap().len(), 1);
+        // Reopening migrates it to the per-member key; the record
+        // survives unchanged and a second member's row now
+        // coexists with it.
+        drop(store);
+        let reopened = Store::open(&path, [7u8; 32]).unwrap();
+        let migrated = reopened
+            .get_pending_reaction("m1", "peer-b", "❤️")
+            .unwrap()
+            .unwrap();
+        assert_eq!(migrated, legacy);
+        let mut other = pending_reaction("m1", "❤️", true);
+        other.peer_id = "peer-c".into();
+        reopened.put_pending_reaction(&other).unwrap();
+        assert_eq!(reopened.list_pending_reactions().unwrap().len(), 2);
+        // Migration is idempotent across another reopen.
+        drop(reopened);
+        let again = Store::open(&path, [7u8; 32]).unwrap();
+        assert_eq!(again.list_pending_reactions().unwrap().len(), 2);
     }
 
     #[test]

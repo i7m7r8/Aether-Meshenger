@@ -46,12 +46,13 @@ edit, 62-person signed roster).
 - Frame/fragment/reassembly and file-transfer in-flight bounds:
   memory and bandwidth protection against flooding peers; legitimate
   sends chunk and queue instead of being refused by a product limit.
-- Text 64 KiB, app file 100 MiB, story photo/video sizes, voice-note
-  10 min / video-note 60 s: in-memory recording/reassembly bounds.
-  Removing them honestly needs streaming-to-disk record/reassembly;
-  until then they are stated as device bounds, never marketed as
-  unlimited. (UI copy already says larger takes more time/data — the
-  integrator must not ship that copy ahead of the streaming work.)
+- Text / file / voice-note / video-note size and duration caps were
+  removed in the follow-up caps slice (`unlimited-caps.md`): incoming
+  file chunks now spill to a partial file on disk and finalisation
+  streams hash + copy, so no RAM bound forces a file cap. Story
+  photo/video keep a transport safety bound (~11 MiB decoded fits
+  base64 inside the 16 MiB frame bound; larger media goes as a
+  chunked file message).
 - Flood/rate guards (ring, notification alerts, missed-call history),
   custody/relay volunteer quotas (consent + battery/storage), cover
   traffic daily budgets (user-chosen level), prekey bundle size, PIN
@@ -73,3 +74,33 @@ copy describes. Compile/test not locally proven (parallel-agent
 build contention); rustfmt edition-2024 clean on touched files.
 Integrator: integrated fmt/clippy `-D warnings`/workspace test
 before push. No solo push.
+
+## End-to-end verification pass (group/channel/file/text/story)
+
+Re-grepped after the parallel slices landed and removed the
+remaining core enforcement they had only raised:
+
+- Text: incoming-text check deleted (`session.rs`); scheduled
+  body cap deleted (`schedule.rs`, test schedules 2 MiB); stale
+  app `text_and_file_limits` test replaced with
+  `text_and_file_have_no_fixed_size_limit`.
+- File: declared-total cap deleted in the transfer pool (test
+  admits 10,000,000 chunks; sparse reassembler allocates nothing
+  until chunks arrive); core 4 GiB download cap deleted
+  (`transfer.rs` — `total_chunks_for` fails only on `u32`
+  chunk-count overflow, ~256 TiB; tests cover 5 GiB; exports
+  `MAX_FILE_BYTES`/`MAX_CHUNKS` removed).
+- Story: text/caption length cap deleted (test posts 100,000
+  chars; `MAX_STORY_TEXT_CHARS` export removed); live-media
+  eviction no longer drops the just-inserted story when it alone
+  exceeds the total budget.
+- Group/channel/group-call: verified no member, subscriber or
+  participant cap remains in core, roster signature, or invite
+  planning (grep clean for `participant_cap`,
+  `PRACTICAL_MEMBER_CAP`, member/subscriber caps).
+- Compile/test not locally proven in this pass either:
+  `cargo test -p aether-messaging` sat 240 s on
+  package-cache/build-directory locks, zero compiler output.
+  rustfmt edition-2024 clean on touched files. Two-phone proof
+  (huge text, >100 MiB file, large group/channel/call, long
+  story) still owed on device.
