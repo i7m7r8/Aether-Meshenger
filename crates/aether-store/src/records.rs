@@ -4,8 +4,11 @@
 //! wire types and converts to/from these records, so storage can evolve
 //! without changing the protocol.
 
+use std::fmt;
+
 use aether_crypto::SecretString;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 /// A reaction to a message.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -63,7 +66,7 @@ pub struct PendingReactionRecord {
 /// cannot deliver a message the member cannot decrypt. A row is
 /// dropped when the group no longer exists, the member left, or
 /// the retry budget is spent.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PendingGroupDeliveryRecord {
     /// Group id (UUID string).
     pub group_id: String,
@@ -155,7 +158,7 @@ pub struct ConversationRecord {
 }
 
 /// A stored message.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MessageRecord {
     /// Message id (UUID string).
     pub id: String,
@@ -222,7 +225,7 @@ pub struct GroupRecord {
 /// A row is deleted once its send is confirmed (or fails
 /// permanently, in which case the failure is surfaced and the
 /// row is kept as failed for the user to retry or discard).
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ScheduledMessageRecord {
     /// Schedule id (UUID string).
     pub id: String,
@@ -251,7 +254,7 @@ pub struct ScheduledMessageRecord {
 /// user typed but has not sent yet. One row per conversation;
 /// saving a draft replaces the previous one, sending or
 /// clearing deletes it. Drafts survive app restarts.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DraftRecord {
     /// Conversation id (UUID string).
     pub conversation_id: String,
@@ -331,7 +334,7 @@ pub struct PollVoteRecord {
 /// without a second id. Votes are stored here, not on the
 /// message record, so a vote never rewrites the message body or
 /// its `sent_millis`.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PollRecord {
     /// Poll id (UUID string, equal to the poll message id).
     pub poll_id: String,
@@ -352,6 +355,60 @@ pub struct PollRecord {
     pub closed_millis: Option<u64>,
     /// One ballot per voter, in first-vote order.
     pub votes: Vec<PollVoteRecord>,
+}
+
+// Plaintext-bearing records: manual `Debug` never prints the
+// body/question/options (only byte length), and `Drop` zeroizes
+// the plaintext buffer so a decrypted message does not linger in
+// freed heap after the record leaves scope. The store encrypts at
+// rest; this closes the RAM copy. Reassignment sites must zeroize
+// the old body before replacing it (see edit/schedule paths).
+macro_rules! plaintext_record_debug_drop {
+    ($name:ident, $field:ident) => {
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_struct(stringify!($name))
+                    .field(
+                        stringify!($field),
+                        &format_args!("[{} bytes redacted]", self.$field.len()),
+                    )
+                    .finish_non_exhaustive()
+            }
+        }
+        impl Drop for $name {
+            fn drop(&mut self) {
+                self.$field.zeroize();
+            }
+        }
+    };
+}
+plaintext_record_debug_drop!(PendingGroupDeliveryRecord, text);
+plaintext_record_debug_drop!(MessageRecord, body);
+plaintext_record_debug_drop!(ScheduledMessageRecord, body);
+plaintext_record_debug_drop!(DraftRecord, body);
+
+impl fmt::Debug for PollRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PollRecord")
+            .field("poll_id", &self.poll_id)
+            .field(
+                "question",
+                &format_args!("[{} bytes redacted]", self.question.len()),
+            )
+            .field(
+                "options",
+                &format_args!("[{} options redacted]", self.options.len()),
+            )
+            .finish_non_exhaustive()
+    }
+}
+impl Drop for PollRecord {
+    fn drop(&mut self) {
+        self.question.zeroize();
+        for option in &mut self.options {
+            option.zeroize();
+        }
+    }
 }
 
 /// A media item (file, image, video, voice note, GIF, sticker).
@@ -483,5 +540,31 @@ mod tests {
         let back: SettingsRecord =
             serde_json::from_value(serde_json::to_value(&settings).unwrap()).unwrap();
         assert_eq!(back, settings);
+    }
+    #[test]
+    fn plaintext_record_debug_never_prints_body() {
+        let record = MessageRecord {
+            id: "m1".into(),
+            conversation_id: "c1".into(),
+            sender_id: "peer".into(),
+            kind: "text".into(),
+            body: "secret hello".into(),
+            reply_to: None,
+            media_id: None,
+            sent_millis: 1,
+            status: "sent".into(),
+            edited_millis: None,
+            forwarded_from: None,
+            expires_at_millis: None,
+        };
+        let printed = format!("{record:?}");
+        assert!(!printed.contains("secret hello"), "leaked: {printed}");
+        assert!(printed.contains("redacted"));
+        let draft = DraftRecord {
+            conversation_id: "c1".into(),
+            body: "half typed secret".into(),
+            updated_millis: 1,
+        };
+        assert!(!format!("{draft:?}").contains("half typed"));
     }
 }
