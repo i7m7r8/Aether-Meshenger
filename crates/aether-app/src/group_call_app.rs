@@ -34,7 +34,7 @@ use std::sync::atomic::AtomicBool;
 
 use aether_media::{
     CallSignaling, GroupCallEvent, GroupCallKind, GroupCallSession, GroupCallSignal, LegState,
-    PeerConnection,
+    PeerConnection, ring_timeout_expired,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -122,6 +122,23 @@ pub struct PendingGroupInvite {
     pub call_kind: GroupCallKind,
     /// Full roster peer ids.
     pub members: Vec<String>,
+    /// Unix millis when the invite first arrived. The
+    /// invite auto-expires one ring timeout after this
+    /// (see [`PendingGroupInvite::is_expired`]); a re-invite
+    /// for the same call refreshes the roster but never
+    /// this clock, so a host cannot ring forever by
+    /// re-sending the invite.
+    pub received_millis: u64,
+}
+
+impl PendingGroupInvite {
+    /// Whether the ring timeout has run out by
+    /// `now_millis`: the invite becomes a missed call
+    /// instead of waiting for accept / decline forever.
+    #[must_use]
+    pub fn is_expired(&self, now_millis: u64) -> bool {
+        ring_timeout_expired(self.received_millis, now_millis)
+    }
 }
 
 /// One mesh leg's app-side handles.
@@ -266,15 +283,40 @@ impl GroupCallManager {
     /// # Errors
     ///
     /// Reason text for the decline log/UI.
-    pub fn note_invite(&mut self, invite: PendingGroupInvite) -> Result<(), String> {
+    pub fn note_invite(&mut self, mut invite: PendingGroupInvite) -> Result<(), String> {
         if self.is_active() {
             return Err("already in a group call".to_string());
         }
         if invite.members.len() > invite.call_kind.participant_cap() {
             return Err("invite roster exceeds the mesh cap".to_string());
         }
+        // A re-invite for the same call refreshes the roster
+        // but keeps the original ring clock (see
+        // `received_millis`); a different call starts fresh.
+        if let Some(existing) = &self.pending_invite {
+            if existing.call_id == invite.call_id && existing.host_id == invite.host_id {
+                invite.received_millis = existing.received_millis;
+            }
+        }
         self.pending_invite = Some(invite);
         Ok(())
+    }
+
+    /// Take the pending invite when its ring timeout has
+    /// run out by `now_millis` (a missed group call);
+    /// `None` while it is still ringable or absent. The
+    /// caller stops the ringtone, records the missed call
+    /// and tells the host — see `expire_group_invite`.
+    pub fn expire_invite(&mut self, now_millis: u64) -> Option<PendingGroupInvite> {
+        if self
+            .pending_invite
+            .as_ref()
+            .is_some_and(|invite| invite.is_expired(now_millis))
+        {
+            self.pending_invite.take()
+        } else {
+            None
+        }
     }
 
     /// Accept the pending invite: build the session as a
@@ -294,6 +336,15 @@ impl GroupCallManager {
             .pending_invite
             .take()
             .ok_or_else(|| "No group call invite to accept.".to_string())?;
+        if invite.is_expired(now_millis) {
+            // The ring ran out before the tap landed: joining
+            // now would mesh into a call the host already
+            // timed out. The app records it as missed.
+            return Err(
+                "That group call invite expired — it is in your call history as missed."
+                    .to_string(),
+            );
+        }
         let mut session = GroupCallSession::join_existing(
             invite.call_id,
             invite.call_kind,
@@ -538,6 +589,7 @@ mod tests {
                 call_id,
                 call_kind: GroupCallKind::Audio,
                 members: members(&["me", "alice", "bob"]),
+                received_millis: 1_100,
             })
             .unwrap();
         let (_invite, _events) = alice.accept_invite("alice", 1_200).unwrap();
@@ -557,6 +609,36 @@ mod tests {
     }
 
     #[test]
+    fn pending_invite_expires_and_reinvite_keeps_the_clock() {
+        let call_id = Uuid::now_v7();
+        let invite = |received_millis: u64| PendingGroupInvite {
+            host_id: "host".into(),
+            group_id: None,
+            call_id,
+            call_kind: GroupCallKind::Audio,
+            members: members(&["host", "me"]),
+            received_millis,
+        };
+        let mut manager = GroupCallManager::new();
+        manager.note_invite(invite(1_000)).unwrap();
+        // Re-invite 40 s later: roster refresh, clock kept.
+        manager.note_invite(invite(41_000)).unwrap();
+        assert_eq!(manager.pending_invite().unwrap().received_millis, 1_000);
+        // Still ringable just before the boundary, gone at it.
+        assert!(manager.expire_invite(1_000 + 44_999).is_none());
+        assert!(manager.pending_invite().is_some());
+        let expired = manager.expire_invite(1_000 + 45_000).unwrap();
+        assert_eq!(expired.call_id, call_id);
+        assert!(manager.pending_invite().is_none());
+        // Accepting after expiry is refused, not joined.
+        manager.note_invite(invite(1_000)).unwrap();
+        let err = manager.accept_invite("me", 1_000 + 45_000).unwrap_err();
+        assert!(err.contains("expired"), "{err}");
+        assert!(manager.pending_invite().is_none());
+        assert!(!manager.is_active());
+    }
+
+    #[test]
     fn over_cap_invite_is_rejected_not_truncated() {
         let mut manager = GroupCallManager::new();
         let invite = PendingGroupInvite {
@@ -565,6 +647,7 @@ mod tests {
             call_id: Uuid::now_v7(),
             call_kind: GroupCallKind::Video,
             members: members(&["host", "a", "b", "c", "d"]),
+            received_millis: 1_000,
         };
         assert!(manager.note_invite(invite).is_err());
         assert!(manager.pending_invite().is_none());
@@ -818,6 +901,43 @@ pub fn start_group_call(state: &Arc<AppState>, video: bool) -> Result<(), String
     })
 }
 
+/// Expire a pending group invite whose ring timeout ran
+/// out: stop the ringtone, record it as a missed call and
+/// tell the host (Decline) so their side stops ringing us.
+/// Returns `true` when an invite expired. Called from the
+/// node-task call poll and from the accept / decline paths
+/// (a tap landing after the boundary is a missed call,
+/// never a late join or a decline).
+pub fn expire_group_invite(state: &Arc<AppState>) -> bool {
+    let invite = state
+        .group_call
+        .lock()
+        .ok()
+        .and_then(|mut manager| manager.expire_invite(now_millis()));
+    let Some(invite) = invite else {
+        return false;
+    };
+    state.push.ringtone().stop_ringing();
+    crate::calls_app::finish(
+        state,
+        invite.call_id,
+        aether_messaging::call_history::CallEndReason::Timeout,
+    );
+    info!(
+        "group call invite from {} expired unanswered",
+        invite.host_id
+    );
+    let frame = GroupCallFrame::Signal {
+        call_id: invite.call_id,
+        signal: GroupCallSignal::Decline,
+    };
+    let state_for_work = state.clone();
+    state.runtime.spawn(async move {
+        send_frame(&state_for_work, &invite.host_id, &frame).await;
+    });
+    true
+}
+
 /// Accept a pending group invite: join the session, fan
 /// `Join` out to the roster, create legs (offering where the
 /// glare-free rule says so; the host leg is answered when
@@ -827,6 +947,11 @@ pub fn start_group_call(state: &Arc<AppState>, video: bool) -> Result<(), String
 ///
 /// Human reason when there is no invite or joining fails.
 pub fn accept_group_invite(state: &Arc<AppState>) -> Result<bool, String> {
+    if expire_group_invite(state) {
+        return Err(
+            "That group call invite expired — it is in your call history as missed.".to_string(),
+        );
+    }
     let has_invite = state
         .group_call
         .lock()
@@ -835,11 +960,26 @@ pub fn accept_group_invite(state: &Arc<AppState>) -> Result<bool, String> {
         return Ok(false);
     }
     state.push.ringtone().stop_ringing();
-    let (invite, events) = state
+    let (invite, events) = match state
         .group_call
         .lock()
         .map_err(|_| "group call state unavailable".to_string())?
-        .accept_invite(&state.local_peer_id, now_millis())?;
+        .accept_invite(&state.local_peer_id, now_millis())
+    {
+        Ok(pair) => pair,
+        Err(e) => {
+            // The boundary crossed between the expiry
+            // pre-check and here: still a missed call in
+            // history, never a dangling live entry.
+            if e.contains("expired") {
+                crate::calls_app::finish_group(
+                    state,
+                    aether_messaging::call_history::CallEndReason::Timeout,
+                );
+            }
+            return Err(e);
+        }
+    };
     crate::calls_app::note_group_answered(state, invite.call_id);
     let state_for_work = state.clone();
     state.runtime.block_on(async move {
@@ -888,6 +1028,11 @@ pub fn accept_group_invite(state: &Arc<AppState>) -> Result<bool, String> {
 
 /// Decline a pending group invite (tells the host).
 pub fn decline_group_invite(state: &Arc<AppState>) -> bool {
+    // A decline tap after the ring ran out is a missed
+    // call, not a decline.
+    if expire_group_invite(state) {
+        return true;
+    }
     let invite = state
         .group_call
         .lock()
@@ -1005,6 +1150,7 @@ pub async fn handle_group_call_frame(
                 call_id,
                 call_kind,
                 members,
+                received_millis: now_millis(),
             };
             let noted = state
                 .group_call
@@ -1299,7 +1445,10 @@ pub fn group_call_ui_text(state: &AppState) -> (String, String) {
     let Ok(mut manager) = state.group_call.lock() else {
         return (String::new(), String::new());
     };
-    if let Some(invite) = manager.pending_invite() {
+    if let Some(invite) = manager
+        .pending_invite()
+        .filter(|invite| !invite.is_expired(now_millis()))
+    {
         let roster = invite
             .members
             .iter()

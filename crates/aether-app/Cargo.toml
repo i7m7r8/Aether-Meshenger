@@ -53,6 +53,9 @@ slint = "1.19.1"
 opus = "0.4"
 dirs = "7"
 argon2 = "0.6"
+# Backup v3 embeds media file bytes base64 inside the
+# encrypted payload (Signal-style media-inclusive backup).
+base64 = "0.23"
 keyring = "4"
 # `keyring-core` is used directly (not only through `keyring`):
 # `keychain_entry` in src/lib.rs returns a `keyring_core::Entry`
@@ -205,6 +208,8 @@ name = "android.permission.REQUEST_INSTALL_PACKAGES"
 name = "android.permission.ACCESS_LOCAL_NETWORK"
 [[package.metadata.android.uses_permission]]
 name = "android.permission.WAKE_LOCK"
+[[package.metadata.android.uses_permission]]
+name = "android.permission.USE_BIOMETRIC"
 
 [[package.metadata.android.uses_feature]]
 name = "android.hardware.camera"

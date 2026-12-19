@@ -312,15 +312,20 @@ fn on_contact_outcome(
                 .lock()
                 .map_or(true, |guard| guard.notifications)
             {
-                state.push.notify_message(
+                // No Reply action: replying before accepting
+                // would bypass the accept flow. Tap opens the
+                // conversation; accept lives in Contacts.
+                let mut request = aether_push::NotificationRequest::plain(
                     &name,
                     tr(
                         state,
                         "Contact request — tap to accept",
                         "যোগাযোগের অনুরোধ — গ্রহণ করতে ট্যাপ করুন",
                     ),
-                    frame.conversation_id,
+                    &frame.conversation_id.to_string(),
                 );
+                request.labels.summary = tr(state, "New messages", "নতুন বার্তা").to_string();
+                state.push.notify_request(request);
             }
         }
         ContactOutcome::Accepted {

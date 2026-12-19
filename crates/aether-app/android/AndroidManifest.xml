@@ -70,6 +70,9 @@
          Normal permission. No other wake lock is taken anywhere:
          the node does not keep the CPU awake in the background. -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Screen-lock biometric prompt (BiometricUnlockActivity).
+         Normal permission; the prompt itself is the consent. -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
 
     <!-- Runtime (dangerous) permissions: the app requests these at
          runtime from Rust (crates/aether-app/src/android.rs) and must
@@ -221,6 +224,30 @@
                 <action android:name="android.net.VpnService" />
             </intent-filter>
         </service>
+
+        <!-- Transparent activity for the screen-lock biometric
+             prompt. It shows only the system prompt, then
+             finishes; the result is polled from Rust. Not
+             exported. -->
+        <activity
+            android:name="org.aether.BiometricUnlockActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <!-- Notification Reply / Mark-as-read actions (see
+             NotificationActionReceiver.java). Not exported: only
+             this app's own notification PendingIntents reach it. -->
+        <receiver
+            android:name="org.aether.NotificationActionReceiver"
+            android:exported="false" />
+
+        <!-- Notification tap target: opens the exact conversation
+             (see NotificationOpenActivity.java). Transparent,
+             not exported. -->
+        <activity
+            android:name="org.aether.NotificationOpenActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
         <service android:name="org.aether.RaiseToForegroundService" android:exported="true">
             <intent-filter>

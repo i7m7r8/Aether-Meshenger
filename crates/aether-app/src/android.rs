@@ -1162,6 +1162,125 @@ fn copy_text_to_clipboard_via_vm(
     }
 }
 
+/// A haptic-feedback kind the UI can ask for. Mapped to
+/// `android.view.HapticFeedbackConstants` in
+/// [`HapticKind::constant_for_sdk`]; performed through
+/// `View.performHapticFeedback`, which honours the user's
+/// system haptic setting and needs no `VIBRATE` permission —
+/// the app never buzzes against the user's setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HapticKind {
+    /// Long-press recognised (sheet opening).
+    LongPress,
+    /// A swipe crossed its fire threshold.
+    Tick,
+    /// Context action (menu/sheet affordance).
+    Context,
+    /// A confirming action completed (message sent).
+    Confirm,
+}
+
+impl HapticKind {
+    /// Parse the UI callback's kind string; unknown kinds are
+    /// `None` (ignored, never a guessed buzz).
+    #[must_use]
+    pub fn from_ui_str(kind: &str) -> Option<Self> {
+        match kind {
+            "long-press" => Some(Self::LongPress),
+            "tick" => Some(Self::Tick),
+            "context" => Some(Self::Context),
+            "confirm" => Some(Self::Confirm),
+            _ => None,
+        }
+    }
+
+    /// The `HapticFeedbackConstants` value for this kind on the
+    /// given SDK level. `CONFIRM` (16) exists from API 30;
+    /// below that it falls back to `VIRTUAL_KEY` (1), the
+    /// closest pre-30 confirmation tick. The rest are API 26+
+    /// (`LONG_PRESS` 0, `CLOCK_TICK` 4, `CONTEXT_CLICK` 6).
+    #[must_use]
+    pub const fn constant_for_sdk(self, sdk: i32) -> i32 {
+        match self {
+            Self::LongPress => 0,
+            Self::Tick => 4,
+            Self::Context => 6,
+            Self::Confirm => {
+                if sdk >= 30 {
+                    16
+                } else {
+                    1
+                }
+            }
+        }
+    }
+}
+
+/// Perform haptic feedback on the activity's decor view.
+/// Returns `false` when the activity is not published yet or
+/// the JNI call fails; haptics are decoration, so callers
+/// ignore failure. The one-argument `performHapticFeedback`
+/// respects the system haptic-feedback setting.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn perform_haptic(kind: HapticKind) -> bool {
+    let Some(app) = android_app() else {
+        return false;
+    };
+    let Some(vm) = java_vm(&app) else {
+        return false;
+    };
+    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+    perform_haptic_via_vm(&vm, activity_raw, kind)
+}
+
+/// [`perform_haptic`] over JNI, split out so the calls can be
+/// type-checked without an activity.
+#[cfg(target_os = "android")]
+fn perform_haptic_via_vm(
+    vm: &jni::JavaVM,
+    activity_raw: jni::sys::jobject,
+    kind: HapticKind,
+) -> bool {
+    let constant = kind.constant_for_sdk(sdk_int_via_vm(vm));
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
+        // Safety: `activity_raw` is the live activity reference,
+        // and the wrapper is a non-owning borrow tied to this
+        // JNI frame.
+        let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+        let window = env
+            .call_method(
+                &activity,
+                jni::jni_str!("getWindow"),
+                jni::jni_sig!("()Landroid/view/Window;"),
+                &[],
+            )?
+            .l()?;
+        let decor = env
+            .call_method(
+                &window,
+                jni::jni_str!("getDecorView"),
+                jni::jni_sig!("()Landroid/view/View;"),
+                &[],
+            )?
+            .l()?;
+        env.call_method(
+            &decor,
+            jni::jni_str!("performHapticFeedback"),
+            jni::jni_sig!("(I)Z"),
+            &[jni::objects::JValue::Int(constant)],
+        )?
+        .z()
+    });
+    match outcome {
+        Ok(performed) => performed,
+        Err(error) => {
+            eprintln!("aether: haptic feedback failed: {error}");
+            false
+        }
+    }
+}
+
 /// Authority of the app's file provider: `content://` URIs of
 /// this form are served by `org.aether.AetherFileProvider`
 /// (`android/java/org/aether/AetherFileProvider.java`, declared
@@ -2556,6 +2675,114 @@ extern "system" fn screen_frame_native(
     .resolve::<jni::errors::LogErrorAndDefault>();
 }
 
+/// Whether the device can show the biometric / device-
+/// credential prompt for the screen lock right now (API 28+,
+/// hardware present, something enrolled). Desktop: always
+/// false — the app PIN is the unlock there.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn biometric_available() -> bool {
+    let (Some(app), Some(vm)) = (android_app(), android_app().and_then(|a| java_vm(&a))) else {
+        return false;
+    };
+    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
+        // Safety: live activity reference, borrowed for this frame.
+        let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+        let class = env.find_class(jni::jni_str!("org/aether/BiometricUnlockActivity"))?;
+        let result = env.call_static_method(
+            class,
+            jni::jni_str!("canAuthenticate"),
+            jni::jni_sig!("(Landroid/content/Context;)Z"),
+            &[jni::objects::JValue::Object(activity.as_ref())],
+        )?;
+        result.z()
+    });
+    outcome.unwrap_or(false)
+}
+
+/// Desktop: no biometric prompt; PIN only.
+#[cfg(not(target_os = "android"))]
+#[must_use]
+pub fn biometric_available() -> bool {
+    false
+}
+
+/// Show the system biometric prompt (device-credential
+/// fallback included) via `org.aether.BiometricUnlockActivity`.
+/// Returns false when the prompt could not be started; the
+/// result is collected with [`poll_biometric_result`].
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn request_biometric_unlock(title: &str, subtitle: &str) -> bool {
+    let (Some(app), Some(vm)) = (android_app(), android_app().and_then(|a| java_vm(&a))) else {
+        return false;
+    };
+    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        // Safety: live activity reference, borrowed for this frame.
+        let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+        let title = env.new_string(title)?;
+        let subtitle = env.new_string(subtitle)?;
+        let class = env.find_class(jni::jni_str!("org/aether/BiometricUnlockActivity"))?;
+        env.call_static_method(
+            class,
+            jni::jni_str!("request"),
+            jni::jni_sig!("(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;)V"),
+            &[
+                jni::objects::JValue::Object(activity.as_ref()),
+                jni::objects::JValue::Object(title.as_ref()),
+                jni::objects::JValue::Object(subtitle.as_ref()),
+            ],
+        )?
+        .v()?;
+        Ok(())
+    });
+    match outcome {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("aether: starting biometric prompt failed: {error}");
+            false
+        }
+    }
+}
+
+/// Desktop: no biometric prompt; PIN only.
+#[cfg(not(target_os = "android"))]
+#[must_use]
+pub fn request_biometric_unlock(_title: &str, _subtitle: &str) -> bool {
+    false
+}
+
+/// Poll the biometric prompt result: 0 pending/none,
+/// 1 authenticated, 2 error/cancelled, 3 unavailable.
+/// A terminal result is returned once.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn poll_biometric_result() -> i32 {
+    let Some(vm) = android_app().and_then(|a| java_vm(&a)) else {
+        return 0;
+    };
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<i32> {
+        let class = env.find_class(jni::jni_str!("org/aether/BiometricUnlockActivity"))?;
+        let result = env.call_static_method(
+            class,
+            jni::jni_str!("pollResult"),
+            jni::jni_sig!("()I"),
+            &[],
+        )?;
+        result.i()
+    });
+    outcome.unwrap_or(0)
+}
+
+/// Desktop: no biometric prompt; PIN only.
+#[cfg(not(target_os = "android"))]
+#[must_use]
+pub fn poll_biometric_result() -> i32 {
+    0
+}
+
 /// Android activity entry point.
 ///
 /// Prepares the Android environment (data directory, Slint backend,
@@ -2838,6 +3065,31 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn haptic_kinds_parse_and_map_to_constants() {
+        assert_eq!(
+            HapticKind::from_ui_str("long-press"),
+            Some(HapticKind::LongPress)
+        );
+        assert_eq!(HapticKind::from_ui_str("tick"), Some(HapticKind::Tick));
+        assert_eq!(
+            HapticKind::from_ui_str("context"),
+            Some(HapticKind::Context)
+        );
+        assert_eq!(
+            HapticKind::from_ui_str("confirm"),
+            Some(HapticKind::Confirm)
+        );
+        assert_eq!(HapticKind::from_ui_str("buzz"), None);
+        assert_eq!(HapticKind::LongPress.constant_for_sdk(26), 0);
+        assert_eq!(HapticKind::Tick.constant_for_sdk(26), 4);
+        assert_eq!(HapticKind::Context.constant_for_sdk(26), 6);
+        // CONFIRM is API 30+; older devices get VIRTUAL_KEY.
+        assert_eq!(HapticKind::Confirm.constant_for_sdk(29), 1);
+        assert_eq!(HapticKind::Confirm.constant_for_sdk(30), 16);
+        assert_eq!(HapticKind::Confirm.constant_for_sdk(37), 16);
     }
 
     #[test]
