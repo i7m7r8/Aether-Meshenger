@@ -84,6 +84,7 @@ pub mod auth_signaling;
 pub mod call;
 pub mod capture;
 pub mod document_strip;
+pub mod document_strip_stream;
 pub mod gifs;
 pub mod group_call;
 pub mod group_mix;
@@ -158,6 +159,10 @@ pub use capture::{
 };
 #[cfg(not(target_os = "android"))]
 pub use capture::{NokhwaCamera, XcapScreen};
+pub use document_strip_stream::{
+    DocumentStreamError, EMBEDDED_MEDIA_MEMORY_CAP, PDF_DICT_STREAM_CAP, XML_PART_STREAM_CAP,
+    is_document_magic, strip_document_metadata_streaming,
+};
 pub use gifs::{
     GIF_KIND, GifAnimation, GifCollection, GifEntry, GifFrame, SAVED_GIFS_FILE, SavedGif,
     bouncing_dot_gif, bundled_gifs, encode_gif89a, gif_dimensions, search_gifs,

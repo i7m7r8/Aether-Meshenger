@@ -3,10 +3,11 @@
 //! the file is never held in memory. The reader is seeked
 //! over metadata blocks and payloads are copied through one
 //! fixed [`STREAM_STRIP_BUFFER_BYTES`] buffer, so a multi-GB
-//! video strips in constant memory — the whole-buffer path
-//! remains only for documents (PDF/OOXML/OLE), whose
-//! rewrites are not streamable the same way, and for bytes
-//! already in memory.
+//! video strips in constant memory. Documents
+//! (PDF/OOXML/OLE) stream through
+//! [`crate::document_strip_stream`]; the whole-buffer path
+//! remains for bytes already in memory and for the rare
+//! document structure over a streaming cap.
 //!
 //! The writer must be seekable so the WebP RIFF size can be
 //! patched once the stripped length is known; a plain file
@@ -47,8 +48,8 @@ impl StreamStripOutcome {
 
 /// Format name when `head` (first bytes of a file) starts a
 /// container the streaming stripper handles, else `None`.
-/// Documents return `None`: they take the whole-buffer
-/// document path. MP3 with only an `ID3v1` tail tag also
+/// Documents return `None`: they take the document
+/// streaming path. MP3 with only an `ID3v1` tail tag also
 /// returns `None` here (the tag is not in the head); the
 /// streaming entry point itself still detects it.
 #[must_use]
@@ -233,7 +234,7 @@ fn tiff_orientation_at<R: Read + Seek>(reader: &mut R, start: u64, len: u64) -> 
 /// Returns an error when a recognised container is
 /// malformed (fail closed, discard the partial output), or
 /// when the input is a document container (PDF/OOXML/OLE),
-/// which the whole-buffer document stripper handles.
+/// which the document streaming stripper handles.
 pub fn strip_media_metadata_streaming<R: Read + Seek, W: Write + Seek>(
     reader: &mut R,
     writer: &mut W,

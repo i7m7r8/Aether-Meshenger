@@ -1,4 +1,4 @@
-//! Hybrid KEM: ML-KEM-768 (FIPS 203) + X25519.
+//! Hybrid KEM: ML-KEM-768 (FIPS 203) + `X25519`.
 //!
 //! ML-KEM-768 is the NIST level-3 parameter set, via `RustCrypto`
 //! `ml-kem` (audit C4: the previous `pqcrypto-kyber` `kyber768` was
@@ -32,7 +32,7 @@ pub const MLKEM_SEED_LEN: usize = 64;
 pub struct HybridKemPublicKey {
     /// ML-KEM-768 public key bytes (1184).
     pub mlkem: Vec<u8>,
-    /// X25519 public key bytes (32).
+    /// `X25519` public key bytes (32).
     pub x25519: [u8; 32],
 }
 
@@ -125,13 +125,13 @@ impl HybridKemKeypair {
         self.mlkem_secret.to_seed().unwrap_or_default().to_vec()
     }
 
-    /// X25519 secret key bytes (store encrypted, never transmit).
+    /// `X25519` secret key bytes (store encrypted, never transmit).
     #[must_use]
     pub fn x25519_secret_bytes(&self) -> [u8; 32] {
         self.x25519_secret.to_bytes()
     }
 
-    /// This side's X25519 static secret, used as the Noise IK static
+    /// This side's `X25519` static secret, used as the Noise IK static
     /// key for a session handshake (see `noise.rs`): the peer knows
     /// the matching public half from our hybrid KEM public key
     /// (`HybridKemPublicKey::x25519`), so no separate static-key
@@ -141,7 +141,7 @@ impl HybridKemKeypair {
         self.x25519_secret.clone()
     }
 
-    /// Static X25519 DH with a peer's KEM public key: both sides
+    /// Static `X25519` DH with a peer's KEM public key: both sides
     /// derive the same secret with no ciphertext to transmit.
     /// Used only where a hybrid KEM ciphertext cannot fit (the
     /// SOS DHT mailbox: a BEP 44 record is 1000 bytes, an ML-KEM
@@ -195,7 +195,7 @@ impl HybridKemKeypair {
     /// # Errors
     ///
     /// Returns an error if the ML-KEM public key is invalid or the
-    /// X25519 half is a low-order point (non-contributory DH).
+    /// `X25519` half is a low-order point (non-contributory DH).
     pub fn encapsulate(public: &HybridKemPublicKey) -> Result<([u8; 32], Vec<u8>)> {
         let encapsulation_key = public.encapsulation_key()?;
         let (mlkem_ct, mlkem_ss) = encapsulation_key.encapsulate();
@@ -215,7 +215,7 @@ impl HybridKemKeypair {
     /// # Errors
     ///
     /// Returns an error if the ciphertext has the wrong length or the
-    /// ephemeral X25519 half is a low-order point.
+    /// ephemeral `X25519` half is a low-order point.
     pub fn decapsulate(&self, ciphertext: &[u8]) -> Result<[u8; 32]> {
         if ciphertext.len() != MLKEM_CIPHERTEXT_LEN + 32 {
             return Err(CryptoError::InvalidInput(format!(

@@ -1,7 +1,7 @@
 //! Double Ratchet (Signal-style, simplified v1).
 //!
 //! Construction:
-//! - A DH ratchet over X25519: each side rotates its DH keypair with
+//! - A DH ratchet over `X25519`: each side rotates its DH keypair with
 //!   [`Ratchet::rotate`]; a new remote DH public key in a message header
 //!   triggers a root-key ratchet.
 //! - A symmetric ratchet over HKDF-SHA-256: each chain step derives a

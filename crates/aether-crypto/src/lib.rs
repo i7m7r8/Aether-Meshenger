@@ -2,7 +2,7 @@
 //!
 //! Design (v2):
 //! - Hybrid KEM: ML-KEM-768 (FIPS 203, `RustCrypto` `ml-kem`) combined
-//!   with X25519; the shared secret is a domain-separated BLAKE3
+//!   with `X25519`; the shared secret is a domain-separated BLAKE3
 //!   derive-key bound to the public key and ciphertext.
 //! - Hybrid signatures: ML-DSA-65 (FIPS 204, `RustCrypto` `ml-dsa`)
 //!   combined with Ed25519, both domain-separated. Both signatures
@@ -15,7 +15,7 @@
 //!   ([`Identity::from_bytes`]); [`persist::IdentityStore`] keeps those
 //!   bytes encrypted at rest, preferring the OS keychain and falling back
 //!   to a passphrase-derived key.
-//! - Double Ratchet: a Signal-style X25519 DH ratchet + symmetric ratchet
+//! - Double Ratchet: a Signal-style `X25519` DH ratchet + symmetric ratchet
 //!   over ChaCha20-Poly1305, with encrypted headers, a bounded
 //!   skipped-message store for out-of-order delivery, and
 //!   [`ratchet::MultiDeviceRatchet`] for one session per peer device.
@@ -28,7 +28,7 @@
 //!   audited.
 //! - Full session handshake (see `noise.rs`): per session, a fresh
 //!   ML-KEM-768 encapsulation to the peer's hybrid KEM public key plus
-//!   fresh ephemeral X25519 keys, Noise IK over the KEM secret, hybrid
+//!   fresh ephemeral `X25519` keys, Noise IK over the KEM secret, hybrid
 //!   signatures binding each handshake message to the sender's
 //!   long-term signing identity, and a Double Ratchet root key derived
 //!   by HKDF from the handshake hash and the KEM secret

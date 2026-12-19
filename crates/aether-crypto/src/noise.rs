@@ -26,12 +26,12 @@
 //!
 //! 1. The initiator generates a **fresh** ML-KEM-768 encapsulation to
 //!    the responder's hybrid KEM public key (fresh randomness every
-//!    session) and a **fresh** ephemeral X25519 keypair.
+//!    session) and a **fresh** ephemeral `X25519` keypair.
 //! 2. Both sides run Noise IK over the KEM shared secret. The Noise
-//!    static keys are the two sides' KEM X25519 keys: the responder's
+//!    static keys are the two sides' KEM `X25519` keys: the responder's
 //!    static public key is `responder_kem_public.x25519`, which the
 //!    initiator already knows from the responder's public identity,
-//!    and the initiator's static public key is its own KEM X25519
+//!    and the initiator's static public key is its own KEM `X25519`
 //!    public key, authenticated inside message 1.
 //! 3. Each handshake message is signed with the sender's long-term
 //!    hybrid signing key (ML-DSA-65 + Ed25519) and verified against
@@ -49,7 +49,7 @@
 //!    reused across sessions: every session has fresh KEM randomness,
 //!    fresh ephemerals, and therefore fresh session keys.
 //!
-//! Honest limits: this follows the IK *pattern* with X25519 +
+//! Honest limits: this follows the IK *pattern* with `X25519` +
 //! ChaCha20-Poly1305 + BLAKE3/HKDF. It is not a certified `NoiseSocket` /
 //! `snow` implementation and it has not been audited. Do not present this
 //! as a formally verified Noise implementation.
@@ -382,7 +382,7 @@ pub struct EstablishedSession {
     /// Noise session keys (initiator -> responder and responder ->
     /// initiator directions).
     pub session_keys: SessionKeys,
-    /// The peer's authenticated static public key (their KEM X25519
+    /// The peer's authenticated static public key (their KEM `X25519`
     /// public key).
     pub peer_static_public: [u8; 32],
     /// `BLAKE3(prologue || msg1_bytes || msg2_bytes || kem_secret)`.
@@ -677,8 +677,8 @@ impl InitiatorSessionHandshake {
 ///
 /// Steps, all fresh per session: encapsulate a new hybrid KEM shared
 /// secret to `responder_kem_public`, generate a fresh ephemeral
-/// X25519 keypair, run Noise IK with the KEM secret mixed into the
-/// chaining key (static keys are the two sides' KEM X25519 keys),
+/// `X25519` keypair, run Noise IK with the KEM secret mixed into the
+/// chaining key (static keys are the two sides' KEM `X25519` keys),
 /// and sign message 1 with `signing`.
 ///
 /// Returns message 1 (send it to the responder) and the state to

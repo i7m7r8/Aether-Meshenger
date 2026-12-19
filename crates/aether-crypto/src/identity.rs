@@ -100,7 +100,7 @@ impl Identity {
         self.kem.decapsulate(ciphertext)
     }
 
-    /// Static X25519 DH with a peer's KEM public key (see
+    /// Static `X25519` DH with a peer's KEM public key (see
     /// [`crate::kem::HybridKemKeypair::static_dh`] for the
     /// honest limits: not post-quantum, no forward secrecy,
     /// purpose-bound derivation required).
@@ -137,7 +137,7 @@ impl Identity {
     /// u32 little-endian length || Ed25519 secret key (32 bytes)
     /// u32 little-endian length || ML-DSA seed (32 bytes)
     /// u32 little-endian length || ML-KEM seed (64 bytes)
-    /// u32 little-endian length || X25519 secret key (32 bytes)
+    /// u32 little-endian length || `X25519` secret key (32 bytes)
     /// ```
     /// Public halves are re-derived from the seeds on restore. v1
     /// (`YZID01`, pre-standard Kyber/Dilithium expanded secrets) is

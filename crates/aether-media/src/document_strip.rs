@@ -908,15 +908,15 @@ pub(crate) fn u64le(bytes: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?))
 }
 
-struct ZipEntry {
-    name: String,
-    data: Vec<u8>,
-    dos_time: u16,
-    dos_date: u16,
+pub(crate) struct ZipEntry {
+    pub(crate) name: String,
+    pub(crate) data: Vec<u8>,
+    pub(crate) dos_time: u16,
+    pub(crate) dos_date: u16,
 }
 
 #[allow(clippy::too_many_lines)]
-fn read_zip(bytes: &[u8]) -> Result<Vec<ZipEntry>, String> {
+pub(crate) fn read_zip(bytes: &[u8]) -> Result<Vec<ZipEntry>, String> {
     let malformed = |what: &str| format!("malformed zip: {what}");
     // End of central directory (last 64 KiB + fixed part).
     let search_from = bytes.len().saturating_sub(65_557);
@@ -1050,7 +1050,7 @@ fn read_zip(bytes: &[u8]) -> Result<Vec<ZipEntry>, String> {
 }
 
 #[allow(clippy::too_many_lines)]
-fn write_zip(entries: &[ZipEntry]) -> Vec<u8> {
+pub(crate) fn write_zip(entries: &[ZipEntry]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut central = Vec::new();
     for entry in entries {
