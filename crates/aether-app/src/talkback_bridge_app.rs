@@ -92,7 +92,13 @@
 //! reported as unknown (-1), not as the visible row count.
 //! The chat list and search results declare index/count in
 //! the UI; the message list deliberately does not, because
-//! its model is a paged window, not the whole history.
+//! its model is a paged window, not the whole history. The
+//! emoji grid declares a flat index/count per cell plus an
+//! `aether-grid:<columns>` marker id (see
+//! [`GRID_ACCESSIBLE_ID_PREFIX`]), which the bridge folds
+//! into true row/column collection info; cells disagreeing
+//! on the column count leave both dimensions and positions
+//! unknown rather than folding by a guessed width.
 //!
 //! Honest limits of this slice (see
 //! `docs/audit/talkback-bridge.md`): hierarchy nesting is
@@ -191,6 +197,32 @@ pub fn long_press_action_label(accessible_id: Option<&str>) -> Option<String> {
         .strip_prefix(LONG_PRESS_ACCESSIBLE_ID_PREFIX)?
         .trim();
     (!label.is_empty()).then(|| label.to_string())
+}
+
+/// `accessible-id` prefix the UI puts on grid cells, followed
+/// by the grid's column count (`"aether-grid:8"` on every
+/// emoji-sheet cell). Slint's `accessible-item-index` is
+/// one-dimensional, so a grid cell declares its flat index
+/// (`row * columns + column`) and total cell count, and this
+/// marker tells the bridge how to fold the flat index back
+/// into the row/column pair Android collection-item info
+/// needs. Like the password/long-press markers, this is the
+/// reliable signal — `ElementHandle` exposes no grid concept.
+pub const GRID_ACCESSIBLE_ID_PREFIX: &str = "aether-grid:";
+
+/// Column count from a grid marker id, or `None` when the id
+/// is not a marker or the count is not a plausible column
+/// count (zero, non-numeric, or absurdly wide): a malformed
+/// marker must not invent a grid shape, so the node falls
+/// back to one-dimensional collection semantics.
+#[must_use]
+pub fn grid_columns(accessible_id: Option<&str>) -> Option<usize> {
+    let columns: usize = accessible_id?
+        .strip_prefix(GRID_ACCESSIBLE_ID_PREFIX)?
+        .trim()
+        .parse()
+        .ok()?;
+    (1..=1024).contains(&columns).then_some(columns)
 }
 
 /// One accessible element, flattened for the Java virtual
@@ -415,6 +447,13 @@ impl ScrollContainer {
     }
 }
 
+/// One entry in a snapshot's final order: a visible node or
+/// a container node inserted before its first descendant.
+enum SnapshotEntry {
+    Node(usize),
+    Container(usize),
+}
+
 /// Whether two container bounds are the same container seen
 /// twice: a std-widgets `ListView` element and the
 /// `Flickable` inside it share their left/top edge, with the
@@ -459,6 +498,42 @@ pub fn collection_dimensions(
 pub fn collection_item_position(horizontal: bool, index: usize) -> (i32, i32) {
     let index = i32::try_from(index).unwrap_or(i32::MAX);
     if horizontal { (0, index) } else { (index, 0) }
+}
+
+/// Android collection dimensions for a grid whose cells
+/// declare a flat index, a total cell count and a column
+/// count (the [`GRID_ACCESSIBLE_ID_PREFIX`] marker):
+/// `(row_count, column_count)`. The column count is declared
+/// by the marker itself, so it is reported even when the
+/// total is unknown; the row count is the total folded by
+/// columns (the last row may be short), or -1 when the total
+/// was not declared or contradicts a declared index — never
+/// the visible row count.
+#[must_use]
+pub fn grid_collection_dimensions(
+    columns: usize,
+    declared_count: Option<usize>,
+    max_declared_index: Option<usize>,
+) -> (i32, i32) {
+    let columns_i32 = i32::try_from(columns).unwrap_or(-1);
+    let rows = declared_count
+        .filter(|count| *count > 0 && max_declared_index.is_none_or(|index| index < *count))
+        .map(|count| count.div_ceil(columns.max(1)))
+        .and_then(|rows| i32::try_from(rows).ok())
+        .unwrap_or(-1);
+    (rows, columns_i32)
+}
+
+/// Android collection-item position for a grid cell's
+/// declared flat `accessible-item-index`:
+/// `(row_index, column_index)`.
+#[must_use]
+pub fn grid_item_position(columns: usize, index: usize) -> (i32, i32) {
+    let columns = columns.max(1);
+    (
+        i32::try_from(index / columns).unwrap_or(i32::MAX),
+        i32::try_from(index % columns).unwrap_or(i32::MAX),
+    )
 }
 
 /// Index of the scroll container a node centre belongs to:
@@ -596,10 +671,11 @@ pub fn collect_snapshot(component: &impl ComponentHandle) -> CollectedSnapshot {
 
     let mut nodes: Vec<BridgeNode> = Vec::new();
     let mut handles: Vec<ElementHandle> = Vec::new();
-    // Declared `accessible-item-index`/`-count` per node,
-    // parallel to `nodes`; resolved into collection-item
-    // info once the parent container is known.
-    let mut item_meta: Vec<(Option<usize>, Option<usize>)> = Vec::new();
+    // Declared `accessible-item-index`/`-count` and grid
+    // column marker per node, parallel to `nodes`; resolved
+    // into collection-item info once the parent container is
+    // known.
+    let mut item_meta: Vec<(Option<usize>, Option<usize>, Option<usize>)> = Vec::new();
     let mut live: Vec<LiveRegion> = Vec::new();
     let mut containers: Vec<ScrollContainer> = Vec::new();
 
@@ -847,6 +923,7 @@ pub fn collect_snapshot(component: &impl ComponentHandle) -> CollectedSnapshot {
         item_meta.push((
             element.accessible_item_index(),
             element.accessible_item_count(),
+            grid_columns(accessible_id.as_deref()),
         ));
         std::ops::ControlFlow::Continue(())
     });
@@ -932,9 +1009,23 @@ pub fn collect_snapshot(component: &impl ComponentHandle) -> CollectedSnapshot {
         .map(|container| container.declared_count)
         .collect();
     let mut max_declared_index: Vec<Option<usize>> = vec![None; containers.len()];
+    // Grid column count per container, from its cells'
+    // markers: `Some(Some(columns))` when every marked cell
+    // agrees, `Some(None)` when marked cells disagree (an
+    // inconsistent declaration — dimensions and positions
+    // stay unknown rather than folding by a guessed width),
+    // `None` when no cell is marked (one-dimensional).
+    let mut grid: Vec<Option<Option<usize>>> = vec![None; containers.len()];
     for (node_index, parent) in parent_container.iter().enumerate() {
         let Some(parent) = *parent else { continue };
-        let (index, count) = item_meta[node_index];
+        let (index, count, columns) = item_meta[node_index];
+        if let Some(columns) = columns {
+            grid[parent] = Some(match grid[parent] {
+                None => Some(columns),
+                Some(Some(agreed)) if agreed == columns => Some(columns),
+                _ => None,
+            });
+        }
         if index.is_some() {
             is_collection[parent] = true;
         }
@@ -984,30 +1075,23 @@ pub fn collect_snapshot(component: &impl ComponentHandle) -> CollectedSnapshot {
             }
         }
     }
-    enum Entry {
-        Node(usize),
-        Container(usize),
-    }
-    let mut entries: Vec<Entry> = Vec::with_capacity(nodes.len() + containers.len());
+    let mut entries: Vec<SnapshotEntry> = Vec::with_capacity(nodes.len() + containers.len());
     for node_index in 0..=nodes.len() {
         for container_index in 0..containers.len() {
             if kept[container_index] && insert_at[container_index] == node_index {
-                entries.push(Entry::Container(container_index));
+                entries.push(SnapshotEntry::Container(container_index));
             }
         }
         if node_index < nodes.len() {
-            entries.push(Entry::Node(node_index));
+            entries.push(SnapshotEntry::Node(node_index));
         }
     }
     // New ids in final order; parent links resolve through
     // these maps (a container's id can exceed a child's).
     let mut container_id: Vec<i32> = vec![0; containers.len()];
     for (position, entry) in entries.iter().enumerate() {
-        if let Entry::Container(container_index) = entry {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-            {
-                container_id[*container_index] = (position + 1) as i32;
-            }
+        if let SnapshotEntry::Container(container_index) = entry {
+            container_id[*container_index] = i32::try_from(position + 1).unwrap_or(i32::MAX);
         }
     }
 
@@ -1018,15 +1102,25 @@ pub fn collect_snapshot(component: &impl ComponentHandle) -> CollectedSnapshot {
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         let id = (position + 1) as i32;
         match *entry {
-            Entry::Container(container_index) => {
+            SnapshotEntry::Container(container_index) => {
                 let container = &containers[container_index];
                 let horizontal = container.horizontal();
                 let (row_count, column_count) = if is_collection[container_index] {
-                    let (rows, columns) = collection_dimensions(
-                        horizontal,
-                        declared_count[container_index],
-                        max_declared_index[container_index],
-                    );
+                    let (rows, columns) = match grid[container_index] {
+                        Some(Some(columns)) => grid_collection_dimensions(
+                            columns,
+                            declared_count[container_index],
+                            max_declared_index[container_index],
+                        ),
+                        // Marked cells disagree on the width:
+                        // both dimensions unknown.
+                        Some(None) => (-1, -1),
+                        None => collection_dimensions(
+                            horizontal,
+                            declared_count[container_index],
+                            max_declared_index[container_index],
+                        ),
+                    };
                     (Some(rows), Some(columns))
                 } else {
                     (None, None)
@@ -1037,7 +1131,9 @@ pub fn collect_snapshot(component: &impl ComponentHandle) -> CollectedSnapshot {
                     t: container.t,
                     r: container.r,
                     b: container.b,
-                    cls: if is_collection[container_index] {
+                    cls: if matches!(grid[container_index], Some(Some(_))) {
+                        "android.widget.GridView"
+                    } else if is_collection[container_index] {
                         "android.widget.ListView"
                     } else if horizontal {
                         "android.widget.HorizontalScrollView"
@@ -1081,7 +1177,7 @@ pub fn collect_snapshot(component: &impl ComponentHandle) -> CollectedSnapshot {
                 final_handles.push(container.handle.clone());
                 final_scroll_handles.push(container.scrollable.then(|| container.handle.clone()));
             }
-            Entry::Node(node_index) => {
+            SnapshotEntry::Node(node_index) => {
                 let mut node = nodes[node_index].clone();
                 node.id = id;
                 node.parent = parent_container[node_index].map_or(0, |parent| container_id[parent]);
@@ -1091,10 +1187,21 @@ pub fn collect_snapshot(component: &impl ComponentHandle) -> CollectedSnapshot {
                     (parent_container[node_index], item_meta[node_index].0)
                     && is_collection[parent]
                 {
-                    let (row, column) =
-                        collection_item_position(containers[parent].horizontal(), index);
-                    node.row_index = Some(row);
-                    node.column_index = Some(column);
+                    // A grid cell's flat index folds by the
+                    // agreed column count; disagreeing markers
+                    // leave the position unknown.
+                    let position = match grid[parent] {
+                        Some(Some(columns)) => Some(grid_item_position(columns, index)),
+                        Some(None) => None,
+                        None => Some(collection_item_position(
+                            containers[parent].horizontal(),
+                            index,
+                        )),
+                    };
+                    if let Some((row, column)) = position {
+                        node.row_index = Some(row);
+                        node.column_index = Some(column);
+                    }
                 }
                 if let Some(scroll) = scroll_container[node_index] {
                     node.scrollable = true;
@@ -2139,6 +2246,39 @@ mod tests {
         // Item position follows the axis.
         assert_eq!(collection_item_position(false, 9), (9, 0));
         assert_eq!(collection_item_position(true, 9), (0, 9));
+    }
+
+    #[test]
+    fn grid_marker_folds_flat_index_into_row_and_column() {
+        // Marker parse: only a plausible column count counts.
+        assert_eq!(grid_columns(Some("aether-grid:8")), Some(8));
+        assert_eq!(grid_columns(Some("aether-grid:1")), Some(1));
+        assert_eq!(grid_columns(None), None);
+        assert_eq!(grid_columns(Some("aether-grid:")), None);
+        assert_eq!(grid_columns(Some("aether-grid:0")), None);
+        assert_eq!(grid_columns(Some("aether-grid:-8")), None);
+        assert_eq!(grid_columns(Some("aether-grid:eight")), None);
+        assert_eq!(grid_columns(Some("aether-grid:99999")), None);
+        assert_eq!(grid_columns(Some(PASSWORD_ACCESSIBLE_ID)), None);
+        assert_eq!(grid_columns(Some("aether-long-press:Chat options")), None);
+        // Dimensions: rows fold the declared total by columns
+        // (last row short), columns come from the marker.
+        assert_eq!(
+            grid_collection_dimensions(8, Some(1952), Some(1951)),
+            (244, 8)
+        );
+        assert_eq!(grid_collection_dimensions(8, Some(13), Some(12)), (2, 8));
+        assert_eq!(grid_collection_dimensions(8, Some(8), Some(7)), (1, 8));
+        // Unknown or inconsistent total: rows unknown, the
+        // declared column count still stands.
+        assert_eq!(grid_collection_dimensions(8, None, Some(5)), (-1, 8));
+        assert_eq!(grid_collection_dimensions(8, Some(3), Some(5)), (-1, 8));
+        assert_eq!(grid_collection_dimensions(8, Some(0), None), (-1, 8));
+        // Position: flat index folds row-major.
+        assert_eq!(grid_item_position(8, 0), (0, 0));
+        assert_eq!(grid_item_position(8, 7), (0, 7));
+        assert_eq!(grid_item_position(8, 8), (1, 0));
+        assert_eq!(grid_item_position(8, 1951), (243, 7));
     }
 
     #[test]

@@ -262,6 +262,61 @@ pub fn plan_video_transcode(
     })
 }
 
+/// Plan for a user-requested trim: quality plan when the
+/// source exceeds it, otherwise a faithful re-encode at the
+/// source display size/rate (trimming cannot be done by
+/// copying bytes — the cut points are not keyframes in
+/// general). `None` for HDR / unfaithful audio / degenerate
+/// dimensions; the caller then refuses the trimmed post
+/// honestly instead of posting the whole video.
+pub fn plan_video_trim_transcode(
+    probe: &VideoProbe,
+    quality: MediaSendQuality,
+) -> Option<VideoTranscodePlan> {
+    if let Some(plan) = plan_video_transcode(probe, quality) {
+        return Some(plan);
+    }
+    if probe.hdr || probe.width < 2 || probe.height < 2 {
+        return None;
+    }
+    if probe.has_audio
+        && (probe.audio_channels == 0
+            || probe.audio_channels > 2
+            || probe.audio_sample_rate < 8_000
+            || probe.audio_sample_rate > 48_000)
+    {
+        return None;
+    }
+    let (display_width, display_height) = probe.display_dimensions();
+    let width = display_width & !1;
+    let height = display_height & !1;
+    if width < 2 || height < 2 {
+        return None;
+    }
+    let fps = if probe.fps_milli > 0 {
+        (probe.fps_milli / 1000).clamp(1, 240)
+    } else {
+        30
+    };
+    let estimated = u64::from(width) * u64::from(height) * u64::from(fps) * 110 / 1000;
+    let target = if probe.bitrate_bps > 0 {
+        probe.bitrate_bps.clamp(400_000, 50_000_000)
+    } else {
+        estimated.clamp(400_000, 50_000_000)
+    };
+    Some(VideoTranscodePlan {
+        width,
+        height,
+        fps,
+        video_bitrate_bps: u32::try_from(target).unwrap_or(50_000_000),
+        audio_bitrate_bps: if probe.audio_bitrate_bps > 0 {
+            u32::try_from(probe.audio_bitrate_bps.clamp(64_000, 320_000)).unwrap_or(160_000)
+        } else {
+            160_000
+        },
+    })
+}
+
 /// EXIF orientation (1..=8) from a JPEG's APP1 segment, if
 /// present and parseable. Minimal TIFF walk: both byte
 /// orders, IFD0 only, tag 0x0112. Anything malformed is

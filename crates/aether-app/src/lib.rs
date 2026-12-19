@@ -184,6 +184,9 @@ mod call_security_app;
 mod call_signaling_app;
 mod call_waiting_app;
 mod calls_app;
+/// Bundled bilingual release notes (`src/changelog_app.rs`):
+/// Settings -> Updates shows this version's notes offline.
+mod changelog_app;
 /// Peer capability negotiation (`src/capabilities_app.rs`):
 /// feature advertisement over the ratchet, encrypted peer
 /// book, honest Unsupported/Unknown gating.
@@ -192,6 +195,9 @@ mod capabilities_app;
 mod channel_app;
 mod channel_history_app;
 mod channel_views_app;
+/// Folder/mute/archive sync between own linked devices
+/// (`src/chat_organization_app.rs`).
+mod chat_organization_app;
 /// Sensitive-clipboard auto-clear timer
 /// (`src/clipboard_app.rs`): every Aether copy is cleared
 /// from the system clipboard after 60 s if unchanged.
@@ -248,12 +254,16 @@ mod incoming_flood_app;
 /// contacts link it to the old contact instead of seeing a
 /// stranger.
 mod key_rotation_app;
+/// Leave group/channel wiring (`src/leave_app.rs`).
+mod leave_app;
 /// Stories app wiring (`src/stories_app.rs`): 24-hour text
 /// stories, viewer/composer, privacy + view receipts.
 mod linked_devices_app;
 /// Live-location trails + receiver-local geofence arrival
 /// alerts (`src/location_trail_app.rs`).
 mod location_trail_app;
+pub(crate) mod media_album_app;
+mod media_caption_app;
 mod media_gallery_app;
 /// Storage usage manager (`src/storage_usage_app.rs`):
 /// measured data-dir breakdown, largest chats, and safe
@@ -303,6 +313,10 @@ mod queued_media_app;
 /// connection constellation overlay.
 mod quic_diagnostics_app;
 mod read_receipts_app;
+/// Read/unread state sync between own linked devices
+/// (`src/read_state_app.rs`): canonical keys, read
+/// watermarks, mark-as-unread.
+mod read_state_app;
 /// Registration lock core (`src/registration_lock.rs`):
 /// Signal-style PIN + lock + reminders, serverless scope.
 mod registration_lock;
@@ -320,6 +334,9 @@ mod relay_forward_app;
 /// sightings, shown in the constellation overlay. Unlimited
 /// helpers, honest ages. No carried or waiting mail.
 mod relay_map_app;
+/// Explicit plain-text chat export (`src/chat_export_app.rs`):
+/// privacy-preserving transcript from the chat sheet.
+mod chat_export_app;
 /// Rendezvous + signed-prekey lifecycle (`src/rendezvous_app.rs`).
 mod rendezvous_app;
 /// Queued-message retry countdown chip (`src/retry_chip_app.rs`):
@@ -378,6 +395,10 @@ mod translate_app;
 /// Typing-indicator privacy (`src/typing_indicators_app.rs`):
 /// Signal-style toggle, reciprocity, immediate persist.
 mod typing_indicators_app;
+/// Unread-chat reminder timers (`src/unread_reminder_app.rs`):
+/// sheet presets, mark-unread, due notification, read cancels,
+/// linked-device sync.
+mod unread_reminder_app;
 pub mod update;
 /// Voice-note waveform chapters (`src/voice_chapters_app.rs`):
 /// pause-boundary chapters derived on this device, encrypted
@@ -527,6 +548,12 @@ fn civil_date(day_number: i64) -> (i64, u32, u32) {
 /// Short month names for date-separator labels.
 const MONTH_NAMES: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// Short Bengali month names for scheduled-send labels.
+const BN_MONTH_NAMES: [&str; 12] = [
+    "জানু", "ফেব্রু", "মার্চ", "এপ্রিল", "মে", "জুন", "জুলাই", "আগস্ট", "সেপ্টে", "অক্টো", "নভে",
+    "ডিসে",
 ];
 
 /// Date-separator label for a message, given the previous
@@ -1647,17 +1674,6 @@ pub(crate) fn mark_conversation_read(state: &Arc<AppState>, conversation_id: Uui
     refresh_ui_from_notification(state);
 }
 
-/// Apply a `SyncRead` from an own linked device: clear the
-/// badge and notification here without echoing another
-/// SyncRead back (devices must not ping-pong), and without
-/// sending read receipts again — the device that read
-/// already sent them.
-pub(crate) fn mark_conversation_read_from_sync(state: &Arc<AppState>, conversation_id: Uuid) {
-    clear_unread_inner(state, conversation_id, false);
-    state.push.cancel_notification(conversation_id);
-    refresh_ui_from_notification(state);
-}
-
 /// Open one conversation from a notification tap: make it the
 /// current chat, clear unread, cancel its notification, and
 /// switch the UI to it. Unknown conversation ids only cancel
@@ -1786,6 +1802,7 @@ fn localise_ui_text(message: &str) -> String {
     }
     let exact = match message {
         "Sending…" => Some("পাঠানো হচ্ছে…"),
+        "This message was deleted" => Some("এই বার্তাটি মুছে ফেলা হয়েছে"),
         "Starting…" => Some("শুরু হচ্ছে…"),
         "Picking sticker pack…" => Some("স্টিকার প্যাক বাছা হচ্ছে…"),
         "Picking file…" => Some("ফাইল বাছা হচ্ছে…"),
@@ -1870,6 +1887,8 @@ fn localise_ui_text(message: &str) -> String {
         "invalid message: only a scheduled text message can be edited" => {
             Some("শুধু নির্ধারিত টেক্সট বার্তা সম্পাদনা করা যায়")
         }
+        "view-once media cannot be scheduled" => Some("একবার-দেখা মিডিয়া সময় নির্ধারণ করে পাঠানো যায় না"),
+        "finish editing the scheduled message first" => Some("আগে নির্ধারিত বার্তার সম্পাদনা শেষ করুন"),
         "enter a latitude, e.g. 23.8103" => Some("অক্ষাংশ দিন, যেমন 23.8103"),
         "enter a longitude, e.g. 90.4125" => Some("দ্রাঘিমাংশ দিন, যেমন 90.4125"),
         "could not encode live location" => Some("লাইভ লোকেশন এনকোড করা যায়নি"),
@@ -3744,7 +3763,9 @@ enum SendOutcome {
 }
 
 /// Header frame sent before the chunks of a file transfer.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Manual `Debug`: the caption is plaintext and must never
+/// reach a log line (only its byte length may).
+#[derive(Clone, Serialize, Deserialize)]
 struct FileHeader {
     /// Always `"file-header"`.
     kind: String,
@@ -3771,9 +3792,13 @@ struct FileHeader {
     /// conversation timer was on at send time.
     #[serde(default)]
     expires_at_millis: Option<u64>,
-    /// Reply target, when known (live chunk headers leave
-    /// it unset today; kept for header compatibility).
-    #[serde(default)]
+    /// Caption text, when the sender wrote one (scheduled
+    /// media carries the composer text here). Sealed with
+    /// the header; older builds ignore the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    caption: Option<String>,
+    /// Reply target message id, when this media replies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     reply_to: Option<String>,
     /// Forward source JSON, when forwarded.
     #[serde(default)]
@@ -3781,6 +3806,87 @@ struct FileHeader {
     /// Sender sent time, Unix millis (0 = arrival time).
     #[serde(default)]
     sent_millis: u64,
+    /// Album position, when this item was sent as part of
+    /// a multi-pick album. Sealed with the header; older
+    /// builds ignore the field and receive the items as
+    /// separate media messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    album: Option<aether_messaging::media_album::AlbumRef>,
+}
+
+impl std::fmt::Debug for FileHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileHeader")
+            .field("kind", &self.kind)
+            .field("transfer_id", &self.transfer_id)
+            .field("media_kind", &self.media_kind)
+            .field("size_bytes", &self.size_bytes)
+            .field(
+                "caption",
+                &self
+                    .caption
+                    .as_ref()
+                    .map(|caption| format!("[{} bytes redacted]", caption.len())),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+/// Caption carried by a stored media message row, if any:
+/// the row body is the caption when one was written, else
+/// the auto name line (`<file> (N chunks)` or the bare file
+/// name). Resend/deposit paths rebuild the header caption
+/// from this, so a queued or DHT copy keeps it.
+pub(crate) fn media_caption(body: &str, file_name: &str) -> Option<String> {
+    let body = body.trim();
+    if body.is_empty() || body == file_name {
+        return None;
+    }
+    if let Some(rest) = body.strip_prefix(file_name)
+        && let Some(count) = rest
+            .strip_prefix(" (")
+            .and_then(|rest| rest.strip_suffix(" chunks)"))
+        && !count.is_empty()
+        && count.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(body.to_string())
+}
+
+/// Row body for an incoming media header: the caption when
+/// present, else the file name (the pre-caption shape).
+fn header_body(header: &FileHeader) -> String {
+    header
+        .caption
+        .as_deref()
+        .map(str::trim)
+        .filter(|caption| !caption.is_empty())
+        .map_or_else(|| header.file_name.clone(), str::to_string)
+}
+
+/// Caption + reply reference travelling with one media send.
+#[derive(Clone, Default)]
+pub struct MediaSendMeta {
+    pub caption: Option<String>,
+    pub reply_to: Option<String>,
+    /// Album position, when this send is one item of a
+    /// multi-pick album (see `media_album_app`).
+    pub album: Option<aether_messaging::media_album::AlbumRef>,
+}
+
+impl MediaSendMeta {
+    pub(crate) fn from_record(
+        record: &MessageRecord,
+        file_name: &str,
+        album: Option<aether_messaging::media_album::AlbumRef>,
+    ) -> Self {
+        Self {
+            caption: media_caption(&record.body, file_name),
+            reply_to: record.reply_to.clone(),
+            album,
+        }
+    }
 }
 
 /// Messages loaded per history page. Opening a conversation
@@ -5519,14 +5625,15 @@ fn queue_text_locally(
     conversation_id: Uuid,
     text: &str,
     expires_at_millis: Option<u64>,
-) {
+    reply_to: Option<String>,
+) -> Option<MessageRecord> {
     let record = MessageRecord {
         id: Uuid::now_v7().to_string(),
         conversation_id: conversation_id.to_string(),
         sender_id: state.local_peer_id.clone(),
         kind: "text".to_string(),
         body: text.to_string(),
-        reply_to: None,
+        reply_to,
         media_id: None,
         sent_millis: now_millis(),
         status: "queued".to_string(),
@@ -5534,8 +5641,12 @@ fn queue_text_locally(
         forwarded_from: None,
         expires_at_millis,
     };
-    if let Err(e) = state.store.put_message(&record) {
-        warn!("could not queue message locally: {e}");
+    match state.store.put_message(&record) {
+        Ok(()) => Some(record),
+        Err(e) => {
+            warn!("could not queue message locally: {e}");
+            None
+        }
     }
 }
 
@@ -6771,6 +6882,27 @@ fn refresh_groups(app: &AppWindow, state: &AppState) {
         })
         .collect();
     app.set_groups(ModelRc::new(VecModel::from(group_items)));
+    // Leave-button state for the editing card: channel vs
+    // group wording + owner-guard note (enforcement is in
+    // leave_app/core, this only labels honestly).
+    let editing_record = Uuid::parse_str(app.get_group_editing_id().as_str())
+        .ok()
+        .and_then(|id| state.store.get_group_record(&id.to_string()).ok().flatten());
+    app.set_group_editing_is_channel(
+        editing_record
+            .as_ref()
+            .is_some_and(|record| record.is_channel),
+    );
+    app.set_group_editing_is_owner(
+        editing_record
+            .as_ref()
+            .is_some_and(|record| aether_messaging::roles::is_owner(record, &state.local_peer_id)),
+    );
+    app.set_group_editing_member_count(
+        editing_record
+            .as_ref()
+            .map_or(0, |record| record.members.len() as i32),
+    );
     refresh_channel_settings(app, state);
 }
 
@@ -7807,13 +7939,6 @@ fn bump_unread(state: &AppState, conversation_id: Uuid) {
 /// messages that were unread, and only when the Signal-style
 /// read-receipts toggle is on (see `read_receipts_app`).
 fn clear_unread(state: &Arc<AppState>, conversation_id: Uuid) {
-    clear_unread_inner(state, conversation_id, true);
-}
-
-/// `announce` is false only when applying an own device's
-/// SyncRead: no read receipts (the reading device sent
-/// them) and no SyncRead echo.
-fn clear_unread_inner(state: &Arc<AppState>, conversation_id: Uuid, announce: bool) {
     let mut was_unread = 0;
     if let Ok(Some(mut conversation)) = state.store.get_conversation(&conversation_id.to_string())
         && conversation.unread_count != 0
@@ -7824,19 +7949,19 @@ fn clear_unread_inner(state: &Arc<AppState>, conversation_id: Uuid, announce: bo
             warn!("could not clear unread count: {e}");
         }
     }
-    if announce {
-        read_receipts_app::send_read_receipts_for_open(state, conversation_id, was_unread);
-        // Channel views are per post, not per open: the
-        // message list's viewport dwell timer reports each
-        // post actually seen (`message-viewport-visible`),
-        // so opening a channel claims no views of history
-        // never scrolled to.
-        // Reading here reads everywhere we own: sync the
-        // badge clear to own linked devices even when this
-        // device's badge was already clear (their copy may
-        // have arrived unread there).
-        linked_devices_app::sync_read_to_own_devices(state, conversation_id);
-    }
+    read_receipts_app::send_read_receipts_for_open(state, conversation_id, was_unread);
+    // Channel views are per post, not per open: the
+    // message list's viewport dwell timer reports each
+    // post actually seen (`message-viewport-visible`),
+    // so opening a channel claims no views of history
+    // never scrolled to.
+    // Reading here reads everywhere we own: sync the
+    // watermark to own linked devices even when this
+    // device's badge was already clear (their copy may
+    // have arrived unread there).
+    read_state_app::note_local_read(state, conversation_id);
+    // Reading settles any reminder timer for this chat.
+    unread_reminder_app::note_local_read(state, conversation_id);
 }
 
 /// Validate a custom relay URL for the settings screen: empty
@@ -8378,7 +8503,13 @@ fn refresh_node_pill(app: &AppWindow, state: &AppState) {
 /// folder, a folder name, or "Archived") hides archived chats
 /// from every view except Archived. Saved Messages is first,
 /// then most-recently-active first.
-fn refresh_chats(app: &AppWindow, state: &AppState) {
+pub(crate) fn refresh_chats(app: &AppWindow, state: &AppState) {
+    // Synced folder/mute/archive entries waiting for a
+    // conversation row that has since appeared apply now.
+    chat_organization_app::reapply_if_needed(state);
+    // Same for profile allowed-exception chats that have
+    // since appeared (opted-in devices only).
+    notification_profiles_app::reapply_if_needed(state);
     refresh_chat_list(app, state, true);
 }
 
@@ -8518,6 +8649,8 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
             .then_with(|| a.title.cmp(&b.title))
     });
     let mut items: Vec<ChatItem> = Vec::new();
+    // Reminder labels for every live timer, one book load.
+    let reminder_labels = unread_reminder_app::labels_snapshot(state);
     let mut total_unread: i32 = 0;
     let mut chat_id = state
         .chat_id
@@ -8600,6 +8733,12 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
             archived: conversation.archived,
             muted: notification_profiles_app::conversation_muted(state, id),
             mute_label: SharedString::from(notification_profiles_app::mute_label(state, id)),
+            reminder_label: SharedString::from(
+                reminder_labels
+                    .get(&chat_organization_app::key_for(state, &conversation))
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
         });
     }
     drop(chat_id);
@@ -8682,6 +8821,7 @@ pub(crate) fn patch_chat_row(app: &AppWindow, state: &AppState, conversation_id:
         state,
         conversation_id,
     ));
+    item.reminder_label = SharedString::from(unread_reminder_app::label(state, conversation_id));
     item.typing = peer_is_typing(state, conversation_id);
     item.typing_text =
         SharedString::from(chat_row_typing_text(state, conversation_id, &record.kind));
@@ -9002,6 +9142,16 @@ fn unarchive_on_message(state: &AppState, conversation_id: Uuid) {
         conversation.archived = false;
         if let Err(e) = state.store.put_conversation(&conversation) {
             warn!("could not un-archive conversation: {e}");
+        } else {
+            // The chat resurfaced here; it resurfaces on
+            // every own device too.
+            chat_organization_app::note_local_change(
+                state,
+                Some(chat_organization_app::OrgHint::Archive(
+                    conversation_id,
+                    false,
+                )),
+            );
         }
     }
 }
@@ -9630,7 +9780,23 @@ fn message_item_for(
                 .and_then(|media| media.file_name.clone())
                 .unwrap_or_else(|| strip_chunk_suffix(&record.body).to_string());
             let size = media.as_ref().map_or(0, |media| media.size_bytes);
-            (file_name.clone(), media_label(kind, &file_name, size))
+            // The caption is the message text under the
+            // media (album items carry one each); without
+            // one the file name shows, as before. Video /
+            // file / voice rows render only the media
+            // label, so their caption rides in it.
+            let caption = media_caption(&record.body, &file_name);
+            let mut label = media_label(kind, &file_name, size);
+            let album_label = media_album_app::label_for(state, &record.id);
+            if !album_label.is_empty() {
+                label = format!("{label} · {album_label}");
+            }
+            if matches!(kind, "video" | "file" | "voice")
+                && let Some(caption) = &caption
+            {
+                label = format!("{label}\n{caption}");
+            }
+            (caption.unwrap_or(file_name), label)
         }
     };
     let reply_quote = record
@@ -10004,11 +10170,27 @@ fn refresh_messages_inner(app: &AppWindow, state: &AppState, cascade: bool) {
 /// Refresh the scheduled-messages list for the open conversation
 /// (send-time order, pending + failed, with a relative send time).
 /// Human send-time label for a scheduled row: relative for
-/// the next day ("in 45m"), then the device-local calendar
+/// the next hour ("in 45m"), then the device-local calendar
 /// day + clock ("Tomorrow 09:00", "21 Dec 09:00") so a
 /// message days out never reads as a bare UTC clock time.
-/// `offset_minutes` is the device local UTC offset.
-fn scheduled_time_label(send_at: u64, now: u64, offset_minutes: i32, bn: bool) -> String {
+///
+/// The send instant itself is absolute (Unix millis): travel
+/// or a timezone change never moves it, only this label's
+/// rendering follows the device's current zone. The two
+/// offsets are therefore read separately —
+/// `send_offset_minutes` is the zone offset *at the send
+/// instant* (DST rules for that day), `now_offset_minutes`
+/// the offset right now for the Today/Tomorrow boundary.
+/// Applying today's offset to a send after a DST transition
+/// would label it an hour off from the clock the device
+/// will read when it fires.
+fn scheduled_time_label(
+    send_at: u64,
+    now: u64,
+    send_offset_minutes: i32,
+    now_offset_minutes: i32,
+    bn: bool,
+) -> String {
     if send_at <= now {
         return if bn {
             "এখনই যাবে".to_string()
@@ -10033,9 +10215,10 @@ fn scheduled_time_label(send_at: u64, now: u64, offset_minutes: i32, bn: bool) -
             format!("in {mins}m")
         };
     }
-    let offset_millis = i64::from(offset_minutes) * 60_000;
-    let local_send = i64::try_from(send_at).unwrap_or(i64::MAX) + offset_millis;
-    let local_now = i64::try_from(now).unwrap_or(i64::MAX) + offset_millis;
+    let local_send =
+        i64::try_from(send_at).unwrap_or(i64::MAX) + i64::from(send_offset_minutes) * 60_000;
+    let local_now =
+        i64::try_from(now).unwrap_or(i64::MAX) + i64::from(now_offset_minutes) * 60_000;
     let send_day = local_send.div_euclid(86_400_000);
     let today = local_now.div_euclid(86_400_000);
     let clock = format_time(u64::try_from(local_send.rem_euclid(86_400_000)).unwrap_or(0));
@@ -10052,8 +10235,21 @@ fn scheduled_time_label(send_at: u64, now: u64, offset_minutes: i32, bn: bool) -
             format!("Tomorrow {clock}")
         }
     } else {
-        let (_year, month, day) = civil_date(send_day);
-        format!("{day} {} {clock}", MONTH_NAMES[(month - 1) as usize])
+        let (year, month, day) = civil_date(send_day);
+        let month_name = if bn {
+            BN_MONTH_NAMES[(month - 1) as usize]
+        } else {
+            MONTH_NAMES[(month - 1) as usize]
+        };
+        // Scheduling reaches a year out, so a bare "15 Dec"
+        // could be next year's; name the year whenever it is
+        // not the current local year.
+        let (now_year, _, _) = civil_date(today);
+        if year == now_year {
+            format!("{day} {month_name} {clock}")
+        } else {
+            format!("{day} {month_name} {year} {clock}")
+        }
     }
 }
 
@@ -10072,7 +10268,7 @@ fn refresh_scheduled(app: &AppWindow, state: &AppState) {
         .unwrap_or_default();
     let now = now_millis();
     let bn = is_bn(state);
-    let offset = notification_profiles_app::local_utc_offset_minutes();
+    let now_offset = notification_profiles_app::local_utc_offset_minutes();
     app.set_scheduled_count(i32::try_from(scheduled.len()).unwrap_or(i32::MAX));
     let items: Vec<ScheduledItem> = scheduled
         .into_iter()
@@ -10099,10 +10295,12 @@ fn refresh_scheduled(app: &AppWindow, state: &AppState) {
                 }
                 None => String::new(),
             };
-            let text = if record.body.trim().is_empty() {
+            let text = if record.kind == "text" {
+                truncate_snippet(&record.body, 60)
+            } else if record.body.trim().is_empty() {
                 record.kind.clone()
             } else {
-                truncate_snippet(&record.body, 60)
+                format!("{}: {}", record.kind, truncate_snippet(&record.body, 48))
             };
             ScheduledItem {
                 id: SharedString::from(record.id),
@@ -10110,7 +10308,8 @@ fn refresh_scheduled(app: &AppWindow, state: &AppState) {
                 time: SharedString::from(scheduled_time_label(
                     record.send_at_millis,
                     now,
-                    offset,
+                    notification_profiles_app::local_utc_offset_minutes_at(record.send_at_millis),
+                    now_offset,
                     bn,
                 )),
                 failed,
@@ -11379,7 +11578,7 @@ fn send_text_part_to_conversation(
         // persisting anything and the message would be lost.
         establish_peer_session(state, &peer_id)?;
         contact_presence::request_contact(state, &peer_id, conversation_id);
-        queue_text_locally(state, conversation_id, text, expires_at);
+        let _ = queue_text_locally(state, conversation_id, text, expires_at, None);
         // A linked device of the peer may already have a
         // session even when the primary does not; its copy
         // is gated receiver-side on the accepted identity.
@@ -11867,13 +12066,36 @@ pub(crate) fn media_send_quality(state: &AppState) -> media_quality_app::MediaSe
 /// Swap a file name's extension (media-quality re-encode
 /// may turn a PNG/WebP into a JPEG; the name must not lie
 /// about the bytes).
-fn with_extension(file_name: &str, extension: &str) -> String {
+pub(crate) fn with_extension(file_name: &str, extension: &str) -> String {
     let stem = Path::new(file_name)
         .file_stem()
         .and_then(|stem| stem.to_str())
         .filter(|stem| !stem.is_empty())
         .unwrap_or("photo");
     format!("{stem}.{extension}")
+}
+
+/// Attempt the still-image quality re-encode for one file
+/// on disk (chat send, story post, forward): decode needs
+/// the bytes, so only read files whose header says a sane
+/// pixel count, so a crafted giant cannot force a huge
+/// read. Anything else (Original, animated, undecodable,
+/// re-encode not smaller, oversized header) returns `None`
+/// and the caller sends/posts/forwards the file exactly
+/// as it is. Returns `(original_len, new_bytes, extension)`.
+pub(crate) fn transcode_outgoing_image_file(
+    path: &Path,
+    quality: media_quality_app::MediaSendQuality,
+) -> Option<(usize, Vec<u8>, &'static str)> {
+    let readable = image::image_dimensions(path)
+        .is_ok_and(|(w, h)| u64::from(w) * u64::from(h) <= 64 * 1024 * 1024)
+        && std::fs::metadata(path).is_ok_and(|m| m.len() <= 256 * 1024 * 1024);
+    if !readable {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    media_quality_app::transcode_image(&bytes, quality)
+        .map(|(out, extension)| (bytes.len(), out, extension))
 }
 
 /// Attempt the Android `MediaCodec` video transcode for one
@@ -11900,12 +12122,33 @@ fn with_extension(file_name: &str, extension: &str) -> String {
 /// # Errors
 /// Returns an error only when the user cancels the
 /// transcode from the progress banner.
-fn transcode_outgoing_video(
+pub(crate) fn transcode_outgoing_video(
     state: &AppState,
     input: &Path,
     quality: media_quality_app::MediaSendQuality,
 ) -> anyhow::Result<Option<PathBuf>> {
+    transcode_outgoing_video_trim(state, input, quality, None)
+}
+
+/// [`transcode_outgoing_video`] with an optional user trim
+/// `(start_ms, end_ms)`. A trim always re-encodes (even at
+/// Original quality / already-inside-quality) and any
+/// failure — desktop, HDR, codec — is an error, never a
+/// silent whole-video send.
+pub(crate) fn transcode_outgoing_video_trim(
+    state: &AppState,
+    input: &Path,
+    quality: media_quality_app::MediaSendQuality,
+    trim_ms: Option<(u64, u64)>,
+) -> anyhow::Result<Option<PathBuf>> {
     let Some(mut probe) = android::probe_video_file(input) else {
+        if trim_ms.is_some() {
+            anyhow::bail!(tr(
+                state,
+                "Trimming needs the Android video editor on this device — remove the trim or post from your phone.",
+                "ছাঁটাই করতে এই ডিভাইসে অ্যান্ড্রয়েড ভিডিও এডিটর লাগবে — ছাঁটাই সরান অথবা ফোন থেকে পোস্ট করুন।",
+            ));
+        }
         return Ok(None);
     };
     let Some(input_len) = std::fs::metadata(input).ok().map(|meta| meta.len()) else {
@@ -11920,7 +12163,19 @@ fn transcode_outgoing_video(
         probe.bitrate_bps =
             input_len.saturating_mul(8).saturating_mul(1_000_000) / probe.duration_us;
     }
-    let Some(plan) = media_quality_app::plan_video_transcode(&probe, quality) else {
+    let plan = if trim_ms.is_some() {
+        media_quality_app::plan_video_trim_transcode(&probe, quality)
+    } else {
+        media_quality_app::plan_video_transcode(&probe, quality)
+    };
+    let Some(plan) = plan else {
+        if trim_ms.is_some() {
+            anyhow::bail!(tr(
+                state,
+                "This video cannot be trimmed here (HDR or unsupported audio) — remove the trim to post it whole.",
+                "এই ভিডিওটি এখানে ছাঁটা যাচ্ছে না (HDR বা অসমর্থিত অডিও) — পুরোটা পোস্ট করতে ছাঁটাই সরান।",
+            ));
+        }
         return Ok(None);
     };
     let dir = state.data_dir.join("media-sent");
@@ -11938,8 +12193,19 @@ fn transcode_outgoing_video(
         progress_job.report_percent(percent);
         sync_transcode_ui();
     };
-    let transcoded =
-        android::transcode_video_file(input, &output, &plan, job.id, &job.cancel, &on_progress);
+    let (trim_start_us, trim_end_us) = trim_ms.map_or((0, 0), |(start, end)| {
+        (start.saturating_mul(1000), end.saturating_mul(1000))
+    });
+    let transcoded = android::transcode_video_file_trim(
+        input,
+        &output,
+        &plan,
+        job.id,
+        &job.cancel,
+        &on_progress,
+        trim_start_us,
+        trim_end_us,
+    );
     let cancelled = job.cancel_requested();
     transcode_progress_app::finish(&job);
     sync_transcode_ui();
@@ -11955,10 +12221,17 @@ fn transcode_outgoing_video(
         anyhow::bail!("video send cancelled");
     }
     let Some((rendered, dropped)) = transcoded else {
+        if trim_ms.is_some() {
+            anyhow::bail!(tr(
+                state,
+                "Trimming failed — nothing was posted. Try again or remove the trim.",
+                "ছাঁটাই ব্যর্থ হয়েছে — কিছুই পোস্ট হয়নি। আবার চেষ্টা করুন অথবা ছাঁটাই সরান।",
+            ));
+        }
         return Ok(None);
     };
     let output_len = std::fs::metadata(&output).map_or(0, |meta| meta.len());
-    if output_len == 0 || output_len >= input_len {
+    if output_len == 0 || (trim_ms.is_none() && output_len >= input_len) {
         // Quality must never grow a file.
         let _ = std::fs::remove_file(&output);
         info!(
@@ -12111,9 +12384,23 @@ fn hash_file(path: &Path) -> anyhow::Result<String> {
     Ok(aether_crypto::blake3_hex_reader(&mut file)?)
 }
 
-/// Forward a message, stripping media metadata and
-/// renaming the attachment first when those settings are
-/// on.
+/// A fresh copy path in `media-sent/` named for the name
+/// the attachment travels under, never the original.
+fn media_sent_copy_path(state: &AppState, travel_name: &str) -> PathBuf {
+    let safe_name = Path::new(travel_name)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty() && !name.starts_with('.'))
+        .unwrap_or_else(|| "media".to_string());
+    state
+        .data_dir
+        .join("media-sent")
+        .join(format!("{}-{safe_name}", Uuid::now_v7()))
+}
+
+/// Forward a message, applying the media send quality,
+/// stripping media metadata and renaming the attachment
+/// first when those settings are on.
 ///
 /// `forward::forward_message` reuses the original `media_id`,
 /// and the offline flush sends that file's bytes as-is — so
@@ -12125,6 +12412,19 @@ fn hash_file(path: &Path) -> anyhow::Result<String> {
 /// original message and file are untouched. A recognised but
 /// malformed container refuses the forward entirely, before
 /// any queued copy exists that the flush could send.
+///
+/// Media send quality applies to forwards exactly as to a
+/// fresh send: a received 4K video forwarded at Standard
+/// is transcoded to 720p MP4 (progress banner + cancel;
+/// cancelling aborts the forward before any queued copy
+/// exists, never falls back to the original), and a large
+/// photo is downscaled/re-encoded. The re-encoded copy
+/// gets its own media record with the corrected extension
+/// and MIME type; the original message and file are
+/// untouched. Original quality, animated images, HDR /
+/// already-inside-quality video and media with no local
+/// file forward byte-identical, as before. Blocking: the
+/// caller runs this on a worker thread.
 fn forward_message_stripped(
     state: &AppState,
     message_id: Uuid,
@@ -12144,7 +12444,7 @@ fn forward_message_stripped(
     // must not keep that name into the next chat). `None`
     // when renaming is off, the kind is exempt (sticker),
     // or there is no attachment.
-    let renamed: Option<String> = match (&original, &media) {
+    let mut renamed: Option<String> = match (&original, &media) {
         (Some(record), Some(media))
             if rename_attachments_enabled(state)
                 && !attachment_privacy_app::rename_exempt_kind(&record.kind) =>
@@ -12157,12 +12457,134 @@ fn forward_message_stripped(
         }
         _ => None,
     };
-    // Prepare the stripped/renamed replacement media record
-    // first, so a failure here cannot leave a queued
+    // Media send quality first (see the doc comment): the
+    // re-encode, when one happens, is what gets stripped,
+    // renamed, recorded and sent. A banner cancel
+    // propagates as an error here, before any queued
+    // forward exists.
+    let quality = media_send_quality(state);
+    enum QualityOutput {
+        Bytes(Vec<u8>, &'static str, &'static str),
+        Path(PathBuf),
+    }
+    let mut quality_output: Option<QualityOutput> = None;
+    if let (Some(record), Some(media)) = (&original, &media)
+        && let Some(path) = &media.local_path
+    {
+        match record.kind.as_str() {
+            "image" => {
+                if let Some((before, out, extension)) =
+                    transcode_outgoing_image_file(Path::new(path), quality)
+                {
+                    info!(
+                        "media quality {}: forwarded image {} -> {} bytes",
+                        quality.as_str(),
+                        before,
+                        out.len()
+                    );
+                    let mime = if extension == "png" {
+                        "image/png"
+                    } else {
+                        "image/jpeg"
+                    };
+                    quality_output = Some(QualityOutput::Bytes(out, extension, mime));
+                }
+            }
+            "video" => {
+                if let Some(output) = transcode_outgoing_video(state, Path::new(path), quality)? {
+                    quality_output = Some(QualityOutput::Path(output));
+                }
+            }
+            _ => {}
+        }
+    }
+    if quality_output.is_some()
+        && let Some(media) = &media
+    {
+        // The travel name's extension follows the new bytes
+        // (a WebM turned MP4 is named `.mp4`), whether or
+        // not privacy renaming is on.
+        let extension = match &quality_output {
+            Some(QualityOutput::Bytes(_, extension, _)) => *extension,
+            _ => "mp4",
+        };
+        let base = renamed
+            .clone()
+            .or_else(|| media.file_name.clone())
+            .unwrap_or_else(|| "media".to_string());
+        renamed = Some(with_extension(&base, extension));
+    }
+    // Prepare the quality/stripped/renamed replacement media
+    // record first, so a failure here cannot leave a queued
     // forward pointing at the unstripped original under its
     // original name.
     let mut replacement_media_id: Option<String> = None;
-    if let (Some(record), Some(media)) = (&original, &media)
+    if let (Some(output), Some(record), Some(media)) = (quality_output, &original, &media) {
+        let travel_name = renamed.clone().unwrap_or_else(|| "media".to_string());
+        std::fs::create_dir_all(state.data_dir.join("media-sent"))?;
+        let (local_path, size_bytes, blake3_hex, mime_type) = match output {
+            QualityOutput::Bytes(bytes, _extension, mime) => {
+                let stripped = strip_outgoing_media(state, &record.kind, &bytes)
+                    .map_err(|e| anyhow::anyhow!("{e}; not forwarded"))?;
+                let copy = media_sent_copy_path(state, &travel_name);
+                std::fs::write(&copy, stripped.as_ref())?;
+                (
+                    copy.to_string_lossy().into_owned(),
+                    u64::try_from(stripped.len()).unwrap_or(u64::MAX),
+                    aether_crypto::blake3_hex(stripped.as_ref()),
+                    mime,
+                )
+            }
+            QualityOutput::Path(transcoded) => {
+                // The transcoded MP4 still goes through the
+                // metadata stripper when that setting is on
+                // (streaming, constant memory); our own muxer
+                // output carries no metadata, so an unchanged
+                // or unrecognised result keeps the transcoded
+                // file itself as the local file.
+                let mut final_path = transcoded.clone();
+                if strip_media_metadata_enabled(state) {
+                    let copy = media_sent_copy_path(state, &travel_name);
+                    match strip_media_file_streaming(&transcoded, &copy)
+                        .map_err(|e| anyhow::anyhow!("{e}; not forwarded"))?
+                    {
+                        Some(outcome) if outcome.changed() => final_path = copy,
+                        _ => {
+                            let _ = std::fs::remove_file(&copy);
+                        }
+                    }
+                    if final_path != transcoded {
+                        let _ = std::fs::remove_file(&transcoded);
+                    }
+                }
+                let size_bytes = std::fs::metadata(&final_path)?.len();
+                let blake3_hex = hash_file(&final_path)?;
+                (
+                    final_path.to_string_lossy().into_owned(),
+                    size_bytes,
+                    blake3_hex,
+                    "video/mp4",
+                )
+            }
+        };
+        let new_media_id = Uuid::now_v7().to_string();
+        state.store.put_media(&MediaRecord {
+            id: new_media_id.clone(),
+            kind: media.kind.clone(),
+            file_name: Some(travel_name),
+            mime_type: Some(mime_type.to_string()),
+            size_bytes,
+            blake3_hex,
+            local_path: Some(local_path),
+        })?;
+        info!(
+            "media quality {}: forwarded copy re-encoded",
+            quality.as_str()
+        );
+        replacement_media_id = Some(new_media_id);
+    }
+    if replacement_media_id.is_none()
+        && let (Some(record), Some(media)) = (&original, &media)
         && let Some(path) = &media.local_path
         && !matches!(
             record.kind.as_str(),
@@ -12307,7 +12729,12 @@ fn forward_message_stripped(
 /// # Errors
 /// Returns an error when the file cannot be read or persistence
 /// fails. File size is unlimited.
-pub fn send_media_message(state: &AppState, path: &Path, kind: &str) -> anyhow::Result<()> {
+pub fn send_media_message(
+    state: &AppState,
+    path: &Path,
+    kind: &str,
+    meta: &MediaSendMeta,
+) -> anyhow::Result<()> {
     let Some(conversation_id) = state
         .current_conversation
         .lock()
@@ -12329,6 +12756,7 @@ pub fn send_media_message(state: &AppState, path: &Path, kind: &str) -> anyhow::
         MediaSource::Path(path.to_path_buf()),
         kind,
         view_once,
+        meta,
     )
 }
 
@@ -12366,6 +12794,7 @@ pub fn send_media_bytes(
         kind,
         local_path,
         view_once,
+        &MediaSendMeta::default(),
     )
 }
 
@@ -12376,6 +12805,7 @@ pub fn send_media_bytes(
 ///
 /// # Errors
 /// Returns an error when persistence fails. File size is unlimited.
+#[expect(clippy::too_many_arguments)]
 pub fn send_media_bytes_to(
     state: &AppState,
     conversation_id: Uuid,
@@ -12384,6 +12814,7 @@ pub fn send_media_bytes_to(
     kind: &str,
     local_path: Option<String>,
     view_once: bool,
+    meta: &MediaSendMeta,
 ) -> anyhow::Result<()> {
     send_media_source_to(
         state,
@@ -12392,11 +12823,43 @@ pub fn send_media_bytes_to(
         MediaSource::Bytes { bytes, local_path },
         kind,
         view_once,
+        meta,
+    )
+}
+
+/// Send media from a file on disk into one conversation,
+/// streaming from the path (the scheduled-message path: the
+/// stored file is never read whole into RAM, however large,
+/// and video transcodes straight from it with no staging
+/// copy). Media send quality, metadata stripping and
+/// renaming apply exactly as for a picked file.
+///
+/// # Errors
+/// Returns an error when persistence fails. File size is
+/// unlimited.
+#[expect(clippy::too_many_arguments)]
+pub fn send_media_path_to(
+    state: &AppState,
+    conversation_id: Uuid,
+    file_name: &str,
+    path: &Path,
+    kind: &str,
+    view_once: bool,
+    meta: &MediaSendMeta,
+) -> anyhow::Result<()> {
+    send_media_source_to(
+        state,
+        conversation_id,
+        file_name,
+        MediaSource::Path(path.to_path_buf()),
+        kind,
+        view_once,
+        meta,
     )
 }
 
 /// Where outgoing media bytes live: already in RAM (sticker
-/// asset, voice note, scheduled media) or on disk (picked
+/// asset, voice note) or on disk (picked or scheduled
 /// file — streamed, never buffered whole).
 enum MediaSource<'a> {
     Bytes {
@@ -12436,6 +12899,7 @@ fn send_media_source_to(
     source: MediaSource<'_>,
     kind: &str,
     view_once: bool,
+    meta: &MediaSendMeta,
 ) -> anyhow::Result<()> {
     let is_group = is_group_conversation(state, conversation_id);
     if is_group {
@@ -12484,20 +12948,7 @@ fn send_media_source_to(
                 }
             }
             MediaSource::Path(path) => {
-                // Decode needs the bytes; only read files
-                // whose header says a sane pixel count, so a
-                // crafted giant cannot force a huge read.
-                // Anything else streams untouched as before.
-                let readable = image::image_dimensions(&path)
-                    .is_ok_and(|(w, h)| u64::from(w) * u64::from(h) <= 64 * 1024 * 1024)
-                    && std::fs::metadata(&path).is_ok_and(|m| m.len() <= 256 * 1024 * 1024);
-                let transcoded = readable
-                    .then(|| std::fs::read(&path).ok())
-                    .flatten()
-                    .and_then(|bytes| {
-                        media_quality_app::transcode_image(&bytes, quality)
-                            .map(|(out, extension)| (bytes.len(), out, extension))
-                    });
+                let transcoded = transcode_outgoing_image_file(&path, quality);
                 match transcoded {
                     Some((before, out, extension)) => {
                         info!(
@@ -12537,13 +12988,14 @@ fn send_media_source_to(
                 None => MediaSource::Path(path),
             },
             MediaSource::Bytes { bytes, local_path } => {
-                // Bytes in RAM (scheduled media): stage to a
-                // temp file for the probe/transcode, then
-                // either send the transcoded path or fall
-                // back to the untouched bytes. A banner
-                // cancel propagates and fails the send (for
-                // a scheduled row: marked failed with the
-                // reason, retryable like any other failure).
+                // Bytes in RAM: stage to a temp file for the
+                // probe/transcode, then either send the
+                // transcoded path or fall back to the
+                // untouched bytes. A banner cancel
+                // propagates and fails the send. Scheduled
+                // media does not come through here — it
+                // streams from its stored path (see
+                // `send_media_path_to`).
                 let staged = if quality == media_quality_app::MediaSendQuality::Original {
                     None
                 } else {
@@ -12733,8 +13185,16 @@ fn send_media_source_to(
         conversation_id: conversation_id.to_string(),
         sender_id: state.local_peer_id.clone(),
         kind: kind.to_string(),
-        body: format!("{file_name} ({total_chunks} chunks)"),
-        reply_to: None,
+        body: meta
+            .caption
+            .as_deref()
+            .map(str::trim)
+            .filter(|caption| !caption.is_empty())
+            .map_or_else(
+                || format!("{file_name} ({total_chunks} chunks)"),
+                str::to_string,
+            ),
+        reply_to: meta.reply_to.clone(),
         media_id: Some(media_id.clone()),
         sent_millis: now_millis(),
         status: "queued".to_string(),
@@ -12743,6 +13203,9 @@ fn send_media_source_to(
         expires_at_millis,
     };
     state.store.put_message(&record)?;
+    if let Some(album) = &meta.album {
+        media_album_app::record(state, &record.id, album);
+    }
     if view_once {
         view_once_app::register_outgoing(
             state,
@@ -12843,6 +13306,7 @@ fn send_media_source_to(
                     message_id,
                     view_once,
                     expires_at_millis,
+                    meta,
                 ),
                 PreparedMedia::Path(path) => match std::fs::File::open(path) {
                     Ok(file) => send_chunks_reader_to(
@@ -12857,6 +13321,7 @@ fn send_media_source_to(
                         message_id,
                         view_once,
                         expires_at_millis,
+                        meta,
                     ),
                     Err(e) => {
                         warn!("group media {file_name}: could not reopen for {member}: {e}");
@@ -12951,6 +13416,7 @@ fn send_media_source_to(
                     message_id,
                     view_once,
                     expires_at_millis,
+                    meta,
                 ),
                 PreparedMedia::Path(path) => match std::fs::File::open(path) {
                     Ok(file) => send_chunks_reader_to(
@@ -12965,6 +13431,7 @@ fn send_media_source_to(
                         message_id,
                         view_once,
                         expires_at_millis,
+                        meta,
                     ),
                     Err(e) => {
                         warn!("media {file_name}: could not reopen for {recipient}: {e}");
@@ -13051,6 +13518,7 @@ fn send_chunks_reader_to<R: std::io::Read>(
     transfer_id: Uuid,
     view_once: bool,
     expires_at_millis: Option<u64>,
+    meta: &MediaSendMeta,
 ) -> bool {
     let peer = peer.to_string();
     let Some(addr) = state.peer_addr(&peer) else {
@@ -13068,6 +13536,7 @@ fn send_chunks_reader_to<R: std::io::Read>(
         transfer_id,
         view_once,
         expires_at_millis,
+        meta,
     ) else {
         return false;
     };
@@ -13109,6 +13578,7 @@ async fn send_chunks_async(
     transfer_id: Uuid,
     view_once: bool,
     expires_at_millis: Option<u64>,
+    meta: &MediaSendMeta,
 ) -> bool {
     send_chunks_reader_async(
         state,
@@ -13123,6 +13593,7 @@ async fn send_chunks_async(
         transfer_id,
         view_once,
         expires_at_millis,
+        meta,
     )
     .await
 }
@@ -13145,6 +13616,7 @@ pub(crate) async fn send_chunks_reader_async<R: std::io::Read>(
     transfer_id: Uuid,
     view_once: bool,
     expires_at_millis: Option<u64>,
+    meta: &MediaSendMeta,
 ) -> bool {
     let Some(mut frames) = ChunkFrameStream::new(
         state,
@@ -13158,6 +13630,7 @@ pub(crate) async fn send_chunks_reader_async<R: std::io::Read>(
         transfer_id,
         view_once,
         expires_at_millis,
+        meta,
     ) else {
         return false;
     };
@@ -13198,6 +13671,7 @@ impl<'a, R: std::io::Read> ChunkFrameStream<'a, R> {
         transfer_id: Uuid,
         view_once: bool,
         expires_at_millis: Option<u64>,
+        meta: &MediaSendMeta,
     ) -> Option<Self> {
         let chunks = aether_messaging::ChunkReader::new(reader, transfer_id, size_bytes).ok()?;
         let header = FileHeader {
@@ -13211,9 +13685,16 @@ impl<'a, R: std::io::Read> ChunkFrameStream<'a, R> {
             blake3_hex: hash.to_string(),
             view_once,
             expires_at_millis,
-            reply_to: None,
+            caption: meta
+                .caption
+                .as_deref()
+                .map(str::trim)
+                .filter(|caption| !caption.is_empty())
+                .map(str::to_string),
+            reply_to: meta.reply_to.clone(),
             forwarded_from: None,
             sent_millis: now_millis(),
+            album: meta.album.clone(),
         };
         Some(Self {
             state,
@@ -13267,6 +13748,7 @@ pub(crate) fn chunk_frames(
     transfer_id: Uuid,
     view_once: bool,
     expires_at_millis: Option<u64>,
+    meta: &MediaSendMeta,
 ) -> Option<Vec<Vec<u8>>> {
     let mut stream = ChunkFrameStream::new(
         state,
@@ -13280,6 +13762,7 @@ pub(crate) fn chunk_frames(
         transfer_id,
         view_once,
         expires_at_millis,
+        meta,
     )?;
     let mut frames = Vec::new();
     for frame in &mut stream {
@@ -13447,6 +13930,37 @@ fn load_image_path(path: &Path) -> Option<Image> {
     std::fs::read(path)
         .ok()
         .and_then(|bytes| decode_image_bytes(&bytes))
+}
+
+/// Sticker picker grid columns; must match the `aether-grid:4`
+/// marker and flat-index arithmetic in `app.slint`. Four
+/// ~80 px cells fit a 360 px phone with the composer padding.
+const STICKER_GRID_COLUMNS: usize = 4;
+/// GIF picker grid columns; must match `aether-grid:3` in
+/// `app.slint`. Wider cells than stickers: a GIF preview
+/// needs the width to read as motion, not an icon.
+const GIF_GRID_COLUMNS: usize = 3;
+
+/// Chunk flat picker items into grid rows for the virtualised
+/// picker `ListView`s (the emoji-sheet pattern). The last row
+/// may be short; the caller publishes the true item total
+/// separately for TalkBack collection info, since rows alone
+/// cannot state it. No count cap: an installed pack with
+/// many stickers scrolls inside the bounded picker instead
+/// of overflowing the composer.
+fn asset_rows(items: Vec<AssetItem>, columns: usize) -> Vec<AssetRowItem> {
+    debug_assert!(columns > 0);
+    let mut items = items.into_iter();
+    let mut rows = Vec::new();
+    loop {
+        let cells: Vec<AssetItem> = items.by_ref().take(columns).collect();
+        if cells.is_empty() {
+            return rows;
+        }
+        rows.push(AssetRowItem {
+            cells: ModelRc::new(VecModel::from(cells)),
+        });
+    }
 }
 
 /// Picker rows for one shipped asset pack: the full file name (what
@@ -13829,6 +14343,8 @@ fn sweep_external_handoff_residue(data_dir: &Path) {
         "proof-exports",
         "whiteboard-exports",
         "trail-exports",
+        "chat-exports",
+        "call-history-exports",
     ] {
         let Ok(entries) = std::fs::read_dir(data_dir.join(dir)) else {
             continue;
@@ -14517,10 +15033,11 @@ pub fn stop_mesh_vpn(state: &AppState) -> bool {
 
 /// Online retry window: a queued message is retried live
 /// only briefly while this app is running and the peer may
-/// be reachable now. After this it is marked failed —
-/// nothing is published or deposited for later delivery.
-/// A manual Send now can still make one explicit attempt
-/// after the window.
+/// be reachable now. A copy deposited to the public DHT
+/// mailbox stays queued past the window until its ack or
+/// expiry resolves it; with no live deposit it is marked
+/// failed honestly. A manual Send now can still make one
+/// explicit attempt after the window.
 use aether_messaging::ONLINE_RETRY_WINDOW_MILLIS;
 
 /// Flush online-retry messages to peers reachable now: store
@@ -14595,6 +15112,11 @@ fn flush_device_copies(state: &Arc<AppState>, record: &MessageRecord, peer_id: &
                     transfer_id,
                     false,
                     record.expires_at_millis,
+                    &MediaSendMeta::from_record(
+                        &record,
+                        media.file_name.as_deref().unwrap_or("file"),
+                        media_album_app::lookup(&state, &record.id),
+                    ),
                 );
             }
         }
@@ -14737,6 +15259,11 @@ async fn flush_queued_messages_forced(
                                 Uuid::parse_str(&record.id).unwrap_or_else(|_| Uuid::now_v7()),
                                 view_once_app::suppress_thumbnail(state, &record.id),
                                 record.expires_at_millis,
+                                &MediaSendMeta::from_record(
+                                    &record,
+                                    m.file_name.as_deref().unwrap_or("file"),
+                                    media_album_app::lookup(state, &record.id),
+                                ),
                             )
                             .await
                         }
@@ -14833,8 +15360,13 @@ async fn flush_queued_messages_forced(
             Ok(Err(e)) => {
                 warn!("queued message {} could not be flushed: {e}", message.id);
                 // Direct path failed: try the live peer-relay
-                // fallback only. No DHT mailbox publish, no
-                // peer custody deposit.
+                // fallback, and deposit the sealed envelope to
+                // the public DHT mailbox (no peer custody) so
+                // the recipient sees it on their next online
+                // even if this device goes offline first. The
+                // keeper re-seeds until ack/expiry; a later
+                // live flush may still win and the recipient
+                // dedupes by message id.
                 for route in delivery_planner_app::planned_fallback_routes(state, &peer_id) {
                     match route {
                         aether_messaging::delivery_planner::RouteKind::Relay => {
@@ -14843,6 +15375,7 @@ async fn flush_queued_messages_forced(
                         _ => {}
                     }
                 }
+                dht_mailbox_app::publish_queued(state, &message, &peer_id).await;
             }
             Err(_) => {
                 warn!("queued message {} flush timed out", message.id);
@@ -14854,6 +15387,10 @@ async fn flush_queued_messages_forced(
                         _ => {}
                     }
                 }
+                // Same DHT mailbox deposit as a dial failure:
+                // a stale address must not strand the message
+                // until the online window marks it failed.
+                dht_mailbox_app::publish_queued(state, &message, &peer_id).await;
             }
         }
     }
@@ -16681,7 +17218,7 @@ fn refresh_messages_from_event_loop_inner(
 /// full cascade plus the open conversation, even when the
 /// handler had already patched exactly the surface that
 /// changed.
-enum FrameOutcome {
+pub(crate) enum FrameOutcome {
     /// Dropped/rejected: no flush, no repaint.
     Ignored,
     /// Handled, and the handler already repainted precisely
@@ -17025,7 +17562,7 @@ fn record_seen_event(state: &AppState, peer: &str, event: &SeenEventFrame) {
 /// Every path repaints precisely what it changed (or
 /// nothing), so the outcome is always `Handled`; an unknown
 /// kind is ignored, never an error.
-fn handle_custom_frame(
+pub(crate) fn handle_custom_frame(
     state: &Arc<AppState>,
     weak: &Weak<AppWindow>,
     peer: &str,
@@ -17078,6 +17615,9 @@ fn handle_custom_frame(
         return FrameOutcome::Handled;
     }
     if linked_devices_app::handle_frame(state, weak, peer, custom) {
+        return FrameOutcome::Handled;
+    }
+    if leave_app::handle_frame(state, peer, custom) {
         return FrameOutcome::Handled;
     }
     if channel_history_app::handle_frame(state, weak, peer, custom) {
@@ -17137,7 +17677,41 @@ fn handle_custom_frame(
                                 &peer_owned,
                             );
                         } else {
-                            let _ = remove_group_member(&state_for_work, channel_id, &peer_owned);
+                            // Exactly one admin rotates (owner,
+                            // else smallest admin — deterministic
+                            // from the roster); other admins only
+                            // drop the leaver from their session
+                            // roster, so rotations never fork the
+                            // epoch. Record/conversation rosters
+                            // sync for everyone.
+                            let rotator = channel_app::state_for(
+                                &state_for_work.store,
+                                &channel_id.to_string(),
+                            )
+                            .and_then(|channel| channel.leave_rotator(&peer_owned));
+                            if rotator.as_deref() == Some(state_for_work.local_peer_id.as_str()) {
+                                let _ =
+                                    remove_group_member(&state_for_work, channel_id, &peer_owned);
+                            } else {
+                                let _ = state_for_work
+                                    .session
+                                    .forget_group_member(channel_id, &peer_owned);
+                                if let Ok(Some(mut record)) = state_for_work
+                                    .store
+                                    .get_group_record(&channel_id.to_string())
+                                {
+                                    record.members.retain(|m| m != &peer_owned);
+                                    record.admins.retain(|m| m != &peer_owned);
+                                    let _ = state_for_work.store.put_group_record(&record);
+                                }
+                                if let Ok(Some(mut conversation)) = state_for_work
+                                    .store
+                                    .get_conversation(&channel_id.to_string())
+                                {
+                                    conversation.members.retain(|m| m != &peer_owned);
+                                    let _ = state_for_work.store.put_conversation(&conversation);
+                                }
+                            }
                         }
                     });
                 }
@@ -17942,7 +18516,7 @@ pub(crate) fn ensure_download_placeholder(
         conversation_id: conversation_id.to_string(),
         sender_id,
         kind: header.media_kind.clone(),
-        body: header.file_name.clone(),
+        body: header_body(header),
         reply_to: header.reply_to.clone(),
         media_id: None,
         sent_millis: if header.sent_millis > 0 {
@@ -17957,6 +18531,9 @@ pub(crate) fn ensure_download_placeholder(
     };
     if state.store.put_message(&record).is_err() {
         return;
+    }
+    if let Some(album) = &header.album {
+        media_album_app::record(state, &record.id, album);
     }
     if header.view_once && !own_copy {
         view_once_app::register_incoming(
@@ -18147,7 +18724,7 @@ pub(crate) fn finalize_partial_inner(
             conversation_id: conversation_id.to_string(),
             sender_id: state.session.canonical_identity(&peer.to_string()),
             kind: header.media_kind.clone(),
-            body: header.file_name.clone(),
+            body: header_body(&header),
             reply_to: header.reply_to.clone(),
             media_id: None,
             sent_millis: if header.sent_millis > 0 {
@@ -18161,6 +18738,13 @@ pub(crate) fn finalize_partial_inner(
             expires_at_millis: header.expires_at_millis,
         });
     record.expires_at_millis = header.expires_at_millis;
+    if header.caption.is_some() {
+        record.body.zeroize();
+        record.body = header_body(&header);
+    }
+    if header.reply_to.is_some() {
+        record.reply_to = header.reply_to.clone();
+    }
     record.media_id = Some(media_id.clone());
     // Own-device sync copy: canonicalise the sender (the
     // placeholder already does; a header-after-chunks row may
@@ -18254,11 +18838,235 @@ fn scheduled_flush_due(state: &Arc<AppState>) -> bool {
     true
 }
 
-/// Send one due scheduled message through the live session.
-/// Text goes through the ratchet (1:1) or the group key
-/// (groups); media kinds re-send their stored bytes through the
-/// media path. The caller deletes the row on success and marks
-/// it failed on error — a failure never loses the row.
+/// Media kinds a scheduled row may carry (keep in sync with
+/// `aether_messaging::schedule::SCHEDULED_KINDS`).
+fn is_scheduled_media_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "image" | "video" | "voice" | "video_note" | "file" | "gif" | "sticker"
+    )
+}
+
+/// Scheduled media rows currently sending on a worker thread.
+/// The row stays due until its attempt finishes, so without
+/// this claim the next 5 s flush would start a second send
+/// (and a second transcode) of the same row. Memory-only by
+/// design: a process death mid-send leaves the row pending
+/// and the next launch retries it.
+fn scheduled_media_in_flight() -> &'static Mutex<HashSet<String>> {
+    static IN_FLIGHT: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
+    IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Claim a scheduled media row for one send attempt;
+/// `false` when an attempt is already running.
+fn claim_scheduled_media(id: &str) -> bool {
+    scheduled_media_in_flight()
+        .lock()
+        .map(|mut guard| guard.insert(id.to_string()))
+        .unwrap_or(false)
+}
+
+/// Release a scheduled media claim after its attempt ends.
+fn release_scheduled_media(id: &str) {
+    if let Ok(mut guard) = scheduled_media_in_flight().lock() {
+        guard.remove(id);
+    }
+}
+
+/// Send one due scheduled media row from its stored file.
+/// The file streams from its path — never read whole into
+/// RAM — and media send quality applies at send time, at
+/// the quality chosen then (the disappearing timer follows
+/// the same send-time rule): a photo downscales/re-encodes,
+/// a video transcodes on Android with the progress banner,
+/// and a banner cancel fails the row with the reason,
+/// retryable like any other scheduled failure, instead of
+/// falling back to the original at full size. The stored
+/// source file is never modified, so a transient retry
+/// re-applies quality to the untouched original — no
+/// generation loss across attempts. Runs on a worker
+/// thread (see `send_scheduled_if_due`): hashing,
+/// stripping and transcoding a large file must not stall
+/// the node loop.
+fn send_scheduled_media_record(
+    state: &AppState,
+    conversation_id: Uuid,
+    record: &ScheduledMessageRecord,
+) -> anyhow::Result<()> {
+    let Some(media_id) = &record.media_id else {
+        anyhow::bail!("scheduled {} has no media", record.kind);
+    };
+    let Some(media) = state.store.get_media(media_id).ok().flatten() else {
+        anyhow::bail!("scheduled media is gone from the store");
+    };
+    let Some(path) = &media.local_path else {
+        anyhow::bail!("scheduled media has no local file");
+    };
+    let file_name = media
+        .file_name
+        .clone()
+        .unwrap_or_else(|| "file".to_string());
+    // The row body is the caption and the row reply
+    // reference rides the sealed header, exactly like an
+    // immediate captioned reply send.
+    let meta = MediaSendMeta {
+        caption: (!record.body.trim().is_empty()).then(|| record.body.clone()),
+        reply_to: record.reply_to.clone(),
+    };
+    send_media_path_to(
+        state,
+        conversation_id,
+        &file_name,
+        Path::new(path),
+        &record.kind,
+        false,
+        &meta,
+    )
+}
+
+/// Record the outcome of one scheduled-send attempt: the
+/// row is deleted on success; a transient failure re-arms
+/// it inside the short online retry window; anything else
+/// (including a transcode banner cancel) marks it failed
+/// with the reason for the user to retry or discard.
+fn finish_scheduled_attempt(
+    state: &AppState,
+    record: &ScheduledMessageRecord,
+    result: anyhow::Result<()>,
+) -> bool {
+    match result {
+        Ok(()) => {
+            let _ = state.store.remove_scheduled_message(&record.id);
+            true
+        }
+        Err(e) => {
+            let message = e.to_string();
+            let attempts = scheduled_retry_attempts(record.last_error.as_deref());
+            let mut updated = record.clone();
+            if scheduled_send_is_transient(&message) && attempts < SCHEDULED_RETRY_MAX_ATTEMPTS {
+                // Short online retry only.
+                updated.status = "pending".to_string();
+                updated.send_at_millis = now_millis().saturating_add(SCHEDULED_RETRY_DELAY_MILLIS);
+                updated.last_error =
+                    Some(format!("retry:{}:{message}", attempts.saturating_add(1)));
+            } else {
+                updated.status = "failed".to_string();
+                updated.last_error = Some(if scheduled_send_is_transient(&message) {
+                    format!("peer not online now: {message}")
+                } else {
+                    message
+                });
+            }
+            let _ = state.store.put_scheduled_message(&updated);
+            false
+        }
+    }
+}
+
+
+/// Attach a scheduled row's stored reply reference to the
+/// message record its send created, exactly like an
+/// immediate reply send does. Returns the record to fan
+/// out (updated when the attach persisted).
+fn attach_scheduled_reply(
+    state: &AppState,
+    record: &ScheduledMessageRecord,
+    sent: MessageRecord,
+) -> MessageRecord {
+    let Some(reply_to) = record.reply_to.as_deref() else {
+        return sent;
+    };
+    if sent.reply_to.as_deref() == Some(reply_to) {
+        return sent;
+    }
+    let mut updated = sent;
+    updated.reply_to = Some(reply_to.to_string());
+    match state.store.put_message(&updated) {
+        Ok(()) => updated,
+        Err(e) => {
+            warn!("could not attach scheduled reply reference: {e}");
+            updated
+        }
+    }
+}
+
+/// Device fan-out for a due scheduled direct text, exactly
+/// like an immediate send: peer linked devices plus
+/// own-device sync, off the node loop because the copies
+/// dial synchronously.
+fn fan_out_scheduled_text(state: &Arc<AppState>, conversation_id: Uuid, sent: MessageRecord) {
+    let state = state.clone();
+    std::thread::spawn(move || {
+        if let Ok(peer_id) = state.session.peer_of_conversation(conversation_id) {
+            fan_text_copies_to_peer_devices(&state, &peer_id, &sent);
+        }
+        linked_devices_app::sync_sent_to_own_devices(&state, &sent);
+    });
+}
+
+/// The queued record a failed live scheduled attempt just
+/// persisted (the session stores it Queued before dialling),
+/// or `None` when the attempt failed before persisting
+/// (encryption/session error) — an older identical message
+/// must never be mistaken for this attempt's record.
+fn latest_own_queued_since(
+    state: &AppState,
+    conversation_id: Uuid,
+    body: &str,
+    attempt_start_millis: u64,
+) -> Option<MessageRecord> {
+    latest_own_message(state, conversation_id, body)
+        .filter(|record| record.status == "queued" && record.sent_millis >= attempt_start_millis)
+}
+
+/// Hand a due scheduled direct text that could not go out
+/// live to the ordinary queued pipeline: deposit the sealed
+/// envelope to the public DHT mailbox now (instant send,
+/// seen when the recipient next comes online, sender may
+/// go offline; the storage keeper re-seeds until the
+/// tombstone ack or expiry), fan copies to devices, and
+/// let the scheduled row retire. The queued record stays
+/// visible as queued; a later live flush may still win,
+/// the recipient dedupes by message id, and ack/expiry
+/// resolves it delivered/failed honestly. When no deposit
+/// lands (DHT off, slots full, no session secret yet) the
+/// queued row still retries live and re-attempts the
+/// deposit on every flush, exactly like an immediate
+/// offline text — never a silent drop.
+async fn deposit_scheduled_text(
+    state: &Arc<AppState>,
+    conversation_id: Uuid,
+    peer_id: &str,
+    queued: MessageRecord,
+) {
+    touch_conversation(state, conversation_id);
+    if let Some(message) = Message::from_record(&queued) {
+        if dht_mailbox_app::publish_queued(state, &message, peer_id).await {
+            info!(
+                "scheduled text {} deposited to DHT mailbox for {peer_id}",
+                queued.id
+            );
+        } else {
+            info!(
+                "scheduled text {} queued for {peer_id}; DHT mailbox deposit pending",
+                queued.id
+            );
+        }
+    }
+    fan_out_scheduled_text(state, conversation_id, queued);
+}
+
+/// Send one due scheduled message. Direct text goes through
+/// the ratchet when the peer is reachable; when they are
+/// offline (no address, stale address, no session yet) it is
+/// queued and deposited to the public DHT mailbox, exactly
+/// like an immediate offline text, and the scheduled row
+/// retires into that queued record. Group text goes through
+/// the group key; media kinds re-send their stored bytes
+/// through the media path. The caller deletes the row on
+/// success and marks it failed on error — a failure never
+/// loses the row.
 /// The disappearing timer of the conversation is applied at send
 /// time, so a message scheduled before the timer was set still
 /// expires correctly.
@@ -18276,86 +19084,111 @@ async fn send_scheduled_record(
     let expires_at =
         timer.and_then(|secs| aether_messaging::disappearing::expiry_for(now_millis(), Some(secs)));
     match record.kind.as_str() {
-        "text" => {
-            let result = if is_group_conversation(state, conversation_id) {
-                send_group_text_message(state, conversation_id, &record.body)
-            } else {
-                let peer_id = state
-                    .session
-                    .peer_of_conversation(conversation_id)
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-                let Some(addr) = state.peer_addr(&peer_id) else {
-                    anyhow::bail!("peer is not reachable right now");
-                };
-                state
-                    .session
-                    .send_via_node_with_expiry(
-                        node,
-                        addr,
-                        conversation_id,
-                        &record.body,
-                        expires_at,
-                    )
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))
-            };
-            // The stored reply reference used to be dropped at
-            // send time; attach it to the sent record exactly
-            // like an immediate reply send does.
-            if result.is_ok()
-                && let Some(reply_to) = record.reply_to.as_deref()
-                && let Some(sent) = latest_own_message(state, conversation_id, &record.body)
-            {
-                let mut updated = sent;
-                updated.reply_to = Some(reply_to.to_string());
-                if let Err(e) = state.store.put_message(&updated) {
-                    warn!("could not attach scheduled reply reference: {e}");
-                }
-            }
-            // Device fan-out exactly like an immediate send:
-            // peer linked devices (1:1; group already expands)
-            // plus own-device sync, off the node loop because
-            // the copies dial synchronously.
+        "text" if is_group_conversation(state, conversation_id) => {
+            // Group fan-out already expands to member devices
+            // and queues per-member pending copies; own-device
+            // sync rides the same thread as a direct send.
+            let result = send_group_text_message(state, conversation_id, &record.body);
             if result.is_ok()
                 && let Some(sent) = latest_own_message(state, conversation_id, &record.body)
             {
+                let sent = attach_scheduled_reply(state, record, sent);
                 let state = state.clone();
-                let is_group = is_group_conversation(&state, conversation_id);
                 std::thread::spawn(move || {
-                    if !is_group
-                        && let Ok(peer_id) = state.session.peer_of_conversation(conversation_id)
-                    {
-                        fan_text_copies_to_peer_devices(&state, &peer_id, &sent);
-                    }
                     linked_devices_app::sync_sent_to_own_devices(&state, &sent);
                 });
             }
             result
         }
-        "image" | "video" | "voice" | "video_note" | "file" | "gif" | "sticker" => {
-            let Some(media_id) = &record.media_id else {
-                anyhow::bail!("scheduled {} has no media", record.kind);
+        "text" => {
+            let peer_id = state
+                .session
+                .peer_of_conversation(conversation_id)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            if is_blocked(state, &peer_id) {
+                // Blocked since scheduling: fail honestly,
+                // never queue or deposit past the block.
+                anyhow::bail!("peer is blocked");
+            }
+            if !state.session.has_session(&peer_id) {
+                // No ratchet session yet: start the handshake /
+                // identity exchange and keep the message queued,
+                // exactly like an immediate send. The deposit
+                // cannot seal without the session secret, so it
+                // lands on a later flush once the session does.
+                if let Err(e) = establish_peer_session(state, &peer_id) {
+                    info!("scheduled text session setup deferred: {e}");
+                }
+                contact_presence::request_contact(state, &peer_id, conversation_id);
+                let queued = queue_text_locally(
+                    state,
+                    conversation_id,
+                    &record.body,
+                    expires_at,
+                    record.reply_to.clone(),
+                )
+                .ok_or_else(|| anyhow::anyhow!("could not queue scheduled text"))?;
+                deposit_scheduled_text(state, conversation_id, &peer_id, queued).await;
+                return Ok(());
+            }
+            let Some(addr) = state.peer_addr(&peer_id) else {
+                // Peer offline at the due time: queue the
+                // message and deposit it to the public DHT
+                // mailbox instead of burning the short online
+                // retry window and failing. The recipient
+                // sees it on their next online; this device
+                // may go offline meanwhile.
+                let queued = queue_text_locally(
+                    state,
+                    conversation_id,
+                    &record.body,
+                    expires_at,
+                    record.reply_to.clone(),
+                )
+                .ok_or_else(|| anyhow::anyhow!("could not queue scheduled text"))?;
+                deposit_scheduled_text(state, conversation_id, &peer_id, queued).await;
+                return Ok(());
             };
-            let Some(media) = state.store.get_media(media_id).ok().flatten() else {
-                anyhow::bail!("scheduled media is gone from the store");
-            };
-            let Some(path) = &media.local_path else {
-                anyhow::bail!("scheduled media has no local file");
-            };
-            let bytes = std::fs::read(path)?;
-            let file_name = media
-                .file_name
-                .clone()
-                .unwrap_or_else(|| record.body.clone());
-            send_media_bytes_to(
-                state,
-                conversation_id,
-                &file_name,
-                &bytes,
-                &record.kind,
-                Some(path.clone()),
-                false,
-            )
+            let attempt_start = now_millis();
+            let result = state
+                .session
+                .send_via_node_with_expiry(node, addr, conversation_id, &record.body, expires_at)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"));
+            match result {
+                Ok(()) => {
+                    if let Some(sent) = latest_own_message(state, conversation_id, &record.body) {
+                        let sent = attach_scheduled_reply(state, record, sent);
+                        fan_out_scheduled_text(state, conversation_id, sent);
+                    }
+                    Ok(())
+                }
+                Err(error) => {
+                    // A stale address must not strand the
+                    // message in scheduled retries (each one
+                    // would persist another copy): the attempt
+                    // already stored it Queued, so deposit that
+                    // record to the DHT mailbox and retire the
+                    // scheduled row. Only a failure before
+                    // persisting keeps the scheduled retry.
+                    match latest_own_queued_since(
+                        state,
+                        conversation_id,
+                        &record.body,
+                        attempt_start,
+                    ) {
+                        Some(queued) => {
+                            let queued = attach_scheduled_reply(state, record, queued);
+                            deposit_scheduled_text(state, conversation_id, &peer_id, queued).await;
+                            Ok(())
+                        }
+                        None => Err(error),
+                    }
+                }
+            }
+        }
+        kind if is_scheduled_media_kind(kind) => {
+            send_scheduled_media_record(state, conversation_id, record)
         }
         kind => anyhow::bail!("unknown scheduled message kind {kind}"),
     }
@@ -18366,10 +19199,11 @@ async fn send_scheduled_record(
 /// with the error, for the user to retry or discard.
 /// Whether a scheduled-send failure is transient (peer
 /// unreachable / timed out right now): the row gets a short
-/// online retry window only. Online-only P2P: if the peer is
-/// not online within that window the scheduled message fails
-/// honestly — it is never held for later offline delivery.
-/// Permanent failures fail at once with the reason shown.
+/// online retry window. Direct text normally never reaches
+/// this — an offline peer hands off to the queued + DHT
+/// mailbox pipeline instead — so the window covers media,
+/// group and pre-persist failures. Permanent failures fail
+/// at once with the reason shown.
 fn scheduled_send_is_transient(error: &str) -> bool {
     let lower = error.to_ascii_lowercase();
     [
@@ -18387,8 +19221,10 @@ fn scheduled_send_is_transient(error: &str) -> bool {
 
 /// Auto-retry cadence for a transient scheduled-send failure:
 /// every 30 seconds, at most `SCHEDULED_RETRY_MAX_ATTEMPTS`
-/// times (the 2-minute online window). After that it fails:
-/// nothing is deposited to a DHT mailbox.
+/// times (the 2-minute online window). Direct text to an
+/// offline peer does not burn this window: it deposits to
+/// the DHT mailbox at the due time (see
+/// `deposit_scheduled_text`).
 const SCHEDULED_RETRY_DELAY_MILLIS: u64 = 30_000;
 const SCHEDULED_RETRY_MAX_ATTEMPTS: u32 = 4;
 
@@ -18412,33 +19248,43 @@ async fn send_scheduled_if_due(state: &Arc<AppState>, node: &Node) -> usize {
     };
     let mut sent = 0;
     for record in due {
-        match send_scheduled_record(state, node, &record).await {
-            Ok(()) => {
-                let _ = state.store.remove_scheduled_message(&record.id);
-                sent += 1;
+        if is_scheduled_media_kind(&record.kind) {
+            // Media quality work (photo re-encode, video
+            // transcode with its progress banner, streaming
+            // strip/hash of an unlimited file) runs on a
+            // worker thread, never on the node loop; the
+            // claim keeps the next flush from starting a
+            // duplicate attempt while this one runs. The
+            // worker records the outcome and repaints.
+            if !claim_scheduled_media(&record.id) {
+                continue;
             }
-            Err(e) => {
-                let message = e.to_string();
-                let attempts = scheduled_retry_attempts(record.last_error.as_deref());
-                let mut updated = record.clone();
-                if scheduled_send_is_transient(&message) && attempts < SCHEDULED_RETRY_MAX_ATTEMPTS
-                {
-                    // Short online retry only.
-                    updated.status = "pending".to_string();
-                    updated.send_at_millis =
-                        now_millis().saturating_add(SCHEDULED_RETRY_DELAY_MILLIS);
-                    updated.last_error =
-                        Some(format!("retry:{}:{message}", attempts.saturating_add(1)));
-                } else {
-                    updated.status = "failed".to_string();
-                    updated.last_error = Some(if scheduled_send_is_transient(&message) {
-                        format!("peer not online now: {message}")
-                    } else {
-                        message
+            let state = state.clone();
+            std::thread::spawn(move || {
+                let result = Uuid::parse_str(&record.conversation_id)
+                    .map_err(|_| {
+                        anyhow::anyhow!("scheduled message has an invalid conversation id")
+                    })
+                    .and_then(|conversation_id| {
+                        send_scheduled_media_record(&state, conversation_id, &record)
+                    });
+                finish_scheduled_attempt(&state, &record, result);
+                release_scheduled_media(&record.id);
+                if let Some(weak) = app_weak() {
+                    let state = state.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(app) = weak.upgrade() {
+                            refresh_chats(&app, &state);
+                            refresh_messages(&app, &state);
+                        }
                     });
                 }
-                let _ = state.store.put_scheduled_message(&updated);
-            }
+            });
+            continue;
+        }
+        let result = send_scheduled_record(state, node, &record).await;
+        if finish_scheduled_attempt(state, &record, result) {
+            sent += 1;
         }
     }
     if sent > 0 {
@@ -18721,6 +19567,11 @@ async fn poll_call_and_mdns(state: &Arc<AppState>, node: &Node) -> (bool, bool) 
     // Auto-delete old media (Signal style, off by default):
     // at most one sweep a day, on a worker thread.
     storage_usage_app::auto_delete_tick(state);
+    // Unread-chat reminder timers: fire due ones once
+    // (throttled inside; overdue catch up after launch).
+    if unread_reminder_app::tick(state) {
+        messages_changed = true;
+    }
     // SOS location updates: while my alert is live, a fresh
     // signed fix about once a minute (throttled inside; the
     // GPS wait runs on a worker, never here).
@@ -19805,7 +20656,7 @@ fn wire_chat(app: &AppWindow, state: &Arc<AppState>) {
     // name-sorted, no cap — the ListView virtualizes).
     let weak = app.as_weak();
     let state_clone = state.clone();
-    app.on_search_sender_picker_query(move |query| {
+    app.on_search_sender_picker_query_changed(move |query| {
         if let Some(app) = weak.upgrade() {
             let needle = query.to_lowercase();
             let mut contacts = state_clone.store.list_contacts().unwrap_or_default();
@@ -21445,7 +22296,14 @@ fn sticker_picker_items(state: &AppState) -> Vec<AssetItem> {
 /// packs).
 fn refresh_sticker_packs(app: &AppWindow, state: &AppState) {
     app.set_sticker_packs(ModelRc::new(VecModel::from(sticker_pack_items(state))));
-    app.set_sticker_names(ModelRc::new(VecModel::from(sticker_picker_items(state))));
+    let items = sticker_picker_items(state);
+    // True cell total for TalkBack grid info (the grid's
+    // last row may be short, so rows alone cannot state it).
+    app.set_sticker_total(i32::try_from(items.len()).unwrap_or(i32::MAX));
+    app.set_sticker_rows(ModelRc::new(VecModel::from(asset_rows(
+        items,
+        STICKER_GRID_COLUMNS,
+    ))));
 }
 
 /// Rows for the Settings emoji-set manager: every set (built-in
@@ -21689,7 +22547,26 @@ fn wire_media_pick(app: &AppWindow, state: &Arc<AppState>) {
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_pick_media(move || {
-        pick_and_send(&weak, &state_clone, None);
+        pick_and_send(&weak, &state_clone);
+    });
+
+    // Media caption preview sheet: Send / Cancel / Replace
+    // for the staged pick (see `media_caption_app`).
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_send_media_caption(move |caption| {
+        media_caption_app::send_caption_preview(&weak, &state_clone, caption.to_string());
+    });
+    let weak = app.as_weak();
+    app.on_cancel_media_caption(move || {
+        if let Some(app) = weak.upgrade() {
+            media_caption_app::cancel_caption_preview(&app);
+        }
+    });
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_replace_media_caption(move || {
+        media_caption_app::replace_caption_preview(&weak, &state_clone);
     });
 
     // Progress banner Cancel: signal every running video
@@ -21969,6 +22846,8 @@ fn wire_telegram_features(app: &AppWindow, state: &Arc<AppState>) {
     message_select_app::wire(app, state);
     route_explain_app::wire(app, state);
     whiteboard_app::wire(app, state);
+    leave_app::wire(app, state);
+    chat_export_app::wire(app, state);
     translate_app::wire(app, state);
     retry_chip_app::wire(app, state);
     voice_chapters_app::wire(app, state);
@@ -22168,6 +23047,11 @@ fn wire_telegram_polls(app: &AppWindow, state: &Arc<AppState>) {
     });
 }
 
+/// One forward batch at a time (see `on_forward_to_chat`):
+/// the transcode/strip work runs on a worker thread, and a
+/// second tap must not start a double forward.
+static FORWARD_IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn wire_telegram_forward(app: &AppWindow, state: &Arc<AppState>) {
     // -- message forward ----------------------------------------------
     let weak = app.as_weak();
@@ -22212,91 +23096,136 @@ fn wire_telegram_forward(app: &AppWindow, state: &Arc<AppState>) {
             return;
         };
         // Multi-select forward: every picked message goes
-        // through the same stripped path; view-once media is
-        // refused per message and counted, never sent and
-        // never silently dropped.
+        // through the same quality/strip/rename path;
+        // view-once media is refused per message and
+        // counted, never sent and never silently dropped.
         let picked: Vec<String> = state_clone
             .forwarding_message_ids
             .lock()
             .map(|guard| guard.clone())
             .unwrap_or_default();
-        if picked.len() > 1 {
-            let mut sent = 0_usize;
-            let mut refused = 0_usize;
-            for picked_id in &picked {
-                let Ok(picked_uuid) = Uuid::parse_str(picked_id) else {
-                    refused += 1;
-                    continue;
-                };
-                if view_once_app::suppress_thumbnail(&state_clone, picked_id) {
-                    refused += 1;
-                    continue;
+        // The forward itself (media-quality transcode with
+        // its progress banner, metadata strip, hashing)
+        // blocks for as long as a video transcode takes, so
+        // it runs on a worker thread: on the UI thread the
+        // banner could never paint and Cancel could never
+        // be tapped. One forward at a time; a second tap
+        // while one is running is ignored, never queued
+        // into a double forward.
+        if FORWARD_IN_FLIGHT.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let state_work = state_clone.clone();
+        let state_done = state_clone.clone();
+        let weak_done = weak.clone();
+        run_in_background(
+            weak.clone(),
+            move || {
+                struct ResetInFlight;
+                impl Drop for ResetInFlight {
+                    fn drop(&mut self) {
+                        FORWARD_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
+                    }
                 }
-                match forward_message_stripped(&state_clone, picked_uuid, target) {
-                    Ok(_) => sent += 1,
-                    Err(_) => refused += 1,
-                }
-            }
-            if let Ok(mut forwarding) = state_clone.forwarding_message_id.lock() {
-                *forwarding = None;
-            }
-            if let Ok(mut forwarding) = state_clone.forwarding_message_ids.lock() {
-                forwarding.clear();
-            }
-            if sent == 0 {
-                show_error(&weak, "view-once media cannot be forwarded");
-            } else {
-                clear_error(&weak);
-                if let Some(app) = weak.upgrade() {
-                    app.set_toast_text(SharedString::from(if is_bn(&state_clone) {
-                        if refused == 0 {
-                            format!("{sent}টি বার্তা ফরোয়ার্ড হয়েছে।")
-                        } else {
-                            format!("{sent}টি ফরোয়ার্ড হয়েছে, {refused}টি হয়নি।")
+                let _reset = ResetInFlight;
+                // (sent, refused, multi, last error)
+                if picked.len() > 1 {
+                    let mut sent = 0_usize;
+                    let mut refused = 0_usize;
+                    let mut last_error: Option<String> = None;
+                    for (index, picked_id) in picked.iter().enumerate() {
+                        let Ok(picked_uuid) = Uuid::parse_str(picked_id) else {
+                            refused += 1;
+                            continue;
+                        };
+                        if view_once_app::suppress_thumbnail(&state_work, picked_id) {
+                            refused += 1;
+                            continue;
                         }
-                    } else if refused == 0 {
-                        format!("{sent} messages forwarded.")
-                    } else {
-                        format!("{sent} forwarded, {refused} could not be.")
-                    }));
+                        match forward_message_stripped(&state_work, picked_uuid, target) {
+                            Ok(()) => sent += 1,
+                            Err(e) => {
+                                refused += 1;
+                                let cancelled = e.to_string() == "video send cancelled";
+                                last_error = Some(e.to_string());
+                                if cancelled {
+                                    // The user cancelled a video
+                                    // transcode: the rest of the
+                                    // batch does not start new
+                                    // transcodes behind their back.
+                                    refused += picked.len() - index - 1;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    (sent, refused, true, last_error)
+                } else if view_once_app::suppress_thumbnail(&state_work, &id.to_string()) {
+                    (
+                        0,
+                        1,
+                        false,
+                        Some("view-once media cannot be forwarded".to_string()),
+                    )
+                } else {
+                    // The forwarded message is stored Queued; the node
+                    // task's offline flush sends it when the peer is
+                    // reachable, exactly like any other queued message.
+                    // Media quality and metadata stripping run first —
+                    // forwarding must not leak the original sender's
+                    // GPS/time/device tags, or a 4K original at
+                    // Standard quality, to the next chat.
+                    match forward_message_stripped(&state_work, id, target) {
+                        Ok(()) => (1, 0, false, None),
+                        Err(e) => (0, 1, false, Some(e.to_string())),
+                    }
                 }
-            }
-            if let Some(app) = weak.upgrade() {
-                app.set_forward_pick_for(SharedString::from(""));
-                app.set_forward_pick_count(0);
-                refresh_chats(&app, &state_clone);
-                refresh_messages(&app, &state_clone);
-            }
-            return;
-        }
-        if view_once_app::suppress_thumbnail(&state_clone, message_id.as_str()) {
-            show_error(&weak, "view-once media cannot be forwarded");
-            return;
-        }
-        // The forwarded message is stored Queued; the node
-        // task's offline flush sends it when the peer is
-        // reachable, exactly like any other queued message.
-        // Media metadata is stripped first when the setting
-        // is on — forwarding must not leak the original
-        // sender's GPS/time/device tags to the next chat.
-        match forward_message_stripped(&state_clone, id, target) {
-            Ok(_) => {
-                clear_error(&weak);
-                if let Ok(mut forwarding) = state_clone.forwarding_message_id.lock() {
+            },
+            move |app, (sent, refused, multi, error)| {
+                if !multi && let Some(error) = &error {
+                    // Single forward failed (including a
+                    // transcode cancel): keep the pick so the
+                    // user can retry, exactly as before.
+                    show_error(&weak_done, error);
+                    return;
+                }
+                if let Ok(mut forwarding) = state_done.forwarding_message_id.lock() {
                     *forwarding = None;
                 }
-                if let Ok(mut forwarding) = state_clone.forwarding_message_ids.lock() {
+                if let Ok(mut forwarding) = state_done.forwarding_message_ids.lock() {
                     forwarding.clear();
                 }
-                if let Some(app) = weak.upgrade() {
-                    app.set_forward_pick_for(SharedString::from(""));
-                    app.set_forward_pick_count(0);
-                    refresh_chats(&app, &state_clone);
-                    refresh_messages(&app, &state_clone);
+                app.set_forward_pick_for(SharedString::from(""));
+                app.set_forward_pick_count(0);
+                if multi {
+                    if sent == 0 {
+                        show_error(
+                            &weak_done,
+                            error
+                                .as_deref()
+                                .unwrap_or("view-once media cannot be forwarded"),
+                        );
+                    } else {
+                        clear_error(&weak_done);
+                        app.set_toast_text(SharedString::from(if is_bn(&state_done) {
+                            if refused == 0 {
+                                format!("{sent}টি বার্তা ফরোয়ার্ড হয়েছে।")
+                            } else {
+                                format!("{sent}টি ফরোয়ার্ড হয়েছে, {refused}টি হয়নি।")
+                            }
+                        } else if refused == 0 {
+                            format!("{sent} messages forwarded.")
+                        } else {
+                            format!("{sent} forwarded, {refused} could not be.")
+                        }));
+                    }
+                } else {
+                    clear_error(&weak_done);
                 }
-            }
-            Err(e) => show_error(&weak, &e.to_string()),
-        }
+                refresh_chats(app, &state_done);
+                refresh_messages(app, &state_done);
+            },
+        );
     });
 }
 
@@ -22353,6 +23282,156 @@ fn wire_telegram_pins(app: &AppWindow, state: &Arc<AppState>) {
     });
 }
 
+/// Strict schedule-delay parse shared by text and media
+/// scheduling: a typo must say so, never silently schedule
+/// an hour from now, and a huge value must not clamp.
+fn parse_schedule_delay(minutes: &str) -> Result<u64, &'static str> {
+    let Ok(minutes) = minutes.trim().parse::<u64>() else {
+        return Err("enter minutes as a number, e.g. 60");
+    };
+    if minutes == 0 || minutes > 525_600 {
+        return Err("schedule between 1 minute and 1 year from now");
+    }
+    Ok(now_millis().saturating_add(minutes.saturating_mul(60_000)))
+}
+
+/// Posting gate for a scheduled media row, checked at
+/// creation (fail while the user is looking) and again by
+/// the send path at the due time: channels are admin-only,
+/// restricted groups honour roles.
+fn check_scheduled_media_posting(state: &AppState, conversation_id: Uuid) -> anyhow::Result<()> {
+    if is_group_conversation(state, conversation_id)
+        && let Ok(Some(record)) = state.store.get_group_record(&conversation_id.to_string())
+    {
+        if record.is_channel {
+            aether_messaging::channels::check_channel_post(&record, &state.local_peer_id)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+        } else {
+            aether_messaging::roles::check_can_post(&record, &state.local_peer_id)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Stage one picked file as a scheduled media row: stream
+/// copy into `scheduled-media/` (the picker temp copy dies
+/// when the pick returns, and the file may be sent days
+/// later — size unlimited, never read whole into RAM),
+/// hash it, store the media record, then the scheduled row
+/// with the composer caption and armed reply reference.
+/// Any failure removes the staged copy and its record, so
+/// a refused schedule leaves nothing behind. Returns the
+/// send instant, or `None` when the picker was cancelled.
+fn stage_scheduled_media(
+    state: &AppState,
+    conversation_id: Uuid,
+    caption: &str,
+    reply_to: Option<Uuid>,
+    send_at: u64,
+) -> anyhow::Result<Option<u64>> {
+    check_scheduled_media_posting(state, conversation_id)?;
+    let Some(local) = pick_file_to_send(None)? else {
+        return Ok(None);
+    };
+    let path = local.path();
+    let kind = kind_for_path(path);
+    if view_once_app::armed_for(kind) {
+        // A view-once row would sit on disk until its due
+        // time and the toggle semantics (consume on send)
+        // do not survive scheduling; refuse honestly and
+        // keep the toggle armed for an immediate send.
+        anyhow::bail!("view-once media cannot be scheduled");
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("file")
+        .to_string();
+    let dir = state.data_dir.join("scheduled-media");
+    std::fs::create_dir_all(&dir)?;
+    let safe_name = Path::new(&file_name)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty() && !name.starts_with('.'))
+        .unwrap_or_else(|| "media".to_string());
+    let media_id = Uuid::now_v7().to_string();
+    let staged = dir.join(format!("{media_id}-{safe_name}"));
+    let staged_result = (|| -> anyhow::Result<(u64, String)> {
+        let mut src = std::fs::File::open(path)?;
+        let mut dst = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged)?;
+        let size = std::io::copy(&mut src, &mut dst)?;
+        drop(dst);
+        let hash = hash_file(&staged)?;
+        Ok((size, hash))
+    })();
+    let (size_bytes, blake3_hex) = match staged_result {
+        Ok(pair) => pair,
+        Err(e) => {
+            let _ = std::fs::remove_file(&staged);
+            return Err(e);
+        }
+    };
+    let record_result = state
+        .store
+        .put_media(&MediaRecord {
+            id: media_id.clone(),
+            kind: kind.to_string(),
+            file_name: Some(file_name),
+            mime_type: None,
+            size_bytes,
+            blake3_hex,
+            local_path: Some(staged.to_string_lossy().into_owned()),
+        })
+        .map_err(anyhow::Error::from)
+        .and_then(|()| {
+            aether_messaging::schedule::schedule_message(
+                &state.store,
+                conversation_id,
+                kind,
+                caption,
+                Some(media_id.clone()),
+                reply_to,
+                send_at,
+            )
+            .map(|_| ())
+            .map_err(|e| anyhow::anyhow!("{e}"))
+        });
+    if let Err(e) = record_result {
+        let _ = std::fs::remove_file(&staged);
+        let _ = state.store.delete_media(&media_id);
+        return Err(e);
+    }
+    Ok(Some(send_at))
+}
+
+/// Remove a cancelled scheduled row's staged media copy.
+/// The staged media id is minted for the row alone (the
+/// due send creates its own media record), so nothing else
+/// can reference it; only files under `scheduled-media/`
+/// are touched, never a user's original elsewhere.
+fn cleanup_cancelled_scheduled_media(
+    state: &AppState,
+    record: &aether_store::records::ScheduledMessageRecord,
+) {
+    let Some(media_id) = &record.media_id else {
+        return;
+    };
+    let Some(media) = state.store.get_media(media_id).ok().flatten() else {
+        return;
+    };
+    let Some(local_path) = &media.local_path else {
+        return;
+    };
+    if Path::new(local_path).starts_with(state.data_dir.join("scheduled-media")) {
+        let _ = std::fs::remove_file(local_path);
+        let _ = state.store.delete_media(media_id);
+    }
+}
+
 fn wire_telegram_schedule(app: &AppWindow, state: &Arc<AppState>) {
     // -- scheduled messages ---------------------------------------------
     let weak = app.as_weak();
@@ -22366,23 +23445,27 @@ fn wire_telegram_schedule(app: &AppWindow, state: &Arc<AppState>) {
             .upgrade()
             .map_or_else(String::new, |app| app.get_message_input().to_string());
         let text = text.trim().to_string();
-        if text.is_empty() {
+        let edit_id = edit_id.trim().to_string();
+        // Editing a media row edits its caption, which may
+        // be empty; a new text schedule still needs text.
+        let editing_media = !edit_id.is_empty()
+            && state_clone
+                .store
+                .get_scheduled_message(&edit_id)
+                .ok()
+                .flatten()
+                .is_some_and(|record| record.kind != "text");
+        if text.is_empty() && !editing_media {
             show_error(&weak, "type a message first, then schedule it");
             return;
         }
-        // Strict parse: a typo must say so, never silently
-        // schedule an hour from now (the old fallback), and a
-        // huge value must not clamp to a year without a word.
-        let Ok(minutes) = minutes.trim().parse::<u64>() else {
-            show_error(&weak, "enter minutes as a number, e.g. 60");
-            return;
+        let send_at = match parse_schedule_delay(minutes.as_str()) {
+            Ok(send_at) => send_at,
+            Err(message) => {
+                show_error(&weak, message);
+                return;
+            }
         };
-        if minutes == 0 || minutes > 525_600 {
-            show_error(&weak, "schedule between 1 minute and 1 year from now");
-            return;
-        }
-        let send_at = now_millis().saturating_add(minutes.saturating_mul(60_000));
-        let edit_id = edit_id.trim().to_string();
         let result = if edit_id.is_empty() {
             let reply_to = state_clone.reply_to.lock().ok().and_then(|guard| *guard);
             aether_messaging::schedule::schedule_message(
@@ -22396,23 +23479,31 @@ fn wire_telegram_schedule(app: &AppWindow, state: &Arc<AppState>) {
             )
             .map(|_| ())
         } else {
-            // Editing an existing row: new text + new time,
-            // same row (reply reference kept).
-            aether_messaging::schedule::edit_scheduled_text(&state_clone.store, &edit_id, &text)
-                .and_then(|found| {
-                    if found {
-                        aether_messaging::schedule::reschedule_scheduled(
-                            &state_clone.store,
-                            &edit_id,
-                            send_at,
-                        )
-                        .map(|_| ())
-                    } else {
-                        Err(aether_messaging::MessagingError::Invalid(
-                            "scheduled message no longer exists".to_string(),
-                        ))
-                    }
-                })
+            // Editing an existing row: new text/caption +
+            // new time, same row (reply reference kept).
+            let edit = if editing_media {
+                aether_messaging::schedule::edit_scheduled_caption(
+                    &state_clone.store,
+                    &edit_id,
+                    &text,
+                )
+            } else {
+                aether_messaging::schedule::edit_scheduled_text(&state_clone.store, &edit_id, &text)
+            };
+            edit.and_then(|found| {
+                if found {
+                    aether_messaging::schedule::reschedule_scheduled(
+                        &state_clone.store,
+                        &edit_id,
+                        send_at,
+                    )
+                    .map(|_| ())
+                } else {
+                    Err(aether_messaging::MessagingError::Invalid(
+                        "scheduled message no longer exists".to_string(),
+                    ))
+                }
+            })
         };
         match result {
             Ok(()) => {
@@ -22432,6 +23523,7 @@ fn wire_telegram_schedule(app: &AppWindow, state: &Arc<AppState>) {
                     let label = scheduled_time_label(
                         send_at,
                         now_millis(),
+                        notification_profiles_app::local_utc_offset_minutes_at(send_at),
                         notification_profiles_app::local_utc_offset_minutes(),
                         is_bn(&state_clone),
                     );
@@ -22450,6 +23542,96 @@ fn wire_telegram_schedule(app: &AppWindow, state: &Arc<AppState>) {
         }
     });
 
+    // Schedule media: pick a file, stage it on disk, and
+    // store a scheduled row carrying the composer text as
+    // its caption (may be empty) and the armed reply quote.
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_schedule_media(move |minutes| {
+        let Some(conversation_id) = open_conversation_id(&state_clone) else {
+            show_error(&weak, "select a chat first");
+            return;
+        };
+        if weak
+            .upgrade()
+            .is_some_and(|app| !app.get_scheduled_edit_id().trim().is_empty())
+        {
+            show_error(&weak, "finish editing the scheduled message first");
+            return;
+        }
+        let send_at = match parse_schedule_delay(minutes.as_str()) {
+            Ok(send_at) => send_at,
+            Err(message) => {
+                show_error(&weak, message);
+                return;
+            }
+        };
+        let caption = weak
+            .upgrade()
+            .map_or_else(String::new, |app| app.get_message_input().to_string());
+        let caption = caption.trim().to_string();
+        let reply_to = state_clone.reply_to.lock().ok().and_then(|guard| *guard);
+        set_busy(&weak, "Picking file…");
+        let weak_for_done = weak.clone();
+        let state_for_work = state_clone.clone();
+        let state_for_done = state_clone.clone();
+        run_in_background(
+            weak.clone(),
+            move || {
+                stage_scheduled_media(
+                    &state_for_work,
+                    conversation_id,
+                    &caption,
+                    reply_to,
+                    send_at,
+                )
+            },
+            move |app, result| {
+                clear_busy(&weak_for_done);
+                match result {
+                    Ok(Some(send_at)) => {
+                        clear_error(&weak_for_done);
+                        if let Ok(mut guard) = state_for_done.reply_to.lock() {
+                            *guard = None;
+                        }
+                        if let Ok(mut context) = state_for_done.reply_context.lock() {
+                            context.clear();
+                        }
+                        app.set_message_input(SharedString::from(""));
+                        app.set_composer_sendable(false);
+                        app.set_reply_context(SharedString::from(localise_ui("")));
+                        app.set_show_schedule_panel(false);
+                        let label = scheduled_time_label(
+                            send_at,
+                            now_millis(),
+                            notification_profiles_app::local_utc_offset_minutes_at(send_at),
+                            notification_profiles_app::local_utc_offset_minutes(),
+                            is_bn(&state_for_done),
+                        );
+                        app.set_status_text(SharedString::from(if is_bn(&state_for_done) {
+                            format!("নির্ধারিত: {label}")
+                        } else {
+                            format!("Scheduled: {label}")
+                        }));
+                        let _ = aether_messaging::drafts::clear_draft(
+                            &state_for_done.store,
+                            conversation_id,
+                        );
+                        linked_devices_app::sync_draft_to_own_devices(
+                            &state_for_done,
+                            conversation_id,
+                        );
+                        refresh_messages(app, &state_for_done);
+                    }
+                    // Picker cancelled: caption, reply and
+                    // panel stay exactly as they were.
+                    Ok(None) => {}
+                    Err(e) => show_error(&weak_for_done, &e.to_string()),
+                }
+            },
+        );
+    });
+
     // Load a scheduled row into the composer for editing; the
     // row stays stored until Schedule saves over it, so
     // abandoning the edit loses nothing.
@@ -22463,6 +23645,18 @@ fn wire_telegram_schedule(app: &AppWindow, state: &Arc<AppState>) {
                     app.set_composer_sendable(!record.body.trim().is_empty());
                     app.set_message_input(SharedString::from(record.body));
                     app.set_scheduled_edit_id(SharedString::from(record.id));
+                    // Preload the row's remaining delay (rounded
+                    // up to whole minutes): saving a text edit
+                    // must not silently move the send instant
+                    // to whatever stale delay the panel held.
+                    let remaining_minutes = record
+                        .send_at_millis
+                        .saturating_sub(now_millis())
+                        .div_ceil(60_000)
+                        .clamp(1, 525_600);
+                    app.set_schedule_delay_minutes(SharedString::from(
+                        remaining_minutes.to_string(),
+                    ));
                     app.set_show_schedule_panel(true);
                 }
             }
@@ -22495,8 +23689,16 @@ fn wire_telegram_schedule(app: &AppWindow, state: &Arc<AppState>) {
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_cancel_scheduled(move |id| {
+        let record = state_clone
+            .store
+            .get_scheduled_message(id.as_str())
+            .ok()
+            .flatten();
         match aether_messaging::schedule::cancel_scheduled(&state_clone.store, id.as_str()) {
             Ok(_) => {
+                if let Some(record) = &record {
+                    cleanup_cancelled_scheduled_media(&state_clone, record);
+                }
                 clear_error(&weak);
                 if let Some(app) = weak.upgrade() {
                     if app.get_scheduled_edit_id().as_str() == id.as_str() {
@@ -22546,6 +23748,7 @@ fn wire_telegram_folders(app: &AppWindow, state: &Arc<AppState>) {
         };
         match result {
             Ok(()) => {
+                chat_organization_app::note_local_change(&state_clone, None);
                 clear_error(&weak);
                 if let Some(app) = weak.upgrade() {
                     refresh_chats(&app, &state_clone);
@@ -22572,12 +23775,74 @@ fn wire_telegram_folders(app: &AppWindow, state: &Arc<AppState>) {
             !record.archived,
         ) {
             Ok(()) => {
+                chat_organization_app::note_local_change(
+                    &state_clone,
+                    Some(chat_organization_app::OrgHint::Archive(
+                        id,
+                        !record.archived,
+                    )),
+                );
                 clear_error(&weak);
                 if let Some(app) = weak.upgrade() {
                     refresh_chats(&app, &state_clone);
                 }
             }
             Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
+    // Mark as read / unread (chat sheet, Signal style):
+    // both sync to own linked devices; mark-as-unread
+    // never notifies and never tells the peer.
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_mark_chat_read(move |chat_id| {
+        if let Ok(id) = Uuid::parse_str(chat_id.as_str()) {
+            mark_conversation_read(&state_clone, id);
+        }
+        if let Some(app) = weak.upgrade() {
+            refresh_chats(&app, &state_clone);
+        }
+    });
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_mark_chat_unread(move |chat_id| {
+        if let Ok(id) = Uuid::parse_str(chat_id.as_str()) {
+            read_state_app::mark_unread(&state_clone, id);
+        }
+        if let Some(app) = weak.upgrade() {
+            refresh_chats(&app, &state_clone);
+        }
+    });
+    // Unread-chat reminder timer (chat sheet presets):
+    // setting marks the chat unread and syncs the timer
+    // to own devices; reading the chat cancels it.
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_remind_chat(move |chat_id, code| {
+        let minutes = match code.as_str() {
+            "15m" => 15,
+            "1h" => 60,
+            "3h" => 180,
+            "1d" => 24 * 60,
+            _ => 0,
+        };
+        if minutes > 0
+            && let Ok(id) = Uuid::parse_str(chat_id.as_str())
+        {
+            unread_reminder_app::set_reminder(&state_clone, id, minutes);
+        }
+        if let Some(app) = weak.upgrade() {
+            refresh_chats(&app, &state_clone);
+        }
+    });
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_cancel_chat_reminder(move |chat_id| {
+        if let Ok(id) = Uuid::parse_str(chat_id.as_str()) {
+            unread_reminder_app::cancel_reminder(&state_clone, id);
+        }
+        if let Some(app) = weak.upgrade() {
+            refresh_chats(&app, &state_clone);
         }
     });
     let weak = app.as_weak();
@@ -22589,6 +23854,12 @@ fn wire_telegram_folders(app: &AppWindow, state: &Arc<AppState>) {
             new_name.as_str(),
         ) {
             Ok(_) => {
+                chat_organization_app::note_local_change(
+                    &state_clone,
+                    Some(chat_organization_app::OrgHint::FolderDeleted(
+                        old_name.to_string(),
+                    )),
+                );
                 clear_error(&weak);
                 if let Some(app) = weak.upgrade() {
                     // Follow the folder to its new name.
@@ -22609,6 +23880,12 @@ fn wire_telegram_folders(app: &AppWindow, state: &Arc<AppState>) {
     app.on_delete_folder(move |name| {
         match aether_messaging::folders::delete_folder(&state_clone.store, name.as_str()) {
             Ok(_) => {
+                chat_organization_app::note_local_change(
+                    &state_clone,
+                    Some(chat_organization_app::OrgHint::FolderDeleted(
+                        name.to_string(),
+                    )),
+                );
                 clear_error(&weak);
                 if let Some(app) = weak.upgrade() {
                     app.set_folder_filter(SharedString::from(""));
@@ -22633,6 +23910,7 @@ fn wire_telegram_folders(app: &AppWindow, state: &Arc<AppState>) {
             folder.as_str(),
         ) {
             Ok(()) => {
+                chat_organization_app::note_local_change(&state_clone, None);
                 clear_error(&weak);
                 if let Some(app) = weak.upgrade() {
                     refresh_chats(&app, &state_clone);
@@ -22655,6 +23933,7 @@ fn wire_telegram_folders(app: &AppWindow, state: &Arc<AppState>) {
             !pinned,
         ) {
             Ok(()) => {
+                chat_organization_app::note_local_change(&state_clone, None);
                 clear_error(&weak);
                 if let Some(app) = weak.upgrade() {
                     refresh_chats(&app, &state_clone);
@@ -22669,6 +23948,7 @@ fn wire_telegram_folders(app: &AppWindow, state: &Arc<AppState>) {
     app.on_reorder_folder(move |name, delta| {
         match aether_messaging::folders::reorder_folder(&state_clone.store, name.as_str(), delta) {
             Ok(_) => {
+                chat_organization_app::note_local_change(&state_clone, None);
                 clear_error(&weak);
                 if let Some(app) = weak.upgrade() {
                     refresh_chats(&app, &state_clone);
@@ -22687,6 +23967,7 @@ fn wire_telegram_folders(app: &AppWindow, state: &Arc<AppState>) {
             aether_messaging::folders::FolderRules::from_code(code.as_str()),
         ) {
             Ok(()) => {
+                chat_organization_app::note_local_change(&state_clone, None);
                 clear_error(&weak);
                 if let Some(app) = weak.upgrade() {
                     refresh_chats(&app, &state_clone);
@@ -23845,6 +25126,15 @@ fn pick_equivocation_proof_file() -> anyhow::Result<Option<robius_file_picker::L
 /// type the picker does not know) must stay pickable, and
 /// the contents are validated strictly after reading.
 /// Returns `Ok(None)` when the user cancels.
+/// Open the native file picker to choose one file of any
+/// type (encrypted chat-export decrypt). No extension
+/// filter: the container magic/AEAD check after picking is
+/// the real validation, and a renamed export must stay
+/// pickable. Returns `Ok(None)` when the user cancels.
+pub(crate) fn pick_any_file() -> anyhow::Result<Option<robius_file_picker::LocalFile>> {
+    pick_backup_file()
+}
+
 pub(crate) fn pick_gpx_file() -> anyhow::Result<Option<robius_file_picker::LocalFile>> {
     run_picker_blocking(|tx| {
         robius_file_picker::FileDialog::new().pick_file(move |result| {
@@ -23931,48 +25221,61 @@ fn save_backup_file(path: &Path) -> anyhow::Result<bool> {
     })
 }
 
-/// Open a file dialog and send the chosen file as a media message.
+/// Open a file dialog and stage the chosen file in the
+/// media caption preview sheet (see `media_caption_app`):
+/// preview + editable caption first, nothing sends until
+/// the user taps Send there. The composer text rides in as
+/// the caption and an armed reply quote applies to the
+/// media; both are consumed only by a successful send, so
+/// cancelling the picker or the sheet loses nothing.
 ///
-/// The picker blocks in `rx.recv()` for as long as the user spends
-/// in the system picker, and the send dials the peer once per 64 KiB
-/// chunk (`send_envelope` blocks on each dial): both used to run on
-/// the UI thread. Both now run on a worker thread; the UI thread
-/// only refreshes on success.
-fn pick_and_send(weak: &Weak<AppWindow>, state: &Arc<AppState>, force_kind: Option<&str>) {
-    let force_kind = force_kind.map(str::to_string);
+/// The picker blocks in `rx.recv()` for as long as the user
+/// spends in the system picker, and staging stream-copies
+/// the pick: both run on a worker thread; the UI thread
+/// only paints the sheet.
+fn pick_and_send(weak: &Weak<AppWindow>, state: &Arc<AppState>) {
+    let Some(conversation_id) = state
+        .current_conversation
+        .lock()
+        .ok()
+        .and_then(|guard| *guard)
+    else {
+        show_error(weak, "add a contact first, then send media");
+        return;
+    };
+    let reply_to = state.reply_to.lock().ok().and_then(|guard| *guard);
+    let caption = weak
+        .upgrade()
+        .map(|app| app.get_message_input().to_string())
+        .unwrap_or_default();
     set_busy(weak, "Picking file…");
     let weak_for_done = weak.clone();
     let state_for_work = state.clone();
-    let state_for_done = state.clone();
     run_in_background(
         weak.clone(),
-        move || -> anyhow::Result<bool> {
-            let local = pick_file_to_send(force_kind.as_deref())?;
-            let Some(local) = local else {
-                return Ok(false);
+        move || -> anyhow::Result<Option<media_caption_app::StagedPreview>> {
+            let Some(local) = pick_file_to_send(None)? else {
+                return Ok(None);
             };
-            // `local` stays alive until `send_media_message` has
-            // read the bytes; on Android that is when the staged
-            // temp copy is deleted.
-            let path = local.path();
-            let kind = force_kind.as_deref().unwrap_or_else(|| kind_for_path(path));
-            send_media_message(&state_for_work, path, kind)?;
-            Ok(true)
+            // `local` stays alive until staging has copied
+            // it; on Android that is when the picker temp
+            // copy is deleted.
+            media_caption_app::stage_picked_media(
+                &state_for_work,
+                local.path(),
+                conversation_id,
+                reply_to,
+            )
+            .map(Some)
         },
         move |app, result| {
             clear_busy(&weak_for_done);
             match result {
-                Ok(true) => {
-                    // The send consumed the view-once toggle
-                    // (or not, for ineligible kinds): mirror
-                    // the real armed state so the tray
-                    // never lies.
-                    app.set_view_once_next(view_once_app::armed());
+                Ok(Some(preview)) => {
                     clear_error(&weak_for_done);
-                    refresh_chats(app, &state_for_done);
-                    refresh_messages(app, &state_for_done);
+                    media_caption_app::show_caption_preview(app, &preview, &caption);
                 }
-                Ok(false) => {}
+                Ok(None) => {}
                 Err(e) => show_error(&weak_for_done, &e.to_string()),
             }
         },
@@ -24257,6 +25560,7 @@ fn record_voice_note(
         MediaSource::Path(path.clone()),
         "voice",
         false,
+        &MediaSendMeta::default(),
     );
     send_composer_action_to(state, conversation_id, TypingAction::RecordingVoice, false);
     match send_result {
@@ -24467,6 +25771,7 @@ fn record_video_note(
                 aether_media::VIDEO_NOTE_KIND,
                 stored_path,
                 false,
+                &MediaSendMeta::default(),
             );
             send_composer_action_to(
                 state,
@@ -27264,6 +28569,12 @@ fn wire_theme_settings(app: &AppWindow, state: &Arc<AppState>) {
     // (Signal style): callbacks persist immediately into the
     // encrypted store; see notification_profiles_app.
     notification_profiles_app::wire(&app, &state);
+    // Record pre-existing folders/mutes/archive as the
+    // linked-device sync baseline (stamp 0), so sibling
+    // snapshots union with it instead of replacing it.
+    chat_organization_app::baseline_capture(state);
+    // Same baseline for read/unread badges.
+    read_state_app::baseline_capture(state);
 
     // Read receipts (Settings → Messages & privacy, Signal
     // style): persist at once, never via Save, and repaint
@@ -27989,6 +29300,7 @@ fn update_state_code(state: &update::UpdateState) -> &'static str {
     match state {
         update::UpdateState::Idle => "idle",
         update::UpdateState::Checking => "checking",
+        update::UpdateState::Downloading => "downloading",
         update::UpdateState::UpToDate => "up-to-date",
         update::UpdateState::Available { .. } => "available",
         update::UpdateState::ReadyToInstall { .. } => "ready",
@@ -27999,11 +29311,22 @@ fn update_state_code(state: &update::UpdateState) -> &'static str {
 /// Render the update service state into the Settings card.
 fn render_update_state(app: &AppWindow, state: &AppState, update_state: &update::UpdateState) {
     app.set_update_current_version(SharedString::from(env!("CARGO_PKG_VERSION")));
+    // Bundled notes for the installed build, both languages;
+    // the card picks by UI language so a language switch
+    // repaints instantly without re-rendering update state.
+    app.set_current_changelog_en(SharedString::from(changelog_app::current_notes(false)));
+    app.set_current_changelog_bn(SharedString::from(changelog_app::current_notes(true)));
     app.set_update_state_code(SharedString::from(update_state_code(update_state)));
-    let (status, changelog) = match update_state {
-        update::UpdateState::Idle => (String::new(), String::new()),
+    let (status, changelog_en, changelog_bn) = match update_state {
+        update::UpdateState::Idle => (String::new(), String::new(), String::new()),
         update::UpdateState::Checking => (
             tr(state, "Checking for updates…", "আপডেট খোঁজা হচ্ছে…").to_string(),
+            String::new(),
+            String::new(),
+        ),
+        update::UpdateState::Downloading => (
+            tr(state, "Downloading update…", "আপডেট ডাউনলোড হচ্ছে…").to_string(),
+            String::new(),
             String::new(),
         ),
         update::UpdateState::UpToDate => (
@@ -28014,12 +29337,14 @@ fn render_update_state(app: &AppWindow, state: &AppState, update_state: &update:
             )
             .to_string(),
             String::new(),
+            String::new(),
         ),
         update::UpdateState::Available {
             version_name,
             download_bytes,
             use_delta,
             changelog,
+            changelog_bn,
         } => (
             format!(
                 "{} {version_name} · {}{}",
@@ -28032,6 +29357,7 @@ fn render_update_state(app: &AppWindow, state: &AppState, update_state: &update:
                 }
             ),
             changelog.clone(),
+            changelog_bn.clone(),
         ),
         update::UpdateState::ReadyToInstall { .. } => (
             tr(
@@ -28041,11 +29367,13 @@ fn render_update_state(app: &AppWindow, state: &AppState, update_state: &update:
             )
             .to_string(),
             String::new(),
+            String::new(),
         ),
-        update::UpdateState::Failed(message) => (message.clone(), String::new()),
+        update::UpdateState::Failed(message) => (message.clone(), String::new(), String::new()),
     };
     app.set_update_status(SharedString::from(localise_ui(status)));
-    app.set_update_changelog(SharedString::from(changelog));
+    app.set_update_changelog_en(SharedString::from(changelog_en));
+    app.set_update_changelog_bn(SharedString::from(changelog_bn));
 }
 
 /// Installed-app facts for the updater, or an honest error when
@@ -28087,15 +29415,16 @@ fn wire_updates(app: &AppWindow, state: &Arc<AppState>) {
     }
 
     // One update action (check or download) on a worker thread,
-    // rendering Checking first and the outcome after.
+    // rendering its pending state first and the outcome after.
     fn run_update_action(
         weak: &Weak<AppWindow>,
         state: &Arc<AppState>,
         service: &Arc<std::sync::Mutex<update::UpdateService>>,
+        pending: update::UpdateState,
         action: impl FnOnce(&mut update::UpdateService, &AppState) + Send + 'static,
     ) {
         if let Some(app) = weak.upgrade() {
-            render_update_state(&app, state, &update::UpdateState::Checking);
+            render_update_state(&app, state, &pending);
         }
         let state_for_work = state.clone();
         let service_for_work = service.clone();
@@ -28118,51 +29447,68 @@ fn wire_updates(app: &AppWindow, state: &Arc<AppState>) {
 
     // Throttled auto-check at launch (6 h spacing inside the
     // service; a rate limit is recorded, never retried in a loop).
-    run_update_action(&app.as_weak(), state, &service, |service, state| {
-        if let Ok((installed, _apk)) = installed_update_facts() {
-            let _ = state.runtime.block_on(service.check(&installed, false));
-        }
-    });
+    run_update_action(
+        &app.as_weak(),
+        state,
+        &service,
+        update::UpdateState::Checking,
+        |service, state| {
+            if let Ok((installed, _apk)) = installed_update_facts() {
+                let _ = state.runtime.block_on(service.check(&installed, false));
+            }
+        },
+    );
 
     let weak = app.as_weak();
     let state_clone = state.clone();
     let service_clone = service.clone();
     app.on_check_for_updates(move || {
-        run_update_action(&weak, &state_clone, &service_clone, |service, state| {
-            match installed_update_facts() {
+        run_update_action(
+            &weak,
+            &state_clone,
+            &service_clone,
+            update::UpdateState::Checking,
+            |service, state| match installed_update_facts() {
                 Ok((installed, _apk)) => {
                     let _ = state.runtime.block_on(service.check(&installed, true));
                 }
                 Err(message) => service.mark_failed(message),
-            }
-        });
+            },
+        );
     });
 
     let weak = app.as_weak();
     let state_clone = state.clone();
     let service_clone = service.clone();
     app.on_download_update(move || {
-        run_update_action(&weak, &state_clone, &service_clone, |service, state| {
-            let (_installed, apk_bytes) = match installed_update_facts() {
-                Ok(facts) => facts,
-                Err(message) => {
-                    service.mark_failed(message);
-                    return;
-                }
-            };
-            let certs = match update::apk_cert_sha256_fingerprints(&apk_bytes) {
-                Ok(certs) => certs,
-                Err(error) => {
-                    service.mark_failed(format!(
-                        "could not read the installed signing certificate: {error}"
-                    ));
-                    return;
-                }
-            };
-            let _ = state
-                .runtime
-                .block_on(service.download(&state.data_dir, &apk_bytes, &certs));
-        });
+        run_update_action(
+            &weak,
+            &state_clone,
+            &service_clone,
+            update::UpdateState::Downloading,
+            |service, state| {
+                let (_installed, apk_bytes) = match installed_update_facts() {
+                    Ok(facts) => facts,
+                    Err(message) => {
+                        service.mark_failed(message);
+                        return;
+                    }
+                };
+                let certs = match update::apk_cert_sha256_fingerprints(&apk_bytes) {
+                    Ok(certs) => certs,
+                    Err(error) => {
+                        service.mark_failed(format!(
+                            "could not read the installed signing certificate: {error}"
+                        ));
+                        return;
+                    }
+                };
+                let _ =
+                    state
+                        .runtime
+                        .block_on(service.download(&state.data_dir, &apk_bytes, &certs));
+            },
+        );
     });
 
     let weak = app.as_weak();
@@ -29686,7 +31032,12 @@ fn init_app(app: &AppWindow, startup: Startup) {
     ));
     refresh_sticker_packs(app, &state);
     refresh_emoji_sets(app, &state);
-    app.set_gif_names(ModelRc::new(VecModel::from(asset_items("gifs", "gif"))));
+    let gif_items = asset_items("gifs", "gif");
+    app.set_gif_total(i32::try_from(gif_items.len()).unwrap_or(i32::MAX));
+    app.set_gif_rows(ModelRc::new(VecModel::from(asset_rows(
+        gif_items,
+        GIF_GRID_COLUMNS,
+    ))));
     // Platform capabilities the UI gates buttons on: Android
     // cannot open files in another app or restart itself in place.
     app.set_can_open_external(!cfg!(target_os = "android"));
@@ -31128,6 +32479,32 @@ mod tests {
     }
 
     #[test]
+    fn asset_rows_chunk_grid_with_short_last_row() {
+        // The picker grids fold flat index + columns into
+        // TalkBack row/column info, so chunking must keep
+        // order, fill every row but the last, and never drop
+        // or pad a cell (padding would invent a position).
+        let item = |n: usize| AssetItem {
+            name: SharedString::from(format!("{n}.png")),
+            label: SharedString::from(format!("{n}")),
+            image: Image::default(),
+            has_image: false,
+            pack_id: SharedString::from(""),
+            media_id: SharedString::from(""),
+        };
+        let rows = asset_rows((0..10).map(item).collect(), STICKER_GRID_COLUMNS);
+        let widths: Vec<usize> = rows.iter().map(|row| row.cells.row_count()).collect();
+        assert_eq!(widths, [4, 4, 2]);
+        // Order is the flat order the index arithmetic assumes:
+        // row 2, column 1 is flat index 9.
+        assert_eq!(rows[2].cells.row_data(1).unwrap().label, "9");
+        assert!(asset_rows(Vec::new(), GIF_GRID_COLUMNS).is_empty());
+        let rows = asset_rows((0..3).map(item).collect(), GIF_GRID_COLUMNS);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].cells.row_count(), 3);
+    }
+
+    #[test]
     fn pack_sticker_image_resolves_received_bytes_by_hash() {
         let dir = temp_dir();
         let state = test_state(dir.path());
@@ -31287,6 +32664,32 @@ mod tests {
     }
 
     #[test]
+    fn media_caption_distinguishes_caption_from_auto_name_line() {
+        assert_eq!(media_caption("hello", "photo.jpg"), Some("hello".into()));
+        assert_eq!(media_caption("", "photo.jpg"), None);
+        assert_eq!(media_caption("photo.jpg", "photo.jpg"), None);
+        assert_eq!(media_caption("photo.jpg (12 chunks)", "photo.jpg"), None);
+        assert_eq!(
+            media_caption("photo.jpg (party)", "photo.jpg"),
+            Some("photo.jpg (party)".into())
+        );
+    }
+
+    #[test]
+    fn scheduled_media_claim_is_exclusive_until_released() {
+        let id = format!("sched-claim-test-{}", Uuid::now_v7());
+        assert!(claim_scheduled_media(&id));
+        assert!(!claim_scheduled_media(&id));
+        release_scheduled_media(&id);
+        assert!(claim_scheduled_media(&id));
+        release_scheduled_media(&id);
+        assert!(is_scheduled_media_kind("image"));
+        assert!(is_scheduled_media_kind("video"));
+        assert!(!is_scheduled_media_kind("text"));
+        assert!(!is_scheduled_media_kind("poll"));
+    }
+
+    #[test]
     fn scheduled_transient_retry_classification() {
         assert!(scheduled_send_is_transient(
             "peer is not reachable right now"
@@ -31307,6 +32710,65 @@ mod tests {
             100000
         );
         assert_eq!(scheduled_retry_attempts(Some("plain failure")), 0);
+    }
+
+    #[test]
+    fn scheduled_text_offline_queue_record_carries_reply_and_expiry() {
+        // The offline handoff queues exactly one record the
+        // mailbox/flush pipeline can rebuild: queued status,
+        // reply reference and disappearing expiry intact.
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        let conversation = Uuid::now_v7();
+        let reply = Uuid::now_v7().to_string();
+        let queued = queue_text_locally(
+            &state,
+            conversation,
+            "offline scheduled",
+            Some(123_456),
+            Some(reply.clone()),
+        )
+        .expect("queue persists");
+        assert_eq!(queued.status, "queued");
+        assert_eq!(queued.reply_to.as_deref(), Some(reply.as_str()));
+        assert_eq!(queued.expires_at_millis, Some(123_456));
+        let message = Message::from_record(&queued).expect("flush rebuilds text");
+        assert_eq!(message.id.to_string(), queued.id);
+        assert_eq!(message.text_body(), Some("offline scheduled"));
+        assert_eq!(message.reply_to.map(|id| id.to_string()), Some(reply));
+    }
+
+    #[test]
+    fn scheduled_text_failed_attempt_only_adopts_its_own_queued_record() {
+        // A stale-address failure adopts the record that
+        // attempt persisted; an older identical sent message
+        // is never mistaken for it (that would deposit the
+        // wrong message and retire the schedule unsent).
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        let conversation = Uuid::now_v7();
+        let attempt_start = now_millis();
+        let older = MessageRecord {
+            id: Uuid::now_v7().to_string(),
+            conversation_id: conversation.to_string(),
+            sender_id: state.local_peer_id.clone(),
+            kind: "text".to_string(),
+            body: "same body".to_string(),
+            reply_to: None,
+            media_id: None,
+            sent_millis: attempt_start.saturating_sub(60_000),
+            status: "sent".to_string(),
+            edited_millis: None,
+            forwarded_from: None,
+            expires_at_millis: None,
+        };
+        state.store.put_message(&older).unwrap();
+        assert!(latest_own_queued_since(&state, conversation, "same body", attempt_start).is_none());
+        let queued =
+            queue_text_locally(&state, conversation, "same body", None, None).expect("queue persists");
+        let adopted = latest_own_queued_since(&state, conversation, "same body", attempt_start)
+            .expect("attempt record adopted");
+        assert_eq!(adopted.id, queued.id);
     }
 
     #[test]
@@ -33275,9 +34737,11 @@ mod tests {
                 blake3_hex: hash.clone(),
                 view_once: false,
                 expires_at_millis: None,
-                reply_to: None,
+                caption: Some("a caption".to_string()),
+                reply_to: Some(Uuid::now_v7().to_string()),
                 forwarded_from: None,
                 sent_millis: 0,
+                album: None,
             });
         }
         assert!(try_finalize_transfer(&state, &peer, transfer_id));
@@ -33323,9 +34787,11 @@ mod tests {
             blake3_hex: hash.clone(),
             view_once: false,
             expires_at_millis: None,
-            reply_to: None,
+            caption: Some("a caption".to_string()),
+            reply_to: Some(Uuid::now_v7().to_string()),
             forwarded_from: None,
             sent_millis: 0,
+            album: None,
         };
         // Header first: the in-progress row appears immediately.
         ensure_download_placeholder(&state, &peer, &header);
@@ -33338,6 +34804,9 @@ mod tests {
         assert_eq!(messages[0].kind, "file");
         assert_eq!(messages[0].status, "queued");
         assert!(messages[0].media_id.is_none());
+        // Caption + reply from the header land on the row.
+        assert_eq!(messages[0].body, "a caption");
+        assert!(messages[0].reply_to.is_some());
         // First chunk: progress is recorded and a refresh is
         // requested (the progress bar animates).
         let first = chunks[0].clone();

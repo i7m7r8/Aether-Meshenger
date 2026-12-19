@@ -144,6 +144,18 @@ pub fn update<F: FnOnce(&mut ChannelState) -> bool>(
     true
 }
 
+/// Drop one channel's state entirely (the local user left
+/// it): join secret, subscriber list and view records go
+/// with it. Returns whether state was held.
+pub fn remove_state(store: &Store, channel_id: &str) -> bool {
+    let mut book = load_book(store);
+    let removed = book.remove(channel_id).is_some();
+    if removed {
+        save_book(store, &book);
+    }
+    removed
+}
+
 /// Join-decision frame to send the requester after an
 /// approve/reject, so their side learns the outcome (the group
 /// key itself travels separately on approve).
@@ -160,6 +172,7 @@ pub fn decision_frame(
         peer_id: caller.to_string(),
         join_secret: None,
         post_id: None,
+        view_count: None,
         approved: Some(approved),
         created_millis,
     }

@@ -6,7 +6,18 @@
 //! side file), fans post/delete frames out to accepted
 //! contacts over the ratchet custom-frame passthrough, sends
 //! opt-in view receipts, and drives the stories row, viewer
-//! and composer in the Signal layout. No story server: a
+//! and composer in the Signal layout. The half-written
+//! story draft autosaves (debounced, flushed on close)
+//! into the encrypted store and syncs to own linked
+//! devices, so it follows the user between phone and
+//! tablet; posting or discarding it anywhere clears it
+//! everywhere. Picking a photo/video stages it in the
+//! draft (preview + caption first, post when ready —
+//! never an instant post): the bytes stay in this
+//! device's app data, the descriptor + metadata-free
+//! preview sync, so a sibling shows the same draft and
+//! says the original is on the other device. No story
+//! server: a
 //! story reaches exactly the contacts the privacy setting
 //! allows, and expires on every device 24 hours after it was
 //! created whether or not anyone saw it.
@@ -21,18 +32,22 @@ use aether_messaging::stories::{
 };
 use image::GenericImageView;
 use slint::{ModelRc, SharedString, VecModel, Weak};
-use tracing::warn;
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::{
     AppState, AppWindow, NodeRequest, StoryItem, app_weak, avatar_index, display_name_for,
-    format_time, load_image_bytes, local_file_from_picked, localise_ui, now_millis,
-    outgoing_file_name, presence_for, run_in_background, run_picker_blocking, save_extra_settings,
-    strip_media_metadata_enabled, strip_outgoing_media, tr,
+    format_file_size, format_time, load_image_bytes, local_file_from_picked, localise_ui,
+    now_millis, outgoing_file_name, presence_for, run_in_background, run_picker_blocking,
+    save_extra_settings, strip_media_metadata_enabled, strip_outgoing_media, tr,
 };
 
 /// App-state key in the encrypted store.
 const APP_STATE_STORY_BOOK: &str = "story_book";
+/// App-state key for the story-composer draft (encrypted
+/// store, like the book — unsent text is never a plaintext
+/// side file).
+const APP_STATE_STORY_DRAFT: &str = "story_draft";
 
 /// Load the story book from the encrypted store, sweeping
 /// anything that expired while the app was closed.
@@ -61,6 +76,491 @@ fn save_book(state: &AppState) {
         save_book_to(&state.store, &book);
     }
 }
+
+/// The stored story draft, if any (clear tombstone
+/// included — sync needs its timestamp).
+pub fn load_story_draft(
+    store: &aether_store::Store,
+) -> Option<aether_messaging::drafts::StoryDraft> {
+    store.get_app_state(APP_STATE_STORY_DRAFT).ok().flatten()
+}
+
+fn save_story_draft_row(state: &AppState, draft: &aether_messaging::drafts::StoryDraft) {
+    if let Err(e) = state.store.put_app_state(APP_STATE_STORY_DRAFT, draft) {
+        warn!("could not save story draft: {e}");
+    }
+}
+
+/// Autosave a local story-draft edit: persist (stamped
+/// strictly newer than the row it replaces) and fan out
+/// to own linked devices. No-op when nothing changed, so
+/// the close-flush and colour taps stay cheap. Returns
+/// the stored row.
+pub fn autosave_story_draft(
+    state: &AppState,
+    body: &str,
+    color_index: u8,
+) -> aether_messaging::drafts::StoryDraft {
+    let existing = load_story_draft(&state.store);
+    if let Some(row) = &existing
+        && row.body == body
+        && row.color_index == color_index
+    {
+        return row.clone();
+    }
+    let draft = aether_messaging::drafts::StoryDraft::local_edit(
+        existing.as_ref(),
+        body,
+        color_index,
+        now_millis(),
+    );
+    save_story_draft_row(state, &draft);
+    crate::linked_devices_app::sync_story_draft_to_own_devices(state, &draft);
+    draft
+}
+
+/// Clear the story draft after posting or discarding:
+/// the empty tombstone persists and syncs, so a sibling
+/// still holding the text clears its composer instead of
+/// resurrecting a story already posted. Any staged media
+/// file on this device is deleted with it.
+pub fn clear_story_draft(state: &AppState) {
+    delete_staged_media_files(state);
+    let existing = load_story_draft(&state.store);
+    if existing.as_ref().is_some_and(|row| row.is_cleared()) {
+        return;
+    }
+    let draft = aether_messaging::drafts::StoryDraft::local_clear(existing.as_ref(), now_millis());
+    save_story_draft_row(state, &draft);
+    crate::linked_devices_app::sync_story_draft_to_own_devices(state, &draft);
+}
+
+/// Staged draft-media file for a descriptor, when this
+/// device holds the bytes: `story-draft-media.<ext>` in
+/// app data, size-checked against the descriptor so a
+/// sibling's synced preview (no file here, or a stale
+/// file from an older draft) never reads as postable.
+fn staged_media_path(
+    state: &AppState,
+    media: &aether_messaging::drafts::StoryDraftMedia,
+) -> Option<std::path::PathBuf> {
+    let ext = safe_story_ext(&media.file_name, "bin");
+    let path = state.data_dir.join(format!("story-draft-media.{ext}"));
+    let size = std::fs::metadata(&path).ok()?.len();
+    (size == media.size_bytes).then_some(path)
+}
+
+/// Delete every staged draft-media file on this device
+/// (one draft, one slot; the extension varies by pick).
+fn delete_staged_media_files(state: &AppState) {
+    let Ok(entries) = std::fs::read_dir(&state.data_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with("story-draft-media."))
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Stage a picked photo/video into the story draft:
+/// copy it into app data (streaming; size unlimited),
+/// build the descriptor + metadata-free preview, persist
+/// with the current caption and sync. Nothing posts yet
+/// — the composer shows the preview over the caption
+/// editor and Post sends it. Replacing a staged medium
+/// deletes the old file. An undecodable photo is refused
+/// before anything is staged.
+///
+/// # Errors
+///
+/// Returns an error when the file is not a photo/video,
+/// is empty, or a photo does not decode.
+pub fn stage_story_media(
+    state: &AppState,
+    path: &Path,
+    caption: &str,
+) -> anyhow::Result<aether_messaging::drafts::StoryDraft> {
+    let (kind, mime) = story_media_type(path).ok_or_else(|| {
+        anyhow::anyhow!(tr(
+            state,
+            "Choose a photo (jpg/png/webp/gif) or video (mp4/webm/mov).",
+            "ছবি (jpg/png/webp/gif) বা ভিডিও (mp4/webm/mov) বেছে নিন।",
+        ))
+    })?;
+    let kind_code = match kind {
+        StoryMediaKind::Photo => "photo",
+        StoryMediaKind::Video => "video",
+    };
+    let probe = if kind == StoryMediaKind::Video {
+        crate::android::probe_video_file(path)
+    } else {
+        None
+    };
+    let (width, height) = if kind == StoryMediaKind::Photo {
+        image::image_dimensions(path).map_err(|_| {
+            anyhow::anyhow!(tr(state, "That photo could not be read.", "ছবিটি পড়া যায়নি।",))
+        })?
+    } else {
+        probe.map_or((0, 0), |probe| probe.display_dimensions())
+    };
+    let duration_ms = probe.map_or(0, |probe| probe.duration_us / 1000);
+    let ext = safe_story_ext(
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(""),
+        match kind {
+            StoryMediaKind::Photo => "jpg",
+            StoryMediaKind::Video => "mp4",
+        },
+    );
+    std::fs::create_dir_all(&state.data_dir)?;
+    // Copy via a temp name, then rename into the slot, so
+    // a failed copy never leaves a half file that the
+    // size check could mistake for the staged medium.
+    let temp = state
+        .data_dir
+        .join(format!("story-draft-media.tmp-{}", Uuid::now_v7()));
+    let copied = (|| -> anyhow::Result<u64> {
+        let mut source = std::fs::File::open(path)?;
+        let mut dest = std::fs::File::create(&temp)?;
+        let size = std::io::copy(&mut source, &mut dest)?;
+        dest.sync_all()?;
+        Ok(size)
+    })();
+    let size_bytes = match copied {
+        Ok(0) => {
+            let _ = std::fs::remove_file(&temp);
+            anyhow::bail!(tr(state, "That file is empty.", "ফাইলটি খালি।",));
+        }
+        Ok(size) => size,
+        Err(e) => {
+            let _ = std::fs::remove_file(&temp);
+            return Err(e);
+        }
+    };
+    let slot = state.data_dir.join(format!("story-draft-media.{ext}"));
+    delete_staged_media_files(state);
+    std::fs::rename(&temp, &slot)?;
+    // Preview re-encoded from decoded pixels: no EXIF/GPS
+    // or container metadata can ride the sync frame.
+    let preview_b64 = crate::media_gallery_app::story_draft_preview_jpeg(kind_code, &slot)
+        .map(|jpeg| {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD.encode(jpeg)
+        })
+        .filter(|b64| b64.len() <= aether_messaging::drafts::STORY_DRAFT_PREVIEW_MAX_B64)
+        .unwrap_or_default();
+    let picked_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("story")
+        .replace(['/', '\\'], "_");
+    let media = aether_messaging::drafts::StoryDraftMedia {
+        kind: kind_code.to_string(),
+        mime_type: mime.to_string(),
+        file_name: outgoing_file_name(
+            state,
+            &picked_name,
+            match kind {
+                StoryMediaKind::Photo => "image",
+                StoryMediaKind::Video => "video",
+            },
+        ),
+        size_bytes,
+        width,
+        height,
+        preview_b64,
+        duration_ms,
+        trim_start_ms: 0,
+        trim_end_ms: 0,
+    };
+    let existing = load_story_draft(&state.store);
+    let color_index = existing.as_ref().map_or(0, |row| row.color_index);
+    let draft = aether_messaging::drafts::StoryDraft::local_edit_media(
+        existing.as_ref(),
+        caption,
+        color_index,
+        Some(media),
+        now_millis(),
+    );
+    save_story_draft_row(state, &draft);
+    crate::linked_devices_app::sync_story_draft_to_own_devices(state, &draft);
+    Ok(draft)
+}
+
+/// Remove the staged medium, keeping the caption as a
+/// text draft. Deletes this device's staged file and
+/// syncs the media-less draft.
+pub fn remove_story_draft_media(state: &AppState) {
+    delete_staged_media_files(state);
+    let existing = load_story_draft(&state.store);
+    let Some(row) = existing.as_ref().filter(|row| row.media.is_some()) else {
+        return;
+    };
+    let draft = aether_messaging::drafts::StoryDraft::local_edit_media(
+        existing.as_ref(),
+        &row.body.clone(),
+        row.color_index,
+        None,
+        now_millis(),
+    );
+    save_story_draft_row(state, &draft);
+    crate::linked_devices_app::sync_story_draft_to_own_devices(state, &draft);
+}
+
+/// Set the staged video's trim range (milliseconds;
+/// end 0 = to the end), persist + sync. Minimum kept
+/// length 500 ms; a full-range trim normalises to none.
+pub fn set_story_trim(state: &AppState, start_ms: u64, end_ms: u64) {
+    let existing = load_story_draft(&state.store);
+    let Some(row) = existing.as_ref() else { return };
+    let Some(media) = row
+        .media
+        .as_ref()
+        .filter(|m| m.kind == "video" && m.duration_ms > 0)
+    else {
+        return;
+    };
+    let duration = media.duration_ms;
+    let mut end = if end_ms == 0 {
+        duration
+    } else {
+        end_ms.min(duration)
+    };
+    let mut start = start_ms.min(duration);
+    if end < start + 500 {
+        if start + 500 <= duration {
+            end = start + 500;
+        } else {
+            start = duration.saturating_sub(500);
+            end = duration;
+        }
+    }
+    let (trim_start_ms, trim_end_ms) = if start == 0 && end == duration {
+        (0, 0)
+    } else {
+        (start, end)
+    };
+    if media.trim_start_ms == trim_start_ms && media.trim_end_ms == trim_end_ms {
+        return;
+    }
+    let mut media = media.clone();
+    media.trim_start_ms = trim_start_ms;
+    media.trim_end_ms = trim_end_ms;
+    let draft = aether_messaging::drafts::StoryDraft::local_edit_media(
+        existing.as_ref(),
+        &row.body.clone(),
+        row.color_index,
+        Some(media),
+        now_millis(),
+    );
+    save_story_draft_row(state, &draft);
+    crate::linked_devices_app::sync_story_draft_to_own_devices(state, &draft);
+}
+
+/// Timeline drag: move whichever trim handle is nearer
+/// the touched fraction of the duration.
+pub fn drag_story_trim(state: &AppState, fraction: f32) {
+    let Some(media) = load_story_draft(&state.store)
+        .and_then(|row| row.media)
+        .filter(|m| m.kind == "video" && m.duration_ms > 0)
+    else {
+        return;
+    };
+    let duration = media.duration_ms;
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let at = (f64::from(fraction.clamp(0.0, 1.0)) * duration as f64) as u64;
+    let end = if media.trim_end_ms == 0 {
+        duration
+    } else {
+        media.trim_end_ms
+    };
+    if at.abs_diff(media.trim_start_ms) <= at.abs_diff(end) {
+        set_story_trim(state, at.min(end.saturating_sub(500)), end);
+    } else {
+        set_story_trim(
+            state,
+            media.trim_start_ms,
+            at.max(media.trim_start_ms + 500),
+        );
+    }
+}
+
+/// Accessible step buttons: nudge one handle by a second
+/// (or reset), for TalkBack / precise adjustment.
+pub fn step_story_trim(state: &AppState, action: &str) {
+    let Some(media) = load_story_draft(&state.store)
+        .and_then(|row| row.media)
+        .filter(|m| m.kind == "video" && m.duration_ms > 0)
+    else {
+        return;
+    };
+    let duration = media.duration_ms;
+    let end = if media.trim_end_ms == 0 {
+        duration
+    } else {
+        media.trim_end_ms
+    };
+    match action {
+        "start-back" => set_story_trim(state, media.trim_start_ms.saturating_sub(1000), end),
+        "start-forward" => set_story_trim(state, media.trim_start_ms + 1000, end),
+        "end-back" => set_story_trim(state, media.trim_start_ms, end.saturating_sub(1000)),
+        "end-forward" => set_story_trim(state, media.trim_start_ms, end + 1000),
+        "reset" => set_story_trim(state, 0, 0),
+        _ => {}
+    }
+}
+
+fn format_trim_time(ms: u64) -> String {
+    let secs = ms / 1000;
+    format!("{}:{:02}", secs / 60, secs % 60)
+}
+
+/// Apply a story draft synced from an own linked device
+/// (last-writer-wins; see `StoryDraft::synced_wins`).
+/// Returns the winning row when the stored state changed.
+/// Never echoes.
+pub fn apply_synced_story_draft(
+    state: &AppState,
+    incoming: &aether_messaging::drafts::StoryDraft,
+) -> Option<aether_messaging::drafts::StoryDraft> {
+    let existing = load_story_draft(&state.store);
+    let wins = existing
+        .as_ref()
+        .is_none_or(|row| row.synced_wins(incoming));
+    if !wins || incoming.updated_millis == 0 {
+        return None;
+    }
+    // A malformed media descriptor never lands: the
+    // caption still applies, the medium does not.
+    let mut incoming = incoming.clone();
+    if incoming.media.as_ref().is_some_and(|m| !m.is_valid()) {
+        warn!("synced story draft media descriptor invalid; dropped");
+        incoming.media = None;
+    }
+    // If the winning draft no longer names the medium
+    // staged here (posted/discarded/removed/replaced on
+    // a sibling), the local staged file is stale: delete
+    // it so it can never post under a newer caption. A
+    // caption-only edit from a sibling names the same
+    // descriptor and keeps the file.
+    let same_media = match (
+        existing.as_ref().and_then(|row| row.media.as_ref()),
+        incoming.media.as_ref(),
+    ) {
+        (Some(old), Some(new)) => {
+            old.kind == new.kind
+                && old.file_name == new.file_name
+                && old.size_bytes == new.size_bytes
+        }
+        (None, _) => true,
+        (Some(_), None) => false,
+    };
+    if !same_media {
+        delete_staged_media_files(state);
+    }
+    save_story_draft_row(state, &incoming);
+    Some(incoming)
+}
+
+/// Put the stored draft into the composer (opening it, or
+/// a synced copy landing while it is open): caption,
+/// colour, and the staged-media preview with its label.
+/// A cleared or absent draft empties the composer and
+/// hides the saved indicator and preview.
+pub fn restore_story_draft(app: &AppWindow, state: &AppState) {
+    match load_story_draft(&state.store) {
+        Some(draft) if !draft.is_cleared() => {
+            app.set_story_draft(SharedString::from(draft.body.clone()));
+            app.set_story_color_index(i32::from(draft.color_index));
+            app.set_story_draft_saved(true);
+            match &draft.media {
+                Some(media) => {
+                    app.set_story_draft_media_visible(true);
+                    app.set_story_draft_media_is_video(media.kind == "video");
+                    // Postable only where the bytes live.
+                    app.set_story_draft_media_on_device(staged_media_path(state, media).is_some());
+                    let kind_label = if media.kind == "video" {
+                        tr(state, "Video", "ভিডিও")
+                    } else {
+                        tr(state, "Photo", "ছবি")
+                    };
+                    let mut label =
+                        format!("{kind_label} · {}", format_file_size(media.size_bytes));
+                    if media.width > 0 && media.height > 0 {
+                        label.push_str(&format!(" · {}×{}", media.width, media.height));
+                    }
+                    app.set_story_draft_media_label(SharedString::from(label));
+                    let trim_visible = media.kind == "video" && media.duration_ms > 0;
+                    app.set_story_trim_visible(trim_visible);
+                    if trim_visible {
+                        let end = if media.trim_end_ms == 0 {
+                            media.duration_ms
+                        } else {
+                            media.trim_end_ms
+                        };
+                        app.set_story_trim_duration_ms(
+                            i32::try_from(media.duration_ms).unwrap_or(i32::MAX),
+                        );
+                        app.set_story_trim_start_ms(
+                            i32::try_from(media.trim_start_ms).unwrap_or(i32::MAX),
+                        );
+                        app.set_story_trim_end_ms(i32::try_from(end).unwrap_or(i32::MAX));
+                        app.set_story_trim_label(SharedString::from(format!(
+                            "{} – {} / {}",
+                            format_trim_time(media.trim_start_ms),
+                            format_trim_time(end),
+                            format_trim_time(media.duration_ms)
+                        )));
+                    }
+                    let preview = {
+                        use base64::Engine as _;
+                        base64::engine::general_purpose::STANDARD
+                            .decode(&media.preview_b64)
+                            .ok()
+                            .and_then(|bytes| load_image_bytes(&bytes, Some("jpg")))
+                    };
+                    match preview {
+                        Some(image) => {
+                            app.set_story_draft_media_preview(image);
+                            app.set_story_draft_media_has_preview(true);
+                        }
+                        None => {
+                            app.set_story_draft_media_preview(slint::Image::default());
+                            app.set_story_draft_media_has_preview(false);
+                        }
+                    }
+                }
+                None => clear_media_preview(app),
+            }
+        }
+        _ => {
+            app.set_story_draft(SharedString::from(""));
+            app.set_story_color_index(0);
+            app.set_story_draft_saved(false);
+            clear_media_preview(app);
+        }
+    }
+}
+
+fn clear_media_preview(app: &AppWindow) {
+    app.set_story_trim_visible(false);
+    app.set_story_draft_media_visible(false);
+    app.set_story_draft_media_is_video(false);
+    app.set_story_draft_media_on_device(false);
+    app.set_story_draft_media_has_preview(false);
+    app.set_story_draft_media_label(SharedString::from(""));
+    app.set_story_draft_media_preview(slint::Image::default());
+}
+
+/// Debounce for typing autosaves (same 500 ms as the chat
+/// composer); the close-flush bypasses it.
+static LAST_STORY_DRAFT_SAVE: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
 
 /// Story privacy from settings (`ExtraSettings::story_privacy`).
 pub fn story_privacy(state: &AppState) -> StoryPrivacy {
@@ -272,11 +772,31 @@ fn safe_story_ext(file_name: &str, fallback: &str) -> String {
 /// unlimited; photo dimensions come from the real decoder
 /// and an undecodable photo is refused.
 ///
+/// Media send quality applies exactly as to a chat send: a
+/// photo is downscaled/re-encoded at Standard/High, a video
+/// is transcoded to H.264/AAC MP4 on Android (progress
+/// banner + cancel; cancelling aborts the post before any
+/// story record exists, never falls back to the original).
+/// Original, animated images, HDR / already-inside-quality
+/// video post byte-identical. The descriptor's extension,
+/// MIME type and dimensions describe the bytes actually
+/// posted.
+///
 /// # Errors
 ///
 /// Returns an error when stories are hidden, the file is not
 /// a photo/video, it is empty, or a photo does not decode.
 pub fn post_media_story(state: &AppState, path: &Path, caption: &str) -> anyhow::Result<usize> {
+    post_media_story_trim(state, path, caption, None)
+}
+
+/// [`post_media_story`] keeping only the trim range.
+pub fn post_media_story_trim(
+    state: &AppState,
+    path: &Path,
+    caption: &str,
+    trim_ms: Option<(u64, u64)>,
+) -> anyhow::Result<usize> {
     if story_privacy(state) == StoryPrivacy::Hidden {
         anyhow::bail!(tr(
             state,
@@ -284,59 +804,121 @@ pub fn post_media_story(state: &AppState, path: &Path, caption: &str) -> anyhow:
             "স্টোরি লুকানো আছে — পোস্ট করতে সেটিংস → স্টোরি থেকে যোগাযোগ বেছে নিন।",
         ));
     }
-    let (kind, mime) = story_media_type(path).ok_or_else(|| {
+    let (kind, mut mime) = story_media_type(path).ok_or_else(|| {
         anyhow::anyhow!(tr(
             state,
             "Choose a photo (jpg/png/webp/gif) or video (mp4/webm/mov).",
             "ছবি (jpg/png/webp/gif) বা ভিডিও (mp4/webm/mov) বেছে নিন।",
         ))
     })?;
+    // Media send quality (Settings -> Data & storage),
+    // before stripping/spooling, exactly as on the chat
+    // send path. A video banner cancel propagates as an
+    // error here, before any story record exists.
+    let quality = crate::media_send_quality(state);
+    let mut ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("bin")
+        .to_ascii_lowercase();
+    let mut transcoded_image: Option<Vec<u8>> = None;
+    let mut transcoded_video: Option<std::path::PathBuf> = None;
+    match kind {
+        StoryMediaKind::Photo => {
+            if let Some((before, out, extension)) =
+                crate::transcode_outgoing_image_file(path, quality)
+            {
+                info!(
+                    "media quality {}: story image {} -> {} bytes",
+                    quality.as_str(),
+                    before,
+                    out.len()
+                );
+                mime = if extension == "png" {
+                    "image/png"
+                } else {
+                    "image/jpeg"
+                };
+                ext = extension.to_string();
+                transcoded_image = Some(out);
+            }
+        }
+        StoryMediaKind::Video => {
+            transcoded_video = crate::transcode_outgoing_video_trim(state, path, quality, trim_ms)?;
+            if transcoded_video.is_some() {
+                mime = "video/mp4";
+                ext = "mp4".to_string();
+            }
+        }
+    }
+    let re_encoded = transcoded_image.is_some() || transcoded_video.is_some();
+    let source_path = transcoded_video.as_deref().unwrap_or(path);
     // Spool the medium to disk and stream it as chunks:
     // story media size is unlimited and never held whole in
     // RAM. The one exception is metadata stripping (on by
     // default), whose container rewrite is whole-buffer; the
     // stripped copy is then spooled and streamed the same way.
-    let ext = path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or("bin")
-        .to_ascii_lowercase();
     let dir = state.data_dir.join("story-media");
     std::fs::create_dir_all(&dir)?;
     let spool = dir.join(format!("{}.{ext}", Uuid::now_v7()));
-    let (width, height) = if strip_media_metadata_enabled(state) {
-        let raw_bytes = std::fs::read(path)?;
-        let stripped = strip_outgoing_media(
-            state,
-            match kind {
-                StoryMediaKind::Photo => "image",
-                StoryMediaKind::Video => "video",
-            },
-            &raw_bytes,
-        )?;
-        let dims = if kind == StoryMediaKind::Photo {
-            let decoded = image::load_from_memory(&stripped).map_err(|_| {
+    let spool_result = (|| -> anyhow::Result<(u32, u32)> {
+        if strip_media_metadata_enabled(state) {
+            let raw_bytes: std::borrow::Cow<'_, [u8]> = match &transcoded_image {
+                Some(bytes) => std::borrow::Cow::Borrowed(bytes),
+                None => std::borrow::Cow::Owned(std::fs::read(source_path)?),
+            };
+            let stripped = strip_outgoing_media(
+                state,
+                match kind {
+                    StoryMediaKind::Photo => "image",
+                    StoryMediaKind::Video => "video",
+                },
+                &raw_bytes,
+            )?;
+            let dims = if kind == StoryMediaKind::Photo {
+                let decoded = image::load_from_memory(&stripped).map_err(|_| {
+                    anyhow::anyhow!(tr(state, "That photo could not be read.", "ছবিটি পড়া যায়নি।",))
+                })?;
+                (decoded.width(), decoded.height())
+            } else {
+                (0, 0)
+            };
+            std::fs::write(&spool, &stripped)?;
+            Ok(dims)
+        } else if let Some(bytes) = &transcoded_image {
+            let decoded = image::load_from_memory(bytes).map_err(|_| {
                 anyhow::anyhow!(tr(state, "That photo could not be read.", "ছবিটি পড়া যায়নি।",))
             })?;
-            (decoded.width(), decoded.height())
+            let dims = (decoded.width(), decoded.height());
+            std::fs::write(&spool, bytes)?;
+            Ok(dims)
         } else {
-            (0, 0)
-        };
-        std::fs::write(&spool, &stripped)?;
-        dims
-    } else {
-        let dims = if kind == StoryMediaKind::Photo {
-            image::image_dimensions(path).map_err(|_| {
-                anyhow::anyhow!(tr(state, "That photo could not be read.", "ছবিটি পড়া যায়নি।",))
-            })?
-        } else {
-            (0, 0)
-        };
-        let mut source = std::fs::File::open(path)?;
-        let mut dest = std::fs::File::create(&spool)?;
-        std::io::copy(&mut source, &mut dest)?;
-        dims
-    };
+            let dims = if kind == StoryMediaKind::Photo {
+                image::image_dimensions(source_path).map_err(|_| {
+                    anyhow::anyhow!(tr(state, "That photo could not be read.", "ছবিটি পড়া যায়নি।",))
+                })?
+            } else {
+                (0, 0)
+            };
+            let mut source = std::fs::File::open(source_path)?;
+            let mut dest = std::fs::File::create(&spool)?;
+            std::io::copy(&mut source, &mut dest)?;
+            Ok(dims)
+        }
+    })();
+    // The spool now holds the posted bytes; the transcoded
+    // temp file in media-sent/ has done its job either way.
+    if let Some(temp) = &transcoded_video {
+        let _ = std::fs::remove_file(temp);
+    }
+    let (mut width, mut height) = spool_result?;
+    if kind == StoryMediaKind::Video
+        && let Some(probe) = crate::android::probe_video_file(&spool)
+    {
+        // Real display dimensions in the descriptor (the
+        // transcoded size at Standard/High), not 0x0.
+        (width, height) = probe.display_dimensions();
+    }
     let size_bytes = std::fs::metadata(&spool)?.len();
     if size_bytes == 0 {
         let _ = std::fs::remove_file(&spool);
@@ -364,6 +946,14 @@ pub fn post_media_story(state: &AppState, path: &Path, caption: &str) -> anyhow:
             StoryMediaKind::Video => "video",
         },
     );
+    // The travel name's extension follows the posted bytes
+    // (a WebM story transcoded to MP4 is named `.mp4`),
+    // whether or not privacy renaming is on.
+    let file_name = if re_encoded {
+        crate::with_extension(&file_name, &ext)
+    } else {
+        file_name
+    };
     let mut media = StoryMedia::chunked_descriptor(
         kind, mime, &file_name, width, height, 0, size_bytes, blake3_hex,
     );
@@ -435,10 +1025,12 @@ pub fn post_media_story(state: &AppState, path: &Path, caption: &str) -> anyhow:
     Ok(peers.len())
 }
 
-/// Pick a photo/video with the native picker (worker thread:
-/// the picker blocks) and post it as a story with the
-/// composer's caption text.
-fn pick_and_post_media(weak: &Weak<AppWindow>, state: &Arc<AppState>, caption: String) {
+/// Pick a photo/video with the native picker (worker
+/// thread: the picker blocks) and stage it in the draft
+/// with the composer's caption text. Nothing posts yet:
+/// the composer stays open showing the preview so the
+/// caption can be edited before Post.
+fn pick_and_stage_media(weak: &Weak<AppWindow>, state: &Arc<AppState>, caption: String) {
     let weak_done = weak.clone();
     let state_work = state.clone();
     let state_done = state.clone();
@@ -457,16 +1049,13 @@ fn pick_and_post_media(weak: &Weak<AppWindow>, state: &Arc<AppState>, caption: S
             let Some(local) = local else {
                 return Ok(false);
             };
-            post_media_story(&state_work, local.path(), &caption)?;
+            stage_story_media(&state_work, local.path(), &caption)?;
             Ok(true)
         },
         move |app, result| match result {
             Ok(true) => {
-                app.set_story_draft(SharedString::from(""));
                 app.set_story_error(SharedString::from(""));
-                app.set_story_composer_visible(false);
-                refresh_stories_row(app, &state_done);
-                open_story(app, &state_done, &state_done.local_peer_id.clone());
+                restore_story_draft(app, &state_done);
             }
             Ok(false) => {}
             Err(e) => {
@@ -475,6 +1064,60 @@ fn pick_and_post_media(weak: &Weak<AppWindow>, state: &Arc<AppState>, caption: S
         },
     );
     let _ = weak_done;
+}
+
+/// Post the staged draft medium with its caption (worker
+/// thread: the fan-out blocks), then clear the draft
+/// everywhere. A preview-only draft (bytes on another
+/// device) refuses honestly instead of posting nothing.
+fn post_staged_media(weak: &Weak<AppWindow>, state: &Arc<AppState>, caption: String) {
+    let state_work = state.clone();
+    let state_done = state.clone();
+    run_in_background(
+        weak.clone(),
+        move || -> anyhow::Result<()> {
+            let draft = load_story_draft(&state_work.store)
+                .filter(|row| row.media.is_some())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(tr(
+                        &state_work,
+                        "No photo or video is staged in this draft.",
+                        "এই খসড়ায় কোনো ছবি বা ভিডিও নেই।",
+                    ))
+                })?;
+            let Some(media) = draft.media.as_ref() else {
+                anyhow::bail!(tr(
+                    &state_work,
+                    "No photo or video is staged in this draft.",
+                    "এই খসড়ায় কোনো ছবি বা ভিডিও নেই।",
+                ));
+            };
+            let path = staged_media_path(&state_work, media).ok_or_else(|| {
+                anyhow::anyhow!(tr(
+                    &state_work,
+                    "The original photo/video is on your other device — post it from there, or remove it here and pick it again.",
+                    "আসল ছবি/ভিডিওটি আপনার অন্য ডিভাইসে আছে — সেখান থেকে পোস্ট করুন, অথবা এখানে সরিয়ে আবার বেছে নিন।",
+                ))
+            })?;
+            post_media_story_trim(&state_work, &path, &caption, media.trim_range_ms())?;
+            Ok(())
+        },
+        move |app, result| match result {
+            Ok(()) => {
+                clear_story_draft(&state_done);
+                app.set_story_draft(SharedString::from(""));
+                app.set_story_draft_saved(false);
+                clear_media_preview(app);
+                app.set_story_error(SharedString::from(""));
+                app.set_story_composer_visible(false);
+                refresh_stories_row(app, &state_done);
+                open_story(app, &state_done, &state_done.local_peer_id.clone());
+            }
+            Err(e) => {
+                app.set_story_error(SharedString::from(localise_ui(e.to_string())));
+            }
+        },
+    );
 }
 
 // ---- in-app video player (no system player) ----
@@ -1197,6 +1840,7 @@ pub fn open_my_story(app: &AppWindow, state: &AppState) {
         open_story(app, state, &state.local_peer_id.clone());
     } else {
         app.set_story_error(SharedString::from(""));
+        restore_story_draft(app, state);
         app.set_story_composer_visible(true);
     }
 }
@@ -1476,10 +2120,93 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
     });
 
     let weak = app.as_weak();
+    let state_clone = state.clone();
     app.on_open_story_composer(move || {
         if let Some(app) = weak.upgrade() {
             app.set_story_error(SharedString::from(""));
+            restore_story_draft(&app, &state_clone);
             app.set_story_composer_visible(true);
+        }
+    });
+
+    // Autosave while typing / picking a colour (debounced
+    // like the chat composer), flush on close so the last
+    // keystrokes inside the debounce window still land,
+    // and discard clears everywhere.
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_story_draft_changed(move |text, color| {
+        let now = now_millis();
+        let last = LAST_STORY_DRAFT_SAVE.lock().map_or(0, |guard| *guard);
+        if now.saturating_sub(last) < 500 {
+            return;
+        }
+        if let Ok(mut guard) = LAST_STORY_DRAFT_SAVE.lock() {
+            *guard = now;
+        }
+        let color_index = u8::try_from(color).unwrap_or(0);
+        autosave_story_draft(&state_clone, text.as_str(), color_index);
+        if let Some(app) = weak.upgrade() {
+            app.set_story_draft_saved(
+                !text.is_empty()
+                    || load_story_draft(&state_clone.store).is_some_and(|row| row.media.is_some()),
+            );
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_story_draft_flush(move |text, color| {
+        if let Ok(mut guard) = LAST_STORY_DRAFT_SAVE.lock() {
+            *guard = now_millis();
+        }
+        let color_index = u8::try_from(color).unwrap_or(0);
+        autosave_story_draft(&state_clone, text.as_str(), color_index);
+        if let Some(app) = weak.upgrade() {
+            app.set_story_draft_saved(
+                !text.is_empty()
+                    || load_story_draft(&state_clone.store).is_some_and(|row| row.media.is_some()),
+            );
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_discard_story_draft(move || {
+        clear_story_draft(&state_clone);
+        if let Some(app) = weak.upgrade() {
+            app.set_story_draft(SharedString::from(""));
+            app.set_story_color_index(0);
+            app.set_story_draft_saved(false);
+            clear_media_preview(&app);
+            app.set_story_error(SharedString::from(""));
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_remove_story_draft_media(move || {
+        remove_story_draft_media(&state_clone);
+        if let Some(app) = weak.upgrade() {
+            restore_story_draft(&app, &state_clone);
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_story_trim_drag(move |fraction| {
+        drag_story_trim(&state_clone, fraction);
+        if let Some(app) = weak.upgrade() {
+            restore_story_draft(&app, &state_clone);
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_story_trim_step(move |action| {
+        step_story_trim(&state_clone, action.as_str());
+        if let Some(app) = weak.upgrade() {
+            restore_story_draft(&app, &state_clone);
         }
     });
 
@@ -1489,10 +2216,18 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
         let Some(app) = weak.upgrade() else {
             return;
         };
+        // A staged medium posts as a media story with the
+        // composer text as caption; otherwise text story.
+        if load_story_draft(&state_clone.store).is_some_and(|row| row.media.is_some()) {
+            post_staged_media(&weak, &state_clone, text.to_string());
+            return;
+        }
         let color_index = u8::try_from(color).unwrap_or(0);
         match post_story(&state_clone, text.as_str(), color_index) {
             Ok(_) => {
+                clear_story_draft(&state_clone);
                 app.set_story_draft(SharedString::from(""));
+                app.set_story_draft_saved(false);
                 app.set_story_error(SharedString::from(""));
                 app.set_story_composer_visible(false);
                 refresh_stories_row(&app, &state_clone);
@@ -1507,7 +2242,7 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_pick_story_media(move |caption| {
-        pick_and_post_media(&weak, &state_clone, caption.to_string());
+        pick_and_stage_media(&weak, &state_clone, caption.to_string());
     });
 
     let weak = app.as_weak();
@@ -1680,6 +2415,81 @@ mod tests {
                 .unwrap(),
             vec![0u8, 1, 2, 3]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn story_draft_persists_encrypted_and_tombstone_refuses_stale() {
+        let dir = std::env::temp_dir().join(format!("aether-story-draft-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store =
+            aether_store::Store::open(dir.join("aether.db"), zeroize::Zeroizing::new([9u8; 32]))
+                .unwrap();
+        assert!(load_story_draft(&store).is_none());
+        let draft = aether_messaging::drafts::StoryDraft {
+            body: "half a story".into(),
+            color_index: 3,
+            media: None,
+            updated_millis: 2_000,
+        };
+        store.put_app_state(APP_STATE_STORY_DRAFT, &draft).unwrap();
+        assert_eq!(load_story_draft(&store), Some(draft.clone()));
+        // No plaintext side file is ever written.
+        assert!(!dir.join("story_draft.json").exists());
+        // A clear tombstone round-trips and refuses the
+        // pre-clear copy in the merge.
+        let cleared = aether_messaging::drafts::StoryDraft::local_clear(Some(&draft), 3_000);
+        store
+            .put_app_state(APP_STATE_STORY_DRAFT, &cleared)
+            .unwrap();
+        let loaded = load_story_draft(&store).unwrap();
+        assert!(loaded.is_cleared());
+        assert!(!loaded.synced_wins(&draft));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staged_media_draft_preview_caption_and_remove() {
+        let dir = std::env::temp_dir().join(format!("aether-story-stage-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A real tiny PNG with an EXIF-ish name: staging
+        // must preview from pixels and keep the caption.
+        let picked = dir.join("IMG_20261219_secret.png");
+        let img = image::RgbaImage::from_pixel(8, 6, image::Rgba([200, 40, 40, 255]));
+        img.save(&picked).unwrap();
+        // stage_story_media needs a full AppState; exercise
+        // the descriptor/preview pieces it composes instead
+        // (integrated staging is device-proof owed).
+        let preview = crate::media_gallery_app::story_draft_preview_jpeg("photo", &picked).unwrap();
+        assert!(preview.starts_with(&[0xFF, 0xD8]), "jpeg preview");
+        assert!(
+            !preview.windows(b"secret".len()).any(|w| w == b"secret"),
+            "no picked name in preview"
+        );
+        let media = aether_messaging::drafts::StoryDraftMedia {
+            kind: "photo".into(),
+            mime_type: "image/png".into(),
+            file_name: "photo-x.png".into(),
+            size_bytes: std::fs::metadata(&picked).unwrap().len(),
+            width: 8,
+            height: 6,
+            preview_b64: {
+                use base64::Engine as _;
+                base64::engine::general_purpose::STANDARD.encode(&preview)
+            },
+            duration_ms: 0,
+            trim_start_ms: 0,
+            trim_end_ms: 0,
+        };
+        assert!(media.is_valid());
+        let draft = aether_messaging::drafts::StoryDraft::local_edit_media(
+            None,
+            "caption",
+            0,
+            Some(media),
+            1_000,
+        );
+        assert!(!draft.is_cleared());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

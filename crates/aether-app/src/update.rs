@@ -37,8 +37,12 @@ pub const UPDATE_DIR: &str = "updates";
 pub enum UpdateState {
     /// No check has run yet this session.
     Idle,
-    /// A check or download is in flight.
+    /// A check is in flight.
     Checking,
+    /// A download + verification is in flight (distinct
+    /// from Checking so the UI never says "Checking for
+    /// updates…" while bytes are moving).
+    Downloading,
     /// Latest release is not newer than the installed build.
     UpToDate,
     /// A verified-manifest update is available to download.
@@ -49,8 +53,11 @@ pub enum UpdateState {
         download_bytes: u64,
         /// True when the small delta path applies.
         use_delta: bool,
-        /// Release notes for display.
+        /// Release notes in English, for display.
         changelog: String,
+        /// Release notes in Bengali, for display (empty when the
+        /// manifest predates bilingual notes).
+        changelog_bn: String,
     },
     /// The APK is downloaded and verified; tapping install hands
     /// it to Android's user-confirmed installer.
@@ -111,7 +118,7 @@ impl UpdateService {
     pub fn auto_check_due(&self, now: SystemTime) -> bool {
         if matches!(
             self.state,
-            UpdateState::Checking | UpdateState::ReadyToInstall { .. }
+            UpdateState::Checking | UpdateState::Downloading | UpdateState::ReadyToInstall { .. }
         ) {
             return false;
         }
@@ -150,6 +157,7 @@ impl UpdateService {
                     download_bytes: offer.download_bytes(),
                     use_delta: offer.use_delta,
                     changelog: offer.manifest.changelog.clone(),
+                    changelog_bn: offer.manifest.changelog_bn.clone(),
                 };
                 self.offer = Some(offer);
                 Ok(&self.state)
@@ -188,7 +196,7 @@ impl UpdateService {
                 "no update offer to download".to_string(),
             ));
         };
-        self.state = UpdateState::Checking;
+        self.state = UpdateState::Downloading;
         let destination = update_apk_path(data_dir, &offer);
         match self
             .client
@@ -274,6 +282,7 @@ mod tests {
                 version_name: "2.0.1".to_string(),
                 tag: "v2.0.1".to_string(),
                 changelog: "notes".to_string(),
+                changelog_bn: "নোট".to_string(),
                 assets: vec![],
             },
             asset: UpdateAsset {

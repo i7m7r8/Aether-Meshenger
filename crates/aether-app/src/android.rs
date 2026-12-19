@@ -660,6 +660,73 @@ fn sdk_int_via_vm(vm: &jni::JavaVM) -> i32 {
     outcome.unwrap_or(TARGET_SDK_VERSION)
 }
 
+/// Device local UTC offset in minutes (east positive, DST
+/// included) right now, from `java.util.TimeZone.getDefault()`
+/// — the timezone Android itself is using at this moment.
+/// Read fresh on every call: after the user travels or
+/// changes the system timezone, the very next notification
+/// decision uses the new zone, with no process restart and
+/// no cached zone to go stale. `None` before `android_main`
+/// publishes the activity or if the JNI call fails; the
+/// caller falls back to chrono then.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn local_utc_offset_minutes() -> Option<i32> {
+    local_utc_offset_minutes_at(crate::now_millis())
+}
+
+/// Device local UTC offset in minutes at a given instant
+/// (east positive), from `java.util.TimeZone.getDefault()`
+/// `.getOffset(instant)` — the zone rules Android applies
+/// *at that instant*, so a scheduled-send label for a time
+/// after a DST transition shows the clock the device will
+/// actually read then, not today's offset. `None` before
+/// `android_main` publishes the activity or if JNI fails.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn local_utc_offset_minutes_at(millis: u64) -> Option<i32> {
+    let app = android_app()?;
+    let vm = java_vm(&app)?;
+    let now_millis = i64::try_from(millis).unwrap_or(i64::MAX);
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<i32> {
+        let zone_class = env.find_class(jni::jni_str!("java/util/TimeZone"))?;
+        let zone = env
+            .call_static_method(
+                zone_class,
+                jni::jni_str!("getDefault"),
+                jni::jni_sig!("()Ljava/util/TimeZone;"),
+                &[],
+            )?
+            .l()?;
+        let offset_millis = env
+            .call_method(
+                &zone,
+                jni::jni_str!("getOffset"),
+                jni::jni_sig!("(J)I"),
+                &[jni::objects::JValue::Long(now_millis)],
+            )?
+            .i()?;
+        Ok(offset_millis / 60_000)
+    });
+    outcome.ok()
+}
+
+/// Desktop has no `java.util.TimeZone`; the caller uses
+/// chrono's local offset there.
+#[cfg(not(target_os = "android"))]
+#[must_use]
+pub fn local_utc_offset_minutes() -> Option<i32> {
+    None
+}
+
+/// Desktop counterpart of the Android instant-offset read;
+/// the caller uses chrono's zone rules there.
+#[cfg(not(target_os = "android"))]
+#[must_use]
+pub fn local_utc_offset_minutes_at(_millis: u64) -> Option<i32> {
+    None
+}
+
 /// The subset of runtime permissions (for this device's SDK level)
 /// the user has already granted, checked synchronously through
 /// `Activity.checkSelfPermission` over JNI. This is a plain binder
@@ -1335,6 +1402,24 @@ pub fn transcode_video_file(
     cancel: &AtomicBool,
     on_progress: &(dyn Fn(i32) + Sync),
 ) -> Option<(u64, u64)> {
+    transcode_video_file_trim(input, output, plan, job_id, cancel, on_progress, 0, 0)
+}
+
+/// [`transcode_video_file`] keeping only
+/// `[trim_start_us, trim_end_us)` of the source (0 end =
+/// to the end); output timestamps restart at zero.
+#[must_use]
+#[expect(clippy::too_many_arguments)]
+pub fn transcode_video_file_trim(
+    input: &Path,
+    output: &Path,
+    plan: &crate::media_quality_app::VideoTranscodePlan,
+    job_id: u64,
+    cancel: &AtomicBool,
+    on_progress: &(dyn Fn(i32) + Sync),
+    trim_start_us: u64,
+    trim_end_us: u64,
+) -> Option<(u64, u64)> {
     #[cfg(target_os = "android")]
     {
         let app = android_app()?;
@@ -1357,7 +1442,15 @@ pub fn transcode_video_file(
                     std::thread::sleep(std::time::Duration::from_millis(200));
                 }
             });
-            let result = transcode_video_file_via_vm(&vm, input, output, plan, job_id);
+            let result = transcode_video_file_via_vm(
+                &vm,
+                input,
+                output,
+                plan,
+                job_id,
+                trim_start_us,
+                trim_end_us,
+            );
             done.store(true, Ordering::Relaxed);
             result
         });
@@ -1365,7 +1458,16 @@ pub fn transcode_video_file(
     }
     #[cfg(not(target_os = "android"))]
     {
-        let _ = (input, output, plan, job_id, cancel, on_progress);
+        let _ = (
+            input,
+            output,
+            plan,
+            job_id,
+            cancel,
+            on_progress,
+            trim_start_us,
+            trim_end_us,
+        );
         None
     }
 }
@@ -1431,6 +1533,8 @@ fn transcode_video_file_via_vm(
     output: &Path,
     plan: &crate::media_quality_app::VideoTranscodePlan,
     job_id: u64,
+    trim_start_us: u64,
+    trim_end_us: u64,
 ) -> Option<(u64, u64)> {
     let input_text = input.to_string_lossy().into_owned();
     let output_text = output.to_string_lossy().into_owned();
@@ -1442,7 +1546,7 @@ fn transcode_video_file_via_vm(
         let result = env.call_static_method(
             helper_class,
             jni::jni_str!("transcode"),
-            jni::jni_sig!("(Ljava/lang/String;Ljava/lang/String;IIIIIJ)[J"),
+            jni::jni_sig!("(Ljava/lang/String;Ljava/lang/String;IIIIIJJJ)[J"),
             &[
                 jni::objects::JValue::Object(input_arg.as_ref()),
                 jni::objects::JValue::Object(output_arg.as_ref()),
@@ -1452,6 +1556,8 @@ fn transcode_video_file_via_vm(
                 int_arg(plan.video_bitrate_bps),
                 int_arg(plan.audio_bitrate_bps),
                 jni::objects::JValue::Long(i64::try_from(job_id).unwrap_or(0)),
+                jni::objects::JValue::Long(i64::try_from(trim_start_us).unwrap_or(0)),
+                jni::objects::JValue::Long(i64::try_from(trim_end_us).unwrap_or(0)),
             ],
         )?;
         if result.is_null() {

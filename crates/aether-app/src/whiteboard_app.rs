@@ -27,12 +27,15 @@ use uuid::Uuid;
 
 use aether_messaging::envelope::{CustomFrame, Envelope};
 use aether_messaging::whiteboard::{
-    CANVAS_TEXT_SIZE_MAX, CANVAS_TEXT_SIZE_MIN, CanvasBook, CanvasImageFormat, CanvasItemKind,
-    CanvasOp, CanvasOutcome, CanvasPoint, CanvasShapeKind, CanvasZDirection,
-    canvas_shape_geometry_ok, canvas_text_char_ok, clamp_point, image_hit_distance_sq, image_ops,
-    image_transform_op, moved_shape_geometry, resized_shape_geometry, segment_ops,
-    shape_hit_distance_sq, shape_op, shape_path_commands, shape_transform_op, simplify_points,
-    stroke_hit_distance_sq, text_ops, text_transform_op,
+    CANVAS_TEXT_SIZE_MAX, CANVAS_TEXT_SIZE_MIN, CanvasBook, CanvasImageCrop, CanvasImageFormat,
+    CanvasItemKind, CanvasOp, CanvasOutcome, CanvasPoint, CanvasShapeKind, CanvasStrokeTransform,
+    CanvasZDirection, box_centre, canvas_shape_geometry_ok, canvas_text_box_size,
+    canvas_text_centre, canvas_text_char_ok, clamp_point, dragged_image_crop,
+    image_hit_distance_sq, image_ops, image_transform_op, moved_shape_geometry,
+    moved_stroke_transform, resized_shape_geometry, resized_stroke_transform, segment_ops,
+    shape_hit_distance_sq, shape_op, shape_path_commands, shape_path_commands_rotated,
+    shape_transform_op, simplify_points, stroke_hit_distance_sq, stroke_transform_op, text_ops,
+    text_transform_op, unrotated_point,
 };
 
 use crate::{
@@ -58,12 +61,11 @@ static SELECTED_LABEL: Mutex<Option<Uuid>> = Mutex::new(None);
 static SELECTED_SHAPE: Mutex<Option<Uuid>> = Mutex::new(None);
 /// Image selected with the move tool, if any.
 static SELECTED_IMAGE: Mutex<Option<Uuid>> = Mutex::new(None);
-/// Stroke selected with the move tool, if any. A stroke
-/// has no transform op (its points are the drawing), so
-/// selection exists for the layer buttons: tap your own
-/// stroke, then bring it to front / send it to back over
-/// shapes, labels and images. Mutually exclusive with the
-/// label/shape/image selections.
+/// Stroke selected with the move tool, if any: drag it
+/// to move, Smaller/Bigger resize it, and the layer
+/// buttons bring it to front / send it to back over
+/// shapes, labels and images. Mutually exclusive with
+/// the label/shape/image selections.
 static SELECTED_STROKE: Mutex<Option<Uuid>> = Mutex::new(None);
 
 /// Select exactly one item kind (or none), clearing the
@@ -92,6 +94,30 @@ fn select_only(
 /// pointer-up fans one transform op out (same rule as a
 /// shape drag).
 static IMAGE_MOVE_DRAG: Mutex<Option<ShapeMoveDrag>> = Mutex::new(None);
+/// In-progress freeform crop-handle drag: preview window
+/// only until pointer-up fans one crop op out (same rule
+/// as every other drag — no frame spam, a killed app
+/// mid-drag changes nothing anywhere).
+static CROP_DRAG: Mutex<Option<CropDrag>> = Mutex::new(None);
+
+#[derive(Clone, Copy)]
+struct CropDrag {
+    id: Uuid,
+    /// Handle 0..=7 clockwise from top-left (core order).
+    handle: u8,
+    /// Tap point at pointer-down, normalised.
+    grab: CanvasPoint,
+    /// Crop window at pointer-down.
+    orig_crop: CanvasImageCrop,
+    /// Placement box at pointer-down (movement scale).
+    start: CanvasPoint,
+    end: CanvasPoint,
+    /// Image rotation at pointer-down (drag un-rotates).
+    rotation_millidegrees: i32,
+    /// Current preview window.
+    current: CanvasImageCrop,
+    moved: bool,
+}
 /// Decoded board images by id, so repainting (every
 /// incoming stroke) never re-decodes a photo. Entries
 /// are pruned to the open board's complete images on
@@ -103,6 +129,20 @@ static IMAGE_CACHE: Mutex<Vec<(Uuid, String, slint::Image)>> = Mutex::new(Vec::n
 /// label drag — no frame spam, killed app changes
 /// nothing anywhere).
 static SHAPE_MOVE_DRAG: Mutex<Option<ShapeMoveDrag>> = Mutex::new(None);
+/// In-progress stroke move: preview transform only until
+/// pointer-up fans one transform op out (same rule as a
+/// shape drag).
+static STROKE_MOVE_DRAG: Mutex<Option<StrokeMoveDrag>> = Mutex::new(None);
+
+#[derive(Clone)]
+struct StrokeMoveDrag {
+    id: Uuid,
+    /// Tap point at pointer-down, normalised.
+    grab: CanvasPoint,
+    /// Current preview transform.
+    current: CanvasStrokeTransform,
+    moved: bool,
+}
 
 #[derive(Clone, Copy)]
 struct ShapeMoveDrag {
@@ -177,6 +217,12 @@ fn fan_out_op(state: &AppState, op: &CanvasOp) {
     fan_out_envelope_with_own_devices(state, op.conversation_id(), &envelope);
 }
 
+/// Millidegrees as Slint degrees for `transform-rotation`.
+#[expect(clippy::cast_precision_loss)]
+fn rotation_degrees(millidegrees: i32) -> f32 {
+    millidegrees as f32 / 1000.0
+}
+
 /// Paint the board for `conversation_id` into the overlay.
 /// One unified model in CRDT z-order (back to front):
 /// Slint has no z-index, so declaration order is paint
@@ -202,6 +248,11 @@ fn paint(app: &AppWindow, state: &AppState, conversation_id: Uuid) {
             let label_drag = LABEL_DRAG.lock().ok().and_then(|guard| *guard);
             let shape_drag = SHAPE_MOVE_DRAG.lock().ok().and_then(|guard| *guard);
             let image_drag = IMAGE_MOVE_DRAG.lock().ok().and_then(|guard| *guard);
+            let crop_drag = CROP_DRAG.lock().ok().and_then(|guard| *guard);
+            let stroke_drag = STROKE_MOVE_DRAG
+                .lock()
+                .ok()
+                .and_then(|guard| *guard.clone());
             let colour = |rgb: u32| {
                 slint::Color::from_rgb_u8(
                     u8::try_from((rgb >> 16) & 0xFF).unwrap_or(0),
@@ -225,6 +276,11 @@ fn paint(app: &AppWindow, state: &AppState, conversation_id: Uuid) {
                 img_width: 0.0,
                 img_height: 0.0,
                 label: SharedString::default(),
+                rotation: 0.0,
+                clip_x: 0,
+                clip_y: 0,
+                clip_width: 0,
+                clip_height: 0,
             };
             let mut cache = IMAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
             cache.retain(|(id, _, _)| {
@@ -240,10 +296,30 @@ fn paint(app: &AppWindow, state: &AppState, conversation_id: Uuid) {
                         let Some(stroke) = board.strokes.get(&item.id) else {
                             continue;
                         };
+                        // Drag preview: paint the stroke
+                        // under the in-flight transform; the
+                        // stored stroke changes only on
+                        // pointer-up's single op.
+                        let preview;
+                        let shown = match &stroke_drag {
+                            Some(drag) if drag.id == stroke.id => {
+                                preview = {
+                                    let mut clone = stroke.clone();
+                                    clone.transform_anchor = drag.current.anchor;
+                                    clone.transform_offset = drag.current.offset;
+                                    clone.transform_scale_permille = drag.current.scale_permille;
+                                    clone
+                                };
+                                &preview
+                            }
+                            _ => stroke,
+                        };
                         items.push(CanvasItem {
-                            commands: SharedString::from(stroke.path_commands()),
+                            commands: SharedString::from(shown.path_commands()),
                             color: colour(stroke.color),
-                            width: f32::from(u16::try_from(stroke.width).unwrap_or(u16::MAX)),
+                            width: f32::from(
+                                u16::try_from(shown.effective_width()).unwrap_or(u16::MAX),
+                            ),
                             selected: selected_stroke == Some(stroke.id),
                             ..blank()
                         });
@@ -257,8 +333,11 @@ fn paint(app: &AppWindow, state: &AppState, conversation_id: Uuid) {
                             _ => (shape.start, shape.end),
                         };
                         items.push(CanvasItem {
-                            commands: SharedString::from(shape_path_commands(
-                                shape.kind, start, end,
+                            commands: SharedString::from(shape_path_commands_rotated(
+                                shape.kind,
+                                start,
+                                end,
+                                shape.rotation_millidegrees,
                             )),
                             color: colour(shape.color),
                             width: f32::from(u16::try_from(shape.width).unwrap_or(u16::MAX)),
@@ -275,6 +354,11 @@ fn paint(app: &AppWindow, state: &AppState, conversation_id: Uuid) {
                             Some(drag) if drag.id == text.id => drag.position,
                             _ => text.position,
                         };
+                        // The approximate box the core hit-test
+                        // and rotation pivot use, so the
+                        // on-screen element rotates about the
+                        // same centre every member computes.
+                        let (box_width, box_height) = canvas_text_box_size(text);
                         items.push(CanvasItem {
                             kind: 1,
                             color: colour(text.color),
@@ -282,6 +366,13 @@ fn paint(app: &AppWindow, state: &AppState, conversation_id: Uuid) {
                             x: f32::from(u16::try_from(position[0]).unwrap_or(0)),
                             y: f32::from(u16::try_from(position[1]).unwrap_or(0)),
                             size: f32::from(u16::try_from(text.size).unwrap_or(u16::MAX)),
+                            img_width: f32::from(
+                                u16::try_from(box_width.clamp(0, 10_000)).unwrap_or(0),
+                            ),
+                            img_height: f32::from(
+                                u16::try_from(box_height.clamp(0, 10_000)).unwrap_or(0),
+                            ),
+                            rotation: rotation_degrees(text.rotation_millidegrees),
                             selected: selected_label == Some(text.id),
                             ..blank()
                         });
@@ -333,10 +424,47 @@ fn paint(app: &AppWindow, state: &AppState, conversation_id: Uuid) {
                         } else {
                             0
                         };
+                        // Crop window in source pixels for
+                        // Slint's source-clip: the full
+                        // verified bytes stay cached, only
+                        // the visible window is stretched
+                        // over the placement box.
+                        let (clip_x, clip_y, clip_width, clip_height) = match &decoded {
+                            Some(decoded) => {
+                                let size = decoded.size();
+                                let px = |permille: u32, dim: u32| {
+                                    i32::try_from(
+                                        (u64::from(permille) * u64::from(dim) / 1000)
+                                            .min(u64::from(dim)),
+                                    )
+                                    .unwrap_or(0)
+                                };
+                                // A live handle drag previews
+                                // its window; the stored crop
+                                // changes only on pointer-up.
+                                let crop = match crop_drag {
+                                    Some(drag) if drag.id == image.id => drag.current,
+                                    _ => image.crop,
+                                };
+                                let x = px(crop.left, size.width);
+                                let y = px(crop.top, size.height);
+                                (
+                                    x,
+                                    y,
+                                    (px(crop.right, size.width) - x).max(1),
+                                    (px(crop.bottom, size.height) - y).max(1),
+                                )
+                            }
+                            None => (0, 0, 0, 0),
+                        };
                         items.push(CanvasItem {
                             kind: 2,
                             image: decoded.clone().unwrap_or_default(),
                             has_image: decoded.is_some(),
+                            clip_x,
+                            clip_y,
+                            clip_width,
+                            clip_height,
                             x: f32::from(u16::try_from(start[0].min(end[0])).unwrap_or(0)),
                             y: f32::from(u16::try_from(start[1].min(end[1])).unwrap_or(0)),
                             img_width: f32::from(
@@ -346,6 +474,7 @@ fn paint(app: &AppWindow, state: &AppState, conversation_id: Uuid) {
                                 u16::try_from((start[1] - end[1]).abs()).unwrap_or(0),
                             ),
                             selected: selected_image == Some(image.id),
+                            rotation: rotation_degrees(image.rotation_millidegrees),
                             label: SharedString::from(if decoded.is_some() {
                                 String::new()
                             } else if image.is_complete() {
@@ -454,7 +583,10 @@ pub(crate) fn handle_frame(
                 | CanvasOutcome::ShapeTransformed
                 | CanvasOutcome::ImageApplied
                 | CanvasOutcome::ImageTransformed
+                | CanvasOutcome::StrokeTransformed
                 | CanvasOutcome::ZOrdered
+                | CanvasOutcome::Rotated
+                | CanvasOutcome::ImageCropped
                 | CanvasOutcome::Erased
                 | CanvasOutcome::Cleared
                 | CanvasOutcome::SnapshotMerged
@@ -496,6 +628,7 @@ pub(crate) fn handle_frame(
         | CanvasOutcome::ShapeTransformed
         | CanvasOutcome::ImageApplied
         | CanvasOutcome::ImageTransformed
+        | CanvasOutcome::StrokeTransformed
         | CanvasOutcome::Erased
         | CanvasOutcome::Cleared
         | CanvasOutcome::SnapshotMerged => {
@@ -523,6 +656,9 @@ fn open_board(app: &AppWindow, state: &Arc<AppState>) {
         *drag = None;
     }
     if let Ok(mut drag) = IMAGE_MOVE_DRAG.lock() {
+        *drag = None;
+    }
+    if let Ok(mut drag) = STROKE_MOVE_DRAG.lock() {
         *drag = None;
     }
     if let Ok(mut drag) = LABEL_DRAG.lock() {
@@ -804,6 +940,47 @@ fn send_image_transform(
     paint(app, state, conversation_id);
 }
 
+/// Apply + fan out one move/resize for our own stroke.
+/// Transform time is forced past the stroke's current
+/// version, same rule as a shape transform.
+fn send_stroke_transform(
+    app: &AppWindow,
+    state: &Arc<AppState>,
+    conversation_id: Uuid,
+    stroke_id: Uuid,
+    transform: &CanvasStrokeTransform,
+) {
+    let (epoch, version) = load_book(state)
+        .board(conversation_id)
+        .map_or((0, 0), |board| {
+            (
+                board.epoch,
+                board
+                    .strokes
+                    .get(&stroke_id)
+                    .map_or(0, |stroke| stroke.transform_millis),
+            )
+        });
+    let op = stroke_transform_op(
+        conversation_id,
+        stroke_id,
+        &state.local_peer_id,
+        epoch,
+        transform.anchor,
+        transform.offset,
+        transform.scale_permille,
+        now_millis().max(version + 1),
+    );
+    {
+        let _guard = BOOK_LOCK.lock();
+        let mut book = load_book(state);
+        book.apply(&state.local_peer_id, &op);
+        save_book(state, &book);
+    }
+    fan_out_op(state, &op);
+    paint(app, state, conversation_id);
+}
+
 /// Layer buttons (0 front, 1 back, 2 forward,
 /// 3 backward) act on the selected own
 /// stroke/label/shape/image.
@@ -897,6 +1074,317 @@ fn z_order(app: &AppWindow, state: &Arc<AppState>, direction: i32) {
     }
 }
 
+/// Rotate buttons (-1 left, +1 right) step the selected
+/// own stroke/label/shape/image by 15 degrees about its
+/// centre. One rotate op fans out; members converge on
+/// the same angle. Nothing selected / stale selection
+/// says so instead of sending a no-op frame.
+fn rotate_item(app: &AppWindow, state: &Arc<AppState>, direction: i32) {
+    let Some(conversation_id) = open_conversation_id(state) else {
+        return;
+    };
+    let bn = is_bn(state);
+    let selected = SELECTED_LABEL
+        .lock()
+        .ok()
+        .and_then(|guard| *guard)
+        .or_else(|| SELECTED_SHAPE.lock().ok().and_then(|guard| *guard))
+        .or_else(|| SELECTED_IMAGE.lock().ok().and_then(|guard| *guard))
+        .or_else(|| SELECTED_STROKE.lock().ok().and_then(|guard| *guard));
+    let select_first = if bn {
+        "আগে নিজের স্ট্রোক, লেখা, আকৃতি বা ছবি বেছে নিন।"
+    } else {
+        "Select your own stroke, label, shape or image first."
+    };
+    let Some(item_id) = selected else {
+        app.set_canvas_status(SharedString::from(select_first));
+        return;
+    };
+    let step = if direction < 0 { -15_000 } else { 15_000 };
+    let op = {
+        let _guard = BOOK_LOCK.lock();
+        let mut book = load_book(state);
+        let op = book.board(conversation_id).and_then(|board| {
+            board.rotate_op_for(
+                conversation_id,
+                item_id,
+                &state.local_peer_id,
+                step,
+                now_millis(),
+            )
+        });
+        if let Some(op) = &op {
+            book.apply(&state.local_peer_id, op);
+            save_book(state, &book);
+        }
+        op
+    };
+    match op {
+        Some(op) => {
+            fan_out_op(state, &op);
+            paint(app, state, conversation_id);
+            let angle = load_book(state)
+                .board(conversation_id)
+                .and_then(|board| board.item_rotation(item_id))
+                .map_or(0, |(millidegrees, _)| millidegrees / 1000);
+            app.set_canvas_status(SharedString::from(if bn {
+                format!("ঘোরানো হয়েছে — এখন {angle}°।")
+            } else {
+                format!("Rotated — now {angle}°.")
+            }));
+        }
+        None => {
+            // Erased/cleared since it was picked, or not
+            // ours: drop the stale selection.
+            select_only(None, None, None, None);
+            paint(app, state, conversation_id);
+            app.set_canvas_status(SharedString::from(select_first));
+        }
+    }
+}
+
+/// Crop buttons (1 tighter, -1 looser, 0 reset) step
+/// the selected own image's visible window by 5% of the
+/// source per side. One crop op fans out; members
+/// converge on the same window and the bytes never
+/// change, so reset restores the full picture. Nothing
+/// selected / already tightest or full says so instead
+/// of sending a no-op frame.
+fn crop_item(app: &AppWindow, state: &Arc<AppState>, direction: i32) {
+    let Some(conversation_id) = open_conversation_id(state) else {
+        return;
+    };
+    let bn = is_bn(state);
+    let selected = SELECTED_IMAGE.lock().ok().and_then(|guard| *guard);
+    let select_first = if bn {
+        "আগে নিজের ছবি বেছে নিন।"
+    } else {
+        "Select your own image first."
+    };
+    let Some(image_id) = selected else {
+        app.set_canvas_status(SharedString::from(select_first));
+        return;
+    };
+    let op = {
+        let _guard = BOOK_LOCK.lock();
+        let mut book = load_book(state);
+        let op = book.board(conversation_id).and_then(|board| {
+            board.crop_op_for(
+                conversation_id,
+                image_id,
+                &state.local_peer_id,
+                direction,
+                now_millis(),
+            )
+        });
+        if let Some(op) = &op {
+            book.apply(&state.local_peer_id, op);
+            save_book(state, &book);
+        }
+        op
+    };
+    match op {
+        Some(op) => {
+            fan_out_op(state, &op);
+            paint(app, state, conversation_id);
+            let (width, height) = load_book(state)
+                .board(conversation_id)
+                .and_then(|board| board.image_crop(image_id))
+                .map_or((100, 100), |(crop, _)| {
+                    (crop.width_permille() / 10, crop.height_permille() / 10)
+                });
+            app.set_canvas_status(SharedString::from(if bn {
+                format!("ক্রপ করা হয়েছে — ছবির {width}% × {height}% দেখা যাচ্ছে।")
+            } else {
+                format!("Cropped — showing {width}% × {height}% of the image.")
+            }));
+        }
+        None => {
+            // Erased/cleared since it was picked, not ours,
+            // or already at that window: say so honestly.
+            let still_ours = load_book(state)
+                .board(conversation_id)
+                .and_then(|board| board.images.get(&image_id))
+                .is_some_and(|image| image.author == state.local_peer_id);
+            if still_ours {
+                app.set_canvas_status(SharedString::from(if bn {
+                    "ইতিমধ্যে সেই ক্রপেই আছে।"
+                } else {
+                    "Already at that crop."
+                }));
+            } else {
+                select_only(None, None, None, None);
+                paint(app, state, conversation_id);
+                app.set_canvas_status(SharedString::from(select_first));
+            }
+        }
+    }
+}
+
+/// Freeform crop-handle drag (handle 0..=7 clockwise
+/// from top-left; phase 0 down / 1 move / 2 up / 3
+/// cancel, board px). Only the selected own image's
+/// handles are on screen, and down re-checks ownership,
+/// so a peer image can never be cropped here. Movement
+/// converts through the placement box and the window at
+/// grab time — the window is stretched over the box, so
+/// dragging an edge halfway across the box moves that
+/// source edge halfway across the visible window and the
+/// edge tracks the finger. A rotated image un-rotates
+/// the pointer into its own frame first. Preview is
+/// local; pointer-up fans exactly one crop op out,
+/// cancel discards the preview.
+#[expect(clippy::too_many_arguments)]
+fn crop_drag(
+    app: &AppWindow,
+    state: &Arc<AppState>,
+    handle: i32,
+    phase: i32,
+    x: f32,
+    y: f32,
+    board_width: f32,
+    board_height: f32,
+) {
+    let Some(conversation_id) = open_conversation_id(state) else {
+        return;
+    };
+    let bn = is_bn(state);
+    if phase == 3 {
+        if let Ok(mut drag) = CROP_DRAG.lock() {
+            *drag = None;
+        }
+        paint(app, state, conversation_id);
+        return;
+    }
+    let Some(tap) = board_point(x, y, board_width, board_height) else {
+        return;
+    };
+    match phase {
+        0 => {
+            let Ok(handle) = u8::try_from(handle) else {
+                return;
+            };
+            if handle > 7 {
+                return;
+            }
+            let selected = SELECTED_IMAGE.lock().ok().and_then(|guard| *guard);
+            let image = selected.and_then(|id| {
+                load_book(state)
+                    .board(conversation_id)
+                    .and_then(|board| board.images.get(&id).cloned())
+                    .filter(|image| image.author == state.local_peer_id)
+            });
+            let Some(image) = image else {
+                app.set_canvas_status(SharedString::from(if bn {
+                    "আগে নিজের ছবি বেছে নিন।"
+                } else {
+                    "Select your own image first."
+                }));
+                return;
+            };
+            if let Ok(mut drag) = CROP_DRAG.lock() {
+                *drag = Some(CropDrag {
+                    id: image.id,
+                    handle,
+                    grab: tap,
+                    orig_crop: image.crop,
+                    start: image.start,
+                    end: image.end,
+                    rotation_millidegrees: image.rotation_millidegrees,
+                    current: image.crop,
+                    moved: false,
+                });
+            }
+        }
+        1 => {
+            let changed = CROP_DRAG.lock().ok().and_then(|mut guard| {
+                let drag = guard.as_mut()?;
+                let centre = box_centre(drag.start, drag.end);
+                let (grab, tap) = if drag.rotation_millidegrees == 0 {
+                    (drag.grab, tap)
+                } else {
+                    (
+                        unrotated_point(drag.grab, centre, drag.rotation_millidegrees),
+                        unrotated_point(tap, centre, drag.rotation_millidegrees),
+                    )
+                };
+                let box_width = i64::from((drag.start[0] - drag.end[0]).abs()).max(1);
+                let box_height = i64::from((drag.start[1] - drag.end[1]).abs()).max(1);
+                let dx = i32::try_from(
+                    i64::from(tap[0] - grab[0]) * i64::from(drag.orig_crop.width_permille())
+                        / box_width,
+                )
+                .unwrap_or(0);
+                let dy = i32::try_from(
+                    i64::from(tap[1] - grab[1]) * i64::from(drag.orig_crop.height_permille())
+                        / box_height,
+                )
+                .unwrap_or(0);
+                let next = dragged_image_crop(drag.orig_crop, drag.handle, dx, dy)
+                    .unwrap_or(drag.orig_crop);
+                if next != drag.current {
+                    drag.current = next;
+                    drag.moved = next != drag.orig_crop;
+                    Some(())
+                } else {
+                    None
+                }
+            });
+            if changed.is_some() {
+                paint(app, state, conversation_id);
+            }
+        }
+        _ => {
+            let drag = CROP_DRAG.lock().ok().and_then(|mut guard| guard.take());
+            let Some(drag) = drag.filter(|drag| drag.moved) else {
+                paint(app, state, conversation_id);
+                return;
+            };
+            let op = {
+                let _guard = BOOK_LOCK.lock();
+                let mut book = load_book(state);
+                let op = book.board(conversation_id).and_then(|board| {
+                    board.crop_window_op_for(
+                        conversation_id,
+                        drag.id,
+                        &state.local_peer_id,
+                        drag.current,
+                        now_millis(),
+                    )
+                });
+                if let Some(op) = &op {
+                    book.apply(&state.local_peer_id, op);
+                    save_book(state, &book);
+                }
+                op
+            };
+            match op {
+                Some(op) => {
+                    fan_out_op(state, &op);
+                    paint(app, state, conversation_id);
+                    let width = drag.current.width_permille() / 10;
+                    let height = drag.current.height_permille() / 10;
+                    app.set_canvas_status(SharedString::from(if bn {
+                        format!("ক্রপ করা হয়েছে — ছবির {width}% × {height}% দেখা যাচ্ছে।")
+                    } else {
+                        format!("Cropped — showing {width}% × {height}% of the image.")
+                    }));
+                }
+                None => {
+                    // Erased / no longer ours since grab:
+                    // preview discarded, nothing sent.
+                    paint(app, state, conversation_id);
+                    app.set_canvas_status(SharedString::from(if bn {
+                        "আগে নিজের ছবি বেছে নিন।"
+                    } else {
+                        "Select your own image first."
+                    }));
+                }
+            }
+        }
+    }
+}
+
 /// Move tool pointer phases (0 down, 1 move, 2 up/cancel).
 /// Down selects our nearest stroke, label, shape or image
 /// (only the author moves/re-layers an item — same rule
@@ -904,8 +1392,9 @@ fn z_order(app: &AppWindow, state: &Arc<AppState>, direction: i32) {
 /// unfilled one by its outline, a stroke by its ink, and
 /// at equal distance the topmost layer wins whatever kind
 /// it is); move previews locally; up fans exactly one
-/// transform op out. A stroke has no transform: selecting
-/// it arms the layer buttons, dragging it moves nothing.
+/// transform op out — strokes included: dragging a
+/// selected stroke moves it, and the resize buttons
+/// scale it about its centre.
 #[expect(clippy::too_many_arguments)]
 fn label_drag(
     app: &AppWindow,
@@ -945,20 +1434,21 @@ fn label_drag(
                     .into_iter()
                     .filter(|text| text.author == state.local_peer_id)
                     .map(|text| {
-                        // Approximate label box: ~0.6em per
-                        // char on the longest line, 1.2em
-                        // per line. Hit-testing only.
-                        let label = text.text();
-                        let lines = label.lines().count().max(1);
-                        let chars = label
-                            .lines()
-                            .map(|line| line.chars().count())
-                            .max()
-                            .unwrap_or(1);
-                        let width =
-                            i64::from(text.size) * 3 * i64::try_from(chars).unwrap_or(1) / 5;
-                        let height =
-                            i64::from(text.size) * 6 * i64::try_from(lines).unwrap_or(1) / 5;
+                        // Approximate label box (core-shared
+                        // estimate); the tap is un-rotated
+                        // into the label's frame first, so a
+                        // rotated label is grabbed where it
+                        // is drawn.
+                        let (width, height) = canvas_text_box_size(text);
+                        let tap = if text.rotation_millidegrees == 0 {
+                            tap
+                        } else {
+                            unrotated_point(
+                                tap,
+                                canvas_text_centre(text),
+                                text.rotation_millidegrees,
+                            )
+                        };
                         let dx = (i64::from(text.position[0]) - i64::from(tap[0]))
                             .max(i64::from(tap[0]) - i64::from(text.position[0]) - width)
                             .max(0);
@@ -990,6 +1480,7 @@ fn label_drag(
                                 shape.filled,
                                 shape.start,
                                 shape.end,
+                                shape.rotation_millidegrees,
                                 tap,
                             ),
                             shape.id,
@@ -1011,7 +1502,12 @@ fn label_drag(
                     .filter(|image| image.author == state.local_peer_id)
                     .map(|image| {
                         (
-                            image_hit_distance_sq(image.start, image.end, tap),
+                            image_hit_distance_sq(
+                                image.start,
+                                image.end,
+                                image.rotation_millidegrees,
+                                tap,
+                            ),
                             image.id,
                             image.start,
                             image.end,
@@ -1034,11 +1530,12 @@ fn label_drag(
                         (
                             stroke_hit_distance_sq(stroke, tap),
                             stroke.id,
+                            stroke.transform(),
                             zpos.get(&stroke.id).copied().unwrap_or(0),
                         )
                     })
-                    .min_by_key(|(distance, _, z)| (*distance, std::cmp::Reverse(*z)))
-                    .filter(|(distance, _, _)| *distance <= 700 * 700)
+                    .min_by_key(|(distance, _, _, z)| (*distance, std::cmp::Reverse(*z)))
+                    .filter(|(distance, _, _, _)| *distance <= 700 * 700)
             });
             // One winner across all four kinds: nearest,
             // then topmost layer. (Kind tags: 0 label,
@@ -1047,7 +1544,9 @@ fn label_drag(
                 label_hit.map(|(distance, _, _, z)| (distance, z, 0_u8)),
                 shape_hit.map(|(distance, _, _, _, z)| (distance, z, 1_u8)),
                 image_hit.map(|(distance, _, _, _, z)| (distance, z, 2_u8)),
-                stroke_hit.map(|(distance, _, z)| (distance, z, 3_u8)),
+                stroke_hit
+                    .as_ref()
+                    .map(|(distance, _, _, z)| (*distance, *z, 3_u8)),
             ]
             .into_iter()
             .flatten()
@@ -1087,13 +1586,21 @@ fn label_drag(
                 }
                 paint(app, state, conversation_id);
             } else if stroke_wins {
-                let (_, id, _) = stroke_hit.expect("stroke hit checked above");
+                let (_, id, transform, _) = stroke_hit.expect("stroke hit checked above");
                 select_only(None, None, None, Some(id));
+                if let Ok(mut drag) = STROKE_MOVE_DRAG.lock() {
+                    *drag = Some(StrokeMoveDrag {
+                        id,
+                        grab: tap,
+                        current: transform,
+                        moved: false,
+                    });
+                }
                 paint(app, state, conversation_id);
                 app.set_canvas_status(SharedString::from(if bn {
-                    "স্ট্রোক বেছে নেওয়া হয়েছে — স্তরের বোতামে সামনে/পেছনে নিন।"
+                    "স্ট্রোক বেছে নেওয়া হয়েছে — টেনে সরান, ছোট/বড় বোতামে আকার, ঘোরান বোতামে কোণ, স্তরের বোতামে সামনে/পেছনে নিন।"
                 } else {
-                    "Stroke selected — use the layer buttons to bring it forward or send it back."
+                    "Stroke selected — drag to move it, Smaller/Bigger resize it, Rotate turns it, layer buttons re-layer it."
                 }));
             } else if let Some((_, id, position, _)) = label_hit {
                 select_only(Some(id), None, None, None);
@@ -1108,9 +1615,9 @@ fn label_drag(
                 paint(app, state, conversation_id);
             } else {
                 app.set_canvas_status(SharedString::from(if bn {
-                    "নিজের লেখা, আকৃতি বা ছবি টেনে সরান; নিজের স্ট্রোকে চাপ দিলে স্তর বদলানো যাবে।"
+                    "নিজের স্ট্রোক, লেখা, আকৃতি বা ছবি টেনে সরান।"
                 } else {
-                    "Drag your own label, shape or image; tap your own stroke to re-layer it."
+                    "Drag your own stroke, label, shape or image."
                 }));
             }
         }
@@ -1160,11 +1667,58 @@ fn label_drag(
                     None
                 }
             });
-            if label_changed.is_some() || shape_changed.is_some() || image_changed.is_some() {
+            // Stroke preview recomputes from the stored
+            // (pre-drag) stroke each move, so the clamp is
+            // always against the original bounding box.
+            let stroke_changed = {
+                let drag = STROKE_MOVE_DRAG.lock().ok().and_then(|guard| guard.clone());
+                match drag {
+                    Some(drag) => {
+                        let next = load_book(state)
+                            .board(conversation_id)
+                            .and_then(|board| board.strokes.get(&drag.id))
+                            .filter(|stroke| stroke.author == state.local_peer_id)
+                            .map(|stroke| {
+                                moved_stroke_transform(
+                                    stroke,
+                                    tap[0] - drag.grab[0],
+                                    tap[1] - drag.grab[1],
+                                )
+                            });
+                        match next {
+                            Some(next) if !next.same_geometry(&drag.current) => {
+                                if let Ok(mut guard) = STROKE_MOVE_DRAG.lock()
+                                    && let Some(active) = guard.as_mut()
+                                    && active.id == drag.id
+                                {
+                                    active.moved = true;
+                                    active.current = next;
+                                }
+                                Some(())
+                            }
+                            _ => None,
+                        }
+                    }
+                    None => None,
+                }
+            };
+            if label_changed.is_some()
+                || shape_changed.is_some()
+                || image_changed.is_some()
+                || stroke_changed.is_some()
+            {
                 paint(app, state, conversation_id);
             }
         }
         _ => {
+            let stroke_drag = STROKE_MOVE_DRAG
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.take());
+            if let Some(drag) = stroke_drag.filter(|drag| drag.moved) {
+                send_stroke_transform(app, state, conversation_id, drag.id, &drag.current);
+                return;
+            }
             let image_drag = IMAGE_MOVE_DRAG
                 .lock()
                 .ok()
@@ -1197,7 +1751,8 @@ fn label_drag(
 }
 
 /// Resize the selected item by a 5/4 step up or 4/5 step
-/// down: a selected shape scales about its centre
+/// down: a selected stroke or shape scales about its
+/// centre
 /// (clamped to the board, degenerate steps send
 /// nothing); otherwise the selected (or our most recent)
 /// label steps within the physical size bounds. One
@@ -1207,24 +1762,30 @@ fn label_resize(app: &AppWindow, state: &Arc<AppState>, direction: i32) {
         return;
     };
     let bn = is_bn(state);
-    if SELECTED_STROKE
-        .lock()
-        .ok()
-        .and_then(|guard| *guard)
-        .is_some()
-    {
-        // A stroke's points are the drawing; there is no
-        // resize op for it. Say so instead of silently
-        // resizing the most recent label underneath.
-        app.set_canvas_status(SharedString::from(if bn {
-            "স্ট্রোকের আকার বদলানো যায় না — স্তরের বোতাম ব্যবহার করুন।"
-        } else {
-            "A stroke cannot be resized — use the layer buttons."
-        }));
-        return;
-    }
     let book = load_book(state);
     let (numerator, denominator) = if direction >= 0 { (5, 4) } else { (4, 5) };
+    let selected_stroke = SELECTED_STROKE.lock().ok().and_then(|guard| *guard);
+    if let Some(stroke) = selected_stroke.and_then(|id| {
+        book.board(conversation_id)
+            .and_then(|board| board.strokes.get(&id))
+            .filter(|stroke| stroke.author == state.local_peer_id)
+    }) {
+        // Uniform scale about the stroke's centre, box
+        // clamped to the board; a board-filling stroke
+        // sends nothing.
+        let next = resized_stroke_transform(stroke, numerator, denominator);
+        if next.same_geometry(&stroke.transform()) {
+            paint(app, state, conversation_id);
+            app.set_canvas_status(SharedString::from(if bn {
+                "স্ট্রোক ইতিমধ্যে বোর্ডের সর্বোচ্চ আকারে আছে।"
+            } else {
+                "The stroke is already at the board's size limit."
+            }));
+            return;
+        }
+        send_stroke_transform(app, state, conversation_id, stroke.id, &next);
+        return;
+    }
     let selected_image = SELECTED_IMAGE.lock().ok().and_then(|guard| *guard);
     if let Some(image) = selected_image.and_then(|id| {
         book.board(conversation_id)
@@ -1278,9 +1839,9 @@ fn label_resize(app: &AppWindow, state: &Arc<AppState>, direction: i32) {
     });
     let Some((id, position, size)) = target else {
         app.set_canvas_status(SharedString::from(if bn {
-            "আগে নিজের একটি লেখা, আকৃতি বা ছবি বসান, তারপর আকার বদলান।"
+            "আগে নিজের একটি স্ট্রোক, লেখা, আকৃতি বা ছবি বসান, তারপর আকার বদলান।"
         } else {
-            "Place your own text label, shape or image first, then resize it."
+            "Place your own stroke, text label, shape or image first, then resize it."
         }));
         return;
     };
@@ -1827,6 +2388,9 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
         if let Ok(mut drag) = IMAGE_MOVE_DRAG.lock() {
             *drag = None;
         }
+        if let Ok(mut drag) = STROKE_MOVE_DRAG.lock() {
+            *drag = None;
+        }
         if let Ok(mut drag) = LABEL_DRAG.lock() {
             *drag = None;
         }
@@ -1929,6 +2493,36 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
     app.on_canvas_z_order(move |direction| {
         if let Some(app) = weak.upgrade() {
             z_order(&app, &state_clone, direction);
+        }
+    });
+    let weak: Weak<AppWindow> = app.as_weak();
+    let state_clone = state.clone();
+    app.on_canvas_rotate(move |direction| {
+        if let Some(app) = weak.upgrade() {
+            rotate_item(&app, &state_clone, direction);
+        }
+    });
+    let weak: Weak<AppWindow> = app.as_weak();
+    let state_clone = state.clone();
+    app.on_canvas_crop(move |direction| {
+        if let Some(app) = weak.upgrade() {
+            crop_item(&app, &state_clone, direction);
+        }
+    });
+    let weak: Weak<AppWindow> = app.as_weak();
+    let state_clone = state.clone();
+    app.on_canvas_crop_drag(move |handle, phase, x, y, board_width, board_height| {
+        if let Some(app) = weak.upgrade() {
+            crop_drag(
+                &app,
+                &state_clone,
+                handle,
+                phase,
+                x,
+                y,
+                board_width,
+                board_height,
+            );
         }
     });
 

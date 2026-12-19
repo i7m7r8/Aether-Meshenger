@@ -5,8 +5,11 @@
 //! (`app_state` blob — who called whom never sits in a
 //! plaintext side file), tracks each live call from dial /
 //! first ring to however it ends, and drives the Calls tab:
-//! All / Missed filter, red missed rows, unseen-missed badge
-//! on the tab, call-back (audio / video) and clear history.
+//! All / Missed filter, free-text search, red missed rows,
+//! unseen-missed badge on the tab, call-back (audio /
+//! video), clear history, and explicit CSV export of the
+//! visible selection (plaintext, generic file name,
+//! scratch pruned at the next export).
 //!
 //! Every exit path finishes the live entry exactly once
 //! (the book also dedupes by call id): local hangup, peer
@@ -20,8 +23,9 @@ use std::sync::Arc;
 
 use aether_media::{GroupCallKind, MediaKind};
 use aether_messaging::call_history::{
-    AnsweredElsewhereEvent, CallEndReason, CallHistoryBook, CallOutcome, CallRecord,
-    HistoryDirection, HistoryMedia, derive_outcome,
+    AnsweredElsewhereEvent, CallEndReason, CallHistoryBook, CallHistoryExportRow,
+    CallHistoryTombstone, CallOutcome, CallRecord, HistoryDirection, HistoryMedia, derive_outcome,
+    record_matches_call_search, write_call_history_csv,
 };
 use slint::{ModelRc, SharedString, VecModel};
 use tracing::{info, warn};
@@ -381,6 +385,112 @@ pub fn outgoing_records(state: &AppState) -> Vec<CallRecord> {
         .unwrap_or_default()
 }
 
+/// Apply a sibling device's finished incoming call to
+/// history here (see
+/// `CallHistoryBook::apply_synced_incoming` for the
+/// validation/merge rules). No echo, and no missed-call
+/// notification for a synced row: the device that rang
+/// already notified, and this device only badges — a
+/// stale notification for a call missed hours ago on
+/// another device would be noise. A completed /
+/// answered-elsewhere / now-seen row settles any
+/// missed-call notification it makes stale. Returns
+/// whether history changed.
+pub fn apply_synced_incoming(state: &AppState, record: &CallRecord) -> bool {
+    let changed = state
+        .call_history
+        .lock()
+        .is_ok_and(|mut history| history.book.apply_synced_incoming(record));
+    if changed {
+        save_book(state);
+        if matches!(
+            record.outcome,
+            CallOutcome::Completed | CallOutcome::AnsweredElsewhere
+        ) || unseen_missed_for(state, &record.peer_id, record.group_id) == 0
+        {
+            cancel_missed_notification(state, &record.peer_id, record.group_id);
+        }
+    }
+    changed
+}
+
+/// Apply a sibling device's call-history deletion here
+/// (see `CallHistoryBook::apply_synced_delete`). No
+/// echo. Cancels the caller / group's missed-call
+/// notification when no unseen missed row for them
+/// remains. Returns whether a row was removed.
+pub fn apply_synced_call_delete(state: &AppState, tombstone: &CallHistoryTombstone) -> bool {
+    let removed = state
+        .call_history
+        .lock()
+        .is_ok_and(|mut history| history.book.apply_synced_delete(tombstone));
+    // Save even when no row matched: the tombstone itself
+    // is new state that must survive restart, or a later
+    // backlog would resurrect the row here.
+    save_book(state);
+    if removed && unseen_missed_for(state, &tombstone.peer_id, tombstone.group_id) == 0 {
+        cancel_missed_notification(state, &tombstone.peer_id, tombstone.group_id);
+    }
+    removed
+}
+
+/// Apply a sibling device's clear-history here (see
+/// `CallHistoryBook::apply_synced_clear`). No echo.
+/// Returns whether anything changed.
+pub fn apply_synced_call_clear(state: &AppState, cleared_millis: u64) -> bool {
+    let changed = state.call_history.lock().is_ok_and(|mut history| {
+        history
+            .book
+            .apply_synced_clear(cleared_millis, now_millis())
+    });
+    if changed {
+        save_book(state);
+        if unseen_missed(state) == 0 {
+            state.push.cancel_all_missed_calls();
+        }
+    }
+    changed
+}
+
+/// Every incoming record in the book, newest first — the
+/// backlog resent to own devices when a new device is
+/// linked, so its Calls tab starts with the calls that
+/// rang here. Application is idempotent, so resending
+/// to devices that already hold the rows is harmless.
+#[must_use]
+pub fn incoming_records(state: &AppState) -> Vec<CallRecord> {
+    state
+        .call_history
+        .lock()
+        .map(|history| {
+            history
+                .book
+                .entries(false)
+                .into_iter()
+                .filter(|record| record.direction == HistoryDirection::Incoming)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Deleted-row tombstones + clear watermark, for the
+/// link-approval backlog: a fresh device learns what
+/// must stay deleted before it receives any records.
+#[must_use]
+pub fn call_history_deletions(state: &AppState) -> (Vec<CallHistoryTombstone>, u64) {
+    state
+        .call_history
+        .lock()
+        .map(|history| {
+            (
+                history.book.tombstones().to_vec(),
+                history.book.cleared_before_millis(),
+            )
+        })
+        .unwrap_or_default()
+}
+
 /// Finish one live call into the book. No-op when the id is
 /// unknown or already finished — racing exit paths are
 /// expected and harmless.
@@ -424,6 +534,13 @@ pub fn finish(state: &AppState, id: Uuid, reason: CallEndReason) {
         // no full-book re-encrypt per cycle. The call
         // itself rang / waited exactly as before; only the
         // history write is rate-limited.
+        if history.book.is_deleted(&record) {
+            // The user deleted this call's row (or cleared
+            // history) while a replayed invite / re-offer
+            // was still finishing: deleted stays deleted,
+            // no row, no badge, no notification.
+            return;
+        }
         if missed_coalesces(&history.book.entries(false), &record) {
             info!(
                 "missed call from {} coalesced into recent history entry",
@@ -446,13 +563,25 @@ pub fn finish(state: &AppState, id: Uuid, reason: CallEndReason) {
         }
         _ => {}
     }
-    // A call dialled (or a group call hosted) here belongs
-    // in every own device's history, not only this one's.
+    // A finished call belongs in every own device's
+    // history, not only this one's: dialled / hosted
+    // here, or rang here while a sibling was off.
     // `finish` runs exactly once per live call (the entry
     // is removed above), so this syncs exactly once;
-    // receivers apply idempotently and never echo it back.
-    if finished.direction == HistoryDirection::Outgoing {
-        crate::linked_devices_app::sync_outgoing_call_to_own_devices(state, &finished);
+    // receivers apply idempotently and never echo it
+    // back. Answered-elsewhere is the one exception: it
+    // finishes here only because a sibling answered, and
+    // that sibling's SyncCallAnswered already carries
+    // the fact to every device — re-syncing our
+    // cancelled copy would only race the real record.
+    match finished.direction {
+        HistoryDirection::Outgoing => {
+            crate::linked_devices_app::sync_outgoing_call_to_own_devices(state, &finished);
+        }
+        HistoryDirection::Incoming if finished.outcome != CallOutcome::AnsweredElsewhere => {
+            crate::linked_devices_app::sync_incoming_call_to_own_devices(state, &finished);
+        }
+        HistoryDirection::Incoming => {}
     }
 }
 
@@ -633,7 +762,8 @@ pub fn record_busy_missed(
     // flood guard (same-id replay + many-identity cap).
     let duplicate = state.call_history.lock().is_ok_and(|history| {
         let entries = history.book.entries(false);
-        busy_missed_is_duplicate(&entries, id, peer_id, group_id, now)
+        history.book.is_deleted(&record)
+            || busy_missed_is_duplicate(&entries, id, peer_id, group_id, now)
             || missed_coalesces(&entries, &record)
     });
     if duplicate {
@@ -645,6 +775,10 @@ pub fn record_busy_missed(
     }
     save_book(state);
     notify_missed(state, &record);
+    // A busy-missed call is incoming history too: own
+    // devices that were not busy (or were off) show the
+    // same missed row; receivers merge, never echo.
+    crate::linked_devices_app::sync_incoming_call_to_own_devices(state, &record);
 }
 
 /// Unseen missed count for the Calls tab badge.
@@ -733,6 +867,14 @@ pub fn mark_missed_seen(state: &AppState, peer_id: &str, group_id: Option<Uuid>)
         }
     }
     save_book(state);
+    // Seen is identity-level: re-sync the rows so the
+    // missed badge clears on every own device, not only
+    // the one the user looked at. Receivers merge seen
+    // monotonically and never echo.
+    for mut record in changed.iter().cloned() {
+        record.seen = true;
+        crate::linked_devices_app::sync_incoming_call_to_own_devices(state, &record);
+    }
     changed.len()
 }
 
@@ -802,26 +944,48 @@ fn time_label(state: &AppState, started_millis: u64) -> String {
     format!("{day} · {}", format_time(started_millis))
 }
 
-/// Refresh the Calls tab model + missed badge from the
-/// book, honouring the All / Missed filter property.
-pub fn refresh_calls(app: &AppWindow, state: &AppState) {
+/// Records visible under the current All/Missed filter
+/// plus search query, each with its resolved display
+/// name, and the unfiltered total. Search and export
+/// share this one selection, so what the user sees is
+/// exactly what an export writes.
+fn visible_records(app: &AppWindow, state: &AppState) -> (Vec<(CallRecord, String)>, usize) {
     let missed_only = app.get_call_filter() == "missed";
-    let records: Vec<CallRecord> = state
+    let query = app.get_call_search_query().to_string();
+    let (records, total): (Vec<CallRecord>, usize) = state
         .call_history
         .lock()
         .map(|history| {
-            history
-                .book
-                .entries(missed_only)
-                .into_iter()
-                .cloned()
-                .collect()
+            (
+                history
+                    .book
+                    .entries(missed_only)
+                    .into_iter()
+                    .cloned()
+                    .collect(),
+                history.book.len(),
+            )
         })
         .unwrap_or_default();
+    let visible = records
+        .into_iter()
+        .filter_map(|record| {
+            let name = record_name(state, &record);
+            record_matches_call_search(&record, &name, &query).then_some((record, name))
+        })
+        .collect();
+    (visible, total)
+}
+
+/// Refresh the Calls tab model + missed badge from the
+/// book, honouring the All / Missed filter and the
+/// search query.
+pub fn refresh_calls(app: &AppWindow, state: &AppState) {
+    let (records, total) = visible_records(app, state);
     let items: Vec<CallHistoryItem> = records
         .iter()
-        .map(|record| {
-            let name = record_name(state, record);
+        .map(|(record, name)| {
+            let name = name.clone();
             let seed = if record.peer_id.is_empty() {
                 record
                     .group_id
@@ -849,8 +1013,200 @@ pub fn refresh_calls(app: &AppWindow, state: &AppState) {
             }
         })
         .collect();
+    app.set_call_history_total(i32::try_from(total).unwrap_or(i32::MAX));
+    app.set_call_history_visible(i32::try_from(items.len()).unwrap_or(i32::MAX));
     app.set_call_history(ModelRc::new(VecModel::from(items)));
     app.set_missed_calls(unseen_missed(state));
+}
+
+/// Generic export file name: no peer, group or date — a
+/// shared file must not name whose history it is.
+const CALL_EXPORT_FILE_NAME: &str = "aether-call-history.csv";
+const CALL_EXPORT_MIME: &str = "text/csv";
+
+/// Delete previous plaintext CSV scratch exports (each in
+/// its own subdir of `call-history-exports/`), keeping
+/// `keep`. A shared file must survive until the receiving
+/// app reads it, so the newest scratch is pruned at the
+/// next export instead of accumulating plaintext history.
+fn prune_call_exports(state: &AppState, keep: &std::path::Path) {
+    let dir = state.data_dir.join("call-history-exports");
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            if entry.path() != keep {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+}
+
+/// Export the currently visible (filter + search) call
+/// history as CSV on a background thread, then Save
+/// (shared storage) or Share (system sheet) it. The
+/// selection and resolved names are captured at tap
+/// time. An empty selection writes no file and says so;
+/// success reports the row count and that the file is
+/// not encrypted (it carries names, peer ids and times —
+/// the user's own explicit export, nothing is sent to
+/// any peer).
+fn export_call_history(
+    state: &Arc<AppState>,
+    weak: &slint::Weak<AppWindow>,
+    rows: Vec<(CallRecord, String)>,
+    filtered: bool,
+    share: bool,
+) {
+    let bn = is_bn(state);
+    if rows.is_empty() {
+        if let Some(app) = weak.upgrade() {
+            app.set_call_export_status(SharedString::from(if bn {
+                "রপ্তানি করার মতো কোনো কল নেই — ফাইল তৈরি হয়নি।"
+            } else {
+                "No calls to export — no file was created."
+            }));
+        }
+        return;
+    }
+    let state = state.clone();
+    let weak = weak.clone();
+    std::thread::spawn(move || {
+        let scratch_dir = state
+            .data_dir
+            .join("call-history-exports")
+            .join(Uuid::now_v7().to_string());
+        prune_call_exports(&state, &scratch_dir);
+        let path = scratch_dir.join(CALL_EXPORT_FILE_NAME);
+        let written = (|| -> std::io::Result<usize> {
+            std::fs::create_dir_all(&scratch_dir)?;
+            let file = std::fs::File::create(&path)?;
+            let mut writer = std::io::BufWriter::new(file);
+            let stats = write_call_history_csv(
+                rows.iter().map(|(record, name)| CallHistoryExportRow {
+                    record,
+                    display_name: name,
+                }),
+                &mut writer,
+            )?;
+            std::io::Write::flush(&mut writer)?;
+            Ok(stats.rows)
+        })();
+        if written.is_err() {
+            let _ = std::fs::remove_dir_all(&scratch_dir);
+        }
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(app) = weak.upgrade() else {
+                return;
+            };
+            let bn = is_bn(&state);
+            let scope = if filtered {
+                if bn { "দেখানো" } else { "shown" }
+            } else if bn {
+                "সব"
+            } else {
+                "all"
+            };
+            let status = match written {
+                Err(error) => {
+                    warn!("call history export failed: {error}");
+                    if bn {
+                        "কল হিস্ট্রি রপ্তানি করা যায়নি।".to_string()
+                    } else {
+                        "Call history could not be exported.".to_string()
+                    }
+                }
+                Ok(count) if share => {
+                    #[cfg(target_os = "android")]
+                    {
+                        match crate::android::share_received_file(
+                            &state.data_dir,
+                            &path,
+                            CALL_EXPORT_MIME,
+                        ) {
+                            Ok(()) => {
+                                if bn {
+                                    format!(
+                                        "{scope} {count}টি কল শেয়ারের জন্য তৈরি। ফাইলটি এনক্রিপ্ট করা নয়।"
+                                    )
+                                } else {
+                                    format!(
+                                        "{count} {scope} calls ready to share. The file is not encrypted."
+                                    )
+                                }
+                            }
+                            Err(e) => {
+                                warn!("call history share failed: {e}");
+                                let _ = std::fs::remove_dir_all(&scratch_dir);
+                                if bn {
+                                    "কল হিস্ট্রি শেয়ার করা যায়নি।".to_string()
+                                } else {
+                                    "Sharing call history failed.".to_string()
+                                }
+                            }
+                        }
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        let _ = CALL_EXPORT_MIME;
+                        if bn {
+                            format!(
+                                "{scope} {count}টি কল সেভ হয়েছে: {}। ফাইলটি এনক্রিপ্ট করা নয়।",
+                                path.display()
+                            )
+                        } else {
+                            format!(
+                                "{count} {scope} calls saved: {}. The file is not encrypted.",
+                                path.display()
+                            )
+                        }
+                    }
+                }
+                Ok(count) => {
+                    #[cfg(target_os = "android")]
+                    {
+                        match crate::android::export_received_file(&path, CALL_EXPORT_MIME) {
+                            Ok(location) => {
+                                let _ = std::fs::remove_dir_all(&scratch_dir);
+                                if bn {
+                                    format!(
+                                        "{scope} {count}টি কল সেভ হয়েছে: {location}। ফাইলটি এনক্রিপ্ট করা নয়।"
+                                    )
+                                } else {
+                                    format!(
+                                        "{count} {scope} calls saved: {location}. The file is not encrypted."
+                                    )
+                                }
+                            }
+                            Err(e) => {
+                                warn!("call history save failed: {e}");
+                                let _ = std::fs::remove_dir_all(&scratch_dir);
+                                if bn {
+                                    "কল হিস্ট্রি সেভ করা যায়নি।".to_string()
+                                } else {
+                                    "Call history could not be saved.".to_string()
+                                }
+                            }
+                        }
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        let _ = CALL_EXPORT_MIME;
+                        if bn {
+                            format!(
+                                "{scope} {count}টি কল সেভ হয়েছে: {}। ফাইলটি এনক্রিপ্ট করা নয়।",
+                                path.display()
+                            )
+                        } else {
+                            format!(
+                                "{count} {scope} calls saved: {}. The file is not encrypted.",
+                                path.display()
+                            )
+                        }
+                    }
+                }
+            };
+            app.set_call_export_status(SharedString::from(status));
+        });
+    });
 }
 
 /// Cheap badge sync for `sync_call_ui`: full refresh only
@@ -872,11 +1228,31 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_open_calls(move || {
+        // Opening the tab here clears the missed badge on
+        // every own device: collect the unseen missed
+        // rows, mark seen, then re-sync them seen.
+        let unseen: Vec<CallRecord> = state_clone
+            .call_history
+            .lock()
+            .map(|history| {
+                history
+                    .book
+                    .entries(true)
+                    .into_iter()
+                    .filter(|record| !record.seen)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
         if let Ok(mut history) = state_clone.call_history.lock() {
             history.book.mark_all_seen();
         }
         save_book(&state_clone);
         state_clone.push.cancel_all_missed_calls();
+        for mut record in unseen {
+            record.seen = true;
+            crate::linked_devices_app::sync_incoming_call_to_own_devices(&state_clone, &record);
+        }
         if let Some(app) = weak.upgrade() {
             refresh_calls(&app, &state_clone);
         }
@@ -891,14 +1267,47 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
         }
     });
 
+    // Free-text search over names, ids, direction/media/
+    // outcome words (EN+BN) and UTC date; combines with
+    // the All/Missed filter.
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_call_search_changed(move |query| {
+        if let Some(app) = weak.upgrade() {
+            app.set_call_search_query(query);
+            refresh_calls(&app, &state_clone);
+        }
+    });
+
+    // Export exactly the visible selection as CSV:
+    // Save to shared storage, or Share via system sheet.
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_export_call_history(move |share| {
+        if let Some(app) = weak.upgrade() {
+            let filtered =
+                app.get_call_filter() == "missed" || !app.get_call_search_query().trim().is_empty();
+            let (rows, _total) = visible_records(&app, &state_clone);
+            export_call_history(&state_clone, &weak, rows, filtered, share);
+        }
+    });
+
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_clear_call_history(move || {
+        let cleared_millis = now_millis();
         if let Ok(mut history) = state_clone.call_history.lock() {
-            history.book.clear();
+            history.book.clear(cleared_millis);
         }
         save_book(&state_clone);
         state_clone.push.cancel_all_missed_calls();
+        // Clear is identity-level: siblings drop the same
+        // history and raise their watermark, so a backlog
+        // cannot resurrect it anywhere.
+        crate::linked_devices_app::sync_call_history_clear_to_own_devices(
+            &state_clone,
+            cleared_millis,
+        );
         if let Some(app) = weak.upgrade() {
             refresh_calls(&app, &state_clone);
         }
@@ -917,10 +1326,20 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
                         .find(|record| record.id == id)
                         .cloned()
                 });
-            if let Ok(mut history) = state_clone.call_history.lock() {
-                history.book.remove(id);
-            }
+            let tombstone = state_clone
+                .call_history
+                .lock()
+                .ok()
+                .and_then(|mut history| history.book.remove(id, now_millis()));
             save_book(&state_clone);
+            // Delete is identity-level: siblings remove
+            // their copy and keep the tombstone.
+            if let Some(tombstone) = tombstone {
+                crate::linked_devices_app::sync_call_history_delete_to_own_devices(
+                    &state_clone,
+                    &tombstone,
+                );
+            }
             if let Some(record) = removed {
                 if record.outcome.is_missed()
                     && unseen_missed_for(&state_clone, &record.peer_id, record.group_id) == 0
