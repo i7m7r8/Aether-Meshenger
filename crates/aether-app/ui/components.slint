@@ -1,4 +1,4 @@
-// components.slint — shared Signal+Jami building blocks.
+// components.slint — shared Signal building blocks.
 // Drop-in: copy beside theme.slint / strings.slint in
 // crates/aether-app/ui/ and import what app.slint uses:
 //   import { Avatar, SeenTicks, TypingBubble, NodePill,
@@ -7,10 +7,11 @@
 // the current 4,186-line single file (1 component, 0 imports).
 
 import { Theme } from "theme.slint";
+import { Icon } from "icons.slint";
 import { S } from "strings.slint";
 
 // Signal avatar: deterministic colour (Rust: hash(peer-id)%8),
-// Jami presence dot bottom-right (teal = reachable now).
+// Presence dot bottom-right (green = reachable now).
 export component Avatar inherits Rectangle {
     in property <string> initial;
     in property <int> color-index: 0;
@@ -34,7 +35,7 @@ export component Avatar inherits Rectangle {
         x: parent.width - self.width - 1px;
         y: parent.height - self.height - 1px;
         border-radius: self.width / 2;
-        background: online ? Theme.teal : Theme.muted;
+        background: online ? #00A651 : Theme.muted;
         border-width: 2px; border-color: Theme.window;
     }
     TouchArea { enabled: clickable; clicked => { root.clicked(); } }
@@ -42,17 +43,17 @@ export component Avatar inherits Rectangle {
 
 export component VerifiedBadge inherits Rectangle {
     height: 22px; border-radius: 11px;
-    background: Theme.teal-soft;
+    background: Theme.cobalt-soft;
     HorizontalLayout {
         padding-left: 8px; padding-right: 8px; spacing: 4px;
-        Text { text: "✓"; font-size: 11px; font-weight: 700;
-               color: Theme.teal-deep; vertical-alignment: center; }
+        Icon { name: "shield"; size: 14px; tint: Theme.cobalt; y: (parent.height - self.height) / 2; }
         Text { text: S.verified; font-size: 11px; font-weight: 700;
-               color: Theme.teal-deep; vertical-alignment: center; }
+               color: Theme.cobalt; vertical-alignment: center; }
     }
 }
 
-// Jami node strip pill: DHT/LAN health at a glance.
+// Node strip pill: DHT/LAN health at a glance (Aether extra,
+// styled as a quiet Signal filter chip).
 // state: "ready" (teal) | "searching" (amber) | "off" (grey).
 // Rust feeds counts: e.g. label "Node ready · 61 peers · LAN".
 export component NodePill inherits Rectangle {
@@ -60,41 +61,39 @@ export component NodePill inherits Rectangle {
     in property <string> label;
     callback clicked();
     height: 28px; border-radius: 14px;
-    background: state == "ready" ? Theme.teal-soft
+    background: state == "ready" ? Theme.cobalt-soft
               : state == "searching" ? Theme.amber-bg : Theme.raised;
     HorizontalLayout {
         padding-left: 10px; padding-right: 10px; spacing: 6px;
         Rectangle {
             width: 8px; height: 8px; border-radius: 4px;
             y: (parent.height - self.height) / 2;
-            background: state == "ready" ? Theme.teal
+            background: state == "ready" ? #00A651
                       : state == "searching" ? Theme.amber : Theme.muted;
         }
         Text {
             text: label; font-size: 12px; font-weight: 600;
-            color: state == "ready" ? Theme.teal-deep : Theme.text2;
+            color: state == "ready" ? Theme.text : Theme.text2;
             vertical-alignment: center; overflow: elide;
         }
     }
     TouchArea { clicked => { root.clicked(); } }
 }
 
-// Delivery ticks. FIX vs today: read vs delivered are both
-// white "✓✓" in app.slint:1729 — indistinguishable. Here read
-// is bright teal, delivered white, sent single, queued clock.
+// Delivery ticks, Signal style: queued clock, sent single check,
+// delivered/read double check — all white on the blue bubble
+// (read is not coloured; the Seen time under the message says it).
 // Pair with S.seen + time under the last read message.
-export component SeenTicks inherits Text {
-    // queued ◷ · sent ✓ · delivered ✓✓ (white-70) ·
-    // read ✓✓ (bright teal) · viewed 👁 (bright teal, media
-    // actually opened — distinct from read) · failed !
+export component SeenTicks inherits Rectangle {
     in property <string> status;
-    text: status == "viewed" ? "👁"
-        : status == "read" || status == "delivered" ? "✓✓"
-        : status == "sent" ? "✓"
-        : status == "failed" ? "!" : "◷";
-    font-size: 11px; font-weight: 700;
-    color: status == "read" || status == "viewed" ? #5FF0C8
-        : status == "failed" ? #FF8A80 : #FFFFFFB3;
+    width: 18px; height: 14px;
+    Icon {
+        name: status == "viewed" || status == "played" ? "eye" : status == "read" || status == "delivered" ? "check-double" : status == "sent" ? "check" : status == "failed" ? "alert" : "clock";
+        size: 14px;
+        tint: status == "failed" ? #FF8A80 : #FFFFFF;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+    }
 }
 
 // Animated typing bubble (today: static text pill above list).
@@ -113,7 +112,7 @@ export component TypingBubble inherits Rectangle {
             width: 8px; height: 8px; border-radius: 4px;
             y: (parent.height - self.height) / 2
                - (phase == i ? 3px : 0px);
-            background: phase == i ? Theme.teal-deep : Theme.muted;
+            background: phase == i ? Theme.text2 : Theme.muted;
             animate y { duration: 180ms; }
         }
     }
@@ -137,12 +136,15 @@ export component ReactionChip inherits Rectangle {
 // rows in a bottom sheet — replaces the 6-pill row that
 // overflows 360px (app.slint:1750, no wrap).
 export component ActionRow inherits Rectangle {
+    in property <string> icon: "";
     in property <string> label;
     in property <bool> danger: false;
     callback clicked();
     height: 52px; background: Theme.surface;
     HorizontalLayout {
-        padding-left: 20px;
+        padding-left: 20px; spacing: 14px;
+        cross-axis-alignment: center;
+        if icon != "": Icon { name: icon; size: 22px; tint: danger ? Theme.danger : Theme.text2; }
         Text {
             text: label; font-size: 15px;
             color: danger ? Theme.danger : Theme.text;
@@ -152,42 +154,84 @@ export component ActionRow inherits Rectangle {
     TouchArea { clicked => { root.clicked(); } }
 }
 
-// Call control: 64px circle + label under (Signal call grid).
-// kind: "normal" | "active" (teal) | "end" (red) | "accept" (teal).
+// Call control: circle + label under (Signal call row). The
+// component is only 8px wider than the circle so five controls
+// (mute / camera / share / speaker / end at 52px) fit a 360px
+// phone; longer labels elide instead of pushing neighbours off.
+// kind: "normal" | "active" (white) | "end" (red) | "accept" (green).
 export component CallButton inherits VerticalLayout {
-    in property <string> glyph;
+    in property <string> icon;
     in property <string> label;
     in property <string> kind: "normal";
     in property <length> size: 64px;
     callback clicked();
-    width: size + 20px;
+    width: size + 8px;
     spacing: 6px;
     HorizontalLayout {
         alignment: center;
         Rectangle {
             width: size; height: size; border-radius: size / 2;
-            background: kind == "end" ? Theme.danger-bg
-                      : kind == "accept" || kind == "active"
-                        ? Theme.teal : #FFFFFF26;
-            Text {
-                text: glyph; font-size: 22px;
-                color: kind == "accept" || kind == "active"
-                       ? Theme.on-teal : white;
-                horizontal-alignment: center;
-                vertical-alignment: center;
+            background: kind == "end" ? #E5484D
+                      : kind == "accept" ? #00A651
+                      : kind == "active" ? #FFFFFF : #FFFFFF2E;
+            Icon {
+                name: icon; size: size * 0.44;
+                tint: kind == "active" ? #1B1B1B : white;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
             }
             TouchArea { clicked => { root.clicked(); } }
         }
     }
     Text {
-        text: label; font-size: 12px; color: #D7E3F5;
+        text: label; font-size: 12px; color: #E8E8E8;
         horizontal-alignment: center; overflow: elide;
+    }
+}
+
+
+// Per-peer call volume slider: 0.0 mute, 1.0 unity,
+// 2.0 boost. Drag or tap anywhere on the track; the
+// fill/thumb follow `value`, Rust applies the gain to
+// the real mixer leg (ramped, never a fake control).
+export component VolumeSlider inherits Rectangle {
+    in-out property <float> value: 1.0;
+    callback changed(float);
+    height: 28px;
+    Rectangle {
+        y: (parent.height - self.height) / 2;
+        width: parent.width; height: 6px; border-radius: 3px;
+        background: #FFFFFF38;
+        Rectangle {
+            width: parent.width * Math.clamp(root.value / 2, 0, 1);
+            height: parent.height; border-radius: 3px;
+            background: Theme.cobalt;
+        }
+    }
+    Rectangle {
+        width: 20px; height: 20px; border-radius: 10px;
+        x: (parent.width - self.width) * Math.clamp(root.value / 2, 0, 1);
+        y: (parent.height - self.height) / 2;
+        background: white;
+        border-width: 2px; border-color: Theme.cobalt;
+    }
+    TouchArea {
+        moved => {
+            if (self.pressed) {
+                root.value = Math.clamp(self.mouse-x / self.width * 2, 0, 2);
+                root.changed(root.value);
+            }
+        }
+        clicked => {
+            root.value = Math.clamp(self.mouse-x / self.width * 2, 0, 2);
+            root.changed(root.value);
+        }
     }
 }
 
 // Bottom-nav item with cobalt pill indicator (narrow screens).
 export component NavItem inherits Rectangle {
-    in property <string> glyph;
+    in property <string> icon;
     in property <string> label;
     in property <bool> active: false;
     in property <int> badge: 0;
@@ -199,19 +243,19 @@ export component NavItem inherits Rectangle {
             alignment: center;
             Rectangle {
                 width: 52px; height: 28px; border-radius: 14px;
-                background: active ? Theme.cobalt-soft : transparent;
-                Text {
-                    text: glyph; font-size: 17px;
-                    color: active ? Theme.cobalt : Theme.text2;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
+                background: active ? Theme.raised : transparent;
+                Icon {
+                    name: icon; size: 22px;
+                    tint: active ? Theme.text : Theme.text2;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
                 }
                 if badge > 0: Rectangle {
                     width: 18px; height: 18px; border-radius: 9px;
                     x: parent.width - 14px; y: -4px;
-                    background: Theme.teal;
+                    background: Theme.cobalt;
                     Text { text: badge; font-size: 10px;
-                           font-weight: 700; color: Theme.on-teal;
+                           font-weight: 700; color: white;
                            horizontal-alignment: center;
                            vertical-alignment: center; }
                 }
@@ -219,8 +263,8 @@ export component NavItem inherits Rectangle {
         }
         Text {
             text: label; font-size: 11px;
-            font-weight: active ? 700 : 400;
-            color: active ? Theme.cobalt : Theme.text2;
+            font-weight: active ? 600 : 400;
+            color: active ? Theme.text : Theme.text2;
             horizontal-alignment: center;
         }
     }
@@ -229,4 +273,142 @@ export component NavItem inherits Rectangle {
 
 export component SectionHeader inherits Text {
     font-size: 11px; font-weight: 700; color: Theme.muted;
+}
+
+// Signal gesture surface: tap, 450ms long-press, and horizontal
+// swipe on one TouchArea. Vertical movement never claims the
+// gesture (the enclosing Flickable keeps scrolling); a horizontal
+// swipe must dominate vertical drift before it engages, exactly
+// like Signal's swipe-to-reply / swipe-to-archive. `offset-x`
+// follows the finger (capped) and springs back on release via
+// the parent's animate binding; `swipe-ended` reports the final
+// offset so the parent can fire past its threshold. A long-press
+// or a swipe suppresses the tap that follows finger-up.
+export component GestureArea inherits TouchArea {
+    callback tapped();
+    callback long-pressed();
+    callback swipe-ended(length);
+    out property <length> offset-x: 0px;
+    out property <bool> swiping: false;
+    in property <length> max-offset: 120px;
+    in property <bool> allow-left: true;
+    in property <bool> allow-right: true;
+    property <bool> long-fired: false;
+    property <bool> moved-far: false;
+    Timer {
+        interval: 450ms;
+        running: root.pressed && !root.moved-far && !root.long-fired;
+        triggered => { root.long-fired = true; root.long-pressed(); }
+    }
+    pointer-event(event) => {
+        if (event.kind == PointerEventKind.down) {
+            root.long-fired = false;
+            root.moved-far = false;
+            root.swiping = false;
+            root.offset-x = 0px;
+        }
+        if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
+            if (root.swiping && event.kind == PointerEventKind.up) {
+                root.swipe-ended(root.offset-x);
+            }
+            root.offset-x = 0px;
+            root.swiping = false;
+        }
+    }
+    moved => {
+        if (Math.abs(root.mouse-x - root.pressed-x) > 10px
+            || Math.abs(root.mouse-y - root.pressed-y) > 10px) {
+            root.moved-far = true;
+        }
+        if (!root.swiping
+            && Math.abs(root.mouse-x - root.pressed-x) > 14px
+            && Math.abs(root.mouse-x - root.pressed-x)
+               > Math.abs(root.mouse-y - root.pressed-y) * 1.4) {
+            root.swiping = true;
+        }
+        if (root.swiping) {
+            root.offset-x = Math.max(
+                root.allow-left ? -root.max-offset : 0px,
+                Math.min(root.allow-right ? root.max-offset : 0px,
+                         root.mouse-x - root.pressed-x));
+        }
+    }
+    clicked => {
+        if (!root.long-fired && !root.moved-far) { root.tapped(); }
+    }
+}
+
+// Signal modal bottom sheet: dimmed scrim fades in, the sheet
+// slides up with a decelerate curve, the grab handle drags it
+// down and a release past 90px (or a scrim tap) dismisses it
+// with the reverse slide before `closed` fires. Content rows
+// go in @children (ActionRow). The parent owns visibility:
+// instantiate with `if open:` and clear the flag in `closed`.
+export component BottomSheet inherits Rectangle {
+    in property <length> sheet-height: 320px;
+    callback closed();
+    property <float> progress: 0;
+    property <length> drag-y: 0px;
+    property <bool> dragging: false;
+    property <bool> closing: false;
+    animate progress { duration: 260ms; easing: cubic-bezier(0.2, 0, 0, 1); }
+    animate drag-y { duration: dragging ? 0ms : 200ms; easing: ease-out; }
+    Timer {
+        interval: 16ms;
+        running: root.progress == 0 && !root.closing;
+        triggered => { root.progress = 1; }
+    }
+    Timer {
+        interval: 260ms;
+        running: root.closing;
+        triggered => { root.closed(); }
+    }
+    function close() {
+        root.closing = true;
+        root.progress = 0;
+        root.drag-y = 0px;
+    }
+    Rectangle {
+        width: parent.width; height: parent.height;
+        background: #000000;
+        opacity: root.progress * 0.5;
+        TouchArea { clicked => { root.close(); } }
+    }
+    Rectangle {
+        x: 0px;
+        width: parent.width;
+        height: root.sheet-height + 24px;
+        y: parent.height - root.sheet-height * root.progress + root.drag-y;
+        background: Theme.surface;
+        border-radius: 20px;
+        clip: true;
+        VerticalLayout {
+            padding-bottom: 24px;
+            Rectangle {
+                height: 28px;
+                Rectangle {
+                    width: 36px; height: 4px; border-radius: 2px;
+                    x: (parent.width - self.width) / 2;
+                    y: 10px;
+                    background: Theme.muted;
+                    opacity: 0.55;
+                }
+                TouchArea {
+                    moved => {
+                        root.dragging = true;
+                        root.drag-y = Math.max(0px, self.mouse-y - self.pressed-y);
+                    }
+                    pointer-event(event) => {
+                        if (event.kind == PointerEventKind.up
+                            || event.kind == PointerEventKind.cancel) {
+                            root.dragging = false;
+                            if (root.drag-y > 90px) { root.close(); }
+                            else { root.drag-y = 0px; }
+                        }
+                    }
+                }
+            }
+            @children
+        }
+    }
 }

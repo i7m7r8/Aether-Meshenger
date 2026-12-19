@@ -1,0 +1,65 @@
+// icons.slint — Aether own outline icon set (Signal-style
+// stroke icons; hand-drawn generic paths in ui/icons/*.svg,
+// no Signal assets). Emoji remain only as message content
+// (reactions / emoji picker / stickers), never as chrome.
+// Tint via colorize so one asset serves light/dark/active.
+
+export component Icon inherits Image {
+    in property <string> name;
+    in property <length> size: 24px;
+    in property <color> tint: #000000;
+    width: size; height: size;
+    colorize: tint;
+    image-fit: contain;
+    source:
+        name == "compose" ? @image-url("icons/compose.svg") :
+        name == "edit" ? @image-url("icons/edit.svg") :
+        name == "back" ? @image-url("icons/back.svg") :
+        name == "forward-arrow" ? @image-url("icons/forward-arrow.svg") :
+        name == "phone" ? @image-url("icons/phone.svg") :
+        name == "call-in" ? @image-url("icons/call-in.svg") :
+        name == "call-out" ? @image-url("icons/call-out.svg") :
+        name == "phone-down" ? @image-url("icons/phone-down.svg") :
+        name == "video" ? @image-url("icons/video.svg") :
+        name == "video-off" ? @image-url("icons/video-off.svg") :
+        name == "more-v" ? @image-url("icons/more-v.svg") :
+        name == "more-h" ? @image-url("icons/more-h.svg") :
+        name == "users" ? @image-url("icons/users.svg") :
+        name == "user" ? @image-url("icons/user.svg") :
+        name == "check" ? @image-url("icons/check.svg") :
+        name == "check-double" ? @image-url("icons/check-double.svg") :
+        name == "clock" ? @image-url("icons/clock.svg") :
+        name == "eye" ? @image-url("icons/eye.svg") :
+        name == "alert" ? @image-url("icons/alert.svg") :
+        name == "pin" ? @image-url("icons/pin.svg") :
+        name == "close" ? @image-url("icons/close.svg") :
+        name == "location" ? @image-url("icons/location.svg") :
+        name == "play" ? @image-url("icons/play.svg") :
+        name == "pause" ? @image-url("icons/pause.svg") :
+        name == "camera" ? @image-url("icons/camera.svg") :
+        name == "poll" ? @image-url("icons/poll.svg") :
+        name == "reply" ? @image-url("icons/reply.svg") :
+        name == "forward" ? @image-url("icons/forward.svg") :
+        name == "smile" ? @image-url("icons/smile.svg") :
+        name == "stop" ? @image-url("icons/stop.svg") :
+        name == "mic" ? @image-url("icons/mic.svg") :
+        name == "mic-off" ? @image-url("icons/mic-off.svg") :
+        name == "send" ? @image-url("icons/send.svg") :
+        name == "lock" ? @image-url("icons/lock.svg") :
+        name == "monitor" ? @image-url("icons/monitor.svg") :
+        name == "speaker" ? @image-url("icons/speaker.svg") :
+        name == "earpiece" ? @image-url("icons/earpiece.svg") :
+        name == "chat" ? @image-url("icons/chat.svg") :
+        name == "settings" ? @image-url("icons/settings.svg") :
+        name == "plus" ? @image-url("icons/plus.svg") :
+        name == "search" ? @image-url("icons/search.svg") :
+        name == "calendar" ? @image-url("icons/calendar.svg") :
+        name == "timer" ? @image-url("icons/timer.svg") :
+        name == "file" ? @image-url("icons/file.svg") :
+        name == "sticker" ? @image-url("icons/sticker.svg") :
+        name == "trash" ? @image-url("icons/trash.svg") :
+        name == "archive" ? @image-url("icons/archive.svg") :
+        name == "shield" ? @image-url("icons/shield.svg") :
+        name == "qr" ? @image-url("icons/qr.svg") :
+        @image-url("icons/plus.svg");
+}

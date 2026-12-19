@@ -1,0 +1,1243 @@
+//! Stories app wiring: Signal-style 24-hour text, photo and video stories.
+//!
+//! Core state machine lives in `aether_messaging::stories`;
+//! this module persists the book in the encrypted store
+//! (`app_state` blob — story text never sits in a plaintext
+//! side file), fans post/delete frames out to accepted
+//! contacts over the ratchet custom-frame passthrough, sends
+//! opt-in view receipts, and drives the stories row, viewer
+//! and composer in the Signal layout. No story server: a
+//! story reaches exactly the contacts the privacy setting
+//! allows, and expires on every device 24 hours after it was
+//! created whether or not anyone saw it.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use aether_messaging::envelope::CustomFrame;
+use aether_messaging::stories::{
+    MAX_STORY_PHOTO_BYTES, MAX_STORY_VIDEO_BYTES, StoryAction, StoryBook, StoryFrame, StoryMedia,
+    StoryMediaKind, StoryOutcome, StoryPrivacy,
+};
+use image::GenericImageView;
+use slint::{ModelRc, SharedString, VecModel, Weak};
+use tracing::warn;
+use uuid::Uuid;
+
+use crate::{
+    AppState, AppWindow, NodeRequest, StoryItem, avatar_index, display_name_for, format_time,
+    load_image_bytes, local_file_from_picked, localise_ui, now_millis, presence_for, refresh_chats,
+    run_in_background, run_picker_blocking, save_extra_settings, tr,
+};
+
+/// App-state key in the encrypted store.
+const APP_STATE_STORY_BOOK: &str = "story_book";
+
+/// Load the story book from the encrypted store, sweeping
+/// anything that expired while the app was closed.
+/// Missing/corrupt starts empty — stories are ephemeral by
+/// design and never worth failing startup over.
+pub fn load_story_book(store: &aether_store::Store, _data_dir: &Path) -> StoryBook {
+    let mut book: StoryBook = store
+        .get_app_state(APP_STATE_STORY_BOOK)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    if book.sweep(now_millis()) > 0 {
+        save_book_to(store, &book);
+    }
+    book
+}
+
+fn save_book_to(store: &aether_store::Store, book: &StoryBook) {
+    if let Err(e) = store.put_app_state(APP_STATE_STORY_BOOK, book) {
+        warn!("could not save story book: {e}");
+    }
+}
+
+fn save_book(state: &AppState) {
+    if let Ok(book) = state.story_book.lock() {
+        save_book_to(&state.store, &book);
+    }
+}
+
+/// Story privacy from settings (`ExtraSettings::story_privacy`).
+pub fn story_privacy(state: &AppState) -> StoryPrivacy {
+    match state
+        .extra_settings
+        .lock()
+        .map(|guard| guard.story_privacy.clone())
+        .unwrap_or_default()
+        .as_str()
+    {
+        "hidden" => StoryPrivacy::Hidden,
+        _ => StoryPrivacy::Contacts,
+    }
+}
+
+/// Whether we send view receipts (`ExtraSettings` toggle,
+/// on by default like Signal; off means posters never learn
+/// we viewed).
+fn view_receipts_on(state: &AppState) -> bool {
+    state
+        .extra_settings
+        .lock()
+        .map_or(true, |guard| guard.story_view_receipts)
+}
+
+/// Accepted-contact check shared with presence: the contact
+/// book says accepted, or a non-blocked contact row exists
+/// (contacts added before the request/accept flow).
+fn peer_is_accepted_contact(state: &AppState, peer_id: &str) -> bool {
+    state
+        .contact_book
+        .lock()
+        .is_ok_and(|book| book.can_message(peer_id))
+        || state
+            .store
+            .get_contact(peer_id)
+            .ok()
+            .flatten()
+            .is_some_and(|contact| !contact.blocked)
+}
+
+fn peer_is_blocked(state: &AppState, peer_id: &str) -> bool {
+    state
+        .store
+        .get_contact(peer_id)
+        .ok()
+        .flatten()
+        .is_some_and(|contact| contact.blocked)
+}
+
+/// Everyone a story may go to right now: accepted contacts,
+/// never blocked, gated by the privacy setting.
+fn audience(state: &AppState) -> Vec<String> {
+    let privacy = story_privacy(state);
+    let mut peers: Vec<String> = state
+        .store
+        .list_contacts()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|contact| !contact.blocked)
+        .map(|contact| contact.peer_id)
+        .collect();
+    if let Ok(book) = state.contact_book.lock() {
+        for entry in book.accepted_peers() {
+            if !peers.contains(&entry) && !peer_is_blocked(state, &entry) {
+                peers.push(entry);
+            }
+        }
+    }
+    peers.retain(|peer| privacy.may_share(peer_is_accepted_contact(state, peer)));
+    peers
+}
+
+/// Queue one ratchet custom frame to a peer (best-effort;
+/// a story for an offline peer simply never arrives before
+/// it expires — there is no server holding it, and the UI
+/// never claims otherwise).
+fn send_custom(state: &AppState, peer_id: &str, frame: CustomFrame) {
+    let Some(addr) = state.peer_addr(peer_id) else {
+        warn!("story frame for {peer_id}: no known address yet");
+        return;
+    };
+    let conversation_id = state
+        .contact_book
+        .lock()
+        .ok()
+        .and_then(|book| book.get(peer_id).map(|entry| entry.conversation_id))
+        .unwrap_or_else(Uuid::now_v7);
+    if state
+        .node_tx
+        .try_send(NodeRequest::SendCustom {
+            addr,
+            conversation_id,
+            frame,
+        })
+        .is_err()
+    {
+        warn!("story frame for {peer_id}: node queue full");
+    }
+}
+
+fn fan_out(state: &AppState, frame: &StoryFrame) -> usize {
+    let Ok(custom) = frame.to_custom_frame() else {
+        return 0;
+    };
+    let peers = audience(state);
+    for peer in &peers {
+        send_custom(state, peer, custom.clone());
+    }
+    peers.len()
+}
+
+/// Post a text story: store it, fan it out to the audience,
+/// return how many contacts it was queued for.
+///
+/// # Errors
+///
+/// Returns an error when stories are hidden (nobody would
+/// receive it) or the text is empty / too long.
+pub fn post_story(state: &AppState, text: &str, color_index: u8) -> anyhow::Result<usize> {
+    if story_privacy(state) == StoryPrivacy::Hidden {
+        anyhow::bail!(tr(
+            state,
+            "Stories are hidden — choose Contacts in Settings → Stories to post.",
+            "স্টোরি লুকানো আছে — পোস্ট করতে সেটিংস → স্টোরি থেকে যোগাযোগ বেছে নিন।",
+        ));
+    }
+    let frame = state
+        .story_book
+        .lock()
+        .map_err(|_| anyhow::anyhow!("story book unavailable"))?
+        .post_own(&state.local_peer_id, text, color_index, now_millis())
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    save_book(state);
+    Ok(fan_out(state, &frame))
+}
+
+/// Photo/video kind + MIME from a file extension, or `None`
+/// for anything that is not a story medium.
+fn story_media_type(path: &Path) -> Option<(StoryMediaKind, &'static str)> {
+    match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "jpg" | "jpeg" => Some((StoryMediaKind::Photo, "image/jpeg")),
+        "png" => Some((StoryMediaKind::Photo, "image/png")),
+        "webp" => Some((StoryMediaKind::Photo, "image/webp")),
+        "gif" => Some((StoryMediaKind::Photo, "image/gif")),
+        "mp4" => Some((StoryMediaKind::Video, "video/mp4")),
+        "webm" => Some((StoryMediaKind::Video, "video/webm")),
+        "mov" => Some((StoryMediaKind::Video, "video/quicktime")),
+        _ => None,
+    }
+}
+
+/// Post a photo/video story from a picked file: read + hash
+/// it, store it in the encrypted book, fan the
+/// ratchet-encrypted frame out to the audience. Photo
+/// dimensions come from the real decoder; an undecodable
+/// photo is refused instead of posting a broken card.
+///
+/// # Errors
+///
+/// Returns an error when stories are hidden, the file is not
+/// a photo/video, it is over the size cap, or a photo does
+/// not decode.
+pub fn post_media_story(state: &AppState, path: &Path, caption: &str) -> anyhow::Result<usize> {
+    if story_privacy(state) == StoryPrivacy::Hidden {
+        anyhow::bail!(tr(
+            state,
+            "Stories are hidden — choose Contacts in Settings → Stories to post.",
+            "স্টোরি লুকানো আছে — পোস্ট করতে সেটিংস → স্টোরি থেকে যোগাযোগ বেছে নিন।",
+        ));
+    }
+    let (kind, mime) = story_media_type(path).ok_or_else(|| {
+        anyhow::anyhow!(tr(
+            state,
+            "Choose a photo (jpg/png/webp/gif) or video (mp4/webm/mov).",
+            "ছবি (jpg/png/webp/gif) বা ভিডিও (mp4/webm/mov) বেছে নিন।",
+        ))
+    })?;
+    let bytes = std::fs::read(path)?;
+    let cap = match kind {
+        StoryMediaKind::Photo => MAX_STORY_PHOTO_BYTES,
+        StoryMediaKind::Video => MAX_STORY_VIDEO_BYTES,
+    };
+    if bytes.len() > cap {
+        anyhow::bail!(
+            "{} ({} MiB)",
+            tr(
+                state,
+                "Story media is too large, max",
+                "স্টোরির মিডিয়া খুব বড়, সর্বোচ্চ",
+            ),
+            cap / (1024 * 1024)
+        );
+    }
+    let (width, height) = if kind == StoryMediaKind::Photo {
+        let decoded = image::load_from_memory(&bytes).map_err(|_| {
+            anyhow::anyhow!(tr(state, "That photo could not be read.", "ছবিটি পড়া যায়নি।",))
+        })?;
+        (decoded.width(), decoded.height())
+    } else {
+        (0, 0)
+    };
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("story")
+        .chars()
+        .take(128)
+        .collect::<String>()
+        .replace(['/', '\\'], "_");
+    let media = StoryMedia::from_bytes(kind, mime, &file_name, width, height, 0, &bytes);
+    let frame = state
+        .story_book
+        .lock()
+        .map_err(|_| anyhow::anyhow!("story book unavailable"))?
+        .post_own_media(&state.local_peer_id, caption, media, now_millis())
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    save_book(state);
+    Ok(fan_out(state, &frame))
+}
+
+/// Pick a photo/video with the native picker (worker thread:
+/// the picker blocks) and post it as a story with the
+/// composer's caption text.
+fn pick_and_post_media(weak: &Weak<AppWindow>, state: &Arc<AppState>, caption: String) {
+    let weak_done = weak.clone();
+    let state_work = state.clone();
+    let state_done = state.clone();
+    run_in_background(
+        weak.clone(),
+        move || -> anyhow::Result<bool> {
+            let dialog = robius_file_picker::FileDialog::new().add_filter(
+                "Photo or video",
+                &["jpg", "jpeg", "png", "webp", "gif", "mp4", "webm", "mov"],
+            );
+            let local = run_picker_blocking(|tx| {
+                dialog.pick_file(move |result| {
+                    let _ = tx.send(local_file_from_picked(result));
+                })
+            })?;
+            let Some(local) = local else {
+                return Ok(false);
+            };
+            post_media_story(&state_work, local.path(), &caption)?;
+            Ok(true)
+        },
+        move |app, result| match result {
+            Ok(true) => {
+                app.set_story_draft(SharedString::from(""));
+                app.set_story_error(SharedString::from(""));
+                app.set_story_composer_visible(false);
+                refresh_stories_row(app, &state_done);
+                open_story(app, &state_done, &state_done.local_peer_id.clone());
+            }
+            Ok(false) => {}
+            Err(e) => {
+                app.set_story_error(SharedString::from(localise_ui(e.to_string())));
+            }
+        },
+    );
+    let _ = weak_done;
+}
+
+// ---- in-app video player (no system player) ----
+
+/// Shared control between UI callbacks and playback thread.
+struct PlayerControl {
+    player: std::sync::Mutex<aether_media::VideoPlayer>,
+    seek: std::sync::Mutex<Option<u64>>,
+    stop: std::sync::atomic::AtomicBool,
+}
+
+static PLAYER: std::sync::Mutex<Option<Arc<PlayerControl>>> = std::sync::Mutex::new(None);
+
+fn player_control() -> Option<Arc<PlayerControl>> {
+    PLAYER.lock().ok().and_then(|g| g.clone())
+}
+
+/// Stop playback (viewer closed / story changed) and reset UI.
+pub(crate) fn stop_player(app: Option<&AppWindow>) {
+    if let Ok(mut guard) = PLAYER.lock()
+        && let Some(control) = guard.take()
+    {
+        control
+            .stop
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    if let Some(app) = app {
+        app.set_player_state(SharedString::from("idle"));
+        app.set_player_has_frame(false);
+        app.set_player_progress(0.0);
+        app.set_player_time_label(SharedString::from(""));
+        app.set_player_error(SharedString::from(""));
+        app.set_player_controls_visible(true);
+    }
+}
+
+fn player_state_code(state: aether_media::PlayerState) -> &'static str {
+    match state {
+        aether_media::PlayerState::Buffering => "buffering",
+        aether_media::PlayerState::Playing => "playing",
+        aether_media::PlayerState::Paused => "paused",
+        aether_media::PlayerState::Ended => "ended",
+        aether_media::PlayerState::Failed => "failed",
+    }
+}
+
+fn render_player(app: &AppWindow, control: &PlayerControl) {
+    if let Ok(player) = control.player.lock() {
+        app.set_player_state(SharedString::from(player_state_code(player.state())));
+        app.set_player_progress(player.progress());
+        app.set_player_time_label(SharedString::from(player.position_label()));
+        app.set_player_muted(player.muted());
+        app.set_player_has_audio(player.has_audio());
+        app.set_player_controls_visible(player.controls_visible(now_millis()));
+        app.set_player_error(SharedString::from(
+            player.error().unwrap_or_default().to_string(),
+        ));
+    }
+}
+
+fn render_player_weak(weak: &Weak<AppWindow>, control: &Arc<PlayerControl>) {
+    let weak = weak.clone();
+    let control = control.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(app) = weak.upgrade() {
+            render_player(&app, &control);
+        }
+    });
+}
+
+/// Resample interleaved PCM to the speaker's rate/channels
+/// (linear; story audio, not call audio).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn resample_pcm(
+    pcm: &[i16],
+    rate: u32,
+    channels: u32,
+    out_rate: u32,
+    out_channels: u16,
+) -> Vec<i16> {
+    let in_ch = channels.max(1) as usize;
+    let frames = pcm.len() / in_ch;
+    if frames == 0 || rate == 0 {
+        return Vec::new();
+    }
+    let out_frames = (frames as u64 * u64::from(out_rate) / u64::from(rate)) as usize;
+    let mut out = Vec::with_capacity(out_frames * usize::from(out_channels));
+    for i in 0..out_frames {
+        let src = i * frames / out_frames.max(1);
+        for ch in 0..usize::from(out_channels) {
+            out.push(pcm[src * in_ch + ch.min(in_ch - 1)]);
+        }
+    }
+    out
+}
+
+/// Play the video story on screen in-app: decode in-process
+/// (Android MediaExtractor+MediaCodec), render frames into
+/// the viewer, Signal controls. Decrypted bytes go to an
+/// app-private cache file only so the extractor can seek;
+/// swept on close/change. Never a system player app.
+fn play_current_video(app: &AppWindow, state: &Arc<AppState>) {
+    let cursor = state
+        .story_cursor
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    let Some((author, index)) = cursor else {
+        return;
+    };
+    let story = state
+        .story_book
+        .lock()
+        .ok()
+        .and_then(|book| book.stories_of(&author, now_millis()).get(index).cloned());
+    let Some(media) = story.and_then(|story| story.media) else {
+        return;
+    };
+    if media.kind != StoryMediaKind::Video {
+        return;
+    }
+    let bytes = match media.decoded() {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            stop_player(Some(app));
+            app.set_player_state(SharedString::from("failed"));
+            app.set_player_error(SharedString::from(e.to_string()));
+            return;
+        }
+    };
+    let dir = state.data_dir.join("story-cache");
+    let ext = Path::new(&media.file_name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("mp4")
+        .to_ascii_lowercase();
+    let path = dir.join(format!("story.{ext}"));
+    if std::fs::create_dir_all(&dir).is_err() || std::fs::write(&path, &bytes).is_err() {
+        stop_player(Some(app));
+        app.set_player_state(SharedString::from("failed"));
+        app.set_player_error(SharedString::from("could not cache video"));
+        return;
+    }
+    play_video_path(app, state, path);
+}
+
+/// The one in-app player, shared by the story viewer and the
+/// chat media viewer: decode `path` in-process, render into
+/// the `player-*` UI properties, Signal controls, rotation
+/// metadata applied to every frame. Never a system player.
+pub(crate) fn play_video_path(app: &AppWindow, state: &Arc<AppState>, path: std::path::PathBuf) {
+    stop_player(Some(app));
+    let control = Arc::new(PlayerControl {
+        player: std::sync::Mutex::new(aether_media::VideoPlayer::new(0, false, now_millis())),
+        seek: std::sync::Mutex::new(None),
+        stop: std::sync::atomic::AtomicBool::new(false),
+    });
+    if let Ok(mut guard) = PLAYER.lock() {
+        *guard = Some(control.clone());
+    }
+    render_player(app, &control);
+    let weak = app.as_weak();
+    let _ = state;
+    std::thread::spawn(move || {
+        let fail = |control: &Arc<PlayerControl>, weak: &Weak<AppWindow>, msg: String| {
+            if let Ok(mut player) = control.player.lock() {
+                player.on_failed(msg, now_millis());
+            }
+            render_player_weak(weak, control);
+        };
+        #[cfg(target_os = "android")]
+        {
+            use aether_media::SpeakerSink as _;
+            use aether_media::android_player::{AndroidPlayer, PlayerEvent};
+            let mut player = match AndroidPlayer::open(&path) {
+                Ok(player) => player,
+                Err(e) => return fail(&control, &weak, e),
+            };
+            let info = player.info();
+            // Rotation metadata: extractor first, then the
+            // container tkhd matrix (some extractors omit it).
+            let mut rotation = info.rotation_degrees;
+            if rotation == 0
+                && std::fs::metadata(&path).is_ok_and(|m| m.len() <= 64 * 1024 * 1024)
+                && let Ok(bytes) = std::fs::read(&path)
+            {
+                rotation = aether_media::mp4_rotation_degrees(&bytes).unwrap_or(0);
+            }
+            if let Ok(mut core) = control.player.lock() {
+                *core = aether_media::VideoPlayer::new(
+                    info.duration_millis,
+                    info.has_audio,
+                    now_millis(),
+                );
+            }
+            render_player_weak(&weak, &control);
+            let speaker = aether_media::create_speaker().ok();
+            let mut epoch = std::time::Instant::now();
+            let mut base_millis: u64 = 0;
+            let mut paused_at: Option<std::time::Instant> = None;
+            loop {
+                if control.stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                if let Ok(mut seek) = control.seek.lock()
+                    && let Some(target) = seek.take()
+                {
+                    player.seek(target);
+                    base_millis = target;
+                    epoch = std::time::Instant::now();
+                    paused_at = None;
+                }
+                let paused = control
+                    .player
+                    .lock()
+                    .is_ok_and(|p| p.state() == aether_media::PlayerState::Paused);
+                if paused {
+                    if paused_at.is_none() {
+                        paused_at = Some(std::time::Instant::now());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    continue;
+                }
+                if let Some(at) = paused_at.take() {
+                    epoch += at.elapsed();
+                }
+                match player.next_event() {
+                    PlayerEvent::Ended => {
+                        if let Ok(mut core) = control.player.lock() {
+                            core.on_ended(now_millis());
+                        }
+                        render_player_weak(&weak, &control);
+                        break;
+                    }
+                    PlayerEvent::Video {
+                        rgba,
+                        width,
+                        height,
+                        pts_millis,
+                    } => {
+                        let due = base_millis.saturating_add(pts_millis);
+                        let elapsed = epoch.elapsed().as_millis() as u64;
+                        let media_now = base_millis + elapsed;
+                        if due > media_now + 5 {
+                            std::thread::sleep(std::time::Duration::from_millis(
+                                (due - media_now).min(100),
+                            ));
+                        }
+                        if let Ok(mut core) = control.player.lock() {
+                            core.on_first_frame(now_millis());
+                            core.on_position(due);
+                        }
+                        let (rgba, width, height) =
+                            aether_media::rotate_rgba_degrees(&rgba, width, height, rotation);
+                        let weak_frame = weak.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(app) = weak_frame.upgrade() {
+                                let buffer =
+                                    slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+                                        &rgba, width, height,
+                                    );
+                                app.set_player_frame(slint::Image::from_rgba8(buffer));
+                                app.set_player_has_frame(true);
+                            }
+                        });
+                        render_player_weak(&weak, &control);
+                    }
+                    PlayerEvent::Audio {
+                        pcm,
+                        sample_rate,
+                        channels,
+                        pts_millis,
+                    } => {
+                        if let Ok(mut core) = control.player.lock() {
+                            core.on_position(base_millis.saturating_add(pts_millis));
+                        }
+                        let audible = control.player.lock().is_ok_and(|p| p.audible());
+                        if audible && let Some(speaker) = &speaker {
+                            let out = resample_pcm(
+                                &pcm,
+                                sample_rate,
+                                channels,
+                                speaker.output_sample_rate(),
+                                speaker.output_channels(),
+                            );
+                            let _ = speaker.play_pcm(&out);
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = &path;
+            fail(
+                &control,
+                &weak,
+                "in-app video decode is not available on this platform yet".to_string(),
+            );
+        }
+    });
+}
+
+/// Remove decrypted story-video cache files (viewer closed,
+/// story changed, or expired): plaintext media must not
+/// outlive the viewing.
+fn clear_story_cache(state: &AppState) {
+    let dir = state.data_dir.join("story-cache");
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Handle a story custom frame. Returns `true` when the kind
+/// was ours. Blocked and non-contact senders are dropped
+/// before the book sees the frame, and hidden privacy drops
+/// everything (reciprocity: share nobody, see nobody).
+pub fn handle_frame(
+    state: &Arc<AppState>,
+    weak: &Weak<AppWindow>,
+    peer: &str,
+    custom: &CustomFrame,
+) -> bool {
+    let frame = match StoryFrame::from_custom_frame(custom) {
+        Ok(Some(frame)) => frame,
+        Ok(None) => return false,
+        Err(e) => {
+            warn!("bad story frame from {peer}: {e}");
+            return true;
+        }
+    };
+    if peer_is_blocked(state, peer)
+        || !story_privacy(state).may_see(peer_is_accepted_contact(state, peer))
+    {
+        return true;
+    }
+    let outcome = state
+        .story_book
+        .lock()
+        .map_or(StoryOutcome::Ignored, |mut book| {
+            book.apply_remote(peer, &state.local_peer_id, &frame, now_millis())
+        });
+    if outcome != StoryOutcome::Ignored {
+        save_book(state);
+        let weak = weak.clone();
+        let state = state.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(app) = weak.upgrade() {
+                refresh_chats(&app, &state);
+                // A view receipt / delete for the story on
+                // screen updates the viewer in place.
+                if app.get_story_viewer_visible() {
+                    show_current(&app, &state);
+                }
+            }
+        });
+    }
+    true
+}
+
+/// Refresh the Signal stories row from the book: sweep
+/// expired, one ring per author with live stories (unseen
+/// first), and the My-story tile state. Hidden privacy
+/// empties and hides the row entirely.
+pub fn refresh_stories_row(app: &AppWindow, state: &AppState) {
+    let now = now_millis();
+    let (rings, own_count) = state.story_book.lock().map_or((Vec::new(), 0), |mut book| {
+        if book.sweep(now) > 0 {
+            save_book_to(&state.store, &book);
+        }
+        (
+            book.rings(&state.local_peer_id, now),
+            book.own_stories(&state.local_peer_id, now).len(),
+        )
+    });
+    let enabled = story_privacy(state) != StoryPrivacy::Hidden;
+    app.set_stories_enabled(enabled);
+    app.set_my_story_count(i32::try_from(own_count).unwrap_or(0));
+    if !enabled {
+        app.set_stories(ModelRc::new(VecModel::from(Vec::<StoryItem>::new())));
+        return;
+    }
+    let items: Vec<StoryItem> = rings
+        .into_iter()
+        .map(|ring| {
+            let name = display_name_for(state, &ring.author);
+            let (_, online, _) = presence_for(state, &ring.author);
+            StoryItem {
+                peer_id: SharedString::from(ring.author.clone()),
+                initial: SharedString::from(
+                    name.chars()
+                        .next()
+                        .map_or_else(|| "?".to_string(), |c| c.to_uppercase().collect::<String>()),
+                ),
+                name: SharedString::from(name),
+                avatar_index: avatar_index(&ring.author),
+                online,
+                has_unseen: ring.has_unseen,
+                count: i32::try_from(ring.count).unwrap_or(0),
+            }
+        })
+        .collect();
+    app.set_stories(ModelRc::new(VecModel::from(items)));
+}
+
+/// Open the viewer on an author's stories, starting at the
+/// first unseen one (Signal behaviour).
+pub fn open_story(app: &AppWindow, state: &AppState, author: &str) {
+    let now = now_millis();
+    let start = state.story_book.lock().map_or(0, |book| {
+        book.stories_of(author, now)
+            .iter()
+            .position(|story| !book.is_seen(story.id))
+            .unwrap_or(0)
+    });
+    if let Ok(mut cursor) = state.story_cursor.lock() {
+        *cursor = Some((author.to_string(), start));
+    }
+    show_current(app, state);
+}
+
+/// My-story tile: view my live stories, or compose the
+/// first one when there are none.
+pub fn open_my_story(app: &AppWindow, state: &AppState) {
+    let own = state.story_book.lock().map_or(0, |book| {
+        book.own_stories(&state.local_peer_id, now_millis()).len()
+    });
+    if own > 0 {
+        open_story(app, state, &state.local_peer_id.clone());
+    } else {
+        app.set_story_error(SharedString::from(""));
+        app.set_story_composer_visible(true);
+    }
+}
+
+/// Render the story under the cursor; closes the viewer when
+/// it expired or was deleted under us. Marks others' stories
+/// seen and sends one opt-in view receipt per story.
+#[allow(clippy::too_many_lines)] // viewer render + seen/receipt bookkeeping
+pub fn show_current(app: &AppWindow, state: &AppState) {
+    let now = now_millis();
+    let cursor = state
+        .story_cursor
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    let Some((author, index)) = cursor else {
+        app.set_story_viewer_visible(false);
+        return;
+    };
+    let stories = state
+        .story_book
+        .lock()
+        .map_or(Vec::new(), |book| book.stories_of(&author, now));
+    if stories.is_empty() {
+        close_viewer(app, state);
+        refresh_stories_row(app, state);
+        return;
+    }
+    let index = index.min(stories.len() - 1);
+    if let Ok(mut guard) = state.story_cursor.lock() {
+        *guard = Some((author.clone(), index));
+    }
+    let story = &stories[index];
+    let is_mine = author == state.local_peer_id;
+    if !is_mine {
+        let first_seen = state
+            .story_book
+            .lock()
+            .is_ok_and(|mut book| book.mark_seen(story.id));
+        if first_seen {
+            save_book(state);
+            if view_receipts_on(state) {
+                let frame = StoryFrame {
+                    peer_id: state.local_peer_id.clone(),
+                    story_id: story.id,
+                    action: StoryAction::Viewed { viewed_millis: now },
+                };
+                if let Ok(custom) = frame.to_custom_frame() {
+                    send_custom(state, &author, custom);
+                }
+            }
+            refresh_stories_row(app, state);
+        }
+    }
+    let remaining_hours = story
+        .expires_millis()
+        .saturating_sub(now)
+        .div_ceil(3_600_000);
+    let viewers_text = if is_mine {
+        let viewers = state
+            .story_book
+            .lock()
+            .map_or(Vec::new(), |book| book.viewers_of(story.id));
+        if viewers.is_empty() {
+            tr(state, "No views yet", "এখনো কেউ দেখেনি").to_string()
+        } else {
+            let names: Vec<String> = viewers
+                .iter()
+                .map(|(peer, at)| format!("{} {}", display_name_for(state, peer), format_time(*at)))
+                .collect();
+            format!(
+                "{} {}: {}",
+                tr(state, "Seen by", "দেখেছেন"),
+                viewers.len(),
+                names.join(", ")
+            )
+        }
+    } else {
+        String::new()
+    };
+    app.set_story_viewer_name(SharedString::from(if is_mine {
+        tr(state, "My story", "আমার স্টোরি").to_string()
+    } else {
+        display_name_for(state, &author)
+    }));
+    app.set_story_viewer_time(SharedString::from(format!(
+        "{} · {} {}",
+        format_time(story.created_millis),
+        remaining_hours,
+        tr(state, "h left", "ঘণ্টা বাকি"),
+    )));
+    app.set_story_viewer_text(SharedString::from(story.text.clone()));
+    app.set_story_viewer_color(i32::from(story.color_index));
+    // Photo stories fill the card with the real decoded
+    // image; video stories show the in-app player tile
+    // (decoded in-process on tap). Caption overlays both.
+    stop_player(Some(app));
+    clear_story_cache(state);
+    let (has_image, is_video, media_label) = match &story.media {
+        Some(media) if media.kind == StoryMediaKind::Photo => {
+            let image = media
+                .decoded()
+                .ok()
+                .and_then(|bytes| {
+                    let ext = media.mime_type.rsplit('/').next().unwrap_or("jpeg");
+                    load_image_bytes(&bytes, Some(ext))
+                })
+                .unwrap_or_default();
+            let has = image.size().width > 0 && image.size().height > 0;
+            app.set_story_viewer_image(image);
+            (has, false, String::new())
+        }
+        Some(media) => {
+            app.set_story_viewer_image(slint::Image::default());
+            (
+                false,
+                true,
+                format!(
+                    "{} · {:.1} MiB",
+                    media.file_name,
+                    media.size_bytes as f64 / (1024.0 * 1024.0)
+                ),
+            )
+        }
+        None => {
+            app.set_story_viewer_image(slint::Image::default());
+            (false, false, String::new())
+        }
+    };
+    app.set_story_viewer_has_image(has_image);
+    app.set_story_viewer_is_video(is_video);
+    app.set_story_viewer_media_label(SharedString::from(media_label));
+    app.set_story_viewer_position(SharedString::from(format!(
+        "{} / {}",
+        index + 1,
+        stories.len()
+    )));
+    app.set_story_viewer_is_mine(is_mine);
+    app.set_story_viewer_viewers(SharedString::from(viewers_text));
+    app.set_story_viewer_visible(true);
+}
+
+/// Next story; past the author's last one, advance to the
+/// next ring (Signal), or close after the final author.
+pub fn story_next(app: &AppWindow, state: &AppState) {
+    let now = now_millis();
+    let cursor = state
+        .story_cursor
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    let Some((author, index)) = cursor else {
+        return;
+    };
+    let count = state
+        .story_book
+        .lock()
+        .map_or(0, |book| book.stories_of(&author, now).len());
+    if index + 1 < count {
+        if let Ok(mut guard) = state.story_cursor.lock() {
+            *guard = Some((author, index + 1));
+        }
+        show_current(app, state);
+        return;
+    }
+    if author != state.local_peer_id {
+        let rings = state
+            .story_book
+            .lock()
+            .map_or(Vec::new(), |book| book.rings(&state.local_peer_id, now));
+        if let Some(pos) = rings.iter().position(|ring| ring.author == author)
+            && let Some(next) = rings.get(pos + 1)
+        {
+            open_story(app, state, &next.author.clone());
+            return;
+        }
+    }
+    close_viewer(app, state);
+}
+
+/// Previous story within the same author.
+pub fn story_prev(app: &AppWindow, state: &AppState) {
+    let cursor = state
+        .story_cursor
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    if let Some((author, index)) = cursor
+        && index > 0
+    {
+        if let Ok(mut guard) = state.story_cursor.lock() {
+            *guard = Some((author, index - 1));
+        }
+        show_current(app, state);
+    }
+}
+
+pub fn close_viewer(app: &AppWindow, state: &AppState) {
+    stop_player(Some(app));
+    if let Ok(mut guard) = state.story_cursor.lock() {
+        *guard = None;
+    }
+    clear_story_cache(state);
+    app.set_story_viewer_visible(false);
+}
+
+/// Delete the own story on screen and tell the audience.
+fn delete_current(app: &AppWindow, state: &AppState) {
+    let now = now_millis();
+    let cursor = state
+        .story_cursor
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    let Some((author, index)) = cursor else {
+        return;
+    };
+    if author != state.local_peer_id {
+        return;
+    }
+    let story_id = state.story_book.lock().ok().and_then(|book| {
+        book.own_stories(&state.local_peer_id, now)
+            .get(index)
+            .map(|story| story.id)
+    });
+    let Some(story_id) = story_id else {
+        return;
+    };
+    let frame = state
+        .story_book
+        .lock()
+        .ok()
+        .and_then(|mut book| book.delete_own(&state.local_peer_id, story_id));
+    if let Some(frame) = frame {
+        save_book(state);
+        fan_out(state, &frame);
+    }
+    show_current(app, state);
+    refresh_stories_row(app, state);
+}
+
+fn persist_extra(state: &AppState, mutate: impl FnOnce(&mut crate::ExtraSettings)) {
+    let mut extra = state
+        .extra_settings
+        .lock()
+        .map_or_else(|_| crate::ExtraSettings::default(), |guard| guard.clone());
+    mutate(&mut extra);
+    if let Err(e) = save_extra_settings(&state.store, &state.data_dir, &extra) {
+        warn!("could not save story settings: {e}");
+    }
+    if let Ok(mut guard) = state.extra_settings.lock() {
+        *guard = extra;
+    }
+}
+
+/// Wire every story callback (row, viewer, composer,
+/// settings privacy + view receipts).
+#[allow(clippy::too_many_lines)] // one callback registration per story control
+pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_open_story(move |peer_id| {
+        if let Some(app) = weak.upgrade() {
+            open_story(&app, &state_clone, peer_id.as_str());
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_open_my_story(move || {
+        if let Some(app) = weak.upgrade() {
+            open_my_story(&app, &state_clone);
+        }
+    });
+
+    let weak = app.as_weak();
+    app.on_open_story_composer(move || {
+        if let Some(app) = weak.upgrade() {
+            app.set_story_error(SharedString::from(""));
+            app.set_story_composer_visible(true);
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_post_story(move |text, color| {
+        let Some(app) = weak.upgrade() else {
+            return;
+        };
+        let color_index = u8::try_from(color).unwrap_or(0);
+        match post_story(&state_clone, text.as_str(), color_index) {
+            Ok(_) => {
+                app.set_story_draft(SharedString::from(""));
+                app.set_story_error(SharedString::from(""));
+                app.set_story_composer_visible(false);
+                refresh_stories_row(&app, &state_clone);
+                open_story(&app, &state_clone, &state_clone.local_peer_id.clone());
+            }
+            Err(e) => {
+                app.set_story_error(SharedString::from(localise_ui(e.to_string())));
+            }
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_pick_story_media(move |caption| {
+        pick_and_post_media(&weak, &state_clone, caption.to_string());
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_play_story_video(move || {
+        if let Some(app) = weak.upgrade() {
+            play_current_video(&app, &state_clone);
+        }
+    });
+
+    let weak = app.as_weak();
+    app.on_player_toggle(move || {
+        if let (Some(app), Some(control)) = (weak.upgrade(), player_control()) {
+            let seek = control
+                .player
+                .lock()
+                .ok()
+                .and_then(|mut p| p.toggle_play(now_millis()));
+            if let Some(target) = seek
+                && let Ok(mut slot) = control.seek.lock()
+            {
+                *slot = Some(target);
+            }
+            render_player(&app, &control);
+        }
+    });
+    let weak = app.as_weak();
+    app.on_player_seek(move |fraction| {
+        if let (Some(app), Some(control)) = (weak.upgrade(), player_control()) {
+            let seek = control
+                .player
+                .lock()
+                .ok()
+                .and_then(|mut p| p.seek_fraction(fraction, now_millis()));
+            if let Some(target) = seek
+                && let Ok(mut slot) = control.seek.lock()
+            {
+                *slot = Some(target);
+            }
+            render_player(&app, &control);
+        }
+    });
+    let weak = app.as_weak();
+    app.on_player_toggle_mute(move || {
+        if let (Some(app), Some(control)) = (weak.upgrade(), player_control()) {
+            if let Ok(mut p) = control.player.lock() {
+                p.toggle_mute(now_millis());
+            }
+            render_player(&app, &control);
+        }
+    });
+    let weak = app.as_weak();
+    app.on_player_tap(move || {
+        if let (Some(app), Some(control)) = (weak.upgrade(), player_control()) {
+            if let Ok(mut p) = control.player.lock() {
+                p.note_tap(now_millis());
+            }
+            render_player(&app, &control);
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_delete_story(move || {
+        if let Some(app) = weak.upgrade() {
+            delete_current(&app, &state_clone);
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_story_next(move || {
+        if let Some(app) = weak.upgrade() {
+            story_next(&app, &state_clone);
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_story_prev(move || {
+        if let Some(app) = weak.upgrade() {
+            story_prev(&app, &state_clone);
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_close_story_viewer(move || {
+        if let Some(app) = weak.upgrade() {
+            close_viewer(&app, &state_clone);
+            refresh_stories_row(&app, &state_clone);
+        }
+    });
+
+    // Story privacy (Settings → Stories): persist at once,
+    // apply live. Going hidden also closes any open viewer
+    // and empties the row — reciprocity, immediately.
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_story_privacy_changed(move |choice| {
+        let stored = if choice.as_str() == "hidden" {
+            "hidden"
+        } else {
+            "contacts"
+        }
+        .to_string();
+        persist_extra(&state_clone, |extra| {
+            extra.story_privacy.clone_from(&stored);
+        });
+        if let Some(app) = weak.upgrade() {
+            app.set_story_privacy(SharedString::from(stored));
+            if story_privacy(&state_clone) == StoryPrivacy::Hidden {
+                close_viewer(&app, &state_clone);
+                app.set_story_composer_visible(false);
+            }
+            refresh_stories_row(&app, &state_clone);
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_story_view_receipts_changed(move |on| {
+        persist_extra(&state_clone, |extra| {
+            extra.story_view_receipts = on;
+        });
+        if let Some(app) = weak.upgrade() {
+            app.set_story_view_receipts(on);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn book_persists_in_encrypted_store_and_sweeps_expired() {
+        let dir = std::env::temp_dir().join(format!("aether-stories-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = aether_store::Store::open(dir.join("aether.db"), [9u8; 32]).unwrap();
+        let mut book = StoryBook::new();
+        book.post_own("me", "secret story text", 2, now_millis())
+            .unwrap();
+        save_book_to(&store, &book);
+        assert_eq!(load_story_book(&store, &dir), book);
+        // No plaintext side file is ever written.
+        assert!(!dir.join("stories.json").exists());
+        // Media stories persist encrypted too, bytes intact.
+        let media = StoryMedia::from_bytes(
+            StoryMediaKind::Video,
+            "video/mp4",
+            "clip.mp4",
+            0,
+            0,
+            0,
+            &[0u8, 1, 2, 3],
+        );
+        book.post_own_media("me", "", media, now_millis()).unwrap();
+        save_book_to(&store, &book);
+        let loaded = load_story_book(&store, &dir);
+        assert_eq!(loaded, book);
+        assert_eq!(
+            loaded.own_stories("me", now_millis())[1]
+                .media
+                .as_ref()
+                .unwrap()
+                .decoded()
+                .unwrap(),
+            vec![0u8, 1, 2, 3]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

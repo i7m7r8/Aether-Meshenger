@@ -103,12 +103,28 @@ static PUSH_EVENT_TX: Mutex<Option<std::sync::mpsc::Sender<PushEvent>>> = Mutex:
 static PUSH_NATIVES_REGISTERED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Build a [`PushManager`] for `data_dir` with the platform
-/// backends: Android JNI notification + ringtone, desktop
-/// `notify-send` + no ringtone.
+/// Build a [`PushManager`] with the platform backends:
+/// Android JNI notification + ringtone, desktop
+/// `notify-send` + no ringtone. The registration state lives
+/// in the encrypted store (audit C5); a legacy plaintext
+/// `push-state.json` in `data_dir` is migrated and deleted
+/// on load, and every save deletes any leftover.
 #[must_use]
-pub fn new_push_manager(data_dir: &std::path::Path) -> PushManager {
-    PushManager::new(data_dir, platform_notifier(), platform_ringtone())
+pub fn new_push_manager(
+    store: Arc<aether_store::Store>,
+    data_dir: &std::path::Path,
+) -> PushManager {
+    let state = crate::load_push_state(&store, data_dir);
+    let data_dir = data_dir.to_path_buf();
+    PushManager::new_with_state(
+        state,
+        Arc::new(move |state| {
+            crate::save_push_state_to(&store, &data_dir, state)
+                .map_err(|e| aether_push::PushError::Storage(std::io::Error::other(e.to_string())))
+        }),
+        platform_notifier(),
+        platform_ringtone(),
+    )
 }
 
 /// The platform local notifier: Android JNI on Android,

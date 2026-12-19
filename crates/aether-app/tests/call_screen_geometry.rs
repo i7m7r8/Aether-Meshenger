@@ -115,27 +115,52 @@ fn set_connected_call(app: &AppWindow, video: bool, remote_live: bool) {
 }
 
 /// The bottom control strip (narrow 360x800): the overlaid bar
-/// starts around y 640 (status line + 2x2 grid + padding). The
-/// End call button is red; Signal-style controls are centred pills.
-fn assert_controls_visible(counts: &Counts) {
+/// is the bottom 196px; the strip sampled here (y 640..800)
+/// holds the status line and the single Signal-style control
+/// row. The End call circle is red and sits in that row.
+///
+/// `span` states (video: mute / camera / share / end, plus
+/// speaker on Android) spread evenly across the bar, so the
+/// painted controls must reach near both edges. The desktop
+/// audio state has only mute + end (speaker is Android-only,
+/// camera/share are video-only): two circles spread evenly are
+/// legitimately centred (painted x ≈ 89..271), so that state
+/// asserts centring/symmetry instead of a fake full span. On a
+/// phone the audio row is mute / speaker / end and does span.
+fn assert_controls_visible(counts: &Counts, span: bool) {
     assert!(
         counts.red > 500,
         "End call button should paint in the bottom strip, got {} red pixels",
         counts.red
     );
-    // Signal-style centred pill controls over a translucent scrim:
-    // the painted controls are centred, not edge-to-edge. They must
-    // span most of the 360px width and sit roughly symmetrically.
-    assert!(
-        counts.min_x <= 80,
-        "bottom controls should start near the left, leftmost painted x is {}",
-        counts.min_x
-    );
-    assert!(
-        counts.max_x >= 280,
-        "bottom controls should reach near the right, rightmost painted x is {}",
-        counts.max_x
-    );
+    if span {
+        assert!(
+            counts.min_x <= 80,
+            "bottom controls should start near the left, leftmost painted x is {}",
+            counts.min_x
+        );
+        assert!(
+            counts.max_x >= 280,
+            "bottom controls should reach near the right, rightmost painted x is {}",
+            counts.max_x
+        );
+    } else {
+        assert!(
+            counts.min_x >= 40 && counts.min_x <= 120,
+            "centred audio controls should start left of centre, leftmost painted x is {}",
+            counts.min_x
+        );
+        assert!(
+            counts.max_x >= 240 && counts.max_x <= 320,
+            "centred audio controls should end right of centre, rightmost painted x is {}",
+            counts.max_x
+        );
+        let mid = (counts.min_x + counts.max_x) / 2;
+        assert!(
+            (160..=200).contains(&mid),
+            "audio controls should be centred on the 360px screen, painted midpoint x is {mid}"
+        );
+    }
 }
 
 #[test]
@@ -233,7 +258,7 @@ fn call_screen_video_fills_narrow_phone_and_controls_visible() {
         header_bright > 200,
         "call duration + peer name should paint white in the header, got {header_bright} bright pixels"
     );
-    assert_controls_visible(&full);
+    assert_controls_visible(&full, true);
 
     // Swapped (PiP tapped): the local preview now fills the big
     // view and the controls still paint — the swap must not
@@ -246,7 +271,7 @@ fn call_screen_video_fills_narrow_phone_and_controls_visible() {
         "swapped call screen should still paint, got {} painted pixels",
         swapped.non_bg
     );
-    assert_controls_visible(&swapped);
+    assert_controls_visible(&swapped, true);
     app.set_call_video_swapped(false);
 
     // Video call, remote video NOT arrived yet: no fake frame.
@@ -254,7 +279,7 @@ fn call_screen_video_fills_narrow_phone_and_controls_visible() {
     // video…" text (a few thousand bright pixels at most), never
     // a full-screen bright box pretending to be video. The band
     // stops at y 540 because the bottom control bar starts at
-    // y 552 (248px bar on narrow); the bar's white status text
+    // y 604 (196px bar on narrow); the bar's white status text
     // and button glyphs are not video.
     set_connected_call(&app, true, false);
     show_call(&app);
@@ -288,7 +313,7 @@ fn call_screen_video_fills_narrow_phone_and_controls_visible() {
         "waiting state should show the blue avatar ring, got {} blue pixels",
         band.1
     );
-    assert_controls_visible(&waiting);
+    assert_controls_visible(&waiting, true);
 
     // Audio call: no video area at all — the centred avatar
     // paints (blue ring in the middle band) and the same bottom
@@ -326,7 +351,7 @@ fn call_screen_video_fills_narrow_phone_and_controls_visible() {
         "audio call should show the centred blue avatar ring, got {} blue pixels",
         center.1
     );
-    assert_controls_visible(&audio);
+    assert_controls_visible(&audio, false);
 
     // Wide window: the video stage still fills the main area
     // (sidebar takes 272px; the stage is the remaining 828px).

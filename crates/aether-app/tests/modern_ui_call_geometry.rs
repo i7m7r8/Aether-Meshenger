@@ -110,7 +110,8 @@ fn call_refinements_paint_without_shrinking_the_call_screen() {
         "call duration + peer name should paint white in the header, got {header_bright} bright pixels"
     );
     // PiP: the local preview floats bottom-right above the
-    // control bar (108x72 at 360px, x ~236..344, y ~556..628).
+    // control bar (108x72 at 360px, x ~236..344, y ~520..592
+    // with the 196px Signal control bar).
     // Its QR frame paints bright; the black stage around it
     // does not.
     let buf = app.window().take_snapshot().expect("take_snapshot failed");
@@ -144,43 +145,37 @@ fn call_refinements_paint_without_shrinking_the_call_screen() {
         "refined call screen should still paint, got {whole} painted pixels"
     );
 
-    // Dark red #7f1d1d (r 127, g 29, b 29): only a muted Mute
-    // button paints it in the bottom strip (y 620..800). The
-    // End call button is brighter red (#dc2626, r 220) and is
-    // excluded by the r < 160 bound.
-    let dark_red = |p: slint::Rgba8Pixel| p.r > 100 && p.r < 160 && p.g < 60 && p.b < 60;
-    let unmuted = count_in_band(&app, 620, 800, dark_red);
+    // Active teal #00D09C (r 0, g 208, b 156): only an active
+    // toggle circle paints it in the bottom strip (y 620..800).
+    // The End call circle is red and the idle circles are
+    // translucent white, so neither matches.
+    let active_teal = |p: slint::Rgba8Pixel| p.r < 80 && p.g > 150 && p.b > 90 && p.b < 210;
+    let unmuted = count_in_band(&app, 620, 800, active_teal);
     assert!(
         unmuted < 500,
-        "unmuted call should not paint the muted tint, got {unmuted} dark-red pixels"
+        "unmuted call should not paint the active tint, got {unmuted} teal pixels"
     );
     app.set_call_muted(true);
     tick(200);
-    let muted = count_in_band(&app, 620, 800, dark_red);
+    let muted = count_in_band(&app, 620, 800, active_teal);
     assert!(
-        muted > 2_000,
-        "muted call should tint the Mute button dark red, got {muted} dark-red pixels"
+        muted > 1_000,
+        "muted call should tint the Mute button teal, got {muted} teal pixels"
     );
     app.set_call_muted(false);
+    tick(200);
 
-    // Share blue: the sharing Share button paints accent-deep
-    // blue (Signal blue darkened: b well above r, g low). The
-    // idle button is dark grey (#333537, b barely above r).
-    // (u16 casts: `p.r + 25` on u8 would overflow for bright
-    // pixels in debug builds.)
-    let share_blue = |p: slint::Rgba8Pixel| {
-        u16::from(p.b) > 60 && u16::from(p.b) > u16::from(p.r) + 25 && p.g < 90 && p.r < 60
-    };
-    let idle = count_in_band(&app, 620, 800, share_blue);
+    // Sharing: the same active teal on the Share circle.
+    let idle = count_in_band(&app, 620, 800, active_teal);
     assert!(
         idle < 500,
-        "idle call should not paint the sharing tint, got {idle} share-blue pixels"
+        "idle call should not paint the sharing tint, got {idle} teal pixels"
     );
     app.set_call_sharing_screen(true);
     tick(200);
-    let sharing = count_in_band(&app, 620, 800, share_blue);
+    let sharing = count_in_band(&app, 620, 800, active_teal);
     assert!(
-        sharing > 2_000,
-        "sharing call should tint the Share button, got {sharing} share-blue pixels"
+        sharing > 1_000,
+        "sharing call should tint the Share button teal, got {sharing} teal pixels"
     );
 }
