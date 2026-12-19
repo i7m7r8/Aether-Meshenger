@@ -33,7 +33,7 @@ use aether_messaging::location::{LiveLocationShare, LocationSource};
 use aether_messaging::location_trail::{
     Geofence, GeofenceAlert, GeofenceSide, GeofenceTrigger, GpxExportError, GpxExportOptions,
     GpxImport, GpxImportError, LocationTrail, SharePrecision, TrailMapProjection, TrailPoint,
-    compass_label, read_gpx, trail_map_projection, write_gpx,
+    compass_label, elevation_profile, read_gpx, trail_map_projection, write_gpx,
 };
 use serde::{Deserialize, Serialize};
 use slint::{
@@ -266,6 +266,11 @@ pub(crate) struct SavedTrailPoint {
     pub accuracy_meters: f64,
     /// Source code: 0 GPS, 1 network, 2 manual.
     pub source_code: u8,
+    /// Elevation in metres when the point carried one.
+    /// Defaults `None` for books written before elevation
+    /// profiles existed.
+    #[serde(default)]
+    pub elevation_m: Option<f64>,
     /// When this device received the point, unix millis.
     pub at_millis: u64,
 }
@@ -281,6 +286,7 @@ impl SavedTrailPoint {
                 LocationSource::Network => 1,
                 LocationSource::Manual => 2,
             },
+            elevation_m: point.elevation_m,
             at_millis: point.at_millis,
         }
     }
@@ -297,6 +303,7 @@ impl SavedTrailPoint {
             lon: self.lon,
             accuracy_meters: self.accuracy_meters,
             source,
+            elevation_m: self.elevation_m,
             at_millis: self.at_millis,
         })
     }
@@ -559,6 +566,7 @@ pub(crate) fn refresh_saved_trail_items(app: &AppWindow, state: &AppState) {
                 continue;
             };
             let map = trail_map_render(Some(&core), &[], bn);
+            let profile = elevation_profile_render(Some(&core), bn);
             let distance = if trail.total_distance_m < 1_000.0 {
                 format!("{:.0} m", trail.total_distance_m)
             } else {
@@ -613,6 +621,14 @@ pub(crate) fn refresh_saved_trail_items(app: &AppWindow, state: &AppState) {
                         .unwrap_or_default(),
                 ),
                 map: map.map(|render| render.image).unwrap_or_default(),
+                has_profile: profile.is_some(),
+                profile_note: SharedString::from(
+                    profile
+                        .as_ref()
+                        .map(|render| render.note.clone())
+                        .unwrap_or_default(),
+                ),
+                profile: profile.map(|render| render.image).unwrap_or_default(),
             });
         }
     }
@@ -999,6 +1015,141 @@ pub(crate) fn trail_map_render(
         )
     };
     Some(TrailMapRender {
+        image: Image::from_rgba8(buffer),
+        note,
+    })
+}
+
+/// Rendered elevation profile plus its honest caption.
+pub(crate) struct ElevationProfileRender {
+    /// The profile image (transparent background).
+    pub image: Image,
+    /// Caption: gain/loss, range, current height, coverage.
+    pub note: String,
+}
+
+/// Profile raster height; width matches the map raster so
+/// the shared disc/line helpers (bound to the map width)
+/// draw it correctly.
+const PROFILE_HEIGHT: u32 = 160;
+
+/// Build the elevation profile for a trail row, or `None`
+/// when fewer than two points carry a height — no flat
+/// sea-level line is ever invented. The caption states the
+/// source honestly: GPS altitude / GPX elevation is
+/// approximate, and the coverage count says how many of the
+/// kept points the profile rests on.
+pub(crate) fn elevation_profile_render(
+    trail: Option<&LocationTrail>,
+    bn: bool,
+) -> Option<ElevationProfileRender> {
+    let profile = elevation_profile(trail?)?;
+    let mut pixels = vec![0u8; (MAP_WIDTH * PROFILE_HEIGHT * 4) as usize];
+    let (left, right) = (18.0, f64::from(MAP_WIDTH) - 18.0);
+    let (top, bottom) = (16.0, f64::from(PROFILE_HEIGHT) - 20.0);
+    // Frame the real range with breathing room; a nearly
+    // flat trail still gets a 10 m span so jitter does not
+    // draw as a mountain range.
+    let span = (profile.max_m - profile.min_m).max(10.0);
+    let mid = (profile.max_m + profile.min_m) / 2.0;
+    let (lo, hi) = (mid - span * 0.62, mid + span * 0.62);
+    let total_distance = profile
+        .samples
+        .last()
+        .map_or(0.0, |sample| sample.distance_m);
+    let last_index = (profile.samples.len() - 1) as f64;
+    let xy = |index: usize, distance_m: f64, elevation_m: f64| {
+        // Distance is the honest x-axis; a stationary trail
+        // (all samples at one spot) falls back to order.
+        let fraction = if total_distance > 1.0 {
+            distance_m / total_distance
+        } else {
+            index as f64 / last_index
+        };
+        (
+            left + fraction.clamp(0.0, 1.0) * (right - left),
+            bottom - (elevation_m - lo) / (hi - lo) * (bottom - top),
+        )
+    };
+    // Horizontal gridlines at min / mid / max.
+    for elevation in [profile.min_m, mid, profile.max_m] {
+        let (_, y) = xy(0, 0.0, elevation);
+        thick_line(&mut pixels, (left, y), (right, y), 0.6, GRID);
+    }
+    // Soft fill under the line, then the line itself.
+    let points: Vec<(f64, f64)> = profile
+        .samples
+        .iter()
+        .enumerate()
+        .map(|(index, sample)| xy(index, sample.distance_m, sample.elevation_m))
+        .collect();
+    for &(x, y) in &points {
+        thick_line(&mut pixels, (x, y), (x, bottom), 1.4, TRAIL_SOFT);
+    }
+    for pair in points.windows(2) {
+        thick_line(&mut pixels, pair[0], pair[1], 2.6, TRAIL);
+    }
+    // Highest point amber, lowest grey, current cobalt —
+    // the caption carries the numbers.
+    if let Some((index, _)) = profile
+        .samples
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.elevation_m.total_cmp(&b.1.elevation_m))
+    {
+        disc(&mut pixels, points[index].0, points[index].1, 5.0, FENCE);
+    }
+    if let Some((index, _)) = profile
+        .samples
+        .iter()
+        .enumerate()
+        .min_by(|a, b| a.1.elevation_m.total_cmp(&b.1.elevation_m))
+    {
+        disc(&mut pixels, points[index].0, points[index].1, 5.0, START);
+    }
+    if let Some(&(x, y)) = points.last() {
+        disc(&mut pixels, x, y, 7.5, (255, 255, 255, 255));
+        disc(&mut pixels, x, y, 5.0, TRAIL);
+    }
+    let buffer =
+        SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&pixels, MAP_WIDTH, PROFILE_HEIGHT);
+    let grade = match (
+        profile.steepest_ascent_percent,
+        profile.steepest_descent_percent,
+        bn,
+    ) {
+        (Some(up), Some(down), false) => format!(" · steepest +{up:.0}% / {down:.0}%"),
+        (Some(up), Some(down), true) => format!(" · সবচেয়ে খাড়া +{up:.0}% / {down:.0}%"),
+        (Some(up), None, false) => format!(" · steepest +{up:.0}%"),
+        (Some(up), None, true) => format!(" · সবচেয়ে খাড়া +{up:.0}%"),
+        (None, Some(down), false) => format!(" · steepest {down:.0}%"),
+        (None, Some(down), true) => format!(" · সবচেয়ে খাড়া {down:.0}%"),
+        (None, None, _) => String::new(),
+    };
+    let note = if bn {
+        format!(
+            "উচ্চতা ↑{:.0} মি ↓{:.0} মি · {:.0}–{:.0} মি · এখন {:.0} মি{grade} · {}টির মধ্যে {} পয়েন্টের উচ্চতা থেকে (GPS/GPX, আনুমানিক)",
+            profile.gain_m,
+            profile.loss_m,
+            profile.min_m,
+            profile.max_m,
+            profile.current_m,
+            profile.points_total,
+            profile.points_with_elevation,
+        )
+    } else {
+        format!(
+            "Elevation ↑{:.0} m ↓{:.0} m · {:.0}–{:.0} m · now {:.0} m{grade} · from {} of {} points (GPS/GPX height, approximate)",
+            profile.gain_m,
+            profile.loss_m,
+            profile.min_m,
+            profile.max_m,
+            profile.current_m,
+            profile.points_with_elevation,
+            profile.points_total,
+        )
+    };
+    Some(ElevationProfileRender {
         image: Image::from_rgba8(buffer),
         note,
     })
@@ -2053,6 +2204,7 @@ mod tests {
             lon: 90.4125,
             accuracy_meters: 10.0,
             source: LocationSource::Gps,
+            elevation_m: None,
             at_millis: at,
         };
         trail.record(point(23.8103, 0));
@@ -2112,6 +2264,7 @@ mod tests {
             lon,
             accuracy_meters: 10.0,
             source: LocationSource::Gps,
+            elevation_m: None,
             at_millis: at,
         };
         // Nothing received: no map, no fake empty street grid.
@@ -2147,6 +2300,37 @@ mod tests {
         let bn = trail_map_render(Some(&trail), &[], true).unwrap();
         assert!(bn.note.contains("স্কিম্যাটিক"), "{}", bn.note);
         assert!(bn.note.contains("ম্যাপ সার্ভারে"), "{}", bn.note);
+    }
+
+    #[test]
+    fn elevation_profile_render_needs_two_heights_and_captions_en_bn() {
+        let mut trail = LocationTrail::new();
+        let point = |lat: f64, at: u64, elevation_m: Option<f64>| TrailPoint {
+            lat,
+            lon: 90.4125,
+            accuracy_meters: 10.0,
+            source: LocationSource::Gps,
+            elevation_m,
+            at_millis: at,
+        };
+        // No heights: nothing rendered, no flat sea-level line.
+        trail.record(point(23.8103, 0, None));
+        trail.record(point(23.8203, 60_000, None));
+        assert!(elevation_profile_render(Some(&trail), false).is_none());
+        assert!(elevation_profile_render(None, false).is_none());
+        trail.record(point(23.8303, 120_000, Some(20.0)));
+        // One height is still not a profile.
+        assert!(elevation_profile_render(Some(&trail), false).is_none());
+        trail.record(point(23.8403, 180_000, Some(85.0)));
+        let en = elevation_profile_render(Some(&trail), false).unwrap();
+        assert!(en.note.contains("Elevation ↑65 m"), "{}", en.note);
+        assert!(en.note.contains("20–85 m"), "{}", en.note);
+        assert!(en.note.contains("now 85 m"), "{}", en.note);
+        assert!(en.note.contains("from 2 of 4 points"), "{}", en.note);
+        assert!(en.note.contains("approximate"), "{}", en.note);
+        let bn = elevation_profile_render(Some(&trail), true).unwrap();
+        assert!(bn.note.contains("উচ্চতা"), "{}", bn.note);
+        assert!(bn.note.contains("আনুমানিক"), "{}", bn.note);
     }
 
     #[test]
@@ -2250,6 +2434,7 @@ mod tests {
             lon: 90.4125,
             accuracy_meters: 10.0,
             source_code: 0,
+            elevation_m: None,
             at_millis: at,
         };
         // Default off: upsert writes nothing.
