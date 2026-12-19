@@ -288,26 +288,24 @@ fn push_unique(list: &mut Vec<String>, value: String) {
 }
 
 fn apply_raw_token(parsed: &mut ParsedQuery, raw: &str) {
-    // Nested `if`s, not let-chains: let-chains need edition
-    // 2024 and this workspace is edition 2021.
-    if let Some(rest) = raw.strip_prefix('-') {
-        if !rest.is_empty() {
-            for token in search_tokens(rest) {
-                push_unique(&mut parsed.excluded_terms, token);
-            }
-            return;
+    if let Some(rest) = raw.strip_prefix('-')
+        && !rest.is_empty()
+    {
+        for token in search_tokens(rest) {
+            push_unique(&mut parsed.excluded_terms, token);
         }
+        return;
     }
     for (prefix, slot) in [
         ("from:", &mut parsed.sender_id),
         ("in:", &mut parsed.conversation_id),
         ("kind:", &mut parsed.kind),
     ] {
-        if let Some(value) = raw.strip_prefix(prefix) {
-            if !value.is_empty() {
-                *slot = Some(value.to_string());
-                return;
-            }
+        if let Some(value) = raw.strip_prefix(prefix)
+            && !value.is_empty()
+        {
+            *slot = Some(value.to_string());
+            return;
         }
     }
     for token in search_tokens(raw) {
@@ -1108,19 +1106,18 @@ impl Store {
                 .terms
                 .iter()
                 .all(|term| term.chars().count() <= TYPO_INDEX_MAX_TERM_CHARS);
-        if indexable {
-            if let Some((candidate_ids, rarity)) =
+        if indexable
+            && let Some((candidate_ids, rarity)) =
                 self.smart_search_index_candidates(&parsed, conversation)?
-            {
-                let messages = self.get_messages_by_ids(&candidate_ids)?;
-                return Ok(own_scored(rank_messages_parsed(
-                    &parsed,
-                    &messages,
-                    options,
-                    now_millis,
-                    Some(rarity),
-                )));
-            }
+        {
+            let messages = self.get_messages_by_ids(&candidate_ids)?;
+            return Ok(own_scored(rank_messages_parsed(
+                &parsed,
+                &messages,
+                options,
+                now_millis,
+                Some(rarity),
+            )));
         }
         let messages = match conversation {
             Some(conversation_id) => self.list_messages_for(conversation_id)?,
@@ -1496,9 +1493,12 @@ mod tests {
         // Out-of-range tokens carry no variants: too short to
         // typo-match, or too long to index (long terms fall
         // back to the scan instead).
-        assert!(typo_index_variants("abc").is_empty());
-        assert!(typo_index_variants(&"a".repeat(TYPO_INDEX_MAX_TOKEN_CHARS + 1)).is_empty());
-        assert!(!typo_index_variants("abcd").is_empty());
+        assert_eq!(typo_index_variants("abc"), Vec::<String>::new());
+        assert_eq!(
+            typo_index_variants(&"a".repeat(TYPO_INDEX_MAX_TOKEN_CHARS + 1)),
+            Vec::<String>::new()
+        );
+        assert_ne!(typo_index_variants("abcd"), Vec::<String>::new());
     }
 
     #[test]
@@ -1584,7 +1584,7 @@ mod tests {
                     .smart_search_messages(query, options, NOW)
                     .unwrap()
                     .into_iter()
-                    .map(|r| (r.message.id, r.score, r.breakdown, r.matched_terms))
+                    .map(|r| (r.message.id.clone(), r.score, r.breakdown, r.matched_terms))
                     .collect();
                 let scanned: Vec<(String, i64, ScoreBreakdown, Vec<String>)> =
                     rank_messages(query, &all, options, NOW)

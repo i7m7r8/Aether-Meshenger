@@ -9,13 +9,17 @@ use aether_crypto::aead::{decrypt, derive_key, encrypt};
 use argon2::{Algorithm, Argon2, Params, Version};
 use rand::TryRng;
 use redb::{
-    Database, ReadableDatabase, ReadableTable, Table, TableDefinition, TableHandle,
-    WriteTransaction,
+    Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, Table, TableDefinition,
+    TableHandle, WriteTransaction,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::Result;
+
+/// Smart-search index result: candidate message ids plus the
+/// per-term rarity weights computed over the filtered universe.
+pub(crate) type SmartSearchCandidates = (Vec<String>, std::collections::HashMap<String, i64>);
 use crate::records::{
     ContactRecord, ConversationRecord, DraftRecord, EmojiSetRecord, GroupRecord, MediaRecord,
     MessageRecord, PendingGroupDeliveryRecord, PendingReactionRecord, PollRecord, ReactionRecord,
@@ -597,20 +601,24 @@ impl Store {
     ///
     /// Returns an error if the operation fails.
     pub fn open(path: impl AsRef<Path>, key: Zeroizing<[u8; 32]>) -> Result<Self> {
-        let store = Self::open_unverified(path, key.clone())?;
+        // The key is taken by value so the caller's copy is
+        // wiped on drop here; the store keeps its own copy
+        // under its lock. Internal helpers only borrow it.
+        let store = Self::open_unverified(path, &key)?;
         store.verify_or_seal_header(&key)?;
         store.migrate_pending_reaction_keys()?;
         store.migrate_word_index_v3()?;
         store.migrate_media_by_hash_v1()?;
         store.migrate_trigram_index_v1()?;
         store.migrate_typo_index_v1()?;
+        drop(key);
         Ok(store)
     }
 
     /// Open the database file and create tables, without key
     /// verification. Callers must verify/seal the header before
     /// returning the store to anyone.
-    fn open_unverified(path: impl AsRef<Path>, key: Zeroizing<[u8; 32]>) -> Result<Self> {
+    fn open_unverified(path: impl AsRef<Path>, key: &Zeroizing<[u8; 32]>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -658,7 +666,7 @@ impl Store {
         }
         let store = Self {
             db,
-            key: std::sync::RwLock::new(*key),
+            key: std::sync::RwLock::new(**key),
             path,
             contacts_generation: AtomicU64::new(0),
         };
@@ -772,7 +780,7 @@ impl Store {
     /// generating the salt for a new or migrated store.
     pub fn open_with_passphrase(path: impl AsRef<Path>, passphrase: &str) -> Result<Self> {
         // Placeholder key; replaced before the store is returned.
-        let store = Self::open_unverified(path, Zeroizing::new([0u8; 32]))?;
+        let store = Self::open_unverified(path, &Zeroizing::new([0u8; 32]))?;
         if let Some(header) = store.read_header()? {
             if header.mode != HEADER_MODE_PASSPHRASE {
                 return Err(crate::StoreError::Invalid(
@@ -822,7 +830,7 @@ impl Store {
             return Err(crate::StoreError::Invalid("wrong passphrase".into()));
         }
         *store.lock_key_write() = *legacy_key;
-        store.rekey_with_header(new_key, &header)?;
+        store.rekey_with_header(&new_key, &header)?;
         store.migrate_pending_reaction_keys()?;
         store.migrate_word_index_v3()?;
         store.migrate_media_by_hash_v1()?;
@@ -1046,7 +1054,7 @@ impl Store {
     ///
     /// The rewrite streams: inside one write transaction each
     /// table is walked in bounded key batches
-    /// ([`STREAM_BATCH_KEYS`]), and each record is decrypted
+    /// (`STREAM_BATCH_KEYS`), and each record is decrypted
     /// with the old key, re-encrypted under the new key and
     /// written back under the same key before the next record
     /// is touched. Peak memory is one batch of keys plus the
@@ -1082,16 +1090,19 @@ impl Store {
             0,
             &new_key,
         )?;
-        self.rekey_with_header(new_key, &header)
+        let result = self.rekey_with_header(&new_key, &header);
+        // Taken by value so the caller's copy wipes here.
+        drop(new_key);
+        result
     }
 
     /// [`Store::rekey`] with the header to seal in the same write
     /// transaction as the record rewrite, so a crash cannot leave
     /// records and header sealed under different keys.
-    fn rekey_with_header(&self, new_key: Zeroizing<[u8; 32]>, header: &StoreHeader) -> Result<()> {
+    fn rekey_with_header(&self, new_key: &Zeroizing<[u8; 32]>, header: &StoreHeader) -> Result<()> {
         let mut guard = self.lock_key_write();
         let old_key = Zeroizing::new(*guard);
-        if *old_key == *new_key {
+        if *old_key == **new_key {
             return Ok(());
         }
         // The word, trigram and typo indexes are keyed by
@@ -1102,7 +1113,7 @@ impl Store {
         // table streams past below; a failure anywhere drops
         // the transaction, restoring the old indexes with
         // everything else.
-        let subkeys = IndexSubkeys::derive(&new_key);
+        let subkeys = IndexSubkeys::derive(new_key);
         let txn = self.db.begin_write()?;
         {
             let mut word = txn.open_table(WORD_INDEX)?;
@@ -1155,7 +1166,7 @@ impl Store {
                         let mut aad = table.name().as_bytes().to_vec();
                         aad.push(b':');
                         aad.extend_from_slice(key.as_bytes());
-                        let ciphertext = encrypt(&new_key, &json, &aad)?;
+                        let ciphertext = encrypt(new_key, &json, &aad)?;
                         t.insert(key.as_str(), ciphertext.as_slice())?;
                     }
                 }
@@ -1173,7 +1184,7 @@ impl Store {
         }
         txn.commit()?;
         guard.zeroize();
-        *guard = *new_key;
+        *guard = **new_key;
         Ok(())
     }
 
@@ -1362,6 +1373,33 @@ impl Store {
         Ok(values.into_iter().collect())
     }
 
+    /// Denominator for smart-search rarity: every message
+    /// passing the filters (only the conversation filter
+    /// can be present on the indexed path).
+    fn smart_search_document_count(&self, conversation: Option<&str>) -> Result<usize> {
+        if let Some(conversation_id) = conversation {
+            let prefix = format!("{conversation_id}:");
+            let txn = self.db.begin_read()?;
+            let t = txn.open_table(MSG_BY_CONV)?;
+            let mut count = 0usize;
+            for item in t.range(prefix.as_str()..)? {
+                let (k, _) = item?;
+                if !k.value().starts_with(&prefix) {
+                    break;
+                }
+                count += 1;
+            }
+            Ok(count)
+        } else {
+            // Table metadata, not a scan: counting by
+            // iteration walked every message key on
+            // every smart search.
+            let txn = self.db.begin_read()?;
+            let t = txn.open_table(MESSAGES)?;
+            Ok(usize::try_from(t.len()?).unwrap_or(usize::MAX))
+        }
+    }
+
     /// Candidate message ids and rarity weights for a smart
     /// search, from the word/trigram/typo indexes alone —
     /// no message record is decrypted. The caller
@@ -1399,47 +1437,22 @@ impl Store {
         &self,
         parsed: &crate::smart_search::ParsedQuery,
         conversation: Option<&str>,
-    ) -> Result<Option<(Vec<String>, std::collections::HashMap<String, i64>)>> {
+    ) -> Result<Option<SmartSearchCandidates>> {
         let subkeys = {
             let guard = self.lock_key();
             IndexSubkeys::derive(&guard)
         };
-        // Denominator: every message passing the filters
-        // (only the conversation filter can be present).
-        let document_count = match conversation {
-            Some(conversation_id) => {
-                let prefix = format!("{conversation_id}:");
-                let txn = self.db.begin_read()?;
-                let t = txn.open_table(MSG_BY_CONV)?;
-                let mut count = 0usize;
-                for item in t.range(prefix.as_str()..)? {
-                    let (k, _) = item?;
-                    if !k.value().starts_with(&prefix) {
-                        break;
-                    }
-                    count += 1;
-                }
-                count
-            }
-            None => {
-                // Table metadata, not a scan: counting by
-                // iteration walked every message key on
-                // every smart search.
-                let txn = self.db.begin_read()?;
-                let t = txn.open_table(MESSAGES)?;
-                usize::try_from(t.len()?).unwrap_or(usize::MAX)
-            }
-        };
+        let document_count = self.smart_search_document_count(conversation)?;
         let mut candidate_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
         // Nominate entries, applying the conversation
         // filter from the index value. `false` return means
         // a legacy value blocked the filter: fall back.
-        let mut nominate = |entries: Vec<(String, String)>,
-                            candidate_ids: &mut std::collections::HashSet<String>|
+        let nominate = |entries: Vec<(String, String)>,
+                        candidate_ids: &mut std::collections::HashSet<String>|
          -> bool {
             for (id, entry_conversation) in entries {
                 match conversation {
-                    Some(wanted) if entry_conversation.is_empty() => return false,
+                    Some(_) if entry_conversation.is_empty() => return false,
                     Some(wanted) if entry_conversation != wanted => {}
                     _ => {
                         candidate_ids.insert(id);
@@ -2154,7 +2167,7 @@ impl Store {
             }
         }
         for message in self.get_messages_by_ids(&legacy_ids)? {
-            conversations.insert(message.conversation_id);
+            conversations.insert(message.conversation_id.clone());
         }
         Ok(conversations)
     }
@@ -2855,6 +2868,30 @@ impl Store {
     /// Returns an error if the operation fails.
     pub fn remove_scheduled_message(&self, id: &str) -> Result<()> {
         self.remove(SCHEDULED_MESSAGES, id)
+    }
+
+    /// Delete one media record (a cancelled scheduled send's
+    /// staged copy, once nothing references it). The caller
+    /// removes the local file; this only drops the record
+    /// and its hash index entry.
+    ///
+    /// # Errors
+    /// Returns an error if the operation fails.
+    pub fn delete_media(&self, id: &str) -> Result<()> {
+        let guard = self.lock_key();
+        let old = self.get_with_key::<MediaRecord>(MEDIA, id, &guard)?;
+        let txn = self.db.begin_write()?;
+        {
+            let mut t = txn.open_table(MEDIA)?;
+            t.remove(id)?;
+        }
+        if let Some(old) = &old {
+            let mut t = txn.open_table(MEDIA_BY_HASH)?;
+            let key = format!("{}:{}", old.blake3_hex, old.id);
+            t.remove(key.as_str())?;
+        }
+        txn.commit()?;
+        Ok(())
     }
 
     /// Store (or replace) the draft for one conversation. One row
@@ -3606,12 +3643,7 @@ mod tests {
                 .unwrap(),
             Some(peers)
         );
-        assert!(
-            store
-                .get_app_state::<String>("never-stored")
-                .unwrap()
-                .is_none()
-        );
+        assert_eq!(store.get_app_state::<String>("never-stored").unwrap(), None);
         // Rekey carries app-state blobs too (APP_STATE is a value
         // table), and the plaintext invite never hits disk.
         store.rekey(zeroize::Zeroizing::new([8u8; 32])).unwrap();
@@ -3833,7 +3865,7 @@ mod tests {
         // so a different derived key and header.
         let (_dir2, path2) = temp_db("passphrase-2");
         let store2 = Store::open_with_passphrase(&path2, "correct horse battery").unwrap();
-        let header1 = Store::open_unverified(&path, Zeroizing::new([0u8; 32]))
+        let header1 = Store::open_unverified(&path, &Zeroizing::new([0u8; 32]))
             .unwrap()
             .read_header()
             .unwrap()
@@ -3851,7 +3883,7 @@ mod tests {
     fn legacy_hkdf_passphrase_store_migrates() {
         let (_dir, path) = temp_db("legacy-passphrase");
         let legacy_key = derive_key(b"hunter2-hunter2", b"aether store", b"aether store key v1");
-        let legacy = Store::open_unverified(&path, legacy_key).unwrap();
+        let legacy = Store::open_unverified(&path, &legacy_key).unwrap();
         legacy
             .put_message(&message("m1", "conv-a", "old secret", 100))
             .unwrap();
@@ -3865,7 +3897,13 @@ mod tests {
         );
         // The old HKDF key no longer opens the migrated store.
         drop(migrated);
-        assert!(Store::open(&path, Zeroizing::new(legacy_key)).is_err());
+        assert!(
+            Store::open(
+                &path,
+                derive_key(b"hunter2-hunter2", b"aether store", b"aether store key v1")
+            )
+            .is_err()
+        );
         let reopened = Store::open_with_passphrase(&path, "hunter2-hunter2").unwrap();
         assert_eq!(
             reopened.get_message("m1").unwrap().unwrap().body,
@@ -4020,10 +4058,16 @@ mod tests {
         );
         assert_eq!(
             store.search_conversation_ids("স্কুলে ছুটি").unwrap(),
-            ["conv-b".to_string()].into_iter().collect()
+            std::iter::once("conv-b".to_string()).collect()
         );
-        assert!(store.search_conversation_ids("missing").unwrap().is_empty());
-        assert!(store.search_conversation_ids("   ").unwrap().is_empty());
+        assert_eq!(
+            store.search_conversation_ids("missing").unwrap(),
+            std::collections::HashSet::<String>::new()
+        );
+        assert_eq!(
+            store.search_conversation_ids("   ").unwrap(),
+            std::collections::HashSet::<String>::new()
+        );
     }
 
     #[test]
@@ -4062,11 +4106,9 @@ mod tests {
             let store = Store::open(&path, zeroize::Zeroizing::new([8u8; 32])).unwrap();
             assert_eq!(store.search_messages("স্কুলে").unwrap().len(), 1);
             let plain = format!("{}:", aether_crypto::hash::blake3_hex("স্কুলে".as_bytes()));
-            assert!(
-                store
-                    .index_keys_with_prefix(WORD_INDEX, &plain)
-                    .unwrap()
-                    .is_empty()
+            assert_eq!(
+                store.index_keys_with_prefix(WORD_INDEX, &plain).unwrap(),
+                Vec::<String>::new()
             );
             let plain_hash = plain.trim_end_matches(':');
             for table in [WORD_INDEX, TYPO_INDEX] {
@@ -4081,7 +4123,7 @@ mod tests {
             }
             assert_eq!(
                 store.search_conversation_ids("স্কুলে").unwrap(),
-                ["conv-a".to_string()].into_iter().collect()
+                std::iter::once("conv-a".to_string()).collect()
             );
         }
     }
@@ -4177,11 +4219,9 @@ mod tests {
         // a known trigram must not appear as a key prefix, or
         // the file alone would dictionary-reverse the bodies.
         let plain = format!("{}:", aether_crypto::hash::blake3_hex("স্কু".as_bytes()));
-        assert!(
-            store
-                .index_keys_with_prefix(TRIGRAM_INDEX, &plain)
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            store.index_keys_with_prefix(TRIGRAM_INDEX, &plain).unwrap(),
+            Vec::<String>::new()
         );
     }
 
@@ -4264,11 +4304,9 @@ mod tests {
             // prefix, or the file alone would
             // dictionary-reverse the vocabulary.
             let plain = format!("{}:", aether_crypto::hash::blake3_hex(b"lemn"));
-            assert!(
-                store
-                    .index_keys_with_prefix(TYPO_INDEX, &plain)
-                    .unwrap()
-                    .is_empty()
+            assert_eq!(
+                store.index_keys_with_prefix(TYPO_INDEX, &plain).unwrap(),
+                Vec::<String>::new()
             );
             // Simulate a store written before the typo
             // index: empty table, no marker.
@@ -4505,11 +4543,9 @@ mod tests {
                 .unwrap(),
             vec!["m1".to_string()]
         );
-        assert!(
-            store
-                .undelivered_reaction_message_ids(["m2"])
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            store.undelivered_reaction_message_ids(["m2"]).unwrap(),
+            Vec::<String>::new()
         );
     }
 

@@ -1,9 +1,4 @@
-#![expect(clippy::result_large_err)]
 //! Local-first encrypted storage for aether.
-//!
-//! `clippy::result_large_err` is allowed crate-wide: the error type
-//! wraps `redb::TransactionError`, which is inherently ~160 bytes,
-//! and boxing it would churn every store API for no benefit.
 //!
 //! Storage is a `redb` 5 database (file format v3) on the local
 //! device. A format-v2 file written by redb 2.6 is rejected with
