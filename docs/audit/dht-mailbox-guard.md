@@ -31,7 +31,11 @@ overwrite the real module there too.
 ## Guard
 
 `tools/check-dht-mailbox-guard.sh` — run before every
-push. It fails if any guarded file is a stub/tombstone,
+push, and enforced in CI as the `dht-guard` job in
+`.github/workflows/rust-ci.yml` (mirror:
+`docs/rust-ci-workflow.yml`), which `android-apk` needs,
+so a tombstoned tree can never produce a release APK.
+It fails if any guarded file is a stub/tombstone,
 if a module declaration vanished, if node-loop/send-path
 wiring (`poll`, `publish_queued`, `deposit_sos`,
 `queue_story`, `ensure_seeded`) vanished, or if a
