@@ -97,8 +97,7 @@ fn show_call(app: &AppWindow) {
 fn frame_image(seed: &str) -> slint::Image {
     let invite = format!("aether2:{seed}@192.168.0.101:40231#0123456789abcdef");
     aether::invite_qr_png(&invite)
-        .map(|png| slint::Image::load_from_data(&png, Some("png")).unwrap_or_default())
-        .unwrap_or_default()
+        .map_or_default(|png| slint::Image::load_from_data(&png, Some("png")).unwrap_or_default())
 }
 
 fn set_connected_call(app: &AppWindow, video: bool, remote_live: bool) {
@@ -155,7 +154,7 @@ fn assert_controls_visible(counts: &Counts, span: bool) {
             "centred audio controls should end right of centre, rightmost painted x is {}",
             counts.max_x
         );
-        let mid = (counts.min_x + counts.max_x) / 2;
+        let mid = usize::midpoint(counts.min_x, counts.max_x);
         assert!(
             (160..=200).contains(&mid),
             "audio controls should be centred on the 360px screen, painted midpoint x is {mid}"

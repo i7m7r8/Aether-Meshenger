@@ -12,6 +12,7 @@ use aether::talkback_bridge_app::{
 use slint::ComponentHandle;
 
 #[test]
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn snapshot_contains_labelled_bounded_nodes() {
     slint::platform::set_platform(Box::new(i_slint_backend_testing::TestingBackend::new(
         i_slint_backend_testing::TestingBackendOptions {
@@ -117,7 +118,7 @@ fn snapshot_contains_labelled_bounded_nodes() {
         );
         assert!(node.l >= 0 && node.t >= 0, "node on window: {node:?}");
         if node.password {
-            assert!(node.value.is_empty(), "password value leaked: {node:?}");
+            assert_eq!(node.value.len(), 0, "password value leaked: {node:?}");
         }
         // Long-press custom action contract: the bit and its
         // localised label always travel together, and the

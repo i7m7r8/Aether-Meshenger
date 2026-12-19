@@ -26,8 +26,7 @@ use slint::{ComponentHandle, SharedString};
 fn frame_image(seed: &str) -> slint::Image {
     let invite = format!("aether2:{seed}@192.168.0.101:40231#0123456789abcdef");
     aether::invite_qr_png(&invite)
-        .map(|png| slint::Image::load_from_data(&png, Some("png")).unwrap_or_default())
-        .unwrap_or_default()
+        .map_or_default(|png| slint::Image::load_from_data(&png, Some("png")).unwrap_or_default())
 }
 
 fn set_connected_call(app: &AppWindow) {
@@ -86,7 +85,6 @@ fn count_in_band(
 }
 
 #[test]
-#[expect(clippy::too_many_lines)]
 fn call_refinements_paint_without_shrinking_the_call_screen() {
     slint::platform::set_platform(Box::new(i_slint_backend_testing::TestingBackend::new(
         i_slint_backend_testing::TestingBackendOptions {
