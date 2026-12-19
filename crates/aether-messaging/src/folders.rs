@@ -22,12 +22,55 @@ pub const FOLDER_NAME_MAX_LEN: usize = 32;
 /// One folder, as derived from the conversations in it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FolderSummary {
-    /// Folder name.
+    /// Folder name (the casing first used for it).
     pub name: String,
-    /// Conversations in the folder.
+    /// Non-archived conversations in the folder.
     pub conversation_count: usize,
-    /// Unread messages across those conversations.
+    /// Archived conversations in the folder.
+    pub archived_count: usize,
+    /// Unread messages across the non-archived, unmuted
+    /// conversations — what a folder-tab badge should show.
+    /// Muted and archived chats never light the badge
+    /// (Telegram behaviour).
     pub unread_count: u32,
+}
+
+/// Smart-folder filter codes understood by [`matches_filter`],
+/// alongside `""` (all chats), `"Archived"` and a folder name.
+/// The `__` prefix can never be a folder name (see
+/// [`validate_folder_name`]), so codes and names never collide.
+pub const FILTER_UNREAD: &str = "__unread";
+/// Smart folder: group conversations only.
+pub const FILTER_GROUPS: &str = "__groups";
+/// Smart folder: broadcast channels only.
+pub const FILTER_CHANNELS: &str = "__channels";
+/// Smart folder: one-to-one (direct) conversations only.
+pub const FILTER_PERSONAL: &str = "__personal";
+
+/// Whether `conversation` belongs in the chat-list view named
+/// by `filter`: `""` = all non-archived chats, `"Archived"` =
+/// archived only, a `FILTER_*` smart folder, or a folder name
+/// (matched case-insensitively). Smart folders and named
+/// folders never show archived chats.
+#[must_use]
+pub fn matches_filter(conversation: &ConversationRecord, filter: &str) -> bool {
+    if filter == "Archived" {
+        return conversation.archived;
+    }
+    if conversation.archived {
+        return false;
+    }
+    match filter {
+        "" => true,
+        FILTER_UNREAD => conversation.unread_count > 0,
+        FILTER_GROUPS => conversation.kind == "group",
+        FILTER_CHANNELS => conversation.kind == "channel",
+        FILTER_PERSONAL => conversation.kind == "direct",
+        name => conversation
+            .folder
+            .as_deref()
+            .is_some_and(|folder| folder.eq_ignore_ascii_case(name)),
+    }
 }
 
 /// Validate a folder name: trimmed, non-empty, at most
@@ -55,6 +98,19 @@ pub fn validate_folder_name(name: &str) -> Result<String> {
             "folder name must not contain control characters".to_string(),
         ));
     }
+    // Reserved: smart-folder codes and the built-in tab names
+    // would make the chat-list filter ambiguous.
+    if trimmed.starts_with("__")
+        || [
+            "all", "archived", "unread", "groups", "channels", "personal",
+        ]
+        .iter()
+        .any(|reserved| trimmed.eq_ignore_ascii_case(reserved))
+    {
+        return Err(MessagingError::Invalid(format!(
+            "\"{trimmed}\" is a reserved folder name"
+        )));
+    }
     Ok(trimmed.to_string())
 }
 
@@ -81,19 +137,38 @@ pub fn list_folders(store: &Store) -> Result<Vec<FolderSummary>> {
         let Some(folder) = conversation.folder.as_ref() else {
             continue;
         };
-        match folders.iter_mut().find(|summary| &summary.name == folder) {
-            Some(summary) => {
-                summary.conversation_count += 1;
+        // Folder identity is case-insensitive: "Work" and
+        // "work" are one folder, shown with the first casing.
+        let summary = match folders
+            .iter_mut()
+            .find(|summary| summary.name.eq_ignore_ascii_case(folder))
+        {
+            Some(summary) => summary,
+            None => {
+                folders.push(FolderSummary {
+                    name: folder.clone(),
+                    conversation_count: 0,
+                    archived_count: 0,
+                    unread_count: 0,
+                });
+                folders.last_mut().expect("just pushed")
+            }
+        };
+        if conversation.archived {
+            summary.archived_count += 1;
+        } else {
+            summary.conversation_count += 1;
+            if !conversation.muted {
                 summary.unread_count += conversation.unread_count;
             }
-            None => folders.push(FolderSummary {
-                name: folder.clone(),
-                conversation_count: 1,
-                unread_count: conversation.unread_count,
-            }),
         }
     }
-    folders.sort_by(|a, b| a.name.cmp(&b.name));
+    folders.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.name.cmp(&b.name))
+    });
     Ok(folders)
 }
 
@@ -106,6 +181,21 @@ pub fn list_folders(store: &Store) -> Result<Vec<FolderSummary>> {
 /// conversation id.
 pub fn move_conversation(store: &Store, conversation_id: &str, folder: Option<&str>) -> Result<()> {
     let folder = folder.map(validate_folder_name).transpose()?;
+    // Canonicalise casing to an existing folder of the same
+    // name, so "work" joins "Work" instead of splitting it.
+    let folder = folder.map(|name| {
+        store
+            .list_conversations()
+            .ok()
+            .and_then(|conversations| {
+                conversations.into_iter().find_map(|other| {
+                    other
+                        .folder
+                        .filter(|existing| existing.eq_ignore_ascii_case(&name))
+                })
+            })
+            .unwrap_or(name)
+    });
     let Some(mut conversation) = find_conversation(store, conversation_id)? else {
         return Err(MessagingError::Invalid(format!(
             "unknown conversation: {conversation_id}"
@@ -128,7 +218,11 @@ pub fn rename_folder(store: &Store, old_name: &str, new_name: &str) -> Result<us
     let new_name = validate_folder_name(new_name)?;
     let mut moved = 0;
     for mut conversation in store.list_conversations()? {
-        if conversation.folder.as_deref() == Some(old_name) {
+        if conversation
+            .folder
+            .as_deref()
+            .is_some_and(|folder| folder.eq_ignore_ascii_case(old_name))
+        {
             conversation.folder = Some(new_name.clone());
             store.put_conversation(&conversation)?;
             moved += 1;
@@ -152,7 +246,11 @@ pub fn rename_folder(store: &Store, old_name: &str, new_name: &str) -> Result<us
 pub fn delete_folder(store: &Store, name: &str) -> Result<usize> {
     let mut unfiled = 0;
     for mut conversation in store.list_conversations()? {
-        if conversation.folder.as_deref() == Some(name) {
+        if conversation
+            .folder
+            .as_deref()
+            .is_some_and(|folder| folder.eq_ignore_ascii_case(name))
+        {
             conversation.folder = None;
             store.put_conversation(&conversation)?;
             unfiled += 1;
@@ -300,6 +398,61 @@ mod tests {
         assert!(archive_conversation(&store, "missing", true).is_err());
         assert_eq!(validate_folder_name("  ok  ").unwrap(), "ok");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn case_insensitive_identity_and_badge_rules() {
+        let (store, path) = test_store();
+        let mut muted = conversation("c2", None, 5, false);
+        muted.muted = true;
+        let archived = conversation("c3", None, 7, true);
+        store
+            .put_conversation(&conversation("c1", None, 2, false))
+            .unwrap();
+        store.put_conversation(&muted).unwrap();
+        store.put_conversation(&archived).unwrap();
+        move_conversation(&store, "c1", Some("Work")).unwrap();
+        move_conversation(&store, "c2", Some("work")).unwrap();
+        move_conversation(&store, "c3", Some("WORK")).unwrap();
+        let folders = list_folders(&store).unwrap();
+        assert_eq!(folders.len(), 1, "one folder, not three casings");
+        assert_eq!(folders[0].name, "Work");
+        assert_eq!(folders[0].conversation_count, 2);
+        assert_eq!(folders[0].archived_count, 1);
+        assert_eq!(folders[0].unread_count, 2, "muted+archived unread excluded");
+        // Rename/delete match case-insensitively too.
+        assert_eq!(rename_folder(&store, "wOrK", "Job").unwrap(), 3);
+        assert_eq!(delete_folder(&store, "JOB").unwrap(), 3);
+        // Reserved names are refused.
+        for reserved in ["Archived", "unread", "__groups", "All"] {
+            assert!(validate_folder_name(reserved).is_err(), "{reserved}");
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn smart_folder_filters() {
+        let mut direct = conversation("d", Some("Work"), 1, false);
+        let mut group = conversation("g", None, 0, false);
+        group.kind = "group".to_string();
+        let mut channel = conversation("ch", None, 3, false);
+        channel.kind = "channel".to_string();
+        let mut archived = conversation("a", Some("Work"), 9, true);
+        archived.kind = "group".to_string();
+        assert!(matches_filter(&direct, ""));
+        assert!(matches_filter(&direct, FILTER_UNREAD));
+        assert!(matches_filter(&direct, FILTER_PERSONAL));
+        assert!(matches_filter(&direct, "work"));
+        assert!(!matches_filter(&direct, FILTER_GROUPS));
+        assert!(matches_filter(&group, FILTER_GROUPS));
+        assert!(!matches_filter(&group, FILTER_UNREAD));
+        assert!(matches_filter(&channel, FILTER_CHANNELS));
+        assert!(matches_filter(&archived, "Archived"));
+        assert!(!matches_filter(&archived, ""));
+        assert!(!matches_filter(&archived, FILTER_GROUPS));
+        assert!(!matches_filter(&archived, "Work"));
+        direct.unread_count = 0;
+        assert!(!matches_filter(&direct, FILTER_UNREAD));
     }
 
     #[test]

@@ -87,8 +87,9 @@ pub use disappearing::{
 pub use edit::{EDIT_WINDOW_MILLIS, can_edit, within_edit_window};
 pub use envelope::{Envelope, ReactionFrame, decrypt_envelope, encrypt_envelope, envelope_aad};
 pub use folders::{
-    FOLDER_NAME_MAX_LEN, FolderSummary, archive_conversation, delete_folder, list_archived,
-    list_folders, move_conversation, rename_folder, validate_folder_name,
+    FILTER_CHANNELS, FILTER_GROUPS, FILTER_PERSONAL, FILTER_UNREAD, FOLDER_NAME_MAX_LEN,
+    FolderSummary, archive_conversation, delete_folder, list_archived, list_folders,
+    matches_filter, move_conversation, rename_folder, validate_folder_name,
 };
 pub use group::GroupSession;
 pub use location::{
