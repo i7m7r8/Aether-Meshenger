@@ -37,6 +37,13 @@ pub const TYPING_REFRESH_MILLIS: u64 = 3_000;
 pub const TYPING_MAX_FUTURE_SKEW_MILLIS: u64 = 60_000;
 
 /// What the peer is doing in the conversation.
+///
+/// Forward compatibility: an action string this build does not
+/// know (sent by a newer peer) deserialises as
+/// [`TypingAction::Unknown`] instead of failing the whole
+/// frame, and every receive path ignores it — never displayed,
+/// never an error, and a stopped unknown action does not clear
+/// a known indicator. `Unknown` is never sent by this build.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum TypingAction {
@@ -54,20 +61,39 @@ pub enum TypingAction {
     SendingFile,
     /// Choosing a sticker.
     ChoosingSticker,
+    /// Sending a sticker.
+    SendingSticker,
+    /// Sending a GIF.
+    SendingGif,
+    /// An action from a newer peer that this build does not
+    /// understand. Ignored on receipt; never sent.
+    #[serde(other)]
+    Unknown,
 }
 
 impl TypingAction {
+    /// Whether this build understands the action. Unknown
+    /// (future) actions are ignored everywhere.
+    #[must_use]
+    pub fn is_known(self) -> bool {
+        !matches!(self, Self::Unknown)
+    }
+
     /// UI label, e.g. "typing…" / "recording voice…".
+    /// `Unknown` is filtered before display; it maps to the
+    /// generic label only as a defensive fallback.
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
-            Self::Typing => "typing…",
+            Self::Typing | Self::Unknown => "typing…",
             Self::RecordingVoice => "recording voice…",
             Self::RecordingVideoNote => "recording video…",
             Self::SendingPhoto => "sending photo…",
             Self::SendingVideo => "sending video…",
             Self::SendingFile => "sending file…",
             Self::ChoosingSticker => "choosing sticker…",
+            Self::SendingSticker => "sending sticker…",
+            Self::SendingGif => "sending GIF…",
         }
     }
 }
@@ -163,16 +189,25 @@ impl TypingFrame {
         })
     }
 
-    /// Parse a [`CustomFrame`]; `Ok(None)` for other kinds.
+    /// Parse a [`CustomFrame`]; `Ok(None)` for other kinds and
+    /// for a typing frame whose action this build does not
+    /// know yet (forward compatibility: ignore it, never error
+    /// and never display a guessed action).
     ///
     /// # Errors
     ///
-    /// Returns an error when a typing kind carries bad JSON.
+    /// Returns an error when a typing kind carries bad JSON
+    /// (including a non-string `action`).
     pub fn from_custom_frame(frame: &CustomFrame) -> Result<Option<Self>> {
         if frame.kind != TYPING_ACTION_KIND {
             return Ok(None);
         }
-        Ok(Some(serde_json::from_str(&frame.payload_json)?))
+        let parsed: Self = serde_json::from_str(&frame.payload_json)?;
+        if parsed.action.is_known() {
+            Ok(Some(parsed))
+        } else {
+            Ok(None)
+        }
     }
 }
 
@@ -205,6 +240,12 @@ impl TypingTracker {
     /// state changed. Forged `peer_id`s, far-future frames and
     /// already-expired frames are dropped.
     pub fn record(&mut self, envelope_sender: &str, frame: &TypingFrame, now_millis: u64) -> bool {
+        // Forward compatibility: an unknown future action is
+        // ignored entirely — an active one shows nothing and
+        // a stopped one must not clear a known indicator.
+        if !frame.action.is_known() {
+            return false;
+        }
         if frame.peer_id != envelope_sender {
             return false;
         }
@@ -287,14 +328,15 @@ impl TypingThrottle {
         action: TypingAction,
         now_millis: u64,
     ) -> bool {
-        if !enabled {
+        // `Unknown` is a receive-side fallback, never sent.
+        if !enabled || !action.is_known() {
             return false;
         }
         let key = (conversation_id, action);
-        if let Some(last) = self.last_sent.get(&key) {
-            if now_millis.saturating_sub(*last) < TYPING_REFRESH_MILLIS {
-                return false;
-            }
+        if let Some(last) = self.last_sent.get(&key)
+            && now_millis.saturating_sub(*last) < TYPING_REFRESH_MILLIS
+        {
+            return false;
         }
         self.last_sent.insert(key, now_millis);
         true
@@ -309,7 +351,7 @@ impl TypingThrottle {
         action: TypingAction,
     ) -> bool {
         self.last_sent.remove(&(conversation_id, action));
-        enabled
+        enabled && action.is_known()
     }
 }
 
@@ -403,5 +445,90 @@ mod tests {
                 .ttl_millis,
             TYPING_TTL_MILLIS
         );
+    }
+    #[test]
+    fn sticker_and_gif_sending_actions_round_trip_on_the_wire() {
+        let conv = Uuid::now_v7();
+        for (action, wire, label) in [
+            (
+                TypingAction::SendingSticker,
+                "sending_sticker",
+                "sending sticker…",
+            ),
+            (TypingAction::SendingGif, "sending_gif", "sending GIF…"),
+        ] {
+            assert_eq!(action.label(), label);
+            let frame = TypingFrame::active(conv, "bob".into(), action, 42);
+            let custom = frame.to_custom_frame().unwrap();
+            assert!(
+                custom
+                    .payload_json
+                    .contains(&format!(r#""action":"{wire}""#)),
+                "{}",
+                custom.payload_json
+            );
+            assert_eq!(
+                TypingFrame::from_custom_frame(&custom).unwrap(),
+                Some(frame)
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_typing_action_is_ignored_forward_compat() {
+        let conv = Uuid::now_v7();
+        // A newer peer's action this build does not know, with
+        // an extra future field: ignored (`Ok(None)`), never
+        // an error and never a guessed display action — for
+        // both the active and the stopped frame.
+        for (action, active) in [("sending_location", true), ("choosing_emoji", false)] {
+            let future = CustomFrame {
+                kind: TYPING_ACTION_KIND.into(),
+                payload_json: format!(
+                    r#"{{"conversation_id":"{conv}","peer_id":"bob","action":"{action}","active":{active},"sent_millis":1000,"future_field":{{"x":1}}}}"#
+                ),
+            };
+            assert_eq!(
+                TypingFrame::from_custom_frame(&future).unwrap(),
+                None,
+                "unknown action {action} must be ignored"
+            );
+        }
+        // The enum itself absorbs unknown strings as `Unknown`.
+        let parsed: TypingAction = serde_json::from_str(r#""sending_location""#).unwrap();
+        assert_eq!(parsed, TypingAction::Unknown);
+        assert!(!parsed.is_known());
+        assert!(TypingAction::Typing.is_known());
+
+        // Tracker: an unknown active frame shows nothing, and
+        // an unknown stopped frame does not clear a known
+        // indicator already on screen.
+        let mut tracker = TypingTracker::new();
+        let unknown_active = TypingFrame::active(conv, "bob".into(), TypingAction::Unknown, 1_000);
+        assert!(!tracker.record("bob", &unknown_active, 1_000));
+        assert!(!tracker.any_active(conv, 1_000));
+        let known = TypingFrame::active(conv, "bob".into(), TypingAction::Typing, 1_000);
+        assert!(tracker.record("bob", &known, 1_000));
+        let unknown_stop = TypingFrame::stopped(conv, "bob".into(), TypingAction::Unknown, 1_500);
+        assert!(!tracker.record("bob", &unknown_stop, 1_500));
+        assert_eq!(
+            tracker.active_in(conv, 1_500)[0].action,
+            TypingAction::Typing
+        );
+
+        // Sender side never emits the receive-only fallback.
+        let mut throttle = TypingThrottle::new();
+        assert!(!throttle.should_send(true, conv, TypingAction::Unknown, 0));
+        assert!(!throttle.should_send_stop(true, conv, TypingAction::Unknown));
+
+        // Genuinely malformed payloads still error: a
+        // non-string action is not a future action.
+        let malformed = CustomFrame {
+            kind: TYPING_ACTION_KIND.into(),
+            payload_json: format!(
+                r#"{{"conversation_id":"{conv}","peer_id":"bob","action":42,"active":true,"sent_millis":1000}}"#
+            ),
+        };
+        assert!(TypingFrame::from_custom_frame(&malformed).is_err());
     }
 }

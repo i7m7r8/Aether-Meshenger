@@ -147,9 +147,7 @@ impl PushEndpoint {
                 "UnifiedPush endpoint must not contain userinfo or a fragment".to_string(),
             ));
         }
-        // `Option::is_none_or` is 1.82; the workspace MSRV is
-        // 1.80, so the equivalent `map_or` form is used instead.
-        if parsed.host_str().map_or(true, str::is_empty) {
+        if parsed.host_str().is_none_or(str::is_empty) {
             return Err(PushError::InvalidEndpoint(
                 "UnifiedPush endpoint has no host".to_string(),
             ));

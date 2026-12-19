@@ -572,12 +572,12 @@ impl UpdateClient {
                 body,
             });
         }
-        if let Some(length) = response.content_length() {
-            if length > max_bytes || expected_size.is_some_and(|size| size != length) {
-                return Err(verification(format!(
-                    "download size {length} does not match the manifest"
-                )));
-            }
+        if let Some(length) = response.content_length()
+            && (length > max_bytes || expected_size.is_some_and(|size| size != length))
+        {
+            return Err(verification(format!(
+                "download size {length} does not match the manifest"
+            )));
         }
         let bytes = read_capped(response, max_bytes).await?;
         if expected_size.is_some_and(|size| size != bytes.len() as u64) {
@@ -1087,10 +1087,10 @@ fn read_le_u64(bytes: &[u8], offset: usize) -> Result<u64, UpdateError> {
 /// so a crash mid-write never leaves a truncated APK at the
 /// destination. The `.part` file is removed on failure.
 fn write_atomically(destination: &Path, bytes: &[u8]) -> Result<(), UpdateError> {
-    if let Some(parent) = destination.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
+    if let Some(parent) = destination.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
     }
     let part = destination.with_extension("apk.part");
     let write = (|| -> Result<(), UpdateError> {

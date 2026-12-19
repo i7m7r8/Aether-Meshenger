@@ -813,6 +813,19 @@ impl DhtDiscovery {
             .await
         {
             Ok(packet) => {
+                // `pkarr`/`iroh-dns` verify with plain Ed25519
+                // `verify`; re-verify strictly under the exact
+                // endpoint key resolved before trusting any
+                // address in the record (see `crate::strict_verify`).
+                if !crate::strict_verify::verify_pkarr_packet_strict(
+                    packet.as_bytes(),
+                    peer.as_bytes(),
+                ) {
+                    return ResolveOutcome::Invalid(
+                        "DHT returned a record that failed strict signature verification"
+                            .to_string(),
+                    );
+                }
                 let iroh_packet = match iroh_dns::pkarr::SignedPacket::from_bytes(packet.as_bytes())
                 {
                     Ok(packet) => packet,

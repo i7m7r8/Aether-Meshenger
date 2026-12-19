@@ -45,6 +45,7 @@ pub mod relay;
 pub mod relay_router;
 pub mod rendezvous;
 pub mod search;
+mod strict_verify;
 pub mod stun;
 
 pub use dht::{

@@ -96,9 +96,12 @@ pub struct RendezvousLookup {
 
 /// A verified BEP 44 record read from the DHT. The `mainline`
 /// client only yields items whose Ed25519 signature verifies
-/// against the requested public key and salt, so a returned record
-/// is authentically the key owner's — though its *contents* still
-/// need the caller's own validation (freshness, expected values).
+/// against the requested public key and salt, and
+/// [`RendezvousDht::lookup_record`] re-verifies strictly
+/// (`verify_strict`, see `crate::strict_verify`), so a returned
+/// record is authentically the key owner's — though its
+/// *contents* still need the caller's own validation (freshness,
+/// expected values).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DhtRecord {
     /// Record value bytes (≤ [`MAX_RECORD_VALUE_BYTES`]).
@@ -361,6 +364,13 @@ impl RendezvousDht {
     /// `public_key` + `salt`, waiting at most `timeout`. Only
     /// signature-verified items are ever returned (the client
     /// drops forgeries); among versions, the highest `seq` wins.
+    ///
+    /// The `mainline` client verifies with plain Ed25519
+    /// `verify`, so the item is re-verified with `verify_strict`
+    /// (and its key/salt checked against the request) before it
+    /// is returned — see `crate::strict_verify`. A record that
+    /// fails strict verification is dropped exactly like a
+    /// forgery: `NotFound`, never a trusted value.
     pub async fn lookup_record(
         &self,
         public_key: &[u8; 32],
@@ -370,11 +380,23 @@ impl RendezvousDht {
         match tokio::time::timeout(timeout, self.dht.get_mutable_most_recent(public_key, salt))
             .await
         {
-            Ok(Some(item)) => RecordLookup::Found(DhtRecord {
-                value: item.value().to_vec(),
-                seq: item.seq(),
-            }),
-            Ok(None) => RecordLookup::NotFound,
+            Ok(Some(item))
+                if crate::strict_verify::verify_bep44_record_strict(
+                    public_key,
+                    salt,
+                    item.key(),
+                    item.salt(),
+                    item.seq(),
+                    item.value(),
+                    item.signature(),
+                ) =>
+            {
+                RecordLookup::Found(DhtRecord {
+                    value: item.value().to_vec(),
+                    seq: item.seq(),
+                })
+            }
+            Ok(Some(_)) | Ok(None) => RecordLookup::NotFound,
             Err(_) => RecordLookup::TimedOut,
         }
     }

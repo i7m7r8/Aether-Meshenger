@@ -287,10 +287,10 @@ impl Store {
     /// returning the store to anyone.
     fn open_unverified(path: impl AsRef<Path>, key: [u8; 32]) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
         }
         // redb 5 reads/writes file format v3 only. A database
         // written by redb 2.6 (format v2, the version this crate
@@ -416,6 +416,11 @@ impl Store {
     ///
     /// Returns an error on a wrong passphrase, a corrupt header, or
     /// a store that is not passphrase-protected.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the OS random source is unavailable while
+    /// generating the salt for a new or migrated store.
     pub fn open_with_passphrase(path: impl AsRef<Path>, passphrase: &str) -> Result<Self> {
         // Placeholder key; replaced before the store is returned.
         let store = Self::open_unverified(path, [0u8; 32])?;

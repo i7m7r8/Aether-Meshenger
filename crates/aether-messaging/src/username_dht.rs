@@ -30,7 +30,7 @@
 use std::time::Duration;
 
 use aether_p2p::{RecordLookup, RecordReceipt, RendezvousDht, RendezvousLookup};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
 use crate::username::Username;
 
@@ -229,8 +229,12 @@ impl UsernameClaim {
             .map_err(|_| invalid("bad signature encoding"))?;
         let verifying =
             VerifyingKey::from_bytes(&endpoint_id).map_err(|_| invalid("bad endpoint key"))?;
+        // Strict verification (as in aether-crypto sig.rs):
+        // rejects small-order endpoint keys and non-canonical
+        // signature scalars that plain `Verifier::verify`
+        // would accept for a forged/squatted claim.
         verifying
-            .verify(&bytes[..offset], &signature)
+            .verify_strict(&bytes[..offset], &signature)
             .map_err(|_| invalid("claim signature does not verify"))?;
         Ok(Self {
             username,
@@ -255,7 +259,13 @@ fn decode_fingerprint(fingerprint_hex: &str) -> Result<[u8; 32]> {
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    use std::fmt::Write as _;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut out, byte| {
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
 }
 
 /// Publish (or refresh) the Everyone-mode claim: BEP 44 slot
@@ -287,9 +297,8 @@ pub async fn publish_username_claim(
             .announce(username_infohash(&claim.username), Some(port))
             .await
         {
-            Ok(()) => {}
             Err(e) if receipt.stored_at == 0 => return Err(e.into()),
-            Err(_) => {}
+            Ok(()) | Err(_) => {}
         }
     }
     Ok(receipt)

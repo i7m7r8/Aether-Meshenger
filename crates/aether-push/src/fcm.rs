@@ -437,11 +437,11 @@ mod tests {
     const SENDER_ID_HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     /// Throwaway 2048-bit RSA key, generated for these tests
-    /// only — never a real service-account key. Runtime key
-    /// generation is impossible here: `rand` 0.9's `OsRng`
-    /// implements a different `rand_core` version's
-    /// `TryCryptoRng` than rsa 0.10's `PrivateKey::new` wants,
-    /// so the key is embedded and parsed instead.
+    /// only — never a real service-account key. This crate has
+    /// no `rand` dependency (workspace `rand` 0.10 `SysRng` is
+    /// not wired here), and rsa 0.10 key generation wants a
+    /// `rand_core` `TryCryptoRng`, so the key is embedded and
+    /// parsed instead of generated at runtime.
     const TEST_RSA_PRIVATE_KEY_PEM: &str = r"-----BEGIN PRIVATE KEY-----
 MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQDQNY5tk4zQA2UQ
 0IC3Tt7sUWPYN63SNIHSvbaKu92d5iFZWAx3iI/iuENzA2gsjiaozRHmD5Ns1/9a

@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
-use crate::notifier::{LocalNotifier, NotificationRequest};
+use crate::notifier::{LocalNotifier, MissedCallRequest, NotificationRequest};
 use crate::ringtone::{RingtoneController, RingtonePlayer};
 use crate::state::{PushState, load_push_state, save_push_state};
 use crate::unifiedpush::{UnifiedPushSender, WakePing};
@@ -33,7 +33,7 @@ use crate::{PushEndpoint, PushError};
 /// fetches on the first one, so re-pinging faster only spams the
 /// distributor (and the recipient's notification shade, once the
 /// app wakes and shows the message).
-pub const WAKE_PING_MIN_INTERVAL: Duration = Duration::from_secs(5 * 60);
+pub const WAKE_PING_MIN_INTERVAL: Duration = Duration::from_mins(5);
 
 /// Minimum time before re-trying a wake ping that *failed*
 /// (distributor rejected it or the request errored). Shorter
@@ -418,6 +418,34 @@ impl PushManager {
         });
     }
 
+    /// Show a missed-call notification (Call back / Message
+    /// actions on Android). Same threading rule as
+    /// [`Self::notify_message`]: never block the caller.
+    pub fn notify_missed_call(&self, request: MissedCallRequest) {
+        let notifier = Arc::clone(&self.notifier);
+        std::thread::spawn(move || {
+            let _ = notifier.notify_missed_call(&request);
+        });
+    }
+
+    /// Cancel one caller / group's missed-call notification
+    /// (called back, record deleted, call completed).
+    pub fn cancel_missed_call(&self, key: String) {
+        let notifier = Arc::clone(&self.notifier);
+        std::thread::spawn(move || {
+            let _ = notifier.cancel_missed_call(&key);
+        });
+    }
+
+    /// Cancel every missed-call notification (Calls tab
+    /// opened, history cleared).
+    pub fn cancel_all_missed_calls(&self) {
+        let notifier = Arc::clone(&self.notifier);
+        std::thread::spawn(move || {
+            let _ = notifier.cancel_all_missed_calls();
+        });
+    }
+
     /// Cancel one conversation's notification (chat opened,
     /// marked read from the shade, or replied to).
     pub fn cancel_notification(&self, conversation_id: Uuid) {
@@ -447,16 +475,16 @@ impl PushManager {
             // the first ping must go out immediately.
             PushEndpoint::Fcm { .. } => return WakeOutcome::FcmNeedsCredentials,
         };
-        if let Ok(guard) = self.last_ping.lock() {
-            if let Some((last, succeeded)) = guard.get(peer_id) {
-                let interval = if *succeeded {
-                    WAKE_PING_MIN_INTERVAL
-                } else {
-                    WAKE_PING_RETRY_INTERVAL
-                };
-                if last.elapsed() < interval {
-                    return WakeOutcome::Throttled;
-                }
+        if let Ok(guard) = self.last_ping.lock()
+            && let Some((last, succeeded)) = guard.get(peer_id)
+        {
+            let interval = if *succeeded {
+                WAKE_PING_MIN_INTERVAL
+            } else {
+                WAKE_PING_RETRY_INTERVAL
+            };
+            if last.elapsed() < interval {
+                return WakeOutcome::Throttled;
             }
         }
         let outcome = match WakePing::encode(local_endpoint_id_hex) {

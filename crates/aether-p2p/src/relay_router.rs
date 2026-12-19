@@ -324,7 +324,7 @@ mod tests {
     fn default_consent_relays_nothing() {
         let now = Instant::now();
         let mut router = RelayRouter::new(RelayConsent::default(), now);
-        let client = RelayClient::new(peer(9), RelayFeatures::default());
+        let client = RelayClient::new(peer(9), RelayFeatures::all());
         let frame = client.register_presence_frame();
         let dispatch = router.dispatch(peer(1), &frame, now).unwrap();
         // No presence granted without consent: no outbound
@@ -342,7 +342,7 @@ mod tests {
     fn presence_registration_round_trips_through_router_and_client() {
         let now = Instant::now();
         let mut router = consenting_router(now);
-        let mut client = RelayClient::new(peer(9), RelayFeatures::default());
+        let mut client = RelayClient::new(peer(9), RelayFeatures::all());
         assert!(client.presence_refresh_due(now));
         let dispatch = router
             .dispatch(peer(1), &client.register_presence_frame(), now)

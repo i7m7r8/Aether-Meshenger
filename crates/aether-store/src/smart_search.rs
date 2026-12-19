@@ -253,7 +253,11 @@ pub fn parse_query(query: &str) -> ParsedQuery {
             let tokens = search_tokens(&phrase);
             match tokens.len() {
                 0 => {}
-                1 => push_unique(&mut parsed.terms, tokens.into_iter().next().unwrap()),
+                1 => {
+                    if let Some(token) = tokens.into_iter().next() {
+                        push_unique(&mut parsed.terms, token);
+                    }
+                }
                 _ => {
                     if !parsed.phrases.contains(&tokens) {
                         parsed.phrases.push(tokens);
@@ -275,6 +279,8 @@ fn push_unique(list: &mut Vec<String>, value: String) {
 }
 
 fn apply_raw_token(parsed: &mut ParsedQuery, raw: &str) {
+    // Nested `if`s, not let-chains: let-chains need edition
+    // 2024 and this workspace is edition 2021.
     if let Some(rest) = raw.strip_prefix('-') {
         if !rest.is_empty() {
             for token in search_tokens(rest) {
@@ -495,8 +501,8 @@ fn score_candidate(
             });
     for term in &parsed.terms {
         let weight = rarity.get(term).copied().unwrap_or(1);
-        let title_match = best_match(term, &title_tokens);
-        let body_match = best_match(term, &body_tokens);
+        let title_match = best_match(term, title_tokens);
+        let body_match = best_match(term, body_tokens);
         let best_points = [
             title_match.map(|kind| kind.points() * 3),
             body_match.map(MatchKind::points),
@@ -942,13 +948,16 @@ mod tests {
         let prefix = rank_messages("quart", &messages, &SmartSearchOptions::default(), NOW);
         assert_eq!(prefix.len(), 2);
         let typo = rank_messages("repprt", &messages, &SmartSearchOptions::default(), NOW);
-        assert!(!typo.is_empty());
+        assert_ne!(typo.len(), 0);
         let exact = rank_messages("report", &messages, &SmartSearchOptions::default(), NOW);
         assert!(exact[0].breakdown.terms > typo[0].breakdown.terms);
         // Short terms get no typo tolerance: "cat" must not
         // fuzzy-match "car" into existence.
         let short = vec![message("s1", "the car is red", NOW)];
-        assert!(rank_messages("cat", &short, &SmartSearchOptions::default(), NOW).is_empty());
+        assert_eq!(
+            rank_messages("cat", &short, &SmartSearchOptions::default(), NOW).len(),
+            0
+        );
     }
 
     #[test]
@@ -968,7 +977,10 @@ mod tests {
             sender_id: Some("peer-b".to_string()),
             ..SmartSearchOptions::default()
         };
-        assert!(rank_messages("report from:peer-a", &messages, &options, NOW).is_empty());
+        assert_eq!(
+            rank_messages("report from:peer-a", &messages, &options, NOW).len(),
+            0
+        );
         // Date filter.
         let options = SmartSearchOptions {
             since_millis: Some(NOW - 1500),
@@ -982,12 +994,15 @@ mod tests {
     #[test]
     fn empty_query_and_zero_limit_match_nothing() {
         let messages = corpus();
-        assert!(rank_messages("", &messages, &SmartSearchOptions::default(), NOW).is_empty());
+        assert_eq!(
+            rank_messages("", &messages, &SmartSearchOptions::default(), NOW).len(),
+            0
+        );
         let options = SmartSearchOptions {
             limit: 0,
             ..SmartSearchOptions::default()
         };
-        assert!(rank_messages("report", &messages, &options, NOW).is_empty());
+        assert_eq!(rank_messages("report", &messages, &options, NOW).len(), 0);
         let options = SmartSearchOptions {
             limit: 1,
             ..SmartSearchOptions::default()
@@ -1027,7 +1042,7 @@ mod tests {
         // No match: head of body, no highlights, ellipsis.
         let snippet = make_snippet(body, "zebra", 10);
         assert_eq!(snippet.text, "prefix wor…");
-        assert!(snippet.highlights.is_empty());
+        assert_eq!(snippet.highlights.len(), 0);
         assert_eq!(make_snippet(body, "report", 0), Snippet::default());
     }
 
@@ -1057,7 +1072,7 @@ mod tests {
     #[test]
     fn store_smart_search_round_trip() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&dir.path().join("smart.redb"), [7_u8; 32]).unwrap();
+        let store = Store::open(dir.path().join("smart.redb"), [7_u8; 32]).unwrap();
         for record in corpus() {
             store.put_message(&record).unwrap();
         }
@@ -1066,6 +1081,6 @@ mod tests {
             .unwrap();
         assert_eq!(results[0].message.id, "m1");
         assert!(results[0].snippet.text.contains("quarterly"));
-        assert!(!results[0].snippet.highlights.is_empty());
+        assert_ne!(results[0].snippet.highlights.len(), 0);
     }
 }

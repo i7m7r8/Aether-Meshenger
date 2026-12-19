@@ -3099,12 +3099,13 @@ mod tests {
     fn relay_caps_rate_bytes_size_and_clamping() {
         let now = Instant::now();
         let (initiator, target) = (peer(), peer());
-        // Tiny policy: 1 KiB/s, 2 KiB burst, 3 KiB session cap.
+        // Tiny policy: 1 KiB/s, 2 KiB burst, 3200 B session cap
+        // (one 1500 B payload seals to 1564 wire bytes).
         let policy = RelayPolicy {
             bytes_per_sec_per_session: 1024,
             burst_bytes: 2048,
             global_bytes_per_sec: 4096,
-            max_session_bytes: 3072,
+            max_session_bytes: 3200,
             ..RelayPolicy::default()
         };
         let mut service = RelayService::new(
@@ -3135,7 +3136,7 @@ mod tests {
             [RelayAction::SendTo {
                 frame: RelayFrame::Control(RelayControl::Invite {
                     granted_bytes_per_sec: 1024,
-                    granted_session_bytes: 3072,
+                    granted_session_bytes: 3200,
                     ..
                 }),
                 ..
@@ -3161,7 +3162,9 @@ mod tests {
             service.handle_datagram(initiator, d2, later),
             RelayForward::Forward { .. }
         ));
-        let d3 = alice.seal(RelayPayloadKind::Data, b"x", later).unwrap();
+        let d3 = alice
+            .seal(RelayPayloadKind::Data, &vec![0u8; 100], later)
+            .unwrap();
         assert_eq!(
             service.handle_datagram(initiator, d3, later + Duration::from_secs(2)),
             RelayForward::Drop(RelayDropReason::ByteCapReached)

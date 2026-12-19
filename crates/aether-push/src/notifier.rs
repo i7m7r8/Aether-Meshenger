@@ -62,6 +62,12 @@ pub struct NotificationRequest {
     /// contact requests, where replying before accepting would
     /// bypass the accept flow.
     pub allow_reply: bool,
+    /// Silent count-refresh update: replace the existing
+    /// notification without sound / vibration / heads-up
+    /// (Android `onlyAlertOnce`). Set by the app's
+    /// message-flood guard once a peer is over its alert
+    /// budget; the message itself is unaffected.
+    pub silent_update: bool,
     /// Localised action labels.
     pub labels: NotificationLabels,
 }
@@ -79,8 +85,71 @@ impl NotificationRequest {
             is_group: false,
             unread_count: 1,
             allow_reply: false,
+            silent_update: false,
             labels: NotificationLabels::default(),
         }
+    }
+}
+
+/// Localised action labels for a missed-call notification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MissedCallLabels {
+    /// "Call back" action button.
+    pub call_back: String,
+    /// "Message" action button.
+    pub message: String,
+}
+
+impl Default for MissedCallLabels {
+    fn default() -> Self {
+        Self {
+            call_back: "Call back".to_string(),
+            message: "Message".to_string(),
+        }
+    }
+}
+
+/// One missed-call notification, Signal-style: one per caller
+/// (or group), replaced in place as more calls are missed,
+/// with Call-back / Message actions. Tapping it opens the
+/// Calls tab. `body` is a generic line such as "Missed video
+/// call" — there is no message content to leak.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MissedCallRequest {
+    /// Caller display name, or the group title.
+    pub title: String,
+    /// Generic body line ("Missed audio call", "3 missed calls").
+    pub body: String,
+    /// Caller peer id (host peer for a group invite; may be
+    /// empty for a group call with no single host).
+    pub peer_id: String,
+    /// Group conversation id, empty for a 1:1 call.
+    pub group_id: String,
+    /// Whether the missed call was a video call; Call back
+    /// redials with the same media kind.
+    pub video: bool,
+    /// Unseen missed calls from this caller / group (badge).
+    pub count: u32,
+    /// Localised action labels.
+    pub labels: MissedCallLabels,
+}
+
+impl MissedCallRequest {
+    /// Stable key identifying this caller / group, used to
+    /// replace and cancel the notification.
+    #[must_use]
+    pub fn key(&self) -> String {
+        missed_call_key(&self.peer_id, &self.group_id)
+    }
+}
+
+/// Stable missed-call notification key for a caller / group.
+#[must_use]
+pub fn missed_call_key(peer_id: &str, group_id: &str) -> String {
+    if group_id.is_empty() {
+        format!("peer:{peer_id}")
+    } else {
+        format!("group:{group_id}")
     }
 }
 
@@ -111,6 +180,27 @@ pub trait LocalNotifier: Send + Sync {
     /// marked read, or replied to). Default: unsupported.
     fn cancel_conversation(&self, conversation_id: &str) -> bool {
         let _ = conversation_id;
+        false
+    }
+
+    /// Show a missed-call notification. The default falls back
+    /// to the plain title/body form for backends without
+    /// actions; the key rides in the conversation slot so a
+    /// later cancel still finds it where supported.
+    fn notify_missed_call(&self, request: &MissedCallRequest) -> bool {
+        self.notify_message(&request.title, &request.body, &request.key())
+    }
+
+    /// Cancel the missed-call notification for one caller /
+    /// group key ([`missed_call_key`]). Default: unsupported.
+    fn cancel_missed_call(&self, key: &str) -> bool {
+        let _ = key;
+        false
+    }
+
+    /// Cancel every missed-call notification (Calls tab
+    /// opened, history cleared). Default: unsupported.
+    fn cancel_all_missed_calls(&self) -> bool {
         false
     }
 }
@@ -158,6 +248,13 @@ impl CommandNotifier {
 
 impl LocalNotifier for CommandNotifier {
     fn notify_request(&self, request: &NotificationRequest) -> bool {
+        // `notify-send` cannot replace silently — every post
+        // pops up — so a silent flood update is coalesced
+        // away on desktop; the next alerting post (or the
+        // in-app badge) carries the exact count.
+        if request.silent_update {
+            return false;
+        }
         #[cfg(target_os = "linux")]
         {
             let body = if request.unread_count > 1 {
@@ -182,6 +279,40 @@ impl LocalNotifier for CommandNotifier {
             false
         }
     }
+
+    fn notify_missed_call(&self, request: &MissedCallRequest) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            // notify-send cannot offer a Call-back action (no
+            // D-Bus action listener); the notification itself
+            // still shows, replaced per caller.
+            std::process::Command::new("notify-send")
+                .arg("--app-name=aether")
+                .arg(format!(
+                    "--replace-id={}",
+                    Self::missed_replace_id(&request.key())
+                ))
+                .arg("--icon=call-missed")
+                .arg(&request.title)
+                .arg(&request.body)
+                .output()
+                .is_ok_and(|output| output.status.success())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = request;
+            false
+        }
+    }
+}
+
+impl CommandNotifier {
+    /// Replace id for a missed-call notification: offset from
+    /// the message range so the two never replace each other.
+    #[must_use]
+    pub fn missed_replace_id(key: &str) -> u32 {
+        Self::replace_id(key) + 1_000_000
+    }
 }
 
 #[cfg(test)]
@@ -194,6 +325,26 @@ mod tests {
         assert_eq!(a, CommandNotifier::replace_id("conv-a"));
         assert_ne!(a, CommandNotifier::replace_id("conv-b"));
         assert!((100_000..1_000_000).contains(&a));
+    }
+
+    #[test]
+    fn missed_call_key_and_replace_id_are_distinct() {
+        assert_eq!(missed_call_key("peer-a", ""), "peer:peer-a");
+        assert_eq!(missed_call_key("peer-a", "g1"), "group:g1");
+        let request = MissedCallRequest {
+            title: "Aku".to_string(),
+            body: "Missed audio call".to_string(),
+            peer_id: "peer-a".to_string(),
+            group_id: String::new(),
+            video: false,
+            count: 1,
+            labels: MissedCallLabels::default(),
+        };
+        assert_eq!(request.key(), "peer:peer-a");
+        assert_ne!(
+            CommandNotifier::missed_replace_id(&request.key()),
+            CommandNotifier::replace_id(&request.key())
+        );
     }
 
     #[test]

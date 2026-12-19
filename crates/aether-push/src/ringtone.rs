@@ -28,8 +28,9 @@ pub const RING_TIMEOUT: Duration = Duration::from_secs(45);
 /// configured), never an error that breaks the call flow.
 pub trait RingtonePlayer: Send + Sync {
     /// Start ringing for an incoming call from `caller_name`.
-    /// Calling `start` while already ringing restarts the tone
-    /// for the new caller.
+    /// The controller never calls this while already ringing
+    /// (see [`RingtoneController::start_ringing`]), so an
+    /// implementation only ever starts from silence.
     fn start(&self, caller_name: &str) -> bool;
     /// Stop ringing. Safe to call when not ringing.
     fn stop(&self);
@@ -72,7 +73,23 @@ impl RingtoneController {
     /// `false` when the platform could not ring (silent mode, no
     /// ringtone) — the incoming-call UI still shows, so the call
     /// is not missed silently by the app, only unheard.
+    ///
+    /// Already ringing: the tone is *not* restarted and the
+    /// [`RING_TIMEOUT`] clock is *not* reset — only the
+    /// caller label follows the newest offer. A re-offer
+    /// every few seconds (or a chain of superseding callers)
+    /// used to restart the player and push the safety cap
+    /// out on every frame, so the phone could ring without
+    /// bound; now one continuous ring never exceeds the cap
+    /// however many offers arrive during it.
     pub fn start_ringing(&self, caller_name: &str) -> bool {
+        if let Ok(mut guard) = self.ringing.lock() {
+            if let Some((caller, _since)) = guard.as_mut() {
+                caller.clear();
+                caller.push_str(caller_name);
+                return true;
+            }
+        }
         let ringing = self.player.start(caller_name);
         if let Ok(mut guard) = self.ringing.lock() {
             if ringing {
@@ -169,10 +186,18 @@ mod tests {
     #[test]
     fn ringtone_restart_replaces_the_caller() {
         let player = Arc::new(RecordingPlayer::default());
-        let controller = RingtoneController::new(player);
+        let controller = RingtoneController::new(player.clone());
         controller.start_ringing("Alice");
         controller.start_ringing("Bob");
         assert_eq!(controller.ringing_caller().as_deref(), Some("Bob"));
+        // Flood guard: the second start neither restarted
+        // the player nor reset the ring clock — one
+        // continuous ring is capped however many offers
+        // arrive during it.
+        assert_eq!(player.started.lock().unwrap().len(), 1);
+        controller.stop_ringing();
+        controller.start_ringing("Carol");
+        assert_eq!(player.started.lock().unwrap().len(), 2);
     }
 
     #[test]
