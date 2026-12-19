@@ -160,7 +160,7 @@ fn message(id: &str, sender: &str, text: &str, is_mine: bool, status: &str) -> M
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines)]
 fn modern_ui_renders_chat_list_bubbles_profiles_settings_and_empty_states() {
     slint::platform::set_platform(Box::new(i_slint_backend_testing::TestingBackend::new(
         i_slint_backend_testing::TestingBackendOptions {

@@ -32,9 +32,9 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use aether_push::{
-    LocalNotifier, MissedCallLabels, MissedCallRequest, NotificationKind, NotificationLabels,
-    NotificationRequest,
-    PushEndpoint, PushManager, RingtonePlayer,
+    IncomingCallLabels, IncomingCallRequest, LocalNotifier, MissedCallLabels, MissedCallRequest,
+    NotificationKind, NotificationLabels, NotificationRequest, PushEndpoint, PushManager,
+    RingtonePlayer,
 };
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -53,7 +53,7 @@ pub enum PushEvent {
         endpoint: String,
         /// Message id to ack, if the distributor sent one (the
         /// ACK is already sent from Java; this is informational).
-        #[allow(dead_code)]
+        #[expect(dead_code)]
         id: Option<String>,
     },
     /// A push message arrived: the raw POST body the sender sent
@@ -65,7 +65,7 @@ pub enum PushEvent {
         bytes: Vec<u8>,
         /// Message id to ack, if the distributor sent one (the
         /// ACK is already sent from Java; this is informational).
-        #[allow(dead_code)]
+        #[expect(dead_code)]
         id: Option<String>,
     },
     /// The distributor refused the registration.
@@ -143,6 +143,22 @@ pub enum NotificationAction {
     },
     /// Missed-call notification tapped: open the Calls tab.
     OpenCalls,
+    /// "Answer" tapped on the ringing incoming-call
+    /// notification / full-screen surface.
+    AnswerCall {
+        /// Caller the notification was posted for.
+        peer_id: String,
+        /// Group conversation id, empty for 1:1.
+        group_id: String,
+    },
+    /// "Decline" tapped on the ringing incoming-call
+    /// notification / full-screen surface.
+    DeclineCall {
+        /// Caller the notification was posted for.
+        peer_id: String,
+        /// Group conversation id, empty for 1:1.
+        group_id: String,
+    },
 }
 
 /// Channel the notification-action natives forward into; the
@@ -455,6 +471,14 @@ async fn handle_push_event(state: &Arc<AppState>, event: PushEvent) {
         PushEvent::Message { bytes, .. } => {
             match state.push.on_wake_ping(&bytes) {
                 Some(sender_id) => {
+                    // The ping is unauthenticated (anyone who
+                    // learned the endpoint can POST one naming
+                    // any peer): only an accepted contact may
+                    // make this device wake and dial out.
+                    if !crate::peer_is_accepted_contact(state, &sender_id) {
+                        warn!("push: wake ping from non-accepted {sender_id} ignored");
+                        return;
+                    }
                     info!("push: wake ping from {sender_id}; fetching over P2P");
                     let _ = state
                         .node_tx
@@ -728,6 +752,169 @@ pub fn notify_missed_call(
     });
 }
 
+/// Whether the ringing incoming-call notification is shown
+/// at all: the notifications toggle, a blocked caller, or a
+/// silencing notification profile all suppress it (the same
+/// rules that silenced the ring — a full-screen takeover
+/// must not defeat a profile the ringtone obeyed), and while
+/// the app is in the foreground the in-app incoming-call
+/// screen is already the surface, so no notification posts
+/// over it. Pure, so it is unit-tested.
+#[must_use]
+pub fn incoming_call_notification_shown(
+    notifications_enabled: bool,
+    app_in_foreground: bool,
+    blocked: bool,
+    profile_suppressed: bool,
+) -> bool {
+    notifications_enabled && !app_in_foreground && !blocked && !profile_suppressed
+}
+
+/// Whether an Answer / Decline tap still targets the call
+/// that is ringing now. The notification is replaced /
+/// cancelled as calls settle, but a tap can race that: the
+/// caller hangs up, a different call starts ringing, and
+/// the queued tap must not answer (or decline) the new
+/// call. Pure, so it is unit-tested.
+#[must_use]
+pub fn incoming_call_action_matches(
+    ringing_peer_id: &str,
+    ringing_group_id: &str,
+    action_peer_id: &str,
+    action_group_id: &str,
+) -> bool {
+    ringing_peer_id == action_peer_id && ringing_group_id == action_group_id
+}
+
+/// Gate key of the incoming-call notification currently
+/// posted (ringing identity + every fact that changes what
+/// posts), so the poll-driven sync below reposts only when
+/// something actually changed — never a heads-up per tick.
+static INCOMING_CALL_POSTED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The call ringing right now, as `(peer_id, group_id,
+/// video)`: a pending 1:1 offer, else a pending group
+/// invite. Waiting calls never ring and never post.
+fn ringing_call(state: &AppState) -> Option<(String, String, bool)> {
+    if let Some(offer) = state.pending_call_offer.lock().ok().and_then(|guard| {
+        guard
+            .as_ref()
+            .map(|offer| (offer.peer_id.clone(), offer.offer.has_video()))
+    }) {
+        return Some((offer.0, String::new(), offer.1));
+    }
+    state.group_call.lock().ok().and_then(|manager| {
+        manager.pending_invite().map(|invite| {
+            (
+                invite.host_id.clone(),
+                invite
+                    .group_id
+                    .map_or_else(String::new, |id| id.to_string()),
+                invite.call_kind == aether_media::GroupCallKind::Video,
+            )
+        })
+    })
+}
+
+/// Sync the ringing incoming-call notification with call
+/// state: post (or replace) it while a call rings and the
+/// app is backgrounded, cancel it the moment the call
+/// settles or the app comes forward. Called when a ring
+/// starts and on every node poll, so every settle path —
+/// answer, decline, caller hangup, expiry, promotion,
+/// foregrounding, PIN lock engaging mid-ring — converges
+/// without each path remembering to cancel. Before this, a
+/// backgrounded incoming call only rang and the user had
+/// to find and open the app to answer.
+pub fn sync_incoming_call_notification(state: &Arc<AppState>) {
+    let Some((peer_id, group_id, video)) = ringing_call(state) else {
+        if let Ok(mut posted) = INCOMING_CALL_POSTED.lock() {
+            if posted.take().is_some() {
+                state.push.cancel_incoming_call();
+            }
+        }
+        return;
+    };
+    let enabled = notifications_enabled(state);
+    let foreground = crate::android::app_in_foreground();
+    let allow_actions = !crate::app_lock_app::notification_action_blocked(state);
+    // The minute bucket re-checks profile suppression once
+    // a minute, so a profile activating mid-ring still
+    // takes the full screen down within the ring window
+    // without a store read per poll tick.
+    let gate = format!(
+        "{peer_id}\u{1f}{group_id}\u{1f}{video}\u{1f}{enabled}\u{1f}{foreground}\
+         \u{1f}{allow_actions}\u{1f}{}",
+        crate::now_millis() / 60_000
+    );
+    {
+        let Ok(mut posted) = INCOMING_CALL_POSTED.lock() else {
+            return;
+        };
+        if posted.as_deref() == Some(gate.as_str()) {
+            return;
+        }
+        *posted = Some(gate);
+    }
+    let group = group_id.parse::<Uuid>().ok();
+    let profile_suppressed = if group_id.is_empty() {
+        crate::notification_profiles_app::call_suppressed_for_peer(state, &peer_id)
+    } else {
+        crate::notification_profiles_app::group_call_suppressed(state, group, &peer_id)
+    };
+    if !incoming_call_notification_shown(
+        enabled,
+        foreground,
+        crate::is_blocked(state, &peer_id),
+        profile_suppressed,
+    ) {
+        state.push.cancel_incoming_call();
+        return;
+    }
+    let title = match group.and_then(|id| crate::conversation_record(state, id)) {
+        Some(record) if !record.title.trim().is_empty() => record.title,
+        _ => crate::display_name_for(state, &peer_id),
+    };
+    let body = if !allow_actions {
+        // Screen lock engaged (or due): action-less post,
+        // tapping opens the app onto the PIN pad. The shade
+        // must never answer around it.
+        crate::tr(state, "Unlock AetherMesh first", "আগে AetherMesh আনলক করুন").to_string()
+    } else if !group_id.is_empty() && video {
+        crate::tr(state, "Incoming group video call", "ইনকামিং গ্রুপ ভিডিও কল").to_string()
+    } else if !group_id.is_empty() {
+        crate::tr(state, "Incoming group audio call", "ইনকামিং গ্রুপ অডিও কল").to_string()
+    } else if video {
+        crate::tr(state, "Incoming video call", "ইনকামিং ভিডিও কল").to_string()
+    } else {
+        crate::tr(state, "Incoming audio call", "ইনকামিং অডিও কল").to_string()
+    };
+    state.push.notify_incoming_call(IncomingCallRequest {
+        title,
+        body,
+        peer_id,
+        group_id,
+        video,
+        allow_actions,
+        labels: IncomingCallLabels {
+            answer: crate::tr(state, "Answer", "উত্তর দিন").to_string(),
+            decline: crate::tr(state, "Decline", "প্রত্যাখ্যান").to_string(),
+        },
+    });
+}
+
+/// Force the next sync to repost (a shade Answer / Decline
+/// was just refused by the screen lock: the action-less
+/// "unlock first" form must replace the actionable one the
+/// user tapped, not wait for a gate change).
+#[cfg(target_os = "android")]
+fn repost_incoming_call_notification(state: &Arc<AppState>) {
+    if let Ok(mut posted) = INCOMING_CALL_POSTED.lock() {
+        *posted = None;
+    }
+    sync_incoming_call_notification(state);
+}
+
 /// Notify for a confirmed geofence crossing on a live-location
 /// share. Same suppression rules as messages (toggle, blocked,
 /// mute, notification profile); the fence label never reaches
@@ -803,7 +990,143 @@ pub fn our_push_endpoint(state: &AppState) -> Option<PushEndpoint> {
 /// Never contains a token or a full capability URL.
 #[must_use]
 pub fn push_status_text(state: &AppState) -> String {
-    state.push.status_text(notifications_enabled(state))
+    let base = state.push.status_text(notifications_enabled(state));
+    if notifications_enabled(state) && !android_notifications_allowed() {
+        // Android permission denied / a channel switched off:
+        // every notification is silently dropped by the OS, so
+        // reporting push healthy here was a lie.
+        return format!(
+            "{base} {}",
+            crate::tr(
+                state,
+                "Android notifications are off for AetherMesh — allow them in system Settings or new messages will not alert you.",
+                "AetherMesh-এর জন্য Android নোটিফিকেশন বন্ধ — সিস্টেম সেটিংসে অনুমতি দিন, নাহলে নতুন বার্তায় অ্যালার্ট পাবেন না।",
+            )
+        );
+    }
+    if notifications_enabled(state) && !android_can_use_full_screen_intent() {
+        // Android 14+ withheld the full-screen grant: a
+        // ringing call still posts as a heads-up CallStyle
+        // notification with Answer / Decline, but it cannot
+        // take over a locked / dark screen. Say so instead
+        // of promising a full screen that will never
+        // appear; the button under this status opens the
+        // exact grant page (Special app access), which the
+        // old "Apps → Notifications" path never reaches.
+        return format!(
+            "{base} {}",
+            crate::tr(
+                state,
+                "Incoming calls cannot take over the lock screen — allow full-screen notifications for AetherMesh with the button below, or answer from the heads-up notification.",
+                "ইনকামিং কল লক স্ক্রিনে আসতে পারবে না — নিচের বোতাম দিয়ে AetherMesh-এর জন্য ফুল-স্ক্রিন নোটিফিকেশন অনুমতি দিন, অথবা হেডস-আপ নোটিফিকেশন থেকে উত্তর দিন।",
+            )
+        );
+    }
+    if notifications_enabled(state) && !android_incoming_call_channel_can_alert() {
+        // The user lowered the Incoming calls channel below
+        // high importance: permission and full-screen grant
+        // can both be on and a ringing call still never
+        // peeks or takes over the screen.
+        return format!(
+            "{base} {}",
+            crate::tr(
+                state,
+                "The Incoming calls notification channel is set too low to alert — raise it to Urgent in system Settings with the button below, or ringing calls will sit silently in the shade.",
+                "ইনকামিং কলের নোটিফিকেশন চ্যানেল অ্যালার্টের জন্য খুব নিচে সেট করা — নিচের বোতাম দিয়ে সিস্টেম সেটিংসে Urgent করুন, নাহলে রিং হওয়া কল নীরবে শেডে পড়ে থাকবে।",
+            )
+        );
+    }
+    base
+}
+
+/// Whether Settings should offer the system notification
+/// settings button: notifications are on in-app but Android
+/// will not post them (permission denied / channel off), or
+/// the incoming-call channel is too low to alert.
+#[must_use]
+pub fn notification_settings_needed(state: &AppState) -> bool {
+    notifications_enabled(state)
+        && (!android_notifications_allowed()
+            || (android_can_use_full_screen_intent()
+                && !android_incoming_call_channel_can_alert()))
+}
+
+/// Whether Settings should offer the Android 14+
+/// full-screen-intent grant button.
+#[must_use]
+pub fn full_screen_settings_needed(state: &AppState) -> bool {
+    notifications_enabled(state)
+        && android_notifications_allowed()
+        && !android_can_use_full_screen_intent()
+}
+
+/// Open the system notification settings for this app
+/// (Android). Desktop: nothing to open, returns `false`.
+pub fn open_notification_settings() -> bool {
+    android_push_bool("openNotificationSettings")
+}
+
+/// Open the Android 14+ full-screen-intent grant page for
+/// this app. Desktop: nothing to open, returns `false`.
+pub fn open_full_screen_intent_settings() -> bool {
+    android_push_bool("openFullScreenIntentSettings")
+}
+
+/// Whether Android will honour the incoming-call
+/// full-screen intent (Android 14+ per-app grant).
+/// Desktop: always true (no such surface).
+#[cfg(not(target_os = "android"))]
+fn android_can_use_full_screen_intent() -> bool {
+    true
+}
+
+#[cfg(target_os = "android")]
+fn android_can_use_full_screen_intent() -> bool {
+    let Some(outcome) = with_android_vm(|vm, activity_raw| {
+        vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
+            // Safety: as in `discover_distributors`.
+            let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+            let class = env.find_class(jni::jni_str!("org/aether/PushNotifications"))?;
+            env.call_static_method(
+                class,
+                jni::jni_str!("canUseFullScreenIntent"),
+                jni::jni_sig!("(Landroid/content/Context;)Z"),
+                &[jni::objects::JValue::Object(activity.as_ref())],
+            )?
+            .z()
+        })
+    }) else {
+        return true;
+    };
+    outcome.unwrap_or(true)
+}
+
+/// Whether Android will actually post our notifications
+/// (permission + channels). Desktop: always true.
+#[cfg(not(target_os = "android"))]
+fn android_notifications_allowed() -> bool {
+    true
+}
+
+#[cfg(target_os = "android")]
+fn android_notifications_allowed() -> bool {
+    let Some(outcome) = with_android_vm(|vm, activity_raw| {
+        vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
+            // Safety: as in `discover_distributors`.
+            let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+            let class = env.find_class(jni::jni_str!("org/aether/PushNotifications"))?;
+            env.call_static_method(
+                class,
+                jni::jni_str!("areNotificationsEnabled"),
+                jni::jni_sig!("(Landroid/content/Context;)Z"),
+                &[jni::objects::JValue::Object(activity.as_ref())],
+            )?
+            .z()
+        })
+    }) else {
+        return true;
+    };
+    outcome.unwrap_or(true)
 }
 
 // ---------------------------------------------------------------------------
@@ -835,6 +1158,14 @@ impl LocalNotifier for AndroidNotifier {
 
     fn cancel_all_missed_calls(&self) -> bool {
         cancel_all_missed_call_notifications()
+    }
+
+    fn notify_incoming_call(&self, request: &IncomingCallRequest) -> bool {
+        show_incoming_call_notification(request)
+    }
+
+    fn cancel_incoming_call(&self) -> bool {
+        cancel_incoming_call_notification()
     }
 }
 
@@ -1000,7 +1331,7 @@ pub fn show_conversation_notification(request: &NotificationRequest) -> bool {
             env.call_static_method(
                 class,
                 jni::jni_str!("showConversationNotification"),
-                jni::jni_sig!("(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZZZILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Z"),
+                jni::jni_sig!("(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZZZILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)Z"),
                 &[
                     jni::objects::JValue::Object(activity.as_ref()),
                     jni::objects::JValue::Object(title.as_ref()),
@@ -1017,6 +1348,7 @@ pub fn show_conversation_notification(request: &NotificationRequest) -> bool {
                     jni::objects::JValue::Object(reply_hint.as_ref()),
                     jni::objects::JValue::Object(mark_read.as_ref()),
                     jni::objects::JValue::Object(summary.as_ref()),
+                    jni::objects::JValue::Int(request.kind.code()),
                 ],
             )?
             .z()
@@ -1150,6 +1482,84 @@ pub fn cancel_all_missed_call_notifications() -> bool {
         Ok(value) => value,
         Err(error) => {
             warn!("push: cancelAllMissedCallNotifications failed: {error}");
+            false
+        }
+    }
+}
+
+/// Show the ringing incoming-call notification (CallStyle
+/// + full-screen intent) through
+/// `PushNotifications.showIncomingCallNotification`.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn show_incoming_call_notification(request: &IncomingCallRequest) -> bool {
+    let Some(outcome) = with_android_vm(|vm, activity_raw| {
+        vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
+            // Safety: as in `discover_distributors`.
+            let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+            let class = env.find_class(jni::jni_str!("org/aether/PushNotifications"))?;
+            let title = env.new_string(&request.title)?;
+            let body = env.new_string(&request.body)?;
+            let peer_id = env.new_string(&request.peer_id)?;
+            let group_id = env.new_string(&request.group_id)?;
+            let answer = env.new_string(&request.labels.answer)?;
+            let decline = env.new_string(&request.labels.decline)?;
+            env.call_static_method(
+                class,
+                jni::jni_str!("showIncomingCallNotification"),
+                jni::jni_sig!("(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZZLjava/lang/String;Ljava/lang/String;)Z"),
+                &[
+                    jni::objects::JValue::Object(activity.as_ref()),
+                    jni::objects::JValue::Object(title.as_ref()),
+                    jni::objects::JValue::Object(body.as_ref()),
+                    jni::objects::JValue::Object(peer_id.as_ref()),
+                    jni::objects::JValue::Object(group_id.as_ref()),
+                    jni::objects::JValue::Bool(request.video),
+                    jni::objects::JValue::Bool(request.allow_actions),
+                    jni::objects::JValue::Object(answer.as_ref()),
+                    jni::objects::JValue::Object(decline.as_ref()),
+                ],
+            )?
+            .z()
+        })
+    }) else {
+        return false;
+    };
+    match outcome {
+        Ok(value) => value,
+        Err(error) => {
+            warn!("push: showIncomingCallNotification failed: {error}");
+            false
+        }
+    }
+}
+
+/// Cancel the ringing incoming-call notification (and its
+/// full-screen activity) through
+/// `PushNotifications.cancelIncomingCallNotification`.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn cancel_incoming_call_notification() -> bool {
+    let Some(outcome) = with_android_vm(|vm, activity_raw| {
+        vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
+            // Safety: as in `discover_distributors`.
+            let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+            let class = env.find_class(jni::jni_str!("org/aether/PushNotifications"))?;
+            env.call_static_method(
+                class,
+                jni::jni_str!("cancelIncomingCallNotification"),
+                jni::jni_sig!("(Landroid/content/Context;)Z"),
+                &[jni::objects::JValue::Object(activity.as_ref())],
+            )?
+            .z()
+        })
+    }) else {
+        return false;
+    };
+    match outcome {
+        Ok(value) => value,
+        Err(error) => {
+            warn!("push: cancelIncomingCallNotification failed: {error}");
             false
         }
     }
@@ -1337,6 +1747,20 @@ pub fn register_push_natives() {
                     jni::jni_str!("nativeOnNotificationMessage"),
                     jni::jni_str!("(Ljava/lang/String;Ljava/lang/String;)V"),
                     notification_message_native as *mut std::ffi::c_void,
+                )
+            },
+            unsafe {
+                jni::NativeMethod::from_raw_parts(
+                    jni::jni_str!("nativeOnNotificationAnswerCall"),
+                    jni::jni_str!("(Ljava/lang/String;Ljava/lang/String;)V"),
+                    notification_answer_call_native as *mut std::ffi::c_void,
+                )
+            },
+            unsafe {
+                jni::NativeMethod::from_raw_parts(
+                    jni::jni_str!("nativeOnNotificationDeclineCall"),
+                    jni::jni_str!("(Ljava/lang/String;Ljava/lang/String;)V"),
+                    notification_decline_call_native as *mut std::ffi::c_void,
                 )
             },
         ];
@@ -1559,7 +1983,7 @@ fn repost_locked_conversation_notice(state: &Arc<AppState>, conversation_id: Uui
         return;
     };
     state.push.notify_request(NotificationRequest {
-                kind: NotificationKind::Message,
+        kind: NotificationKind::Message,
         title: record.title.clone(),
         body: crate::tr(state, "Unlock AetherMesh first", "আগে AetherMesh আনলক করুন").to_string(),
         conversation_id: conversation_id.to_string(),
@@ -1668,6 +2092,16 @@ fn handle_notification_action(state: &Arc<AppState>, action: NotificationAction)
             // the shade (Java no longer cancels it), so there
             // is nothing to repost.
             NotificationAction::Open { .. } | NotificationAction::OpenCalls => {}
+            // Answer / Decline behind the PIN pad: refused
+            // like every shade action (the call keeps
+            // ringing; unlock and answer in-app). The Java
+            // receiver already cancelled the notification
+            // with the tap, so repost the action-less
+            // "unlock first" form instead of leaving the
+            // ringing call with no surface at all.
+            NotificationAction::AnswerCall { .. } | NotificationAction::DeclineCall { .. } => {
+                repost_incoming_call_notification(state);
+            }
         }
         info!("push: notification action refused while screen lock is on");
         return;
@@ -1713,6 +2147,50 @@ fn handle_notification_action(state: &Arc<AppState>, action: NotificationAction)
         }
         NotificationAction::OpenCalls => {
             crate::open_calls_from_notification(state);
+        }
+        NotificationAction::AnswerCall { peer_id, group_id } => {
+            // Stale-tap guard: only answer the exact call
+            // this notification was posted for. If it already
+            // settled and a different call is ringing, the
+            // tap answers nothing.
+            match ringing_call(state) {
+                Some((ringing_peer, ringing_group, _))
+                    if incoming_call_action_matches(
+                        &ringing_peer,
+                        &ringing_group,
+                        &peer_id,
+                        &group_id,
+                    ) =>
+                {
+                    match crate::accept_pending_call(state) {
+                        Ok(true) => info!("push: answered incoming call from {peer_id}"),
+                        Ok(false) => {
+                            warn!("push: answer tap for {peer_id} found no ringing call")
+                        }
+                        Err(e) => warn!("push: answering incoming call failed: {e}"),
+                    }
+                }
+                _ => warn!("push: stale answer tap for {peer_id} ignored"),
+            }
+            sync_incoming_call_notification(state);
+        }
+        NotificationAction::DeclineCall { peer_id, group_id } => {
+            match ringing_call(state) {
+                Some((ringing_peer, ringing_group, _))
+                    if incoming_call_action_matches(
+                        &ringing_peer,
+                        &ringing_group,
+                        &peer_id,
+                        &group_id,
+                    ) =>
+                {
+                    if crate::decline_pending_call(state) {
+                        info!("push: declined incoming call from {peer_id}");
+                    }
+                }
+                _ => warn!("push: stale decline tap for {peer_id} ignored"),
+            }
+            sync_incoming_call_notification(state);
         }
     }
 }
@@ -1942,6 +2420,48 @@ extern "system" fn notification_message_native(
 }
 
 /// Native callback for
+/// `NotificationActionReceiver.nativeOnNotificationAnswerCall`.
+#[cfg(target_os = "android")]
+extern "system" fn notification_answer_call_native(
+    mut env: jni::EnvUnowned<'_>,
+    _class: jni::objects::JClass<'_>,
+    peer_id: jni::objects::JString<'_>,
+    group_id: jni::objects::JString<'_>,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let (Some(peer_id), Some(group_id)) =
+            (java_string(env, peer_id), java_string(env, group_id))
+        else {
+            return Ok(());
+        };
+        forward_notification_action(NotificationAction::AnswerCall { peer_id, group_id });
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>();
+}
+
+/// Native callback for
+/// `NotificationActionReceiver.nativeOnNotificationDeclineCall`.
+#[cfg(target_os = "android")]
+extern "system" fn notification_decline_call_native(
+    mut env: jni::EnvUnowned<'_>,
+    _class: jni::objects::JClass<'_>,
+    peer_id: jni::objects::JString<'_>,
+    group_id: jni::objects::JString<'_>,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let (Some(peer_id), Some(group_id)) =
+            (java_string(env, peer_id), java_string(env, group_id))
+        else {
+            return Ok(());
+        };
+        forward_notification_action(NotificationAction::DeclineCall { peer_id, group_id });
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>();
+}
+
+/// Native callback for
 /// `NotificationOpenActivity.nativeOnNotificationOpenCalls`.
 #[cfg(target_os = "android")]
 extern "system" fn notification_open_calls_native(
@@ -1974,6 +2494,30 @@ mod tests {
         // Screen lock engaged or due: action-less post, tap
         // opens the app onto the PIN pad instead.
         assert!(!missed_call_actions_allowed(true));
+    }
+
+    #[test]
+    fn incoming_call_notification_suppression_matrix() {
+        // Backgrounded, enabled, not blocked, no profile: show.
+        assert!(incoming_call_notification_shown(true, false, false, false));
+        // Foreground: the in-app incoming screen is the surface.
+        assert!(!incoming_call_notification_shown(true, true, false, false));
+        // Toggle off / blocked / profile-silenced: no takeover.
+        assert!(!incoming_call_notification_shown(
+            false, false, false, false
+        ));
+        assert!(!incoming_call_notification_shown(true, false, true, false));
+        assert!(!incoming_call_notification_shown(true, false, false, true));
+    }
+
+    #[test]
+    fn incoming_call_action_must_match_the_ringing_call() {
+        assert!(incoming_call_action_matches("peer-a", "", "peer-a", ""));
+        assert!(incoming_call_action_matches("host", "g1", "host", "g1"));
+        // Stale tap after a different call started ringing.
+        assert!(!incoming_call_action_matches("peer-b", "", "peer-a", ""));
+        assert!(!incoming_call_action_matches("host", "g2", "host", "g1"));
+        assert!(!incoming_call_action_matches("peer-a", "", "peer-a", "g1"));
     }
 
     #[test]

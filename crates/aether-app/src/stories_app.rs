@@ -90,33 +90,15 @@ fn view_receipts_on(state: &AppState) -> bool {
 /// book says accepted, or a non-blocked contact row exists
 /// (contacts added before the request/accept flow).
 fn peer_is_accepted_contact(state: &AppState, peer_id: &str) -> bool {
-    // Accepted in the book, or a legacy contact row with no
-    // book entry at all (added before request/accept). A
-    // pending/declined/blocked book entry overrides the row:
-    // a stranger whose request we have not accepted must not
-    // receive presence or stories (external-handoffs audit).
-    match state.contact_book.lock() {
-        Ok(book) => match book.state(peer_id) {
-            Some(aether_messaging::contact::ContactState::Accepted) => true,
-            Some(_) => false,
-            None => state
-                .store
-                .get_contact(peer_id)
-                .ok()
-                .flatten()
-                .is_some_and(|contact| !contact.blocked),
-        },
-        Err(_) => false,
-    }
+    // One canonical rule for every gate (accepted-contact
+    // inbound audit); see `crate::peer_is_accepted_contact`.
+    crate::peer_is_accepted_contact(state, peer_id)
 }
 
 fn peer_is_blocked(state: &AppState, peer_id: &str) -> bool {
-    state
-        .store
-        .get_contact(peer_id)
-        .ok()
-        .flatten()
-        .is_some_and(|contact| contact.blocked)
+    // Canonical: a blocked identity's linked device is
+    // blocked too (see `crate::is_blocked`).
+    crate::is_blocked(state, peer_id)
 }
 
 /// Everyone a story may go to right now: accepted contacts,
@@ -139,7 +121,18 @@ fn audience(state: &AppState) -> Vec<String> {
         }
     }
     peers.retain(|peer| privacy.may_share(peer_is_accepted_contact(state, peer)));
-    peers
+    // Privacy is decided per identity; delivery expands to
+    // every known device of each allowed identity, so the
+    // story lands on the tablet as well as the phone.
+    let mut devices: Vec<String> = Vec::new();
+    for peer in peers {
+        for device in crate::linked_devices_app::peer_device_ids(state, &peer) {
+            if device != state.local_peer_id && !devices.contains(&device) {
+                devices.push(device);
+            }
+        }
+    }
+    devices
 }
 
 /// Queue one ratchet custom frame to a peer (best-effort;
@@ -199,6 +192,13 @@ fn fan_out(state: &AppState, frame: &StoryFrame) -> usize {
     // mailbox, so an audience member who is offline now sees
     // the story when they next come online (within DHT
     // retention; the recipient dedupes against live delivery).
+    let media_path = match &frame.action {
+        StoryAction::Post {
+            media: Some(media), ..
+        } => media.local_path.as_deref().map(Path::new),
+        _ => None,
+    };
+    crate::story_dht_app::queue_story(state, frame, &peers, media_path);
     peers.len()
 }
 
@@ -428,6 +428,10 @@ pub fn post_media_story(state: &AppState, path: &Path, caption: &str) -> anyhow:
             }
         }
     }
+    // Second path: DHT mailbox deposit (frame + spool
+    // bytes) for audience members offline now; fetched and
+    // deduped against live delivery on their next online.
+    crate::story_dht_app::queue_story(state, &frame, &peers, Some(&spool));
     Ok(peers.len())
 }
 
@@ -543,7 +547,7 @@ fn render_player_weak(weak: &Weak<AppWindow>, control: &Arc<PlayerControl>) {
 
 /// Resample interleaved PCM to the speaker's rate/channels
 /// (linear; story audio, not call audio).
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[cfg_attr(not(target_os = "android"), expect(dead_code))]
 fn resample_pcm(
     pcm: &[i16],
     rate: u32,
@@ -1060,6 +1064,57 @@ pub fn handle_frame(
     true
 }
 
+/// Ingest one story frame fetched from the DHT mailbox
+/// (`story_dht_app`): same blocked/privacy/accepted gates
+/// as the live [`handle_frame`] path, with the fetched
+/// media spool attached as the story's local file. Returns
+/// the outcome when the frame landed (ack-worthy), `None`
+/// when refused/ignored (never acked).
+pub(crate) fn ingest_dht_frame(
+    state: &Arc<AppState>,
+    peer: &str,
+    frame: &StoryFrame,
+    media_path: Option<std::path::PathBuf>,
+) -> Option<StoryOutcome> {
+    if peer_is_blocked(state, peer)
+        || !story_privacy(state).may_see(peer_is_accepted_contact(state, peer))
+    {
+        if let Some(path) = &media_path {
+            let _ = std::fs::remove_file(path);
+        }
+        return None;
+    }
+    let mut frame = frame.clone();
+    if let StoryAction::Post {
+        media: Some(media), ..
+    } = &mut frame.action
+    {
+        media.local_path = media_path.map(|path| path.to_string_lossy().into_owned());
+    }
+    let outcome = state
+        .story_book
+        .lock()
+        .map_or(StoryOutcome::Ignored, |mut book| {
+            book.apply_remote(peer, &state.local_peer_id, &frame, now_millis())
+        });
+    if outcome == StoryOutcome::Ignored {
+        return None;
+    }
+    save_book(state);
+    if let Some(weak) = crate::app_weak() {
+        let state = state.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(app) = weak.upgrade() {
+                refresh_stories_row(&app, &state);
+                if app.get_story_viewer_visible() {
+                    show_current(&app, &state);
+                }
+            }
+        });
+    }
+    Some(outcome)
+}
+
 pub fn refresh_stories_row(app: &AppWindow, state: &AppState) {
     let now = now_millis();
     let (rings, own_count) = state.story_book.lock().map_or((Vec::new(), 0), |mut book| {
@@ -1200,7 +1255,7 @@ pub fn open_my_story(app: &AppWindow, state: &AppState) {
 /// Render the story under the cursor; closes the viewer when
 /// it expired or was deleted under us. Marks others' stories
 /// seen and sends one opt-in view receipt per story.
-#[allow(clippy::too_many_lines)] // viewer render + seen/receipt bookkeeping
+#[expect(clippy::too_many_lines)] // viewer render + seen/receipt bookkeeping
 pub fn show_current(app: &AppWindow, state: &AppState) {
     let now = now_millis();
     let cursor = state
@@ -1450,7 +1505,7 @@ fn persist_extra(state: &AppState, mutate: impl FnOnce(&mut crate::ExtraSettings
 
 /// Wire every story callback (row, viewer, composer,
 /// settings privacy + view receipts).
-#[allow(clippy::too_many_lines)] // one callback registration per story control
+#[expect(clippy::too_many_lines)] // one callback registration per story control
 pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
     let weak = app.as_weak();
     let state_clone = state.clone();
@@ -1640,7 +1695,9 @@ mod tests {
     fn book_persists_in_encrypted_store_and_sweeps_expired() {
         let dir = std::env::temp_dir().join(format!("aether-stories-{}", Uuid::now_v7()));
         std::fs::create_dir_all(&dir).unwrap();
-        let store = aether_store::Store::open(dir.join("aether.db"), [9u8; 32]).unwrap();
+        let store =
+            aether_store::Store::open(dir.join("aether.db"), zeroize::Zeroizing::new([9u8; 32]))
+                .unwrap();
         let mut book = StoryBook::new();
         book.post_own("me", "secret story text", 2, now_millis())
             .unwrap();

@@ -312,7 +312,7 @@ pub async fn handle_relay_encounter_frame(
                 carry: false,
                 relay: frame.relay_volunteer,
                 flags_known: true,
-                is_contact: state.store.get_contact(peer_id).ok().flatten().is_some(),
+                is_contact: crate::peer_is_accepted_contact(state, peer_id),
                 last_seen_millis: now,
             },
             now,
@@ -336,7 +336,7 @@ pub async fn handle_relay_encounter_frame(
             RelayCandidate {
                 capability,
                 addr,
-                trusted_contact: state.store.get_contact(peer_id).ok().flatten().is_some(),
+                trusted_contact: crate::peer_is_accepted_contact(state, peer_id),
                 rtt_ms: None,
             },
         );
@@ -662,15 +662,12 @@ async fn handle_client_control(
             initiator,
             ..
         } => {
-            // Accept only with use-help consent and a known,
-            // unblocked initiator: a relay session is never
-            // forced on us.
-            let known = state
-                .store
-                .get_contact(&initiator.to_string())
-                .ok()
-                .flatten()
-                .is_some_and(|contact| !contact.blocked);
+            // Accept only with use-help consent and an
+            // *accepted-contact* initiator: a relay session is
+            // never forced on us, and a pending requester (who
+            // has a contact row but was never accepted) must not
+            // open one either — a row alone proves nothing.
+            let known = crate::peer_is_accepted_contact(state, &initiator.to_string());
             if !consent.use_help || !known {
                 return false;
             }

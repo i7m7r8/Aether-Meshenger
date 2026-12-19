@@ -246,6 +246,16 @@ pub fn handle_frame(
     let Ok(Some(frame)) = ViewOnceOpenedFrame::from_custom_frame(custom) else {
         return false;
     };
+    // Only a participant of the message's conversation may
+    // report it opened: the book alone cannot tell the real
+    // recipient from any other peer who learned the message
+    // id, and a forged receipt would burn our copy.
+    let participant = crate::conversation_record(state, frame.conversation_id)
+        .is_some_and(|record| record.members.iter().any(|member| member == peer));
+    if !participant {
+        warn!("view-once receipt from non-participant {peer} dropped");
+        return true;
+    }
     let changed = with_book(state, |book| {
         book.apply_opened_receipt(peer, &state.local_peer_id, &frame)
     });

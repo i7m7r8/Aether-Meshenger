@@ -15,6 +15,13 @@
 //! (no bundled font in the APK), so text labels appear in
 //! the SVG export and on the board, but not in the PNG.
 //! The audit doc states this; nothing is silently faked.
+//! Inserted images are the backdrop layer in both
+//! formats (SVG embeds the verified bytes as a data URI,
+//! PNG composites the decoded first frame); an image
+//! whose pieces have not all arrived is omitted, and
+//! embedded bytes are metadata-stripped again here,
+//! fail-closed, so a peer-supplied image can never make
+//! an export leak EXIF the inserter did not strip.
 //!
 //! Privacy: the file name carries only a timestamp — no
 //! conversation id, no member names, no peer ids — and the
@@ -25,7 +32,9 @@
 
 use std::fmt::Write as _;
 
-use aether_messaging::whiteboard::{CANVAS_COORD_MAX, CanvasBoard};
+use aether_messaging::whiteboard::{
+    CANVAS_COORD_MAX, CanvasBoard, CanvasImage, canvas_base64_encode,
+};
 
 /// Side of the exported PNG, pixels. The board is square in
 /// normalised coordinates (0..=10000 both axes), so the
@@ -62,6 +71,28 @@ pub fn render_svg(board: &CanvasBoard) -> String {
         out,
         "<rect width=\"{max}\" height=\"{max}\" fill=\"#ffffff\"/>"
     );
+    for image in board.ordered_images() {
+        let Some(bytes) = export_image_bytes(image) else {
+            continue;
+        };
+        let (x0, x1) = (
+            image.start[0].min(image.end[0]),
+            image.start[0].max(image.end[0]),
+        );
+        let (y0, y1) = (
+            image.start[1].min(image.end[1]),
+            image.start[1].max(image.end[1]),
+        );
+        let _ = writeln!(
+            out,
+            "<image x=\"{x0}\" y=\"{y0}\" width=\"{}\" height=\"{}\" \
+             preserveAspectRatio=\"none\" href=\"data:{};base64,{}\"/>",
+            x1 - x0,
+            y1 - y0,
+            image.format.mime(),
+            canvas_base64_encode(&bytes)
+        );
+    }
     for stroke in board.ordered_strokes() {
         let commands = stroke.path_commands();
         if commands.is_empty() {
@@ -130,6 +161,17 @@ pub fn render_svg(board: &CanvasBoard) -> String {
     out
 }
 
+/// Verified image bytes safe to embed in an export:
+/// complete (digest-verified in the core) and
+/// metadata-stripped again, fail-closed. `None` omits
+/// the image from the export rather than leaking or
+/// embedding a partial file.
+fn export_image_bytes(image: &CanvasImage) -> Option<Vec<u8>> {
+    let bytes = image.bytes()?;
+    let stripped = aether_media::strip_media_metadata(&bytes).ok()?;
+    Some(stripped.bytes.to_vec())
+}
+
 /// Escape text for XML content (labels are user input —
 /// never let one break out of its `<text>` element).
 fn escape_xml(text: &str) -> String {
@@ -165,6 +207,10 @@ pub fn render_png(board: &CanvasBoard, dimension: u32) -> Option<Vec<u8>> {
     // Paper background is white in every channel.
     let mut rgb = vec![255u8; side.checked_mul(side)?.checked_mul(3)?];
     let scale = f64::from(dimension) / f64::from(CANVAS_COORD_MAX);
+    // Backdrop images first, drawing over them.
+    for image in board.ordered_images() {
+        composite_image(&mut rgb, side, scale, image);
+    }
     for stroke in board.ordered_strokes() {
         let color = [
             u8::try_from((stroke.color >> 16) & 0xFF).unwrap_or(0),
@@ -182,10 +228,10 @@ pub fn render_png(board: &CanvasBoard, dimension: u32) -> Option<Vec<u8>> {
             let from = to_px(pair[0], scale);
             let to = to_px(pair[1], scale);
             let length = (to.0 - from.0).hypot(to.1 - from.1);
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let steps = ((length / (radius / 2.0).max(0.5)).ceil() as usize).max(1);
             for step in 0..=steps {
-                #[allow(clippy::cast_precision_loss)]
+                #[expect(clippy::cast_precision_loss)]
                 let t = step as f64 / steps as f64;
                 let centre = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
                 stamp(&mut rgb, side, centre, radius, color);
@@ -207,10 +253,10 @@ pub fn render_png(board: &CanvasBoard, dimension: u32) -> Option<Vec<u8>> {
                 let from = to_px(pair[0], scale);
                 let to = to_px(pair[1], scale);
                 let length = (to.0 - from.0).hypot(to.1 - from.1);
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 let steps = ((length / (radius / 2.0).max(0.5)).ceil() as usize).max(1);
                 for step in 0..=steps {
-                    #[allow(clippy::cast_precision_loss)]
+                    #[expect(clippy::cast_precision_loss)]
                     let t = step as f64 / steps as f64;
                     let centre = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
                     stamp(&mut rgb, side, centre, radius, color);
@@ -228,6 +274,122 @@ pub fn render_png(board: &CanvasBoard, dimension: u32) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Composite one complete board image into the RGB
+/// buffer (bilinear sample, alpha over current pixels,
+/// EXIF orientation applied like the on-screen render).
+/// Incomplete/undecodable images are skipped — the
+/// export shows the drawing without them, never a
+/// partial picture. Decode allocation is bounded
+/// (anti-DoS safety).
+fn composite_image(rgb: &mut [u8], side: usize, scale: f64, image: &CanvasImage) {
+    let Some(bytes) = export_image_bytes(image) else {
+        return;
+    };
+    let Ok(mut reader) =
+        image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format()
+    else {
+        return;
+    };
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    reader.limits(limits);
+    let Ok(decoded) = reader.decode() else {
+        return;
+    };
+    let rgba = decoded.to_rgba8();
+    let (src_w, src_h) = rgba.dimensions();
+    if src_w == 0 || src_h == 0 {
+        return;
+    }
+    let orientation = aether_media::exif_orientation(&bytes).unwrap_or(1);
+    let (pixels, src_w, src_h) =
+        aether_media::apply_orientation_rgba(rgba.as_raw(), src_w, src_h, orientation);
+    let (x0, x1) = (
+        f64::from(image.start[0].min(image.end[0])) * scale,
+        f64::from(image.start[0].max(image.end[0])) * scale,
+    );
+    let (y0, y1) = (
+        f64::from(image.start[1].min(image.end[1])) * scale,
+        f64::from(image.start[1].max(image.end[1])) * scale,
+    );
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let dest_x0 = (x0.floor().max(0.0) as usize).min(side - 1);
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let dest_x1 = (x1.ceil().max(0.0) as usize).min(side - 1);
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let dest_y0 = (y0.floor().max(0.0) as usize).min(side - 1);
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let dest_y1 = (y1.ceil().max(0.0) as usize).min(side - 1);
+    let sample = |sx: f64, sy: f64| -> [f64; 4] {
+        #[expect(clippy::cast_precision_loss)]
+        let max_x = f64::from(src_w - 1);
+        #[expect(clippy::cast_precision_loss)]
+        let max_y = f64::from(src_h - 1);
+        let sx = sx.clamp(0.0, max_x);
+        let sy = sy.clamp(0.0, max_y);
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let ix = sx.floor() as u32;
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let iy = sy.floor() as u32;
+        let fx = sx - f64::from(ix);
+        let fy = sy - f64::from(iy);
+        let at = |x: u32, y: u32| -> [f64; 4] {
+            let offset = ((y.min(src_h - 1) * src_w + x.min(src_w - 1)) * 4) as usize;
+            [
+                f64::from(pixels[offset]),
+                f64::from(pixels[offset + 1]),
+                f64::from(pixels[offset + 2]),
+                f64::from(pixels[offset + 3]),
+            ]
+        };
+        let top = at(ix, iy);
+        let top_right = at(ix + 1, iy);
+        let bottom = at(ix, iy + 1);
+        let bottom_right = at(ix + 1, iy + 1);
+        let mut out = [0.0; 4];
+        for channel in 0..4 {
+            out[channel] = top[channel] * (1.0 - fx) * (1.0 - fy)
+                + top_right[channel] * fx * (1.0 - fy)
+                + bottom[channel] * (1.0 - fx) * fy
+                + bottom_right[channel] * fx * fy;
+        }
+        out
+    };
+    for dest_y in dest_y0..=dest_y1 {
+        #[expect(clippy::cast_precision_loss)]
+        let v = (dest_y as f64 + 0.5 - y0) / (y1 - y0);
+        if !(0.0..=1.0).contains(&v) {
+            continue;
+        }
+        for dest_x in dest_x0..=dest_x1 {
+            #[expect(clippy::cast_precision_loss)]
+            let u = (dest_x as f64 + 0.5 - x0) / (x1 - x0);
+            if !(0.0..=1.0).contains(&u) {
+                continue;
+            }
+            #[expect(clippy::cast_precision_loss)]
+            let rgba = sample(u * f64::from(src_w) - 0.5, v * f64::from(src_h) - 0.5);
+            let alpha = rgba[3] / 255.0;
+            if alpha <= 0.0 {
+                continue;
+            }
+            let offset = (dest_y * side + dest_x) * 3;
+            for channel in 0..3 {
+                let old = f64::from(rgb[offset + channel]);
+                #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                {
+                    rgb[offset + channel] = (old + (rgba[channel] - old) * alpha)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+}
+
 fn to_px(point: [i32; 2], scale: f64) -> (f64, f64) {
     (f64::from(point[0]) * scale, f64::from(point[1]) * scale)
 }
@@ -242,12 +404,12 @@ fn fill_polygon(rgb: &mut [u8], side: usize, points: &[[i32; 2]], scale: f64, co
     let px: Vec<(f64, f64)> = points.iter().map(|point| to_px(*point, scale)).collect();
     let min_y = px.iter().map(|p| p.1).fold(f64::MAX, f64::min);
     let max_y = px.iter().map(|p| p.1).fold(f64::MIN, f64::max);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let y_start = (min_y.floor().max(0.0) as usize).min(side - 1);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let y_end = (max_y.ceil().max(0.0) as usize).min(side - 1);
     for y in y_start..=y_end {
-        #[allow(clippy::cast_precision_loss)]
+        #[expect(clippy::cast_precision_loss)]
         let scan = y as f64 + 0.5;
         let mut crossings: Vec<f64> = Vec::new();
         for pair in px.windows(2) {
@@ -259,9 +421,9 @@ fn fill_polygon(rgb: &mut [u8], side: usize, points: &[[i32; 2]], scale: f64, co
         }
         crossings.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         for span in crossings.chunks_exact(2) {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let x_start = (span[0].ceil().max(0.0) as usize).min(side - 1);
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let x_end = (span[1].floor().max(0.0) as usize).min(side - 1);
             for x in x_start..=x_end {
                 let offset = (y * side + x) * 3;
@@ -274,25 +436,25 @@ fn fill_polygon(rgb: &mut [u8], side: usize, points: &[[i32; 2]], scale: f64, co
 /// Blend one anti-aliased disc of `color` centred at
 /// `centre` (export pixels) into the RGB buffer.
 fn stamp(rgb: &mut [u8], side: usize, centre: (f64, f64), radius: f64, color: [u8; 3]) {
-    #[allow(
+    #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         clippy::cast_precision_loss
     )]
     let min_x = ((centre.0 - radius - 1.0).floor().max(0.0) as usize).min(side - 1);
-    #[allow(
+    #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         clippy::cast_precision_loss
     )]
     let max_x = ((centre.0 + radius + 1.0).ceil().max(0.0) as usize).min(side - 1);
-    #[allow(
+    #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         clippy::cast_precision_loss
     )]
     let min_y = ((centre.1 - radius - 1.0).floor().max(0.0) as usize).min(side - 1);
-    #[allow(
+    #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         clippy::cast_precision_loss
@@ -300,9 +462,9 @@ fn stamp(rgb: &mut [u8], side: usize, centre: (f64, f64), radius: f64, color: [u
     let max_y = ((centre.1 + radius + 1.0).ceil().max(0.0) as usize).min(side - 1);
     for y in min_y..=max_y {
         for x in min_x..=max_x {
-            #[allow(clippy::cast_precision_loss)]
+            #[expect(clippy::cast_precision_loss)]
             let dx = x as f64 + 0.5 - centre.0;
-            #[allow(clippy::cast_precision_loss)]
+            #[expect(clippy::cast_precision_loss)]
             let dy = y as f64 + 0.5 - centre.1;
             let distance = dx.hypot(dy);
             // Full coverage inside, one-pixel soft edge.
@@ -314,7 +476,7 @@ fn stamp(rgb: &mut [u8], side: usize, centre: (f64, f64), radius: f64, color: [u
             for channel in 0..3 {
                 let old = f64::from(rgb[offset + channel]);
                 let new = f64::from(color[channel]);
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 {
                     rgb[offset + channel] =
                         (old + (new - old) * coverage).round().clamp(0.0, 255.0) as u8;
@@ -333,7 +495,7 @@ mod tests {
     fn board_with(strokes: &[(u32, u32, Vec<CanvasPoint>)]) -> CanvasBoard {
         let mut board = CanvasBoard::default();
         for (index, (color, width, points)) in strokes.iter().enumerate() {
-            #[allow(clippy::cast_possible_truncation)]
+            #[expect(clippy::cast_possible_truncation)]
             let op = CanvasOp::Segment {
                 conversation_id: Uuid::nil(),
                 stroke_id: Uuid::new_v4(),
@@ -462,6 +624,58 @@ mod tests {
         assert_eq!(centre, [0x00, 0xD0, 0x9C]);
         let corner = &rgb[0..3];
         assert_eq!(corner, [255, 255, 255]);
+    }
+
+    #[test]
+    fn images_export_svg_data_uri_and_png_backdrop() {
+        // 2x2 opaque teal PNG built with the png encoder.
+        let mut png_bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png_bytes, 2, 2);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer
+                .write_image_data(&[0x00, 0xD0, 0x9C, 0xFF].repeat(4))
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        let mut board = CanvasBoard::default();
+        for op in aether_messaging::whiteboard::image_ops(
+            Uuid::nil(),
+            Uuid::new_v4(),
+            "alice",
+            0,
+            aether_messaging::whiteboard::CanvasImageFormat::Png,
+            [1000, 1000],
+            [9000, 9000],
+            &png_bytes,
+            5,
+        ) {
+            board.apply("alice", &op);
+        }
+        // A stroke over the image stays on top in PNG.
+        let stroke = CanvasOp::Segment {
+            conversation_id: Uuid::nil(),
+            stroke_id: Uuid::new_v4(),
+            author: "alice".to_string(),
+            epoch: 0,
+            color: 0xE5_39_35,
+            width: 130,
+            segment: 0,
+            points: vec![[1000, 5000], [9000, 5000]],
+            started_millis: 6,
+        };
+        board.apply("alice", &stroke);
+        let svg = render_svg(&board);
+        assert!(svg.contains("<image x=\"1000\" y=\"1000\" width=\"8000\" height=\"8000\""));
+        assert!(svg.contains("href=\"data:image/png;base64,"));
+        assert!(!svg.contains("alice"));
+        let (_, _, rgb) = decode_rgb(&render_png(&board, 256).unwrap());
+        let pixel = |x: usize, y: usize| &rgb[(y * 256 + x) * 3..(y * 256 + x) * 3 + 3];
+        assert_eq!(pixel(128, 60), [0x00, 0xD0, 0x9C], "image backdrop");
+        assert_eq!(pixel(128, 128), [0xE5, 0x39, 0x35], "stroke over image");
+        assert_eq!(pixel(0, 0), [255, 255, 255], "paper outside image");
     }
 
     #[test]

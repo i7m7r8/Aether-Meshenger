@@ -87,6 +87,9 @@ pub struct RendezvousState {
     last_announce_millis: u64,
     fetched: HashMap<String, FetchedBundle>,
     bundle_requested_at: HashMap<String, u64>,
+    /// Last bundle handout per requesting peer (anti-drain
+    /// throttle for non-accepted requesters).
+    bundle_served_at: HashMap<String, u64>,
     /// Username currently published in Everyone mode, if any.
     /// A change (rename/delete/privacy) forces the next tick to
     /// publish the new claim or a tombstone for the old one.
@@ -110,6 +113,7 @@ impl RendezvousState {
             last_announce_millis: 0,
             fetched: HashMap::new(),
             bundle_requested_at: HashMap::new(),
+            bundle_served_at: HashMap::new(),
             published_username: None,
             last_username_publish_millis: 0,
             status: "rendezvous not started".to_string(),
@@ -276,12 +280,12 @@ pub fn load_or_create_prekey_store(
     match loaded {
         Some(mut prekeys) => {
             prekeys.maintain(now);
-            persist_prekey_snapshot(store, &zeroize::Zeroizing::new(prekeys.to_bytes()));
+            persist_prekey_snapshot(store, &prekeys.to_bytes());
             prekeys
         }
         None => {
             let prekeys = PrekeyStore::new(identity, now);
-            persist_prekey_snapshot(store, &zeroize::Zeroizing::new(prekeys.to_bytes()));
+            persist_prekey_snapshot(store, &prekeys.to_bytes());
             prekeys
         }
     }
@@ -300,7 +304,7 @@ pub fn persist_prekey_snapshot(store: &aether_store::Store, snapshot: &[u8]) {
 /// Endpoint secret seed, derived exactly as `bind_node` derives
 /// the node secret, so BEP 44 records are signed by the endpoint
 /// id contacts already know.
-fn endpoint_secret(store_key: &[u8; 32]) -> [u8; 32] {
+fn endpoint_secret(store_key: &[u8; 32]) -> zeroize::Zeroizing<[u8; 32]> {
     derive_key(store_key, b"aether node", b"aether node secret v1")
 }
 
@@ -327,21 +331,6 @@ fn announce_due(last_millis: u64, now: u64, battery_announce: Duration) -> bool 
 /// for known peers we have no live address for. No prekey
 /// advertisement is published: bundles move only over the
 /// live direct connection.
-/// Shared BEP 44 DHT client for mailbox deposits (group
-/// media): the rendezvous tick's client when it exists, else
-/// created on demand when DHT is enabled. `None` with DHT
-/// off — deposits then stay queued, never fake-published.
-pub(crate) fn dht_client(state: &AppState) -> Option<RendezvousDht> {
-    if !state.dht_enabled() {
-        return None;
-    }
-    let mut guard = state.rendezvous.lock().ok()?;
-    if guard.dht.is_none() {
-        guard.dht = RendezvousDht::new().ok();
-    }
-    guard.dht.clone()
-}
-
 pub async fn tick(state: &Arc<AppState>, node: &Node, battery_announce: Duration) {
     let now = now_millis();
     // Prekey upkeep is local and cheap; run it on the announce
@@ -660,6 +649,27 @@ pub async fn handle_frame(
             if !known {
                 warn!("bundle request from unknown peer {peer_id} refused");
                 return true;
+            }
+            // Anti-drain: bundle fetch is pre-contact by design
+            // (it is how a requester starts a session), but each
+            // handout allocates one-time prekeys. A non-accepted
+            // requester gets at most one handout a minute;
+            // accepted contacts are never throttled.
+            if !crate::peer_is_accepted_contact(state, &peer_id) {
+                let now = now_millis();
+                let throttled = state.rendezvous.lock().is_ok_and(|mut guard| {
+                    let last = guard.bundle_served_at.get(&peer_id).copied();
+                    if last.is_some_and(|at| now.saturating_sub(at) < 60_000) {
+                        true
+                    } else {
+                        guard.bundle_served_at.insert(peer_id.clone(), now);
+                        false
+                    }
+                });
+                if throttled {
+                    warn!("bundle request from {peer_id} throttled (non-accepted)");
+                    return true;
+                }
             }
             let identity = match state.identity.identity() {
                 Ok(identity) => identity,

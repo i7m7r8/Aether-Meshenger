@@ -633,7 +633,7 @@ fn fit_to_board(
             if points.is_empty() {
                 return None;
             }
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let width = (stroke.width * scale)
                 .round()
                 .clamp(1.0, f64::from(CANVAS_WIDTH_MAX)) as u32;
@@ -647,14 +647,14 @@ fn fit_to_board(
     SvgImport { strokes, skipped }
 }
 
-#[allow(clippy::cast_possible_truncation)]
+#[expect(clippy::cast_possible_truncation)]
 fn clamp_coord(value: f64) -> i32 {
     value.round().clamp(0.0, f64::from(CANVAS_COORD_MAX)) as i32
 }
 
 fn blend_on_white(color: u32, alpha: f64) -> u32 {
     let blend = |channel: u32| -> u32 {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         {
             (f64::from(channel) * alpha + 255.0 * (1.0 - alpha))
                 .round()
@@ -984,13 +984,13 @@ fn parse_paint(value: &str) -> Option<Paint> {
         let channel = |part: &str| -> Option<u32> {
             if let Some(percent) = part.strip_suffix('%') {
                 let percent: f64 = percent.parse().ok()?;
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 {
                     Some((percent * 255.0 / 100.0).round().clamp(0.0, 255.0) as u32)
                 }
             } else {
                 part.parse::<f64>().ok().map(|n| {
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                     {
                         n.round().clamp(0.0, 255.0) as u32
                     }
@@ -1497,7 +1497,7 @@ fn point_line_distance(point: Pt, from: Pt, to: Pt) -> f64 {
 /// SVG endpoint-parameterised arc (spec F.6.5), flattened
 /// by angular step so the chord error stays near
 /// `tolerance`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn flatten_arc(
     from: Pt,
     rx: f64,
@@ -1555,10 +1555,10 @@ fn flatten_arc(
     }
     let radius = rx.max(ry);
     let step_angle = (2.0 * (1.0 - tolerance / radius).clamp(-1.0, 1.0).acos()).max(0.01);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let steps = ((delta.abs() / step_angle).ceil() as usize).clamp(2, 4096);
     for step in 1..=steps {
-        #[allow(clippy::cast_precision_loss)]
+        #[expect(clippy::cast_precision_loss)]
         let theta = start + delta * step as f64 / steps as f64;
         let local = (rx * theta.cos(), ry * theta.sin());
         emit((

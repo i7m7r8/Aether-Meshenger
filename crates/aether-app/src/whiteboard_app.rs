@@ -27,15 +27,17 @@ use uuid::Uuid;
 
 use aether_messaging::envelope::{CustomFrame, Envelope};
 use aether_messaging::whiteboard::{
-    CANVAS_TEXT_SIZE_MAX, CANVAS_TEXT_SIZE_MIN, CanvasBook, CanvasOp, CanvasOutcome, CanvasPoint,
-    CanvasShapeKind, canvas_shape_geometry_ok, canvas_text_char_ok, clamp_point, segment_ops,
-    shape_op, shape_path_commands, simplify_points, text_ops, text_transform_op,
+    CANVAS_TEXT_SIZE_MAX, CANVAS_TEXT_SIZE_MIN, CanvasBook, CanvasImageFormat, CanvasOp,
+    CanvasOutcome, CanvasPoint, CanvasShapeKind, canvas_shape_geometry_ok, canvas_text_char_ok,
+    clamp_point, image_hit_distance_sq, image_ops, image_transform_op, moved_shape_geometry,
+    resized_shape_geometry, segment_ops, shape_hit_distance_sq, shape_op, shape_path_commands,
+    shape_transform_op, simplify_points, text_ops, text_transform_op,
 };
 
 use crate::{
-    AppState, AppWindow, CanvasStrokeItem, CanvasTextItem, conversation_members, fan_out_envelope,
-    is_bn, local_file_from_picked, now_millis, open_conversation_id, run_picker_blocking,
-    send_envelope_to_peer,
+    AppState, AppWindow, CanvasImageItem, CanvasStrokeItem, CanvasTextItem, conversation_members,
+    fan_out_envelope_with_own_devices, is_bn, load_image_bytes, local_file_from_picked, now_millis,
+    open_conversation_id, run_picker_blocking, send_envelope_to_peer,
 };
 
 /// Encrypted-store key for the canvas book.
@@ -47,8 +49,43 @@ static BOOK_LOCK: Mutex<()> = Mutex::new(());
 static OPEN_BOARD: Mutex<Option<Uuid>> = Mutex::new(None);
 /// Stroke currently being drawn locally (raw points).
 static CURRENT_STROKE: Mutex<Vec<CanvasPoint>> = Mutex::new(Vec::new());
-/// Label selected with the move tool, if any.
+/// Label selected with the move tool, if any. Selecting
+/// a label clears the shape selection and vice versa:
+/// the resize buttons act on whichever is selected.
 static SELECTED_LABEL: Mutex<Option<Uuid>> = Mutex::new(None);
+/// Shape selected with the move tool, if any.
+static SELECTED_SHAPE: Mutex<Option<Uuid>> = Mutex::new(None);
+/// Image selected with the move tool, if any.
+static SELECTED_IMAGE: Mutex<Option<Uuid>> = Mutex::new(None);
+/// In-progress image move: preview geometry only until
+/// pointer-up fans one transform op out (same rule as a
+/// shape drag).
+static IMAGE_MOVE_DRAG: Mutex<Option<ShapeMoveDrag>> = Mutex::new(None);
+/// Decoded board images by id, so repainting (every
+/// incoming stroke) never re-decodes a photo. Entries
+/// are pruned to the open board's complete images on
+/// every paint; the digest is part of the key check so
+/// a replaced image can never show stale pixels.
+static IMAGE_CACHE: Mutex<Vec<(Uuid, String, slint::Image)>> = Mutex::new(Vec::new());
+/// In-progress shape move: preview geometry only until
+/// pointer-up fans one transform op out (same rule as a
+/// label drag — no frame spam, killed app changes
+/// nothing anywhere).
+static SHAPE_MOVE_DRAG: Mutex<Option<ShapeMoveDrag>> = Mutex::new(None);
+
+#[derive(Clone, Copy)]
+struct ShapeMoveDrag {
+    id: Uuid,
+    /// Tap point at pointer-down, normalised.
+    grab: CanvasPoint,
+    /// Geometry at pointer-down.
+    orig_start: CanvasPoint,
+    orig_end: CanvasPoint,
+    /// Current preview geometry.
+    start: CanvasPoint,
+    end: CanvasPoint,
+    moved: bool,
+}
 /// In-progress shape drag: start corner only until
 /// pointer-up places the shape (preview is local; a killed
 /// app mid-drag places nothing anywhere).
@@ -106,24 +143,109 @@ fn fan_out_op(state: &AppState, op: &CanvasOp) {
         return;
     };
     let envelope = Envelope::for_custom(state.local_peer_id.clone(), op.conversation_id(), custom);
-    fan_out_envelope(state, op.conversation_id(), &envelope);
+    fan_out_envelope_with_own_devices(state, op.conversation_id(), &envelope);
 }
 
 /// Paint the board for `conversation_id` into the overlay.
 fn paint(app: &AppWindow, state: &AppState, conversation_id: Uuid) {
     let book = load_book(state);
     let bn = is_bn(state);
-    let (items, text_items, status) = match book.board(conversation_id) {
+    let (items, text_items, image_items, status) = match book.board(conversation_id) {
         Some(board) => {
             let strokes = board.ordered_strokes();
             let texts = board.ordered_texts();
             let shapes = board.ordered_shapes();
+            let images = board.ordered_images();
             let authors: std::collections::BTreeSet<&str> = strokes
                 .iter()
                 .map(|stroke| stroke.author.as_str())
                 .chain(texts.iter().map(|text| text.author.as_str()))
                 .chain(shapes.iter().map(|shape| shape.author.as_str()))
+                .chain(images.iter().map(|image| image.author.as_str()))
                 .collect();
+            // Images are the backdrop layer: strokes, shapes
+            // and labels draw over them (annotate the photo).
+            // A partial image is a labelled placeholder with
+            // received progress, never a broken picture.
+            let image_items: Vec<CanvasImageItem> = {
+                let mut cache = IMAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                cache.retain(|(id, _, _)| {
+                    images
+                        .iter()
+                        .any(|image| image.id == *id && image.is_complete())
+                });
+                images
+                    .iter()
+                    .map(|image| {
+                        let (start, end) =
+                            match IMAGE_MOVE_DRAG.lock().ok().and_then(|guard| *guard) {
+                                Some(drag) if drag.id == image.id => (drag.start, drag.end),
+                                _ => (image.start, image.end),
+                            };
+                        let decoded = if image.is_complete() {
+                            match cache
+                                .iter()
+                                .find(|(id, digest, _)| *id == image.id && *digest == image.blake3)
+                            {
+                                Some((_, _, decoded)) => Some(decoded.clone()),
+                                None => {
+                                    let decoded = image.bytes().and_then(|bytes| {
+                                        load_image_bytes(
+                                            &bytes,
+                                            Some(match image.format {
+                                                CanvasImageFormat::Png => "png",
+                                                CanvasImageFormat::Jpeg => "jpg",
+                                                CanvasImageFormat::Gif => "gif",
+                                                CanvasImageFormat::WebP => "webp",
+                                            }),
+                                        )
+                                    });
+                                    if let Some(decoded) = &decoded {
+                                        cache.push((
+                                            image.id,
+                                            image.blake3.clone(),
+                                            decoded.clone(),
+                                        ));
+                                    }
+                                    decoded
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        let percent = if image.total_len > 0 {
+                            image.received_len() * 100 / image.total_len
+                        } else {
+                            0
+                        };
+                        CanvasImageItem {
+                            image: decoded.clone().unwrap_or_default(),
+                            has_image: decoded.is_some(),
+                            x: f32::from(u16::try_from(start[0].min(end[0])).unwrap_or(0)),
+                            y: f32::from(u16::try_from(start[1].min(end[1])).unwrap_or(0)),
+                            width: f32::from(u16::try_from((start[0] - end[0]).abs()).unwrap_or(0)),
+                            height: f32::from(
+                                u16::try_from((start[1] - end[1]).abs()).unwrap_or(0),
+                            ),
+                            selected: SELECTED_IMAGE.lock().ok().and_then(|guard| *guard)
+                                == Some(image.id),
+                            label: SharedString::from(if decoded.is_some() {
+                                String::new()
+                            } else if image.is_complete() {
+                                if bn {
+                                    "ছবি পড়া যায়নি".to_string()
+                                } else {
+                                    "Image could not be read".to_string()
+                                }
+                            } else if bn {
+                                format!("ছবি আসছে… {percent}%")
+                            } else {
+                                format!("Receiving image… {percent}%")
+                            }),
+                        }
+                    })
+                    .collect()
+            };
             // Strokes and shapes share the Path item (shape
             // outline is path commands too); `filled` paints
             // a closed shape's area. Render order interleaves
@@ -142,14 +264,21 @@ fn paint(app: &AppWindow, state: &AppState, conversation_id: Uuid) {
                             ),
                             width: f32::from(u16::try_from(stroke.width).unwrap_or(u16::MAX)),
                             filled: false,
+                            selected: false,
                         },
                     )
                 })
                 .chain(shapes.iter().map(|shape| {
+                    let (start, end) = match SHAPE_MOVE_DRAG.lock().ok().and_then(|guard| *guard) {
+                        Some(drag) if drag.id == shape.id => (drag.start, drag.end),
+                        _ => (shape.start, shape.end),
+                    };
                     (
                         shape.started_millis,
                         CanvasStrokeItem {
-                            commands: SharedString::from(shape.path_commands()),
+                            commands: SharedString::from(shape_path_commands(
+                                shape.kind, start, end,
+                            )),
                             color: slint::Color::from_rgb_u8(
                                 u8::try_from((shape.color >> 16) & 0xFF).unwrap_or(0),
                                 u8::try_from((shape.color >> 8) & 0xFF).unwrap_or(0),
@@ -157,6 +286,8 @@ fn paint(app: &AppWindow, state: &AppState, conversation_id: Uuid) {
                             ),
                             width: f32::from(u16::try_from(shape.width).unwrap_or(u16::MAX)),
                             filled: shape.filled && shape.kind.is_closed(),
+                            selected: SELECTED_SHAPE.lock().ok().and_then(|guard| *guard)
+                                == Some(shape.id),
                         },
                     )
                 }))
@@ -188,24 +319,27 @@ fn paint(app: &AppWindow, state: &AppState, conversation_id: Uuid) {
                 .collect();
             let status = if bn {
                 format!(
-                    "{}টি স্ট্রোক · {}টি লেখা · {}টি আকৃতি · {} জন এঁকেছেন",
+                    "{}টি স্ট্রোক · {}টি লেখা · {}টি আকৃতি · {}টি ছবি · {} জন এঁকেছেন",
                     strokes.len(),
                     texts.len(),
                     shapes.len(),
+                    images.len(),
                     authors.len()
                 )
             } else {
                 format!(
-                    "{} strokes · {} texts · {} shapes · {} people drew",
+                    "{} strokes · {} texts · {} shapes · {} images · {} people drew",
                     strokes.len(),
                     texts.len(),
                     shapes.len(),
+                    images.len(),
                     authors.len()
                 )
             };
-            (items, text_items, status)
+            (items, text_items, image_items, status)
         }
         None => (
+            Vec::new(),
             Vec::new(),
             Vec::new(),
             if bn {
@@ -217,6 +351,7 @@ fn paint(app: &AppWindow, state: &AppState, conversation_id: Uuid) {
     };
     app.set_canvas_strokes(ModelRc::new(VecModel::from(items)));
     app.set_canvas_texts(ModelRc::new(VecModel::from(text_items)));
+    app.set_canvas_images(ModelRc::new(VecModel::from(image_items)));
     app.set_canvas_status(SharedString::from(status));
     app.set_canvas_preview(SharedString::default());
 }
@@ -272,6 +407,9 @@ pub(crate) fn handle_frame(
                 | CanvasOutcome::TextApplied
                 | CanvasOutcome::TextTransformed
                 | CanvasOutcome::ShapeApplied
+                | CanvasOutcome::ShapeTransformed
+                | CanvasOutcome::ImageApplied
+                | CanvasOutcome::ImageTransformed
                 | CanvasOutcome::Erased
                 | CanvasOutcome::Cleared
                 | CanvasOutcome::SnapshotMerged
@@ -310,6 +448,9 @@ pub(crate) fn handle_frame(
         | CanvasOutcome::TextApplied
         | CanvasOutcome::TextTransformed
         | CanvasOutcome::ShapeApplied
+        | CanvasOutcome::ShapeTransformed
+        | CanvasOutcome::ImageApplied
+        | CanvasOutcome::ImageTransformed
         | CanvasOutcome::Erased
         | CanvasOutcome::Cleared
         | CanvasOutcome::SnapshotMerged => {
@@ -334,6 +475,18 @@ fn open_board(app: &AppWindow, state: &Arc<AppState>) {
     }
     if let Ok(mut selected) = SELECTED_LABEL.lock() {
         *selected = None;
+    }
+    if let Ok(mut selected) = SELECTED_SHAPE.lock() {
+        *selected = None;
+    }
+    if let Ok(mut drag) = SHAPE_MOVE_DRAG.lock() {
+        *drag = None;
+    }
+    if let Ok(mut selected) = SELECTED_IMAGE.lock() {
+        *selected = None;
+    }
+    if let Ok(mut drag) = IMAGE_MOVE_DRAG.lock() {
+        *drag = None;
     }
     if let Ok(mut drag) = LABEL_DRAG.lock() {
         *drag = None;
@@ -407,7 +560,7 @@ fn finish_stroke(app: &AppWindow, state: &Arc<AppState>, color_index: i32, width
 /// with a localised status (nothing is sent), otherwise
 /// apply locally and fan the pieces out like a stroke.
 /// Length is unlimited — a long label is more pieces.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn place_text(
     app: &AppWindow,
     state: &Arc<AppState>,
@@ -435,7 +588,7 @@ fn place_text(
     if board_width <= 0.0 || board_height <= 0.0 {
         return;
     }
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(clippy::cast_possible_truncation)]
     let position = clamp_point(
         (x / board_width * 10_000.0) as i32,
         (y / board_height * 10_000.0) as i32,
@@ -454,6 +607,9 @@ fn place_text(
     let text_id = Uuid::new_v4();
     if let Ok(mut selected) = SELECTED_LABEL.lock() {
         *selected = Some(text_id);
+    }
+    if let Ok(mut selected) = SELECTED_SHAPE.lock() {
+        *selected = None;
     }
     let ops = text_ops(
         conversation_id,
@@ -485,7 +641,7 @@ fn board_point(x: f32, y: f32, board_width: f32, board_height: f32) -> Option<Ca
     if board_width <= 0.0 || board_height <= 0.0 {
         return None;
     }
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(clippy::cast_possible_truncation)]
     Some(clamp_point(
         (x / board_width * 10_000.0) as i32,
         (y / board_height * 10_000.0) as i32,
@@ -534,11 +690,96 @@ fn send_transform(
     paint(app, state, conversation_id);
 }
 
+/// Apply + fan out one move/resize for our own shape.
+/// Transform time is forced past the shape's current
+/// version, same rule as a label transform.
+fn send_shape_transform(
+    app: &AppWindow,
+    state: &Arc<AppState>,
+    conversation_id: Uuid,
+    shape_id: Uuid,
+    start: CanvasPoint,
+    end: CanvasPoint,
+) {
+    let (epoch, version) = load_book(state)
+        .board(conversation_id)
+        .map_or((0, 0), |board| {
+            (
+                board.epoch,
+                board
+                    .shapes
+                    .get(&shape_id)
+                    .map_or(0, |shape| shape.transform_millis),
+            )
+        });
+    let op = shape_transform_op(
+        conversation_id,
+        shape_id,
+        &state.local_peer_id,
+        epoch,
+        start,
+        end,
+        now_millis().max(version + 1),
+    );
+    {
+        let _guard = BOOK_LOCK.lock();
+        let mut book = load_book(state);
+        book.apply(&state.local_peer_id, &op);
+        save_book(state, &book);
+    }
+    fan_out_op(state, &op);
+    paint(app, state, conversation_id);
+}
+
+/// Apply + fan out one move/resize for our own image.
+/// Transform time is forced past the image's current
+/// version, same rule as a shape transform.
+fn send_image_transform(
+    app: &AppWindow,
+    state: &Arc<AppState>,
+    conversation_id: Uuid,
+    image_id: Uuid,
+    start: CanvasPoint,
+    end: CanvasPoint,
+) {
+    let (epoch, version) = load_book(state)
+        .board(conversation_id)
+        .map_or((0, 0), |board| {
+            (
+                board.epoch,
+                board
+                    .images
+                    .get(&image_id)
+                    .map_or(0, |image| image.transform_millis),
+            )
+        });
+    let op = image_transform_op(
+        conversation_id,
+        image_id,
+        &state.local_peer_id,
+        epoch,
+        start,
+        end,
+        now_millis().max(version + 1),
+    );
+    {
+        let _guard = BOOK_LOCK.lock();
+        let mut book = load_book(state);
+        book.apply(&state.local_peer_id, &op);
+        save_book(state, &book);
+    }
+    fan_out_op(state, &op);
+    paint(app, state, conversation_id);
+}
+
 /// Move tool pointer phases (0 down, 1 move, 2 up/cancel).
-/// Down selects our nearest label (only the author moves a
-/// label — same rule as erase); move previews locally;
-/// up fans exactly one transform op out.
-#[allow(clippy::too_many_arguments)]
+/// Down selects our nearest label or shape (only the
+/// author moves an item — same rule as erase; a filled
+/// shape is grabbed by its interior, an unfilled one by
+/// its outline, and a label on top of a shape wins a
+/// tie); move previews locally; up fans exactly one
+/// transform op out.
+#[expect(clippy::too_many_arguments)]
 fn label_drag(
     app: &AppWindow,
     state: &Arc<AppState>,
@@ -558,7 +799,8 @@ fn label_drag(
     match phase {
         0 => {
             let book = load_book(state);
-            let hit = book.board(conversation_id).and_then(|board| {
+            let board = book.board(conversation_id);
+            let label_hit = board.and_then(|board| {
                 board
                     .ordered_texts()
                     .into_iter()
@@ -589,32 +831,148 @@ fn label_drag(
                     .min_by_key(|(distance, _, _)| *distance)
                     .filter(|(distance, _, _)| *distance <= 1500 * 1500)
             });
-            match hit {
-                Some((_, id, position)) => {
-                    if let Ok(mut selected) = SELECTED_LABEL.lock() {
-                        *selected = Some(id);
-                    }
-                    if let Ok(mut drag) = LABEL_DRAG.lock() {
-                        *drag = Some(LabelDrag {
-                            id,
-                            grab: [tap[0] - position[0], tap[1] - position[1]],
-                            position,
-                            moved: false,
-                        });
-                    }
-                    paint(app, state, conversation_id);
+            // Topmost (most recently placed) own shape wins
+            // among shapes at the same distance.
+            let shape_hit = board.and_then(|board| {
+                board
+                    .ordered_shapes()
+                    .into_iter()
+                    .rev()
+                    .filter(|shape| shape.author == state.local_peer_id)
+                    .map(|shape| {
+                        (
+                            shape_hit_distance_sq(
+                                shape.kind,
+                                shape.filled,
+                                shape.start,
+                                shape.end,
+                                tap,
+                            ),
+                            shape.id,
+                            shape.start,
+                            shape.end,
+                        )
+                    })
+                    .min_by_key(|(distance, _, _, _)| *distance)
+                    .filter(|(distance, _, _, _)| *distance <= 700 * 700)
+            });
+            // Images are the backdrop: an image is grabbed
+            // only when no label/shape is nearer (ties go
+            // to the item drawn on top of it).
+            let image_hit = board.and_then(|board| {
+                board
+                    .ordered_images()
+                    .into_iter()
+                    .rev()
+                    .filter(|image| image.author == state.local_peer_id)
+                    .map(|image| {
+                        (
+                            image_hit_distance_sq(image.start, image.end, tap),
+                            image.id,
+                            image.start,
+                            image.end,
+                        )
+                    })
+                    .min_by_key(|(distance, _, _, _)| *distance)
+                    .filter(|(distance, _, _, _)| *distance <= 700 * 700)
+            });
+            let shape_wins = match (label_hit, shape_hit) {
+                (Some((label_distance, _, _)), Some((shape_distance, _, _, _))) => {
+                    shape_distance < label_distance
                 }
-                None => {
-                    app.set_canvas_status(SharedString::from(if bn {
-                        "নিজের লেখায় চাপ দিয়ে টেনে সরান।"
-                    } else {
-                        "Tap your own text label and drag to move it."
-                    }));
+                (None, Some(_)) => true,
+                _ => false,
+            };
+            let image_wins = match (label_hit, shape_hit, image_hit) {
+                (_, _, None) => false,
+                (None, None, Some(_)) => true,
+                (Some((label_distance, _, _)), None, Some((image_distance, _, _, _))) => {
+                    image_distance < label_distance
                 }
+                (None, Some((shape_distance, _, _, _)), Some((image_distance, _, _, _))) => {
+                    image_distance < shape_distance
+                }
+                (
+                    Some((label_distance, _, _)),
+                    Some((shape_distance, _, _, _)),
+                    Some((image_distance, _, _, _)),
+                ) => image_distance < label_distance && image_distance < shape_distance,
+            };
+            if image_wins {
+                let (_, id, start, end) = image_hit.expect("image hit checked above");
+                if let Ok(mut selected) = SELECTED_IMAGE.lock() {
+                    *selected = Some(id);
+                }
+                if let Ok(mut selected) = SELECTED_SHAPE.lock() {
+                    *selected = None;
+                }
+                if let Ok(mut selected) = SELECTED_LABEL.lock() {
+                    *selected = None;
+                }
+                if let Ok(mut drag) = IMAGE_MOVE_DRAG.lock() {
+                    *drag = Some(ShapeMoveDrag {
+                        id,
+                        grab: tap,
+                        orig_start: start,
+                        orig_end: end,
+                        start,
+                        end,
+                        moved: false,
+                    });
+                }
+                paint(app, state, conversation_id);
+            } else if shape_wins {
+                let (_, id, start, end) = shape_hit.expect("shape hit checked above");
+                if let Ok(mut selected) = SELECTED_SHAPE.lock() {
+                    *selected = Some(id);
+                }
+                if let Ok(mut selected) = SELECTED_LABEL.lock() {
+                    *selected = None;
+                }
+                if let Ok(mut selected) = SELECTED_IMAGE.lock() {
+                    *selected = None;
+                }
+                if let Ok(mut drag) = SHAPE_MOVE_DRAG.lock() {
+                    *drag = Some(ShapeMoveDrag {
+                        id,
+                        grab: tap,
+                        orig_start: start,
+                        orig_end: end,
+                        start,
+                        end,
+                        moved: false,
+                    });
+                }
+                paint(app, state, conversation_id);
+            } else if let Some((_, id, position)) = label_hit {
+                if let Ok(mut selected) = SELECTED_LABEL.lock() {
+                    *selected = Some(id);
+                }
+                if let Ok(mut selected) = SELECTED_SHAPE.lock() {
+                    *selected = None;
+                }
+                if let Ok(mut selected) = SELECTED_IMAGE.lock() {
+                    *selected = None;
+                }
+                if let Ok(mut drag) = LABEL_DRAG.lock() {
+                    *drag = Some(LabelDrag {
+                        id,
+                        grab: [tap[0] - position[0], tap[1] - position[1]],
+                        position,
+                        moved: false,
+                    });
+                }
+                paint(app, state, conversation_id);
+            } else {
+                app.set_canvas_status(SharedString::from(if bn {
+                    "নিজের লেখা, আকৃতি বা ছবিতে চাপ দিয়ে টেনে সরান।"
+                } else {
+                    "Tap your own text label, shape or image and drag to move it."
+                }));
             }
         }
         1 => {
-            let changed = LABEL_DRAG.lock().ok().and_then(|mut guard| {
+            let label_changed = LABEL_DRAG.lock().ok().and_then(|mut guard| {
                 let drag = guard.as_mut()?;
                 let position = clamp_point(tap[0] - drag.grab[0], tap[1] - drag.grab[1]);
                 if position != drag.position {
@@ -625,11 +983,61 @@ fn label_drag(
                     None
                 }
             });
-            if changed.is_some() {
+            let shape_changed = SHAPE_MOVE_DRAG.lock().ok().and_then(|mut guard| {
+                let drag = guard.as_mut()?;
+                let (start, end) = moved_shape_geometry(
+                    drag.orig_start,
+                    drag.orig_end,
+                    tap[0] - drag.grab[0],
+                    tap[1] - drag.grab[1],
+                );
+                if (start, end) != (drag.start, drag.end) {
+                    drag.start = start;
+                    drag.end = end;
+                    drag.moved = true;
+                    Some(())
+                } else {
+                    None
+                }
+            });
+            let image_changed = IMAGE_MOVE_DRAG.lock().ok().and_then(|mut guard| {
+                let drag = guard.as_mut()?;
+                let (start, end) = moved_shape_geometry(
+                    drag.orig_start,
+                    drag.orig_end,
+                    tap[0] - drag.grab[0],
+                    tap[1] - drag.grab[1],
+                );
+                if (start, end) != (drag.start, drag.end) {
+                    drag.start = start;
+                    drag.end = end;
+                    drag.moved = true;
+                    Some(())
+                } else {
+                    None
+                }
+            });
+            if label_changed.is_some() || shape_changed.is_some() || image_changed.is_some() {
                 paint(app, state, conversation_id);
             }
         }
         _ => {
+            let image_drag = IMAGE_MOVE_DRAG
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.take());
+            if let Some(drag) = image_drag.filter(|drag| drag.moved) {
+                send_image_transform(app, state, conversation_id, drag.id, drag.start, drag.end);
+                return;
+            }
+            let shape_drag = SHAPE_MOVE_DRAG
+                .lock()
+                .ok()
+                .and_then(|mut guard| guard.take());
+            if let Some(drag) = shape_drag.filter(|drag| drag.moved) {
+                send_shape_transform(app, state, conversation_id, drag.id, drag.start, drag.end);
+                return;
+            }
             let drag = LABEL_DRAG.lock().ok().and_then(|mut guard| guard.take());
             if let Some(drag) = drag.filter(|drag| drag.moved) {
                 let size = load_book(state)
@@ -645,15 +1053,56 @@ fn label_drag(
     }
 }
 
-/// Resize the selected (or our most recent) label by a
-/// 5/4 step up or 4/5 step down, clamped to the board's
-/// physical size bounds; one transform op per tap.
+/// Resize the selected item by a 5/4 step up or 4/5 step
+/// down: a selected shape scales about its centre
+/// (clamped to the board, degenerate steps send
+/// nothing); otherwise the selected (or our most recent)
+/// label steps within the physical size bounds. One
+/// transform op per tap.
 fn label_resize(app: &AppWindow, state: &Arc<AppState>, direction: i32) {
     let Some(conversation_id) = open_conversation_id(state) else {
         return;
     };
     let bn = is_bn(state);
     let book = load_book(state);
+    let (numerator, denominator) = if direction >= 0 { (5, 4) } else { (4, 5) };
+    let selected_image = SELECTED_IMAGE.lock().ok().and_then(|guard| *guard);
+    if let Some(image) = selected_image.and_then(|id| {
+        book.board(conversation_id)
+            .and_then(|board| board.images.get(&id))
+            .filter(|image| image.author == state.local_peer_id)
+    }) {
+        // Box scale about the centre, same geometry helper
+        // as a rectangle shape (aspect preserved).
+        let (start, end) = resized_shape_geometry(
+            CanvasShapeKind::Rectangle,
+            image.start,
+            image.end,
+            numerator,
+            denominator,
+        );
+        if (start, end) == (image.start, image.end) {
+            paint(app, state, conversation_id);
+            return;
+        }
+        send_image_transform(app, state, conversation_id, image.id, start, end);
+        return;
+    }
+    let selected_shape = SELECTED_SHAPE.lock().ok().and_then(|guard| *guard);
+    if let Some(shape) = selected_shape.and_then(|id| {
+        book.board(conversation_id)
+            .and_then(|board| board.shapes.get(&id))
+            .filter(|shape| shape.author == state.local_peer_id)
+    }) {
+        let (start, end) =
+            resized_shape_geometry(shape.kind, shape.start, shape.end, numerator, denominator);
+        if (start, end) == (shape.start, shape.end) {
+            paint(app, state, conversation_id);
+            return;
+        }
+        send_shape_transform(app, state, conversation_id, shape.id, start, end);
+        return;
+    }
     let selected = SELECTED_LABEL.lock().ok().and_then(|guard| *guard);
     let target = book.board(conversation_id).and_then(|board| {
         selected
@@ -670,9 +1119,9 @@ fn label_resize(app: &AppWindow, state: &Arc<AppState>, direction: i32) {
     });
     let Some((id, position, size)) = target else {
         app.set_canvas_status(SharedString::from(if bn {
-            "আগে নিজের একটি লেখা বসান, তারপর আকার বদলান।"
+            "আগে নিজের একটি লেখা, আকৃতি বা ছবি বসান, তারপর আকার বদলান।"
         } else {
-            "Place your own text label first, then resize it."
+            "Place your own text label, shape or image first, then resize it."
         }));
         return;
     };
@@ -697,7 +1146,7 @@ fn label_resize(app: &AppWindow, state: &Arc<AppState>, direction: i32) {
 /// outline the core will store, up places the shape: apply
 /// locally, fan one op out. A tap with no drag (degenerate
 /// geometry) places nothing and says so EN+BN.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn shape_drag(
     app: &AppWindow,
     state: &Arc<AppState>,
@@ -761,9 +1210,16 @@ fn shape_drag(
             let epoch = load_book(state)
                 .board(conversation_id)
                 .map_or(0, |board| board.epoch);
+            let shape_id = Uuid::new_v4();
+            if let Ok(mut selected) = SELECTED_SHAPE.lock() {
+                *selected = Some(shape_id);
+            }
+            if let Ok(mut selected) = SELECTED_LABEL.lock() {
+                *selected = None;
+            }
             let op = shape_op(
                 conversation_id,
-                Uuid::new_v4(),
+                shape_id,
                 &state.local_peer_id,
                 epoch,
                 kind,
@@ -812,6 +1268,7 @@ fn export_board(state: &Arc<AppState>, weak: &Weak<AppWindow>, kind: &str) {
         !board.ordered_strokes().is_empty()
             || !board.ordered_texts().is_empty()
             || !board.ordered_shapes().is_empty()
+            || !board.ordered_images().is_empty()
     }) else {
         set_status(
             weak,
@@ -1029,6 +1486,177 @@ fn import_svg(state: &Arc<AppState>, weak: &Weak<AppWindow>) {
     });
 }
 
+/// Placement box for an inserted image: fit inside
+/// 60% × 60% of the board, centred, aspect preserved
+/// (oriented pixel dimensions in, normalised box out).
+fn image_placement(pixel_width: u32, pixel_height: u32) -> (CanvasPoint, CanvasPoint) {
+    let (w, h) = (
+        f64::from(pixel_width.max(1)),
+        f64::from(pixel_height.max(1)),
+    );
+    let scale = (6000.0 / w).min(6000.0 / h);
+    #[expect(clippy::cast_possible_truncation)]
+    let width = ((w * scale).round() as i32).clamp(1, 10_000);
+    #[expect(clippy::cast_possible_truncation)]
+    let height = ((h * scale).round() as i32).clamp(1, 10_000);
+    let x = (10_000 - width) / 2;
+    let y = (10_000 - height) / 2;
+    ([x, y], [x + width, y + height])
+}
+
+/// Insert an image onto the open board: pick a PNG/JPEG/
+/// GIF/WebP, strip its metadata (always — a board image
+/// persists on every member's device, so EXIF location
+/// must never ride along; strip failure refuses the
+/// insert, fail-closed), verify it decodes, then apply
+/// locally and fan the pieces out like a stroke. Size is
+/// unlimited: a bigger image is more piece frames, sent
+/// sequentially on a background thread; members show a
+/// progress placeholder until the digest verifies.
+/// Cancelling the picker changes nothing.
+fn insert_image(state: &Arc<AppState>, weak: &Weak<AppWindow>) {
+    let Some(conversation_id) = open_conversation_id(state) else {
+        return;
+    };
+    let state = state.clone();
+    let weak = weak.clone();
+    std::thread::spawn(move || {
+        let bn = is_bn(&state);
+        let outcome = (|| -> Result<Option<String>, String> {
+            let dialog = robius_file_picker::FileDialog::new()
+                .add_filter("Image", &["png", "jpg", "jpeg", "gif", "webp"]);
+            let local = run_picker_blocking(|tx| {
+                dialog.pick_file(move |result| {
+                    let _ = tx.send(local_file_from_picked(result));
+                })
+            })
+            .map_err(|e| {
+                if bn {
+                    format!("ছবি খোলা যায়নি: {e}")
+                } else {
+                    format!("Could not open an image: {e}")
+                }
+            })?;
+            let Some(local) = local else {
+                return Ok(None);
+            };
+            let raw = std::fs::read(local.path()).map_err(|e| {
+                if bn {
+                    format!("ছবি পড়া যায়নি: {e}")
+                } else {
+                    format!("Could not read the image: {e}")
+                }
+            })?;
+            // Metadata strip is not optional here and
+            // failure refuses the insert: the alternative
+            // is broadcasting EXIF (possibly GPS) to every
+            // member's persistent board.
+            let stripped = aether_media::strip_media_metadata(&raw).map_err(|e| {
+                if bn {
+                    format!("ছবির মেটাডেটা সরানো যায়নি, তাই ছবি যোগ হয়নি: {e}")
+                } else {
+                    format!("Image metadata could not be stripped, so it was not added: {e}")
+                }
+            })?;
+            let bytes: Vec<u8> = stripped.bytes.to_vec();
+            let Some(format) = CanvasImageFormat::detect(&bytes) else {
+                return Err(if bn {
+                    "শুধু PNG, JPEG, GIF বা WebP ছবি যোগ করা যায়।".to_string()
+                } else {
+                    "Only PNG, JPEG, GIF or WebP images can be added.".to_string()
+                });
+            };
+            // Verify decodable + oriented dimensions before
+            // anything is sent: a corrupt file never becomes
+            // a board-wide placeholder. Decode allocation is
+            // bounded (anti-DoS safety, not a size cap: the
+            // file itself may be any size).
+            let (pixel_width, pixel_height) = {
+                let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+                    .with_guessed_format()
+                    .map_err(|e| e.to_string())?;
+                let mut limits = image::Limits::default();
+                limits.max_alloc = Some(256 * 1024 * 1024);
+                reader.limits(limits);
+                let decoded = reader.decode().map_err(|e| {
+                    if bn {
+                        format!("ছবি পড়া যায়নি: {e}")
+                    } else {
+                        format!("The image could not be read: {e}")
+                    }
+                })?;
+                let (w, h) = (decoded.width(), decoded.height());
+                match aether_media::exif_orientation(&bytes) {
+                    Some(5..=8) => (h, w),
+                    _ => (w, h),
+                }
+            };
+            let (start, end) = image_placement(pixel_width, pixel_height);
+            let image_id = Uuid::new_v4();
+            let ops: Vec<CanvasOp> = {
+                let _guard = BOOK_LOCK.lock();
+                let mut book = load_book(&state);
+                let epoch = book.board(conversation_id).map_or(0, |board| board.epoch);
+                let ops = image_ops(
+                    conversation_id,
+                    image_id,
+                    &state.local_peer_id,
+                    epoch,
+                    format,
+                    start,
+                    end,
+                    &bytes,
+                    now_millis(),
+                );
+                for op in &ops {
+                    book.apply(&state.local_peer_id, op);
+                }
+                save_book(&state, &book);
+                ops
+            };
+            if let Ok(mut selected) = SELECTED_IMAGE.lock() {
+                *selected = Some(image_id);
+            }
+            if let Ok(mut selected) = SELECTED_SHAPE.lock() {
+                *selected = None;
+            }
+            if let Ok(mut selected) = SELECTED_LABEL.lock() {
+                *selected = None;
+            }
+            let piece_count = ops.len();
+            for op in &ops {
+                fan_out_op(&state, op);
+            }
+            Ok(Some(if bn {
+                format!("ছবি যোগ হয়েছে ({piece_count}টি অংশে পাঠানো হয়েছে)। সরাতে Move টুল ব্যবহার করুন।")
+            } else {
+                format!(
+                    "Image added (sent in {piece_count} pieces). Use the Move tool to place it."
+                )
+            }))
+        })();
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(app) = weak.upgrade() else {
+                return;
+            };
+            let open = OPEN_BOARD.lock().ok().and_then(|guard| *guard);
+            if open != Some(conversation_id) {
+                return;
+            }
+            match outcome {
+                Ok(Some(status)) => {
+                    paint(&app, &state, conversation_id);
+                    app.set_canvas_status(SharedString::from(status));
+                }
+                Ok(None) => {}
+                Err(status) => {
+                    app.set_canvas_status(SharedString::from(status));
+                }
+            }
+        });
+    });
+}
+
 /// Wire the whiteboard callbacks.
 pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
     let weak: Weak<AppWindow> = app.as_weak();
@@ -1050,6 +1678,18 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
         if let Ok(mut selected) = SELECTED_LABEL.lock() {
             *selected = None;
         }
+        if let Ok(mut selected) = SELECTED_SHAPE.lock() {
+            *selected = None;
+        }
+        if let Ok(mut drag) = SHAPE_MOVE_DRAG.lock() {
+            *drag = None;
+        }
+        if let Ok(mut selected) = SELECTED_IMAGE.lock() {
+            *selected = None;
+        }
+        if let Ok(mut drag) = IMAGE_MOVE_DRAG.lock() {
+            *drag = None;
+        }
         if let Ok(mut drag) = LABEL_DRAG.lock() {
             *drag = None;
         }
@@ -1069,7 +1709,7 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
         if board_width <= 0.0 || board_height <= 0.0 {
             return;
         }
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(clippy::cast_possible_truncation)]
         let point = clamp_point(
             (x / board_width * 10_000.0) as i32,
             (y / board_height * 10_000.0) as i32,
@@ -1171,7 +1811,7 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
         },
     );
 
-    // Undo: erase our own most recent stroke, text or shape.
+    // Undo: erase our own most recent stroke, text, shape or image.
     let weak: Weak<AppWindow> = app.as_weak();
     let state_clone = state.clone();
     app.on_canvas_undo(move || {
@@ -1242,11 +1882,31 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
     app.on_canvas_import_svg(move || {
         import_svg(&state_clone, &weak);
     });
+
+    // Add image row: pick a photo, it joins the board as
+    // the backdrop layer members can annotate over.
+    let weak: Weak<AppWindow> = app.as_weak();
+    let state_clone = state.clone();
+    app.on_canvas_add_image(move || {
+        insert_image(&state_clone, &weak);
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_placement_fits_centred_with_aspect() {
+        // Landscape 4:3 fits 6000 wide, centred.
+        assert_eq!(image_placement(4000, 3000), ([2000, 2750], [8000, 7250]));
+        // Portrait fits 6000 tall.
+        assert_eq!(image_placement(3000, 4000), ([2750, 2000], [7250, 8000]));
+        // Square and extreme panorama stay on the board.
+        assert_eq!(image_placement(100, 100), ([2000, 2000], [8000, 8000]));
+        let (start, end) = image_placement(10_000, 10);
+        assert!(start[0] >= 0 && end[0] <= 10_000 && end[1] > start[1]);
+    }
 
     #[test]
     fn palette_and_widths_match_slint_chips() {

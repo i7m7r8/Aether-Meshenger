@@ -44,7 +44,7 @@ use uuid::Uuid;
 
 use crate::{
     AppState, AppWindow, GeofenceItem, SavedTrailItem, conversation_members, display_name_for,
-    fan_out_envelope, is_bn, now_millis, open_conversation_id,
+    fan_out_envelope_with_own_devices, is_bn, now_millis, open_conversation_id,
 };
 
 /// How often our own GPS share re-fixes and sends an update.
@@ -2169,7 +2169,7 @@ pub(crate) fn spawn_share_updates(
                     payload_json: payload,
                 },
             );
-            fan_out_envelope(&state, conversation_id, &envelope);
+            fan_out_envelope_with_own_devices(&state, conversation_id, &envelope);
             if let Ok(mut tracker) = state.location_tracker.lock() {
                 tracker.observe(updated.clone(), now_millis());
             }

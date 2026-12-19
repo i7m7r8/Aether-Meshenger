@@ -164,7 +164,7 @@ fn assert_controls_visible(counts: &Counts, span: bool) {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines)]
 // One flow through every call-screen state (live video, swapped,
 // waiting, audio, wide): splitting it would scatter the shared
 // headless setup and the per-state pixel budgets across helpers

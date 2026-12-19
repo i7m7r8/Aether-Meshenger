@@ -23,17 +23,33 @@
 //!   spent, so circles mesh outward. Relay reveals to my
 //!   circle that an alert passed through me; the toggle and
 //!   the UI note say so.
+//! - Location updates: while my SOS is live, a worker
+//!   takes a fresh fix about once a minute (first retry
+//!   ~15 s after sending when the alert left without a
+//!   fix) and fans out an origin-signed
+//!   `SosLocationUpdate` — sequence-ordered, carrying the
+//!   fix's measurement time — so responders see where I
+//!   am now, not where I was when I tapped. No fix = no
+//!   update; the previous point stands with its age
+//!   stated. Receivers repaint the banner on an applied
+//!   update without re-sounding the notification, and
+//!   relay it like the alert. Updates stop the moment
+//!   the alert is cancelled or expires.
 //! - Ack: "I'm responding" sends a signed ack back to the
 //!   origin — direct when a path exists, otherwise along
 //!   the reverse mesh route (each relay remembers the peer
 //!   it first received the alert from). The origin's banner
 //!   counts acknowledgers. Cancel: origin-signed, fanned
 //!   out like the alert, clears banners it reaches.
-//! - Online-only (owner directive, 2026-12-19): there is no
-//!   DHT mailbox deposit or poll, SOS included. An SOS,
-//!   cancel or ack for a member who is not reachable now is
-//!   not stored anywhere for later delivery; the status
-//!   line says who was actually reached live.
+//! - DHT mailbox (owner directive, 2026-12-19, latest):
+//!   an alert, cancel or location update for a member who
+//!   is not reachable live is deposited on that member's
+//!   pairwise DHT mailbox, keeper-seeded until ack or the
+//!   alert's expiry, so they see it on next online even if
+//!   the sender has gone offline. Location updates
+//!   supersede: only the newest sequence per member stays
+//!   deposited. A member with DHT off or no established
+//!   session still only gets the live mesh.
 //!
 //! Honest limits: delivery needs at least one circle member
 //! reachable (directly or through relaying circles) — with
@@ -42,12 +58,14 @@
 //! is not a replacement for calling emergency services; the
 //! UI note says that too.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use aether_messaging::envelope::CustomFrame;
 use aether_messaging::sos::{
     SOS_ACK_DEFAULT_HOPS, SOS_DEFAULT_HOPS, SOS_DEFAULT_TTL_MILLIS, SosAck, SosAckRoute, SosAlert,
-    SosBook, SosCancel, SosDecision, SosKind, SosLocation, TrustedCircle,
+    SosBook, SosCancel, SosDecision, SosKind, SosLocation, SosLocationUpdate, SosUpdateDecision,
+    TrustedCircle,
 };
 use slint::{SharedString, Weak};
 use tracing::{info, warn};
@@ -64,6 +82,51 @@ const BOOK_KEY: &str = "sos_book";
 /// not sit behind a 20 s fix timeout. No fix in time = send
 /// without location and say so.
 const SOS_GPS_WAIT_MILLIS: u64 = 5_000;
+/// At or above this radius the banner calls the location an
+/// approximate area, not a point (a cell/network fix).
+const SOS_COARSE_ACCURACY_METERS: u32 = 500;
+/// Cadence of location updates while my SOS is live. A
+/// minute keeps a walking sender's point within ~80 m of
+/// truth without holding GPS open continuously; the fix
+/// wait below is longer than the initial alert's because
+/// an update is not the emergency tap itself.
+const SOS_UPDATE_INTERVAL_MILLIS: u64 = 60_000;
+/// GPS wait for a location update fix.
+const SOS_UPDATE_GPS_WAIT_MILLIS: u64 = 15_000;
+/// When the alert left without a fix, the first update
+/// attempt comes this soon after sending instead of a
+/// full interval later.
+const SOS_UPDATE_FIRST_RETRY_MILLIS: u64 = 15_000;
+
+/// Last location-update attempt (unix millis, 0 = never)
+/// and whether an attempt worker is already running, so
+/// the node-task tick can call [`tick`] freely.
+static LAST_UPDATE_ATTEMPT_MILLIS: Mutex<u64> = Mutex::new(0);
+static UPDATE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+/// "sent just now" / "sent 3 min ago" / "sent 2 h ago",
+/// EN/BN. The location in the alert is as of send time, so
+/// this age is the minimum staleness of the coordinates.
+fn alert_age_text(state: &AppState, issued_millis: u64, now_millis: u64) -> String {
+    let age_millis = now_millis.saturating_sub(issued_millis);
+    let minutes = age_millis / 60_000;
+    if minutes == 0 {
+        tr(state, "sent just now", "এইমাত্র পাঠানো").to_string()
+    } else if minutes < 60 {
+        format!(
+            "{} {minutes} {}",
+            tr(state, "sent", "পাঠানো হয়েছে"),
+            tr(state, "min ago", "মিনিট আগে")
+        )
+    } else {
+        format!(
+            "{} {} {}",
+            tr(state, "sent", "পাঠানো হয়েছে"),
+            minutes / 60,
+            tr(state, "h ago", "ঘণ্টা আগে")
+        )
+    }
+}
 
 static CIRCLE: Mutex<Option<TrustedCircle>> = Mutex::new(None);
 static BOOK: Mutex<Option<SosBook>> = Mutex::new(None);
@@ -128,7 +191,11 @@ fn send_frame_to(state: &Arc<AppState>, peer: &str, frame: CustomFrame) -> bool 
     let Some(addr) = state.peer_addr(peer) else {
         return false;
     };
-    let Some(conversation_id) = direct_conversation_for(state, peer) else {
+    // A linked device may have no direct conversation row
+    // yet; creating it is what lets the ratchet frame ride.
+    let Some(conversation_id) =
+        direct_conversation_for(state, peer).or_else(|| crate::open_direct_chat(state, peer).ok())
+    else {
         return false;
     };
     state
@@ -143,9 +210,12 @@ fn send_frame_to(state: &Arc<AppState>, peer: &str, frame: CustomFrame) -> bool 
 
 /// Fan a frame out live to my trusted circle (minus
 /// `except` / `also_except`, e.g. the alert origin on a
-/// relay). Returns how many members it was actually queued
-/// to. Members not reached live get nothing stored for
-/// later — online-only, SOS included.
+/// relay). Returns how many device copies it was actually
+/// queued to live. Members not reached on any device get
+/// the frame deposited on their pairwise DHT mailbox
+/// (keeper-seeded until ack or the alert's expiry);
+/// location updates supersede per member in the deposit
+/// path, so one-minute updates cannot fill the slots.
 fn fan_out(
     state: &Arc<AppState>,
     frame: &CustomFrame,
@@ -154,6 +224,7 @@ fn fan_out(
 ) -> usize {
     let members = with_circle(state, |circle| circle.members.clone());
     let mut queued = 0_usize;
+    let mut unreached: Vec<String> = Vec::new();
     for member in members {
         if Some(member.as_str()) == except
             || Some(member.as_str()) == also_except
@@ -164,11 +235,68 @@ fn fan_out(
         if is_blocked(state, &member) {
             continue;
         }
-        if send_frame_to(state, &member, frame.clone()) {
-            queued += 1;
+        // Emergency: every known device of the member, not
+        // only the primary — the phone may be off while
+        // the tablet is in hand. The identity counts as
+        // unreached (for the DHT deposit) only when no
+        // device copy queued.
+        let mut reached = false;
+        for device in crate::linked_devices_app::peer_device_ids(state, &member) {
+            if Some(device.as_str()) == except || Some(device.as_str()) == also_except {
+                continue;
+            }
+            if send_frame_to(state, &device, frame.clone()) {
+                queued += 1;
+                reached = true;
+            }
+        }
+        if !reached {
+            unreached.push(member);
+        }
+    }
+    // Own linked devices too: the alert must surface on
+    // every device we own, not only the one that sent it.
+    if except != Some(state.local_peer_id.as_str()) {
+        for device in crate::linked_devices_app::own_other_device_ids(state) {
+            if send_frame_to(state, &device, frame.clone()) {
+                queued += 1;
+            }
+        }
+    }
+    // Second path: deposit on each unreached member's
+    // pairwise DHT mailbox, keeper-seeded until ack or the
+    // alert's own expiry, so they see it on next online
+    // even if the sender goes offline meanwhile.
+    if !unreached.is_empty() {
+        let expires_millis = sos_frame_expires_millis(frame);
+        if let Some(expires_millis) = expires_millis {
+            crate::dht_mailbox_app::deposit_sos(state, frame, &unreached, expires_millis);
         }
     }
     queued
+}
+
+/// Alert expiry carried by an SOS frame, for mailbox
+/// deposit TTL. `None` for acks (never deposited) and
+/// unparseable frames.
+fn sos_frame_expires_millis(frame: &CustomFrame) -> Option<u64> {
+    if let Ok(Some(alert)) = SosAlert::from_custom_frame(frame) {
+        return Some(alert.expires_millis);
+    }
+    if let Ok(Some(update)) = SosLocationUpdate::from_custom_frame(frame) {
+        return Some(update.alert_expires_millis);
+    }
+    if let Ok(Some(cancel)) = SosCancel::from_custom_frame(frame) {
+        // A cancel must outlive the alert it kills on the
+        // recipient's mailbox; deposit for the default SOS
+        // lifetime from issue.
+        return Some(
+            cancel
+                .issued_millis
+                .saturating_add(aether_messaging::sos::SOS_DEFAULT_TTL_MILLIS),
+        );
+    }
+    None
 }
 
 fn kind_label(state: &AppState, kind: SosKind) -> &'static str {
@@ -201,12 +329,38 @@ pub(crate) fn refresh(app: &AppWindow, state: &AppState) {
             if !alert.note.trim().is_empty() {
                 text.push_str(&format!(" — {}", alert.note.trim()));
             }
-            if let Some(loc) = alert.location {
+            // Location honesty: the point is the newest
+            // signed update when one has applied, else the
+            // alert's attached fix — and the age stated is
+            // that fix's measurement time, not the alert's
+            // arrival here (a relay delivery can surface
+            // hours later). A coarse radius is flagged as
+            // an approximate area rather than a point, and
+            // no fix ever attached is said plainly.
+            let age = alert_age_text(state, alert.issued_millis, now);
+            if let Some((loc, fix_millis)) = record.current_location() {
+                let fix_age = alert_age_text(state, fix_millis, now);
                 text.push_str(&format!(
-                    " ({:.5}, {:.5} ±{} m)",
+                    " ({:.5}, {:.5} ±{} m",
                     loc.lat(),
                     loc.lon(),
                     loc.accuracy_meters
+                ));
+                if loc.accuracy_meters >= SOS_COARSE_ACCURACY_METERS {
+                    text.push_str(tr(
+                        state,
+                        " — approximate area, not an exact point",
+                        " — আনুমানিক এলাকা, সঠিক বিন্দু নয়",
+                    ));
+                }
+                if record.location_update_sequence > 0 {
+                    text.push_str(tr(state, " · location updated", " · অবস্থান হালনাগাদ হয়েছে"));
+                }
+                text.push_str(&format!(" · {fix_age})"));
+            } else {
+                text.push_str(&format!(
+                    " ({}{age})",
+                    tr(state, "no location attached · ", "অবস্থান যোগ হয়নি · ",)
                 ));
             }
             if !verified {
@@ -222,12 +376,32 @@ pub(crate) fn refresh(app: &AppWindow, state: &AppState) {
             (text, alert.alert_id.to_string(), false)
         } else if let Some(record) = live.iter().find(|r| r.mine) {
             let acks = record.acked_by.len();
-            let text = format!(
+            let mut text = format!(
                 "{} — {} {}",
                 tr(state, "Your SOS is active", "আপনার SOS চালু আছে"),
                 acks,
                 tr(state, "people responded", "জন সাড়া দিয়েছেন",)
             );
+            // My own banner states what responders see:
+            // the current point's fix age, or that no fix
+            // has attached yet (updates keep trying while
+            // the alert is live).
+            match record.current_location() {
+                Some((_, fix_millis)) => {
+                    text.push_str(&format!(
+                        " · {} {}",
+                        tr(state, "location", "অবস্থান"),
+                        alert_age_text(state, fix_millis, now)
+                    ));
+                }
+                None => {
+                    text.push_str(tr(
+                        state,
+                        " · no location attached yet",
+                        " · এখনো অবস্থান যোগ হয়নি",
+                    ));
+                }
+            }
             (text, record.alert.alert_id.to_string(), true)
         } else {
             (String::new(), String::new(), false)
@@ -308,6 +482,21 @@ fn send_sos(
     with_book(state, |book| {
         book.record_alert(alert.clone(), true, now_millis());
     });
+    // Arm the location-update cadence: a full interval
+    // when a fix already attached, a short first retry
+    // when the alert left without one — the follow-up fix
+    // is the whole point of the update frame.
+    {
+        let now = now_millis();
+        let mut last = LAST_UPDATE_ATTEMPT_MILLIS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        *last = if location.is_some() {
+            now
+        } else {
+            now.saturating_sub(SOS_UPDATE_INTERVAL_MILLIS - SOS_UPDATE_FIRST_RETRY_MILLIS)
+        };
+    }
     let circle_size = with_circle(state, |c| c.members.len());
     let queued = fan_out(state, &frame, None, None);
     Ok(if circle_size == 0 {
@@ -320,8 +509,8 @@ fn send_sos(
     } else if queued == 0 {
         tr(
             state,
-            "SOS recorded, but no circle member is reachable right now. Aether is online-only — nothing is stored for later delivery. Send again when someone is online.",
-            "SOS রেকর্ড হয়েছে, কিন্তু এখন বৃত্তের কাউকে পাওয়া যাচ্ছে না। Aether শুধু অনলাইন — পরে পৌঁছানোর জন্য কিছু জমা থাকে না। কেউ অনলাইনে এলে আবার পাঠান।",
+            "SOS recorded, but no circle member is reachable live right now. Where a DHT deposit is possible it is kept seeded on their mailbox until they come online; with DHT off or no established session nothing is stored.",
+            "SOS রেকর্ড হয়েছে, কিন্তু এখন বৃত্তের কাউকে সরাসরি পাওয়া যাচ্ছে না। DHT-তে জমা সম্ভব হলে তা তাঁদের মেইলবক্সে সিড করে রাখা হবে অনলাইনে আসা পর্যন্ত; DHT বন্ধ থাকলে বা প্রতিষ্ঠিত সেশন না থাকলে কিছু জমা থাকে না।",
         )
         .to_string()
     } else {
@@ -335,6 +524,175 @@ fn send_sos(
             )
         )
     })
+}
+
+/// Periodic hook from the node task: while my SOS is
+/// live, take a fresh fix about once a minute and fan out
+/// a signed location update. Cheap when no SOS is mine
+/// (one mutex read); the GPS wait runs on a worker thread,
+/// never on the node task. Stops by itself when the alert
+/// is cancelled or expires — `my_live_alert` is the gate,
+/// re-checked on the worker before anything is signed.
+pub(crate) fn tick(state: &Arc<AppState>) {
+    let now = now_millis();
+    {
+        let mut last = LAST_UPDATE_ATTEMPT_MILLIS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if *last != 0 && now.saturating_sub(*last) < SOS_UPDATE_INTERVAL_MILLIS {
+            return;
+        }
+        // Stamp before the live check so an idle app does
+        // not consult (and re-persist) the book every tick;
+        // send_sos re-arms the stamp for a fresh alert.
+        *last = now;
+    }
+    if UPDATE_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let mine = with_book(state, |book| {
+        book.my_live_alert(now).map(|r| r.alert.clone())
+    });
+    let Some(alert) = mine else {
+        UPDATE_IN_FLIGHT.store(false, Ordering::SeqCst);
+        return;
+    };
+    let state = state.clone();
+    std::thread::spawn(move || {
+        send_location_update(&state, &alert);
+        UPDATE_IN_FLIGHT.store(false, Ordering::SeqCst);
+    });
+}
+
+/// One location-update attempt for my live alert: fresh
+/// fix or nothing (the previous point stands, age stated
+/// on every banner). The sequence is read from my own
+/// record at signing time, so a restart mid-alert resumes
+/// above every sequence already issued.
+fn send_location_update(state: &Arc<AppState>, alert: &SosAlert) {
+    let fix = match crate::android::request_gps_fix(SOS_UPDATE_GPS_WAIT_MILLIS) {
+        Ok(fix) => fix,
+        Err(error) => {
+            info!("sos location update: no fix ({error}); previous point stands");
+            return;
+        }
+    };
+    let Some(location) = SosLocation::from_fix(fix.lat, fix.lon, fix.accuracy_meters).ok() else {
+        info!("sos location update: fix not usable; previous point stands");
+        return;
+    };
+    // The fix's own measurement time, never "now": a
+    // last-known fix states its real age on the banner.
+    // A platform that reports no time falls back to the
+    // attempt time — the fix was obtained during this
+    // attempt's wait, so that bounds its age honestly.
+    let now = now_millis();
+    let fix_millis = fix
+        .fix_millis
+        .filter(|millis| *millis <= now)
+        .unwrap_or(now);
+    let Ok(identity) = state.identity.identity() else {
+        warn!("sos location update: identity unavailable");
+        return;
+    };
+    // Re-check liveness and take the next sequence from
+    // the record: a cancel that landed during the GPS
+    // wait stops the update before it is signed.
+    let sequence = with_book(state, |book| {
+        book.my_live_alert(now)
+            .filter(|record| record.alert.alert_id == alert.alert_id)
+            .map(|record| record.next_location_sequence())
+    });
+    let Some(sequence) = sequence else {
+        info!("sos location update: alert no longer live; not sent");
+        return;
+    };
+    let update = SosLocationUpdate::new_signed(
+        &identity,
+        alert,
+        sequence,
+        location,
+        fix_millis,
+        now,
+        SOS_DEFAULT_HOPS,
+    );
+    let decision = with_book(state, |book| {
+        book.record_location_update(update.clone(), now)
+    });
+    if decision != SosUpdateDecision::Applied {
+        info!("sos location update not applied locally: {decision:?}");
+        return;
+    }
+    let queued = update
+        .to_custom_frame()
+        .map(|frame| fan_out(state, &frame, None, None))
+        .unwrap_or_default();
+    info!("sos location update #{sequence} sent live to {queued} circle member(s)");
+}
+
+/// Handle an incoming location update: verify (bound to
+/// the alert's origin key when we hold the alert, to the
+/// known contact key otherwise), apply through the book's
+/// ordering rules, repaint the banner, and relay like the
+/// alert when it moved the point here or is held pending
+/// for an alert another node may already hold. No
+/// notification re-sounds: the banner point moving is the
+/// signal, a siren every minute would train responders
+/// to mute SOS.
+fn handle_location_update(
+    state: &Arc<AppState>,
+    weak: &Weak<AppWindow>,
+    peer: &str,
+    update: SosLocationUpdate,
+) {
+    if update.origin_peer_id == state.local_peer_id {
+        return; // My own update coming back around the mesh.
+    }
+    if is_blocked(state, peer) || is_blocked(state, &update.origin_peer_id) {
+        return;
+    }
+    if let Err(e) = update.validate(now_millis()) {
+        warn!("sos location update from {peer} rejected: {e}");
+        return;
+    }
+    let known_alert = with_book(state, |book| book.get(update.alert_id).cloned());
+    let verified = match &known_alert {
+        Some(record) => update.verify_for(&record.alert),
+        None => {
+            let known = state
+                .session
+                .peer_signing_public(&update.origin_peer_id)
+                .ok();
+            update.verify(known.as_ref())
+        }
+    };
+    if let Err(e) = verified {
+        warn!("sos location update from {peer} failed verification: {e}");
+        return;
+    }
+    let decision = with_book(state, |book| {
+        book.record_location_update(update.clone(), now_millis())
+    });
+    info!(
+        "sos location update #{} from {peer}: {decision:?}",
+        update.sequence
+    );
+    if !matches!(
+        decision,
+        SosUpdateDecision::Applied | SosUpdateDecision::PendingStored
+    ) {
+        return;
+    }
+    let relay = with_circle(state, |c| c.relay_enabled);
+    if relay && let Some(copy) = update.relay_copy() {
+        if let Ok(frame) = copy.to_custom_frame() {
+            let queued = fan_out(state, &frame, Some(peer), Some(&update.origin_peer_id));
+            info!("sos location update relayed live to {queued} circle member(s)");
+        }
+    }
+    if decision == SosUpdateDecision::Applied {
+        refresh_from_event_loop(state, weak);
+    }
 }
 
 /// Handle an incoming SOS frame; `true` when it was one
@@ -378,24 +736,25 @@ pub(crate) fn handle_frame(
             return true;
         }
     }
+    match SosLocationUpdate::from_custom_frame(custom) {
+        Ok(Some(update)) => {
+            handle_location_update(state, weak, peer, update);
+            return true;
+        }
+        Ok(None) => {}
+        Err(e) => {
+            warn!("malformed sos location update from {peer}: {e}");
+            return true;
+        }
+    }
     false
 }
 
 /// Handle an ack: verify, count it, and when I am not the
 /// origin forward it along the reverse mesh route (parent
-/// link the alert arrived on). No live route = deposit the
-/// ack on the origin's DHT mailbox, kept seeded until they
-/// come online. Only a *new*
+/// link the alert arrived on). No live route = the ack goes
+/// no further; nothing is deposited for later. Only a *new*
 /// ack is forwarded, so mesh duplicates cannot loop it.
-/// Deposit expiry for an ack: the alert's own expiry when
-/// known, else the default SOS lifetime from now.
-fn ack_expiry(state: &Arc<AppState>, alert_id: Uuid) -> u64 {
-    with_book(state, |book| {
-        book.get(alert_id).map(|r| r.alert.expires_millis)
-    })
-    .unwrap_or_else(|| now_millis().saturating_add(SOS_DEFAULT_TTL_MILLIS))
-}
-
 fn handle_ack(state: &Arc<AppState>, weak: &Weak<AppWindow>, peer: &str, ack: SosAck) {
     if is_blocked(state, peer) || is_blocked(state, &ack.from_peer_id) {
         return;
@@ -514,7 +873,7 @@ fn handle_cancel(state: &Arc<AppState>, weak: &Weak<AppWindow>, peer: &str, canc
         state
             .push
             .notify_request(aether_push::NotificationRequest::plain_with_kind(
-            aether_push::NotificationKind::Sos,
+                aether_push::NotificationKind::Sos,
                 &format!("SOS — {who}"),
                 tr(
                     state,
@@ -557,28 +916,76 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
         run_in_background(
             weak.clone(),
             move || {
-                crate::android::request_gps_fix(SOS_GPS_WAIT_MILLIS)
-                    .ok()
-                    .and_then(|fix| {
-                        SosLocation::from_fix(fix.lat, fix.lon, fix.accuracy_meters).ok()
-                    })
+                // Keep the failure reason: "no GPS fix in
+                // time" for a denied permission or location
+                // switched off sends the user to fix the wrong
+                // thing in an emergency.
+                match crate::android::request_gps_fix(SOS_GPS_WAIT_MILLIS) {
+                    Ok(fix) => (
+                        SosLocation::from_fix(fix.lat, fix.lon, fix.accuracy_meters).ok(),
+                        None,
+                    ),
+                    Err(error) => (None, Some(error)),
+                }
             },
-            move |app, location| {
+            move |app, (location, fix_error)| {
                 match send_sos(&state_for_done, kind, note, location) {
                     Ok(status) => {
-                        let status = if location.is_none() {
-                            format!(
-                                "{status} {}",
+                        let location_note = match (location, fix_error) {
+                            (Some(loc), _) => format!(
+                                "({} ±{} m.)",
                                 tr(
                                     &state_for_done,
-                                    "(No location attached — no GPS fix in time.)",
-                                    "(অবস্থান যোগ হয়নি — সময়মতো GPS পাওয়া যায়নি।)",
+                                    "Location attached",
+                                    "অবস্থান যোগ হয়েছে",
+                                ),
+                                loc.accuracy_meters
+                            ),
+                            (None, Some(error)) => {
+                                use aether_messaging::location::LocationFixError;
+                                let reason = match error {
+                                    LocationFixError::NoPermission => tr(
+                                        &state_for_done,
+                                        "location permission is not granted — allow it in system settings, then send again",
+                                        "অবস্থানের অনুমতি দেওয়া নেই — সিস্টেম সেটিংসে অনুমতি দিয়ে আবার পাঠান",
+                                    ),
+                                    LocationFixError::LocationDisabled => tr(
+                                        &state_for_done,
+                                        "location is turned off on this device",
+                                        "এই ডিভাইসে অবস্থান বন্ধ আছে",
+                                    ),
+                                    LocationFixError::Timeout | LocationFixError::NoFix => tr(
+                                        &state_for_done,
+                                        "no GPS fix in time",
+                                        "সময়মতো GPS পাওয়া যায়নি",
+                                    ),
+                                    LocationFixError::Unavailable => tr(
+                                        &state_for_done,
+                                        "this device has no GPS source",
+                                        "এই ডিভাইসে GPS নেই",
+                                    ),
+                                };
+                                format!(
+                                    "({} — {reason}.)",
+                                    tr(
+                                        &state_for_done,
+                                        "No location attached",
+                                        "অবস্থান যোগ হয়নি",
+                                    )
                                 )
-                            )
-                        } else {
-                            status
+                            }
+                            (None, None) => format!(
+                                "({}.)",
+                                tr(
+                                    &state_for_done,
+                                    "No location attached — the fix was not usable",
+                                    "অবস্থান যোগ হয়নি — ফিক্সটি ব্যবহারযোগ্য ছিল না",
+                                )
+                            ),
                         };
-                        app.set_sos_status(SharedString::from(status));
+                        app.set_sos_status(SharedString::from(format!(
+                            "{status} {location_note}"
+                        )));
                     }
                     Err(message) => show_error(&weak_for_done, &message),
                 }
