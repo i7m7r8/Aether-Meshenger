@@ -118,6 +118,7 @@ fn chat(name: &str, last: &str, time: &str, unread: i32) -> ChatItem {
         archived: false,
         muted: false,
         mute_label: SharedString::from(""),
+        reminder_label: SharedString::from(""),
     }
 }
 

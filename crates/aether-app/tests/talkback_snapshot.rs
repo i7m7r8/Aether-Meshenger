@@ -49,8 +49,68 @@ fn snapshot_contains_labelled_bounded_nodes() {
             .map(|node| (&node.label, node.scrollable))
             .collect::<Vec<_>>()
     );
+    // Hierarchy contract: ids are sequential, every parent
+    // link resolves to a non-focusable container node, at
+    // least one container parents visible children (folder
+    // tabs / stories strip), and a declared collection-item
+    // position only appears inside a collection. Chat/search
+    // rows declare index/count in the UI but only exist with
+    // content, so their presence is a device-checklist item.
+    for (position, node) in snapshot.nodes.iter().enumerate() {
+        assert_eq!(
+            node.id,
+            i32::try_from(position + 1).expect("small snapshot")
+        );
+        if node.parent != 0 {
+            let parent = snapshot
+                .nodes
+                .iter()
+                .find(|candidate| candidate.id == node.parent)
+                .unwrap_or_else(|| panic!("parent resolves: {node:?}"));
+            assert!(!parent.focusable, "parent is a container: {parent:?}");
+            if node.row_index.is_some() {
+                assert!(parent.collection, "item position in collection: {node:?}");
+                assert!(node.column_index.is_some());
+                // A declared position never escapes a known
+                // dimension (grid cells fold flat index by
+                // columns; a fold bug would land here).
+                if let (Some(row), Some(rows)) = (node.row_index, parent.row_count)
+                    && rows >= 0
+                {
+                    assert!(row >= 0 && row < rows, "row in range: {node:?} {parent:?}");
+                }
+                if let (Some(column), Some(columns)) = (node.column_index, parent.column_count)
+                    && columns >= 0
+                {
+                    assert!(
+                        column >= 0 && column < columns,
+                        "column in range: {node:?} {parent:?}"
+                    );
+                }
+            }
+        }
+        if node.collection {
+            assert!(!node.focusable, "collection is not a stop: {node:?}");
+            assert!(node.row_count.is_some() && node.column_count.is_some());
+        }
+    }
+    assert!(
+        snapshot.nodes.iter().any(|node| node.parent != 0),
+        "a container parents visible children: {:?}",
+        snapshot
+            .nodes
+            .iter()
+            .map(|node| (&node.label, node.parent, node.focusable))
+            .collect::<Vec<_>>()
+    );
     for node in &snapshot.nodes {
-        assert!(!node.label.is_empty() || !node.value.is_empty());
+        // Container nodes may be unlabelled (they are not
+        // stops); every focusable node must announce
+        // something.
+        assert!(
+            !node.focusable || !node.label.is_empty() || !node.value.is_empty(),
+            "focusable node announces: {node:?}"
+        );
         assert!(
             node.r > node.l && node.b > node.t,
             "node has area: {node:?}"
