@@ -24,9 +24,12 @@ import android.util.Log;
  * One exception: while the app PIN lock is engaged (or due
  * past its relock timeout) Rust refuses every shade action —
  * reply, mark-read, call-back, message — so the shade cannot
- * bypass the PIN pad; a refused reply/mark-read reposts an
- * action-less "unlock first" notification instead of sending
- * or emitting read receipts.
+ * bypass the PIN pad; a refused action reposts an action-less
+ * "unlock first" notification instead of sending, emitting
+ * read receipts, or dialling. Missed-call notifications are
+ * therefore not cancelled here: Rust cancels them on the
+ * success paths and reposts the unlock notice on refusal, so
+ * a locked tap never makes the shade entry silently vanish.
  */
 public class NotificationActionReceiver extends BroadcastReceiver {
     private static final String TAG = "aether-push";
@@ -77,8 +80,12 @@ public class NotificationActionReceiver extends BroadcastReceiver {
                         groupId + "\n" + (video ? "1" : "0"));
                 launchApp(context, "");
             }
-            PushNotifications.cancelMissedCallNotification(
-                    context, PushNotifications.missedKey(peerId, groupId));
+            // No cancel here: Rust cancels the missed-call
+            // notification when the action runs, and reposts
+            // an action-less "unlock first" notice when the
+            // PIN lock refuses it. Cancelling unconditionally
+            // made a locked Call back / Message tap silently
+            // erase the notification and do nothing.
             return;
         }
         String conversationId =

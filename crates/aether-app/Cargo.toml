@@ -35,6 +35,7 @@ path = "src/lib.rs"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+zeroize = { workspace = true }
 aether-crypto = { path = "../aether-crypto" }
 aether-p2p = { path = "../aether-p2p" }
 aether-push = { path = "../aether-push" }
@@ -159,8 +160,10 @@ apk_name = "AetherMesh"
 # at runtime. libc++ is NOT a system library — the NDK's copy is not
 # the OS copy, and it must ship inside the APK. cargo-apk2 copies
 # `runtime_libs/<android-abi>/*.so` into `lib/<abi>/` of the APK;
-# CI stages the exact NDK 27.2 copy the library was linked against
-# into this folder before the packaging step (see ci.yml).
+# CI stages the exact NDK r30 (30.0.16248370) copy the library was
+# linked against into this folder before packaging (rust-ci.yml).
+# The shim below is retained under r30 until CI llvm-nm proves the
+# r30 libc++ exports __hash_memory and Skia no longer needs it.
 #
 # The staged copy is NOT the launch-crash fix, and must never be
 # checked for the missing symbol: run #132's APK crashed at load

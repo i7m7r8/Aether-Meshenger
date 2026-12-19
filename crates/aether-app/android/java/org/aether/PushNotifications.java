@@ -243,7 +243,19 @@ public class PushNotifications {
                 .setCategory(Notification.CATEGORY_MESSAGE)
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
                 .setNumber(Math.max(1, unreadCount))
-                .setAutoCancel(true)
+                // Not auto-cancel for a real conversation:
+                // while the PIN lock is on, Rust refuses the
+                // tap-to-open (app opens onto the pad) and the
+                // notification must stay in the shade until
+                // the user unlocks and taps again — auto-cancel
+                // made it vanish with nothing opened. Rust
+                // cancels it on every settle path (chat
+                // opened, marked read, replied, chat gone).
+                // Swipe-dismiss still works. The plain
+                // no-conversation form (contact requests)
+                // keeps auto-cancel: there is no chat for
+                // Rust to settle.
+                .setAutoCancel(convId.isEmpty())
                 // Flood-coalesced updates refresh the count
                 // without re-alerting (sound/vibration/heads-up).
                 .setOnlyAlertOnce(silentUpdate)
@@ -295,7 +307,11 @@ public class PushNotifications {
                     .setGroupSummary(true)
                     .setCategory(Notification.CATEGORY_MESSAGE)
                     .setVisibility(Notification.VISIBILITY_PRIVATE)
-                    .setAutoCancel(true)
+                    // Same rule as the child above: a locked
+                    // tap must not make the summary vanish
+                    // either; Rust cancels it once no
+                    // conversation notification remains.
+                    .setAutoCancel(convId.isEmpty())
                     .setOnlyAlertOnce(silentUpdate)
                     .setContentIntent(contentIntent)
                     .build();
@@ -313,10 +329,18 @@ public class PushNotifications {
      * missed, Call back (same media kind) + Message actions,
      * tap opens the Calls tab. Labels arrive localised from
      * Rust (EN/BN). Returns false when it could not be posted.
+     *
+     * <p>{@code allowActions} is false while the app PIN lock
+     * is engaged (or due): the notification posts action-less
+     * and tapping it opens the app onto the PIN pad, mirroring
+     * message notifications without Reply. {@code silentUpdate}
+     * replaces in place without re-alerting (the "unlock
+     * first" repost after a locked action is refused).
      */
     public static boolean showMissedCallNotification(
             Context context, String title, String body, String peerId,
             String groupId, boolean video, int count,
+            boolean allowActions, boolean silentUpdate,
             String callBackLabel, String messageLabel) {
         if (context == null || title == null || body == null) {
             return false;
@@ -351,12 +375,25 @@ public class PushNotifications {
                 .setNumber(Math.max(1, count))
                 .setWhen(System.currentTimeMillis())
                 .setShowWhen(true)
-                .setAutoCancel(true)
+                // Not auto-cancel: while the PIN lock is on, a
+                // tap is refused (app opens onto the pad) and
+                // the notification must stay in the shade.
+                // Rust cancels it on every settle path — Calls
+                // tab opened, call back, message, history
+                // cleared, call completed. Swipe-dismiss
+                // still works.
+                .setAutoCancel(false)
+                // Silent locked-refusal repost refreshes the
+                // body without sound/vibration/heads-up.
+                .setOnlyAlertOnce(silentUpdate)
                 .setContentIntent(contentIntent);
 
         // Call back only when there is someone to dial: a group
-        // id, or a peer id. Message likewise needs a chat.
-        if (!group.isEmpty() || !peer.isEmpty()) {
+        // id, or a peer id. Message likewise needs a chat. And
+        // no actions at all while the PIN lock is on — Rust
+        // would refuse them, so offering them only made the
+        // shade entry vanish on tap.
+        if (allowActions && (!group.isEmpty() || !peer.isEmpty())) {
             Intent callBack = new Intent(context, NotificationActionReceiver.class)
                     .setAction(NotificationActionReceiver.ACTION_CALL_BACK)
                     .putExtra(EXTRA_PEER_ID, peer)

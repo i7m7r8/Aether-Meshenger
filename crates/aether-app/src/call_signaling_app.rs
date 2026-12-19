@@ -759,6 +759,38 @@ mod tests {
     }
 
     #[test]
+    fn glare_winner_keeps_book_state_and_answer_opens() {
+        // Both dial at once. Alice (smaller id) wins the
+        // tie-break: she never opens Bob's offer, so her
+        // book still holds her outgoing call id. Bob
+        // yields: opening Alice's offer replaces his
+        // outgoing state, and his answer seals under
+        // Alice's call id — the one her book accepts.
+        // (Opening the losing offer on the winning side
+        // used to retire the winning call id, so the
+        // answer was rejected as a replay and both sides
+        // rang to timeout.)
+        let (mut alice, mut bob) = sides();
+        let alice_offer = alice.seal(CallSignaling::Offer(sdp("offer", "AA")));
+        let _bob_offer = bob.seal(CallSignaling::Offer(sdp("offer", "BB")));
+        assert!(matches!(
+            bob.open(&alice_offer).unwrap(),
+            CallSignaling::Offer(_)
+        ));
+        let answer = bob.seal(CallSignaling::Answer(sdp("answer", "BB")));
+        assert_eq!(answer.call_id, alice_offer.call_id);
+        assert!(matches!(
+            alice.open(&answer).unwrap(),
+            CallSignaling::Answer(_)
+        ));
+        // Bob's abandoned offer can never ring Alice now:
+        // it is not her current call and, once a later
+        // call retires Alice's winning id, it stays dead.
+        let hangup = alice.seal(CallSignaling::Hangup);
+        assert!(matches!(bob.open(&hangup).unwrap(), CallSignaling::Hangup));
+    }
+
+    #[test]
     fn non_offer_without_call_state_rejected() {
         let (mut alice, mut bob) = sides();
         // Alice never offered: her book refuses to seal ICE.

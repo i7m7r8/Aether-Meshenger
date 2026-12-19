@@ -495,7 +495,7 @@ pub fn unseen_missed(state: &AppState) -> i32 {
 
 /// Unseen missed count for one caller / group (the
 /// notification badge / "N missed calls" body).
-fn unseen_missed_for(state: &AppState, peer_id: &str, group_id: Option<Uuid>) -> u32 {
+pub(crate) fn unseen_missed_for(state: &AppState, peer_id: &str, group_id: Option<Uuid>) -> u32 {
     state.call_history.lock().map_or(0, |history| {
         let count = history
             .book

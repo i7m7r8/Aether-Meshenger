@@ -190,8 +190,9 @@ public class PushConnector {
      * Send a broadcast to a distributor. The requesting application's
      * identity is shared via the dummy-app PendingIntent extra {@code pi}
      * on every API level: {@code BroadcastOptions.setShareIdentity} needs
-     * API 35, and the APK compiles against android-34, so the
-     * BroadcastOptions path cannot be used here. Pre-34 distributors
+     * API 35; the APK now compiles against android-37.2, but the
+     * pi-extra path is kept so pre-35 distributors keep working and
+     * behaviour is identical on every API level. Pre-34 distributors
      * already expect the {@code pi} extra; 34+ distributors accept it
      * the same way.
      */

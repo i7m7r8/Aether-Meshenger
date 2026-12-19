@@ -6,6 +6,7 @@ import android.location.LocationListener;
 import android.location.LocationManager;
 import android.os.Bundle;
 import android.os.Looper;
+import android.os.SystemClock;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -15,14 +16,22 @@ import java.util.concurrent.atomic.AtomicReference;
  * over JNI ({@code crates/aether-app/src/android.rs}).
  *
  * <p>{@link #getFix(Context, long)} is the only entry point. It
- * first takes a fresh last-known GPS fix when one exists (a fix
- * the receiver produced within the last two minutes), otherwise
+ * first takes a fresh last-known fix when one exists (produced
+ * within the last 30 seconds, aged on the monotonic clock so a
+ * wall-clock change cannot resurrect a stale fix), otherwise
  * it registers a {@link LocationListener} with the system
  * {@link LocationManager} and waits — up to {@code timeoutMs} —
- * for a live fix. A GPS fix wins over a network fix; a network
- * fix is only returned when no GPS fix arrived in time. The
- * provider is reported honestly in the result, so Rust can label
- * the share "GPS" or "Network" and carry the real accuracy.
+ * for a live fix. Live fixes are not first-come: the first GPS
+ * fix is often the worst (hundreds of metres while the receiver
+ * converges), so the best fix per provider is kept and the wait
+ * only ends early on a GPS fix of 20 m or better. At the
+ * timeout the more accurate provider wins, with GPS preferred
+ * unless the network fix is over twice as accurate (a Wi-Fi
+ * access-point position can be confidently wrong). Mock
+ * locations are refused: they are not a measured position.
+ * The provider is reported honestly in the result, so Rust can
+ * label the share "GPS" or "Network" and carry the real
+ * accuracy.
  *
  * <p>Returns {@code null} when there is no usable fix: location
  * off, no provider enabled, permission missing (the caller is
@@ -52,8 +61,16 @@ public final class GpsFixHelper {
     /** Source code for a network-provider fix in the result array. */
     public static final int SOURCE_NETWORK = 2;
 
-    /** A last-known fix older than this is stale, not a fix. */
-    private static final long MAX_LAST_KNOWN_AGE_MS = 120_000;
+    /**
+     * A last-known fix older than this is stale, not a fix.
+     * 30 s: the share update loop re-fixes every 30 s, and a
+     * two-minute-old position shared as "live" understates
+     * its error by however far the user moved meanwhile.
+     */
+    private static final long MAX_LAST_KNOWN_AGE_MS = 30_000;
+
+    /** A live GPS fix this accurate ends the wait early. */
+    private static final float GOOD_GPS_ACCURACY_M = 20f;
 
     private GpsFixHelper() {}
 
@@ -80,15 +97,19 @@ public final class GpsFixHelper {
             return null;
         }
 
-        // A fresh last-known GPS fix is a real fix the receiver
-        // already produced: take it without waiting (and without
-        // draining the battery on a new fix).
-        double[] freshGps = freshLastKnown(manager, LocationManager.GPS_PROVIDER, SOURCE_GPS);
-        if (freshGps != null) {
-            return freshGps;
+        // A fresh last-known fix is a real fix the receiver
+        // already produced: take the better provider without
+        // waiting (and without draining the battery on a new
+        // fix). A good GPS fix is taken at once; a poor one
+        // does not block waiting for a live fix to converge.
+        Location lastGps = freshLastKnown(manager, LocationManager.GPS_PROVIDER);
+        Location lastNetwork = freshLastKnown(manager, LocationManager.NETWORK_PROVIDER);
+        if (lastGps != null && lastGps.getAccuracy() <= GOOD_GPS_ACCURACY_M) {
+            return toResult(lastGps, SOURCE_GPS);
         }
         if (timeoutMs <= 0) {
-            return freshLastKnown(manager, LocationManager.NETWORK_PROVIDER, SOURCE_NETWORK);
+            Location best = pickBest(lastGps, lastNetwork);
+            return best == null ? null : toResult(best, sourceOf(best));
         }
 
         final AtomicReference<Location> gpsFix = new AtomicReference<>();
@@ -97,15 +118,21 @@ public final class GpsFixHelper {
         LocationListener listener = new LocationListener() {
             @Override
             public void onLocationChanged(Location location) {
-                if (location == null) {
+                if (location == null || !isUsable(location)) {
+                    // An unusable live fix (no accuracy, mock,
+                    // out of range) must not end the wait or
+                    // poison the result: Rust would reject the
+                    // whole fix even with a good network fix
+                    // beside it.
                     return;
                 }
                 if (LocationManager.GPS_PROVIDER.equals(location.getProvider())) {
-                    if (gpsFix.compareAndSet(null, location)) {
+                    keepBest(gpsFix, location);
+                    if (location.getAccuracy() <= GOOD_GPS_ACCURACY_M) {
                         gpsLatch.countDown();
                     }
                 } else if (LocationManager.NETWORK_PROVIDER.equals(location.getProvider())) {
-                    networkFix.compareAndSet(null, location);
+                    keepBest(networkFix, location);
                 }
             }
 
@@ -150,18 +177,14 @@ public final class GpsFixHelper {
             }
         }
 
-        // GPS wins when it arrived; otherwise a network fix that
-        // arrived while waiting; otherwise a fresh last-known
-        // network fix as the last resort.
-        Location fix = gpsFix.get();
-        if (fix != null) {
-            return toResult(fix, SOURCE_GPS);
-        }
-        fix = networkFix.get();
-        if (fix != null) {
-            return toResult(fix, SOURCE_NETWORK);
-        }
-        return freshLastKnown(manager, LocationManager.NETWORK_PROVIDER, SOURCE_NETWORK);
+        // The best live fix per provider, falling back to the
+        // fresh last-known fix of either provider; the more
+        // accurate provider wins (GPS preferred unless the
+        // network fix is over twice as accurate).
+        Location gps = gpsFix.get() != null ? gpsFix.get() : lastGps;
+        Location network = networkFix.get() != null ? networkFix.get() : lastNetwork;
+        Location best = pickBest(gps, network);
+        return best == null ? null : toResult(best, sourceOf(best));
     }
 
     private static boolean isProviderEnabled(LocationManager manager, String provider) {
@@ -173,28 +196,75 @@ public final class GpsFixHelper {
     }
 
     /** A last-known fix from {@code provider}, when it is fresh and usable. */
-    private static double[] freshLastKnown(
-            LocationManager manager, String provider, int source) {
+    private static Location freshLastKnown(LocationManager manager, String provider) {
         Location last;
         try {
             last = manager.getLastKnownLocation(provider);
         } catch (SecurityException e) {
             return null;
         }
-        if (last == null || !isUsable(last)) {
+        if (last == null || !isUsable(last) || !provider.equals(last.getProvider())) {
             return null;
         }
-        if (System.currentTimeMillis() - last.getTime() > MAX_LAST_KNOWN_AGE_MS) {
+        // Age on the monotonic clock: getTime() is wall clock,
+        // so a clock change (or a fix timestamped in the
+        // future) made an ancient fix look fresh forever.
+        long ageMs =
+                (SystemClock.elapsedRealtimeNanos() - last.getElapsedRealtimeNanos())
+                        / 1_000_000;
+        if (ageMs < 0 || ageMs > MAX_LAST_KNOWN_AGE_MS) {
             return null;
         }
-        return toResult(last, source);
+        return last;
     }
 
-    /** A location counts only with finite coordinates and a positive accuracy. */
+    /** Keep {@code candidate} when it beats the stored fix. */
+    private static void keepBest(AtomicReference<Location> slot, Location candidate) {
+        Location current = slot.get();
+        while (current == null || candidate.getAccuracy() < current.getAccuracy()) {
+            if (slot.compareAndSet(current, candidate)) {
+                return;
+            }
+            current = slot.get();
+        }
+    }
+
+    /**
+     * The fix to return: GPS unless the network fix is over
+     * twice as accurate. Either may be null.
+     */
+    private static Location pickBest(Location gps, Location network) {
+        if (gps == null) {
+            return network;
+        }
+        if (network == null) {
+            return gps;
+        }
+        return network.getAccuracy() * 2 < gps.getAccuracy() ? network : gps;
+    }
+
+    private static int sourceOf(Location location) {
+        return LocationManager.GPS_PROVIDER.equals(location.getProvider())
+                ? SOURCE_GPS
+                : SOURCE_NETWORK;
+    }
+
+    /**
+     * A location counts only as a real measured position:
+     * in-range finite coordinates, a reported positive finite
+     * accuracy, and not a mock location.
+     */
     private static boolean isUsable(Location location) {
         return Double.isFinite(location.getLatitude())
+                && location.getLatitude() >= -90
+                && location.getLatitude() <= 90
                 && Double.isFinite(location.getLongitude())
-                && location.getAccuracy() > 0;
+                && location.getLongitude() >= -180
+                && location.getLongitude() <= 180
+                && location.hasAccuracy()
+                && Float.isFinite(location.getAccuracy())
+                && location.getAccuracy() > 0
+                && !location.isFromMockProvider();
     }
 
     private static double[] toResult(Location location, int source) {

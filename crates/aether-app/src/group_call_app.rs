@@ -347,7 +347,7 @@ impl Drop for AuthorshipState {
     fn drop(&mut self) {
         // Best-effort wipe; the pipeline config zeroizes its
         // own copy on drop too.
-        self.secret = [0; 32];
+        zeroize::Zeroize::zeroize(&mut self.secret);
     }
 }
 
@@ -378,6 +378,12 @@ struct MediaKeyState {
     call_id: Uuid,
     epoch: u32,
     secret: [u8; 32],
+}
+
+impl Drop for MediaKeyState {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.secret);
+    }
 }
 
 impl GroupCallManager {
@@ -552,6 +558,27 @@ impl GroupCallManager {
     #[must_use]
     pub fn waiting_invite(&self) -> Option<&PendingGroupInvite> {
         self.waiting_invite.as_ref()
+    }
+
+    /// Whether this exact `(host, call)` is already engaged
+    /// here: ringing, waiting, or live. A refresh / re-invite
+    /// for an engaged call is not a new ring, so the
+    /// accepted-contact gate exempts it — a contact-state
+    /// change mid-ring or mid-call must not strand a call
+    /// the user already sees or joined (the same exemption
+    /// 1:1 renegotiation gets). A different call from the
+    /// same host, or the same call id claimed by a different
+    /// host, is never engaged.
+    #[must_use]
+    pub fn invite_already_engaged(&self, host_id: &str, call_id: Uuid) -> bool {
+        let invite_matches =
+            |invite: &PendingGroupInvite| invite.host_id == host_id && invite.call_id == call_id;
+        self.pending_invite.as_ref().is_some_and(invite_matches)
+            || self.waiting_invite.as_ref().is_some_and(invite_matches)
+            || self
+                .session
+                .as_ref()
+                .is_some_and(|s| !s.is_ended() && s.id() == call_id && s.host_id() == host_id)
     }
 
     /// Plan an outgoing group call: return the invitee peer
@@ -1946,6 +1973,59 @@ mod tests {
         assert!(manager.note_invite(invite).is_ok());
         assert_eq!(manager.pending_invite().map(|i| i.members.len()), Some(41));
     }
+
+    #[test]
+    fn invite_engaged_only_for_exact_host_and_call() {
+        // The accepted-contact gate's one exemption: a
+        // refresh of the exact (host, call) already ringing,
+        // waiting, or live. Anything else — a new call from
+        // the same host, or the same call id claimed by
+        // another host — is a new ring and must pass the
+        // gate on its own.
+        let call_id = Uuid::now_v7();
+        let other_call = Uuid::now_v7();
+        let mut manager = GroupCallManager::new();
+        assert!(!manager.invite_already_engaged("host", call_id));
+
+        // Ringing.
+        manager
+            .note_invite(PendingGroupInvite {
+                host_id: "host".into(),
+                group_id: None,
+                call_id,
+                call_kind: GroupCallKind::Audio,
+                members: members(&["host", "me", "alice"]),
+                received_millis: 1_000,
+            })
+            .unwrap();
+        assert!(manager.invite_already_engaged("host", call_id));
+        assert!(!manager.invite_already_engaged("host", other_call));
+        assert!(!manager.invite_already_engaged("mallory", call_id));
+
+        // Live after accept: still engaged for refresh /
+        // repair re-invites from the same host.
+        manager.accept_invite("me", 1_100).unwrap();
+        assert!(manager.invite_already_engaged("host", call_id));
+        assert!(!manager.invite_already_engaged("alice", call_id));
+        assert!(!manager.invite_already_engaged("host", other_call));
+
+        // Waiting slot engages the same way, without
+        // engaging any other host or call.
+        let waiting_call = Uuid::now_v7();
+        manager
+            .note_waiting_invite(PendingGroupInvite {
+                host_id: "carol".into(),
+                group_id: None,
+                call_id: waiting_call,
+                call_kind: GroupCallKind::Video,
+                members: members(&["carol", "me"]),
+                received_millis: 1_200,
+            })
+            .unwrap();
+        assert!(manager.invite_already_engaged("carol", waiting_call));
+        assert!(!manager.invite_already_engaged("carol", call_id));
+        assert!(!manager.invite_already_engaged("host", waiting_call));
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -2045,6 +2125,44 @@ fn sign_frame_for(
     Some(signed)
 }
 
+/// Whether an incoming group invite from `peer_id` may ring
+/// (or wait): only an accepted contact may host a group
+/// call that takes over this screen — the same rule 1:1
+/// offers already follow (`crate::peer_may_call`: accepted
+/// in the contact book, or a legacy non-blocked contact row
+/// with no book entry). A pending / declined requester has
+/// a session (the request itself needs one) and could
+/// otherwise ring at will, learn the device is online from
+/// a busy-decline, and make this device gossip-forward
+/// their roster to arbitrary members. Local group
+/// membership is deliberately *not* a substitute: a
+/// group-key frame auto-creates the local group record, so
+/// a stranger can manufacture "membership" without consent.
+/// The one exemption is a refresh of the exact `(host,
+/// call)` already ringing / waiting / live here. Refusal is
+/// silent — no ring, no history, no decline, no gossip —
+/// and happens before hybrid verification, so a stranger
+/// cannot burn ML-DSA verifies or consume a nonce either:
+/// if the user then accepts the contact request, a re-sent
+/// invite inside its validity window can still ring.
+fn group_invite_may_ring(state: &AppState, peer_id: &str, invite: &SignedGroupInvite) -> bool {
+    // The claimed host must be the authenticated frame
+    // sender before anything else is read from the invite:
+    // the engaged exemption keys on the invite's call id,
+    // and a stranger must not borrow an engaged call's
+    // exemption by naming its host. (`verify` enforces the
+    // same binding, but only after the signature check this
+    // gate exists to precede.)
+    if invite.host_id != peer_id {
+        return false;
+    }
+    crate::peer_may_call(state, peer_id)
+        || state
+            .group_call
+            .lock()
+            .is_ok_and(|manager| manager.invite_already_engaged(peer_id, invite.call_id))
+}
+
 /// Verify one incoming invite / roster-signal frame against
 /// the peer signing key the session was established with,
 /// then record its nonce against replay. Leg envelopes are
@@ -2054,6 +2172,16 @@ fn sign_frame_for(
 fn verify_frame_from(state: &AppState, peer_id: &str, frame: &GroupCallFrame) -> bool {
     let (nonce, expires_millis) = match frame {
         GroupCallFrame::Invite { invite } => {
+            // Accepted-contact gate first, before the hybrid
+            // signature verification and before the nonce is
+            // recorded (see `group_invite_may_ring`): a
+            // pending / declined requester must not ring,
+            // wait, enter history, be gossip-forwarded, or
+            // learn from a decline that this device is online.
+            if !group_invite_may_ring(state, peer_id, invite) {
+                info!("group invite from {peer_id} dropped: not an accepted contact");
+                return false;
+            }
             let Some(public) = state.session.peer_signing_public(peer_id).ok() else {
                 warn!("rejected group invite from {peer_id}: no session signing key");
                 return false;
@@ -2957,6 +3085,15 @@ pub async fn handle_group_call_frame(
     }
     match frame {
         GroupCallFrame::Invite { invite } => {
+            // Second layer of the accepted-contact gate
+            // (the first is in `verify_frame_from`, before
+            // signature verification): nothing below — roster
+            // gossip forwarding, busy-decline, history, ring —
+            // may run for a host who may not ring this device.
+            if !group_invite_may_ring(state, peer_id, &invite) {
+                info!("group invite from {peer_id} dropped: not an accepted contact");
+                return false;
+            }
             // Roster gossip: cross-check our copy against
             // every gossiped copy for this call, then forward
             // our copy to the other members so they can do

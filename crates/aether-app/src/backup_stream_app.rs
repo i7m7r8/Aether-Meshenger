@@ -124,7 +124,7 @@ fn chunk_aad(salt: &[u8; 16], seq: u64, is_final: bool) -> Vec<u8> {
 /// Plaintext writer that seals 256 KiB chunks as they fill.
 struct ChunkWriter<W: Write> {
     inner: W,
-    key: [u8; 32],
+    key: zeroize::Zeroizing<[u8; 32]>,
     salt: [u8; 16],
     seq: u64,
     buffer: Vec<u8>,
@@ -136,7 +136,7 @@ impl<W: Write> ChunkWriter<W> {
         SysRng
             .try_fill_bytes(&mut salt)
             .expect("OS random source unavailable");
-        let key = derive_store_key(passphrase, &salt)?;
+        let key = zeroize::Zeroizing::new(derive_store_key(passphrase, &salt)?);
         inner.write_all(MAGIC)?;
         inner.write_all(&salt)?;
         Ok(Self {
@@ -166,8 +166,10 @@ impl<W: Write> ChunkWriter<W> {
     /// final chunk, and return the underlying writer.
     fn finish(mut self) -> anyhow::Result<W> {
         if !self.buffer.is_empty() {
-            let buffer = std::mem::take(&mut self.buffer);
-            self.write_frame(&buffer, false)?;
+            let mut buffer = std::mem::take(&mut self.buffer);
+            let result = self.write_frame(&buffer, false);
+            zeroize::Zeroize::zeroize(&mut buffer);
+            result?;
         }
         self.write_frame(&[], true)?;
         self.inner.flush()?;
@@ -184,9 +186,12 @@ impl<W: Write> Write for ChunkWriter<W> {
             self.buffer.extend_from_slice(&data[..take]);
             data = &data[take..];
             if self.buffer.len() == CHUNK_BYTES {
-                let buffer = std::mem::take(&mut self.buffer);
-                self.write_frame(&buffer, false)
-                    .map_err(std::io::Error::other)?;
+                let mut buffer = std::mem::take(&mut self.buffer);
+                let result = self
+                    .write_frame(&buffer, false)
+                    .map_err(std::io::Error::other);
+                zeroize::Zeroize::zeroize(&mut buffer);
+                result?;
                 self.buffer = Vec::with_capacity(CHUNK_BYTES);
             }
         }
@@ -202,7 +207,7 @@ impl<W: Write> Write for ChunkWriter<W> {
 /// refuses truncated, reordered or extended streams.
 struct ChunkReader<R: Read> {
     inner: R,
-    key: [u8; 32],
+    key: zeroize::Zeroizing<[u8; 32]>,
     salt: [u8; 16],
     seq: u64,
     plain: Vec<u8>,
@@ -223,7 +228,7 @@ impl<R: Read> ChunkReader<R> {
         inner
             .read_exact(&mut salt)
             .map_err(|_| anyhow::anyhow!("backup file is too short to be valid"))?;
-        let key = derive_store_key(passphrase, &salt)?;
+        let key = zeroize::Zeroizing::new(derive_store_key(passphrase, &salt)?);
         Ok(Self {
             inner,
             key,
@@ -293,6 +298,7 @@ impl<R: Read> ChunkReader<R> {
                 ));
             }
         }
+        zeroize::Zeroize::zeroize(&mut self.plain);
         self.plain = plain;
         self.pos = 0;
         Ok(())
@@ -701,7 +707,7 @@ fn scan<R: Read>(
                     _ => {}
                 }
                 records += 1;
-                if let Some(writer) = row_writer.as_deref_mut() {
+                if let Some(writer) = row_writer.as_mut() {
                     if table == "media" {
                         // Repoint at the restored file, or clear
                         // the path honestly when the bytes were

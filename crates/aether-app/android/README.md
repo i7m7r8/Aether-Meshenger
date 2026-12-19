@@ -65,15 +65,18 @@ Android entry point as a library:
 ## Building locally
 
 Prerequisites: Rust stable with the `aarch64-linux-android` target, an
-Android SDK with NDK 27.2, and `cargo-ndk` + `cargo-apk2`:
+Android SDK with platform android-37.2, build-tools 37.0.0 and
+NDK r30 LTS (30.0.16248370, latest stable Dec 2026; r31 is beta),
+plus `cargo-ndk` 4.1.2 + `cargo-apk2` 1.6.0:
 
 ```bash
 rustup target add aarch64-linux-android
-cargo install cargo-ndk cargo-apk2
+cargo install cargo-ndk --version 4.1.2 --locked
+cargo install cargo-apk2 --version 1.6.0 --locked
 export ANDROID_HOME="$HOME/Android/Sdk"          # your SDK location
-export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/27.2.12479018"
+export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/30.0.16248370"
 # point cc-rs at the NDK clang (same as CI):
-export CC_aarch64_linux_android="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android33-clang"
+export CC_aarch64_linux_android="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
 export AR_aarch64_linux_android="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
 
@@ -116,7 +119,7 @@ armv7-linux-androideabi build --lib` (needs the NDK; see above).
 - The launcher icon (`@mipmap/ic_launcher`) generated from the
   shipped rocket sticker by `make_icon.py`; re-run that script after
   the source sticker changes.
-- `libc++_shared.so` (aarch64) — the NDK 27.2 C++ runtime, in
+- `libc++_shared.so` (aarch64) — the NDK r30 C++ runtime, in
   `lib/arm64-v8a/` next to `libaether.so`. See "C++ runtime" below;
   without it the app dies at load.
 
@@ -158,7 +161,7 @@ shared runtime:
 - `[package.metadata.android]` sets `runtime_libs =
   "android/runtime-libs"`: cargo-apk2 copies
   `runtime_libs/<android-abi>/*.so` into `lib/<abi>/` of the APK.
-- The CI `android-apk` job stages the exact NDK 27.2 copy
+- The CI `android-apk` job stages the exact NDK r30 copy
   (`$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/
   usr/lib/aarch64-linux-android/libc++_shared.so`) into
   `android/runtime-libs/arm64-v8a/` before packaging.
@@ -176,7 +179,7 @@ committed (a `.gitkeep` keeps the directory in the repo). Never
 commit a `libc++_shared.so` from another NDK by hand: the bundled
 copy must be the one from the NDK the library was linked against,
 or the loader can fail on a missing symbol at launch. (cargo-apk2
-1.5.0 also documents `include_cplusplus_shared = true` for the same
+also documents `include_cplusplus_shared = true` for the same
 job; it is not used here because its NDK lookup path could not be
 verified from its source, and the runner carries two NDKs — the
 explicit `runtime_libs` staging above names the exact file.)

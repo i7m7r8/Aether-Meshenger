@@ -206,8 +206,13 @@ A peer-to-peer messenger where:
 ```bash
 # Rust 1.80+ (stable toolchain recommended)
 cargo fmt --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+# SLINT_COMPILER_DENY_WARNINGS=1: zero warnings covers the Slint
+# compiler too, not just rustc/clippy — any Slint diagnostic fails
+# the build. CI sets it globally (.github/workflows/rust-ci.yml);
+# set it locally to reproduce CI. See
+# docs/audit/slint-compile-zero-warnings.md.
+SLINT_COMPILER_DENY_WARNINGS=1 cargo clippy --workspace --all-targets -- -D warnings
+SLINT_COMPILER_DENY_WARNINGS=1 cargo test --workspace
 cargo run -p aether-desktop
 ```
 
@@ -275,28 +280,31 @@ clang is required:
 
 ```bash
 rustup target add aarch64-linux-android
-# with NDK 27.x installed, point cc-rs at its clang:
-export CC_aarch64_linux_android="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android33-clang"
-export AR_aarch64_linux_android="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
+# with NDK r30 LTS (30.0.16248370, latest stable Dec 2026) installed,
+# point cc-rs at its clang (API 26 wrapper = minSdk):
+export CC_aarch64_linux_android="$ANDROID_HOME/ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
+export AR_aarch64_linux_android="$ANDROID_HOME/ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
 cargo check -p aether-crypto -p aether-p2p -p aether-store -p aether-messaging -p aether-media --target aarch64-linux-android
 ```
 
-CI installs the NDK itself for this job (see `.github/workflows/ci.yml`).
+CI installs the NDK itself for this job (see `.github/workflows/rust-ci.yml`:
+NDK 30.0.16248370, build-tools 37.0.0, platform android-37.2).
 
 The Slint app also packages as a real Android APK
 (`crates/aether-app/android/`): the entry point is
 `crates/aether-app/src/android.rs` (`android_main`, Slint 1.19
 `backend-android-activity-06`), the manifest is
-`android/AndroidManifest.xml` (package `org.aether`, min SDK 26,
-target SDK 34), and [cargo-apk2](https://crates.io/crates/cargo-apk2)
+`android/AndroidManifest.xml` (package `com.aethermesh.p2p.qzkxvm`,
+min SDK 26, target SDK 37), and [cargo-apk2](https://crates.io/crates/cargo-apk2)
 assembles the APK from the `libaether.so` cdylib — no Gradle, no
 Kotlin. The APK runs the same app as desktop: same store, identity,
 P2P node and Slint UI. Build it locally with the NDK above plus
-`cargo install cargo-ndk cargo-apk2`:
+`cargo install cargo-ndk --version 4.1.2 --locked` +
+`cargo install cargo-apk2 --version 1.6.0 --locked`:
 
 ```bash
 cd crates/aether-app
-cargo ndk -t aarch64-linux-android build --lib
+cargo ndk --platform 26 -t aarch64-linux-android build --lib
 cargo apk2 build --target aarch64-linux-android
 ```
 
