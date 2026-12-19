@@ -1,0 +1,326 @@
+# Aether-Meshenger pure-Rust CI + release.
+# Ready file: place at .github/workflows/rust-ci.yml on branch
+# rewrite/pure-rust (repo i7m7r8/Aether-Meshenger). See REPORT.md in
+# this folder for the decisions baked in here:
+#   - applicationId com.aethermesh.p2p.qzkxvm (installs over Kotlin)
+#   - signed with the carried-over committed debug.keystore.base64
+#     (same cert as Kotlin releases; NOT the yzchat keystore)
+#   - zero warnings: RUSTFLAGS=-D warnings + clippy -D warnings
+#   - arm64-v8a only; tag v2.* publishes a GitHub Release with
+#     .aedelta + aether-update.json (same format the Kotlin
+#     in-app updater already understands)
+# Prerequisites carried over from the Kotlin tree onto the branch:
+#   debug.keystore.base64, tools/make_delta.py,
+#   tools/make_update_manifest.py, docs/releases/v<version>.md
+
+name: Rust CI
+
+on:
+  push:
+    branches: [rewrite/pure-rust, main]
+    tags: ["v2.*"]
+  pull_request:
+    branches: [rewrite/pure-rust, main]
+  workflow_dispatch:
+
+permissions:
+  contents: write # release job publishes; other jobs only read
+
+concurrency:
+  group: rust-ci-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+  # Single source of truth checked against the APK badging below.
+  APP_ID: com.aethermesh.p2p.qzkxvm
+  NDK_VERSION: 27.2.12479018
+  BUILD_TOOLS: 35.0.0
+
+jobs:
+  fmt:
+    name: Format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: sh tools/decode-assets.sh
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
+  clippy:
+    name: Clippy (zero warnings)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: sh tools/decode-assets.sh
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux system dependencies (Slint / audio / screen capture)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig1-dev libfreetype6-dev pkg-config libopus-dev libclang-dev libxcb1-dev libxrandr-dev libdbus-1-dev libpipewire-0.3-dev libwayland-dev libegl-dev libasound2-dev libv4l-dev libgbm-dev
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  test:
+    name: Test (ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: sh tools/decode-assets.sh
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux system dependencies (Slint / audio / screen capture)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig1-dev libfreetype6-dev pkg-config libopus-dev libclang-dev libxcb1-dev libxrandr-dev libdbus-1-dev libpipewire-0.3-dev libwayland-dev libegl-dev libasound2-dev libv4l-dev libgbm-dev
+      - run: cargo test --workspace --all-targets
+
+  android-check:
+    name: Android cross-check (arm64, no Gradle / Kotlin)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: sh tools/decode-assets.sh
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Android NDK
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER=$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | head -n 1)
+          fi
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "ndk;$NDK_VERSION" "platforms;android-34"
+      - name: Point cc-rs at the NDK toolchain
+        run: |
+          NDK="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "CC_aarch64_linux_android=$NDK/aarch64-linux-android33-clang" >> "$GITHUB_ENV"
+          echo "CXX_aarch64_linux_android=$NDK/aarch64-linux-android33-clang++" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$NDK/llvm-ar" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$NDK/aarch64-linux-android33-clang" >> "$GITHUB_ENV"
+      - run: cargo check --workspace --exclude aether-desktop --target aarch64-linux-android
+
+  android-apk:
+    name: Android APK (arm64-v8a, release, signed)
+    runs-on: ubuntu-latest
+    needs: [fmt, clippy, test, android-check]
+    outputs:
+      version_name: ${{ steps.version.outputs.version_name }}
+      version_code: ${{ steps.version.outputs.version_code }}
+      apk_name: ${{ steps.stage.outputs.apk_name }}
+    steps:
+      - uses: actions/checkout@v5
+      - run: sh tools/decode-assets.sh
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      # Direct sdkmanager install (proven in the yzchat tree): do NOT
+      # use android-actions/setup-android here.
+      - name: Install Android NDK, build-tools and platform
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER=$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | head -n 1)
+          fi
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "ndk;$NDK_VERSION" "build-tools;$BUILD_TOOLS" "platforms;android-34"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_JAR=$ANDROID_HOME/platforms/android-34/android.jar" >> "$GITHUB_ENV"
+          echo "ANDROID_PLATFORM=android-34" >> "$GITHUB_ENV"
+          test -f "$ANDROID_HOME/platforms/android-34/android.jar"
+      - name: Point cc-rs at the NDK toolchain
+        run: |
+          NDK="$ANDROID_HOME/ndk/$NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "CC_aarch64_linux_android=$NDK/aarch64-linux-android33-clang" >> "$GITHUB_ENV"
+          echo "CXX_aarch64_linux_android=$NDK/aarch64-linux-android33-clang++" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$NDK/llvm-ar" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$NDK/aarch64-linux-android33-clang" >> "$GITHUB_ENV"
+      - name: Install cargo-ndk and cargo-apk2
+        run: cargo install cargo-ndk cargo-apk2 --locked
+      - name: Resolve version from manifest and guard tag
+        id: version
+        run: |
+          MANIFEST=crates/aether-app/android/AndroidManifest.xml
+          VERSION_NAME=$(grep -oP 'android:versionName="\K[^"]+' "$MANIFEST" | head -1)
+          VERSION_CODE=$(grep -oP 'android:versionCode="\K[0-9]+' "$MANIFEST" | head -1)
+          test -n "$VERSION_NAME" && test -n "$VERSION_CODE"
+          # Must stay above every Kotlin release (1.2.1 = code 13)
+          # or Android refuses the install-over update.
+          test "$VERSION_CODE" -gt 13 || { echo "::error::versionCode $VERSION_CODE must exceed Kotlin's 13"; exit 1; }
+          if [ "${{ github.ref_type }}" = "tag" ] && [ "${{ github.ref_name }}" != "v$VERSION_NAME" ]; then
+            echo "::error::Tag ${{ github.ref_name }} != manifest versionName $VERSION_NAME"
+            exit 1
+          fi
+          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+          echo "Building AetherMesh v$VERSION_NAME (code $VERSION_CODE)"
+      # Signing: the SAME committed debug key the Kotlin releases
+      # use, so the Rust APK installs over the Kotlin app keeping
+      # identity/data. Never mint a new key here, never use the
+      # yzchat keystore. Rotating to a private key is a deliberate
+      # one-time uninstall/reinstall decision (see REPORT.md).
+      - name: Restore signing keystore (fail if missing)
+        run: |
+          test -f debug.keystore.base64 || { echo "::error::debug.keystore.base64 missing; refusing to mint a new signing key"; exit 1; }
+          base64 -d debug.keystore.base64 > "$RUNNER_TEMP/aether.keystore"
+          test -s "$RUNNER_TEMP/aether.keystore"
+          echo "CARGO_APK_RELEASE_KEYSTORE=$RUNNER_TEMP/aether.keystore" >> "$GITHUB_ENV"
+          echo "CARGO_APK_RELEASE_KEYSTORE_PASSWORD=android" >> "$GITHUB_ENV"
+      # cpal links AAudio (API 26+): pin platform to minSdk 26.
+      - name: Build the Android shared library
+        run: cargo ndk --platform 26 -t aarch64-linux-android build --release -p aether-app --lib
+      # Skia is C++: libc++_shared.so must ship in the APK, and
+      # libaether.so must define __hash_memory itself (the shim in
+      # src/libcxx_hash_memory.rs; NDK 27.2 libc++ lacks the symbol
+      # the prebuilt Skia references — yzchat run #132/#136).
+      - name: Stage NDK libc++_shared.so for the APK
+        run: |
+          LIBCXX="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
+          test -f "$LIBCXX"
+          mkdir -p crates/aether-app/android/runtime-libs/arm64-v8a
+          cp "$LIBCXX" crates/aether-app/android/runtime-libs/arm64-v8a/libc++_shared.so
+      - name: Check libaether.so symbols and DT_NEEDED
+        run: |
+          SO=target/aarch64-linux-android/release/libaether.so
+          STAGED=crates/aether-app/android/runtime-libs/arm64-v8a/libc++_shared.so
+          NM="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+          READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          test -f "$SO"
+          "$NM" -D --defined-only "$SO" | grep -q " T _ZNSt6__ndk113__hash_memoryEPKvm" || { echo "FATAL: __hash_memory shim missing, launch crash"; exit 1; }
+          "$NM" -D --undefined-only "$SO" | grep -q "_ZNSt6__ndk113__hash_memoryEPKvm" && { echo "FATAL: undefined __hash_memory"; exit 1; }
+          "$READELF" -d "$SO" | grep -q "libcamera2ndk.so" || { echo "FATAL: no DT_NEEDED libcamera2ndk.so"; exit 1; }
+          "$READELF" -d "$SO" | grep -q "libmediandk.so" || { echo "FATAL: no DT_NEEDED libmediandk.so"; exit 1; }
+          MISSING=$("$NM" -D --undefined-only "$SO" | awk '$1 == "U" {print $2}' | grep "^_ZNSt6__ndk1" | sort -u | while read -r sym; do
+            "$NM" -D --defined-only "$SO" | grep -q " $sym$" && continue
+            "$NM" -D --defined-only "$STAGED" | grep -q " $sym$" && continue
+            echo "$sym"
+          done)
+          test -z "$MISSING" || { echo "FATAL: undefined __ndk1 symbols:"; echo "$MISSING"; exit 1; }
+          echo "libaether.so symbol checks passed"
+      - name: Package the release APK
+        working-directory: crates/aether-app
+        run: cargo apk2 build --release --lib --target aarch64-linux-android
+      - name: Verify APK identity, signature and contents
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+        run: |
+          APK="target/release/apk/aether.apk"
+          test -f "$APK"
+          unzip -l "$APK" | grep -q "lib/arm64-v8a/libaether.so"
+          unzip -l "$APK" | grep -q "lib/arm64-v8a/libc++_shared.so" || { echo "FATAL: libc++_shared.so missing from APK"; exit 1; }
+          AAPT2="$ANDROID_HOME/build-tools/$BUILD_TOOLS/aapt2"
+          "$AAPT2" dump badging "$APK" | tee /tmp/badging.txt
+          grep -q "package: name='$APP_ID' versionCode='$VERSION_CODE' versionName='$VERSION_NAME'" /tmp/badging.txt || { echo "FATAL: badging does not match $APP_ID / $VERSION_CODE / $VERSION_NAME"; exit 1; }
+          grep -q "application-debuggable" /tmp/badging.txt && { echo "FATAL: release APK is debuggable"; exit 1; }
+          grep -q "native-code: 'arm64-v8a'" /tmp/badging.txt
+          APKSIGNER="$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner"
+          "$APKSIGNER" verify --print-certs "$APK" | tee /tmp/apksigner-verify.txt
+          # Cert must be the Kotlin-era debug cert, or install-over
+          # breaks. Pin its SHA-256 here once read from a Kotlin APK:
+          #   grep -qi "SHA-256 digest: <PINNED>" /tmp/apksigner-verify.txt
+          ls -l "$APK"
+      - name: Stage release-named APK
+        id: stage
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+        run: |
+          mkdir -p dist
+          NAME="AetherMesh-v$VERSION_NAME-arm64-v8a.apk"
+          cp target/release/apk/aether.apk "dist/$NAME"
+          echo "apk_name=$NAME" >> "$GITHUB_OUTPUT"
+          sha256sum "dist/$NAME"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: AetherMesh-rust-arm64-apk
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release (delta + update manifest)
+    runs-on: ubuntu-latest
+    needs: android-apk
+    if: startsWith(github.ref, 'refs/tags/v2.')
+    steps:
+      - uses: actions/checkout@v5
+      - run: sh tools/decode-assets.sh
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v6
+        with:
+          name: AetherMesh-rust-arm64-apk
+          path: dist
+      # Same delta format as Kotlin releases (AEDLT001,
+      # tools/make_delta.py): the installed Kotlin app's updater can
+      # apply it and install the Rust APK over itself, and the Rust
+      # app must implement the same apply path. First Rust release:
+      # delta vs the last Kotlin APK will be ~full size and is
+      # dropped by the size guard; full APK + manifest still ship.
+      - name: Build delta vs previous release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION_NAME: ${{ needs.android-apk.outputs.version_name }}
+          APK_NAME: ${{ needs.android-apk.outputs.apk_name }}
+        run: |
+          PREV_TAG=$(gh release list --limit 10 --exclude-drafts --exclude-pre-releases --json tagName \
+            --jq "[.[].tagName | select(. != \"v$VERSION_NAME\")][0] // empty")
+          if [ -z "$PREV_TAG" ]; then echo "no previous release; full APK only"; exit 0; fi
+          mkdir -p prev
+          gh release download "$PREV_TAG" --dir prev --pattern "*-arm64-v8a.apk" --pattern "aether-update.json" || true
+          PREV_APK=$(ls prev/*-arm64-v8a.apk 2>/dev/null | head -1)
+          if [ -z "$PREV_APK" ] || [ ! -f tools/make_delta.py ]; then
+            echo "no previous arm64 APK or make_delta.py; full APK only"; exit 0
+          fi
+          PREV_CODE=$(python3 -c "import json;print(json.load(open('prev/aether-update.json'))['versionCode'])" 2>/dev/null || echo "")
+          DELTA="dist/${APK_NAME%.apk}.aedelta"
+          python3 tools/make_delta.py "$PREV_APK" "dist/$APK_NAME" "$DELTA"
+          if [ "$(stat -c%s "$DELTA")" -ge "$(stat -c%s "dist/$APK_NAME")" ]; then
+            echo "delta not smaller than full APK; dropping it"
+            rm "$DELTA"
+          elif [ -n "$PREV_CODE" ]; then
+            echo "DELTA_FROM_VERSION_CODE=$PREV_CODE" >> "$GITHUB_ENV"
+            echo "DELTA_FROM_SHA256_arm64_v8a=$(sha256sum "$PREV_APK" | cut -d' ' -f1)" >> "$GITHUB_ENV"
+          fi
+          ls -l dist
+      - name: Generate update manifest and checksums
+        env:
+          VERSION_NAME: ${{ needs.android-apk.outputs.version_name }}
+          VERSION_CODE: ${{ needs.android-apk.outputs.version_code }}
+        run: |
+          cd dist
+          shopt -s nullglob
+          assets=(AetherMesh-v"$VERSION_NAME"-*.apk AetherMesh-v"$VERSION_NAME"-*.aedelta)
+          python3 ../tools/make_update_manifest.py \
+            "v$VERSION_NAME" "$VERSION_CODE" "$VERSION_NAME" \
+            "../docs/releases/v$VERSION_NAME.md" "${assets[@]}"
+          mv sha256sums.txt "AetherMesh-v$VERSION_NAME-sha256sums.txt"
+          ls -l
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION_NAME: ${{ needs.android-apk.outputs.version_name }}
+        run: |
+          TAG="v$VERSION_NAME"
+          NOTES="docs/releases/$TAG.md"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          elif [ -f "$NOTES" ]; then
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "AetherMesh $TAG" --notes-file "$NOTES"
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "AetherMesh $TAG" --generate-notes
+            gh release upload "$TAG" dist/* --clobber
+          fi
+          gh release view "$TAG" --json url,assets
