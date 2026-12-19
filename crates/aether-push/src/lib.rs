@@ -68,7 +68,9 @@ pub use fcm::{
     AccessToken, FCM_GAP, FCM_V1_BASE_URL, FcmSender, FcmServiceAccount, FcmToken,
     GOOGLE_OAUTH2_TOKEN_URL,
 };
-pub use notifier::{CommandNotifier, LocalNotifier, NoopNotifier};
+pub use notifier::{
+    CommandNotifier, LocalNotifier, NoopNotifier, NotificationLabels, NotificationRequest,
+};
 pub use ringtone::{NoopRingtone, RingtoneController, RingtonePlayer};
 pub use sender::{
     NotificationContext, NotificationDecision, PushManager, PushStatePersister,

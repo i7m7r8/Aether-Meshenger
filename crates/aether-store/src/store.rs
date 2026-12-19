@@ -1,5 +1,6 @@
 //! The encrypted redb store.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use aether_crypto::aead::{decrypt, derive_key, encrypt};
@@ -1016,6 +1017,34 @@ impl Store {
         Ok(messages)
     }
 
+    /// The newest message in one conversation, if any.
+    ///
+    /// The chat list needs only the last message per conversation;
+    /// this reads the final `msg_by_conv` index entry (keys sort by
+    /// zero-padded send time) and decrypts that one record, instead
+    /// of decrypting the whole history to take its tail.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn last_message_for(&self, conversation_id: &str) -> Result<Option<MessageRecord>> {
+        let prefix = format!("{conversation_id}:");
+        let upper = format!("{prefix}\u{10ffff}");
+        let id = {
+            let txn = self.db.begin_read()?;
+            let t = txn.open_table(MSG_BY_CONV)?;
+            let mut range = t.range(prefix.as_str()..upper.as_str())?;
+            match range.next_back() {
+                Some(item) => {
+                    let (_, v) = item?;
+                    String::from_utf8_lossy(v.value()).into_owned()
+                }
+                None => return Ok(None),
+            }
+        };
+        self.get_message(&id)
+    }
+
     /// One page of messages for one conversation, in send order
     /// (by `sent_millis`), via the `msg_by_conv` index: the index
     /// keys sort by timestamp, so the page is taken from the index
@@ -1047,6 +1076,58 @@ impl Store {
         }
         messages.sort_by_key(|m| m.sent_millis);
         Ok(messages)
+    }
+
+    /// The newest `limit` messages of one conversation strictly
+    /// before the cursor `(sent_millis, id)` (or the newest page
+    /// when `before` is `None`), in send order, plus whether
+    /// older messages remain. Reverse range scan on the
+    /// `msg_by_conv` index: only `limit + 1` index entries are
+    /// read and only the page's records decrypted, so opening a
+    /// long conversation never loads its whole history. The
+    /// cursor is the oldest message of the previous page, which
+    /// keeps paging stable when new messages arrive at the tail.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn list_messages_for_before(
+        &self,
+        conversation_id: &str,
+        before: Option<(u64, &str)>,
+        limit: usize,
+    ) -> Result<(Vec<MessageRecord>, bool)> {
+        if limit == 0 {
+            return Ok((Vec::new(), false));
+        }
+        let prefix = format!("{conversation_id}:");
+        let upper = match before {
+            Some((sent_millis, id)) => format!("{prefix}{sent_millis:020}:{id}"),
+            None => format!("{prefix}\u{10ffff}"),
+        };
+        let mut ids: Vec<String> = Vec::with_capacity(limit + 1);
+        {
+            let txn = self.db.begin_read()?;
+            let t = txn.open_table(MSG_BY_CONV)?;
+            for item in t.range(prefix.as_str()..upper.as_str())?.rev() {
+                let (_, v) = item?;
+                ids.push(String::from_utf8_lossy(v.value()).into_owned());
+                if ids.len() > limit {
+                    break;
+                }
+            }
+        }
+        let has_more = ids.len() > limit;
+        ids.truncate(limit);
+        ids.reverse();
+        let mut messages = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(message) = self.get_message(&id)? {
+                messages.push(message);
+            }
+        }
+        messages.sort_by_key(|m| m.sent_millis);
+        Ok((messages, has_more))
     }
 
     /// Apply a delivery/read receipt: set the stored status of
@@ -1127,6 +1208,16 @@ impl Store {
             }
         }
         Ok(media)
+    }
+
+    /// List every media record (backup export collects the
+    /// on-disk bytes for each of these).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn list_media(&self) -> Result<Vec<MediaRecord>> {
+        self.list(MEDIA)
     }
 
     /// Store a media record.
@@ -1554,6 +1645,100 @@ impl Store {
     pub fn get_app_state<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
         self.get(APP_STATE, key)
     }
+
+    /// Every value table as decrypted JSON, keyed by table name
+    /// then record key — the full-fidelity backup snapshot
+    /// (contacts, conversations, messages, groups, reactions,
+    /// drafts, scheduled, sticker packs, polls, emoji sets,
+    /// settings, media metadata and every app-state blob).
+    /// Index tables are derived and excluded; they are rebuilt
+    /// on import. The caller must encrypt this before it leaves
+    /// the device: it is plaintext.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any value cannot be decrypted.
+    pub fn export_all_tables(&self) -> Result<BTreeMap<String, Vec<(String, serde_json::Value)>>> {
+        let guard = self.lock_key();
+        let mut out = BTreeMap::new();
+        for table in VALUE_TABLES {
+            let mut rows = Vec::new();
+            for (key, json) in self.list_raw(table, &guard)? {
+                rows.push((key, serde_json::from_slice(&json)?));
+            }
+            out.insert(table.name().to_string(), rows);
+        }
+        Ok(out)
+    }
+
+    /// Restore a snapshot from [`Store::export_all_tables`].
+    /// With `replace`, every value and index table is cleared
+    /// first (Signal restore semantics: the backup becomes the
+    /// whole store, no stale records survive), all in one write
+    /// transaction so a failure rolls back. Unknown table names
+    /// are rejected before anything is written. Message indexes
+    /// are rebuilt from the restored messages. Returns the
+    /// number of records written.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on an unknown table or a write failure.
+    pub fn import_all_tables(
+        &self,
+        tables: &BTreeMap<String, Vec<(String, serde_json::Value)>>,
+        replace: bool,
+    ) -> Result<usize> {
+        for name in tables.keys() {
+            if !VALUE_TABLES.iter().any(|t| t.name() == name) {
+                return Err(crate::StoreError::Invalid(format!(
+                    "unknown backup table {name}"
+                )));
+            }
+        }
+        let guard = self.lock_key();
+        let mut written = 0usize;
+        let txn = self.db.begin_write()?;
+        {
+            if replace {
+                for table in VALUE_TABLES
+                    .iter()
+                    .chain([MSG_BY_CONV, WORD_INDEX, MEDIA_BY_CONV].iter())
+                {
+                    let mut t = txn.open_table(*table)?;
+                    let keys: Vec<String> = t
+                        .iter()?
+                        .map(|item| item.map(|(k, _)| k.value().to_string()))
+                        .collect::<std::result::Result<_, _>>()?;
+                    for key in keys {
+                        t.remove(key.as_str())?;
+                    }
+                }
+            }
+            for table in VALUE_TABLES {
+                let Some(rows) = tables.get(table.name()) else {
+                    continue;
+                };
+                let mut t = txn.open_table(table)?;
+                for (key, value) in rows {
+                    let json = serde_json::to_vec(value)?;
+                    let mut aad = table.name().as_bytes().to_vec();
+                    aad.push(b':');
+                    aad.extend_from_slice(key.as_bytes());
+                    let ciphertext = encrypt(&guard, &json, &aad)?;
+                    t.insert(key.as_str(), ciphertext.as_slice())?;
+                    written += 1;
+                }
+            }
+            if let Some(rows) = tables.get(MESSAGES.name()) {
+                for (_, value) in rows {
+                    let message: MessageRecord = serde_json::from_value(value.clone())?;
+                    Self::insert_message_indexes(&txn, &message)?;
+                }
+            }
+        }
+        txn.commit()?;
+        Ok(written)
+    }
 }
 
 #[cfg(test)]
@@ -1620,6 +1805,41 @@ mod tests {
         drop(store);
         let raw = std::fs::read(&path).unwrap();
         assert!(!raw.windows(5).any(|w| w == b"Alice"));
+    }
+
+    #[test]
+    fn export_import_all_tables_replace_rebuilds_indexes() {
+        let (_dir, path) = temp_db("backup-tables");
+        let store = Store::open(&path, [7u8; 32]).unwrap();
+        store
+            .put_message(&message("m1", "c1", "hello backup", 10))
+            .unwrap();
+        store.put_app_state("known_peers", &"peer-blob").unwrap();
+        let snapshot = store.export_all_tables().unwrap();
+        assert_eq!(snapshot["messages"].len(), 1);
+        assert_eq!(snapshot["app_state"].len(), 1);
+        // Stale record added after the snapshot must not survive
+        // a replace-restore.
+        store
+            .put_message(&message("m2", "c1", "stale", 20))
+            .unwrap();
+        let written = store.import_all_tables(&snapshot, true).unwrap();
+        assert!(written >= 2);
+        assert_eq!(store.list_messages().unwrap().len(), 1);
+        assert_eq!(
+            store
+                .get_app_state::<String>("known_peers")
+                .unwrap()
+                .as_deref(),
+            Some("peer-blob")
+        );
+        // Index rebuilt: conversation scan finds the message.
+        assert_eq!(store.list_messages_for("c1").unwrap().len(), 1);
+        // Unknown table rejected, store untouched.
+        let mut bad = snapshot.clone();
+        bad.insert("nope".into(), Vec::new());
+        assert!(store.import_all_tables(&bad, true).is_err());
+        assert_eq!(store.list_messages().unwrap().len(), 1);
     }
 
     #[test]
@@ -1810,6 +2030,11 @@ mod tests {
         let ids: Vec<&str> = found.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, vec!["m3", "m4", "m1"]);
         assert_eq!(store.list_messages_for("conv-empty").unwrap().len(), 0);
+        // Last-message lookup: newest by send time in this
+        // conversation only, none for an empty one.
+        assert_eq!(store.last_message_for("conv-a").unwrap().unwrap().id, "m1");
+        assert_eq!(store.last_message_for("conv-b").unwrap().unwrap().id, "m2");
+        assert!(store.last_message_for("conv-empty").unwrap().is_none());
     }
 
     #[test]
@@ -1916,6 +2141,47 @@ mod tests {
             store
                 .list_messages_for_paged("conv-empty", 0, 10)
                 .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn list_messages_for_before_pages_newest_first() {
+        let (_dir, path) = temp_db("conv-before");
+        let store = Store::open(&path, [6u8; 32]).unwrap();
+        for (id, sent) in [("m1", 100u64), ("m2", 200), ("m3", 200), ("m4", 400)] {
+            store
+                .put_message(&message(id, "conv-a", "body", sent))
+                .unwrap();
+        }
+        store
+            .put_message(&message("m5", "conv-b", "other", 500))
+            .unwrap();
+        let (page, has_more) = store.list_messages_for_before("conv-a", None, 2).unwrap();
+        assert_eq!(
+            page.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["m3", "m4"]
+        );
+        assert!(has_more);
+        // Cursor at the page's oldest (same-millis tie broken by id).
+        let (older, has_more) = store
+            .list_messages_for_before("conv-a", Some((200, "m3")), 2)
+            .unwrap();
+        assert_eq!(
+            older.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            vec!["m1", "m2"]
+        );
+        assert!(!has_more);
+        let (empty, has_more) = store
+            .list_messages_for_before("conv-a", Some((100, "m1")), 2)
+            .unwrap();
+        assert!(empty.is_empty() && !has_more);
+        assert_eq!(
+            store
+                .list_messages_for_before("conv-a", None, 0)
+                .unwrap()
+                .0
                 .len(),
             0
         );

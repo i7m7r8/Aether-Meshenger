@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
-use crate::notifier::LocalNotifier;
+use crate::notifier::{LocalNotifier, NotificationRequest};
 use crate::ringtone::{RingtoneController, RingtonePlayer};
 use crate::state::{PushState, load_push_state, save_push_state};
 use crate::unifiedpush::{UnifiedPushSender, WakePing};
@@ -401,12 +401,30 @@ impl PushManager {
     /// `title` is the sender / group name, `body` the generic
     /// "New message" line — never message content.
     pub fn notify_message(&self, title: &str, body: &str, conversation_id: Uuid) {
+        self.notify_request(NotificationRequest::plain(
+            title,
+            body,
+            &conversation_id.to_string(),
+        ));
+    }
+
+    /// Show a full Signal-style notification (per-conversation,
+    /// grouped, Reply / Mark-as-read actions). Same threading
+    /// rule as [`Self::notify_message`]: never block the caller.
+    pub fn notify_request(&self, request: NotificationRequest) {
         let notifier = Arc::clone(&self.notifier);
-        let title = title.to_string();
-        let body = body.to_string();
+        std::thread::spawn(move || {
+            let _ = notifier.notify_request(&request);
+        });
+    }
+
+    /// Cancel one conversation's notification (chat opened,
+    /// marked read from the shade, or replied to).
+    pub fn cancel_notification(&self, conversation_id: Uuid) {
+        let notifier = Arc::clone(&self.notifier);
         let conversation_id = conversation_id.to_string();
         std::thread::spawn(move || {
-            let _ = notifier.notify_message(&title, &body, &conversation_id);
+            let _ = notifier.cancel_conversation(&conversation_id);
         });
     }
 

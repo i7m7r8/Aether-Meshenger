@@ -1,0 +1,94 @@
+# Accessibility audit — Signal UI (2026-12-19)
+
+Scope: `crates/aether-app/ui/{app,components,icons,strings,theme}.slint`.
+Method: WCAG 2.x contrast computation on every theme pair, static
+touch-target scan (199 `TouchArea`s in app.slint), screen-reader
+semantics scan. No device/TalkBack run — that proof is still owed.
+
+## Headline finding (fixed)
+
+Zero `accessible-*` properties existed anywhere. Every hand-rolled
+Rectangle+TouchArea control was invisible or unlabelled to a screen
+reader; only bare `Text`/`TextInput` got automatic roles.
+
+Now labelled (role + EN/BN label + `accessible-action-default`
+where tappable):
+
+- Shared components: Avatar (image, presence in label),
+  VerifiedBadge, NodePill (button), SeenTicks (status text:
+  queued/sent/delivered/seen/viewed/played/failed), TypingBubble
+  (polite live region), ReactionChip, ActionRow, CallButton,
+  VolumeSlider (slider role, % value, increment/decrement),
+  NavItem (tab, selected, unread count in label), BottomSheet
+  scrim + grab handle (close button).
+- `Icon` is `accessible-role: none` (decorative; parents label).
+- All 11 settings switches: `switch` role, label from the row's
+  own string, `accessible-checked`, default action = same toggle.
+- Folder chips: `tab` role + selected state.
+- Conversation header: back / audio call / video call / more
+  (expanded state), with enabled state on call buttons.
+- New strings (EN+BN): `a11y-sent`, `a11y-unread`, `a11y-avatar`;
+  everything else reuses existing localised strings.
+
+## Contrast (WCAG AA: 4.5 normal text, 3.0 large/non-text)
+
+Passing already: body text 17.2/18.8, text2 6.5/10.0, white on
+cobalt 4.74, danger 4.83/8.28, amber notes 5.20/7.69, call label
+17.1.
+
+Failed → fixed:
+
+| Pair | Was | Now |
+|---|---|---|
+| cobalt text on dark cobalt-soft (VerifiedBadge) | 2.60 | 6.13 (`Theme.cobalt-text` #93B8F7 dark / #1D4FB8 light, 7.34 on white) |
+| muted on raised, light | 4.04 | 4.68 (muted #757575→#6B6B6B; 5.33 on white) |
+| muted on raised, dark | 4.05 | 5.21 (muted #8A8A8A→#9E9E9E; 7.84 on black) |
+| failed tick on cobalt bubble | 2.08 (#FF8A80) | 3.36 (#FFD54F, non-text; status also in Seen label) |
+
+Known, accepted (non-text / large-bold, ≥3.0): white icon on
+danger-bg 3.91, white on accept-green 3.19, avatar initials
+3.08–4.76 (large bold; identity also in text beside it),
+cobalt icon on black 4.43. Presence dot is colour-only but the
+same state is in the header subtitle text and avatar label.
+
+## Touch targets (Android guidance 48dp)
+
+Good: chat rows 72, ActionRow 52, NavItem 60, call circles
+52–64, header buttons 48 tall, settings rows 56.
+
+Fixed: NodePill 28→36, folder chips 32→40, VolumeSlider
+28→48, switch TouchArea expanded to 48 tall (visual 52×32
+unchanged).
+
+Remaining below 48 (documented, not silently claimed):
+many 44px buttons (iOS minimum; height often 44–48, width 40–44
+in the conversation header — widening breaks the 360px Signal
+header), 36–40px segmented controls and attach-tray buttons,
+32px story/emoji cells, 28px story-viewer buttons. Next slice:
+expand TouchAreas beyond visuals where neighbours allow,
+starting with segmented controls and attach tray.
+
+## Still owed
+
+- TalkBack/VoiceOver device pass (labels above are static-only
+  verified until then; Slint Android accessibility bridge is
+  the platform risk).
+- ~~Remaining ~150 unlabelled TouchAreas~~ DONE 2026-12-19:
+  all 208 TouchAreas in app.slint now carry role + EN/BN label
+  + accessible-action-default (190 added this slice, 18 were
+  already labelled via parent/components; seek bars are
+  sliders with increment/decrement, member rows checkboxes
+  with checked state, segmented controls tabs). Chat-row and
+  message GestureAreas labelled too (name+unread+preview /
+  message text + options; default action = tap / long-press).
+- ~~Dynamic type / font scaling~~ DONE 2026-12-19 (in-app):
+  Settings -> Appearance font size Small/Default/Large/Extra
+  large (0.85/1/1.15/1.3), persisted in ExtraSettings,
+  `Theme.font-scale` multiplies all 530 font-sizes. Still not
+  following the Android system font scale (Slint exposes no
+  such value); the in-app control is the honest substitute.
+- ~~Reduced motion~~ DONE 2026-12-19 (in-app): Settings ->
+  Appearance toggle, persisted; `Theme.motion*` tokens zero
+  every animate duration, typing dots still, bottom-sheet
+  close instant. Platform animator-duration scale is not
+  read (no Slint API); in-app toggle is the substitute.
