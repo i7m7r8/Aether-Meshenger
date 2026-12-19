@@ -286,10 +286,23 @@ jobs:
           VERSION_NAME: ${{ steps.version.outputs.version_name }}
           VERSION_CODE: ${{ steps.version.outputs.version_code }}
         run: |
-          APK="target/release/apk/aether.apk"
-          test -f "$APK"
+          # cargo-apk2 names the output after `apk_name` in
+          # [package.metadata.android] ("AetherMesh") under
+          # target/<profile>/apk/[<artifact>/] — never hard-code
+          # "aether.apk" here (that file does not exist; the
+          # verify step would fail after a successful package).
+          # Find the one signed APK and refuse ambiguity.
+          mapfile -t APKS < <(find target/release/apk -name '*.apk' ! -name '*-unaligned.apk' | sort)
+          test "${#APKS[@]}" -eq 1 || { echo "FATAL: expected exactly 1 signed APK under target/release/apk, found: ${APKS[*]}"; exit 1; }
+          APK="${APKS[0]}"
+          echo "APK_PATH=$APK" >> "$GITHUB_ENV"
+          echo "Packaged APK: $APK"
           unzip -l "$APK" | grep -q "lib/arm64-v8a/libaether.so"
           unzip -l "$APK" | grep -q "lib/arm64-v8a/libc++_shared.so" || { echo "FATAL: libc++_shared.so missing from APK"; exit 1; }
+          unzip -l "$APK" | grep -q "classes.dex" || { echo "FATAL: classes.dex missing from APK (Java glue not packaged)"; exit 1; }
+          unzip -l "$APK" | grep -q "assets/stickers/" || { echo "FATAL: sticker assets missing from APK"; exit 1; }
+          unzip -l "$APK" | grep -q "assets/gifs/" || { echo "FATAL: GIF assets missing from APK"; exit 1; }
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS/zipalign" -c 4 "$APK" || { echo "FATAL: APK is not zipaligned"; exit 1; }
           AAPT2="$ANDROID_HOME/build-tools/$BUILD_TOOLS/aapt2"
           "$AAPT2" dump badging "$APK" | tee /tmp/badging.txt
           grep -q "package: name='$APP_ID' versionCode='$VERSION_CODE' versionName='$VERSION_NAME'" /tmp/badging.txt || { echo "FATAL: badging does not match $APP_ID / $VERSION_CODE / $VERSION_NAME"; exit 1; }
@@ -300,8 +313,11 @@ jobs:
           APKSIGNER="$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner"
           "$APKSIGNER" verify --print-certs "$APK" | tee /tmp/apksigner-verify.txt
           # Cert must be the Kotlin-era debug cert, or install-over
-          # breaks. Pin its SHA-256 here once read from a Kotlin APK:
-          #   grep -qi "SHA-256 digest: <PINNED>" /tmp/apksigner-verify.txt
+          # breaks. SHA-256 read from the committed
+          # debug.keystore.base64 itself (apksigner verify on a
+          # locally signed APK, 2026-12-19): a different keystore
+          # fails here instead of on the user's phone.
+          grep -qi "SHA-256 digest: d6fbd95d38399314b05d40fe6821296a3d2f7e0d286060705edb9194afed06c7" /tmp/apksigner-verify.txt || { echo "FATAL: signing cert is not the pinned Kotlin-era debug cert"; exit 1; }
           ls -l "$APK"
       - name: Stage release-named APK
         id: stage
@@ -310,7 +326,7 @@ jobs:
         run: |
           mkdir -p dist
           NAME="AetherMesh-v$VERSION_NAME-arm64-v8a.apk"
-          cp target/release/apk/aether.apk "dist/$NAME"
+          cp "$APK_PATH" "dist/$NAME"
           echo "apk_name=$NAME" >> "$GITHUB_OUTPUT"
           sha256sum "dist/$NAME"
       - uses: actions/upload-artifact@v7
