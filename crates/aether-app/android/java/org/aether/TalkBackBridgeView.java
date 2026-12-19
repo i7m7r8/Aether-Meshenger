@@ -34,7 +34,7 @@ import org.json.JSONObject;
  *
  * Actions TalkBack performs on a virtual node (click, scroll
  * forward/backward for sliders, set text) are forwarded to Rust
- * through {@link #nativeAction(int, int, String)}, which only
+ * through {@code nativeAction}, which only
  * queues them; the Slint event-loop thread drains the queue and
  * invokes the element's accessible action there. Nothing here
  * reads message content beyond the labels Rust already put in
@@ -51,12 +51,18 @@ import org.json.JSONObject;
 // minSdk-26-compatible spellings; their replacements need API 30+.
 @SuppressWarnings("deprecation")
 public final class TalkBackBridgeView extends View {
-    // Action codes shared with talkback_bridge_app.rs. Keep in sync.
+    // Action bits shared with talkback_bridge_app.rs. Keep in
+    // sync: these are bit flags in the node's actions mask and
+    // the code forwarded over JNI, so values must match the
+    // Rust constants exactly.
     static final int ACTION_DEFAULT = 1;
     static final int ACTION_INCREMENT = 2;
-    static final int ACTION_DECREMENT = 3;
-    static final int ACTION_EXPAND = 4;
-    static final int ACTION_SET_VALUE = 5;
+    static final int ACTION_DECREMENT = 4;
+    static final int ACTION_EXPAND = 8;
+    static final int ACTION_SET_VALUE = 16;
+    static final int ACTION_FOCUS = 32;
+    static final int ACTION_SET_SELECTION = 64;
+    static final int ACTION_MOVE_GRANULARITY = 128;
 
     private static TalkBackBridgeView installed;
 
@@ -74,6 +80,10 @@ public final class TalkBackBridgeView extends View {
         boolean enabled = true;
         boolean password;
         boolean editable;
+        String hint = "";
+        boolean focused;
+        int selStart = -1;
+        int selEnd = -1;
         int actions;
         float rangeMin;
         float rangeMax;
@@ -198,6 +208,10 @@ public final class TalkBackBridgeView extends View {
                 node.enabled = obj.optBoolean("enabled", true);
                 node.password = obj.optBoolean("password", false);
                 node.editable = obj.optBoolean("editable", false);
+                node.hint = obj.optString("hint", "");
+                node.focused = obj.optBoolean("focused", false);
+                node.selStart = obj.optInt("selStart", -1);
+                node.selEnd = obj.optInt("selEnd", -1);
                 node.actions = obj.optInt("actions", 0);
                 if (obj.has("rangeMin")) {
                     node.hasRange = true;
@@ -283,6 +297,24 @@ public final class TalkBackBridgeView extends View {
                 info.setSelected(node.selected);
                 info.setPassword(node.password);
                 info.setEditable(node.editable);
+                if (node.editable) {
+                    // Input type drives TalkBack's keyboard and
+                    // echo behaviour; password fields must never
+                    // echo typed characters.
+                    info.setInputType(node.password
+                            ? android.text.InputType.TYPE_CLASS_TEXT
+                                    | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+                            : android.text.InputType.TYPE_CLASS_TEXT
+                                    | android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+                    if (!node.hint.isEmpty()) {
+                        info.setHintText(node.hint);
+                        info.setShowingHintText(node.value.isEmpty());
+                    }
+                    if (node.selStart >= 0 && node.selEnd >= 0) {
+                        info.setTextSelection(node.selStart, node.selEnd);
+                    }
+                }
+                info.setFocused(node.focused);
                 info.setFocusable(true);
                 info.setVisibleToUser(true);
                 info.setAccessibilityFocused(node.id == accessibilityFocusedId);
@@ -305,6 +337,22 @@ public final class TalkBackBridgeView extends View {
                 }
                 if ((node.actions & ACTION_SET_VALUE) != 0) {
                     info.addAction(AccessibilityNodeInfo.ACTION_SET_TEXT);
+                }
+                if ((node.actions & ACTION_FOCUS) != 0) {
+                    // Double-tap (click, added above via the
+                    // clickable flag) and the explicit focus
+                    // action both land the cursor in the field
+                    // and raise the keyboard.
+                    info.addAction(AccessibilityNodeInfo.ACTION_FOCUS);
+                }
+                if ((node.actions & ACTION_SET_SELECTION) != 0) {
+                    info.addAction(AccessibilityNodeInfo.ACTION_SET_SELECTION);
+                }
+                if ((node.actions & ACTION_MOVE_GRANULARITY) != 0) {
+                    info.addAction(
+                            AccessibilityNodeInfo.ACTION_NEXT_AT_MOVEMENT_GRANULARITY);
+                    info.addAction(
+                            AccessibilityNodeInfo.ACTION_PREVIOUS_AT_MOVEMENT_GRANULARITY);
                 }
                 info.addAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS);
                 info.addAction(AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS);
@@ -342,29 +390,36 @@ public final class TalkBackBridgeView extends View {
                                 AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED);
                         return true;
                     case AccessibilityNodeInfo.ACTION_CLICK:
+                        if (node.editable) {
+                            // Double-tap on a field: focus it and
+                            // raise the keyboard, like a touch tap.
+                            return focusNode(node);
+                        }
                         if ((node.actions & ACTION_DEFAULT) == 0) {
                             return false;
                         }
-                        nativeAction(node.id, ACTION_DEFAULT, null);
+                        nativeAction(node.id, ACTION_DEFAULT, null, -1, -1, 0, false);
                         sendEventForVirtual(node, AccessibilityEvent.TYPE_VIEW_CLICKED);
                         return true;
+                    case AccessibilityNodeInfo.ACTION_FOCUS:
+                        return focusNode(node);
                     case AccessibilityNodeInfo.ACTION_SCROLL_FORWARD:
                         if ((node.actions & ACTION_INCREMENT) == 0) {
                             return false;
                         }
-                        nativeAction(node.id, ACTION_INCREMENT, null);
+                        nativeAction(node.id, ACTION_INCREMENT, null, -1, -1, 0, false);
                         return true;
                     case AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD:
                         if ((node.actions & ACTION_DECREMENT) == 0) {
                             return false;
                         }
-                        nativeAction(node.id, ACTION_DECREMENT, null);
+                        nativeAction(node.id, ACTION_DECREMENT, null, -1, -1, 0, false);
                         return true;
                     case AccessibilityNodeInfo.ACTION_EXPAND:
                         if ((node.actions & ACTION_EXPAND) == 0) {
                             return false;
                         }
-                        nativeAction(node.id, ACTION_EXPAND, null);
+                        nativeAction(node.id, ACTION_EXPAND, null, -1, -1, 0, false);
                         return true;
                     case AccessibilityNodeInfo.ACTION_SET_TEXT:
                         if ((node.actions & ACTION_SET_VALUE) == 0 || arguments == null) {
@@ -373,8 +428,55 @@ public final class TalkBackBridgeView extends View {
                         CharSequence text = arguments.getCharSequence(
                                 AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE);
                         nativeAction(node.id, ACTION_SET_VALUE,
-                                text == null ? "" : text.toString());
+                                text == null ? "" : text.toString(), -1, -1, 0, false);
                         return true;
+                    case AccessibilityNodeInfo.ACTION_SET_SELECTION: {
+                        if ((node.actions & ACTION_SET_SELECTION) == 0 || arguments == null) {
+                            return false;
+                        }
+                        int start = arguments.getInt(
+                                AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, -1);
+                        int end = arguments.getInt(
+                                AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, -1);
+                        if (start < 0 || end < 0) {
+                            return false;
+                        }
+                        applySelectionLocally(node, start, end);
+                        nativeAction(node.id, ACTION_SET_SELECTION, null,
+                                start, end, 0, false);
+                        return true;
+                    }
+                    case AccessibilityNodeInfo.ACTION_NEXT_AT_MOVEMENT_GRANULARITY:
+                    case AccessibilityNodeInfo.ACTION_PREVIOUS_AT_MOVEMENT_GRANULARITY: {
+                        if ((node.actions & ACTION_MOVE_GRANULARITY) == 0
+                                || arguments == null) {
+                            return false;
+                        }
+                        int granularity = arguments.getInt(
+                                AccessibilityNodeInfo
+                                        .ACTION_ARGUMENT_MOVEMENT_GRANULARITY_INT, 0);
+                        boolean extend = arguments.getBoolean(
+                                AccessibilityNodeInfo
+                                        .ACTION_ARGUMENT_EXTEND_SELECTION_BOOLEAN, false);
+                        boolean forward = action
+                                == AccessibilityNodeInfo
+                                        .ACTION_NEXT_AT_MOVEMENT_GRANULARITY;
+                        if (granularity == 0) {
+                            return false;
+                        }
+                        // Optimistic local move so TalkBack can
+                        // speak the character/word moved over
+                        // from the selection-changed event now;
+                        // Rust applies the same move in Slint
+                        // and the next snapshot confirms it.
+                        int cursor = node.selEnd >= 0 ? node.selEnd : node.value.length();
+                        int anchor = node.selStart >= 0 ? node.selStart : cursor;
+                        int moved = moveCursor(node.value, cursor, granularity, forward);
+                        applySelectionLocally(node, extend ? anchor : moved, moved);
+                        nativeAction(node.id, ACTION_MOVE_GRANULARITY, null,
+                                -1, -1, forward ? granularity : -granularity, extend);
+                        return true;
+                    }
                     default:
                         return false;
                 }
@@ -392,6 +494,210 @@ public final class TalkBackBridgeView extends View {
         };
     }
 
+    /** Give a text field input focus through the Rust bridge. */
+    private boolean focusNode(Node node) {
+        if (!node.editable || (node.actions & ACTION_FOCUS) == 0) {
+            return false;
+        }
+        for (Node other : nodes) {
+            other.focused = other == node;
+        }
+        nativeAction(node.id, ACTION_FOCUS, null, -1, -1, 0, false);
+        sendEventForVirtual(node, AccessibilityEvent.TYPE_VIEW_FOCUSED);
+        return true;
+    }
+
+    /**
+     * Record a selection locally and tell TalkBack, so it can
+     * speak the newly selected / moved-over text immediately.
+     * Rust remains authoritative; its next snapshot overwrites
+     * these offsets.
+     */
+    private void applySelectionLocally(Node node, int start, int end) {
+        int from = node.selEnd;
+        node.selStart = Math.max(0, Math.min(start, node.value.length()));
+        node.selEnd = Math.max(0, Math.min(end, node.value.length()));
+        AccessibilityEvent event = AccessibilityEvent.obtain(
+                AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED);
+        event.setPackageName(getContext().getPackageName());
+        event.setClassName(node.className);
+        event.setContentDescription(node.label);
+        event.setSource(this, node.id);
+        event.getText().add(node.value);
+        event.setFromIndex(from);
+        event.setToIndex(node.selEnd);
+        event.setItemCount(node.value.length());
+        sendAccessibilityEventUnchecked(event);
+    }
+
+    /**
+     * Cursor movement mirroring {@code move_cursor} in Rust, in
+     * UTF-16 offsets. Character steps skip combining marks,
+     * ZWJ sequences, variation selectors and skin tones so a
+     * Bengali conjunct or family emoji moves as one.
+     */
+    static int moveCursor(String text, int cursor, int granularity, boolean forward) {
+        int length = text.length();
+        cursor = Math.max(0, Math.min(cursor, length));
+        switch (granularity) {
+            case AccessibilityNodeInfo.MOVEMENT_GRANULARITY_CHARACTER:
+                return forward
+                        ? nextGrapheme(text, cursor)
+                        : prevGrapheme(text, cursor);
+            case AccessibilityNodeInfo.MOVEMENT_GRANULARITY_WORD:
+                if (forward) {
+                    int i = cursor;
+                    while (i < length && !isWordChar(text.codePointAt(i))) {
+                        i += Character.charCount(text.codePointAt(i));
+                    }
+                    while (i < length && isWordChar(text.codePointAt(i))) {
+                        i += Character.charCount(text.codePointAt(i));
+                    }
+                    return i;
+                }
+                int i = cursor;
+                while (i > 0 && !isWordChar(text.codePointBefore(i))) {
+                    i -= Character.charCount(text.codePointBefore(i));
+                }
+                while (i > 0 && isWordChar(text.codePointBefore(i))) {
+                    i -= Character.charCount(text.codePointBefore(i));
+                }
+                return i;
+            case AccessibilityNodeInfo.MOVEMENT_GRANULARITY_LINE: {
+                if (forward) {
+                    int at = text.indexOf('\n', cursor);
+                    return at < 0 ? length : at;
+                }
+                int at = text.lastIndexOf('\n', cursor - 1);
+                return at < 0 ? 0 : at + 1;
+            }
+            case AccessibilityNodeInfo.MOVEMENT_GRANULARITY_PARAGRAPH: {
+                if (forward) {
+                    int at = text.indexOf("\n\n", cursor);
+                    return at < 0 ? length : at;
+                }
+                int at = text.lastIndexOf("\n\n", cursor - 2);
+                return at < 0 ? 0 : at + 2;
+            }
+            default:
+                return forward ? length : 0;
+        }
+    }
+
+    /** Virama/hasant code points that form Indic conjuncts. */
+    private static boolean isVirama(int codePoint) {
+        switch (codePoint) {
+            case 0x094D: // Devanagari
+            case 0x09CD: // Bengali hasant
+            case 0x0A4D: // Gurmukhi
+            case 0x0ACD: // Gujarati
+            case 0x0B4D: // Oriya
+            case 0x0BCD: // Tamil
+            case 0x0C4D: // Telugu
+            case 0x0CCD: // Kannada
+            case 0x0D4D: // Malayalam
+            case 0x0DCA: // Sinhala
+            case 0x17D1: // Khmer
+            case 0x17D3:
+            case 0x1B45: // Balinese
+            case 0xA98B: // Javanese
+            case 0xA9C0:
+            case 0xAAF6: // Meetei Mayek
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static boolean isWordChar(int codePoint) {
+        return Character.isLetterOrDigit(codePoint) || codePoint == '_'
+                || isExtend(codePoint);
+    }
+
+    private static boolean isExtend(int codePoint) {
+        int type = Character.getType(codePoint);
+        return type == Character.NON_SPACING_MARK
+                || type == Character.COMBINING_SPACING_MARK
+                || type == Character.ENCLOSING_MARK
+                || codePoint == 0x200C || codePoint == 0x200D
+                || (codePoint >= 0xFE00 && codePoint <= 0xFE0F)
+                || (codePoint >= 0x1F3FB && codePoint <= 0x1F3FF)
+                || (codePoint >= 0xE0100 && codePoint <= 0xE01EF);
+    }
+
+    private static int nextGrapheme(String text, int offset) {
+        int length = text.length();
+        if (offset >= length) {
+            return length;
+        }
+        int i = offset + Character.charCount(text.codePointAt(offset));
+        // Regional indicators pair into one flag.
+        int first = text.codePointAt(offset);
+        if (first >= 0x1F1E6 && first <= 0x1F1FF && i < length) {
+            int second = text.codePointAt(i);
+            if (second >= 0x1F1E6 && second <= 0x1F1FF) {
+                i += Character.charCount(second);
+            }
+        }
+        while (i < length) {
+            int codePoint = text.codePointAt(i);
+            if (!isExtend(codePoint)) {
+                break;
+            }
+            i += Character.charCount(codePoint);
+            if (codePoint == 0x200D && i < length) {
+                i += Character.charCount(text.codePointAt(i));
+            }
+            // Indic conjunct (UAX #29 GB9c): a virama/hasant
+            // joins the following consonant into the cluster,
+            // e.g. Bengali ক্ষ = ক + ্ + ষ is one character.
+            if (isVirama(codePoint) && i < length
+                    && Character.isLetter(text.codePointAt(i))) {
+                i += Character.charCount(text.codePointAt(i));
+            }
+        }
+        return i;
+    }
+
+    private static int prevGrapheme(String text, int offset) {
+        int i = Math.min(offset, text.length());
+        if (i <= 0) {
+            return 0;
+        }
+        while (true) {
+            while (i > 0) {
+                int codePoint = text.codePointBefore(i);
+                if (isExtend(codePoint) && codePoint != 0x200D) {
+                    i -= Character.charCount(codePoint);
+                } else {
+                    break;
+                }
+            }
+            if (i <= 0) {
+                return 0;
+            }
+            int base = text.codePointBefore(i);
+            i -= Character.charCount(base);
+            if (i > 0 && text.codePointBefore(i) == 0x200D) {
+                i -= 1;
+                continue;
+            }
+            // Indic conjunct: a virama before this consonant
+            // joins the consonant before it into the cluster.
+            if (i > 0 && isVirama(text.codePointBefore(i))) {
+                i -= Character.charCount(text.codePointBefore(i));
+                continue;
+            }
+            if (base >= 0x1F1E6 && base <= 0x1F1FF && i > 0) {
+                int before = text.codePointBefore(i);
+                if (before >= 0x1F1E6 && before <= 0x1F1FF) {
+                    i -= Character.charCount(before);
+                }
+            }
+            return i;
+        }
+    }
+
     private void sendEventForVirtual(Node node, int eventType) {
         AccessibilityEvent event = AccessibilityEvent.obtain(eventType);
         event.setPackageName(getContext().getPackageName());
@@ -406,5 +712,6 @@ public final class TalkBackBridgeView extends View {
      * in Rust ({@code talkback_bridge_app.rs}); node ids are only
      * meaningful against the most recent snapshot.
      */
-    private static native void nativeAction(int nodeId, int action, String argument);
+    private static native void nativeAction(int nodeId, int action, String argument,
+            int selectionStart, int selectionEnd, int granularity, boolean extendSelection);
 }

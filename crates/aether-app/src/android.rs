@@ -38,8 +38,8 @@
 //!    picked — `call_permissions_granted` is the call-site check.
 //!    `request_runtime_permissions` returns the permissions it
 //!    asked for, so the app knows what is still undecided. The
-//!    legacy `READ_EXTERNAL_STORAGE` permission is only requested
-//!    on API 32 and below (see `runtime_permissions_for_sdk`).
+//!    No media/storage permission is declared at all: picking
+//!    uses the system document picker (SAF), which needs none.
 //! 4. Reads files shipped in the APK (`assets/`, e.g. the sticker and
 //!    GIF packs) through the NDK `AssetManager` (`read_asset`). The
 //!    desktop code paths that read those files from the crate directory
@@ -138,10 +138,6 @@ pub const MANIFEST_PERMISSIONS: &[&str] = &[
     "android.permission.CAMERA",
     "android.permission.RECORD_AUDIO",
     "android.permission.POST_NOTIFICATIONS",
-    "android.permission.READ_MEDIA_IMAGES",
-    "android.permission.READ_MEDIA_VIDEO",
-    "android.permission.READ_MEDIA_AUDIO",
-    "android.permission.READ_EXTERNAL_STORAGE",
     "android.permission.ACCESS_FINE_LOCATION",
     "android.permission.ACCESS_COARSE_LOCATION",
     "android.permission.REQUEST_INSTALL_PACKAGES",
@@ -166,12 +162,6 @@ pub const LOCATION_COARSE_PERMISSION: &str = "android.permission.ACCESS_COARSE_L
 /// How long a GPS fix request waits for a live fix, in
 /// milliseconds (see [`request_gps_fix`]).
 pub const GPS_FIX_TIMEOUT_MILLIS: u64 = 20_000;
-/// Legacy storage permission, only meaningful on API 32 and below
-/// (Android 8-12): on API 33+ it is superseded by the
-/// `READ_MEDIA_*` permissions, so
-/// [`runtime_permissions_for_sdk`] only includes it up to 32.
-/// It is declared in the manifest with `maxSdkVersion="32"`.
-pub const LEGACY_STORAGE_PERMISSION: &str = "android.permission.READ_EXTERNAL_STORAGE";
 /// Android 17 (API 37) local-network runtime permission. Apps
 /// targeting 37+ are blocked from LAN traffic (mDNS, UDP/TCP
 /// to local addresses) until granted; it lives in the
@@ -184,6 +174,13 @@ pub const LEGACY_STORAGE_PERMISSION: &str = "android.permission.READ_EXTERNAL_ST
 pub const LOCAL_NETWORK_PERMISSION: &str = "android.permission.ACCESS_LOCAL_NETWORK";
 /// First API level enforcing local-network protection.
 pub const LOCAL_NETWORK_PERMISSION_SDK: i32 = 37;
+/// Notification runtime permission; only exists on API 33+.
+/// Below that, notifications are governed by the channel and
+/// the app-level toggle, and requesting an unknown permission
+/// would report denied forever.
+pub const POST_NOTIFICATIONS_PERMISSION: &str = "android.permission.POST_NOTIFICATIONS";
+/// First API level with the notification runtime permission.
+pub const POST_NOTIFICATIONS_PERMISSION_SDK: i32 = 33;
 /// Runtime ("dangerous") permissions: declared in the manifest, but
 /// Android only grants them after the user accepts a system dialog.
 /// These are the permissions the app requests at startup; a denied one
@@ -333,18 +330,20 @@ pub fn read_asset_bytes(relative_path: &str) -> Option<Vec<u8>> {
 const PERMISSION_GRANTED: i32 = 0;
 
 /// Runtime permissions to request on a device at this SDK level:
-/// [`RUNTIME_PERMISSIONS`], except the legacy storage permission
-/// is only included on API 32 and below (Android 8-12), where
-/// file picking still needs it. On API 33+ it is superseded by
-/// the `READ_MEDIA_*` permissions and requesting it is ignored
-/// by the system, so it is left out rather than asked for on
-/// every launch and denied forever.
+/// [`RUNTIME_PERMISSIONS`], filtered to the permissions that
+/// exist there — `POST_NOTIFICATIONS` only on API 33+ and
+/// `ACCESS_LOCAL_NETWORK` only on API 37+. Asking for a
+/// permission the device does not know is ignored by the
+/// system and would read as denied forever.
 #[must_use]
 pub fn runtime_permissions_for_sdk(sdk_int: i32) -> Vec<&'static str> {
     RUNTIME_PERMISSIONS
         .iter()
         .copied()
-        .filter(|permission| *permission != LEGACY_STORAGE_PERMISSION || sdk_int <= 32)
+        .filter(|permission| {
+            *permission != POST_NOTIFICATIONS_PERMISSION
+                || sdk_int >= POST_NOTIFICATIONS_PERMISSION_SDK
+        })
         .filter(|permission| {
             *permission != LOCAL_NETWORK_PERMISSION || sdk_int >= LOCAL_NETWORK_PERMISSION_SDK
         })
@@ -353,8 +352,8 @@ pub fn runtime_permissions_for_sdk(sdk_int: i32) -> Vec<&'static str> {
 
 /// The device's SDK level (`android.os.Build.VERSION.SDK_INT`),
 /// read over JNI. Falls back to [`TARGET_SDK_VERSION`] when the
-/// read fails, so a failure never asks for the legacy storage
-/// permission by mistake.
+/// read fails, so a failure never asks for a permission the
+/// device does not have by mistake.
 #[cfg(target_os = "android")]
 #[must_use]
 pub fn android_sdk_int(app: &slint::android::AndroidApp) -> i32 {
@@ -778,6 +777,83 @@ pub fn request_mic_permission() {
 /// Desktop: nothing to request.
 #[cfg(not(target_os = "android"))]
 pub fn request_mic_permission() {}
+
+/// Open this app's system Settings page — the repair path for
+/// a permanently denied runtime permission (camera, mic,
+/// location, local network, notifications). After "don't ask
+/// again" / repeated denial, `requestPermissions` shows no
+/// dialog at all, so re-requesting can never fix it; only the
+/// Settings page can. Returns `false` on desktop or when the
+/// intent could not be started.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn open_app_permission_settings() -> bool {
+    let Some(app) = android_app() else {
+        return false;
+    };
+    let Some(vm) = java_vm(&app) else {
+        return false;
+    };
+    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        // Safety: `activity_raw` is the live activity reference,
+        // and the wrapper is a non-owning borrow tied to this
+        // JNI frame.
+        let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+        let package = env
+            .call_method(
+                &activity,
+                jni::jni_str!("getPackageName"),
+                jni::jni_sig!("()Ljava/lang/String;"),
+                &[],
+            )?
+            .l()?;
+        let package: String = env
+            .cast_local::<jni::objects::JString>(package)?
+            .try_to_string(env)?;
+        let uri_class = env.find_class(jni::jni_str!("android/net/Uri"))?;
+        let uri_text = env.new_string(format!("package:{package}"))?;
+        let uri = env
+            .call_static_method(
+                &uri_class,
+                jni::jni_str!("parse"),
+                jni::jni_sig!("(Ljava/lang/String;)Landroid/net/Uri;"),
+                &[jni::objects::JValue::Object(uri_text.as_ref())],
+            )?
+            .l()?;
+        let action = env.new_string("android.settings.APPLICATION_DETAILS_SETTINGS")?;
+        let intent = env.new_object(
+            jni::jni_str!("android/content/Intent"),
+            jni::jni_sig!("(Ljava/lang/String;Landroid/net/Uri;)V"),
+            &[
+                jni::objects::JValue::Object(action.as_ref()),
+                jni::objects::JValue::Object(uri.as_ref()),
+            ],
+        )?;
+        env.call_method(
+            &activity,
+            jni::jni_str!("startActivity"),
+            jni::jni_sig!("(Landroid/content/Intent;)V"),
+            &[jni::objects::JValue::Object(intent.as_ref())],
+        )?
+        .v()?;
+        Ok(())
+    });
+    match outcome {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("aether: opening app permission settings failed: {error}");
+            false
+        }
+    }
+}
+
+/// Desktop: no system permission page exists.
+#[cfg(not(target_os = "android"))]
+#[must_use]
+pub fn open_app_permission_settings() -> bool {
+    false
+}
 
 /// Wrap the activity's `JavaVM` pointer as a `jni::JavaVM`. The
 /// pointer comes from android-activity and is valid while the
@@ -3160,20 +3236,20 @@ mod tests {
     }
 
     #[test]
-    fn runtime_permissions_for_sdk_legacy_storage_only_up_to_32() {
-        // Legacy storage is never requested at startup any more:
-        // picking uses the system document picker (SAF).
+    fn runtime_permissions_for_sdk_filters_by_api_level() {
+        // Below API 33 there is no notification runtime
+        // permission and no local-network permission: asking
+        // for either would read as denied forever.
         for sdk in [26, 30, 32] {
             assert!(
-                !runtime_permissions_for_sdk(sdk).contains(&LEGACY_STORAGE_PERMISSION),
-                "SDK {sdk} must not request legacy storage at startup"
+                runtime_permissions_for_sdk(sdk).is_empty(),
+                "SDK {sdk} must request no startup runtime permission"
             );
         }
-        // API 33+: superseded by READ_MEDIA_*, never requested.
         for sdk in [33, 34, 36] {
             assert!(
-                !runtime_permissions_for_sdk(sdk).contains(&LEGACY_STORAGE_PERMISSION),
-                "SDK {sdk} must not include the legacy storage permission"
+                runtime_permissions_for_sdk(sdk).contains(&POST_NOTIFICATIONS_PERMISSION),
+                "SDK {sdk} must request notification permission"
             );
             assert!(
                 !runtime_permissions_for_sdk(sdk).contains(&LOCAL_NETWORK_PERMISSION),
@@ -3196,6 +3272,25 @@ mod tests {
             );
         }
         assert!(MANIFEST_PERMISSIONS.contains(&LOCAL_NETWORK_PERMISSION));
+        assert!(MANIFEST_PERMISSIONS.contains(&POST_NOTIFICATIONS_PERMISSION));
+    }
+
+    #[test]
+    fn no_unused_media_or_storage_permission_is_declared() {
+        // Picking uses the system document picker (SAF), which
+        // needs no library permission. Declaring broad media
+        // access the app never uses would be over-privilege.
+        for permission in [
+            "android.permission.READ_MEDIA_IMAGES",
+            "android.permission.READ_MEDIA_VIDEO",
+            "android.permission.READ_MEDIA_AUDIO",
+            "android.permission.READ_EXTERNAL_STORAGE",
+        ] {
+            assert!(
+                !MANIFEST_PERMISSIONS.contains(&permission),
+                "{permission} must not be declared: SAF picking needs no permission"
+            );
+        }
     }
 
     #[test]

@@ -13,6 +13,8 @@ import android.media.projection.MediaProjectionManager;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.Looper;
+import android.util.Log;
 import java.nio.ByteBuffer;
 
 /**
@@ -67,6 +69,12 @@ public class ScreenCaptureActivity extends Activity {
      */
     private static boolean stopped;
 
+    /** Consent result held while the typed FGS starts. */
+    private static int pendingResultCode;
+    private static Intent pendingData;
+    private static int projectionAttempts;
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+
     /** Implemented in Rust (registered by the caller before use). */
     private static native void onFrame(
             int width, int height, byte[] y, byte[] u, byte[] v);
@@ -96,6 +104,8 @@ public class ScreenCaptureActivity extends Activity {
      */
     public static void stopCapture() {
         stopped = true;
+        pendingData = null;
+        MAIN.removeCallbacksAndMessages(null);
         if (display != null) {
             display.release();
             display = null;
@@ -139,12 +149,67 @@ public class ScreenCaptureActivity extends Activity {
             finish();
             return;
         }
+        // Android 14+: a foreground service of type
+        // mediaProjection must be running before the
+        // VirtualDisplay is created, and startForegroundService
+        // is asynchronous. Claim the type on CallService, then
+        // poll (without blocking the main thread the service
+        // start is queued on) until it is really active.
+        pendingResultCode = resultCode;
+        pendingData = data;
+        projectionAttempts = 0;
+        Intent service = new Intent(this, CallService.class)
+                .putExtra(CallService.EXTRA_SCREEN, true);
+        try {
+            startForegroundService(service);
+        } catch (RuntimeException e) {
+            Log.w("aether-screen", "mediaProjection FGS start refused", e);
+        }
+        MAIN.post(this::tryCreateProjection);
+        finish();
+    }
+
+    /**
+     * Create the projection once the mediaProjection
+     * foreground type is live (immediately on old Android,
+     * where the type does not exist). Gives up after ~3 s:
+     * no frames arrive and the Rust side times out honestly
+     * instead of the app crashing on a SecurityException.
+     */
+    private void tryCreateProjection() {
+        if (stopped || pendingData == null) {
+            return;
+        }
+        if (!CallService.isScreenTypeActive() && projectionAttempts < 30) {
+            projectionAttempts++;
+            MAIN.postDelayed(this::tryCreateProjection, 100);
+            return;
+        }
+        int resultCode = pendingResultCode;
+        Intent data = pendingData;
+        pendingData = null;
         MediaProjectionManager manager = (MediaProjectionManager)
                 getSystemService(Context.MEDIA_PROJECTION_SERVICE);
-        projection = manager.getMediaProjection(resultCode, data);
+        try {
+            projection = manager.getMediaProjection(resultCode, data);
+        } catch (RuntimeException e) {
+            Log.w("aether-screen", "getMediaProjection refused", e);
+            return;
+        }
         thread = new HandlerThread("aether-screen");
         thread.start();
         Handler handler = new Handler(thread.getLooper());
+        // Android 14+ requires a callback registered before
+        // createVirtualDisplay, or it throws IllegalStateException.
+        // onStop also covers the system ending the share
+        // (status-bar stop button): release everything so Rust
+        // sees frames stop instead of a frozen capture.
+        projection.registerCallback(new MediaProjection.Callback() {
+            @Override
+            public void onStop() {
+                stopCapture();
+            }
+        }, handler);
         reader = ImageReader.newInstance(
                 width, height, ImageFormat.YUV_420_888, 2);
         reader.setOnImageAvailableListener(reader -> {
@@ -166,18 +231,20 @@ public class ScreenCaptureActivity extends Activity {
                 image.close();
             }
         }, handler);
-        display = projection.createVirtualDisplay(
-                "aether-screen",
-                width,
-                height,
-                getResources().getDisplayMetrics().densityDpi,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                reader.getSurface(),
-                null,
-                handler);
-        // The activity's job is done; the capture lives on in the
-        // statics above until stopCapture().
-        finish();
+        try {
+            display = projection.createVirtualDisplay(
+                    "aether-screen",
+                    width,
+                    height,
+                    getResources().getDisplayMetrics().densityDpi,
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                    reader.getSurface(),
+                    null,
+                    handler);
+        } catch (RuntimeException e) {
+            Log.w("aether-screen", "createVirtualDisplay refused", e);
+            stopCapture();
+        }
     }
 
     /**

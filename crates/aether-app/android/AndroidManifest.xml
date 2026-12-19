@@ -92,20 +92,15 @@
          runtime from Rust (crates/aether-app/src/android.rs) and must
          cope when the user denies them.
          CAMERA / RECORD_AUDIO: video and voice calls.
-         POST_NOTIFICATIONS (API 33+): message/call notifications.
-         READ_MEDIA_* (API 33+): picking existing photos, videos and
-         audio to send. -->
+         POST_NOTIFICATIONS (API 33+): message/call notifications. -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
-    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
-    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
-    <!-- Pre-API-33 companion for picking files to send; the READ_MEDIA_*
-         permissions replace it on API 33+. -->
-    <uses-permission
-        android:name="android.permission.READ_EXTERNAL_STORAGE"
-        android:maxSdkVersion="32" />
+    <!-- No READ_MEDIA_* / READ_EXTERNAL_STORAGE: picking uses the
+         system document picker (SAF), which grants access to the
+         one file the user chose and needs no library permission.
+         Declaring them would ask for broad media access the app
+         never uses. -->
 
     <!-- Location (runtime, dangerous): live location sharing's real
          GPS fix. Requested on demand from Rust when the user taps
@@ -193,7 +188,7 @@
              background messaging/node service. -->
         <service
             android:name="org.aether.CallService"
-            android:foregroundServiceType="microphone|camera"
+            android:foregroundServiceType="microphone|camera|mediaProjection"
             android:exported="false" />
 
         <!-- Transparent activity for the MediaProjection permission

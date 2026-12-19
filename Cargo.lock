@@ -231,6 +231,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "unicode-segmentation",
  "uuid",
  "x25519-dalek",
  "zeroize",

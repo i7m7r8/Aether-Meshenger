@@ -203,7 +203,13 @@ fn send_custom(state: &AppState, peer_id: &str, conversation_id: Uuid, frame: Cu
 
 fn send_contact_frame(state: &AppState, peer_id: &str, frame: &ContactFrame) {
     match frame.to_custom_frame() {
-        Ok(custom) => send_custom(state, peer_id, frame.conversation_id, custom),
+        Ok(custom) => {
+            // Request/accept reach every known device of
+            // the identity, not only its primary.
+            for device in crate::linked_devices_app::peer_device_ids(state, peer_id) {
+                send_custom(state, &device, frame.conversation_id, custom.clone());
+            }
+        }
         Err(e) => warn!("could not encode contact frame: {e}"),
     }
 }
@@ -230,6 +236,7 @@ pub fn request_contact(state: &AppState, peer_id: &str, conversation_id: Uuid) {
     if let Some(frame) = frame {
         save_contact_book(state);
         send_contact_frame(state, peer_id, &frame);
+        crate::linked_devices_app::sync_contact_to_own_devices(state, peer_id);
     }
 }
 
@@ -244,6 +251,7 @@ pub fn accept_contact(state: &AppState, peer_id: &str) -> anyhow::Result<()> {
     save_contact_book(state);
     ensure_conversation(state, &frame.conversation_id.to_string(), peer_id);
     send_contact_frame(state, peer_id, &frame);
+    crate::linked_devices_app::sync_contact_to_own_devices(state, peer_id);
     send_presence_heartbeats(state, PresenceState::Online);
     Ok(())
 }
@@ -259,8 +267,10 @@ pub fn decline_contact(state: &AppState, peer_id: &str) -> anyhow::Result<()> {
     save_contact_book(state);
     // Silent decline (external-handoffs audit): the requester
     // is not told the exact decline moment, matching Signal.
-    // `frame` is the local tombstone only; it is never sent.
+    // `frame` is the local tombstone only; it is never sent
+    // to the requester — but own devices sync the decline.
     let _ = frame;
+    crate::linked_devices_app::sync_contact_to_own_devices(state, peer_id);
     Ok(())
 }
 
@@ -402,6 +412,9 @@ fn on_contact_outcome(
         | ContactOutcome::Blocked { .. }
         | ContactOutcome::Ignored { .. } => {}
     }
+    // Whatever just changed in the book (request received,
+    // accepted, declined, blocked) converges on own devices.
+    crate::linked_devices_app::sync_contact_to_own_devices(state, &frame.peer_id);
     refresh_ui(state, weak);
 }
 

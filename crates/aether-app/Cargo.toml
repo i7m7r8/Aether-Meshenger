@@ -61,6 +61,10 @@ slint = "1.19.1"
 # feature is enabled here (the dev-dependency below adds
 # `renderer-software` for headless geometry tests).
 i-slint-backend-testing = "1.19.1"
+# TalkBack text-field cursor movement: UAX #29 grapheme
+# boundaries for character granularity (Bengali conjuncts,
+# ZWJ emoji). Already in the lockfile transitively at 1.14.0.
+unicode-segmentation = "1.14"
 # Direct dependency for voice notes: `OpusAudio::with_channels`
 # takes `opus::Channels`, so the app crate names the type itself.
 opus = "0.4"
@@ -230,15 +234,6 @@ name = "android.permission.CAMERA"
 name = "android.permission.RECORD_AUDIO"
 [[package.metadata.android.uses_permission]]
 name = "android.permission.POST_NOTIFICATIONS"
-[[package.metadata.android.uses_permission]]
-name = "android.permission.READ_MEDIA_IMAGES"
-[[package.metadata.android.uses_permission]]
-name = "android.permission.READ_MEDIA_VIDEO"
-[[package.metadata.android.uses_permission]]
-name = "android.permission.READ_MEDIA_AUDIO"
-[[package.metadata.android.uses_permission]]
-name = "android.permission.READ_EXTERNAL_STORAGE"
-max_sdk_version = 32
 [[package.metadata.android.uses_permission]]
 name = "android.permission.ACCESS_FINE_LOCATION"
 [[package.metadata.android.uses_permission]]

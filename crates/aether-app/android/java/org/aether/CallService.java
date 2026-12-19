@@ -35,7 +35,10 @@ import android.util.Log;
  * made audio calls. On API 26-28 the untyped overload is used.
  *
  * Declared in android/AndroidManifest.xml with
- * {@code foregroundServiceType="microphone|camera"}.
+ * {@code foregroundServiceType="microphone|camera|mediaProjection"}:
+ * the mediaProjection type is claimed only while screen
+ * sharing (Android 14+ refuses to create a VirtualDisplay
+ * unless a foreground service of that type is running).
  * {@code android:exported="false"}: only this app starts it.
  *
  * <p>Honesty: this is the ONLY foreground service the app runs,
@@ -53,6 +56,26 @@ public class CallService extends Service {
 
     /** Start-intent extra: true when the call uses the camera. */
     public static final String EXTRA_VIDEO = "org.aether.CALL_VIDEO";
+
+    /** Start-intent extra: true while screen sharing. */
+    public static final String EXTRA_SCREEN = "org.aether.CALL_SCREEN";
+
+    /**
+     * True once {@link #promote} has actually claimed the
+     * mediaProjection type. ScreenCaptureActivity polls this
+     * before creating its VirtualDisplay: startForegroundService
+     * is asynchronous, and Android 14+ throws if the projection
+     * is created before the typed service is really running.
+     */
+    private static volatile boolean screenTypeActive;
+
+    /** Last claimed video state, kept across screen-share starts. */
+    private static volatile boolean lastVideo;
+
+    /** Whether the mediaProjection foreground type is live. */
+    public static boolean isScreenTypeActive() {
+        return screenTypeActive;
+    }
 
     private static final int NOTIFICATION_ID = 1;
 
@@ -104,8 +127,12 @@ public class CallService extends Service {
             builder.setContentIntent(contentIntent);
         }
         Notification notification = builder.build();
-        boolean video = intent != null && intent.getBooleanExtra(EXTRA_VIDEO, false);
-        if (!promote(notification, video)) {
+        boolean video = intent != null && intent.hasExtra(EXTRA_VIDEO)
+                ? intent.getBooleanExtra(EXTRA_VIDEO, false)
+                : lastVideo;
+        lastVideo = video;
+        boolean screen = intent != null && intent.getBooleanExtra(EXTRA_SCREEN, false);
+        if (!promote(notification, video, screen)) {
             // No type combination was accepted (permission
             // revoked mid-call, background-start refusal):
             // stop rather than crash the app or linger as a
@@ -146,44 +173,69 @@ public class CallService extends Service {
      * comes forward) instead of crashing the process with
      * an uncaught SecurityException.
      */
-    private boolean promote(Notification notification, boolean video) {
+    private boolean promote(Notification notification, boolean video, boolean screen) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             try {
                 startForeground(NOTIFICATION_ID, notification);
+                screenTypeActive = screen;
                 return true;
             } catch (RuntimeException e) {
                 Log.w(TAG, "startForeground refused", e);
+                screenTypeActive = false;
                 return false;
             }
         }
         int microphone = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
-        int wanted = video
-                ? microphone | ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-                : microphone;
+        int wanted = microphone;
+        if (video) {
+            wanted |= ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA;
+        }
+        if (screen) {
+            wanted |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION;
+        }
         try {
             startForeground(NOTIFICATION_ID, notification, wanted);
+            screenTypeActive = screen;
             return true;
         } catch (RuntimeException e) {
             Log.w(TAG, "startForeground refused for type " + wanted, e);
         }
         if (wanted == microphone) {
+            screenTypeActive = false;
             return false;
+        }
+        // Drop the camera claim first (backgrounded answer),
+        // but keep mediaProjection while sharing: without it
+        // the VirtualDisplay cannot be created at all.
+        int reduced = microphone;
+        if (screen) {
+            reduced |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION;
+        }
+        try {
+            startForeground(NOTIFICATION_ID, notification, reduced);
+            screenTypeActive = screen;
+            return true;
+        } catch (RuntimeException e) {
+            Log.w(TAG, "startForeground refused for reduced type " + reduced, e);
         }
         try {
             startForeground(NOTIFICATION_ID, notification, microphone);
+            screenTypeActive = false;
             return true;
         } catch (RuntimeException e) {
             Log.w(TAG, "startForeground refused for microphone type", e);
+            screenTypeActive = false;
             return false;
         }
     }
 
     @Override
     public void onDestroy() {
+        screenTypeActive = false;
         if (wakeLock != null && wakeLock.isHeld()) {
             wakeLock.release();
         }
-        stopForeground(true);
+        stopForeground(STOP_FOREGROUND_REMOVE);
         super.onDestroy();
     }
 
