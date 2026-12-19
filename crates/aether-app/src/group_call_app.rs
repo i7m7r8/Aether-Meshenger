@@ -40,8 +40,9 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use aether_media::{
-    AuthenticatedSignaling, CallSignaling, GroupCallEvent, GroupCallKind, GroupCallSession,
-    GroupCallSignal, LegState, PeerConnection, ring_timeout_expired,
+    AuthenticatedSignaling, CallSignaling, CounterSnapshot, GroupCallEvent, GroupCallKind,
+    GroupCallSession, GroupCallSignal, LegHealth, LegState, MeshBudget, MeshBudgetController,
+    PeerConnection, ring_timeout_expired,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -203,6 +204,25 @@ impl GroupLeg {
     }
 }
 
+/// Latched equivocation warning for the global banner.
+/// Structured, not a pre-baked string: the banner is built
+/// localised (EN *or* BN, never both concatenated) with
+/// display names at render time, and dismissing it is a
+/// user action — it must not silently vanish with the
+/// invite it dropped, nor linger stale into the next call
+/// once dismissed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EquivocationWarning {
+    /// Host who signed both conflicting rosters.
+    pub host_id: String,
+    /// Short roster-commitment fingerprints, one per copy.
+    pub commitments: (String, String),
+    /// Members shown in exactly one roster, per side.
+    pub only_first: Vec<String>,
+    /// Members shown in exactly one roster, per side.
+    pub only_second: Vec<String>,
+}
+
 /// App-side group-call state: at most one group call at a
 /// time (and never alongside a 1:1 call — the app enforces
 /// that at start/accept).
@@ -226,9 +246,29 @@ pub struct GroupCallManager {
     /// Verified invite copies cross-checked for host roster
     /// equivocation (see `roster_gossip_app`).
     roster_gossip: RosterGossipBook,
-    /// Bilingual equivocation warning for the call screen,
-    /// set when a proof lands; cleared on the next invite.
-    equivocation_warning: Option<String>,
+    /// Latched equivocation warning for the global banner,
+    /// set when a proof lands; cleared only by the user's
+    /// dismiss (proofs themselves stay in the gossip book,
+    /// so a late invite for that call is still refused).
+    equivocation_warning: Option<EquivocationWarning>,
+    /// Mesh fan-out budget controller: smoothed uplink +
+    /// rung hysteresis over the live legs (see
+    /// `aether_media::mesh_budget`). Fed by the adaptive
+    /// loop's reported-uplink ticks; its per-copy cap is
+    /// the encode ceiling, its weak legs shed frames.
+    budget_controller: MeshBudgetController,
+    /// Latest measured health per leg (loss / RTT from the
+    /// per-leg stats poll). Absent = unmeasured, not weak.
+    leg_health: HashMap<String, LegHealth>,
+    /// Previous cumulative counters per leg, for deriving
+    /// loss permille from snapshot deltas.
+    leg_counters: HashMap<String, CounterSnapshot>,
+    /// Latest budget decision, for the call-screen status
+    /// line and the weak-leg shed list.
+    last_budget: Option<MeshBudget>,
+    /// Last per-leg stats poll (unix millis), throttling
+    /// the async health feed to one sweep per 2 s.
+    last_health_poll_millis: u64,
 }
 
 impl GroupCallManager {
@@ -236,6 +276,17 @@ impl GroupCallManager {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Forget budget/health state: a new call (or a network
+    /// change) must not inherit the old uplink estimate or
+    /// another roster's leg health.
+    fn reset_budget_state(&mut self) {
+        self.budget_controller.reset();
+        self.leg_health.clear();
+        self.leg_counters.clear();
+        self.last_budget = None;
+        self.last_health_poll_millis = 0;
     }
 
     /// Whether a group call is live.
@@ -290,7 +341,13 @@ impl GroupCallManager {
     ) -> GossipVerdict {
         let verdict = self.roster_gossip.observe(invite, host_public, now_millis);
         if let GossipVerdict::Equivocation(proof) = &verdict {
-            self.equivocation_warning = Some(proof.warning_text());
+            let (only_first, only_second) = proof.differing_members();
+            self.equivocation_warning = Some(EquivocationWarning {
+                host_id: proof.host_id.clone(),
+                commitments: proof.commitment_pair(),
+                only_first,
+                only_second,
+            });
         }
         verdict
     }
@@ -303,8 +360,15 @@ impl GroupCallManager {
 
     /// Latched equivocation warning, if any.
     #[must_use]
-    pub fn equivocation_warning(&self) -> Option<&str> {
-        self.equivocation_warning.as_deref()
+    pub fn equivocation_warning(&self) -> Option<&EquivocationWarning> {
+        self.equivocation_warning.as_ref()
+    }
+
+    /// Dismiss the latched warning banner. The proof stays
+    /// in the gossip book — dismissing the banner never
+    /// re-admits the equivocated call.
+    pub fn dismiss_equivocation_warning(&mut self) {
+        self.equivocation_warning = None;
     }
 
     /// Pending invite, if any.
@@ -394,6 +458,7 @@ impl GroupCallManager {
             .collect();
         self.session = Some(session);
         self.pending_invite = None;
+        self.reset_budget_state();
         Ok(events)
     }
 
@@ -572,6 +637,7 @@ impl GroupCallManager {
             .map(|p| (p.peer_id.clone(), GroupLeg::new()))
             .collect();
         self.session = Some(session);
+        self.reset_budget_state();
         Ok((invite, events))
     }
 
@@ -607,6 +673,8 @@ impl GroupCallManager {
             }
             Some(GroupCallEvent::PeerLeft { peer_id }) => {
                 self.legs.remove(peer_id);
+                self.leg_health.remove(peer_id);
+                self.leg_counters.remove(peer_id);
             }
             _ => {}
         }
@@ -652,6 +720,7 @@ impl GroupCallManager {
         self.session = None;
         self.legs.clear();
         self.pending_invite = None;
+        self.reset_budget_state();
         // The waiting invite survives ending the live call:
         // it promotes to ringing next (or was taken out by
         // the accept-waiting path before this ran).
@@ -707,21 +776,104 @@ impl GroupCallManager {
     /// Empty when no call is live or nobody else is in it.
     #[must_use]
     pub fn uplink_status_text(&self, uplink_bps: Option<u64>) -> String {
+        if let Some(budget) = &self.last_budget {
+            return budget.status_line();
+        }
         self.session.as_ref().map_or_else(String::new, |session| {
             session.fanout_budget(uplink_bps).status_line()
         })
     }
 
+    /// Record one leg's cumulative stats snapshot: loss
+    /// permille from the counter delta since the previous
+    /// snapshot of the same leg (counters that went
+    /// backwards — a restarted transport — yield unknown
+    /// loss, never a wrapped figure), RTT as reported.
+    pub fn record_leg_snapshot(&mut self, peer_id: &str, snapshot: CounterSnapshot) {
+        let loss = self.leg_counters.get(peer_id).and_then(|previous| {
+            match (
+                snapshot.packets_sent.checked_sub(previous.packets_sent),
+                snapshot.packets_lost.checked_sub(previous.packets_lost),
+            ) {
+                (Some(sent), Some(lost)) => aether_media::loss_permille(sent, lost),
+                _ => None,
+            }
+        });
+        self.leg_counters.insert(peer_id.to_string(), snapshot);
+        self.leg_health.insert(
+            peer_id.to_string(),
+            LegHealth {
+                packet_loss_permille: loss,
+                round_trip_ms: snapshot.round_trip_ms,
+            },
+        );
+    }
+
+    /// One budget tick: live leg demands stamped with the
+    /// measured health, through the smoothing/hysteresis
+    /// controller. `uplink_bps` is the transport-reported
+    /// total-uplink estimate (`None` = unreported; the
+    /// controller keeps its smoothed estimate, or the
+    /// conservative assumption before any measurement).
+    /// `None` when no group call is live.
+    pub fn budget_tick(&mut self, uplink_bps: Option<u64>, now_millis: u64) -> Option<MeshBudget> {
+        let session = self.session.as_ref()?;
+        if session.is_ended() {
+            return None;
+        }
+        let mut demands = session.leg_demands();
+        for demand in &mut demands {
+            if let Some(health) = self.leg_health.get(&demand.peer_id) {
+                demand.apply_health(*health);
+            }
+        }
+        let budget = self
+            .budget_controller
+            .update(uplink_bps, &demands, now_millis);
+        self.last_budget = Some(budget.clone());
+        Some(budget)
+    }
+
     /// Per-copy encode budget cap for the adaptive
     /// controller (`user_max_bitrate_bps`): total uplink
-    /// divided by fan-out, audio reserved per leg. `None`
-    /// when no group call is live (1:1 keeps full budget).
-    #[must_use]
-    pub fn per_copy_budget_cap_bps(&self, uplink_bps: Option<u64>) -> Option<u64> {
-        self.session
-            .as_ref()
-            .map(|session| session.fanout_budget(uplink_bps).per_copy_budget_bps)
+    /// divided by fan-out, audio reserved per leg, weak
+    /// legs shed instead of dragging the rung. Ticks the
+    /// budget controller, so the cap carries the smoothing
+    /// + hysteresis. `None` when no group call is live
+    /// (1:1 keeps full budget).
+    pub fn per_copy_budget_cap_bps(
+        &mut self,
+        uplink_bps: Option<u64>,
+        now_millis: u64,
+    ) -> Option<u64> {
+        self.budget_tick(uplink_bps, now_millis)
+            .map(|budget| budget.per_copy_budget_bps)
             .filter(|cap| *cap > 0)
+    }
+
+    /// Weak legs and their frame-shed fractions from the
+    /// latest budget decision (empty when healthy / no
+    /// decision yet). The pipeline applies these per leg.
+    #[must_use]
+    pub fn weak_leg_drops(&self) -> Vec<(String, u16)> {
+        self.last_budget
+            .as_ref()
+            .map_or_else(Vec::new, |budget| budget.weak_legs.clone())
+    }
+
+    /// Claim the per-leg health poll slot: `true` at most
+    /// once per 2 s while a group call is live, so the
+    /// node tick can spawn one stats sweep without
+    /// overlapping sweeps piling up.
+    pub fn claim_health_poll(&mut self, now_millis: u64) -> bool {
+        if !self.is_active()
+            || (self.last_health_poll_millis != 0
+                && now_millis.saturating_sub(self.last_health_poll_millis) < 2_000)
+        {
+            return false;
+        }
+        self.last_health_poll_millis = now_millis;
+        true
     }
 
     /// The honest cap notice for the live call (empty when
@@ -772,6 +924,65 @@ mod tests {
         assert!(
             GroupCallManager::plan_invite("me", &members(&["me"]), GroupCallKind::Audio).is_err()
         );
+    }
+
+    #[test]
+    fn budget_cap_divides_uplink_and_health_feeds_weak_legs() {
+        let mut manager = GroupCallManager::new();
+        // No group call: no cap, 1:1 keeps the full budget.
+        assert_eq!(manager.per_copy_budget_cap_bps(Some(8_000_000), 0), None);
+        manager
+            .start_hosting(
+                Uuid::now_v7(),
+                GroupCallKind::Video,
+                "me",
+                &members(&["alice", "bob", "carol"]),
+                1_000,
+            )
+            .unwrap();
+        // 8 Mbps over 3 copies: per-copy cap is a third of
+        // the headroomed uplink, never the whole thing.
+        let cap = manager
+            .per_copy_budget_cap_bps(Some(8_000_000), 1_000)
+            .unwrap();
+        assert!(cap < 8_000_000 / 3, "cap {cap}");
+        assert!(cap > 1_000_000, "cap {cap}");
+        assert!(manager.weak_leg_drops().is_empty());
+        // Health feed: bob loses 25% between snapshots.
+        let snap = |sent: u64, lost: u64, rtt: u32| CounterSnapshot {
+            taken_at_ms: 0,
+            bytes_sent: sent * 100,
+            packets_sent: sent,
+            packets_lost: lost,
+            round_trip_ms: Some(rtt),
+            jitter_ms: None,
+            available_outgoing_bps: None,
+        };
+        manager.record_leg_snapshot("bob", snap(1_000, 0, 80));
+        manager.record_leg_snapshot("bob", snap(2_000, 250, 80));
+        manager.record_leg_snapshot("alice", snap(1_000, 0, 60));
+        manager.record_leg_snapshot("alice", snap(2_000, 0, 60));
+        let budget = manager.budget_tick(Some(8_000_000), 2_000).unwrap();
+        assert_eq!(budget.weak_legs, vec![("bob".to_string(), 600)]);
+        assert_eq!(manager.weak_leg_drops(), budget.weak_legs);
+        // Status line comes from the live decision now.
+        assert!(manager.uplink_status_text(None).contains("Sending"));
+        // Counter reset (transport restart): loss unknown,
+        // bob stops being weak instead of wrapping.
+        manager.record_leg_snapshot("bob", snap(10, 0, 80));
+        let budget = manager.budget_tick(Some(8_000_000), 3_000).unwrap();
+        assert!(budget.weak_legs.is_empty());
+        // Health poll claims throttle to one sweep per 2 s.
+        assert!(manager.claim_health_poll(10_000));
+        assert!(!manager.claim_health_poll(11_000));
+        assert!(manager.claim_health_poll(12_000));
+        // End clears budget + health for the next call.
+        manager.end();
+        assert_eq!(
+            manager.per_copy_budget_cap_bps(Some(8_000_000), 13_000),
+            None
+        );
+        assert!(manager.weak_leg_drops().is_empty());
     }
 
     #[test]
@@ -961,7 +1172,7 @@ mod tests {
 use std::sync::atomic::Ordering;
 
 use aether_media::webrtc::{
-    add_audio_track, add_video_track, create_answer, create_offer,
+    add_audio_track, add_video_track, collect_counter_snapshot, create_answer, create_offer,
     create_peer_connection_configured, handle_answer, handle_ice_candidate,
 };
 use aether_media::{MediaKind, RemoteTrackSink};
@@ -1207,7 +1418,7 @@ async fn create_leg(
             Some(pipeline) => {
                 pipeline.add_fanout_audio_track(audio_track).await;
                 if let Some(track) = video_track {
-                    pipeline.add_fanout_video_track(track).await;
+                    pipeline.add_fanout_video_track(peer_id, track).await;
                 }
                 pipeline.attach_remote_leg(state.runtime.handle(), peer_id, sink);
             }
@@ -2216,7 +2427,7 @@ async fn handle_leg_signal(
 /// Also feeds mixer/mic audio levels into the core's
 /// active-speaker tracking, so tile order and the speaking
 /// marker follow real voices.
-pub fn poll_group_legs(state: &AppState) {
+pub fn poll_group_legs(state: &Arc<AppState>) {
     if let Some(pipeline) = state
         .media_pipeline
         .lock()
@@ -2264,14 +2475,135 @@ pub fn poll_group_legs(state: &AppState) {
     if any_connected {
         crate::calls_app::note_group_connected(state);
     }
+    // Leg-health feed: one stats sweep per 2 s across every
+    // leg peer connection. Loss/RTT land in the manager,
+    // the budget re-ticks (weak legs refresh), and the
+    // pipeline sheds delta frames on weak copies. The cap
+    // itself is ticked by the adaptive loop with the
+    // reported uplink; this sweep never invents one.
+    let sweep = state.group_call.lock().ok().and_then(|mut manager| {
+        if !manager.claim_health_poll(now_millis()) {
+            return None;
+        }
+        let legs: Vec<(String, Arc<dyn PeerConnection>)> = manager
+            .leg_peers()
+            .into_iter()
+            .filter_map(|peer| manager.leg_pc(&peer).map(|pc| (peer, pc)))
+            .collect();
+        if legs.is_empty() { None } else { Some(legs) }
+    });
+    if let Some(legs) = sweep {
+        let state = state.clone();
+        state.runtime.handle().spawn(async move {
+            let mut snapshots = Vec::with_capacity(legs.len());
+            for (peer_id, pc) in legs {
+                let snapshot = collect_counter_snapshot(&pc, now_millis()).await;
+                snapshots.push((peer_id, snapshot));
+            }
+            let weak_legs = state.group_call.lock().ok().and_then(|mut manager| {
+                for (peer_id, snapshot) in snapshots {
+                    manager.record_leg_snapshot(&peer_id, snapshot);
+                }
+                manager.budget_tick(None, now_millis());
+                Some(manager.weak_leg_drops())
+            });
+            if let (Some(weak_legs), Some(pipeline)) = (
+                weak_legs,
+                state
+                    .media_pipeline
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.clone()),
+            ) {
+                pipeline.set_leg_frame_drops(&weak_legs);
+            }
+        });
+    }
 }
 
-/// Roster + limit text for the call screen (empty when no
-/// group call / invite).
-pub fn group_call_ui_text(state: &AppState) -> (String, String) {
+/// Localised equivocation banner body. Pure so both
+/// languages and the name-capping are unit-testable.
+/// Names are capped at three per side (+N more): a banner
+/// is a warning, not a roster dump, and peer ids never
+/// reach it (display names are resolved by the caller).
+#[must_use]
+pub fn equivocation_banner_text(
+    bn: bool,
+    host_name: &str,
+    commitments: &(String, String),
+    only_first_names: &[String],
+    only_second_names: &[String],
+) -> String {
+    fn cap(names: &[String], bn: bool) -> String {
+        let shown: Vec<&str> = names.iter().take(3).map(String::as_str).collect();
+        let extra = names.len().saturating_sub(3);
+        if extra == 0 {
+            shown.join(", ")
+        } else if bn {
+            format!("{} ও আরও {extra} জন", shown.join(", "))
+        } else {
+            format!("{} and {extra} more", shown.join(", "))
+        }
+    }
+    let mut lines = vec![if bn {
+        format!(
+            "{host_name} এই কলের জন্য দুটি ভিন্ন অংশগ্রহণকারী-তালিকায় সই করেছে। নিরাপত্তার জন্য এই কলটি যোগ দেওয়া/চালিয়ে যাওয়া হয়নি — হোস্টকে নতুন কল শুরু করতে বলুন।"
+        )
+    } else {
+        format!(
+            "{host_name} signed two different participant lists for this call. For safety this call was not joined or was left — ask the host to start a new call."
+        )
+    }];
+    if !only_first_names.is_empty() || !only_second_names.is_empty() {
+        lines.push(if bn {
+            format!(
+                "এক তালিকায় ছিল: {} · অন্য তালিকায় ছিল: {}",
+                cap(only_first_names, true),
+                cap(only_second_names, true)
+            )
+        } else {
+            format!(
+                "In one list: {} · In the other: {}",
+                cap(only_first_names, false),
+                cap(only_second_names, false)
+            )
+        });
+    }
+    lines.push(if bn {
+        format!("প্রমাণ: {} বনাম {}", commitments.0, commitments.1)
+    } else {
+        format!("Proof: {} vs {}", commitments.0, commitments.1)
+    });
+    lines.join("\n")
+}
+
+/// Roster + limit text for the call screen, plus the
+/// equivocation banner body (empty when none latched).
+/// The warning is a separate channel on purpose: it used
+/// to be appended to the small limit line inside the call
+/// header, where dropping the invite / ending the call
+/// hid it exactly when the user needed to see it, and a
+/// pending invite suppressed it entirely.
+pub fn group_call_ui_text(state: &AppState) -> (String, String, String) {
     let Ok(mut manager) = state.group_call.lock() else {
-        return (String::new(), String::new());
+        return (String::new(), String::new(), String::new());
     };
+    let warning = manager
+        .equivocation_warning()
+        .map_or_else(String::new, |w| {
+            let names = |ids: &[String]| {
+                ids.iter()
+                    .map(|id| display_name_for(state, id))
+                    .collect::<Vec<_>>()
+            };
+            equivocation_banner_text(
+                crate::is_bn(state),
+                &display_name_for(state, &w.host_id),
+                &w.commitments,
+                &names(&w.only_first),
+                &names(&w.only_second),
+            )
+        });
     if let Some(invite) = manager
         .pending_invite()
         .filter(|invite| !invite.is_expired(now_millis()))
@@ -2282,15 +2614,9 @@ pub fn group_call_ui_text(state: &AppState) -> (String, String) {
             .map(|m| display_name_for(state, m))
             .collect::<Vec<_>>()
             .join(", ");
-        return (roster, String::new());
+        return (roster, String::new(), warning);
     }
     let mut limit = manager.limit_notice();
-    if let Some(warning) = manager.equivocation_warning() {
-        if !limit.is_empty() {
-            limit.push('\n');
-        }
-        limit.push_str(warning);
-    }
     // Mesh fan-out honesty: the rung everyone gets is the
     // uplink divided by copy count. Unmeasured uplink uses
     // the conservative assumption until stats land.
@@ -2302,7 +2628,7 @@ pub fn group_call_ui_text(state: &AppState) -> (String, String) {
         limit.push_str(&uplink_status);
     }
     let roster = manager.roster_text(now_millis(), |id| display_name_for(state, id));
-    (roster, limit)
+    (roster, limit, warning)
 }
 
 /// One remote tile as the call screen renders it: identity,
@@ -2399,7 +2725,7 @@ pub fn group_call_live(state: &AppState) -> bool {
 
 #[cfg(test)]
 mod spotlight_tests {
-    use super::{ring_intensity, spotlight_peer};
+    use super::{equivocation_banner_text, ring_intensity, spotlight_peer};
 
     #[test]
     fn ring_is_dark_when_muted_or_broken_and_curved_when_live() {
@@ -2413,6 +2739,36 @@ mod spotlight_tests {
         let quiet = ring_intensity(0.04, false);
         let voice = ring_intensity(0.25, false);
         assert!(quiet > 0.15 && voice > quiet && voice < 1.0);
+    }
+
+    #[test]
+    fn equivocation_banner_is_one_language_with_proof_pair() {
+        let commitments = ("aaaa1111".to_string(), "bbbb2222".to_string());
+        let en = equivocation_banner_text(
+            false,
+            "Host",
+            &commitments,
+            &["Alice".to_string()],
+            &["Mallory".to_string()],
+        );
+        assert!(en.contains("Host signed two different"));
+        assert!(en.contains("Alice") && en.contains("Mallory"));
+        assert!(en.contains("aaaa1111 vs bbbb2222"));
+        assert!(!en.contains('হ'));
+        let bn = equivocation_banner_text(
+            true,
+            "Host",
+            &commitments,
+            &["Alice".to_string()],
+            &["Mallory".to_string()],
+        );
+        assert!(bn.contains("দুটি ভিন্ন"));
+        assert!(!bn.contains("signed two"));
+        // Name cap: banner never dumps a whole roster.
+        let many: Vec<String> = (0..6).map(|i| format!("P{i}")).collect();
+        let capped = equivocation_banner_text(false, "H", &commitments, &many, &[]);
+        assert!(capped.contains("and 3 more"));
+        assert!(!capped.contains("P5"));
     }
 
     #[test]

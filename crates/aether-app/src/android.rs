@@ -1086,6 +1086,21 @@ fn request_gps_fix_via_vm(
     }
 }
 
+/// `ClipDescription.EXTRA_IS_SENSITIVE` (API 33+): hides the
+/// clipboard preview UI for sensitive copies. It does not stop
+/// clipboard history, keyboards, or the paste target keeping
+/// the text — the UI says so next to every QR copy button.
+pub const CLIP_EXTRA_IS_SENSITIVE: &str = "android.content.extra.IS_SENSITIVE";
+
+/// First SDK with the sensitive-clip extra (Android 13).
+pub const CLIP_SENSITIVE_SDK: i32 = 33;
+
+/// Whether a copy on this SDK gets the sensitive-clip extra.
+#[must_use]
+pub fn clip_is_marked_sensitive(sdk_int: i32) -> bool {
+    sdk_int >= CLIP_SENSITIVE_SDK
+}
+
 /// Copy text to the system clipboard (`ClipboardManager`), for
 /// example the invite link. Uses the published `AndroidApp`, so
 /// the Slint UI thread can call it without threading the activity
@@ -1115,6 +1130,9 @@ fn copy_text_to_clipboard_via_vm(
     activity_raw: jni::sys::jobject,
     text: &str,
 ) -> bool {
+    // Read the SDK level before attaching (same shape as the
+    // haptic helper): no nested attach inside the closure.
+    let mark_sensitive = clip_is_marked_sensitive(sdk_int_via_vm(vm));
     let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
         // Safety: `activity_raw` is the live activity reference,
         // and the wrapper is a non-owning borrow tied to this JNI
@@ -1145,6 +1163,42 @@ fn copy_text_to_clipboard_via_vm(
                 ],
             )?
             .l()?;
+        // Mark the clip sensitive on Android 13+ so the system
+        // clipboard preview does not show the invite/safety
+        // text. Failure is fatal to the copy: silently putting
+        // an unmarked invite on the clipboard would break the
+        // promise the UI makes. (History/keyboard/paste-target
+        // copies remain possible — stated in the UI note.)
+        if mark_sensitive {
+            let description = env
+                .call_method(
+                    &clip,
+                    jni::jni_str!("getDescription"),
+                    jni::jni_sig!("()Landroid/content/ClipDescription;"),
+                    &[],
+                )?
+                .l()?;
+            let bundle_class = env.find_class(jni::jni_str!("android/os/PersistableBundle"))?;
+            let extras = env.new_object(bundle_class, jni::jni_sig!("()V"), &[])?;
+            let key = env.new_string(CLIP_EXTRA_IS_SENSITIVE)?;
+            env.call_method(
+                &extras,
+                jni::jni_str!("putBoolean"),
+                jni::jni_sig!("(Ljava/lang/String;Z)V"),
+                &[
+                    jni::objects::JValue::Object(key.as_ref()),
+                    jni::objects::JValue::Bool(true),
+                ],
+            )?
+            .v()?;
+            env.call_method(
+                &description,
+                jni::jni_str!("setExtras"),
+                jni::jni_sig!("(Landroid/os/PersistableBundle;)V"),
+                &[jni::objects::JValue::Object(extras.as_ref())],
+            )?
+            .v()?;
+        }
         env.call_method(
             &manager,
             jni::jni_str!("setPrimaryClip"),
@@ -3203,6 +3257,19 @@ mod tests {
         // WindowManager.LayoutParams.FLAG_SECURE = 0x2000; a
         // wrong bit would silently fail to block screenshots.
         assert_eq!(FLAG_SECURE, 8192);
+    }
+
+    #[test]
+    fn sensitive_clip_extra_matches_android_constant() {
+        // ClipDescription.EXTRA_IS_SENSITIVE (API 33+); a wrong
+        // key would silently leave the clipboard preview visible.
+        assert_eq!(
+            CLIP_EXTRA_IS_SENSITIVE,
+            "android.content.extra.IS_SENSITIVE"
+        );
+        assert!(!clip_is_marked_sensitive(32));
+        assert!(clip_is_marked_sensitive(33));
+        assert!(clip_is_marked_sensitive(37));
     }
 
     #[test]

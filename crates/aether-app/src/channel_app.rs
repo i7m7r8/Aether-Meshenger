@@ -3,14 +3,15 @@
 //! dispatch, and honest EN/BN summaries for the Signal-style UI.
 //!
 //! Serverless honesty: public = signed DHT descriptor + link
-//! join, no directory/search index; subscriber cap 200
-//! (per-subscriber fan-out); view counts self-reported.
+//! join, no directory/search index; no fixed subscriber
+//! limit (per-subscriber fan-out, reach adapts to members'
+//! devices and networks); view counts self-reported.
 
 use std::collections::HashMap;
 
 use aether_messaging::channels_v2::{
     ChannelAction, ChannelFrame, ChannelMeta, ChannelRole, ChannelState, ChannelVisibility,
-    JoinPolicy, MAX_CHANNEL_SUBSCRIBERS,
+    JoinPolicy,
 };
 use aether_messaging::envelope::CustomFrame;
 use aether_store::Store;
@@ -180,8 +181,9 @@ pub fn handle_frame(store: &Store, peer: &str, custom: &CustomFrame) -> Option<&
 }
 
 /// Honest one-line channel summary for list/header, EN or BN:
-/// type, subscriber count with cap, pending approvals, role.
-/// Never claims unlimited or server-verified numbers.
+/// type, subscriber count, pending approvals, role. No
+/// fixed subscriber limit is shown: capacity is dynamic,
+/// set by members' devices and networks (Jami-style).
 #[must_use]
 pub fn summary_line(state: &ChannelState, local_peer: &str, bn: bool) -> String {
     let Some(meta) = &state.meta else {
@@ -203,17 +205,9 @@ pub fn summary_line(state: &ChannelState, local_peer: &str, bn: bool) -> String 
         (None, _) => "",
     };
     let subs = if bn {
-        format!(
-            "{} জন সাবস্ক্রাইবার (সর্বোচ্চ {})",
-            state.subscriber_count(),
-            MAX_CHANNEL_SUBSCRIBERS
-        )
+        format!("{} জন সাবস্ক্রাইবার", state.subscriber_count())
     } else {
-        format!(
-            "{} subscribers (max {})",
-            state.subscriber_count(),
-            MAX_CHANNEL_SUBSCRIBERS
-        )
+        format!("{} subscribers", state.subscriber_count())
     };
     let mut line = format!("{kind} · {subs}");
     if !role.is_empty() {
@@ -280,9 +274,10 @@ mod tests {
         let s = state();
         let en = summary_line(&s, "owner", false);
         assert!(en.contains("Public channel"));
-        assert!(en.contains("2 subscribers (max 200)"));
+        assert!(en.contains("2 subscribers"));
+        assert!(!en.contains("max"));
         assert!(en.contains("1 join requests pending"));
-        assert!(!en.to_lowercase().contains("unlimited"));
+        assert!(!bn.contains("সর্বোচ্চ"));
         let bn = summary_line(&s, "alice", true);
         assert!(bn.contains("পাবলিক চ্যানেল"));
         assert!(bn.contains("সাবস্ক্রাইবার"));

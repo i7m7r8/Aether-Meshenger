@@ -169,7 +169,7 @@ public class PushNotifications {
     public static boolean showMessageNotification(
             Context context, String title, String body) {
         return showConversationNotification(
-                context, title, body, "", title, false, false, 1,
+                context, title, body, "", title, false, false, false, 1,
                 "Reply", "Reply…", "Mark as read", "New messages");
     }
 
@@ -181,7 +181,8 @@ public class PushNotifications {
      */
     public static boolean showConversationNotification(
             Context context, String title, String body, String conversationId,
-            String senderName, boolean isGroup, boolean allowReply, int unreadCount,
+            String senderName, boolean isGroup, boolean allowReply, boolean silentUpdate,
+            int unreadCount,
             String replyLabel, String replyHint, String markReadLabel, String summaryText) {
         if (context == null || title == null || body == null) {
             return false;
@@ -226,6 +227,9 @@ public class PushNotifications {
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
                 .setNumber(Math.max(1, unreadCount))
                 .setAutoCancel(true)
+                // Flood-coalesced updates refresh the count
+                // without re-alerting (sound/vibration/heads-up).
+                .setOnlyAlertOnce(silentUpdate)
                 .setContentIntent(contentIntent);
 
         if (allowReply && !convId.isEmpty()) {
@@ -275,6 +279,7 @@ public class PushNotifications {
                     .setCategory(Notification.CATEGORY_MESSAGE)
                     .setVisibility(Notification.VISIBILITY_PRIVATE)
                     .setAutoCancel(true)
+                    .setOnlyAlertOnce(silentUpdate)
                     .setContentIntent(contentIntent)
                     .build();
             manager.notify(SUMMARY_NOTIFICATION_ID, summary);
