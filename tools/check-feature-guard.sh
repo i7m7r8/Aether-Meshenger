@@ -100,8 +100,14 @@ for file in $(find crates \( -path '*/src/*.rs' \
     fi
 done
 
-# 3. Tombstone markers anywhere in source.
-markers='tombstone overwrites legacy|tombstone stub|intentionally removed|online-only stub|feature removed|not implemented yet|TODO: implement|unimplemented!()|todo!()'
+# 3. Tombstone/prototype markers anywhere in source.
+# PRESENT-ONLY failure: these strings must never appear.
+# Their ABSENCE is the desired state and must never fail
+# the guard (CI #122 inverted this: it treated 32 vanished
+# TODO/stub strings as a feature removal — removing a
+# TODO by implementing the feature is progress, not a
+# tombstone). Never baseline these strings as required.
+markers='tombstone overwrites legacy|tombstone stub|intentionally removed|online-only stub|feature removed|not implemented yet|not yet implemented|TODO: implement|TODO: send media via relay|TODO: real QR scan|TODO: real BLE scan|TODO: real WiFi-Direct discovery|TODO: wire real relay upload|TODO: verify with real STUN|unimplemented!|todo!|stub implementation|stub impl|placeholder implementation|dummy implementation|fake implementation|mock implementation'
 for file in $(grep -rliE "$markers" crates --include='*.rs' \
         --include='*.java' --include='*.slint' | sort); do
     allowlisted "$file" && continue
