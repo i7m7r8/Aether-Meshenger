@@ -49,11 +49,9 @@
 //!   saw this" instead of shouting into the void. An ack is a
 //!   signed statement by the acknowledger naming its target
 //!   origin; the origin counts each acknowledger once.
-//!   When no live route exists, the app deposits the ack
-//!   (and the alert/cancel itself, for circle members not
-//!   reached live) on the public DHT mailbox, kept seeded
-//!   by the storage-check helper until fetched or expired
-//!   (see `sos_mailbox`) — no server, no peer custody.
+//!   Online-only: when no live route exists the ack (and
+//!   the alert/cancel itself) is not deposited anywhere
+//!   for later delivery — SOS included.
 
 use std::collections::BTreeMap;
 

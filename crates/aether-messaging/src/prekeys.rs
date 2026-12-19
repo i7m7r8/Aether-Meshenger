@@ -312,8 +312,8 @@ impl PrekeyBundle {
         Ok(())
     }
 
-    /// Serialise for transport (direct connection or sealed inside
-    /// a store-and-forward envelope; see module docs on size).
+    /// Serialise for transport over the live direct connection
+    /// only (see module docs on size).
     #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::new();

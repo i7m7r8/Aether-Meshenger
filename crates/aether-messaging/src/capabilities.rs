@@ -63,7 +63,9 @@ pub const LOCAL_CAPABILITIES: &[&str] = &[
     "frame_padding",
     "sealed_sender",
     "relay_forward",
-    "online_only",
+    "sos_dht_mailbox",
+    "dht_mailbox",
+    "media_dht_mailbox",
     "group_call",
     "screen_share",
     "mesh_vpn",
@@ -71,8 +73,10 @@ pub const LOCAL_CAPABILITIES: &[&str] = &[
     "presence",
     "cover_traffic",
     "whiteboard",
+    "whiteboard_text",
     "sos_mesh",
     "sframe_media",
+    "sframe_authorship",
 ];
 
 /// Whether `id` is a well-formed capability id.
@@ -103,6 +107,12 @@ impl CapabilityFrame {
     /// This build's advertisement.
     #[must_use]
     pub fn local(app_version: &str, sent_at_millis: i64) -> Self {
+        // Coarse version only (major.minor): the exact build is
+        // a fingerprint that helps target old-version exploits,
+        // and no peer decision needs the patch level
+        // (external-handoffs audit).
+        let app_version = app_version.split('.').take(2).collect::<Vec<_>>().join(".");
+        let app_version = &app_version;
         let mut capabilities: Vec<String> = LOCAL_CAPABILITIES
             .iter()
             .map(|id| (*id).to_string())
@@ -294,6 +304,14 @@ mod tests {
             capabilities: caps.iter().map(|c| (*c).to_string()).collect(),
             sent_at_millis: at,
         }
+    }
+
+    #[test]
+    fn local_advertisement_coarsens_app_version() {
+        // Exact patch version is a fingerprint; peers only get
+        // major.minor (external-handoffs audit).
+        assert_eq!(CapabilityFrame::local("2.0.7", 1).app_version, "2.0");
+        assert_eq!(CapabilityFrame::local("2", 1).app_version, "2");
     }
 
     #[test]

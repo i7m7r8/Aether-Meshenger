@@ -23,6 +23,15 @@
 //!   inside/outside), confirmed by two consecutive readings,
 //!   with exit hysteresis. A manual/pasted position (unknown
 //!   accuracy) can never trigger an alert.
+//! * **GPX import is local and honest.** A picked file is
+//!   parsed on-device by a bounded, entity-refusing
+//!   tokenizer; imported points carry unknown accuracy,
+//!   so they can never fire a geofence, and nothing is
+//!   uploaded anywhere.
+//! * **GPX export is explicit and private by default.**
+//!   Area-snapped coordinates, no timestamps, trimmed ends;
+//!   exact/times are opt-in, and identifiers, geofences,
+//!   accuracy and source never enter the file.
 //! * **Sender-side precision.** The sharer may snap their
 //!   position to a neighbourhood/city grid *before* it is
 //!   encrypted and sent, with the accuracy honestly inflated to
@@ -291,7 +300,7 @@ impl LocationTrail {
             previous_at = Some(point.at_millis);
         }
         let received = received.max(points.len() as u64);
-        Ok(Self {
+        Some(Self {
             last_accepted: points.last().copied(),
             points,
             total_distance_m,
@@ -345,6 +354,972 @@ impl LocationTrail {
         }
         Some(bearing_deg(prev.lat, prev.lon, last.lat, last.lon))
     }
+}
+
+/// Privacy choices for an explicit GPX trail export.
+///
+/// Exporting is the one deliberate way a trail leaves the
+/// encrypted store / process memory as a plaintext file, so
+/// the defaults are the private ones — area-snapped
+/// coordinates, no timestamps, and both ends trimmed — and
+/// exact coordinates or times require an explicit opt-in.
+/// The file itself contains no peer/conversation/share
+/// identifier, no geofence (fences never export), no
+/// accuracy/source, and no export-time metadata.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpxExportOptions {
+    /// Coordinate precision written to the file. Snapping
+    /// uses the same grids as sender-side share precision.
+    pub precision: SharePrecision,
+    /// Write each point's received time (UTC, second
+    /// precision). Off by default: times reveal routine.
+    pub include_timestamps: bool,
+    /// Omit every point within this distance of either
+    /// original endpoint, so home/work ends can be cut.
+    /// `0.0` keeps the ends. No upper cap; trimming away
+    /// the whole trail is an honest error, never an empty
+    /// file presented as success.
+    pub trim_ends_m: f64,
+}
+
+impl Default for GpxExportOptions {
+    fn default() -> Self {
+        Self {
+            precision: SharePrecision::Neighbourhood,
+            include_timestamps: false,
+            trim_ends_m: 250.0,
+        }
+    }
+}
+
+/// What a GPX export wrote, for an honest status line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpxExportStats {
+    /// Track points written.
+    pub points_written: usize,
+    /// Kept trail points omitted by endpoint trimming or
+    /// snapped-duplicate removal.
+    pub points_omitted: usize,
+    /// Track segments written (split on >5 minute gaps, so
+    /// the file never implies travel across a silence).
+    pub segments: usize,
+}
+
+/// Why a GPX export was refused. Messages never carry
+/// coordinates.
+#[derive(Debug)]
+pub enum GpxExportError {
+    /// The trail has no points.
+    Empty,
+    /// Privacy trimming omitted every point.
+    TrimmedAway,
+    /// Invalid options (e.g. a negative/non-finite trim).
+    InvalidOptions,
+    /// A trail point failed validation.
+    InvalidPoint,
+    /// Writing the file failed.
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for GpxExportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => write!(f, "the trail has no points to export"),
+            Self::TrimmedAway => write!(
+                f,
+                "endpoint trimming removed every point; choose a smaller trim"
+            ),
+            Self::InvalidOptions => write!(f, "invalid GPX export options"),
+            Self::InvalidPoint => write!(f, "the trail contains an invalid point"),
+            Self::Io(error) => write!(f, "could not write the GPX file: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for GpxExportError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for GpxExportError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+/// Gap after which a new GPX track segment starts.
+const GPX_SEGMENT_GAP_MILLIS: u64 = 300_000;
+
+/// RFC 3339 UTC timestamp for unix millis, second
+/// precision (sub-second receipt timing is not exported).
+/// `None` outside the four-digit-year GPX date range.
+fn gpx_timestamp(at_millis: u64) -> Option<String> {
+    let secs = at_millis / 1_000;
+    let days = i64::try_from(secs / 86_400).ok()?;
+    let day_secs = secs % 86_400;
+    // Howard Hinnant's civil-from-days algorithm.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    if !(1970..=9999).contains(&year) {
+        return None;
+    }
+    Some(format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        day_secs / 3_600,
+        (day_secs % 3_600) / 60,
+        day_secs % 60
+    ))
+}
+
+/// Stream a trail as GPX 1.1 under `options`.
+///
+/// Privacy contract: only coordinates (at the chosen
+/// precision) and, when opted in, second-precision times
+/// are written. No names, identifiers, geofences,
+/// accuracy, source, bounds, or export time. Validation
+/// and trimming happen before the first byte, so a refused
+/// export writes nothing; an I/O failure mid-file is the
+/// caller's to delete. Points are streamed one at a time —
+/// an unlimited trail never becomes one giant string.
+///
+/// # Errors
+///
+/// Returns [`GpxExportError`] for an empty trail, a trim
+/// that removes everything, invalid options/points, or a
+/// writer failure.
+pub fn write_gpx<W: std::io::Write>(
+    trail: &LocationTrail,
+    options: GpxExportOptions,
+    writer: &mut W,
+) -> std::result::Result<GpxExportStats, GpxExportError> {
+    if !options.trim_ends_m.is_finite() || options.trim_ends_m < 0.0 {
+        return Err(GpxExportError::InvalidOptions);
+    }
+    let points = trail.points();
+    if points.is_empty() {
+        return Err(GpxExportError::Empty);
+    }
+    // Validate everything before writing anything.
+    let mut previous_at: Option<u64> = None;
+    for point in points {
+        if !point.lat.is_finite()
+            || !(-90.0..=90.0).contains(&point.lat)
+            || !point.lon.is_finite()
+            || !(-180.0..=180.0).contains(&point.lon)
+            || previous_at.is_some_and(|at| point.at_millis < at)
+            || (options.include_timestamps && gpx_timestamp(point.at_millis).is_none())
+        {
+            return Err(GpxExportError::InvalidPoint);
+        }
+        previous_at = Some(point.at_millis);
+    }
+    let first = points[0];
+    let last = points[points.len() - 1];
+    let decimals = match options.precision {
+        SharePrecision::Exact => 7,
+        SharePrecision::Neighbourhood => 5,
+        SharePrecision::City => 4,
+    };
+    // Transform first (snap + trim + dedupe), still without
+    // writing, so TrimmedAway also writes nothing.
+    let mut export_points: Vec<(f64, f64, u64)> = Vec::new();
+    let mut omitted = 0usize;
+    for point in points {
+        if options.trim_ends_m > 0.0
+            && (haversine_m(first.lat, first.lon, point.lat, point.lon) <= options.trim_ends_m
+                || haversine_m(last.lat, last.lon, point.lat, point.lon) <= options.trim_ends_m)
+        {
+            omitted += 1;
+            continue;
+        }
+        // Snap on one grid anchored at the trail's first
+        // latitude: per-point snapping (sender-side) lets
+        // the longitude step drift with latitude, which
+        // would zigzag a straight trail east-west.
+        let grid = options.precision.grid_m();
+        let (snapped_lat, snapped_lon) = if grid <= 0.0 {
+            (point.lat, point.lon)
+        } else {
+            let lat_step = grid / 111_320.0;
+            let lon_step = grid / (111_320.0 * first.lat.to_radians().cos().abs().max(0.01));
+            (
+                ((point.lat / lat_step).round() * lat_step).clamp(-90.0, 90.0),
+                ((point.lon / lon_step).round() * lon_step).clamp(-180.0, 180.0),
+            )
+        };
+        // Snapping can collapse neighbours onto one grid
+        // centre. Without timestamps the repeats carry no
+        // information (and would reveal how long the sharer
+        // stayed), so they are dropped; with timestamps the
+        // user explicitly asked for the time series.
+        if !options.include_timestamps
+            && export_points
+                .last()
+                .is_some_and(|(lat, lon, _)| *lat == snapped_lat && *lon == snapped_lon)
+        {
+            omitted += 1;
+            continue;
+        }
+        export_points.push((snapped_lat, snapped_lon, point.at_millis));
+    }
+    if export_points.is_empty() {
+        return Err(GpxExportError::TrimmedAway);
+    }
+    writeln!(writer, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>")?;
+    writeln!(
+        writer,
+        "<gpx version=\"1.1\" creator=\"AetherMesh\" \
+         xmlns=\"http://www.topografix.com/GPX/1/1\">"
+    )?;
+    writeln!(writer, "  <trk>")?;
+    writeln!(writer, "    <name>Location trail</name>")?;
+    let mut stats = GpxExportStats {
+        points_written: 0,
+        points_omitted: omitted,
+        segments: 0,
+    };
+    let mut previous_at: Option<u64> = None;
+    for (lat, lon, at_millis) in &export_points {
+        let new_segment = previous_at
+            .is_none_or(|previous| at_millis.saturating_sub(previous) > GPX_SEGMENT_GAP_MILLIS);
+        if new_segment {
+            if stats.segments > 0 {
+                writeln!(writer, "    </trkseg>")?;
+            }
+            writeln!(writer, "    <trkseg>")?;
+            stats.segments += 1;
+        }
+        if options.include_timestamps {
+            // Validated above; the fallback is unreachable
+            // and writes no fabricated time.
+            let time = gpx_timestamp(*at_millis).unwrap_or_default();
+            writeln!(
+                writer,
+                "      <trkpt lat=\"{lat:.decimals$}\" lon=\"{lon:.decimals$}\">\
+                 <time>{time}</time></trkpt>"
+            )?;
+        } else {
+            writeln!(
+                writer,
+                "      <trkpt lat=\"{lat:.decimals$}\" lon=\"{lon:.decimals$}\"/>"
+            )?;
+        }
+        stats.points_written += 1;
+        previous_at = Some(*at_millis);
+    }
+    writeln!(writer, "    </trkseg>")?;
+    writeln!(writer, "  </trk>")?;
+    writeln!(writer, "</gpx>")?;
+    writer.flush()?;
+    Ok(stats)
+}
+
+/// A trail as a GPX string under `options` (see
+/// [`write_gpx`] for the privacy contract). Prefer
+/// `write_gpx` to a file for very long trails.
+///
+/// # Errors
+///
+/// Same refusals as [`write_gpx`].
+pub fn trail_to_gpx(
+    trail: &LocationTrail,
+    options: GpxExportOptions,
+) -> std::result::Result<String, GpxExportError> {
+    let mut bytes = Vec::new();
+    write_gpx(trail, options, &mut bytes)?;
+    // GPX output is ASCII by construction.
+    Ok(String::from_utf8(bytes).unwrap_or_default())
+}
+
+/// What a GPX import read, for an honest status line.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GpxImportStats {
+    /// Valid points of the chosen kind (track, else route,
+    /// else waypoints).
+    pub points_read: usize,
+    /// Points kept on the drawn trail after thinning.
+    pub points_kept: usize,
+    /// Points skipped for invalid coordinates.
+    pub points_skipped: usize,
+    /// Track segments (or routes) the points came from.
+    pub segments: usize,
+    /// Whether every kept point carried a real timestamp
+    /// from the file (missing times are filled with the
+    /// import time for ordering only, never presented as
+    /// recorded times).
+    pub has_timestamps: bool,
+    /// Lowest elevation in the file, metres, when present.
+    pub min_elevation_m: Option<f64>,
+    /// Highest elevation in the file, metres, when present.
+    pub max_elevation_m: Option<f64>,
+}
+
+/// A trail imported from a GPX file.
+#[derive(Clone, Debug)]
+pub struct GpxImport {
+    /// The imported trail (manual/unknown accuracy: an
+    /// imported file proves no GPS accuracy, so it can
+    /// never fire a geofence).
+    pub trail: LocationTrail,
+    /// Sanitised track/metadata name from the file, when
+    /// present. Local display only.
+    pub name: Option<String>,
+    /// Import counts for the status line.
+    pub stats: GpxImportStats,
+}
+
+/// Why a GPX import was refused. Messages never carry
+/// coordinates or file contents.
+#[derive(Debug)]
+pub enum GpxImportError {
+    /// Not a GPX document (no `<gpx>` root).
+    NotGpx,
+    /// The document declares a DOCTYPE/ENTITY — refused
+    /// outright, so no external-entity or entity-expansion
+    /// attack surface exists.
+    UnsafeXml,
+    /// No usable track/route/waypoint points.
+    Empty,
+    /// Reading the file failed.
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for GpxImportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotGpx => write!(f, "that file is not a GPX document"),
+            Self::UnsafeXml => write!(f, "that GPX file declares entities and was refused"),
+            Self::Empty => write!(f, "that GPX file has no usable points"),
+            Self::Io(error) => write!(f, "could not read the GPX file: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for GpxImportError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for GpxImportError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+/// One raw point as read, before kind selection/thinning.
+#[derive(Clone, Copy)]
+struct RawGpxPoint {
+    lat: f64,
+    lon: f64,
+    at_millis: Option<u64>,
+    elevation_m: Option<f64>,
+    segment: u32,
+}
+
+/// Which point element a raw point came from. Track points
+/// win, then route points, then waypoints — a file with
+/// both a track and stray waypoints imports the track.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GpxPointKind {
+    Track,
+    Route,
+    Waypoint,
+}
+
+/// Decode the five predefined XML entities plus numeric
+/// character references; anything else is left literal
+/// (entity declarations are refused before this can run).
+fn decode_xml_entities(text: &str) -> String {
+    if !text.contains('&') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('&') {
+        out.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        let Some(end) = tail.find(';').filter(|end| *end <= 12) else {
+            out.push('&');
+            rest = &tail[1..];
+            continue;
+        };
+        let entity = &tail[1..end];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ => entity
+                .strip_prefix("#x")
+                .or_else(|| entity.strip_prefix("#X"))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                .or_else(|| {
+                    entity
+                        .strip_prefix('#')
+                        .and_then(|dec| dec.parse::<u32>().ok())
+                })
+                .and_then(char::from_u32),
+        };
+        match decoded {
+            Some(ch) => out.push(ch),
+            None => out.push_str(&tail[..=end]),
+        }
+        rest = &tail[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Attribute value from a tag body (`lat="…"` / `lon='…'`),
+/// entity-decoded. Attribute names match whole, so `lat`
+/// never matches inside another name.
+fn gpx_attr(tag: &str, name: &str) -> Option<String> {
+    let bytes = tag.as_bytes();
+    let mut idx = 0;
+    while idx < bytes.len() {
+        // Skip to the next attribute-name start.
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        let name_start = idx;
+        while idx < bytes.len()
+            && !bytes[idx].is_ascii_whitespace()
+            && bytes[idx] != b'='
+            && bytes[idx] != b'/'
+        {
+            idx += 1;
+        }
+        let attr_name = &tag[name_start..idx];
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx >= bytes.len() || bytes[idx] != b'=' {
+            // Valueless token (the element name itself, or
+            // junk): move past it and keep scanning.
+            if idx == name_start {
+                idx += 1;
+            }
+            continue;
+        }
+        idx += 1;
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx >= bytes.len() || (bytes[idx] != b'"' && bytes[idx] != b'\'') {
+            return None;
+        }
+        let quote = bytes[idx];
+        idx += 1;
+        let value_start = idx;
+        while idx < bytes.len() && bytes[idx] != quote {
+            idx += 1;
+        }
+        let value = &tag[value_start..idx.min(bytes.len())];
+        idx = (idx + 1).min(bytes.len());
+        if attr_name == name {
+            return Some(decode_xml_entities(value));
+        }
+    }
+    None
+}
+
+/// Parse an RFC 3339 timestamp to unix millis. Accepts
+/// `Z` and numeric offsets, optional fractional seconds;
+/// validates the calendar date (leap years included) and
+/// refuses pre-1970 times rather than wrapping.
+fn parse_rfc3339_millis(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let bytes = text.as_bytes();
+    if bytes.len() < 20 {
+        return None;
+    }
+    let num = |from: usize, len: usize| -> Option<i64> { text.get(from..from + len)?.parse().ok() };
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || (bytes[10] != b'T' && bytes[10] != b't')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let (year, month, day) = (num(0, 4)?, num(5, 2)?, num(8, 2)?);
+    let (hour, minute, second) = (num(11, 2)?, num(14, 2)?, num(17, 2)?);
+    if !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if day < 1 || day > days_in_month {
+        return None;
+    }
+    // Fractional seconds and the zone designator.
+    let mut idx = 19;
+    let mut millis: i64 = 0;
+    if bytes.get(idx) == Some(&b'.') {
+        idx += 1;
+        let start = idx;
+        while bytes.get(idx).is_some_and(u8::is_ascii_digit) {
+            idx += 1;
+        }
+        if idx == start {
+            return None;
+        }
+        let frac = &text[start..idx.min(start + 3)];
+        millis = frac.parse::<i64>().ok()? * 10_i64.pow((3 - frac.len()) as u32);
+    }
+    let offset_secs: i64 = match bytes.get(idx) {
+        Some(b'Z' | b'z') if idx + 1 == bytes.len() => 0,
+        Some(sign @ (b'+' | b'-')) => {
+            let rest = text.get(idx + 1..)?;
+            let (off_hour, off_minute) = match rest.len() {
+                5 if rest.as_bytes()[2] == b':' => (
+                    rest[..2].parse::<i64>().ok()?,
+                    rest[3..].parse::<i64>().ok()?,
+                ),
+                4 => (
+                    rest[..2].parse::<i64>().ok()?,
+                    rest[2..].parse::<i64>().ok()?,
+                ),
+                2 => (rest.parse::<i64>().ok()?, 0),
+                _ => return None,
+            };
+            if off_hour > 23 || off_minute > 59 {
+                return None;
+            }
+            let magnitude = off_hour * 3_600 + off_minute * 60;
+            if *sign == b'-' { -magnitude } else { magnitude }
+        }
+        _ => return None,
+    };
+    // Days from civil (Howard Hinnant's algorithm).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + hour * 3_600 + minute * 60 + second.min(59) - offset_secs;
+    u64::try_from(secs.checked_mul(1_000)?.checked_add(millis)?).ok()
+}
+
+/// Sanitise an imported name for local display: control
+/// characters stripped, whitespace collapsed, length
+/// bounded (a display bound, not a data cap — the trail
+/// itself is unlimited).
+fn sanitise_gpx_name(raw: &str) -> Option<String> {
+    let cleaned: String = decode_xml_entities(raw)
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    Some(collapsed.chars().take(120).collect())
+}
+
+/// Import a trail from a GPX 1.0/1.1 document, streaming.
+///
+/// Track points win, then route points, then waypoints.
+/// The parser is a bounded tokenizer, not a general XML
+/// parser: no DOCTYPE/ENTITY (refused — no XXE or
+/// entity-expansion surface), no external fetches, tag and
+/// text buffers capped, namespaces tolerated by local
+/// name. Points are unlimited; the kept trail thins like
+/// a live one (10 m / 60 s, segment endpoints kept) while
+/// distance accumulates from every point **within** its
+/// segment, so a segment jump never invents travel.
+/// Waypoint-only files import as a point set with zero
+/// distance. Invalid-coordinate points are skipped and
+/// counted, never fatal unless nothing usable remains.
+/// Missing timestamps are filled with `imported_at_millis`
+/// for ordering only and reported via
+/// [`GpxImportStats::has_timestamps`].
+///
+/// # Errors
+///
+/// Returns [`GpxImportError`] for a non-GPX document, an
+/// entity declaration, no usable points, or a read
+/// failure.
+pub fn read_gpx<R: std::io::BufRead>(
+    reader: &mut R,
+    imported_at_millis: u64,
+) -> std::result::Result<GpxImport, GpxImportError> {
+    /// Tag buffer cap (attributes included). A longer tag
+    /// is junk, not a point.
+    const MAX_TAG_BYTES: usize = 8_192;
+    /// Text buffer cap for `<time>`/`<name>`/`<ele>`.
+    const MAX_TEXT_BYTES: usize = 4_096;
+
+    let mut track_points: Vec<RawGpxPoint> = Vec::new();
+    let mut route_points: Vec<RawGpxPoint> = Vec::new();
+    let mut waypoints: Vec<RawGpxPoint> = Vec::new();
+    let mut skipped = 0usize;
+    let mut segment: u32 = 0;
+    let mut in_track = false;
+    let mut seen_gpx = false;
+    let mut current: Option<(GpxPointKind, RawGpxPoint)> = None;
+    let mut text_element: Option<&'static str> = None;
+    let mut track_name: Option<String> = None;
+    let mut metadata_name: Option<String> = None;
+
+    // Streaming tokenizer: text / tag / comment / CDATA.
+    #[derive(PartialEq)]
+    enum Mode {
+        Text,
+        Tag,
+        Comment,
+        Cdata,
+    }
+    let mut mode = Mode::Text;
+    let mut tag: Vec<u8> = Vec::new();
+    let mut text: Vec<u8> = Vec::new();
+    let mut tail: Vec<u8> = Vec::new(); // comment/CDATA end watch
+
+    let process_text = |raw: &[u8],
+                        current: &mut Option<(GpxPointKind, RawGpxPoint)>,
+                        text_element: &Option<&'static str>,
+                        track_name: &mut Option<String>,
+                        metadata_name: &mut Option<String>,
+                        in_track: bool| {
+        let Some(element) = text_element else {
+            return;
+        };
+        let value = String::from_utf8_lossy(raw);
+        match *element {
+            "time" => {
+                if let Some((_, point)) = current {
+                    point.at_millis = parse_rfc3339_millis(&value);
+                }
+            }
+            "ele" => {
+                if let Some((_, point)) = current {
+                    point.elevation_m = value
+                        .trim()
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|ele| ele.is_finite());
+                }
+            }
+            "name" if current.is_none() => {
+                if in_track {
+                    if track_name.is_none() {
+                        *track_name = sanitise_gpx_name(&value);
+                    }
+                } else if metadata_name.is_none() {
+                    *metadata_name = sanitise_gpx_name(&value);
+                }
+            }
+            _ => {}
+        }
+    };
+
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            break;
+        }
+        let mut consumed = 0usize;
+        for &byte in chunk {
+            consumed += 1;
+            match mode {
+                Mode::Text => {
+                    if byte == b'<' {
+                        process_text(
+                            &text,
+                            &mut current,
+                            &text_element,
+                            &mut track_name,
+                            &mut metadata_name,
+                            in_track,
+                        );
+                        text.clear();
+                        tag.clear();
+                        mode = Mode::Tag;
+                    } else if text.len() < MAX_TEXT_BYTES {
+                        text.push(byte);
+                    }
+                }
+                Mode::Tag => {
+                    if byte == b'>' {
+                        mode = Mode::Text;
+                        let raw = String::from_utf8_lossy(&tag).into_owned();
+                        tag.clear();
+                        let body = raw.trim();
+                        if body.starts_with("!DOCTYPE") || body.starts_with("!ENTITY") {
+                            return Err(GpxImportError::UnsafeXml);
+                        }
+                        if body.starts_with('?') || body.starts_with('!') {
+                            continue; // declaration / processing instruction
+                        }
+                        let (closing, body) = match body.strip_prefix('/') {
+                            Some(rest) => (true, rest.trim_start()),
+                            None => (false, body),
+                        };
+                        let self_closing = !closing && body.ends_with('/');
+                        let name_end = body
+                            .find(|ch: char| ch.is_whitespace() || ch == '/')
+                            .unwrap_or(body.len());
+                        let full_name = &body[..name_end];
+                        let local = full_name.rsplit(':').next().unwrap_or(full_name);
+                        if !seen_gpx {
+                            if closing || local != "gpx" {
+                                return Err(GpxImportError::NotGpx);
+                            }
+                            seen_gpx = true;
+                            continue;
+                        }
+                        match (local, closing) {
+                            ("trk", false) => in_track = true,
+                            ("trk", true) => in_track = false,
+                            ("trkseg" | "rte", false) if !self_closing => {
+                                segment = segment.saturating_add(1);
+                            }
+                            ("trkpt" | "rtept" | "wpt", false) => {
+                                let kind = match local {
+                                    "trkpt" => GpxPointKind::Track,
+                                    "rtept" => GpxPointKind::Route,
+                                    _ => GpxPointKind::Waypoint,
+                                };
+                                let lat = gpx_attr(body, "lat")
+                                    .and_then(|value| value.trim().parse::<f64>().ok());
+                                let lon = gpx_attr(body, "lon")
+                                    .and_then(|value| value.trim().parse::<f64>().ok());
+                                match (lat, lon) {
+                                    (Some(lat), Some(lon))
+                                        if lat.is_finite()
+                                            && (-90.0..=90.0).contains(&lat)
+                                            && lon.is_finite()
+                                            && (-180.0..=180.0).contains(&lon) =>
+                                    {
+                                        let point = RawGpxPoint {
+                                            lat,
+                                            lon,
+                                            at_millis: None,
+                                            elevation_m: None,
+                                            segment,
+                                        };
+                                        if self_closing {
+                                            match kind {
+                                                GpxPointKind::Track => track_points.push(point),
+                                                GpxPointKind::Route => route_points.push(point),
+                                                GpxPointKind::Waypoint => waypoints.push(point),
+                                            }
+                                        } else {
+                                            current = Some((kind, point));
+                                        }
+                                    }
+                                    _ => {
+                                        skipped += 1;
+                                        current = None;
+                                    }
+                                }
+                            }
+                            ("trkpt" | "rtept" | "wpt", true) => {
+                                if let Some((kind, point)) = current.take() {
+                                    match kind {
+                                        GpxPointKind::Track => track_points.push(point),
+                                        GpxPointKind::Route => route_points.push(point),
+                                        GpxPointKind::Waypoint => waypoints.push(point),
+                                    }
+                                }
+                                text_element = None;
+                            }
+                            ("time" | "ele" | "name", false) if !self_closing => {
+                                text_element = Some(match local {
+                                    "time" => "time",
+                                    "ele" => "ele",
+                                    _ => "name",
+                                });
+                                text.clear();
+                            }
+                            ("time" | "ele" | "name", true) => {
+                                // Text was processed at '<'.
+                                text_element = None;
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        tag.push(byte);
+                        if tag == b"!--" {
+                            mode = Mode::Comment;
+                            tail.clear();
+                        } else if tag == b"![CDATA[" {
+                            mode = Mode::Cdata;
+                            tail.clear();
+                        } else if tag.len() > MAX_TAG_BYTES {
+                            // Junk tag: drop it and resync on
+                            // the next '<' as text.
+                            tag.clear();
+                            mode = Mode::Text;
+                        }
+                    }
+                }
+                Mode::Comment => {
+                    tail.push(byte);
+                    if tail.len() > 3 {
+                        tail.remove(0);
+                    }
+                    if tail == b"-->" {
+                        tail.clear();
+                        mode = Mode::Text;
+                    }
+                }
+                Mode::Cdata => {
+                    tail.push(byte);
+                    if tail.len() > 3 {
+                        let overflow = tail.remove(0);
+                        if text.len() < MAX_TEXT_BYTES {
+                            text.push(overflow);
+                        }
+                    }
+                    if tail == b"]]>" {
+                        tail.clear();
+                        mode = Mode::Text;
+                    }
+                }
+            }
+        }
+        reader.consume(consumed);
+    }
+    if !seen_gpx {
+        return Err(GpxImportError::NotGpx);
+    }
+    let (mut raw_points, is_waypoints) = if !track_points.is_empty() {
+        (track_points, false)
+    } else if !route_points.is_empty() {
+        (route_points, false)
+    } else if !waypoints.is_empty() {
+        (waypoints, true)
+    } else {
+        return Err(GpxImportError::Empty);
+    };
+    let points_read = raw_points.len();
+    let segments = {
+        let mut ids: Vec<u32> = raw_points.iter().map(|point| point.segment).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids.len()
+    };
+    let has_timestamps = raw_points.iter().all(|point| point.at_millis.is_some());
+    let (mut min_elevation, mut max_elevation): (Option<f64>, Option<f64>) = (None, None);
+    for point in &raw_points {
+        if let Some(ele) = point.elevation_m {
+            min_elevation = Some(min_elevation.map_or(ele, |min: f64| min.min(ele)));
+            max_elevation = Some(max_elevation.map_or(ele, |max: f64| max.max(ele)));
+        }
+    }
+    // Distance from every point, within segments only, in
+    // file order — a segment jump is not travel, and a
+    // waypoint set has no route at all.
+    let mut distance_m = 0.0;
+    if !is_waypoints {
+        for pair in raw_points.windows(2) {
+            if pair[0].segment == pair[1].segment {
+                distance_m += haversine_m(pair[0].lat, pair[0].lon, pair[1].lat, pair[1].lon);
+            }
+        }
+    }
+    // Chronological order when the file carries times;
+    // otherwise file order with the import time filling
+    // gaps for ordering only.
+    if has_timestamps {
+        raw_points.sort_by_key(|point| point.at_millis.unwrap_or(0));
+    }
+    let mut previous_at = imported_at_millis;
+    let mut kept: Vec<TrailPoint> = Vec::new();
+    let total = raw_points.len();
+    for (idx, raw) in raw_points.into_iter().enumerate() {
+        let at_millis =
+            raw.at_millis
+                .unwrap_or(previous_at)
+                .max(if has_timestamps { 0 } else { previous_at });
+        previous_at = at_millis;
+        let point = TrailPoint {
+            lat: raw.lat,
+            lon: raw.lon,
+            // Unknown accuracy, honestly: an imported file
+            // proves no fix quality, and manual points can
+            // never fire a geofence.
+            accuracy_meters: MAX_LOCATION_ACCURACY_METERS,
+            source: LocationSource::Manual,
+            at_millis,
+        };
+        let segment_end = idx + 1 == total;
+        let keep = match kept.last() {
+            None => true,
+            Some(prev) => {
+                segment_end
+                    || haversine_m(prev.lat, prev.lon, point.lat, point.lon) >= MIN_POINT_SPACING_M
+                    || point.at_millis.saturating_sub(prev.at_millis) >= MIN_POINT_INTERVAL_MILLIS
+            }
+        };
+        if keep {
+            kept.push(point);
+        }
+    }
+    // Segment endpoints in the middle of the file: the
+    // thinning above keeps spacing/interval points; a
+    // segment's last point before a jump may thin out,
+    // which only shortens the drawn line, never invents
+    // one. Distance already counted every point.
+    let points_kept = kept.len();
+    let trail = LocationTrail::restore(kept, distance_m, points_read as u64)
+        .ok_or(GpxImportError::Empty)?;
+    Ok(GpxImport {
+        trail,
+        name: track_name.or(metadata_name),
+        stats: GpxImportStats {
+            points_read,
+            points_kept,
+            points_skipped: skipped,
+            segments,
+            has_timestamps,
+            min_elevation_m: min_elevation,
+            max_elevation_m: max_elevation,
+        },
+    })
+}
+
+/// Import a trail from a GPX string (see [`read_gpx`]).
+/// Prefer `read_gpx` over a buffered file for large
+/// trails — the file never becomes one giant string.
+///
+/// # Errors
+///
+/// Same refusals as [`read_gpx`].
+pub fn gpx_to_trail(
+    text: &str,
+    imported_at_millis: u64,
+) -> std::result::Result<GpxImport, GpxImportError> {
+    read_gpx(
+        &mut std::io::Cursor::new(text.as_bytes()),
+        imported_at_millis,
+    )
 }
 
 /// Local tangent-plane projection for drawing a trail map
@@ -983,5 +1958,231 @@ mod tests {
         assert!(map.width_m >= 120.0);
         let (x, y) = map.project(23.8103, 90.4125);
         assert!((x - 0.5).abs() < 1e-9 && (y - 0.5).abs() < 1e-9);
+    }
+    #[test]
+    fn gpx_export_defaults_are_private_and_identifier_free() {
+        // ~1.1 km north walk; defaults snap to the area
+        // grid, drop times, and trim 250 m from both ends.
+        let mut trail = LocationTrail::new();
+        for i in 0..12u64 {
+            trail.record(point(23.8103 + i as f64 * 0.001, 90.4125, 8.0, i * 30_000));
+        }
+        let mut bytes = Vec::new();
+        let stats = write_gpx(&trail, GpxExportOptions::default(), &mut bytes).unwrap();
+        let gpx = String::from_utf8(bytes).unwrap();
+        assert!(gpx.starts_with("<?xml version=\"1.0\""));
+        assert!(gpx.contains("<gpx version=\"1.1\" creator=\"AetherMesh\""));
+        assert!(gpx.contains("<name>Location trail</name>"));
+        // No times, accuracy, source, bounds, or metadata.
+        for forbidden in [
+            "<time>",
+            "accuracy",
+            "source",
+            "<bounds",
+            "<metadata",
+            "Home",
+        ] {
+            assert!(!gpx.contains(forbidden), "{forbidden} in {gpx}");
+        }
+        // Endpoints are trimmed and written points are
+        // snapped (the exact start coordinate never appears).
+        assert!(stats.points_omitted >= 4, "{stats:?}");
+        assert!(stats.points_written >= 1);
+        assert_eq!(stats.points_written + stats.points_omitted, 12);
+        assert!(!gpx.contains("23.8103000"));
+        assert_eq!(gpx.matches("<trkpt ").count(), stats.points_written);
+        // One fixed snap grid: a due-north trail keeps one
+        // longitude instead of zigzagging east-west.
+        let lons: std::collections::HashSet<&str> = gpx
+            .split("lon=\"")
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next())
+            .collect();
+        assert_eq!(lons.len(), 1, "{lons:?}");
+        // Defaults really are the private choices.
+        let defaults = GpxExportOptions::default();
+        assert_eq!(defaults.precision, SharePrecision::Neighbourhood);
+        assert!(!defaults.include_timestamps);
+        assert_eq!(defaults.trim_ends_m, 250.0);
+    }
+
+    #[test]
+    fn gpx_export_exact_times_and_segments_are_opt_in() {
+        let mut trail = LocationTrail::new();
+        // 2026-12-19T10:00:00Z, then +60 s, then a >5 min
+        // silence that must split the segment.
+        trail.record(point(23.8103, 90.4125, 8.0, 1_797_674_400_000));
+        trail.record(point(23.8203, 90.4125, 8.0, 1_797_674_460_000));
+        trail.record(point(23.8303, 90.4125, 8.0, 1_797_675_060_000));
+        let options = GpxExportOptions {
+            precision: SharePrecision::Exact,
+            include_timestamps: true,
+            trim_ends_m: 0.0,
+        };
+        let mut bytes = Vec::new();
+        let stats = write_gpx(&trail, options, &mut bytes).unwrap();
+        let gpx = String::from_utf8(bytes).unwrap();
+        assert_eq!(stats.points_written, 3);
+        assert_eq!(stats.points_omitted, 0);
+        assert_eq!(stats.segments, 2);
+        assert!(
+            gpx.contains("lat=\"23.8103000\" lon=\"90.4125000\""),
+            "{gpx}"
+        );
+        assert!(gpx.contains("<time>2026-12-19T10:00:00Z</time>"), "{gpx}");
+        assert_eq!(gpx.matches("<trkseg>").count(), 2);
+        // String convenience agrees.
+        assert_eq!(trail_to_gpx(&trail, options).unwrap(), gpx);
+        // Timestamp conversion edges.
+        assert_eq!(gpx_timestamp(0).unwrap(), "1970-01-01T00:00:00Z");
+        assert_eq!(
+            gpx_timestamp(951_782_400_000).unwrap(),
+            "2000-02-29T00:00:00Z"
+        );
+    }
+
+    #[test]
+    fn gpx_export_refusals_write_nothing() {
+        let empty = LocationTrail::new();
+        let mut bytes = Vec::new();
+        assert!(matches!(
+            write_gpx(&empty, GpxExportOptions::default(), &mut bytes),
+            Err(GpxExportError::Empty)
+        ));
+        assert!(bytes.is_empty());
+        // A short trail trimmed from both ends: honest
+        // refusal, not an empty "success" file.
+        let mut short = LocationTrail::new();
+        short.record(point(23.8103, 90.4125, 8.0, 0));
+        short.record(point(23.8113, 90.4125, 8.0, 60_000));
+        assert!(matches!(
+            write_gpx(&short, GpxExportOptions::default(), &mut bytes),
+            Err(GpxExportError::TrimmedAway)
+        ));
+        assert!(bytes.is_empty());
+        // Bad options refuse too; no trim exports the short
+        // trail fine (city snap dedupes without times).
+        let bad = GpxExportOptions {
+            trim_ends_m: -1.0,
+            ..GpxExportOptions::default()
+        };
+        assert!(matches!(
+            write_gpx(&short, bad, &mut bytes),
+            Err(GpxExportError::InvalidOptions)
+        ));
+        let city = GpxExportOptions {
+            precision: SharePrecision::City,
+            include_timestamps: false,
+            trim_ends_m: 0.0,
+        };
+        let stats = write_gpx(&short, city, &mut bytes).unwrap();
+        assert_eq!(stats.points_written + stats.points_omitted, 2);
+    }
+
+    #[test]
+    fn gpx_import_round_trips_export_and_reads_foreign_files() {
+        // Our own exact+times export imports back.
+        let mut trail = LocationTrail::new();
+        trail.record(point(23.8103, 90.4125, 8.0, 1_700_000_000_000));
+        trail.record(point(23.8203, 90.4125, 8.0, 1_700_000_120_000));
+        let gpx = trail_to_gpx(
+            &trail,
+            GpxExportOptions {
+                precision: SharePrecision::Exact,
+                include_timestamps: true,
+                trim_ends_m: 0.0,
+            },
+        )
+        .unwrap();
+        let imported = gpx_to_trail(&gpx, 1_800_000_000_000).unwrap();
+        assert_eq!(imported.stats.points_read, 2);
+        assert!(imported.stats.has_timestamps);
+        assert_eq!(imported.trail.points()[0].at_millis, 1_700_000_000_000);
+        assert!(imported.trail.distance_m() > 1_000.0);
+        // Imported points are manual/unknown-accuracy.
+        assert_eq!(imported.trail.points()[0].source, LocationSource::Manual);
+
+        // Foreign file: namespace prefixes, entities, offset
+        // times, elevation, two segments (the jump between
+        // segments is not travel), one invalid point skipped,
+        // stray waypoint ignored because a track exists.
+        let foreign = r#"<?xml version="1.0"?>
+<g:gpx version="1.1" xmlns:g="http://www.topografix.com/GPX/1/1">
+ <g:metadata><g:name>Meta &amp; name</g:name></g:metadata>
+ <g:wpt lat="0" lon="0"/>
+ <g:trk><g:name>Morning &lt;walk&gt;</g:name>
+  <g:trkseg>
+   <g:trkpt lat="23.8103" lon="90.4125"><g:ele>12.5</g:ele><g:time>2026-12-19T06:00:00+06:00</g:time></g:trkpt>
+   <g:trkpt lat="91" lon="90.4125"/>
+   <g:trkpt lat='23.8203' lon='90.4125'><g:ele>20</g:ele><g:time>2026-12-19T06:02:00.500+06:00</g:time></g:trkpt>
+  </g:trkseg>
+  <g:trkseg>
+   <g:trkpt lat="24.8103" lon="90.4125"><g:time>2026-12-19T07:00:00Z</g:time></g:trkpt>
+   <g:trkpt lat="24.8203" lon="90.4125"><g:time>2026-12-19T07:02:00Z</g:time></g:trkpt>
+  </g:trkseg>
+ </g:trk>
+</g:gpx>"#;
+        let imported = gpx_to_trail(foreign, 0).unwrap();
+        assert_eq!(imported.name.as_deref(), Some("Morning <walk>"));
+        assert_eq!(imported.stats.points_read, 4);
+        assert_eq!(imported.stats.points_skipped, 1);
+        assert_eq!(imported.stats.segments, 2);
+        assert_eq!(imported.stats.min_elevation_m, Some(12.5));
+        assert_eq!(imported.stats.max_elevation_m, Some(20.0));
+        // Two ~1.1 km segments; the ~111 km jump is excluded.
+        assert!(
+            (2_000.0..2_400.0).contains(&imported.trail.distance_m()),
+            "{}",
+            imported.trail.distance_m()
+        );
+        // +06:00 offset honoured: 06:00+06 == 00:00Z.
+        assert_eq!(
+            imported.trail.points()[0].at_millis,
+            parse_rfc3339_millis("2026-12-19T00:00:00Z").unwrap()
+        );
+    }
+
+    #[test]
+    fn gpx_import_route_waypoint_and_no_time_fallbacks() {
+        // Route-only file, no times: import time fills
+        // ordering, has_timestamps says so honestly.
+        let route = r#"<gpx version="1.1"><rte><name>Plan</name>
+          <rtept lat="23.8103" lon="90.4125"/>
+          <rtept lat="23.8203" lon="90.4125"/></rte></gpx>"#;
+        let imported = gpx_to_trail(route, 123_456).unwrap();
+        assert_eq!(imported.name.as_deref(), Some("Plan"));
+        assert!(!imported.stats.has_timestamps);
+        assert_eq!(imported.trail.points()[0].at_millis, 123_456);
+        assert!(imported.trail.distance_m() > 1_000.0);
+        // Waypoint-only: a point set, zero invented route.
+        let wpts =
+            r#"<gpx><wpt lat="23.8103" lon="90.4125"/><wpt lat="24.8103" lon="90.4125"/></gpx>"#;
+        let imported = gpx_to_trail(wpts, 1).unwrap();
+        assert_eq!(imported.stats.points_read, 2);
+        assert_eq!(imported.trail.distance_m(), 0.0);
+    }
+
+    #[test]
+    fn gpx_import_refuses_entities_and_non_gpx() {
+        // XXE / entity expansion: refused before any point.
+        let xxe = r#"<?xml version="1.0"?><!DOCTYPE gpx [<!ENTITY x SYSTEM "file:///etc/passwd">]>
+          <gpx><trk><trkseg><trkpt lat="1" lon="2"/></trkseg></trk></gpx>"#;
+        assert!(matches!(
+            gpx_to_trail(xxe, 0),
+            Err(GpxImportError::UnsafeXml)
+        ));
+        assert!(matches!(
+            gpx_to_trail("<html><body>hi</body></html>", 0),
+            Err(GpxImportError::NotGpx)
+        ));
+        assert!(matches!(
+            gpx_to_trail("<gpx version=\"1.1\"></gpx>", 0),
+            Err(GpxImportError::Empty)
+        ));
+        assert!(matches!(gpx_to_trail("", 0), Err(GpxImportError::NotGpx)));
+        // Calendar validation: 2026 is not a leap year.
+        assert!(parse_rfc3339_millis("2026-02-29T00:00:00Z").is_none());
+        assert!(parse_rfc3339_millis("2024-02-29T00:00:00Z").is_some());
+        assert!(parse_rfc3339_millis("2026-13-01T00:00:00Z").is_none());
     }
 }

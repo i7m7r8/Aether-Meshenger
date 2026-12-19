@@ -69,9 +69,44 @@ pub const CANVAS_WIDTH_MAX: u32 = 500;
 pub const SNAPSHOT_POINTS_PER_CHUNK: usize = 2048;
 /// Tombstone ids carried by one snapshot chunk frame.
 pub const SNAPSHOT_TOMBSTONES_PER_CHUNK: usize = 512;
+/// Characters carried by one text piece frame. A transport
+/// chunk size, not a feature limit: a text label of any
+/// length is simply more pieces (like stroke segments).
+pub const TEXT_CHARS_PER_PIECE: usize = 1024;
+/// Text characters carried by one snapshot chunk frame.
+pub const SNAPSHOT_TEXT_CHARS_PER_CHUNK: usize = 4096;
+/// Smallest/largest text size, normalised units (100 = 1%
+/// of board width). The top is the board itself — a
+/// physical bound, not a feature cap.
+pub const CANVAS_TEXT_SIZE_MIN: u32 = 10;
+/// See [`CANVAS_TEXT_SIZE_MIN`].
+pub const CANVAS_TEXT_SIZE_MAX: u32 = 10_000;
 
 /// One normalised point, `0..=CANVAS_COORD_MAX` per axis.
 pub type CanvasPoint = [i32; 2];
+
+/// Deserialise a `BTreeMap<u32, V>` from JSON object keys.
+/// Plain derive works standalone, but `CanvasOp` is an
+/// internally-tagged enum: serde buffers its content and
+/// integer map keys then arrive as strings and fail
+/// (`invalid type: string "0", expected u32`) — which
+/// made every snapshot frame unparseable on receipt.
+/// Parsing the string keys explicitly fixes the wire
+/// without changing it (JSON keys were strings already).
+fn de_u32_map<'de, D, V>(deserializer: D) -> std::result::Result<BTreeMap<u32, V>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    V: Deserialize<'de>,
+{
+    let raw = BTreeMap::<String, V>::deserialize(deserializer)?;
+    raw.into_iter()
+        .map(|(key, value)| {
+            key.parse::<u32>()
+                .map(|index| (index, value))
+                .map_err(serde::de::Error::custom)
+        })
+        .collect()
+}
 
 /// One stroke on a board. Segments keyed by segment index
 /// so out-of-order delivery still renders in draw order.
@@ -88,6 +123,7 @@ pub struct CanvasStroke {
     /// Stroke width, normalised units.
     pub width: u32,
     /// Point segments by segment index.
+    #[serde(deserialize_with = "de_u32_map")]
     pub segments: BTreeMap<u32, Vec<CanvasPoint>>,
     /// Unix millis the stroke started (render order).
     pub started_millis: u64,
@@ -126,6 +162,66 @@ impl CanvasStroke {
     }
 }
 
+/// One text label on a board: typed text placed at a
+/// normalised position, a first-class board item beside
+/// strokes (same author/epoch/tombstone/clear rules).
+/// Content arrives in numbered pieces so a label of any
+/// length is many frames, applied idempotently in any
+/// order — never count- or length-capped.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanvasText {
+    /// Text id (random, chosen by the author).
+    pub id: Uuid,
+    /// Author peer id. Only the author may erase it.
+    pub author: String,
+    /// Epoch the text was placed in.
+    pub epoch: u64,
+    /// Text colour, `0xRRGGBB`.
+    pub color: u32,
+    /// Font size, normalised units (100 = 1% of board).
+    pub size: u32,
+    /// Top-left position, normalised coordinates.
+    pub position: CanvasPoint,
+    /// Content pieces by piece index.
+    #[serde(deserialize_with = "de_u32_map")]
+    pub pieces: BTreeMap<u32, String>,
+    /// Unix millis the text was placed (render order).
+    pub started_millis: u64,
+}
+
+impl CanvasText {
+    /// The assembled label text in piece order. Pieces
+    /// still in flight simply leave a gap until they land.
+    #[must_use]
+    pub fn text(&self) -> String {
+        self.pieces.values().cloned().collect()
+    }
+}
+
+/// Whether one character may appear in a text label.
+/// Newlines/tabs are layout; other control characters and
+/// bidi override/isolate controls are refused (they can
+/// visually reorder a label into saying something else).
+/// ZWJ/ZWNJ stay: Bengali conjuncts need them.
+#[must_use]
+pub fn canvas_text_char_ok(ch: char) -> bool {
+    if ch == '\n' || ch == '\t' {
+        return true;
+    }
+    if ch.is_control() {
+        return false;
+    }
+    !matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Whether a whole text piece is well-formed.
+#[must_use]
+pub fn canvas_text_piece_ok(piece: &str) -> bool {
+    !piece.is_empty()
+        && piece.chars().count() <= TEXT_CHARS_PER_PIECE
+        && piece.chars().all(canvas_text_char_ok)
+}
+
 /// One whiteboard operation on the wire.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -151,7 +247,30 @@ pub enum CanvasOp {
         /// Unix millis the stroke started.
         started_millis: u64,
     },
-    /// Erase one stroke (author only).
+    /// One piece of a text label (piece 0 creates it).
+    TextPiece {
+        /// Conversation the board belongs to.
+        conversation_id: Uuid,
+        /// Text id.
+        text_id: Uuid,
+        /// Author peer id (must equal the frame sender).
+        author: String,
+        /// Epoch the text was placed in.
+        epoch: u64,
+        /// Text colour, `0xRRGGBB`.
+        color: u32,
+        /// Font size, normalised units.
+        size: u32,
+        /// Top-left position, normalised coordinates.
+        position: CanvasPoint,
+        /// Piece index within the label.
+        piece: u32,
+        /// Characters in this piece.
+        text: String,
+        /// Unix millis the text was placed.
+        started_millis: u64,
+    },
+    /// Erase one stroke or text label (author only).
     Erase {
         /// Conversation the board belongs to.
         conversation_id: Uuid,
@@ -199,7 +318,11 @@ pub enum CanvasOp {
         total: u32,
         /// Stroke pieces in this chunk (whole segments).
         strokes: Vec<CanvasStroke>,
-        /// Erased stroke ids in this chunk (tombstones).
+        /// Text pieces in this chunk (whole pieces).
+        /// Defaulted so older builds' chunks still parse.
+        #[serde(default)]
+        texts: Vec<CanvasText>,
+        /// Erased item ids in this chunk (tombstones).
         tombstones: Vec<Uuid>,
     },
     /// Legacy whole-board snapshot in one frame, kept so
@@ -216,7 +339,10 @@ pub enum CanvasOp {
         epoch: u64,
         /// Live strokes at that epoch.
         strokes: Vec<CanvasStroke>,
-        /// Erased stroke ids (tombstones).
+        /// Live text labels at that epoch.
+        #[serde(default)]
+        texts: Vec<CanvasText>,
+        /// Erased item ids (tombstones).
         tombstones: Vec<Uuid>,
     },
 }
@@ -227,6 +353,9 @@ impl CanvasOp {
     pub fn conversation_id(&self) -> Uuid {
         match self {
             Self::Segment {
+                conversation_id, ..
+            }
+            | Self::TextPiece {
                 conversation_id, ..
             }
             | Self::Erase {
@@ -253,6 +382,7 @@ impl CanvasOp {
     pub fn author(&self) -> &str {
         match self {
             Self::Segment { author, .. }
+            | Self::TextPiece { author, .. }
             | Self::Erase { author, .. }
             | Self::Clear { author, .. }
             | Self::SyncRequest { author, .. }
@@ -297,6 +427,8 @@ impl CanvasOp {
 pub enum CanvasOutcome {
     /// A segment was stored (new stroke or continuation).
     SegmentApplied,
+    /// A text piece was stored (new label or continuation).
+    TextApplied,
     /// The stroke was erased (tombstone recorded).
     Erased,
     /// The board cleared to a newer epoch.
@@ -326,6 +458,10 @@ pub struct CanvasBoard {
     pub epoch: u64,
     /// Live strokes by id.
     pub strokes: HashMap<Uuid, CanvasStroke>,
+    /// Live text labels by id. Defaulted so boards saved
+    /// before the text tool still load.
+    #[serde(default)]
+    pub texts: HashMap<Uuid, CanvasText>,
     /// Erased stroke ids. Kept so late segments of an
     /// erased stroke cannot resurrect it. Cleared with
     /// the epoch (old-epoch strokes drop by epoch anyway).
@@ -346,6 +482,19 @@ impl CanvasBoard {
         strokes
     }
 
+    /// Live text labels in render order (placed time,
+    /// then id tie-break, same rule as strokes).
+    #[must_use]
+    pub fn ordered_texts(&self) -> Vec<&CanvasText> {
+        let mut texts: Vec<&CanvasText> = self.texts.values().collect();
+        texts.sort_by(|a, b| {
+            a.started_millis
+                .cmp(&b.started_millis)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        texts
+    }
+
     /// The author's most recent live stroke, for undo.
     #[must_use]
     pub fn last_stroke_by(&self, author: &str) -> Option<Uuid> {
@@ -354,6 +503,30 @@ impl CanvasBoard {
             .rev()
             .find(|stroke| stroke.author == author)
             .map(|stroke| stroke.id)
+    }
+
+    /// The author's most recent live item (stroke or text
+    /// label), for undo — one undo stack over both tools.
+    #[must_use]
+    pub fn last_item_by(&self, author: &str) -> Option<Uuid> {
+        let stroke = self
+            .ordered_strokes()
+            .into_iter()
+            .rev()
+            .find(|stroke| stroke.author == author)
+            .map(|stroke| (stroke.started_millis, stroke.id));
+        let text = self
+            .ordered_texts()
+            .into_iter()
+            .rev()
+            .find(|text| text.author == author)
+            .map(|text| (text.started_millis, text.id));
+        match (stroke, text) {
+            (Some(a), Some(b)) => Some(if a >= b { a.1 } else { b.1 }),
+            (Some(a), None) => Some(a.1),
+            (None, Some(b)) => Some(b.1),
+            (None, None) => None,
+        }
     }
 
     /// Bounded snapshot chunk ops carrying this whole
@@ -370,10 +543,10 @@ impl CanvasBoard {
     /// chunks, never a refused or oversized frame.
     #[must_use]
     pub fn snapshot_ops(&self, conversation_id: Uuid, author: &str) -> Vec<CanvasOp> {
-        let mut chunks: Vec<(Vec<CanvasStroke>, Vec<Uuid>)> = Vec::new();
+        let mut chunks: Vec<(Vec<CanvasStroke>, Vec<CanvasText>, Vec<Uuid>)> = Vec::new();
         let tombstones: Vec<Uuid> = self.tombstones.iter().copied().collect();
         for group in tombstones.chunks(SNAPSHOT_TOMBSTONES_PER_CHUNK) {
-            chunks.push((Vec::new(), group.to_vec()));
+            chunks.push((Vec::new(), Vec::new(), group.to_vec()));
         }
         let mut current: Vec<CanvasStroke> = Vec::new();
         let mut current_points = 0usize;
@@ -393,7 +566,7 @@ impl CanvasBoard {
                             },
                         ));
                     }
-                    chunks.push((std::mem::take(&mut current), Vec::new()));
+                    chunks.push((std::mem::take(&mut current), Vec::new(), Vec::new()));
                     current_points = 0;
                 }
                 piece.segments.insert(*index, points.clone());
@@ -406,24 +579,61 @@ impl CanvasBoard {
                 current.push(piece);
             }
         }
-        if !current.is_empty() || chunks.is_empty() {
-            chunks.push((current, Vec::new()));
+        if !current.is_empty() {
+            chunks.push((current, Vec::new(), Vec::new()));
+        }
+        // Text labels chunk by characters, split at piece
+        // boundaries, after the stroke chunks.
+        let mut current_texts: Vec<CanvasText> = Vec::new();
+        let mut current_chars = 0usize;
+        for text in self.ordered_texts() {
+            let mut piece = CanvasText {
+                pieces: BTreeMap::new(),
+                ..text.clone()
+            };
+            for (index, content) in &text.pieces {
+                let chars = content.chars().count();
+                if current_chars > 0 && current_chars + chars > SNAPSHOT_TEXT_CHARS_PER_CHUNK {
+                    if !piece.pieces.is_empty() {
+                        current_texts.push(std::mem::replace(
+                            &mut piece,
+                            CanvasText {
+                                pieces: BTreeMap::new(),
+                                ..text.clone()
+                            },
+                        ));
+                    }
+                    chunks.push((Vec::new(), std::mem::take(&mut current_texts), Vec::new()));
+                    current_chars = 0;
+                }
+                piece.pieces.insert(*index, content.clone());
+                current_chars += chars;
+            }
+            if !piece.pieces.is_empty() || text.pieces.is_empty() {
+                current_texts.push(piece);
+            }
+        }
+        if !current_texts.is_empty() || chunks.is_empty() {
+            chunks.push((Vec::new(), current_texts, Vec::new()));
         }
         let snapshot_id = Uuid::new_v4();
         let total = u32::try_from(chunks.len()).unwrap_or(u32::MAX);
         chunks
             .into_iter()
             .enumerate()
-            .map(|(index, (strokes, tombstones))| CanvasOp::SnapshotChunk {
-                conversation_id,
-                author: author.to_string(),
-                epoch: self.epoch,
-                snapshot_id,
-                index: u32::try_from(index).unwrap_or(u32::MAX),
-                total,
-                strokes,
-                tombstones,
-            })
+            .map(
+                |(index, (strokes, texts, tombstones))| CanvasOp::SnapshotChunk {
+                    conversation_id,
+                    author: author.to_string(),
+                    epoch: self.epoch,
+                    snapshot_id,
+                    index: u32::try_from(index).unwrap_or(u32::MAX),
+                    total,
+                    strokes,
+                    texts,
+                    tombstones,
+                },
+            )
             .collect()
     }
 
@@ -438,6 +648,7 @@ impl CanvasBoard {
             author: author.to_string(),
             epoch: self.epoch,
             strokes: self.ordered_strokes().into_iter().cloned().collect(),
+            texts: self.ordered_texts().into_iter().cloned().collect(),
             tombstones: self.tombstones.iter().copied().collect(),
         }
     }
@@ -471,6 +682,28 @@ impl CanvasBoard {
                 points,
                 *started_millis,
             ),
+            CanvasOp::TextPiece {
+                text_id,
+                author,
+                epoch,
+                color,
+                size,
+                position,
+                piece,
+                text,
+                started_millis,
+                ..
+            } => self.apply_text_piece(
+                *text_id,
+                author,
+                *epoch,
+                *color,
+                *size,
+                *position,
+                *piece,
+                text,
+                *started_millis,
+            ),
             CanvasOp::Erase {
                 stroke_id, author, ..
             } => {
@@ -484,7 +717,13 @@ impl CanvasBoard {
                         return CanvasOutcome::NotAuthor;
                     }
                 }
+                if let Some(text) = self.texts.get(stroke_id) {
+                    if text.author != *author {
+                        return CanvasOutcome::NotAuthor;
+                    }
+                }
                 self.strokes.remove(stroke_id);
+                self.texts.remove(stroke_id);
                 if self.tombstones.insert(*stroke_id) {
                     CanvasOutcome::Erased
                 } else {
@@ -497,6 +736,7 @@ impl CanvasBoard {
                 }
                 self.epoch = *epoch;
                 self.strokes.clear();
+                self.texts.clear();
                 self.tombstones.clear();
                 CanvasOutcome::Cleared
             }
@@ -506,20 +746,22 @@ impl CanvasBoard {
                 index,
                 total,
                 strokes,
+                texts,
                 tombstones,
                 ..
             } => {
                 if *total == 0 || index >= total {
                     return CanvasOutcome::Invalid;
                 }
-                self.merge_snapshot(*epoch, strokes, tombstones)
+                self.merge_snapshot(*epoch, strokes, texts, tombstones)
             }
             CanvasOp::Snapshot {
                 epoch,
                 strokes,
+                texts,
                 tombstones,
                 ..
-            } => self.merge_snapshot(*epoch, strokes, tombstones),
+            } => self.merge_snapshot(*epoch, strokes, texts, tombstones),
         }
     }
 
@@ -554,6 +796,7 @@ impl CanvasBoard {
             // rather than rejecting their drawing.
             self.epoch = epoch;
             self.strokes.clear();
+            self.texts.clear();
             self.tombstones.clear();
         }
         if self.tombstones.contains(&stroke_id) {
@@ -581,10 +824,65 @@ impl CanvasBoard {
         CanvasOutcome::SegmentApplied
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn apply_text_piece(
+        &mut self,
+        text_id: Uuid,
+        author: &str,
+        epoch: u64,
+        color: u32,
+        size: u32,
+        position: CanvasPoint,
+        piece: u32,
+        text: &str,
+        started_millis: u64,
+    ) -> CanvasOutcome {
+        if !(CANVAS_TEXT_SIZE_MIN..=CANVAS_TEXT_SIZE_MAX).contains(&size)
+            || !(0..=CANVAS_COORD_MAX).contains(&position[0])
+            || !(0..=CANVAS_COORD_MAX).contains(&position[1])
+            || !canvas_text_piece_ok(text)
+        {
+            return CanvasOutcome::Invalid;
+        }
+        if epoch < self.epoch {
+            return CanvasOutcome::StaleEpoch;
+        }
+        if epoch > self.epoch {
+            // Same rule as segments: adopt the newer epoch
+            // (a clear we missed) instead of rejecting.
+            self.epoch = epoch;
+            self.strokes.clear();
+            self.texts.clear();
+            self.tombstones.clear();
+        }
+        if self.tombstones.contains(&text_id) {
+            return CanvasOutcome::Duplicate;
+        }
+        let label = self.texts.entry(text_id).or_insert_with(|| CanvasText {
+            id: text_id,
+            author: author.to_string(),
+            epoch,
+            color,
+            size,
+            position,
+            pieces: BTreeMap::new(),
+            started_millis,
+        });
+        if label.author != author {
+            return CanvasOutcome::NotAuthor;
+        }
+        if label.pieces.contains_key(&piece) {
+            return CanvasOutcome::Duplicate;
+        }
+        label.pieces.insert(piece, text.to_string());
+        CanvasOutcome::TextApplied
+    }
+
     fn merge_snapshot(
         &mut self,
         epoch: u64,
         strokes: &[CanvasStroke],
+        texts: &[CanvasText],
         tombstones: &[Uuid],
     ) -> CanvasOutcome {
         if epoch < self.epoch {
@@ -593,11 +891,13 @@ impl CanvasBoard {
         if epoch > self.epoch {
             self.epoch = epoch;
             self.strokes.clear();
+            self.texts.clear();
             self.tombstones.clear();
         }
         for id in tombstones {
             self.tombstones.insert(*id);
             self.strokes.remove(id);
+            self.texts.remove(id);
         }
         for incoming in strokes {
             if incoming.epoch != self.epoch || self.tombstones.contains(&incoming.id) {
@@ -632,6 +932,36 @@ impl CanvasBoard {
                 }
                 None => {
                     self.strokes.insert(incoming.id, incoming.clone());
+                }
+            }
+        }
+        for incoming in texts {
+            if incoming.epoch != self.epoch || self.tombstones.contains(&incoming.id) {
+                continue;
+            }
+            if !(CANVAS_TEXT_SIZE_MIN..=CANVAS_TEXT_SIZE_MAX).contains(&incoming.size)
+                || !(0..=CANVAS_COORD_MAX).contains(&incoming.position[0])
+                || !(0..=CANVAS_COORD_MAX).contains(&incoming.position[1])
+                || incoming
+                    .pieces
+                    .values()
+                    .any(|piece| !canvas_text_piece_ok(piece))
+            {
+                continue;
+            }
+            match self.texts.get_mut(&incoming.id) {
+                Some(existing) => {
+                    if existing.author == incoming.author {
+                        for (index, piece) in &incoming.pieces {
+                            existing
+                                .pieces
+                                .entry(*index)
+                                .or_insert_with(|| piece.clone());
+                        }
+                    }
+                }
+                None => {
+                    self.texts.insert(incoming.id, incoming.clone());
                 }
             }
         }
@@ -698,6 +1028,42 @@ pub fn segment_ops(
             width,
             segment: u32::try_from(index).unwrap_or(u32::MAX),
             points: chunk.to_vec(),
+            started_millis,
+        })
+        .collect()
+}
+
+/// Split a finished text label into piece ops. Unlimited
+/// length: more characters, more pieces. Splitting is on
+/// character boundaries, so Bengali conjuncts and emoji
+/// are never torn mid-codepoint.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn text_ops(
+    conversation_id: Uuid,
+    text_id: Uuid,
+    author: &str,
+    epoch: u64,
+    color: u32,
+    size: u32,
+    position: CanvasPoint,
+    text: &str,
+    started_millis: u64,
+) -> Vec<CanvasOp> {
+    let chars: Vec<char> = text.chars().collect();
+    chars
+        .chunks(TEXT_CHARS_PER_PIECE)
+        .enumerate()
+        .map(|(index, chunk)| CanvasOp::TextPiece {
+            conversation_id,
+            text_id,
+            author: author.to_string(),
+            epoch,
+            color,
+            size,
+            position,
+            piece: u32::try_from(index).unwrap_or(u32::MAX),
+            text: chunk.iter().collect(),
             started_millis,
         })
         .collect()
@@ -1026,6 +1392,7 @@ mod tests {
             index: 3,
             total: 3,
             strokes: Vec::new(),
+            texts: Vec::new(),
             tombstones: Vec::new(),
         };
         assert_eq!(board.apply("alice", &bad), CanvasOutcome::Invalid);
@@ -1041,6 +1408,161 @@ mod tests {
         assert_eq!(board.apply("alice", &ops[0]), CanvasOutcome::SnapshotMerged);
         assert_eq!(board.epoch, 5);
         assert!(board.ordered_strokes().is_empty());
+    }
+
+    fn text_op(author: &str, id: Uuid, epoch: u64, piece: u32, text: &str) -> CanvasOp {
+        CanvasOp::TextPiece {
+            conversation_id: Uuid::nil(),
+            text_id: id,
+            author: author.to_string(),
+            epoch,
+            color: 0x11_1822,
+            size: 420,
+            position: [1000, 2000],
+            piece,
+            text: text.to_string(),
+            started_millis: 2000,
+        }
+    }
+
+    #[test]
+    fn text_pieces_apply_out_of_order_erase_and_clear() {
+        let mut board = CanvasBoard::default();
+        let id = Uuid::new_v4();
+        assert_eq!(
+            board.apply("alice", &text_op("alice", id, 0, 1, "বোর্ড")),
+            CanvasOutcome::TextApplied
+        );
+        assert_eq!(
+            board.apply("alice", &text_op("alice", id, 0, 0, "হ্যালো ")),
+            CanvasOutcome::TextApplied
+        );
+        assert_eq!(
+            board.apply("alice", &text_op("alice", id, 0, 0, "dup")),
+            CanvasOutcome::Duplicate
+        );
+        assert_eq!(board.ordered_texts()[0].text(), "হ্যালো বোর্ড");
+        // Foreign erase refused; author erase tombstones.
+        let erase = CanvasOp::Erase {
+            conversation_id: Uuid::nil(),
+            stroke_id: id,
+            author: "bob".to_string(),
+        };
+        assert_eq!(board.apply("bob", &erase), CanvasOutcome::NotAuthor);
+        let erase = CanvasOp::Erase {
+            conversation_id: Uuid::nil(),
+            stroke_id: id,
+            author: "alice".to_string(),
+        };
+        assert_eq!(board.apply("alice", &erase), CanvasOutcome::Erased);
+        assert_eq!(
+            board.apply("alice", &text_op("alice", id, 0, 2, "late")),
+            CanvasOutcome::Duplicate
+        );
+        // Clear drops text; pre-clear text is stale.
+        let fresh = Uuid::new_v4();
+        board.apply("alice", &text_op("alice", fresh, 0, 0, "x"));
+        board.apply(
+            "bob",
+            &CanvasOp::Clear {
+                conversation_id: Uuid::nil(),
+                author: "bob".to_string(),
+                epoch: 1,
+            },
+        );
+        assert!(board.ordered_texts().is_empty());
+        assert_eq!(
+            board.apply("alice", &text_op("alice", Uuid::new_v4(), 0, 0, "old")),
+            CanvasOutcome::StaleEpoch
+        );
+    }
+
+    #[test]
+    fn text_validation_and_unlimited_pieces() {
+        let mut board = CanvasBoard::default();
+        // Bidi override and control chars refused.
+        assert_eq!(
+            board.apply(
+                "alice",
+                &text_op("alice", Uuid::new_v4(), 0, 0, "a\u{202e}b")
+            ),
+            CanvasOutcome::Invalid
+        );
+        assert_eq!(
+            board.apply("alice", &text_op("alice", Uuid::new_v4(), 0, 0, "")),
+            CanvasOutcome::Invalid
+        );
+        // A very long label is many pieces, never refused,
+        // and Bengali text survives piece splitting whole.
+        let long = "বাংলা ".repeat(2000);
+        let ops = text_ops(
+            Uuid::nil(),
+            Uuid::new_v4(),
+            "alice",
+            0,
+            0,
+            420,
+            [0, 0],
+            &long,
+            1,
+        );
+        assert!(ops.len() > 1);
+        for op in &ops {
+            assert_eq!(board.apply("alice", op), CanvasOutcome::TextApplied);
+        }
+        assert_eq!(board.ordered_texts()[0].text(), long);
+        // Undo picks the newest item across both tools.
+        let stroke = Uuid::new_v4();
+        board.apply("alice", &segment("alice", stroke, 0, 0, vec![[0, 0]]));
+        assert_eq!(board.last_item_by("alice"), Some(stroke));
+    }
+
+    #[test]
+    fn text_snapshot_chunks_converge_and_old_frames_parse() {
+        let conversation = Uuid::nil();
+        let mut alice = CanvasBoard::default();
+        let long = "x".repeat(20_000);
+        for op in text_ops(
+            conversation,
+            Uuid::new_v4(),
+            "alice",
+            0,
+            0,
+            420,
+            [500, 500],
+            &long,
+            7,
+        ) {
+            alice.apply("alice", &op);
+        }
+        let ops = alice.snapshot_ops(conversation, "alice");
+        assert!(ops.len() > 1, "long text must be many chunks");
+        let mut bob = CanvasBoard::default();
+        for op in ops.iter().rev() {
+            let frame = op.to_custom_frame().expect("serialise");
+            assert!(frame.payload_json.len() < 64 * 1024);
+            assert_eq!(bob.apply("alice", op), CanvasOutcome::SnapshotMerged);
+        }
+        assert_eq!(bob.ordered_texts()[0].text(), long);
+        // A pre-text snapshot chunk (no `texts` field) parses.
+        let old = CustomFrame {
+            kind: CANVAS_FRAME_KIND.to_string(),
+            payload_json: format!(
+                "{{\"op\":\"snapshot_chunk\",\"conversation_id\":\"{}\",\"author\":\"alice\",\"epoch\":0,\"snapshot_id\":\"{}\",\"index\":0,\"total\":1,\"strokes\":[],\"tombstones\":[]}}",
+                Uuid::nil(),
+                Uuid::new_v4()
+            ),
+        };
+        assert!(matches!(
+            CanvasOp::from_custom_frame(&old).expect("parse"),
+            Some(CanvasOp::SnapshotChunk { .. })
+        ));
+        // A pre-text saved board (no `texts` field) loads.
+        let board: CanvasBoard =
+            serde_json::from_str("{\"epoch\":2,\"strokes\":{},\"tombstones\":[]}")
+                .expect("old board");
+        assert_eq!(board.epoch, 2);
+        assert!(board.texts.is_empty());
     }
 
     #[test]

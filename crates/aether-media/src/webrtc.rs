@@ -990,8 +990,80 @@ pub async fn handle_answer(pc: &Arc<dyn PeerConnection>, answer: &SdpOffer) -> R
         .map_err(|e| MediaError::WebRtc(e.to_string()))
 }
 
+/// Whether a remote ICE candidate may be handed to the ICE
+/// agent. A candidate is an instruction to send UDP/TCP
+/// probes to an address of the sender's choosing, so an
+/// authenticated-but-hostile peer must not be able to aim
+/// those probes at this device's loopback services, the
+/// cloud-metadata link-local address, multicast/broadcast,
+/// or documentation/reserved space that can never be a real
+/// peer. Hostnames (including mDNS `.local`) are refused:
+/// Aether candidates are always IP literals, and resolving a
+/// peer-chosen name would let it steer probes through DNS.
+/// Private LAN and unique-local/link-local IPv6 candidates
+/// stay allowed — same-Wi-Fi calls depend on them.
+#[must_use]
+pub fn remote_ice_candidate_allowed(candidate: &str) -> bool {
+    let candidate = candidate.trim();
+    let candidate = candidate.strip_prefix("a=").unwrap_or(candidate);
+    let Some(rest) = candidate.strip_prefix("candidate:") else {
+        return false;
+    };
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    // foundation component transport priority address port
+    // typ type [extensions...]
+    if fields.len() < 8 || fields[6] != "typ" {
+        return false;
+    }
+    if !matches!(fields[1], "1" | "2") {
+        return false;
+    }
+    if !fields[2].eq_ignore_ascii_case("udp") && !fields[2].eq_ignore_ascii_case("tcp") {
+        return false;
+    }
+    if !matches!(fields[7], "host" | "srflx" | "prflx" | "relay") {
+        return false;
+    }
+    let Ok(port) = fields[5].parse::<u16>() else {
+        return false;
+    };
+    if port == 0 {
+        return false;
+    }
+    let Ok(address) = fields[4].parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    ip_may_be_probed(address)
+}
+
+fn ip_may_be_probed(address: std::net::IpAddr) -> bool {
+    match address {
+        std::net::IpAddr::V4(ip) => {
+            !(ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.is_broadcast()
+                || ip.is_link_local()
+                || ip.is_documentation()
+                || ip.octets()[0] >= 240)
+        }
+        std::net::IpAddr::V6(ip) => {
+            if let Some(mapped) = ip.to_ipv4_mapped() {
+                return ip_may_be_probed(std::net::IpAddr::V4(mapped));
+            }
+            !(ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.segments()[..2] == [0x2001, 0x0db8])
+        }
+    }
+}
+
 /// Apply one remote ICE candidate, given as the JSON string
-/// carried by `CallSignaling::IceCandidate`.
+/// carried by `CallSignaling::IceCandidate`. A candidate
+/// aimed at a disallowed address (see
+/// [`remote_ice_candidate_allowed`]) is dropped, not an
+/// error: the call continues on its other candidates.
 ///
 /// # Errors
 ///
@@ -1003,6 +1075,9 @@ pub async fn handle_ice_candidate(
 ) -> Result<()> {
     let init: RTCIceCandidateInit =
         serde_json::from_str(candidate_json).map_err(|e| MediaError::WebRtc(e.to_string()))?;
+    if !remote_ice_candidate_allowed(&init.candidate) {
+        return Ok(());
+    }
     pc.add_ice_candidate(init)
         .await
         .map_err(|e| MediaError::WebRtc(e.to_string()))
@@ -2411,6 +2486,45 @@ mod tests {
         assert_eq!(servers.len(), 1);
         assert_eq!(servers[0].urls, vec![OPT_IN_STUN_URL.to_string()]);
         assert_eq!(servers[0].username, "");
+    }
+
+    #[test]
+    fn remote_ice_candidate_address_policy() {
+        let allowed = [
+            // LAN host, public srflx, relay, IPv6 ULA/link-local.
+            "candidate:1 1 udp 2130706431 192.168.0.5 5000 typ host",
+            "candidate:2 1 udp 1694498815 45.67.89.10 6000 typ srflx raddr 192.168.0.5 rport 5000",
+            "candidate:3 1 udp 16777215 45.67.89.11 3478 typ relay",
+            "candidate:4 1 udp 2130706431 fd00::5 5000 typ host",
+            "a=candidate:5 1 udp 2130706431 fe80::1 5000 typ host",
+        ];
+        for candidate in allowed {
+            assert!(remote_ice_candidate_allowed(candidate), "{candidate}");
+        }
+        let refused = [
+            // Loopback (incl. v4-mapped), metadata link-local,
+            // unspecified, multicast, broadcast, documentation,
+            // reserved, hostname/mDNS, port 0, junk.
+            "candidate:1 1 udp 2130706431 127.0.0.1 5000 typ host",
+            "candidate:1 1 udp 2130706431 ::1 5000 typ host",
+            "candidate:1 1 udp 2130706431 ::ffff:127.0.0.1 5000 typ host",
+            "candidate:1 1 udp 2130706431 169.254.169.254 80 typ host",
+            "candidate:1 1 udp 2130706431 0.0.0.0 5000 typ host",
+            "candidate:1 1 udp 2130706431 224.0.0.1 5000 typ host",
+            "candidate:1 1 udp 2130706431 255.255.255.255 5000 typ host",
+            "candidate:1 1 udp 2130706431 192.0.2.1 5000 typ host",
+            "candidate:1 1 udp 2130706431 240.0.0.1 5000 typ host",
+            "candidate:1 1 udp 2130706431 2001:db8::1 5000 typ host",
+            "candidate:1 1 udp 2130706431 abc123.local 5000 typ host",
+            "candidate:1 1 udp 2130706431 example.com 5000 typ host",
+            "candidate:1 1 udp 2130706431 192.168.0.5 0 typ host",
+            "candidate:1 1 udp 2130706431 192.168.0.5 5000 typ bogus",
+            "x",
+            "",
+        ];
+        for candidate in refused {
+            assert!(!remote_ice_candidate_allowed(candidate), "{candidate}");
+        }
     }
 
     #[test]
