@@ -191,6 +191,11 @@ mod capabilities_app;
 /// Contact-request + presence app wiring.
 mod channel_app;
 mod channel_history_app;
+mod channel_views_app;
+/// Sensitive-clipboard auto-clear timer
+/// (`src/clipboard_app.rs`): every Aether copy is cleared
+/// from the system clipboard after 60 s if unchanged.
+mod clipboard_app;
 mod constellation_app;
 mod contact_presence;
 /// Cover-traffic wiring (`src/cover_traffic_app.rs`): opt-in
@@ -286,14 +291,17 @@ mod messaging_security_app;
 /// (manual/scheduled, allowed exceptions) and per-chat mute
 /// presets over the encrypted store.
 mod notification_profiles_app;
+/// Read-receipt privacy (`src/read_receipts_app.rs`): Signal
+/// toggle, reciprocity, receipts on open not on arrival.
+/// Identity-level privacy settings sync between own linked
+/// devices (`src/privacy_settings_app.rs`).
+mod privacy_settings_app;
 mod queued_media_app;
 /// QUIC BBR3 diagnostics (`src/quic_diagnostics_app.rs`):
 /// live selected-path RTT / window / bandwidth / pacing /
 /// loss from the node task's snapshot, shown in the
 /// connection constellation overlay.
 mod quic_diagnostics_app;
-/// Read-receipt privacy (`src/read_receipts_app.rs`): Signal
-/// toggle, reciprocity, receipts on open not on arrival.
 mod read_receipts_app;
 /// Registration lock core (`src/registration_lock.rs`):
 /// Signal-style PIN + lock + reminders, serverless scope.
@@ -340,6 +348,10 @@ mod safety_change_app;
 /// sender / date / kind codes from the chip bar under the
 /// search pill, resolved to matching conversations.
 mod search_filters_app;
+/// Saved + recent searches (`src/search_history_app.rs`):
+/// query + chip spec book in the encrypted store, shown
+/// while the search box is idle.
+mod search_history_app;
 mod sos_app;
 mod storage_usage_app;
 mod stories_app;
@@ -353,6 +365,11 @@ mod story_dht_app;
 /// served to TalkBack as a Java virtual hierarchy. Public so
 /// the snapshot contract is integration-testable on host.
 pub mod talkback_bridge_app;
+/// Video transcode progress + cancel registry
+/// (`src/transcode_progress_app.rs`): live Standard/High
+/// video re-encodes, their measured percent and the banner
+/// Cancel button's flags.
+mod transcode_progress_app;
 /// On-device BN <-> EN dictionary helper
 /// (`src/translate_app.rs`): bundled word/phrase/Banglish
 /// tables, word-by-word gloss with honest coverage; no
@@ -1499,6 +1516,15 @@ pub struct ExtraSettings {
     /// on Android only (see `media_quality_app`).
     #[serde(default = "default_media_send_quality")]
     pub media_send_quality: String,
+    /// Clipboard auto-clear delay in seconds (Settings ->
+    /// Messages & privacy): 15 | 30 | 60 (default) | 120 |
+    /// 300 | 0 = never. Anything Aether copies (bearer
+    /// links, message plaintext, safety numbers) is
+    /// cleared from the system clipboard after this delay
+    /// if unchanged (`clipboard_app`); "never" leaves it
+    /// until the user copies something else.
+    #[serde(default = "default_clipboard_clear_secs")]
+    pub clipboard_clear_secs: u32,
 }
 
 fn default_username_privacy() -> String {
@@ -1539,6 +1565,10 @@ fn default_story_privacy() -> String {
 
 fn default_media_send_quality() -> String {
     "standard".to_string()
+}
+
+fn default_clipboard_clear_secs() -> u32 {
+    clipboard_app::DEFAULT_CLEAR_SECS
 }
 
 fn default_strip_media_metadata() -> bool {
@@ -1759,6 +1789,7 @@ fn localise_ui_text(message: &str) -> String {
         "Starting…" => Some("শুরু হচ্ছে…"),
         "Picking sticker pack…" => Some("স্টিকার প্যাক বাছা হচ্ছে…"),
         "Picking file…" => Some("ফাইল বাছা হচ্ছে…"),
+        "video send cancelled" => Some("ভিডিও পাঠানো বাতিল হয়েছে"),
         "Opening proof file…" => Some("প্রমাণের ফাইল খোলা হচ্ছে…"),
         "Setting up call…" => Some("কল সেট আপ হচ্ছে…"),
         "Answering call…" => Some("কলের উত্তর দেওয়া হচ্ছে…"),
@@ -2788,6 +2819,7 @@ impl Default for ExtraSettings {
             cover_traffic: 0,
             auto_delete_media_days: 0,
             media_send_quality: default_media_send_quality(),
+            clipboard_clear_secs: default_clipboard_clear_secs(),
         }
     }
 }
@@ -7164,6 +7196,35 @@ fn clear_busy(weak: &Weak<AppWindow>) {
     }
 }
 
+/// Push the video-transcode banner state (active / percent /
+/// count / cancelling) from the registry to the UI. Safe
+/// from any thread: the actual property writes hop to the
+/// event loop, and a missing window is a no-op. Called when
+/// a job starts or ends, when its measured percent changes,
+/// and when the user presses Cancel.
+fn sync_transcode_ui() {
+    let Some(weak) = app_weak() else { return };
+    let snapshot = transcode_progress_app::snapshot();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(app) = weak.upgrade() {
+            match snapshot {
+                Some(snapshot) => {
+                    app.set_transcode_active(true);
+                    app.set_transcode_percent(snapshot.percent);
+                    app.set_transcode_count(i32::try_from(snapshot.count).unwrap_or(i32::MAX));
+                    app.set_transcode_cancelling(snapshot.cancelling);
+                }
+                None => {
+                    app.set_transcode_active(false);
+                    app.set_transcode_percent(-1);
+                    app.set_transcode_count(0);
+                    app.set_transcode_cancelling(false);
+                }
+            }
+        }
+    });
+}
+
 /// Run `work` on a dedicated background thread and deliver its
 /// result to `done` on the Slint UI thread.
 ///
@@ -7765,6 +7826,11 @@ fn clear_unread_inner(state: &Arc<AppState>, conversation_id: Uuid, announce: bo
     }
     if announce {
         read_receipts_app::send_read_receipts_for_open(state, conversation_id, was_unread);
+        // Channel views are per post, not per open: the
+        // message list's viewport dwell timer reports each
+        // post actually seen (`message-viewport-visible`),
+        // so opening a channel claims no views of history
+        // never scrolled to.
         // Reading here reads everywhere we own: sync the
         // badge clear to own linked devices even when this
         // device's badge was already clear (their copy may
@@ -8541,6 +8607,7 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
     app.set_chats(ModelRc::new(VecModel::from(items)));
     app.set_total_unread(total_unread);
     if cascade {
+        refresh_search_history(app, state);
         // Stories row model: real live stories from the book
         // (swept at 24 h), unseen rings first.
         stories_app::refresh_stories_row(app, state);
@@ -9625,6 +9692,7 @@ fn message_item_for(
         video_note_has_image,
         video_note_progress,
         seen_label: SharedString::from(""),
+        views_label: SharedString::from(""),
         pinned: pinned_ids.contains(&record.id),
         selected: selected_ids.contains(&record.id),
         retry_label: SharedString::from(""),
@@ -9846,6 +9914,25 @@ fn refresh_messages_inner(app: &AppWindow, state: &AppState, cascade: bool) {
                     }
                 });
             item.seen_label = SharedString::from(label);
+        }
+    }
+    // Channel view counts (aggregate only; viewer identities
+    // never reach subscribers). Reciprocity: hidden when
+    // read receipts are off, like seen times.
+    let is_channel = state
+        .store
+        .get_conversation(&conversation_id.to_string())
+        .ok()
+        .flatten()
+        .is_some_and(|conversation| conversation.kind == "channel");
+    if is_channel
+        && let Some(channel) = channel_app::state_for(&state.store, &conversation_id.to_string())
+    {
+        for item in items.iter_mut() {
+            let count = channel.view_count(item.id.as_str());
+            if count > 0 {
+                item.views_label = SharedString::from(channel_views_app::views_label(state, count));
+            }
         }
     }
     // Retry countdown chip: own queued bubbles carry the
@@ -11794,19 +11881,36 @@ fn with_extension(file_name: &str, extension: &str) -> String {
 /// the transcoded MP4 path (in `media-sent/`, so it becomes
 /// the local file the queued/DHT paths resend from) only
 /// when a plan exists, the transcode succeeds and the
-/// output is smaller than the original; every other outcome
-/// is `None` and the original goes exactly as picked.
-/// Desktop probes return `None`, so desktop sends are
-/// untouched. Blocking (hardware transcode of a long video
-/// takes a while): the send paths that reach here already
-/// run on worker threads, like the image re-encode.
+/// output is smaller than the original; `Ok(None)` means
+/// the original goes exactly as picked (Original quality,
+/// desktop, HDR, already inside quality, codec failure, or
+/// output not smaller).
+///
+/// While the transcode runs it is registered in
+/// `transcode_progress_app`, so the UI banner shows its
+/// measured percent and offers Cancel. A user cancel is
+/// the one `Err` outcome ("video send cancelled"): the
+/// whole send aborts before any message record exists,
+/// rather than silently falling back to the original file
+/// at full size. Blocking (hardware transcode of a long
+/// video takes a while): the send paths that reach here
+/// already run on worker threads, like the image
+/// re-encode.
+///
+/// # Errors
+/// Returns an error only when the user cancels the
+/// transcode from the progress banner.
 fn transcode_outgoing_video(
     state: &AppState,
     input: &Path,
     quality: media_quality_app::MediaSendQuality,
-) -> Option<PathBuf> {
-    let mut probe = android::probe_video_file(input)?;
-    let input_len = std::fs::metadata(input).ok()?.len();
+) -> anyhow::Result<Option<PathBuf>> {
+    let Some(mut probe) = android::probe_video_file(input) else {
+        return Ok(None);
+    };
+    let Some(input_len) = std::fs::metadata(input).ok().map(|meta| meta.len()) else {
+        return Ok(None);
+    };
     if probe.bitrate_bps == 0 && probe.duration_us > 0 {
         // Container did not state a bitrate: estimate from
         // file size over duration (audio included, which
@@ -11816,11 +11920,43 @@ fn transcode_outgoing_video(
         probe.bitrate_bps =
             input_len.saturating_mul(8).saturating_mul(1_000_000) / probe.duration_us;
     }
-    let plan = media_quality_app::plan_video_transcode(&probe, quality)?;
+    let Some(plan) = media_quality_app::plan_video_transcode(&probe, quality) else {
+        return Ok(None);
+    };
     let dir = state.data_dir.join("media-sent");
-    std::fs::create_dir_all(&dir).ok()?;
+    if std::fs::create_dir_all(&dir).is_err() {
+        return Ok(None);
+    }
     let output = dir.join(format!("{}-video.mp4", Uuid::now_v7()));
-    let (rendered, dropped) = android::transcode_video_file(input, &output, &plan)?;
+    // Register before the codec starts so the banner (with
+    // its Cancel button) is up for the whole transcode, and
+    // unregister on every outcome below.
+    let job = transcode_progress_app::begin();
+    sync_transcode_ui();
+    let progress_job = std::sync::Arc::clone(&job);
+    let on_progress = move |percent: i32| {
+        progress_job.report_percent(percent);
+        sync_transcode_ui();
+    };
+    let transcoded =
+        android::transcode_video_file(input, &output, &plan, job.id, &job.cancel, &on_progress);
+    let cancelled = job.cancel_requested();
+    transcode_progress_app::finish(&job);
+    sync_transcode_ui();
+    if cancelled {
+        // The user pressed Cancel: the helper already
+        // deleted its partial output; remove anything it
+        // managed to finish and abort the send honestly.
+        let _ = std::fs::remove_file(&output);
+        info!(
+            "media quality {}: video transcode cancelled by user",
+            quality.as_str()
+        );
+        anyhow::bail!("video send cancelled");
+    }
+    let Some((rendered, dropped)) = transcoded else {
+        return Ok(None);
+    };
     let output_len = std::fs::metadata(&output).map_or(0, |meta| meta.len());
     if output_len == 0 || output_len >= input_len {
         // Quality must never grow a file.
@@ -11831,7 +11967,7 @@ fn transcode_outgoing_video(
             input_len,
             output_len
         );
-        return None;
+        return Ok(None);
     }
     info!(
         "media quality {}: video {}x{} -> {}x{} {} -> {} bytes ({} frames, {} dropped)",
@@ -11845,7 +11981,7 @@ fn transcode_outgoing_video(
         rendered,
         dropped
     );
-    Some(output)
+    Ok(Some(output))
 }
 
 /// The file name an outgoing attachment travels under: the
@@ -12385,13 +12521,15 @@ fn send_media_source_to(
         // Media send quality for video (Android MediaCodec
         // transcode to H.264/AAC MP4 at Standard/High; see
         // `transcode_outgoing_video`). Original, desktop,
-        // HDR, already-inside-quality and any failure send
-        // the picked file exactly. The transcoded file
-        // carries no container metadata (fresh muxer), and
-        // the strip step below still runs on it.
+        // HDR, already-inside-quality and any codec failure
+        // send the picked file exactly; a user cancel from
+        // the progress banner aborts the whole send. The
+        // transcoded file carries no container metadata
+        // (fresh muxer), and the strip step below still
+        // runs on it.
         let quality = media_send_quality(state);
         match source {
-            MediaSource::Path(path) => match transcode_outgoing_video(state, &path, quality) {
+            MediaSource::Path(path) => match transcode_outgoing_video(state, &path, quality)? {
                 Some(output) => {
                     renamed = with_extension(&renamed, "mp4");
                     MediaSource::Path(output)
@@ -12402,18 +12540,24 @@ fn send_media_source_to(
                 // Bytes in RAM (scheduled media): stage to a
                 // temp file for the probe/transcode, then
                 // either send the transcoded path or fall
-                // back to the untouched bytes.
-                let staged = (quality != media_quality_app::MediaSendQuality::Original)
-                    .then(|| {
-                        let dir = state.data_dir.join("media-sent");
-                        std::fs::create_dir_all(&dir).ok()?;
-                        let staging = dir.join(format!("{}-video-src", Uuid::now_v7()));
-                        std::fs::write(&staging, bytes).ok()?;
-                        let output = transcode_outgoing_video(state, &staging, quality);
-                        let _ = std::fs::remove_file(&staging);
-                        output
-                    })
-                    .flatten();
+                // back to the untouched bytes. A banner
+                // cancel propagates and fails the send (for
+                // a scheduled row: marked failed with the
+                // reason, retryable like any other failure).
+                let staged = if quality == media_quality_app::MediaSendQuality::Original {
+                    None
+                } else {
+                    let dir = state.data_dir.join("media-sent");
+                    let staging = dir.join(format!("{}-video-src", Uuid::now_v7()));
+                    let staged = std::fs::create_dir_all(&dir)
+                        .ok()
+                        .and_then(|()| std::fs::write(&staging, bytes).ok())
+                        .map(|()| transcode_outgoing_video(state, &staging, quality))
+                        .transpose()?
+                        .flatten();
+                    let _ = std::fs::remove_file(&staging);
+                    staged
+                };
                 match staged {
                     Some(output) => {
                         renamed = with_extension(&renamed, "mp4");
@@ -14812,7 +14956,7 @@ fn haptic_feedback(kind: &str) {
 /// equivalent window flag here, so it is a no-op there (the
 /// Settings toggle only shows on Android). Must run on the
 /// UI thread, like the haptic call above.
-fn apply_screenshot_block(enabled: bool) {
+pub(crate) fn apply_screenshot_block(enabled: bool) {
     #[cfg(target_os = "android")]
     {
         let _ = crate::android::set_screen_security(enabled);
@@ -14827,7 +14971,7 @@ fn apply_screenshot_block(enabled: bool) {
 /// Desktop keyboards are the OS's business, so it is a no-op
 /// there (the Settings toggle only shows on Android). Must
 /// run on the UI thread, like the screen-security call.
-fn apply_incognito_keyboard(enabled: bool) {
+pub(crate) fn apply_incognito_keyboard(enabled: bool) {
     #[cfg(target_os = "android")]
     {
         let _ = crate::android::set_incognito_keyboard(enabled);
@@ -14838,15 +14982,21 @@ fn apply_incognito_keyboard(enabled: bool) {
 
 fn copy_text_to_clipboard(text: &str) -> bool {
     #[cfg(target_os = "android")]
-    {
-        crate::android::copy_text_to_clipboard(text)
-    }
+    let copied = crate::android::copy_text_to_clipboard(text);
     #[cfg(not(target_os = "android"))]
-    {
-        arboard::Clipboard::new()
-            .and_then(|mut clipboard| clipboard.set_text(text))
-            .is_ok()
+    let copied = arboard::Clipboard::new()
+        .and_then(|mut clipboard| clipboard.set_text(text))
+        .is_ok();
+    if copied {
+        // Bearer links, message plaintext, safety numbers:
+        // nothing Aether copies may linger on the system
+        // clipboard past the user's picked delay (60 s by
+        // default, Settings -> Messages & privacy).
+        // Clear-if-unchanged; a newer copy (ours or the
+        // user's) is never clobbered.
+        clipboard_app::schedule_auto_clear(text);
     }
+    copied
 }
 
 /// QR code PNG bytes for an invite text, for the UI fixer's invite
@@ -15936,6 +16086,11 @@ pub fn accept_pending_call(state: &Arc<AppState>) -> Result<bool, String> {
     )) {
         Ok(()) => {
             calls_app::note_answered(state, &offer.peer_id);
+            // Forked siblings stop ringing and record
+            // answered-elsewhere, never missed.
+            if let Some(snapshot) = calls_app::incoming_snapshot(state, &offer.peer_id) {
+                linked_devices_app::sync_call_answered_to_own_devices(state, &snapshot);
+            }
             Ok(true)
         }
         Err(message) => {
@@ -16186,6 +16341,9 @@ pub fn accept_waiting_call(state: &Arc<AppState>) -> Result<bool, String> {
     )) {
         Ok(()) => {
             calls_app::note_answered(state, &offer.peer_id);
+            if let Some(snapshot) = calls_app::incoming_snapshot(state, &offer.peer_id) {
+                linked_devices_app::sync_call_answered_to_own_devices(state, &snapshot);
+            }
             info!("answered waiting call from {}", offer.peer_id);
             Ok(true)
         }
@@ -16925,8 +17083,20 @@ fn handle_custom_frame(
     if channel_history_app::handle_frame(state, weak, peer, custom) {
         return FrameOutcome::Handled;
     }
-    if let Some(outcome) = channel_app::handle_frame(&state.store, peer, custom) {
+    if let Some(frame_outcome) =
+        channel_app::handle_frame(&state.store, &state.local_peer_id, peer, custom)
+    {
+        let outcome = frame_outcome.outcome;
         info!("channel frame from {peer}: {outcome}");
+        // A view report grew a count on this admin device:
+        // broadcast the aggregate (never the viewer) to
+        // subscribers, coalesced.
+        if let Some((channel_id, post_id, _count)) = &frame_outcome.view_grew {
+            channel_views_app::broadcast_view_count(state, channel_id, post_id);
+        }
+        if outcome == "view recorded" || outcome == "view count updated" {
+            refresh_messages_full_from_event_loop(state, weak);
+        }
         // Auto-joined (public/open or invited): distribute the
         // group key automatically, exactly like an approval.
         // Left: rotate the key so the leaver cannot read later
@@ -17635,7 +17805,7 @@ pub(crate) fn send_composer_action_to(
 /// the action we actually announced, not whichever chat is
 /// open now. Only sent when our last frame was active, so
 /// opting out while idle sends nothing at all.
-fn send_typing_stop(state: &AppState) {
+pub(crate) fn send_typing_stop(state: &AppState) {
     let acting_in = state
         .typing_sent
         .lock()
@@ -19424,6 +19594,13 @@ fn wire_send_message(app: &AppWindow, state: &Arc<AppState>) {
                                 &state_for_done.store,
                                 conversation_id,
                             );
+                            // The clear tombstone syncs too:
+                            // the sent text must not sit in a
+                            // sibling's composer.
+                            linked_devices_app::sync_draft_to_own_devices(
+                                &state_for_done,
+                                conversation_id,
+                            );
                         }
                     }
                     Err(e) => {
@@ -19444,8 +19621,38 @@ fn select_chat_by_name(app: &AppWindow, state: &Arc<AppState>, name: &str) {
         .lock()
         .ok()
         .and_then(|guard| guard.get(&name).copied());
-    // Leaving the previous chat: peers there stop seeing
-    // us type at once, not at TTL.
+    // Leaving the previous chat: flush the composer draft
+    // first (the debounced save may not have fired yet),
+    // so the text — and its linked-device copy — is the
+    // final one. Skipped while editing: the input then
+    // holds the edit body, not a draft.
+    let editing = state
+        .editing_message_id
+        .lock()
+        .ok()
+        .is_some_and(|guard| guard.is_some());
+    if !editing
+        && let Some(previous) = state
+            .current_conversation
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+        && Some(previous) != id
+    {
+        let text = app.get_message_input().to_string();
+        let stored = aether_messaging::drafts::load_draft(&state.store, previous)
+            .ok()
+            .flatten()
+            .map(|row| row.body)
+            .unwrap_or_default();
+        if text != stored
+            && aether_messaging::drafts::save_draft(&state.store, previous, &text).is_ok()
+        {
+            linked_devices_app::sync_draft_to_own_devices(state, previous);
+        }
+    }
+    // Peers in the previous chat stop seeing us type at
+    // once, not at TTL.
     send_typing_stop(state);
     if let Ok(mut current) = state.current_conversation.lock() {
         *current = id;
@@ -19473,6 +19680,81 @@ fn select_chat_by_name(app: &AppWindow, state: &Arc<AppState>, name: &str) {
     }
 }
 
+/// The search currently in the box + chips, as a spec.
+fn current_search_spec(app: &AppWindow) -> search_history_app::SearchSpec {
+    search_history_app::SearchSpec::new(
+        &app.get_search_text(),
+        &app.get_search_sender_filter(),
+        &app.get_search_sender_label(),
+        &app.get_search_date_filter(),
+        &app.get_search_kind_filter(),
+    )
+}
+
+/// Repaint saved/recent search rows + the Save button
+/// state from the encrypted book.
+fn refresh_search_history(app: &AppWindow, state: &AppState) {
+    let book = search_history_app::load(&state.store);
+    let bn = is_bn(state);
+    let saved: Vec<SearchHistoryItem> = book
+        .saved_display()
+        .into_iter()
+        .map(|entry| SearchHistoryItem {
+            id: SharedString::from(entry.id.clone()),
+            label: SharedString::from(if entry.name.is_empty() {
+                entry.spec.label(bn)
+            } else {
+                entry.name.clone()
+            }),
+            detail: SharedString::from(if entry.name.is_empty() {
+                entry.spec.detail(bn)
+            } else if entry.spec.query.is_empty() {
+                entry.spec.filter_summary(bn)
+            } else {
+                let summary = entry.spec.filter_summary(bn);
+                if summary.is_empty() {
+                    entry.spec.query.clone()
+                } else {
+                    format!("{} · {summary}", entry.spec.query)
+                }
+            }),
+        })
+        .collect();
+    app.set_saved_searches(ModelRc::new(VecModel::from(saved)));
+    let recents: Vec<SearchHistoryItem> = book
+        .recents
+        .iter()
+        .map(|entry| SearchHistoryItem {
+            id: SharedString::from(entry.id.clone()),
+            label: SharedString::from(entry.spec.label(bn)),
+            detail: SharedString::from(entry.spec.detail(bn)),
+        })
+        .collect();
+    app.set_recent_searches(ModelRc::new(VecModel::from(recents)));
+    app.set_current_search_saved(book.is_saved(&current_search_spec(app)));
+}
+
+/// Commit the current search to recents (Enter, result
+/// tap, chat open while searching), optionally saving it.
+/// Empty searches record nothing.
+fn commit_current_search(app: &AppWindow, state: &AppState, save: bool) {
+    let spec = current_search_spec(app);
+    if spec.is_empty() {
+        return;
+    }
+    let mut book = search_history_app::load(&state.store);
+    let changed = if save {
+        book.save(&spec, "", now_millis(), &Uuid::new_v4().to_string())
+    } else {
+        book.record(&spec, now_millis(), &Uuid::new_v4().to_string())
+    };
+    if changed {
+        search_history_app::persist(&state.store, &book);
+        linked_devices_app::sync_search_history_to_own_devices(state);
+        refresh_search_history(app, state);
+    }
+}
+
 fn wire_chat(app: &AppWindow, state: &Arc<AppState>) {
     // Paged history: grow the window by one page; the refresh
     // anchors scroll on the previously first visible row.
@@ -19497,11 +19779,154 @@ fn wire_chat(app: &AppWindow, state: &Arc<AppState>) {
 
     // The search box is live: every edit re-filters the chat list
     // (refresh_chats reads `search-text`).
+    // Per-post channel views: a message row dwelt in the
+    // viewport (Slint geometry + 600 ms timer, channel
+    // chats only). Rust re-checks every gate (channel,
+    // admin post, read-receipts toggle, dedupe) and batches
+    // the report to admins; other chats no-op.
+    let state_clone = state.clone();
+    app.on_message_viewport_visible(move |message_id| {
+        channel_views_app::note_post_visible(&state_clone, message_id.as_str());
+    });
+    app.on_message_viewport_hidden(move |message_id| {
+        channel_views_app::note_post_hidden(message_id.as_str());
+    });
+
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_search_chats(move || {
         if let Some(app) = weak.upgrade() {
             refresh_chats(&app, &state_clone);
+        }
+    });
+
+    // Sender contact picker: fill the list with contacts
+    // matching the typed name fragment (empty = everyone,
+    // name-sorted, no cap — the ListView virtualizes).
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_search_sender_picker_query(move |query| {
+        if let Some(app) = weak.upgrade() {
+            let needle = query.to_lowercase();
+            let mut contacts = state_clone.store.list_contacts().unwrap_or_default();
+            contacts.retain(|contact| {
+                needle.is_empty()
+                    || contact.display_name.to_lowercase().contains(&needle)
+                    || contact.peer_id.to_lowercase().contains(&needle)
+            });
+            contacts.sort_by(|a, b| {
+                a.display_name
+                    .to_lowercase()
+                    .cmp(&b.display_name.to_lowercase())
+                    .then_with(|| a.peer_id.cmp(&b.peer_id))
+            });
+            let items: Vec<ContactItem> = contacts
+                .into_iter()
+                .map(|contact| ContactItem {
+                    name: SharedString::from(contact.display_name),
+                    peer_id: SharedString::from(contact.peer_id),
+                    safety_number: SharedString::from(""),
+                    blocked: contact.blocked,
+                })
+                .collect();
+            app.set_search_sender_contacts(ModelRc::new(VecModel::from(items)));
+        }
+    });
+
+    // Saved/recent searches. Enter commits a recent; Save
+    // pins the current spec; a row tap restores query +
+    // every chip exactly, then re-runs the live search.
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_search_commit(move || {
+        if let Some(app) = weak.upgrade() {
+            commit_current_search(&app, &state_clone, false);
+        }
+    });
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_save_current_search(move || {
+        if let Some(app) = weak.upgrade() {
+            commit_current_search(&app, &state_clone, true);
+        }
+    });
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_apply_search_history(move |id| {
+        if let Some(app) = weak.upgrade() {
+            let mut book = search_history_app::load(&state_clone.store);
+            if let Some(spec) = book.spec_for(id.as_str()) {
+                book.record(&spec, now_millis(), &Uuid::new_v4().to_string());
+                search_history_app::persist(&state_clone.store, &book);
+                linked_devices_app::sync_search_history_to_own_devices(&state_clone);
+                app.set_search_text(SharedString::from(spec.query));
+                app.set_search_sender_filter(SharedString::from(spec.sender));
+                app.set_search_sender_label(SharedString::from(spec.sender_label));
+                app.set_show_search_sender_picker(false);
+                app.set_search_date_filter(SharedString::from(spec.date));
+                app.set_search_kind_filter(SharedString::from(spec.kind));
+                refresh_chats(&app, &state_clone);
+            }
+        }
+    });
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_pin_recent_search(move |id| {
+        if let Some(app) = weak.upgrade() {
+            let mut book = search_history_app::load(&state_clone.store);
+            if book.save_recent(id.as_str(), now_millis(), &Uuid::new_v4().to_string()) {
+                search_history_app::persist(&state_clone.store, &book);
+                linked_devices_app::sync_search_history_to_own_devices(&state_clone);
+                refresh_search_history(&app, &state_clone);
+            }
+        }
+    });
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_rename_saved_search(move |id, name| {
+        if let Some(app) = weak.upgrade() {
+            let mut book = search_history_app::load(&state_clone.store);
+            if book.rename_saved(id.as_str(), name.as_str(), now_millis()) {
+                search_history_app::persist(&state_clone.store, &book);
+                linked_devices_app::sync_search_history_to_own_devices(&state_clone);
+                refresh_search_history(&app, &state_clone);
+            }
+        }
+    });
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_delete_saved_search(move |id| {
+        if let Some(app) = weak.upgrade() {
+            let mut book = search_history_app::load(&state_clone.store);
+            if book.delete_saved(id.as_str(), now_millis()) {
+                search_history_app::persist(&state_clone.store, &book);
+                linked_devices_app::sync_search_history_to_own_devices(&state_clone);
+                refresh_search_history(&app, &state_clone);
+            }
+        }
+    });
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_delete_recent_search(move |id| {
+        if let Some(app) = weak.upgrade() {
+            let mut book = search_history_app::load(&state_clone.store);
+            if book.delete_recent(id.as_str(), now_millis()) {
+                search_history_app::persist(&state_clone.store, &book);
+                linked_devices_app::sync_search_history_to_own_devices(&state_clone);
+                refresh_search_history(&app, &state_clone);
+            }
+        }
+    });
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_clear_recent_searches(move || {
+        if let Some(app) = weak.upgrade() {
+            let mut book = search_history_app::load(&state_clone.store);
+            if book.clear_recents(now_millis()) {
+                search_history_app::persist(&state_clone.store, &book);
+                linked_devices_app::sync_search_history_to_own_devices(&state_clone);
+                refresh_search_history(&app, &state_clone);
+            }
         }
     });
 
@@ -19511,6 +19936,9 @@ fn wire_chat(app: &AppWindow, state: &Arc<AppState>) {
     let state_clone = state.clone();
     app.on_select_chat(move |name| {
         if let Some(app) = weak.upgrade() {
+            // Opening a chat while searching commits the
+            // search to recents (empty spec = no-op).
+            commit_current_search(&app, &state_clone, false);
             // A plain chat open clears any search highlight.
             app.set_highlighted_message_id(SharedString::from(""));
             select_chat_by_name(&app, &state_clone, name.as_str());
@@ -19526,6 +19954,8 @@ fn wire_chat(app: &AppWindow, state: &Arc<AppState>) {
             window.jump_message_id = Some(message_id.to_string());
         }
         if let Some(app) = weak.upgrade() {
+            // Opening a result commits the search to recents.
+            commit_current_search(&app, &state_clone, false);
             select_chat_by_name(&app, &state_clone, name.as_str());
         }
     });
@@ -20820,7 +21250,12 @@ fn wire_message_actions(app: &AppWindow, state: &Arc<AppState>) {
             return;
         };
         let text = app.get_message_input().to_string();
-        let _ = aether_messaging::drafts::save_draft(&state_clone.store, conversation_id, &text);
+        if aether_messaging::drafts::save_draft(&state_clone.store, conversation_id, &text).is_ok()
+        {
+            // Half-typed text follows the user: own linked
+            // devices merge it last-writer-wins.
+            linked_devices_app::sync_draft_to_own_devices(&state_clone, conversation_id);
+        }
     });
 
     let weak = app.as_weak();
@@ -21255,6 +21690,15 @@ fn wire_media_pick(app: &AppWindow, state: &Arc<AppState>) {
     let state_clone = state.clone();
     app.on_pick_media(move || {
         pick_and_send(&weak, &state_clone, None);
+    });
+
+    // Progress banner Cancel: signal every running video
+    // transcode; each send worker forwards it to the Java
+    // codec loop and aborts its send (see
+    // `transcode_progress_app` for the semantics).
+    app.on_cancel_video_transcode(move || {
+        transcode_progress_app::cancel_all();
+        sync_transcode_ui();
     });
 
     let weak = app.as_weak();
@@ -21998,6 +22442,7 @@ fn wire_telegram_schedule(app: &AppWindow, state: &Arc<AppState>) {
                     }));
                     let _ =
                         aether_messaging::drafts::clear_draft(&state_clone.store, conversation_id);
+                    linked_devices_app::sync_draft_to_own_devices(&state_clone, conversation_id);
                     refresh_messages(&app, &state_clone);
                 }
             }
@@ -26653,6 +27098,7 @@ fn wire_theme_settings(app: &AppWindow, state: &Arc<AppState>) {
             *guard = extra;
         }
         apply_screenshot_block(blocked);
+        privacy_settings_app::local_change(&state_clone);
     });
 
     // Incognito keyboard (Settings -> Messages & privacy):
@@ -26673,6 +27119,7 @@ fn wire_theme_settings(app: &AppWindow, state: &Arc<AppState>) {
             *guard = extra;
         }
         apply_incognito_keyboard(incognito);
+        privacy_settings_app::local_change(&state_clone);
     });
 
     // Keep chats archived (Signal, Settings -> Messages &
@@ -26709,6 +27156,7 @@ fn wire_theme_settings(app: &AppWindow, state: &Arc<AppState>) {
         if let Ok(mut guard) = state_clone.extra_settings.lock() {
             *guard = extra;
         }
+        privacy_settings_app::local_change(&state_clone);
     });
 
     // Rename attachments (privacy, Settings -> Messages &
@@ -26727,6 +27175,7 @@ fn wire_theme_settings(app: &AppWindow, state: &Arc<AppState>) {
         if let Ok(mut guard) = state_clone.extra_settings.lock() {
             *guard = extra;
         }
+        privacy_settings_app::local_change(&state_clone);
     });
 
     // Media send quality (Signal, Settings -> Data &
@@ -26748,6 +27197,30 @@ fn wire_theme_settings(app: &AppWindow, state: &Arc<AppState>) {
         }
     });
 
+    // Clipboard auto-clear delay (privacy, Settings ->
+    // Messages & privacy): persist at once and apply
+    // immediately — a still-pending copy is rescheduled
+    // from its copy time, "never" cancels its clear.
+    let state_clone = state.clone();
+    app.on_clipboard_clear_secs_changed(move |secs| {
+        let secs = clipboard_app::normalize_clear_secs(
+            u32::try_from(secs).unwrap_or(clipboard_app::DEFAULT_CLEAR_SECS),
+        );
+        clipboard_app::set_clear_secs(secs);
+        let mut extra = state_clone
+            .extra_settings
+            .lock()
+            .map_or_else(|_| ExtraSettings::default(), |guard| guard.clone());
+        extra.clipboard_clear_secs = secs;
+        if let Err(e) = save_extra_settings(&state_clone.store, &state_clone.data_dir, &extra) {
+            warn!("failed to save clipboard-clear-secs: {e}");
+        }
+        if let Ok(mut guard) = state_clone.extra_settings.lock() {
+            *guard = extra;
+        }
+        privacy_settings_app::local_change(&state_clone);
+    });
+
     // Cover traffic (innovation, Settings -> Messages &
     // privacy): persist at once; the node tick honours the
     // new level from the next housekeeping pass.
@@ -26764,6 +27237,7 @@ fn wire_theme_settings(app: &AppWindow, state: &Arc<AppState>) {
         if let Ok(mut guard) = state_clone.extra_settings.lock() {
             *guard = extra;
         }
+        privacy_settings_app::local_change(&state_clone);
     });
 
     // Always relay calls (Signal privacy, Settings →
@@ -26779,6 +27253,8 @@ fn wire_theme_settings(app: &AppWindow, state: &Arc<AppState>) {
             settings.turn_relay_only = always;
             if let Err(e) = state_clone.store.put_settings(&settings) {
                 warn!("failed to save always-relay-calls: {e}");
+            } else {
+                privacy_settings_app::local_change(&state_clone);
             }
         }
         Err(e) => warn!("failed to load settings for always-relay-calls: {e}"),
@@ -26799,6 +27275,7 @@ fn wire_theme_settings(app: &AppWindow, state: &Arc<AppState>) {
     let state_clone = state.clone();
     app.on_read_receipts_changed(move |on| {
         read_receipts_app::set_enabled(&state_clone, on);
+        privacy_settings_app::local_change(&state_clone);
         if let Some(app) = weak.upgrade() {
             app.set_read_receipts(read_receipts_app::enabled(&state_clone));
             refresh_messages(&app, &state_clone);
@@ -26816,6 +27293,7 @@ fn wire_theme_settings(app: &AppWindow, state: &Arc<AppState>) {
     let state_clone = state.clone();
     app.on_typing_indicators_changed(move |on| {
         typing_indicators_app::set_enabled(&state_clone, on);
+        privacy_settings_app::local_change(&state_clone);
         let stored = typing_indicators_app::enabled(&state_clone);
         if !stored {
             send_typing_stop(&state_clone);
@@ -26865,6 +27343,7 @@ fn wire_theme_settings(app: &AppWindow, state: &Arc<AppState>) {
                 aether_messaging::presence::PresenceState::Online,
             );
         }
+        privacy_settings_app::local_change(&state_clone);
         if let Some(app) = weak.upgrade() {
             app.set_presence_privacy(SharedString::from(match stored.as_str() {
                 "everyone" => "everyone",
@@ -27045,6 +27524,9 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
                     // local notifications); turning it back on
                     // re-registers.
                     crate::push::apply_notifications_setting(&state_clone);
+                    // Read/typing/always-relay ride the Save
+                    // form too; sync the privacy snapshot.
+                    privacy_settings_app::local_change(&state_clone);
                     clear_error(&weak);
                     if let Some(app) = weak.upgrade() {
                         // The toggle may have changed the push
@@ -28263,7 +28745,7 @@ fn wire_backup_import(app: &AppWindow, state: &Arc<AppState>) {
 /// from ExtraSettings: current username, privacy choice, and —
 /// when a username is set and privacy allows showing it — the
 /// share link + its QR. Nobody mode shows no link/QR at all.
-fn refresh_username_ui(app: &AppWindow, state: &Arc<AppState>) {
+pub(crate) fn refresh_username_ui(app: &AppWindow, state: &Arc<AppState>) {
     let extra = state
         .extra_settings
         .lock()
@@ -28395,6 +28877,7 @@ fn wire_username(app: &AppWindow, state: &Arc<AppState>) {
         }
         .to_string();
         save_username_settings(&app, &state_clone, extra, "Username privacy updated.");
+        privacy_settings_app::local_change(&state_clone);
     });
 
     let weak = app.as_weak();
@@ -28950,6 +29433,12 @@ fn save_settings(state: &AppState, form: &SettingsForm<'_>) -> anyhow::Result<()
             .extra_settings
             .lock()
             .is_ok_and(|guard| guard.spatial_audio),
+        // Clipboard delay persists immediately on its own
+        // callback; a Settings save must not reset it.
+        clipboard_clear_secs: state.extra_settings.lock().map_or_else(
+            |_| default_clipboard_clear_secs(),
+            |guard| clipboard_app::normalize_clear_secs(guard.clipboard_clear_secs),
+        ),
     };
     save_extra_settings(&state.store, &state.data_dir, &extra)?;
     if let Ok(mut guard) = state.extra_settings.lock() {
@@ -29152,6 +29641,13 @@ fn init_app(app: &AppWindow, startup: Startup) {
     app.set_keep_chats_archived(extra.keep_chats_archived);
     app.set_strip_media_metadata(extra.strip_media_metadata);
     app.set_media_send_quality(SharedString::from(extra.media_send_quality.clone()));
+    // Apply before any copy can happen: the copy funnel
+    // reads the process-wide mirror in `clipboard_app`.
+    clipboard_app::set_clear_secs(extra.clipboard_clear_secs);
+    app.set_clipboard_clear_secs(
+        i32::try_from(clipboard_app::clear_secs())
+            .unwrap_or(i32::try_from(clipboard_app::DEFAULT_CLEAR_SECS).unwrap_or(60)),
+    );
     app.set_rename_attachments(extra.rename_attachments);
     app.set_cover_traffic(i32::from(extra.cover_traffic.min(2)));
     app.set_auto_delete_media_days(i32::try_from(extra.auto_delete_media_days).unwrap_or(0));
@@ -29691,6 +30187,7 @@ mod tests {
             cover_traffic: 2,
             auto_delete_media_days: 90,
             media_send_quality: "high".to_string(),
+            clipboard_clear_secs: 30,
         };
         let store = test_store(dir.path(), "extra.redb");
         save_extra_settings(&store, dir.path(), &settings).unwrap();
