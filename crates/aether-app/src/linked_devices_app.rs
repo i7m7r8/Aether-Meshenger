@@ -9,9 +9,15 @@
 //! (shows a 5-minute code), unlink a secondary.
 //!
 //! Frame dispatch (`LinkRequest` / `DeviceList` / `SyncSent`
-//! / `SyncRead`), per-device fan-out to a peer's known
+//! / `SyncEdit` / `SyncDelete` / `SyncRead`), per-device
+//! fan-out to a peer's known
 //! devices and to own devices, and the secondary-side code
-//! entry (`join_as_secondary`) live here too. Every frame
+//! entry (`join_as_secondary`) live here too. Reactions ride
+//! the same per-device copies (the app's `toggle_reaction`
+//! expands recipients through [`peer_device_ids`] plus
+//! [`own_other_device_ids`]), and [`refresh_reaction_aliases`]
+//! keeps the session's device -> identity map current so a
+//! reaction from any device of an identity is one row. Every frame
 //! arrives inside the ratchet-encrypted envelope, so the
 //! sender endpoint id is authenticated; a frame naming a
 //! different device than its sender is dropped.
@@ -28,7 +34,7 @@ use std::sync::Arc;
 
 use aether_crypto::hash::blake3_hex;
 use aether_crypto::sig::HybridVerifyingKey;
-use aether_messaging::envelope::CustomFrame;
+use aether_messaging::envelope::{CustomFrame, DeleteFrame, EditFrame};
 use aether_messaging::linked_devices::{
     DeviceRecord, LinkRefusal, LinkedDeviceBook, LinkedDeviceFrame, SignedDeviceList, SyncDedupe,
 };
@@ -43,6 +49,38 @@ use crate::{AppState, AppWindow, LinkedDeviceItem, NodeRequest, now_millis, tr};
 const APP_STATE_LINKED_DEVICES: &str = "linked_devices";
 const APP_STATE_PEER_DEVICE_LISTS: &str = "peer_device_lists";
 const APP_STATE_SYNC_DEDUPE: &str = "linked_sync_dedupe";
+const APP_STATE_SYNC_PENDING: &str = "linked_sync_pending_edits";
+
+/// An own-device edit/delete that arrived before the
+/// `SyncSent` copy of its message. Held (encrypted store)
+/// and applied the moment the message lands, so copies
+/// arriving in any order converge instead of the edit being
+/// dropped as unknown or the delete resurrecting.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+enum PendingSync {
+    Edit {
+        new_body: String,
+        edited_millis: u64,
+    },
+    Delete {
+        deleted_millis: u64,
+    },
+}
+
+fn load_pending_sync(state: &AppState) -> HashMap<String, PendingSync> {
+    state
+        .store
+        .get_app_state::<HashMap<String, PendingSync>>(APP_STATE_SYNC_PENDING)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+fn save_pending_sync(state: &AppState, pending: &HashMap<String, PendingSync>) {
+    if let Err(e) = state.store.put_app_state(APP_STATE_SYNC_PENDING, pending) {
+        warn!("could not save pending sync edits: {e}");
+    }
+}
 
 fn own_record(state: &AppState) -> DeviceRecord {
     DeviceRecord {
@@ -165,6 +203,7 @@ pub fn approve_link(state: &AppState) -> Result<(), LinkRefusal> {
         .map_err(|_| LinkRefusal::NothingToApprove)?;
     let list = book.approve_link(&identity, now_millis())?;
     save_book(state, &book);
+    refresh_reaction_aliases(state);
     broadcast_device_list(state, &list);
     Ok(())
 }
@@ -178,6 +217,7 @@ pub fn unlink(state: &AppState, device_id: &str) -> Result<(), LinkRefusal> {
         .map_err(|_| LinkRefusal::UnknownDevice)?;
     let list = book.unlink(&identity, device_id)?;
     save_book(state, &book);
+    refresh_reaction_aliases(state);
     broadcast_device_list(state, &list);
     Ok(())
 }
@@ -277,6 +317,39 @@ pub fn peer_device_ids(state: &AppState, peer_id: &str) -> Vec<String> {
     fan_out_targets(peer_id, lists.get(peer_id), &state.local_peer_id)
 }
 
+/// Rebuild the session's device -> canonical identity alias
+/// map from our own signed list plus every peer list we hold,
+/// so a reaction arriving from any linked device is stored
+/// under that identity once (see
+/// `MessagingSession::apply_remote_reaction`). Called at
+/// startup and whenever a list changes; a revoked device
+/// drops out with the list that revoked it.
+pub fn refresh_reaction_aliases(state: &AppState) {
+    let mut aliases: Vec<(String, String)> = own_other_devices(state)
+        .into_iter()
+        .map(|device| (device, state.local_peer_id.clone()))
+        .collect();
+    for (peer_id, list) in load_peer_lists(state) {
+        // The canonical identity is the list's primary device;
+        // the key we learned the list from is the fallback.
+        let canonical = list
+            .devices
+            .iter()
+            .find(|d| d.primary)
+            .map_or(peer_id, |d| d.device_id.clone());
+        for device in list.devices {
+            aliases.push((device.device_id, canonical.clone()));
+        }
+    }
+    state.session.set_device_identity_aliases(aliases);
+}
+
+/// Own other devices from our signed list.
+#[must_use]
+pub fn own_other_device_ids(state: &AppState) -> Vec<String> {
+    own_other_devices(state)
+}
+
 /// Own other devices from our signed list.
 fn own_other_devices(state: &AppState) -> Vec<String> {
     load_book(state)
@@ -343,6 +416,64 @@ pub fn sync_sent_to_own_devices(
     }
 }
 
+/// Send one self-sync frame to every own other device.
+fn sync_frame_to_own_devices(state: &AppState, frame: &LinkedDeviceFrame) {
+    let devices = own_other_devices(state);
+    if devices.is_empty() {
+        return;
+    }
+    let Ok(custom) = frame.to_custom_frame() else {
+        return;
+    };
+    for device_id in devices {
+        if let Some(sync_conversation) = conversation_for(state, &device_id) {
+            send_custom(state, &device_id, sync_conversation, custom.clone());
+        }
+    }
+}
+
+/// Self-sync an edit of our own message to own linked
+/// devices, so every device shows the edited body — the
+/// peer fan-out alone left our other devices on the old
+/// text.
+pub fn sync_edit_to_own_devices(
+    state: &AppState,
+    conversation_id: Uuid,
+    message_id: &str,
+    new_body: &str,
+    edited_millis: u64,
+) {
+    sync_frame_to_own_devices(
+        state,
+        &LinkedDeviceFrame::SyncEdit {
+            conversation_id: conversation_id.to_string(),
+            message_id: message_id.to_string(),
+            new_body: new_body.to_string(),
+            edited_millis,
+        },
+    );
+}
+
+/// Self-sync a delete-for-everyone of our own message to
+/// own linked devices, so the tombstone lands everywhere —
+/// the peer fan-out alone left our other devices showing
+/// the deleted content.
+pub fn sync_delete_to_own_devices(
+    state: &AppState,
+    conversation_id: Uuid,
+    message_id: &str,
+    deleted_millis: u64,
+) {
+    sync_frame_to_own_devices(
+        state,
+        &LinkedDeviceFrame::SyncDelete {
+            conversation_id: conversation_id.to_string(),
+            message_id: message_id.to_string(),
+            deleted_millis,
+        },
+    );
+}
+
 /// Secondary side: enter the code shown on the primary.
 /// Sends a `LinkRequest` carrying only the code's hash; the
 /// device is linked only after the primary approves and
@@ -392,6 +523,133 @@ fn refresh_ui(state: &Arc<AppState>, weak: &Weak<AppWindow>) {
             crate::refresh_messages_targeted(&app, &state);
         }
     });
+}
+
+/// Park an edit/delete whose message has not landed yet.
+/// A held delete always wins over a held edit; between
+/// edits the newest wins.
+fn park_pending_sync(state: &AppState, message_id: &str, held: PendingSync) {
+    let mut pending = load_pending_sync(state);
+    let keep = match (pending.get(message_id), &held) {
+        (Some(PendingSync::Delete { .. }), _) => false,
+        (
+            Some(PendingSync::Edit {
+                edited_millis: held_millis,
+                ..
+            }),
+            PendingSync::Edit { edited_millis, .. },
+        ) => edited_millis > held_millis,
+        _ => true,
+    };
+    if keep {
+        pending.insert(message_id.to_string(), held);
+        save_pending_sync(state, &pending);
+    }
+}
+
+/// Apply a held edit/delete right after its message landed.
+fn apply_pending_sync(state: &AppState, message_id: &str, held: PendingSync) {
+    let Ok(id) = Uuid::parse_str(message_id) else {
+        return;
+    };
+    match held {
+        PendingSync::Edit {
+            new_body,
+            edited_millis,
+        } => {
+            let _ = aether_messaging::edit::apply_remote_edit(
+                &state.store,
+                &state.local_peer_id,
+                &EditFrame {
+                    message_id: id,
+                    new_body,
+                    edited_millis,
+                },
+            );
+        }
+        PendingSync::Delete { deleted_millis } => {
+            let _ = aether_messaging::delete::apply_remote_delete(
+                &state.store,
+                &state.local_peer_id,
+                &DeleteFrame {
+                    message_id: id,
+                    deleted_millis,
+                },
+            );
+        }
+    }
+}
+
+/// Apply a `SyncEdit` from an own device. Authorised as
+/// ourselves, so only a message stored as ours can change —
+/// a sync copy can never rewrite a peer's message. Unknown
+/// message: parked until its `SyncSent` copy lands.
+fn apply_sync_edit(
+    state: &Arc<AppState>,
+    weak: &Weak<AppWindow>,
+    message_id: &str,
+    new_body: String,
+    edited_millis: u64,
+) {
+    let Ok(id) = Uuid::parse_str(message_id) else {
+        return;
+    };
+    match aether_messaging::edit::apply_remote_edit(
+        &state.store,
+        &state.local_peer_id,
+        &EditFrame {
+            message_id: id,
+            new_body: new_body.clone(),
+            edited_millis,
+        },
+    ) {
+        Ok(aether_messaging::edit::EditOutcome::Applied { .. }) => refresh_ui(state, weak),
+        Ok(aether_messaging::edit::EditOutcome::UnknownMessage { .. }) => {
+            park_pending_sync(
+                state,
+                message_id,
+                PendingSync::Edit {
+                    new_body,
+                    edited_millis,
+                },
+            );
+        }
+        Ok(_) => {}
+        Err(e) => warn!("could not apply synced edit: {e}"),
+    }
+}
+
+/// Apply a `SyncDelete` from an own device: tombstone our
+/// copy. Same authorisation and parking as [`apply_sync_edit`].
+fn apply_sync_delete(
+    state: &Arc<AppState>,
+    weak: &Weak<AppWindow>,
+    message_id: &str,
+    deleted_millis: u64,
+) {
+    let Ok(id) = Uuid::parse_str(message_id) else {
+        return;
+    };
+    match aether_messaging::delete::apply_remote_delete(
+        &state.store,
+        &state.local_peer_id,
+        &DeleteFrame {
+            message_id: id,
+            deleted_millis,
+        },
+    ) {
+        Ok(aether_messaging::delete::DeleteOutcome::Applied { .. }) => {
+            // A tombstoned message must not go out afterwards
+            // from the online retry queue either.
+            state.session.drop_queued(id);
+            refresh_ui(state, weak);
+        }
+        Ok(aether_messaging::delete::DeleteOutcome::UnknownMessage { .. }) => {
+            park_pending_sync(state, message_id, PendingSync::Delete { deleted_millis });
+        }
+        Ok(_) => {}
+        Err(e) => warn!("could not apply synced delete: {e}"),
+    }
 }
 
 /// Dispatch one linked-device frame. Returns true when the
@@ -448,6 +706,7 @@ pub fn handle_frame(
                 };
                 if book.apply_remote_list(list, &identity.signing_public()) {
                     save_book(state, &book);
+                    refresh_reaction_aliases(state);
                     info!("own device list updated from {peer}");
                     refresh_ui(state, weak);
                 }
@@ -470,6 +729,7 @@ pub fn handle_frame(
                 if newer {
                     lists.insert(peer.to_string(), list);
                     save_peer_lists(state, &lists);
+                    refresh_reaction_aliases(state);
                     info!("peer device list updated from {peer}");
                 }
             }
@@ -508,10 +768,48 @@ pub fn handle_frame(
                 forwarded_from: None,
                 expires_at_millis: None,
             };
+            // Insert-only: a re-delivered copy must never
+            // clobber a body an edit already updated here.
+            if matches!(state.store.get_message(&record.id), Ok(Some(_))) {
+                return true;
+            }
             match state.store.put_message(&record) {
-                Ok(()) => refresh_ui(state, weak),
+                Ok(()) => {
+                    // An edit/delete sync copy may have beaten
+                    // this message here; apply it now so the
+                    // devices converge in any arrival order.
+                    let mut pending = load_pending_sync(state);
+                    if let Some(held) = pending.remove(&record.id) {
+                        save_pending_sync(state, &pending);
+                        apply_pending_sync(state, &record.id, held);
+                    }
+                    refresh_ui(state, weak);
+                }
                 Err(e) => warn!("could not store synced message: {e}"),
             }
+        }
+        LinkedDeviceFrame::SyncEdit {
+            conversation_id: _,
+            message_id,
+            new_body,
+            edited_millis,
+        } => {
+            if !own_other_devices(state).iter().any(|id| id == peer) {
+                warn!("sync-edit from non-own device {peer}; dropped");
+                return true;
+            }
+            apply_sync_edit(state, weak, &message_id, new_body, edited_millis);
+        }
+        LinkedDeviceFrame::SyncDelete {
+            conversation_id: _,
+            message_id,
+            deleted_millis,
+        } => {
+            if !own_other_devices(state).iter().any(|id| id == peer) {
+                warn!("sync-delete from non-own device {peer}; dropped");
+                return true;
+            }
+            apply_sync_delete(state, weak, &message_id, deleted_millis);
         }
         LinkedDeviceFrame::SyncRead {
             conversation_id,

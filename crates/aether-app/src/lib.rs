@@ -128,6 +128,11 @@ mod app_lock;
 /// Screen lock wiring (`src/app_lock_app.rs`): PIN pad,
 /// settings card, biometric prompt, relock tick.
 mod app_lock_app;
+/// Attachment filename privacy (`src/attachment_privacy_app.rs`):
+/// generic rename of outgoing attachments so the original
+/// file name (capture time, subject, source app) never
+/// reaches the recipient.
+mod attachment_privacy_app;
 /// Battery-aware node policy (`src/battery_node.rs`): announce /
 /// heartbeat / LAN-discovery cadence, dial concurrency,
 /// peer-helping and bulk-transfer deferral as a pure function
@@ -161,6 +166,12 @@ mod cover_traffic_app;
 /// learned per-peer route health + adaptive retry gate for
 /// queued flushes, persisted in the encrypted store.
 mod delivery_planner_app;
+/// Queued-media chunk resend (`src/queued_media_app.rs`):
+/// small queued media resends header + chunks on flush,
+/// not envelope-only; bare bytes persist at send time.
+/// DHT storage health surface (`src/dht_storage_health_app.rs`):
+/// constellation replication line + keeper due-action ranking
+/// for the mailbox storage check helper.
 /// Ephemeral identity rooms (`src/ephemeral_room_app.rs`):
 /// one-time QR invites that die on expiry/redemption.
 mod ephemeral_room_app;
@@ -194,13 +205,6 @@ mod linked_devices_app;
 /// Live-location trails + receiver-local geofence arrival
 /// alerts (`src/location_trail_app.rs`).
 mod location_trail_app;
-/// Shared-media gallery (`src/media_gallery_app.rs`): Signal
-/// "All media" per chat — Media / Files / Links tabs.
-/// Online relay map + nearby relay discovery
-/// (`src/mailbox_map_app.rs`): encounter live-relay consent
-/// sightings + carried/waiting mail, shown in the
-/// constellation overlay. Unlimited helpers, honest ages.
-mod mailbox_map_app;
 mod media_gallery_app;
 /// Chat media viewer (`src/media_viewer_app.rs`): full-screen
 /// photo/video, same in-app player as stories.
@@ -223,10 +227,12 @@ mod message_journey_app;
 /// (manual/scheduled, allowed exceptions) and per-chat mute
 /// presets over the encrypted store.
 mod notification_profiles_app;
-/// Queued-media chunk resend (`src/queued_media_app.rs`):
-/// small queued media resends header + chunks on flush,
-/// not envelope-only; bare bytes persist at send time.
 mod queued_media_app;
+/// QUIC BBR3 diagnostics (`src/quic_diagnostics_app.rs`):
+/// live selected-path RTT / window / bandwidth / pacing /
+/// loss from the node task's snapshot, shown in the
+/// connection constellation overlay.
+mod quic_diagnostics_app;
 /// Read-receipt privacy (`src/read_receipts_app.rs`): Signal
 /// toggle, reciprocity, receipts on open not on arrival.
 mod read_receipts_app;
@@ -240,6 +246,13 @@ mod registration_lock_app;
 /// (`src/relay_forward_app.rs`): frame dispatch, candidate
 /// dial, consent, encounters. No custody deposits.
 mod relay_forward_app;
+/// Shared-media gallery (`src/media_gallery_app.rs`): Signal
+/// "All media" per chat — Media / Files / Links tabs.
+/// Online relay map + nearby relay discovery
+/// (`src/relay_map_app.rs`): encounter live-relay consent
+/// sightings + carried/waiting mail, shown in the
+/// constellation overlay. Unlimited helpers, honest ages.
+mod relay_map_app;
 /// Rendezvous + signed-prekey lifecycle (`src/rendezvous_app.rs`).
 mod rendezvous_app;
 /// Queued-message retry countdown chip (`src/retry_chip_app.rs`):
@@ -265,6 +278,10 @@ mod route_hops_app;
 /// hop-by-hop relay through overlapping circles, ack/cancel.
 mod sos_app;
 mod stories_app;
+/// Story DHT mailbox wiring (`src/story_dht_app.rs`):
+/// stories as encrypted BEP 44 chunks on the public DHT,
+/// fetched by audience members when they next come online.
+mod story_dht_app;
 /// On-device BN <-> EN dictionary helper
 /// (`src/translate_app.rs`): bundled word/phrase/Banglish
 /// tables, word-by-word gloss with honest coverage; no
@@ -282,6 +299,10 @@ mod voice_chapters_app;
 /// (`src/whiteboard_app.rs`): per-conversation CRDT board,
 /// strokes fanned out over member ratchets, snapshot sync.
 mod whiteboard_app;
+/// Whiteboard image export (`src/whiteboard_export_app.rs`):
+/// on-device PNG/SVG rendering of the shared board for
+/// explicit save/share, no identifiers in the file.
+mod whiteboard_export_app;
 
 slint::include_modules!();
 
@@ -1142,13 +1163,6 @@ pub struct ExtraSettings {
     /// contacts-only, revocable instantly.
     #[serde(default)]
     pub peer_relay_volunteer: bool,
-    /// Legacy field, always false: offline carrying removed.
-    /// peers. Off by default; quota-capped, contents unreadable.
-    #[serde(default)]
-    /// Legacy offline-carry flag from older builds. Ignored:
-    /// online-only P2P never carries mail for later delivery.
-    #[serde(default)]
-    pub custody_carry: bool,
     /// Use a live peer relay for our own online delivery
     /// when direct delivery fails. Off by default.
     #[serde(default)]
@@ -1227,6 +1241,17 @@ pub struct ExtraSettings {
     /// (`aether_media::metadata_strip`).
     #[serde(default = "default_strip_media_metadata")]
     pub strip_media_metadata: bool,
+    /// Rename attachments to a generic name
+    /// (`photo-<random>.jpg`, `document-<random>.pdf`, …)
+    /// on send, forward, story post, share and export, so
+    /// the original file name — capture time, subject,
+    /// source app — never reaches the other side. On by
+    /// default, like metadata stripping; turning it off
+    /// sends the original name exactly as picked. Only a
+    /// sanitised extension survives either way the file
+    /// must still open (`attachment_privacy_app`).
+    #[serde(default = "default_rename_attachments")]
+    pub rename_attachments: bool,
     /// Spatial audio rooms: group-call voices seated on a
     /// stereo arc (see aether-media `spatial`). Off by
     /// default; headphones territory, the call-panel note
@@ -1278,6 +1303,10 @@ fn default_story_privacy() -> String {
 }
 
 fn default_strip_media_metadata() -> bool {
+    true
+}
+
+fn default_rename_attachments() -> bool {
     true
 }
 
@@ -1471,6 +1500,7 @@ fn localise_ui_text(message: &str) -> String {
         "Starting…" => Some("শুরু হচ্ছে…"),
         "Picking sticker pack…" => Some("স্টিকার প্যাক বাছা হচ্ছে…"),
         "Picking file…" => Some("ফাইল বাছা হচ্ছে…"),
+        "Opening proof file…" => Some("প্রমাণের ফাইল খোলা হচ্ছে…"),
         "Setting up call…" => Some("কল সেট আপ হচ্ছে…"),
         "Answering call…" => Some("কলের উত্তর দেওয়া হচ্ছে…"),
         "Setting passphrase…" => Some("পাসফ্রেজ সেট হচ্ছে…"),
@@ -2457,7 +2487,6 @@ impl Default for ExtraSettings {
             story_privacy: default_story_privacy(),
             story_view_receipts: default_story_view_receipts(),
             peer_relay_volunteer: false,
-            custody_carry: false,
             use_peer_help: false,
             last_backup_at_millis: 0,
             last_backup_bytes: 0,
@@ -2472,6 +2501,7 @@ impl Default for ExtraSettings {
             incognito_keyboard: false,
             keep_chats_archived: false,
             strip_media_metadata: true,
+            rename_attachments: true,
             spatial_audio: false,
             cover_traffic: 0,
         }
@@ -3431,6 +3461,11 @@ pub struct AppState {
     /// Set at startup from the bound node and refreshed by the
     /// node task whenever a lookup changes it.
     dht_status: Mutex<String>,
+    /// Latest QUIC/BBR3 diagnostics snapshot from the node
+    /// task (it owns the live connections; the UI thread
+    /// only formats). `None` until the first housekeeping
+    /// pass — the overlay says so honestly.
+    quic_diagnostics: Mutex<Option<aether_p2p::QuicDiagnostics>>,
     /// Last prekey status text pushed to Settings (EN form;
     /// localised on push), for change-only updates.
     prekey_status: Mutex<String>,
@@ -7073,7 +7108,8 @@ fn refresh_node_pill(app: &AppWindow, state: &AppState) {
         node_state,
         lan_count,
     )));
-    mailbox_map_app::refresh(app, state);
+    relay_map_app::refresh(app, state);
+    quic_diagnostics_app::refresh(app, state);
 }
 
 /// Refresh the chat list from the store. The folder filter
@@ -8500,6 +8536,9 @@ fn refresh_scheduled(app: &AppWindow, state: &AppState) {
 /// Refresh the live-location rows for the open conversation from
 /// the tracker (own shares + peers' shares, unexpired).
 fn refresh_live_locations(app: &AppWindow, state: &AppState) {
+    // Panel fence list follows the same refresh cadence, so
+    // added/removed/expired fences never linger in the UI.
+    location_trail_app::refresh_geofence_items(app, state);
     let Some(conversation_id) = state
         .current_conversation
         .lock()
@@ -9860,6 +9899,30 @@ pub(crate) fn strip_media_metadata_enabled(state: &AppState) -> bool {
     )
 }
 
+/// Whether attachment filename renaming is on (Settings →
+/// Messages & privacy, default on). Fail-closed: an
+/// unreadable settings lock renames.
+pub(crate) fn rename_attachments_enabled(state: &AppState) -> bool {
+    state.extra_settings.lock().map_or_else(
+        |_| default_rename_attachments(),
+        |guard| guard.rename_attachments,
+    )
+}
+
+/// The file name an outgoing attachment travels under: the
+/// generic privacy name when renaming is on (stickers keep
+/// their pack asset name), otherwise the original exactly
+/// as picked. The random token is UUID v4 — never derived
+/// from the time, the original name or the content — so
+/// re-sending the same file does not reuse a name.
+pub(crate) fn outgoing_file_name(state: &AppState, original: &str, kind: &str) -> String {
+    if !rename_attachments_enabled(state) || attachment_privacy_app::rename_exempt_kind(kind) {
+        return original.to_string();
+    }
+    let token = Uuid::new_v4().simple().to_string();
+    attachment_privacy_app::privacy_file_name(original, kind, &token)
+}
+
 /// Strip metadata from outgoing bytes when the setting is on.
 /// Generated kinds (voice/video notes, stickers) carry no
 /// camera metadata and pass untouched. A recognised but
@@ -9887,8 +9950,80 @@ pub(crate) fn strip_outgoing_media<'a>(
     Ok(outcome.bytes)
 }
 
-/// Forward a message, stripping media metadata first when
-/// the setting is on.
+/// True when `head` starts a document container (PDF,
+/// OOXML/ODF ZIP, legacy OLE) whose metadata rewrite is
+/// whole-buffer only.
+fn is_document_magic(head: &[u8]) -> bool {
+    head.starts_with(b"%PDF-")
+        || head.starts_with(b"PK\x03\x04")
+        || head.starts_with(b"PK\x05\x06")
+        || head.starts_with(b"PK\x07\x08")
+        || head.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1])
+}
+
+fn read_file_head(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut head = [0u8; 16];
+    let mut file = std::fs::File::open(path).ok()?;
+    let read = file.read(&mut head).ok()?;
+    Some(head[..read].to_vec())
+}
+
+/// Stream-strip the media container at `src` into `copy`
+/// with a fixed copy buffer — the file is never read whole,
+/// however large it is. `Ok(None)` when `src` is not a
+/// streaming media container (document or unknown): no copy
+/// is created and the caller decides the fallback. On error
+/// the partial copy is removed; the caller must refuse the
+/// send/share rather than fall back to the original.
+fn strip_media_file_streaming(
+    src: &Path,
+    copy: &Path,
+) -> anyhow::Result<Option<aether_media::StreamStripOutcome>> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let Some(head) = read_file_head(src) else {
+        return Ok(None);
+    };
+    let mut reader = std::fs::File::open(src)?;
+    // MP3 with only an ID3v1 tail tag has no head magic.
+    let tail_tag = if aether_media::streaming_strip_format(&head).is_none() {
+        let len = reader.seek(SeekFrom::End(0))?;
+        if len >= 128 {
+            reader.seek(SeekFrom::Start(len - 128))?;
+            let mut tag = [0u8; 3];
+            reader.read_exact(&mut tag).is_ok() && &tag == b"TAG"
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if aether_media::streaming_strip_format(&head).is_none() && !tail_tag {
+        return Ok(None);
+    }
+    if let Some(parent) = copy.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut writer = std::fs::File::create(copy)?;
+    match aether_media::strip_media_metadata_streaming(&mut reader, &mut writer) {
+        Ok(outcome) => Ok(Some(outcome)),
+        Err(e) => {
+            drop(writer);
+            let _ = std::fs::remove_file(copy);
+            Err(anyhow::anyhow!("could not strip media metadata ({e})"))
+        }
+    }
+}
+
+/// BLAKE3 of a file, streamed.
+fn hash_file(path: &Path) -> anyhow::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    Ok(aether_crypto::blake3_hex_reader(&mut file)?)
+}
+
+/// Forward a message, stripping media metadata and
+/// renaming the attachment first when those settings are
+/// on.
 ///
 /// `forward::forward_message` reuses the original `media_id`,
 /// and the offline flush sends that file's bytes as-is — so
@@ -9905,44 +10040,122 @@ fn forward_message_stripped(
     message_id: Uuid,
     target: Uuid,
 ) -> anyhow::Result<()> {
-    // Prepare the stripped replacement media record first, so
-    // a failure here cannot leave a queued forward pointing
-    // at the unstripped original.
+    // The original record/media, when this forward carries
+    // an attachment at all. Text forwards skip everything
+    // below and go straight to `forward_message`.
+    let original = state.store.get_message(&message_id.to_string())?;
+    let media = original
+        .as_ref()
+        .and_then(|record| record.media_id.as_ref())
+        .and_then(|media_id| state.store.get_media(media_id).ok().flatten());
+    // Privacy rename: the forwarded copy travels under a
+    // generic name even when the original arrived with a
+    // revealing one (`passport-scan.pdf` from someone else
+    // must not keep that name into the next chat). `None`
+    // when renaming is off, the kind is exempt (sticker),
+    // or there is no attachment.
+    let renamed: Option<String> = match (&original, &media) {
+        (Some(record), Some(media))
+            if rename_attachments_enabled(state)
+                && !attachment_privacy_app::rename_exempt_kind(&record.kind) =>
+        {
+            Some(outgoing_file_name(
+                state,
+                media.file_name.as_deref().unwrap_or("file"),
+                &record.kind,
+            ))
+        }
+        _ => None,
+    };
+    // Prepare the stripped/renamed replacement media record
+    // first, so a failure here cannot leave a queued
+    // forward pointing at the unstripped original under its
+    // original name.
     let mut replacement_media_id: Option<String> = None;
-    if strip_media_metadata_enabled(state)
-        && let Some(record) = state.store.get_message(&message_id.to_string())?
-        && let Some(media_id) = &record.media_id
-        && let Some(media) = state.store.get_media(media_id)?
+    if let (Some(record), Some(media)) = (&original, &media)
         && let Some(path) = &media.local_path
-        && let Ok(bytes) = std::fs::read(path)
+        && !matches!(
+            record.kind.as_str(),
+            "voice" | "video-note" | "video_note" | "sticker"
+        )
+        && strip_media_metadata_enabled(state)
     {
-        let stripped = strip_outgoing_media(state, &record.kind, &bytes)
+        let dir = state.data_dir.join("media-sent");
+        // The stripped copy on disk is named for the name
+        // the attachment travels under, never the original.
+        let travel_name = renamed
+            .clone()
+            .or_else(|| media.file_name.clone())
+            .unwrap_or_else(|| "media".to_string());
+        let safe_name = Path::new(&travel_name)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty() && !name.starts_with('.'))
+            .unwrap_or_else(|| "media".to_string());
+        let copy = dir.join(format!("{}-{safe_name}", Uuid::now_v7()));
+        // Media containers stream-strip in constant memory,
+        // however large the file; only documents take the
+        // whole-buffer path, unknown files need no strip.
+        let streamed = strip_media_file_streaming(Path::new(path), &copy)
             .map_err(|e| anyhow::anyhow!("{e}; not forwarded"))?;
-        if matches!(stripped, std::borrow::Cow::Owned(_)) {
-            let dir = state.data_dir.join("media-sent");
-            std::fs::create_dir_all(&dir)?;
-            let safe_name = media
-                .file_name
-                .as_deref()
-                .and_then(|name| Path::new(name).file_name())
-                .map(|name| name.to_string_lossy().into_owned())
-                .filter(|name| !name.is_empty() && !name.starts_with('.'))
-                .unwrap_or_else(|| "media".to_string());
-            let copy = dir.join(format!("{}-{safe_name}", Uuid::now_v7()));
-            std::fs::write(&copy, stripped.as_ref())?;
+        let stripped_copy: Option<(u64, String)> = match streamed {
+            Some(outcome) if outcome.changed() => Some((outcome.bytes_written, hash_file(&copy)?)),
+            Some(_) => {
+                let _ = std::fs::remove_file(&copy);
+                None
+            }
+            None if read_file_head(Path::new(path))
+                .is_some_and(|head| is_document_magic(&head)) =>
+            {
+                let bytes = std::fs::read(path)?;
+                let stripped = strip_outgoing_media(state, &record.kind, &bytes)
+                    .map_err(|e| anyhow::anyhow!("{e}; not forwarded"))?;
+                if matches!(stripped, std::borrow::Cow::Owned(_)) {
+                    std::fs::create_dir_all(&dir)?;
+                    std::fs::write(&copy, stripped.as_ref())?;
+                    Some((
+                        u64::try_from(stripped.len()).unwrap_or(u64::MAX),
+                        aether_crypto::blake3_hex(stripped.as_ref()),
+                    ))
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        if let Some((size_bytes, blake3_hex)) = stripped_copy {
             let new_media_id = Uuid::now_v7().to_string();
             state.store.put_media(&MediaRecord {
                 id: new_media_id.clone(),
                 kind: media.kind.clone(),
-                file_name: media.file_name.clone(),
+                file_name: Some(travel_name),
                 mime_type: media.mime_type.clone(),
-                size_bytes: u64::try_from(stripped.len()).unwrap_or(u64::MAX),
-                blake3_hex: aether_crypto::blake3_hex(stripped.as_ref()),
+                size_bytes,
+                blake3_hex,
                 local_path: Some(copy.to_string_lossy().into_owned()),
             })?;
             info!("stripped media metadata before forward");
             replacement_media_id = Some(new_media_id);
         }
+    }
+    // Rename without a stripped copy (stripping off, or
+    // nothing to strip): a replacement record under the
+    // generic name pointing at the same bytes — no copy of
+    // the file itself is needed, only the name changes.
+    if replacement_media_id.is_none()
+        && let (Some(_record), Some(media), Some(travel_name)) = (&original, &media, &renamed)
+    {
+        let new_media_id = Uuid::now_v7().to_string();
+        state.store.put_media(&MediaRecord {
+            id: new_media_id.clone(),
+            kind: media.kind.clone(),
+            file_name: Some(travel_name.clone()),
+            mime_type: media.mime_type.clone(),
+            size_bytes: media.size_bytes,
+            blake3_hex: media.blake3_hex.clone(),
+            local_path: media.local_path.clone(),
+        })?;
+        replacement_media_id = Some(new_media_id);
     }
     let forwarded = aether_messaging::forward::forward_message(
         &state.store,
@@ -9952,9 +10165,13 @@ fn forward_message_stripped(
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
     if let Some(new_media_id) = replacement_media_id {
-        // Point the queued copy at the stripped media. If
-        // that update fails, delete the copy rather than let
-        // the flush send the unstripped original.
+        // Point the queued copy at the stripped/renamed
+        // media. The body is rewritten too when it is the
+        // auto-generated name line (`<name> (n chunks)` or
+        // the bare received name) — a real caption is left
+        // alone. If that update fails, delete the copy
+        // rather than let the flush send the original under
+        // its original name.
         let updated = state
             .store
             .get_message(&forwarded.id.to_string())
@@ -9963,6 +10180,16 @@ fn forward_message_stripped(
                 let mut record =
                     record.ok_or_else(|| anyhow::anyhow!("forwarded message vanished"))?;
                 record.media_id = Some(new_media_id);
+                if let (Some(travel_name), Some(media)) = (&renamed, &media)
+                    && let Some(old_name) = media.file_name.as_deref()
+                    && (record.body == old_name
+                        || record
+                            .body
+                            .strip_prefix(old_name)
+                            .is_some_and(|rest| rest.starts_with(" (")))
+                {
+                    record.body = travel_name.clone();
+                }
                 state
                     .store
                     .put_message(&record)
@@ -9980,10 +10207,10 @@ fn forward_message_stripped(
 /// message, then stream the file in 64 KiB chunks over P2P
 /// when the peer is reachable. The file is hashed and chunked
 /// from disk — never read whole into RAM — so size is bounded
-/// only by storage/bandwidth (Jami-style unlimited). The one
-/// exception is metadata stripping: a recognised photo/video/
-/// audio container with stripping on is read once so EXIF/GPS
-/// can be removed before anything is hashed or sent.
+/// only by storage/bandwidth (Jami-style unlimited). Metadata
+/// stripping streams the same way: a recognised photo/video/
+/// audio container is stripped copy-to-copy through a fixed
+/// buffer before anything is hashed or sent.
 ///
 /// # Errors
 /// Returns an error when the file cannot be read or persistence
@@ -10095,26 +10322,14 @@ enum PreparedMedia<'a> {
 }
 
 /// True when the first bytes look like a container the
-/// metadata stripper handles (JPEG/PNG/WebP/GIF/MP4/MP3/FLAC),
-/// so a picked file must go through the strip path instead of
+/// metadata stripper handles (media containers stream-strip;
+/// documents take the whole-buffer document path), so a
+/// picked file must go through the strip path instead of
 /// streaming untouched.
 fn sniff_strippable_container(path: &Path) -> bool {
-    use std::io::Read as _;
-    let mut head = [0u8; 16];
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let Ok(read) = file.read(&mut head) else {
-        return false;
-    };
-    let head = &head[..read];
-    head.starts_with(&[0xFF, 0xD8, 0xFF])
-        || head.starts_with(b"\x89PNG")
-        || head.starts_with(b"GIF8")
-        || head.starts_with(b"fLaC")
-        || head.starts_with(b"ID3")
-        || (head.len() >= 12 && &head[4..8] == b"ftyp")
-        || (head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP")
+    read_file_head(path).is_some_and(|head| {
+        aether_media::streaming_strip_format(&head).is_some() || is_document_magic(&head)
+    })
 }
 
 #[allow(clippy::too_many_lines)] // one send's full record+transfer flow
@@ -10131,10 +10346,16 @@ fn send_media_source_to(
             "media messages in groups are not wired yet — send text, or share media in a 1:1 chat"
         );
     }
+    // Privacy: the attachment travels under its generic
+    // name from here on — media record, message body, wire
+    // header, queued resend and any stripped copy on disk
+    // all carry the renamed form, never the picked name.
+    let renamed = outgoing_file_name(state, file_name, kind);
+    let file_name = renamed.as_str();
     // Privacy: strip EXIF/GPS/tags before anything is hashed,
-    // stored or sent. A picked file streams from disk unless
-    // stripping applies to its container (then it is read once,
-    // stripped, and the stripped copy becomes the local file).
+    // stored or sent. A picked media file stream-strips to a
+    // copy in constant memory (the stripped copy becomes the
+    // local file); only documents read whole.
     let (prepared, mut local_path, size_bytes, hash) = match source {
         MediaSource::Bytes { bytes, local_path } => {
             let stripped = strip_outgoing_media(state, kind, bytes)?;
@@ -10160,29 +10381,58 @@ fn send_media_source_to(
                 && !matches!(kind, "voice" | "video-note" | "video_note" | "sticker")
                 && sniff_strippable_container(&path) =>
         {
-            let bytes = std::fs::read(&path)?;
-            let stripped = strip_outgoing_media(state, kind, &bytes)?;
-            let mut local_path = Some(path.to_string_lossy().into_owned());
-            if matches!(stripped, std::borrow::Cow::Owned(_)) {
-                let dir = state.data_dir.join("media-sent");
-                std::fs::create_dir_all(&dir)?;
-                let safe_name = Path::new(file_name)
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .filter(|name| !name.is_empty() && !name.starts_with('.'))
-                    .unwrap_or_else(|| "media".to_string());
-                let copy = dir.join(format!("{}-{safe_name}", Uuid::now_v7()));
-                std::fs::write(&copy, stripped.as_ref())?;
-                local_path = Some(copy.to_string_lossy().into_owned());
-                let size = u64::try_from(stripped.len()).unwrap_or(u64::MAX);
-                let hash = aether_crypto::blake3_hex(stripped.as_ref());
-                (PreparedMedia::Bytes(stripped), local_path, size, hash)
-            } else {
-                // Nothing to strip: stream the original from disk.
-                let size = std::fs::metadata(&path)?.len();
-                let mut file = std::fs::File::open(&path)?;
-                let hash = aether_crypto::blake3_hex_reader(&mut file)?;
-                (PreparedMedia::Path(path), local_path, size, hash)
+            let dir = state.data_dir.join("media-sent");
+            let safe_name = Path::new(file_name)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .filter(|name| !name.is_empty() && !name.starts_with('.'))
+                .unwrap_or_else(|| "media".to_string());
+            let copy = dir.join(format!("{}-{safe_name}", Uuid::now_v7()));
+            // Media containers stream-strip in constant
+            // memory, however large the file; the stripped
+            // copy becomes the local file and chunks stream
+            // from it. Only documents read whole.
+            match strip_media_file_streaming(&path, &copy)? {
+                Some(outcome) if outcome.changed() => {
+                    info!(
+                        "stripped {} metadata block(s) from outgoing {}",
+                        outcome.removed_blocks,
+                        outcome.format.unwrap_or("media")
+                    );
+                    let hash = hash_file(&copy)?;
+                    let local_path = Some(copy.to_string_lossy().into_owned());
+                    (
+                        PreparedMedia::Path(copy),
+                        local_path,
+                        outcome.bytes_written,
+                        hash,
+                    )
+                }
+                Some(_) => {
+                    // Nothing to strip: stream the original.
+                    let _ = std::fs::remove_file(&copy);
+                    let size = std::fs::metadata(&path)?.len();
+                    let hash = hash_file(&path)?;
+                    let local_path = Some(path.to_string_lossy().into_owned());
+                    (PreparedMedia::Path(path), local_path, size, hash)
+                }
+                None => {
+                    let bytes = std::fs::read(&path)?;
+                    let stripped = strip_outgoing_media(state, kind, &bytes)?;
+                    let mut local_path = Some(path.to_string_lossy().into_owned());
+                    if matches!(stripped, std::borrow::Cow::Owned(_)) {
+                        std::fs::create_dir_all(&dir)?;
+                        std::fs::write(&copy, stripped.as_ref())?;
+                        local_path = Some(copy.to_string_lossy().into_owned());
+                        let size = u64::try_from(stripped.len()).unwrap_or(u64::MAX);
+                        let hash = aether_crypto::blake3_hex(stripped.as_ref());
+                        (PreparedMedia::Bytes(stripped), local_path, size, hash)
+                    } else {
+                        let size = std::fs::metadata(&path)?.len();
+                        let hash = hash_file(&path)?;
+                        (PreparedMedia::Path(path), local_path, size, hash)
+                    }
+                }
             }
         }
         MediaSource::Path(path) => {
@@ -11308,6 +11558,7 @@ fn startup_with_key(data_dir: PathBuf, store_key: [u8; 32]) -> anyhow::Result<St
         group_draft_id: Mutex::new(None),
         extra_settings: Mutex::new(extra),
         dht_status: Mutex::new(dht_status),
+        quic_diagnostics: Mutex::new(None),
         dht_lookup_negative: Mutex::new(HashMap::new()),
         reassemblers: Mutex::new(file_transfer_app::TransferPool::with_dir(incoming_dir)),
         voice_recording: Mutex::new(None),
@@ -11350,6 +11601,11 @@ fn startup_with_key(data_dir: PathBuf, store_key: [u8; 32]) -> anyhow::Result<St
         rendezvous: Mutex::new(rendezvous_app::RendezvousState::new()),
     });
     relay_forward_app::apply_consent(&state);
+    // Reaction identity aliases from the signed device lists
+    // already in the store, so a reaction copy arriving from
+    // a linked device (a peer's, or our own) is stored under
+    // that identity from the first frame after launch.
+    linked_devices_app::refresh_reaction_aliases(&state);
     // Push endpoints learned from contacts: a contact whose
     // record carries a push endpoint (from the invite it was
     // added with) gets it in the manager, so a queued message
@@ -11800,20 +12056,21 @@ pub fn stop_mesh_vpn(state: &AppState) -> bool {
         .is_some()
 }
 
-/// Online retry window: a queued message is retried only
-/// briefly while this app is running and the peer may be
-/// reachable now. After this it is marked failed — Aether is
-/// online-only P2P with no offline mailbox, so nothing is
-/// held for a peer who comes back later. A manual Send now
-/// can still make one explicit attempt after the window.
-const ONLINE_RETRY_WINDOW_MILLIS: u64 = 120_000;
+/// Online retry window: a queued message is retried live
+/// only briefly while this app is running and the peer may
+/// be reachable now. After this it is marked failed —
+/// nothing is published or deposited for later delivery.
+/// A manual Send now can still make one explicit attempt
+/// after the window.
+use aether_messaging::ONLINE_RETRY_WINDOW_MILLIS;
 
 /// Flush online-retry messages to peers reachable now: store
 /// records with status "queued" sent by us inside
 /// [`ONLINE_RETRY_WINDOW_MILLIS`], rebuilt with the same id
-/// and re-sent over the node, 10 s timeout each. Older queued
-/// records (including any left by a previous app run) are
-/// marked failed instead of being delivered offline.
+/// and re-sent over the node, 10 s timeout each. Older
+/// queued records (including any left by a previous app
+/// run) are marked failed instead of being delivered
+/// offline.
 async fn flush_queued_messages(state: &Arc<AppState>, node: &Node) -> usize {
     flush_queued_messages_forced(state, node, None).await
 }
@@ -11843,8 +12100,10 @@ async fn flush_queued_messages_forced(
         if !forced_early
             && now_millis().saturating_sub(record.sent_millis) > ONLINE_RETRY_WINDOW_MILLIS
         {
-            // Online-only: no offline queue survives the short
-            // retry window or an app restart.
+            // Online retry window spent and no DHT mailbox
+            // deposit is live: fail honestly. A published
+            // deposit stays queued until ack/mailbox expiry,
+            // keeper-maintained meanwhile.
             set_message_status(state, &record, "failed");
             state
                 .session
@@ -12036,8 +12295,11 @@ async fn flush_queued_messages_forced(
             }
             Ok(Err(e)) => {
                 warn!("queued message {} could not be flushed: {e}", message.id);
-                // Direct path failed: live peer-relay fallback
-                // only (online-only; no custody deposit).
+                // Direct path failed: publish to the public
+                // DHT mailbox (kept seeded by the storage
+                // keeper until ack/expiry) and try the live
+                // peer-relay fallback in parallel. No peer
+                // custody deposit either way.
                 for route in delivery_planner_app::planned_fallback_routes(state, &peer_id) {
                     match route {
                         aether_messaging::delivery_planner::RouteKind::Relay => {
@@ -12046,8 +12308,6 @@ async fn flush_queued_messages_forced(
                         _ => {}
                     }
                 }
-                // Peer unreachable now: short online retry only;
-                // no wake-to-fetch offline queue.
             }
             Err(_) => {
                 warn!("queued message {} flush timed out", message.id);
@@ -13632,6 +13892,22 @@ fn handle_custom_frame(
             // and any arrival fence set here fires here only —
             // the sharer is never told a fence exists.
             let conversation_id = share.conversation_id;
+            // Saved receiver-only fences reattach to a fresh
+            // share (restart / new share) before its first
+            // point is observed, so the first proven side
+            // still never alerts. Never sent to the sharer.
+            let is_new_share = state
+                .location_tracker
+                .lock()
+                .is_ok_and(|tracker| tracker.get(share.share_id).is_none());
+            if is_new_share {
+                location_trail_app::attach_saved_geofences(
+                    state,
+                    share.share_id,
+                    conversation_id,
+                    peer,
+                );
+            }
             let alerts = state
                 .location_tracker
                 .lock()
@@ -14705,7 +14981,8 @@ fn scheduled_send_is_transient(error: &str) -> bool {
 /// Auto-retry cadence for a transient scheduled-send failure:
 /// every 30 seconds, at most `SCHEDULED_RETRY_MAX_ATTEMPTS`
 /// times (the 2-minute online window). After that it fails:
-/// no offline mailbox holds it for a peer who returns later.
+/// the scheduled-send path does not deposit to the DHT
+/// mailbox (only queued direct messages do).
 const SCHEDULED_RETRY_DELAY_MILLIS: u64 = 30_000;
 const SCHEDULED_RETRY_MAX_ATTEMPTS: u32 = 4;
 
@@ -14749,9 +15026,7 @@ async fn send_scheduled_if_due(state: &Arc<AppState>, node: &Node) -> usize {
                 } else {
                     updated.status = "failed".to_string();
                     updated.last_error = Some(if scheduled_send_is_transient(&message) {
-                        format!(
-                            "peer not online now — online-only P2P, no offline mailbox: {message}"
-                        )
+                        format!("peer not online now: {message}")
                     } else {
                         message
                     });
@@ -15001,10 +15276,14 @@ async fn poll_call_and_mdns(state: &Arc<AppState>, node: &Node) -> (bool, bool) 
     // Battery policy first: it sets this tick's cadences.
     let schedule = refresh_battery_node_schedule(state, node);
     rendezvous_app::tick(state, node, schedule.announce_interval).await;
-    // SOS DHT mailbox poll (throttled inside; no-op with DHT
-    // discovery off): alerts/acks deposited while this phone
-    // was offline surface here.
-    sos_app::poll_dht_mailbox(state).await;
+    // Story DHT mailbox: publish queued story deposits and
+    // poll contacts' story manifest slots (throttled inside;
+    // no-op with DHT discovery off).
+    story_dht_app::poll(state).await;
+    // DHT mailbox: retire acked/expired deposits, run the
+    // storage keeper tick (verify + instant re-seed of
+    // missing/thin/ageing copies, encrypted persist), and
+    // fetch incoming deposits (throttled inside).
     // Presence heartbeat at the battery-policy cadence
     // (state changes still send immediately).
     contact_presence::send_presence_heartbeats_with_interval(
@@ -15465,6 +15744,12 @@ async fn node_task(
         // Live relay housekeeping (throttled inside):
         // capability publish, presence refresh, expiry.
         relay_forward_app::tick(&state, &node).await;
+        // QUIC/BBR3 diagnostics snapshot for the constellation
+        // overlay: this task owns the live connections, the
+        // UI thread only formats the snapshot.
+        if let Ok(mut guard) = state.quic_diagnostics.lock() {
+            *guard = Some(node.quic_diagnostics());
+        }
         // DHT status can change after a lookup (starting ->
         // working / unavailable): push the new text to Settings
         // when it does, so the page never shows a stale status.
@@ -16744,13 +17029,11 @@ async fn flush_pending_reactions(state: &Arc<AppState>, node: &Node) -> bool {
         // no longer receives its reactions; their row can never
         // legitimately land, so drop it instead of retrying
         // forever. (A group the session no longer knows counts
-        // the same.)
-        if is_group_conversation(state, conversation_id)
-            && !state
-                .session
-                .group_members(conversation_id)
-                .is_ok_and(|members| members.contains(&record.peer_id))
-        {
+        // the same.) Rows are per device: a member's linked
+        // device counts while the member is in and the device
+        // is still in their signed list; our own other devices
+        // always count (self-sync copy).
+        if !reaction_recipient_still_valid(state, conversation_id, &record.peer_id) {
             let _ = state.store.remove_pending_reaction(
                 &record.message_id,
                 &record.peer_id,
@@ -16763,19 +17046,23 @@ async fn flush_pending_reactions(state: &Arc<AppState>, node: &Node) -> bool {
             continue;
         };
         let reaction_started = std::time::Instant::now();
-        match state
-            .session
-            .send_reaction_via_node(
+        // Per-member timeout, like the immediate fan-out: one
+        // offline member's dial must not stall the rows after
+        // theirs; a timed-out copy reschedules like any failure.
+        let sent = tokio::time::timeout(
+            Duration::from_secs(8),
+            state.session.send_reaction_via_node(
                 node,
                 addr,
                 conversation_id,
                 message_id,
                 &record.emoji,
                 record.added,
-            )
-            .await
-        {
-            Ok(()) => {
+            ),
+        )
+        .await;
+        match sent {
+            Ok(Ok(())) => {
                 info!(
                     "pending reaction {} to {message_id} delivered on retry",
                     record.emoji
@@ -16798,8 +17085,22 @@ async fn flush_pending_reactions(state: &Arc<AppState>, node: &Node) -> bool {
                 );
                 changed = true;
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 let first_failure = schedule_reaction_retry(state, &record, &e.to_string());
+                record_reaction_hop(
+                    state,
+                    message_id,
+                    &record.peer_id,
+                    aether_messaging::route_hops::HopOutcome::Failed,
+                    Some(u64::try_from(reaction_started.elapsed().as_millis()).unwrap_or(u64::MAX)),
+                );
+                if first_failure {
+                    changed = true;
+                }
+            }
+            Err(_elapsed) => {
+                let first_failure =
+                    schedule_reaction_retry(state, &record, "reaction send timed out");
                 record_reaction_hop(
                     state,
                     message_id,
@@ -16997,15 +17298,20 @@ async fn flush_pending_group_deliveries(state: &Arc<AppState>, node: &Node) -> b
     changed
 }
 
-/// Every recipient a reaction in this conversation must reach:
-/// the 1:1 peer, or every other member of the group/channel —
-/// all of them, with no size limit; each gets an independent
-/// pending-delivery row. The local peer and blocked peers are
-/// excluded, duplicates collapse, member order is preserved.
-/// A group the session no longer holds (e.g. restored from a
-/// backup) falls back to the stored conversation record's
-/// member list, so its reactions still fan out. Saved Messages
-/// and unknown conversations have no recipients.
+/// Every device a reaction in this conversation must reach:
+/// for the 1:1 peer, or every other member of the
+/// group/channel — all of them, with no size limit — one
+/// copy per known linked device of that identity (primary
+/// plus the devices in its signed list, like the envelope
+/// fan-out), plus a self-sync copy to each of our own other
+/// devices so the reaction shows there too. Each device gets
+/// an independent pending-delivery row. This device and
+/// blocked peers (and their devices) are excluded, duplicates
+/// collapse, member order is preserved. A group the session
+/// no longer holds (e.g. restored from a backup) falls back
+/// to the stored conversation record's member list, so its
+/// reactions still fan out. Saved Messages and unknown
+/// conversations reach only our own other devices.
 fn reaction_recipients(state: &AppState, conversation_id: Uuid) -> Vec<String> {
     let candidates = if is_group_conversation(state, conversation_id) {
         state
@@ -17022,22 +17328,65 @@ fn reaction_recipients(state: &AppState, conversation_id: Uuid) -> Vec<String> {
             .unwrap_or_default()
     };
     let mut recipients: Vec<String> = Vec::new();
-    for peer_id in candidates {
-        if peer_id == state.local_peer_id
-            || is_blocked(state, &peer_id)
-            || recipients.contains(&peer_id)
+    let mut push = |recipients: &mut Vec<String>, device_id: String| {
+        if device_id != state.local_peer_id
+            && !is_blocked(state, &device_id)
+            && !recipients.contains(&device_id)
         {
+            recipients.push(device_id);
+        }
+    };
+    for peer_id in candidates {
+        if peer_id == state.local_peer_id || is_blocked(state, &peer_id) {
             continue;
         }
-        recipients.push(peer_id);
+        for device_id in linked_devices_app::peer_device_ids(state, &peer_id) {
+            push(&mut recipients, device_id);
+        }
+    }
+    for device_id in linked_devices_app::own_other_device_ids(state) {
+        push(&mut recipients, device_id);
     }
     recipients
 }
 
+/// Whether a pending reaction row's device may still receive
+/// it: our own other device always may (self-sync); in a
+/// group/channel the device must belong to a current member
+/// (the member itself or one of its linked devices — a
+/// member who left, or whose device was revoked from the
+/// signed list we hold, no longer receives its reactions).
+fn reaction_recipient_still_valid(
+    state: &AppState,
+    conversation_id: Uuid,
+    device_id: &str,
+) -> bool {
+    if linked_devices_app::own_other_device_ids(state)
+        .iter()
+        .any(|id| id == device_id)
+    {
+        return true;
+    }
+    if !is_group_conversation(state, conversation_id) {
+        return true;
+    }
+    let Ok(members) = state.session.group_members(conversation_id) else {
+        return false;
+    };
+    members.iter().any(|member| {
+        member == device_id
+            || linked_devices_app::peer_device_ids(state, member)
+                .iter()
+                .any(|id| id == device_id)
+    })
+}
+
 /// Toggle a reaction on a message: remove it when this peer
 /// already reacted with that emoji, otherwise add it. The new
-/// state fans out to every recipient of the conversation (the
-/// 1:1 peer, or every other group/channel member).
+/// state fans out to every recipient device of the
+/// conversation (each known linked device of the 1:1 peer or
+/// of every other group/channel member, plus our own other
+/// devices as the self-sync copy).
 ///
 /// # Errors
 ///
@@ -19475,6 +19824,73 @@ fn pick_backup_file() -> anyhow::Result<Option<robius_file_picker::LocalFile>> {
     })
 }
 
+/// Open the native file picker to choose an equivocation
+/// proof file (the `.json` bundle Share proof writes, or a
+/// saved copy of the share text). No extension filter, like
+/// the backup picker: a proof saved under any name must
+/// stay pickable, and the contents are verified strictly
+/// after reading. Returns `Ok(None)` when the user cancels.
+fn pick_equivocation_proof_file() -> anyhow::Result<Option<robius_file_picker::LocalFile>> {
+    run_picker_blocking(|tx| {
+        robius_file_picker::FileDialog::new().pick_file(move |result| {
+            let _ = tx.send(local_file_from_picked(result));
+        })
+    })
+}
+
+/// Verify equivocation proof text (pasted or read from a
+/// picked file — both paths share this exactly) and return
+/// the machine-readable trust code plus the localised
+/// verdict for the import card. Local only: nothing is
+/// sent, no state changes, nobody is blocked on an
+/// imported proof. The bundled key is checked against the
+/// host key this device already knows (own identity /
+/// exchanged peer identity / session-established key); a
+/// bundle signed with any other key is not proof about the
+/// named host, and an unknown host stays honestly
+/// unconfirmed.
+fn verify_equivocation_proof_text(state: &AppState, input: &str) -> (&'static str, String) {
+    let bn = is_bn(state);
+    if input.trim().is_empty() {
+        return ("invalid", equivocation_import_app::empty_text(bn));
+    }
+    match roster_gossip_app::EquivocationProof::import_json(input) {
+        Ok((proof, bundled_key)) => {
+            let known_key = if proof.host_id == state.local_peer_id {
+                state
+                    .identity
+                    .identity()
+                    .ok()
+                    .map(|identity| identity.signing_public())
+            } else {
+                state
+                    .peer_identities
+                    .lock()
+                    .ok()
+                    .and_then(|identities| {
+                        identities.get(&proof.host_id).and_then(|identity| {
+                            HybridVerifyingKey::from_bytes(&identity.signing_public).ok()
+                        })
+                    })
+                    .or_else(|| state.session.peer_signing_public(&proof.host_id).ok())
+            };
+            let host_label = display_name_for(state, &proof.host_id);
+            let report = equivocation_import_app::assess(
+                &proof,
+                &bundled_key,
+                known_key.as_ref(),
+                &host_label,
+                bn,
+            );
+            (report.trust.code(), report.text)
+        }
+        Err(reason) => (
+            "invalid",
+            equivocation_import_app::rejection_text(&reason, bn),
+        ),
+    }
+}
+
 /// Save backup bytes with the native save picker, suggesting the
 /// default file name. Desktop shows the native save dialog; Android
 /// 10+ saves straight to Downloads via `MediaStore`, Android 8/9
@@ -20758,35 +21174,110 @@ pub fn export_message_file(state: &AppState, message_id: &str) -> anyhow::Result
     }
 }
 
-/// A metadata-stripped copy of `path` for share/export, or
-/// `path` itself when stripping is off or nothing changed.
+/// A metadata-stripped and/or privacy-renamed copy of
+/// `path` for share/export, or `path` itself when both
+/// settings are off (or stripping changed nothing and
+/// renaming is off).
 /// The copy lives in the app data dir; the stored original
 /// is never modified. Malformed recognised media errors
 /// (fail closed) instead of sharing the original.
 fn stripped_share_copy(state: &AppState, path: &Path) -> anyhow::Result<PathBuf> {
-    if !strip_media_metadata_enabled(state) {
-        return Ok(path.to_path_buf());
-    }
-    let bytes = std::fs::read(path)?;
-    let outcome = aether_media::strip_media_metadata(&bytes)
-        .map_err(|e| anyhow::anyhow!("could not strip media metadata ({e}); not shared"))?;
-    if !outcome.changed() {
+    let strip = strip_media_metadata_enabled(state);
+    // Privacy rename: the copy handed to another app (or
+    // written to shared storage on export) carries the
+    // generic name, so `passport-scan.pdf` does not land
+    // in Downloads / the receiving app under that name.
+    // Renaming alone still needs a copy — the stored
+    // original keeps its name and is never modified.
+    let renamed: Option<String> = if rename_attachments_enabled(state) {
+        let original = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "file".to_string());
+        Some(outgoing_file_name(state, &original, kind_for_path(path)))
+    } else {
+        None
+    };
+    if !strip && renamed.is_none() {
         return Ok(path.to_path_buf());
     }
     let dir = state.data_dir.join("media-shared");
-    std::fs::create_dir_all(&dir)?;
-    let safe_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .filter(|name| !name.is_empty() && !name.starts_with('.'))
-        .unwrap_or_else(|| "media".to_string());
-    let copy = dir.join(format!("{}-{safe_name}", Uuid::now_v7()));
-    std::fs::write(&copy, outcome.bytes.as_ref())?;
-    info!(
-        "stripped {} metadata block(s) before share/export",
-        outcome.removed_blocks
-    );
-    Ok(copy)
+    let safe_name = renamed.clone().unwrap_or_else(|| {
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty() && !name.starts_with('.'))
+            .unwrap_or_else(|| "media".to_string())
+    });
+    // A renamed copy is exactly the generic name (that is
+    // what the receiving app / shared storage shows); the
+    // random token in it already makes collisions
+    // practically impossible. Without renaming, keep the
+    // uuid-prefixed scratch name as before.
+    let copy = if renamed.is_some() {
+        dir.join(&safe_name)
+    } else {
+        dir.join(format!("{}-{safe_name}", Uuid::now_v7()))
+    };
+    // Rename-only copy: streamed by the OS copy, never
+    // read whole into RAM, however large the file.
+    let rename_only_copy = |copy: &Path| -> anyhow::Result<PathBuf> {
+        if let Some(parent) = copy.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(path, copy)?;
+        Ok(copy.to_path_buf())
+    };
+    if !strip {
+        return rename_only_copy(&copy);
+    }
+    // Media containers stream-strip in constant memory;
+    // only documents read whole, unknown files share as-is
+    // without being read at all.
+    match strip_media_file_streaming(path, &copy).map_err(|e| anyhow::anyhow!("{e}; not shared"))? {
+        Some(outcome) if outcome.changed() => {
+            info!(
+                "stripped {} metadata block(s) before share/export",
+                outcome.removed_blocks
+            );
+            Ok(copy)
+        }
+        Some(_) => {
+            // Nothing to strip: share the original, or a
+            // renamed copy of it when renaming is on.
+            let _ = std::fs::remove_file(&copy);
+            if renamed.is_some() {
+                rename_only_copy(&copy)
+            } else {
+                Ok(path.to_path_buf())
+            }
+        }
+        None if read_file_head(path).is_some_and(|head| is_document_magic(&head)) => {
+            let bytes = std::fs::read(path)?;
+            let outcome = aether_media::strip_media_metadata(&bytes)
+                .map_err(|e| anyhow::anyhow!("could not strip media metadata ({e}); not shared"))?;
+            if !outcome.changed() {
+                return if renamed.is_some() {
+                    rename_only_copy(&copy)
+                } else {
+                    Ok(path.to_path_buf())
+                };
+            }
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(&copy, outcome.bytes.as_ref())?;
+            info!(
+                "stripped {} metadata block(s) before share/export",
+                outcome.removed_blocks
+            );
+            Ok(copy)
+        }
+        None => {
+            if renamed.is_some() {
+                rename_only_copy(&copy)
+            } else {
+                Ok(path.to_path_buf())
+            }
+        }
+    }
 }
 
 /// The local file attached to a message, with the MIME type to
@@ -22383,6 +22874,24 @@ fn wire_theme_settings(app: &AppWindow, state: &Arc<AppState>) {
         }
     });
 
+    // Rename attachments (privacy, Settings -> Messages &
+    // privacy): persist at once; the next send/forward/
+    // story/share honours it via `outgoing_file_name`.
+    let state_clone = state.clone();
+    app.on_rename_attachments_changed(move |rename| {
+        let mut extra = state_clone
+            .extra_settings
+            .lock()
+            .map_or_else(|_| ExtraSettings::default(), |guard| guard.clone());
+        extra.rename_attachments = rename;
+        if let Err(e) = save_extra_settings(&state_clone.store, &state_clone.data_dir, &extra) {
+            warn!("failed to save rename-attachments: {e}");
+        }
+        if let Ok(mut guard) = state_clone.extra_settings.lock() {
+            *guard = extra;
+        }
+    });
+
     // Cover traffic (innovation, Settings -> Messages &
     // privacy): persist at once; the node tick honours the
     // new level from the next housekeeping pass.
@@ -22777,7 +23286,6 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
             .map_or(ExtraSettings::default(), |guard| guard.clone());
         match which.as_str() {
             "volunteer" => extra.peer_relay_volunteer = enabled,
-            "carry" => extra.custody_carry = false, // legacy offline carry removed
             "use" => extra.use_peer_help = enabled,
             _ => return,
         }
@@ -22938,65 +23446,78 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
     });
 
     // Verify a pasted equivocation proof (Settings -> Invite
-    // & safety). Local only: nothing is sent, no state
-    // changes, nobody is blocked on an imported proof. The
-    // bundled key is checked against the host key this
-    // device already knows (own identity / exchanged peer
-    // identity / session-established key); a bundle signed
-    // with any other key is not proof about the named host,
-    // and an unknown host stays honestly unconfirmed.
+    // & safety). See `verify_equivocation_proof_text`.
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_verify_equivocation_proof(move |input| {
         let Some(app) = weak.upgrade() else {
             return;
         };
-        let bn = is_bn(&state_clone);
-        let (code, text) = if input.trim().is_empty() {
-            ("invalid", equivocation_import_app::empty_text(bn))
-        } else {
-            match roster_gossip_app::EquivocationProof::import_json(&input) {
-                Ok((proof, bundled_key)) => {
-                    let known_key = if proof.host_id == state_clone.local_peer_id {
-                        state_clone
-                            .identity
-                            .identity()
-                            .ok()
-                            .map(|identity| identity.signing_public())
-                    } else {
-                        state_clone
-                            .peer_identities
-                            .lock()
-                            .ok()
-                            .and_then(|identities| {
-                                identities.get(&proof.host_id).and_then(|identity| {
-                                    HybridVerifyingKey::from_bytes(&identity.signing_public).ok()
-                                })
-                            })
-                            .or_else(|| {
-                                state_clone.session.peer_signing_public(&proof.host_id).ok()
-                            })
-                    };
-                    let host_label = display_name_for(&state_clone, &proof.host_id);
-                    let report = equivocation_import_app::assess(
-                        &proof,
-                        &bundled_key,
-                        known_key.as_ref(),
-                        &host_label,
-                        bn,
-                    );
-                    (report.trust.code(), report.text)
-                }
-                Err(reason) => (
-                    "invalid",
-                    equivocation_import_app::rejection_text(&reason, bn),
-                ),
-            }
-        };
+        let (code, text) = verify_equivocation_proof_text(&state_clone, &input);
         app.set_equivocation_import_code(SharedString::from(code));
         app.set_equivocation_import_result(SharedString::from(text));
     });
 
+    // Open an equivocation proof file with the native file
+    // picker (the `.json` bundle Share proof writes, or a
+    // saved copy of the share text) and verify it through
+    // the exact same path as a paste. The picker blocks
+    // while the user chooses, so it runs on a worker thread
+    // like the backup import; cancelling changes nothing,
+    // and a picked file is only read (bounded, strict
+    // UTF-8) — never copied into the paste field, never
+    // sent anywhere, and importing it changes no state.
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_pick_equivocation_proof_file(move || {
+        if weak.upgrade().is_none() {
+            return;
+        }
+        let bn = is_bn(&state_clone);
+        set_busy(&weak, "Opening proof file…");
+        let weak_for_done = weak.clone();
+        let state_for_done = state_clone.clone();
+        run_in_background(
+            weak.clone(),
+            move || -> Result<Option<String>, String> {
+                let local = pick_equivocation_proof_file().map_err(|e| {
+                    equivocation_import_app::file_picker_error_text(&e.to_string(), bn)
+                })?;
+                let Some(local) = local else {
+                    return Ok(None);
+                };
+                // `local` stays alive until the read is done;
+                // on Android that is when the staged temp copy
+                // is deleted.
+                equivocation_import_app::read_proof_file(local.path(), bn).map(Some)
+            },
+            move |app, result| {
+                clear_busy(&weak_for_done);
+                match result {
+                    // Cancelled: leave the card exactly as it was.
+                    Ok(None) => {}
+                    Ok(Some(text)) => {
+                        let (code, verdict) =
+                            verify_equivocation_proof_text(&state_for_done, &text);
+                        // The verdict is about the file, not
+                        // about anything left in the paste
+                        // field, so clear the field rather than
+                        // leave a stale paste beside it.
+                        app.set_equivocation_import_input(SharedString::from(""));
+                        app.set_equivocation_import_code(SharedString::from(code));
+                        app.set_equivocation_import_result(SharedString::from(verdict));
+                    }
+                    Err(text) => {
+                        app.set_equivocation_import_code(SharedString::from("invalid"));
+                        app.set_equivocation_import_result(SharedString::from(text));
+                    }
+                }
+            },
+        );
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
     app.on_dismiss_dht_notice(move || {
         let mut extra = state_clone
             .extra_settings
@@ -24120,7 +24641,6 @@ fn save_settings(state: &AppState, form: &SettingsForm<'_>) -> anyhow::Result<()
             .extra_settings
             .lock()
             .is_ok_and(|guard| guard.peer_relay_volunteer),
-        custody_carry: false,
         use_peer_help: state
             .extra_settings
             .lock()
@@ -24184,6 +24704,10 @@ fn save_settings(state: &AppState, form: &SettingsForm<'_>) -> anyhow::Result<()
             .map_or_else(default_strip_media_metadata, |guard| {
                 guard.strip_media_metadata
             }),
+        rename_attachments: state
+            .extra_settings
+            .lock()
+            .map_or_else(default_rename_attachments, |guard| guard.rename_attachments),
         cover_traffic: state
             .extra_settings
             .lock()
@@ -24389,9 +24913,9 @@ fn init_app(app: &AppWindow, startup: Startup) {
     apply_incognito_keyboard(extra.incognito_keyboard);
     app.set_keep_chats_archived(extra.keep_chats_archived);
     app.set_strip_media_metadata(extra.strip_media_metadata);
+    app.set_rename_attachments(extra.rename_attachments);
     app.set_cover_traffic(i32::from(extra.cover_traffic.min(2)));
     app.set_peer_relay_volunteer(extra.peer_relay_volunteer);
-    app.set_custody_carry(false);
     app.set_use_peer_help(extra.use_peer_help);
     {
         let (en, bn) = relay_forward_app::status_text(&state);
@@ -24870,7 +25394,6 @@ mod tests {
             story_privacy: "hidden".to_string(),
             story_view_receipts: false,
             peer_relay_volunteer: true,
-            custody_carry: true,
             use_peer_help: true,
             last_backup_at_millis: 123,
             last_backup_bytes: 456,
@@ -24885,6 +25408,7 @@ mod tests {
             incognito_keyboard: true,
             keep_chats_archived: true,
             strip_media_metadata: false,
+            rename_attachments: false,
             spatial_audio: true,
             cover_traffic: 2,
         };
@@ -24917,6 +25441,10 @@ mod tests {
         // No `strip_media_metadata` key either: on (privacy
         // default — old settings must not start leaking GPS).
         assert!(parsed.strip_media_metadata);
+        // No `rename_attachments` key either: on (privacy
+        // default — old settings must not start leaking
+        // original file names).
+        assert!(parsed.rename_attachments);
         // No `cover_traffic` key either: off by default.
         assert_eq!(parsed.cover_traffic, 0);
         // Settings saved before the DHT toggle existed have no
@@ -26547,6 +27075,7 @@ mod tests {
             group_draft_id: Mutex::new(None),
             extra_settings: Mutex::new(ExtraSettings::default()),
             dht_status: Mutex::new(DhtStatus::Disabled.message()),
+            quic_diagnostics: Mutex::new(None),
             dht_lookup_negative: Mutex::new(HashMap::new()),
             reassemblers: Mutex::new(file_transfer_app::TransferPool::new()),
             voice_recording: Mutex::new(None),
@@ -26890,6 +27419,109 @@ mod tests {
             .unwrap();
         assert_eq!(untouched.attempts, 0);
         assert_eq!(untouched.next_retry_millis, 0);
+    }
+
+    #[test]
+    fn toggle_reaction_copies_to_linked_devices_and_own_devices() {
+        use aether_messaging::linked_devices::{DeviceRecord, LinkedDeviceBook, SignedDeviceList};
+        fn device(id: &str, primary: bool) -> DeviceRecord {
+            DeviceRecord {
+                device_id: id.to_string(),
+                name: id.to_string(),
+                platform: "android".to_string(),
+                linked_at_millis: 0,
+                last_active_millis: 0,
+                primary,
+            }
+        }
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        let peer_identity = Identity::generate();
+        let peer_secret = iroh::SecretKey::generate();
+        let peer_id = peer_secret.public().to_string();
+        // The peer's signed list names a tablet; our own book
+        // names a second device of ours.
+        let peer_list = SignedDeviceList::sign(
+            &peer_identity,
+            2,
+            vec![device(&peer_id, true), device("peer-tablet", false)],
+        );
+        state
+            .store
+            .put_app_state(
+                "peer_device_lists",
+                &HashMap::from([(peer_id.clone(), peer_list)]),
+            )
+            .unwrap();
+        let own_identity = state.identity.identity().unwrap();
+        let mut book = LinkedDeviceBook::new_primary(&own_identity, device("local-peer", true));
+        book.list = SignedDeviceList::sign(
+            &own_identity,
+            2,
+            vec![device("local-peer", true), device("own-tablet", false)],
+        );
+        state.store.put_app_state("linked_devices", &book).unwrap();
+        linked_devices_app::refresh_reaction_aliases(&state);
+        assert_eq!(state.session.canonical_identity("peer-tablet"), peer_id);
+        assert_eq!(state.session.canonical_identity("own-tablet"), "local-peer");
+
+        let conversation = state
+            .session
+            .create_direct_conversation(&peer_id, "Bob")
+            .unwrap();
+        let message_id = Uuid::now_v7();
+        state
+            .store
+            .put_message(&MessageRecord {
+                id: message_id.to_string(),
+                conversation_id: conversation.id.to_string(),
+                sender_id: peer_id.clone(),
+                kind: "text".to_string(),
+                body: "hi".to_string(),
+                reply_to: None,
+                media_id: None,
+                sent_millis: now_millis(),
+                status: "sent".to_string(),
+                edited_millis: None,
+                forwarded_from: None,
+                expires_at_millis: None,
+            })
+            .unwrap();
+        toggle_reaction(&state, message_id, "♥").unwrap();
+        // One pending copy per device: peer primary, peer
+        // tablet, and our own tablet (self-sync). Never a
+        // copy to this device itself.
+        let pending = state.store.list_pending_reactions().unwrap();
+        let mut targets: Vec<&str> = pending.iter().map(|row| row.peer_id.as_str()).collect();
+        targets.sort_unstable();
+        let mut expected = vec![peer_id.as_str(), "peer-tablet", "own-tablet"];
+        expected.sort_unstable();
+        assert_eq!(targets, expected);
+        assert!(pending.iter().all(|row| row.added));
+
+        // Group validity follows membership through devices:
+        // a member's tablet and our own tablet may receive,
+        // a stranger's device may not.
+        let group = state
+            .session
+            .create_group("Team", vec![peer_id.clone()])
+            .unwrap();
+        assert!(reaction_recipient_still_valid(&state, group.id, &peer_id));
+        assert!(reaction_recipient_still_valid(
+            &state,
+            group.id,
+            "peer-tablet"
+        ));
+        assert!(reaction_recipient_still_valid(
+            &state,
+            group.id,
+            "own-tablet"
+        ));
+        assert!(!reaction_recipient_still_valid(
+            &state,
+            group.id,
+            "stranger-tablet"
+        ));
     }
 
     #[test]

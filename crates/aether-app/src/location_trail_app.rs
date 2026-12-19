@@ -3,8 +3,11 @@
 //! Privacy shape (see `aether_messaging::location_trail`): the
 //! trail is built on this device from received updates only,
 //! in memory, and dies with the share; the geofence exists
-//! only on this device and is never sent to the sharer, so an
-//! arrival alert around your home does not disclose your home.
+//! only on this device — persisted receiver-only in the
+//! encrypted store so it survives restart and reattaches to
+//! the peer's next share — and is never sent to the sharer,
+//! so an arrival alert around your home does not disclose
+//! your home.
 //! Sender-side precision snapping happens in the share handler
 //! before encryption.
 //!
@@ -22,16 +25,216 @@ use aether_messaging::location_trail::{
     Geofence, GeofenceAlert, GeofenceSide, GeofenceTrigger, LocationTrail, TrailMapProjection,
     compass_label, trail_map_projection,
 };
-use slint::{ComponentHandle, Image, Rgba8Pixel, SharedPixelBuffer, SharedString};
+use serde::{Deserialize, Serialize};
+use slint::{
+    ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel,
+};
+use tracing::warn;
 use uuid::Uuid;
 
-use crate::{AppState, AppWindow, fan_out_envelope, is_bn, now_millis, open_conversation_id};
+use crate::{
+    AppState, AppWindow, GeofenceItem, conversation_members, display_name_for, fan_out_envelope,
+    is_bn, now_millis, open_conversation_id,
+};
 
 /// How often our own GPS share re-fixes and sends an update.
 /// Only while a share is live; stopping/expiring ends the loop.
 const UPDATE_INTERVAL: Duration = Duration::from_secs(30);
 /// Default arrival-alert radius from the panel, metres.
 pub(crate) const ARRIVAL_RADIUS_M: f64 = 250.0;
+
+/// Encrypted-store key for the receiver-only geofence book.
+/// The book lives in `app_state` (AEAD-encrypted at rest like
+/// every other book) — never a plaintext side file, never on
+/// the wire. The sharer is not told a fence exists.
+const APP_STATE_GEOFENCE_BOOK: &str = "geofence_book";
+
+/// One saved receiver-local fence, keyed to the conversation
+/// and peer it watches so it reattaches to that peer's next
+/// live share after a restart or a new share. This DTO is
+/// app-local on purpose: the core `Geofence` type still has
+/// no `Serialize` impl, so a fence cannot ride a frame by
+/// accident — only this module writes it, only to the
+/// encrypted store.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SavedGeofence {
+    /// Stable local fence id (kept across reattachments so
+    /// Remove always names the same fence).
+    pub id: Uuid,
+    /// Conversation the fence was set in.
+    pub conversation_id: Uuid,
+    /// Peer whose shares it watches (receiver-side only).
+    pub peer_id: String,
+    /// Place label, e.g. "Home". Local only.
+    pub label: String,
+    /// Centre latitude.
+    pub lat: f64,
+    /// Centre longitude.
+    pub lon: f64,
+    /// Radius in metres (no upper cap).
+    pub radius_m: f64,
+    /// Trigger code: 0 arrive, 1 leave, 2 both.
+    pub trigger_code: u8,
+    /// When the user saved it, unix millis.
+    pub created_millis: u64,
+}
+
+impl SavedGeofence {
+    fn trigger(&self) -> Option<GeofenceTrigger> {
+        match self.trigger_code {
+            0 => Some(GeofenceTrigger::Arrive),
+            1 => Some(GeofenceTrigger::Leave),
+            2 => Some(GeofenceTrigger::Both),
+            _ => None,
+        }
+    }
+
+    /// Rebuild the core fence, validating centre/radius/
+    /// trigger again — a corrupted or hand-edited book entry
+    /// is dropped, never armed.
+    fn to_fence(&self) -> Option<Geofence> {
+        let mut fence = Geofence::new(
+            self.label.clone(),
+            self.lat,
+            self.lon,
+            self.radius_m,
+            self.trigger()?,
+        )
+        .ok()?;
+        fence.id = self.id;
+        Some(fence)
+    }
+
+    fn same_place(&self, other: &Self) -> bool {
+        self.conversation_id == other.conversation_id
+            && self.peer_id == other.peer_id
+            && self.label == other.label
+            && self.lat == other.lat
+            && self.lon == other.lon
+            && self.radius_m == other.radius_m
+            && self.trigger_code == other.trigger_code
+    }
+}
+
+/// All saved receiver-local fences. Unlimited count (Jami-
+/// style, no cap); each entry is validated on load.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct GeofenceBook {
+    /// Saved fences, insertion order.
+    pub fences: Vec<SavedGeofence>,
+}
+
+impl GeofenceBook {
+    /// Add a fence; an exact duplicate for the same
+    /// conversation+peer is not stacked. Returns whether it
+    /// was added.
+    pub(crate) fn add(&mut self, fence: SavedGeofence) -> bool {
+        if fence.to_fence().is_none()
+            || self
+                .fences
+                .iter()
+                .any(|saved| saved.id == fence.id || saved.same_place(&fence))
+        {
+            return false;
+        }
+        self.fences.push(fence);
+        true
+    }
+
+    /// Remove one fence by id. Returns whether one went.
+    pub(crate) fn remove(&mut self, fence_id: Uuid) -> bool {
+        let before = self.fences.len();
+        self.fences.retain(|saved| saved.id != fence_id);
+        self.fences.len() != before
+    }
+
+    /// Remove every fence saved for a conversation.
+    pub(crate) fn clear_conversation(&mut self, conversation_id: Uuid) -> usize {
+        let before = self.fences.len();
+        self.fences
+            .retain(|saved| saved.conversation_id != conversation_id);
+        before - self.fences.len()
+    }
+
+    /// Fences watching `peer_id` in `conversation_id`.
+    pub(crate) fn for_peer(&self, conversation_id: Uuid, peer_id: &str) -> Vec<SavedGeofence> {
+        self.fences
+            .iter()
+            .filter(|saved| saved.conversation_id == conversation_id && saved.peer_id == peer_id)
+            .cloned()
+            .collect()
+    }
+
+    /// Drop entries that no longer validate or duplicate an
+    /// earlier entry (corrupted/hand-edited book hygiene).
+    fn sanitised(mut self) -> Self {
+        let mut kept: Vec<SavedGeofence> = Vec::new();
+        for fence in self.fences.drain(..) {
+            if fence.to_fence().is_some()
+                && !kept
+                    .iter()
+                    .any(|saved| saved.id == fence.id || saved.same_place(&fence))
+            {
+                kept.push(fence);
+            }
+        }
+        self.fences = kept;
+        self
+    }
+}
+
+fn load_book(state: &AppState) -> GeofenceBook {
+    match state
+        .store
+        .get_app_state::<GeofenceBook>(APP_STATE_GEOFENCE_BOOK)
+    {
+        Ok(Some(book)) => book.sanitised(),
+        Ok(None) => GeofenceBook::default(),
+        Err(e) => {
+            // Never log fence contents (place names/coords).
+            warn!("could not load saved geofences: {e}");
+            GeofenceBook::default()
+        }
+    }
+}
+
+fn save_book(state: &AppState, book: &GeofenceBook) -> bool {
+    match state.store.put_app_state(APP_STATE_GEOFENCE_BOOK, book) {
+        Ok(()) => true,
+        Err(e) => {
+            warn!("could not persist saved geofences: {e}");
+            false
+        }
+    }
+}
+
+/// Attach every saved fence for this conversation+peer to a
+/// share that just appeared (first point after restart or a
+/// fresh share). Called before the point is observed, so the
+/// first proven side still never alerts. Receiver-only:
+/// nothing is sent to the sharer. Returns fences attached.
+pub(crate) fn attach_saved_geofences(
+    state: &AppState,
+    share_id: Uuid,
+    conversation_id: Uuid,
+    peer_id: &str,
+) -> usize {
+    let saved = load_book(state).for_peer(conversation_id, peer_id);
+    if saved.is_empty() {
+        return 0;
+    }
+    let mut attached = 0;
+    if let Ok(mut tracker) = state.location_tracker.lock() {
+        for entry in saved {
+            if let Some(fence) = entry.to_fence() {
+                if tracker.add_geofence(share_id, fence) {
+                    attached += 1;
+                }
+            }
+        }
+    }
+    attached
+}
 
 /// Parsed geofence-editor values from the panel.
 pub(crate) struct GeofenceEditor {
@@ -474,11 +677,84 @@ pub(crate) fn notify_geofence_alert(
     crate::push::notify_geofence_alert(state, conversation_id, peer_id, alert);
 }
 
-/// Wire the arrival-alert panel callbacks: set a fence centred
+/// Refresh the panel's list of armed fences for the open
+/// chat: one row per fence per incoming share (a share may
+/// carry any number — Home, Office, …), each removable on
+/// its own. Receiver-local only; nothing here is sent.
+pub(crate) fn refresh_geofence_items(app: &AppWindow, state: &AppState) {
+    let bn = is_bn(state);
+    let mut items = Vec::new();
+    if let Some(conversation_id) = open_conversation_id(state) {
+        if let Ok(tracker) = state.location_tracker.lock() {
+            for share in tracker.active_for(conversation_id, now_millis()) {
+                if share.peer_id == state.local_peer_id {
+                    continue;
+                }
+                for watch in tracker.geofences(share.share_id) {
+                    let side = match (watch.side(), bn) {
+                        (GeofenceSide::Inside, false) => "inside",
+                        (GeofenceSide::Inside, true) => "ভেতরে",
+                        (GeofenceSide::Outside, false) => "outside",
+                        (GeofenceSide::Outside, true) => "বাইরে",
+                        (GeofenceSide::Unknown, false) => "watching",
+                        (GeofenceSide::Unknown, true) => "নজরে আছে",
+                    };
+                    items.push(GeofenceItem {
+                        id: SharedString::from(watch.fence.id.to_string()),
+                        label: SharedString::from(watch.fence.label.clone()),
+                        detail: SharedString::from(format!(
+                            "{} · {side} · {} · {}",
+                            display_name_for(state, &share.peer_id),
+                            radius_text(watch.fence.radius_m, bn),
+                            trigger_text(watch.fence.trigger, bn)
+                        )),
+                    });
+                }
+            }
+        }
+        // Saved fences with no live share right now still
+        // list (and stay removable): they reattach to the
+        // peer's next share. Honest "waiting" detail, EN/BN.
+        let active_ids: Vec<String> = items.iter().map(|item| item.id.to_string()).collect();
+        for saved in load_book(state).fences {
+            if saved.conversation_id != conversation_id
+                || active_ids.contains(&saved.id.to_string())
+            {
+                continue;
+            }
+            let Some(trigger) = saved.trigger() else {
+                continue;
+            };
+            items.push(GeofenceItem {
+                id: SharedString::from(saved.id.to_string()),
+                label: SharedString::from(saved.label.clone()),
+                detail: SharedString::from(format!(
+                    "{} · {} · {} · {}",
+                    display_name_for(state, &saved.peer_id),
+                    if bn {
+                        "সংরক্ষিত — পরের শেয়ারের অপেক্ষা"
+                    } else {
+                        "saved — waiting for their next share"
+                    },
+                    radius_text(saved.radius_m, bn),
+                    trigger_text(trigger, bn)
+                )),
+            });
+        }
+    }
+    app.set_geofence_items(ModelRc::new(VecModel::from(items)));
+}
+
+/// Wire the arrival-alert panel callbacks: add a fence centred
 /// on the coordinates in the location fields (the user's own
-/// place, typed or GPS-filled) on every incoming share in the
-/// open chat, or clear them. The fence is stored only in the
-/// in-memory tracker — nothing is sent to the sharer.
+/// place, typed or GPS-filled) to every incoming share in the
+/// open chat — adding never replaces the share's other
+/// fences — remove one fence by id, or clear them all. Fences
+/// persist receiver-only in the encrypted store (keyed to
+/// conversation+peer, so they reattach to the next share and
+/// survive restart) and arm on live shares in the tracker —
+/// nothing is ever sent to the sharer. Adding works before a
+/// share starts too: the saved fence waits for it.
 pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
     let weak = app.as_weak();
     let state_clone = state.clone();
@@ -533,53 +809,134 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
             return;
         }
         let now = now_millis();
-        let mut armed = 0usize;
-        if let Ok(mut tracker) = state_clone.location_tracker.lock() {
-            let incoming: Vec<Uuid> = tracker
-                .active_for(conversation_id, now)
-                .iter()
-                .filter(|share| share.peer_id != state_clone.local_peer_id)
-                .map(|share| share.share_id)
-                .collect();
-            for share_id in incoming {
-                // One fence per share from the panel: re-arming
-                // replaces, it does not stack duplicates.
-                tracker.clear_geofences(share_id);
-                if let Ok(fence) = Geofence::new(
-                    editor.label.clone(),
-                    lat,
-                    lon,
-                    editor.radius_m,
-                    editor.trigger,
-                ) {
-                    tracker.add_geofence(share_id, fence);
-                    armed += 1;
+        // Who it watches: peers with a live incoming share
+        // now, else every other member of the chat — the
+        // saved fence waits and reattaches to their next
+        // share. Saved receiver-only in the encrypted store.
+        let mut peers: Vec<String> = Vec::new();
+        let mut incoming: Vec<(Uuid, String)> = Vec::new();
+        if let Ok(tracker) = state_clone.location_tracker.lock() {
+            for share in tracker.active_for(conversation_id, now) {
+                if share.peer_id != state_clone.local_peer_id {
+                    incoming.push((share.share_id, share.peer_id.clone()));
+                    if !peers.contains(&share.peer_id) {
+                        peers.push(share.peer_id.clone());
+                    }
                 }
             }
         }
-        app.set_location_status(SharedString::from(if armed == 0 {
+        if peers.is_empty() {
+            for member in conversation_members(&state_clone, conversation_id) {
+                if member != state_clone.local_peer_id && !peers.contains(&member) {
+                    peers.push(member);
+                }
+            }
+        }
+        let trigger_code = match editor.trigger {
+            GeofenceTrigger::Arrive => 0,
+            GeofenceTrigger::Leave => 1,
+            GeofenceTrigger::Both => 2,
+        };
+        let mut book = load_book(&state_clone);
+        let mut added = 0usize;
+        for peer_id in &peers {
+            if book.add(SavedGeofence {
+                id: Uuid::now_v7(),
+                conversation_id,
+                peer_id: peer_id.clone(),
+                label: editor.label.clone(),
+                lat,
+                lon,
+                radius_m: editor.radius_m,
+                trigger_code,
+                created_millis: now,
+            }) {
+                added += 1;
+            }
+        }
+        let persisted = added == 0 || save_book(&state_clone, &book);
+        // Arm on live shares now (saved id, so Remove names
+        // the same fence after restart too).
+        for (share_id, peer_id) in &incoming {
+            attach_saved_geofences(&state_clone, *share_id, conversation_id, peer_id);
+        }
+        let total = book
+            .fences
+            .iter()
+            .filter(|saved| saved.conversation_id == conversation_id)
+            .count();
+        app.set_location_status(SharedString::from(if peers.is_empty() {
             if bn {
-                "এই চ্যাটে এখন কোনো লাইভ লোকেশন শেয়ার নেই — কেউ শেয়ার করলে আবার চেষ্টা করুন। অ্যালার্ট শুধু এই ডিভাইসেই থাকে।"
-                    .to_string()
+                "এই চ্যাটে অ্যালার্ট দেওয়ার মতো কেউ নেই।".to_string()
             } else {
-                "No live location share in this chat yet — try again once they share. The alert stays on this device only."
-                    .to_string()
+                "Nobody in this chat to set an alert for.".to_string()
+            }
+        } else if !persisted {
+            if bn {
+                "অ্যালার্ট সংরক্ষণ করা যায়নি — আবার চেষ্টা করুন।".to_string()
+            } else {
+                "Could not save the alert — please try again.".to_string()
+            }
+        } else if added == 0 {
+            if bn {
+                format!(
+                    "এই অ্যালার্টটি আগেই সংরক্ষিত আছে ({}) — মোট {total}টি অ্যালার্ট।",
+                    editor.label
+                )
+            } else {
+                format!(
+                    "That exact alert is already saved ({}) — {total} alert(s) in this chat.",
+                    editor.label
+                )
             }
         } else if bn {
             format!(
-                "অ্যালার্ট চালু: {} · {} · {} — শুধু এই ডিভাইসে, শেয়ারকারী জানবেন না।",
+                "অ্যালার্ট সংরক্ষিত: {} · {} · {} — মোট {total}টি, এই ডিভাইসে এনক্রিপ্ট করে রাখা, পরের শেয়ারেও কাজ করবে, শেয়ারকারী জানবেন না।",
                 editor.label,
                 radius_text(editor.radius_m, true),
                 trigger_text(editor.trigger, true)
             )
         } else {
             format!(
-                "Alert on: {} · {} · {} — this device only, the sharer is not told.",
+                "Alert saved: {} · {} · {} — {total} in this chat, encrypted on this device only, works on their next share too, the sharer is not told.",
                 editor.label,
                 radius_text(editor.radius_m, false),
                 trigger_text(editor.trigger, false)
             )
         }));
+        crate::refresh_messages(&app, &state_clone);
+    });
+
+    // Remove one fence (by its local id) from whichever
+    // incoming share carries it; the share's other fences
+    // keep watching.
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_remove_arrival_alert(move |fence_id| {
+        let Some(app) = weak.upgrade() else {
+            return;
+        };
+        let Ok(fence_id) = fence_id.trim().parse::<Uuid>() else {
+            return;
+        };
+        // Saved book first (so it cannot reattach), then any
+        // live watch carrying the same id.
+        let mut book = load_book(&state_clone);
+        if book.remove(fence_id) {
+            save_book(&state_clone, &book);
+        }
+        if let Some(conversation_id) = open_conversation_id(&state_clone) {
+            if let Ok(mut tracker) = state_clone.location_tracker.lock() {
+                let ids: Vec<Uuid> = tracker
+                    .active_for(conversation_id, now_millis())
+                    .iter()
+                    .map(|share| share.share_id)
+                    .collect();
+                for share_id in ids {
+                    tracker.remove_geofence(share_id, fence_id);
+                }
+            }
+        }
         crate::refresh_messages(&app, &state_clone);
     });
 
@@ -590,6 +947,10 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
             return;
         };
         if let Some(conversation_id) = open_conversation_id(&state_clone) {
+            let mut book = load_book(&state_clone);
+            if book.clear_conversation(conversation_id) > 0 {
+                save_book(&state_clone, &book);
+            }
             if let Ok(mut tracker) = state_clone.location_tracker.lock() {
                 let ids: Vec<Uuid> = tracker
                     .active_for(conversation_id, now_millis())
@@ -709,6 +1070,37 @@ mod tests {
         );
         assert!(alert_text(GeofenceAlert::Left, "Rahim", "বাসা", true).contains("ছেড়েছেন"));
         assert_eq!(fence_text(&[], false), "");
+        // Multiple fences on one share list side by side,
+        // each with its own radius/trigger, EN and BN.
+        use aether_messaging::location_trail::{Geofence, GeofenceTrigger, GeofenceWatch};
+        let watches = vec![
+            GeofenceWatch::new(
+                Geofence::new(
+                    "Home".into(),
+                    23.8103,
+                    90.4125,
+                    250.0,
+                    GeofenceTrigger::Arrive,
+                )
+                .unwrap(),
+            ),
+            GeofenceWatch::new(
+                Geofence::new(
+                    "Office".into(),
+                    23.8203,
+                    90.4125,
+                    1_000.0,
+                    GeofenceTrigger::Leave,
+                )
+                .unwrap(),
+            ),
+        ];
+        let en = fence_text(&watches, false);
+        assert!(en.contains("Home") && en.contains("Office"), "{en}");
+        assert!(en.contains("250 m") && en.contains("1.0 km"), "{en}");
+        assert!(en.contains("arrive") && en.contains("leave"), "{en}");
+        let bn = fence_text(&watches, true);
+        assert!(bn.contains("পৌঁছালে") && bn.contains("ছাড়লে"), "{bn}");
     }
 
     #[test]
@@ -785,5 +1177,55 @@ mod tests {
         assert_eq!(radius_text(250.0, false), "250 m");
         assert_eq!(radius_text(5_000.0, false), "5.0 km");
         assert_eq!(trigger_text(GeofenceTrigger::Both, true), "পৌঁছালে + ছাড়লে");
+    }
+
+    #[test]
+    fn saved_geofence_book_persists_receiver_only() {
+        let conv = Uuid::now_v7();
+        let other_conv = Uuid::now_v7();
+        let saved = |peer: &str, label: &str, radius: f64, code: u8| SavedGeofence {
+            id: Uuid::now_v7(),
+            conversation_id: conv,
+            peer_id: peer.to_string(),
+            label: label.to_string(),
+            lat: 23.8103,
+            lon: 90.4125,
+            radius_m: radius,
+            trigger_code: code,
+            created_millis: 1,
+        };
+        let mut book = GeofenceBook::default();
+        let home = saved("peer-a", "Home", 250.0, 0);
+        let home_id = home.id;
+        assert!(book.add(home.clone()));
+        // Exact duplicate (new id) is not stacked.
+        assert!(!book.add(saved("peer-a", "Home", 250.0, 0)));
+        // Same place for another peer / another label coexists.
+        assert!(book.add(saved("peer-b", "Home", 250.0, 0)));
+        assert!(book.add(saved("peer-a", "Office", 1_000.0, 1)));
+        // Invalid entries never arm.
+        assert!(!book.add(saved("peer-a", "Tiny", 10.0, 0)));
+        assert!(!book.add(saved("peer-a", "Bad", 250.0, 9)));
+        assert_eq!(book.for_peer(conv, "peer-a").len(), 2);
+        assert_eq!(book.for_peer(other_conv, "peer-a").len(), 0);
+        // DTO round-trips through JSON (the encrypted-store
+        // payload shape) keeping the stable id, and rebuilds
+        // a core fence with that id for reattachment.
+        let json = serde_json::to_string(&book).unwrap();
+        let back: GeofenceBook = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, book);
+        let fence = back.for_peer(conv, "peer-a")[0].to_fence().unwrap();
+        assert_eq!(fence.id, home_id);
+        assert_eq!(fence.trigger, GeofenceTrigger::Arrive);
+        // Sanitising drops corrupted/duplicate entries.
+        let mut dirty = back.clone();
+        dirty.fences.push(saved("peer-a", "Tiny", 10.0, 0));
+        dirty.fences.push(home);
+        assert_eq!(dirty.sanitised().fences.len(), 3);
+        // Remove one, clear the conversation.
+        assert!(book.remove(home_id));
+        assert!(!book.remove(home_id));
+        assert_eq!(book.clear_conversation(conv), 2);
+        assert!(book.fences.is_empty());
     }
 }

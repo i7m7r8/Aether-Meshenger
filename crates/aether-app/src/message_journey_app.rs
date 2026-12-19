@@ -327,19 +327,9 @@ fn hop_label(hop: &HopView, bn: bool) -> (String, &'static str) {
             "পিয়ার রিলের সময় শেষ হয়ে গেছে",
             "failed",
         ),
-        (RouteKind::Custody, HopOutcome::Deposited) => (
-            "Legacy offline deposit (removed)",
-            "পুরনো অফলাইন জমা (সরানো হয়েছে)",
-            "done",
-        ),
-        (RouteKind::Custody, HopOutcome::CarrierAccepted) => (
-            "Legacy carrier receipt (removed)",
-            "পুরনো বাহক রসিদ (সরানো হয়েছে)",
-            "done",
-        ),
-        (RouteKind::Custody, HopOutcome::Expired) => (
-            "Legacy offline copy expired (removed)",
-            "পুরনো অফলাইন কপির মেয়াদ শেষ (সরানো হয়েছে)",
+        (RouteKind::Unknown, _) | (_, HopOutcome::Unknown) => (
+            "Legacy offline attempt (removed)",
+            "পুরনো অফলাইন চেষ্টা (সরানো হয়েছে)",
             "failed",
         ),
         // Combinations the recorders never write; shown
@@ -401,25 +391,7 @@ fn push_hop_steps(input: &JourneyInput, steps: &mut Vec<JourneyStep>) {
             });
         }
         if !hop.peer_name.is_empty() {
-            detail.push_str(&if hop.outcome == HopOutcome::CarrierAccepted {
-                if bn {
-                    format!(" · বাহক: {}", hop.peer_name)
-                } else {
-                    format!(" · carrier: {}", hop.peer_name)
-                }
-            } else {
-                format!(" · {}", hop.peer_name)
-            });
-        }
-        if hop.outcome == HopOutcome::CarrierAccepted {
-            detail.push_str(&format!(
-                " · {}",
-                pick(
-                    bn,
-                    "a carrier receipt is not delivery",
-                    "বাহকের রসিদ মানেই পৌঁছানো নয়",
-                )
-            ));
+            detail.push_str(&format!(" · {}", hop.peer_name));
         }
         steps.push(step(label, detail, state));
     }
@@ -654,7 +626,7 @@ fn show(app: &AppWindow, state: &AppState, message_id: &str) {
             record
                 .hops
                 .iter()
-                .filter(|hop| hop.route != RouteKind::Custody)
+                .filter(|hop| hop.route != RouteKind::Unknown)
                 .map(|hop| HopView {
                     route: hop.route,
                     outcome: hop.outcome,
