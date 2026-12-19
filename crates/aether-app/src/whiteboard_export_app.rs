@@ -375,15 +375,15 @@ fn composite_image(rgb: &mut [u8], side: usize, scale: f64, image: &CanvasImage)
     let orientation = aether_media::exif_orientation(&bytes).unwrap_or(1);
     let (pixels, src_w, src_h) =
         aether_media::apply_orientation_rgba(rgba.as_raw(), src_w, src_h, orientation);
-    let (box_x0, box_x1) = (
+    let (box_left, box_right) = (
         f64::from(image.start[0].min(image.end[0])),
         f64::from(image.start[0].max(image.end[0])),
     );
-    let (box_y0, box_y1) = (
+    let (box_top, box_bottom) = (
         f64::from(image.start[1].min(image.end[1])),
         f64::from(image.start[1].max(image.end[1])),
     );
-    if box_x1 <= box_x0 || box_y1 <= box_y0 {
+    if box_right <= box_left || box_bottom <= box_top {
         return;
     }
     // Destination bounds are the rotated corners; each
@@ -414,13 +414,13 @@ fn composite_image(rgb: &mut [u8], side: usize, scale: f64, image: &CanvasImage)
     let y0 = f64::from(corners.iter().map(|c| c[1]).min().unwrap_or(0)) * scale;
     let y1 = f64::from(corners.iter().map(|c| c[1]).max().unwrap_or(0)) * scale;
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let dest_x0 = (x0.floor().max(0.0) as usize).min(side - 1);
+    let dest_left = (x0.floor().max(0.0) as usize).min(side - 1);
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let dest_x1 = (x1.ceil().max(0.0) as usize).min(side - 1);
+    let dest_right = (x1.ceil().max(0.0) as usize).min(side - 1);
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let dest_y0 = (y0.floor().max(0.0) as usize).min(side - 1);
+    let dest_top = (y0.floor().max(0.0) as usize).min(side - 1);
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let dest_y1 = (y1.ceil().max(0.0) as usize).min(side - 1);
+    let dest_bottom = (y1.ceil().max(0.0) as usize).min(side - 1);
     let sample = |sx: f64, sy: f64| -> [f64; 4] {
         let max_x = f64::from(src_w - 1);
         let max_y = f64::from(src_h - 1);
@@ -454,8 +454,8 @@ fn composite_image(rgb: &mut [u8], side: usize, scale: f64, image: &CanvasImage)
         }
         out
     };
-    for dest_y in dest_y0..=dest_y1 {
-        for dest_x in dest_x0..=dest_x1 {
+    for dest_y in dest_top..=dest_bottom {
+        for dest_x in dest_left..=dest_right {
             // Board coordinates of this pixel centre,
             // un-rotated into the image box frame.
             #[expect(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
@@ -468,8 +468,8 @@ fn composite_image(rgb: &mut [u8], side: usize, scale: f64, image: &CanvasImage)
             } else {
                 unrotated_point(board_point, centre, image.rotation_millidegrees)
             };
-            let u = (f64::from(unrotated[0]) - box_x0) / (box_x1 - box_x0);
-            let v = (f64::from(unrotated[1]) - box_y0) / (box_y1 - box_y0);
+            let u = (f64::from(unrotated[0]) - box_left) / (box_right - box_left);
+            let v = (f64::from(unrotated[1]) - box_top) / (box_bottom - box_top);
             if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
                 continue;
             }
@@ -531,7 +531,7 @@ fn fill_polygon(rgb: &mut [u8], side: usize, points: &[[i32; 2]], scale: f64, co
             }
         }
         crossings.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        for span in crossings.chunks_exact(2) {
+        for span in crossings.as_chunks::<2>().0 {
             #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let x_start = (span[0].ceil().max(0.0) as usize).min(side - 1);
             #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -547,29 +547,13 @@ fn fill_polygon(rgb: &mut [u8], side: usize, points: &[[i32; 2]], scale: f64, co
 /// Blend one anti-aliased disc of `color` centred at
 /// `centre` (export pixels) into the RGB buffer.
 fn stamp(rgb: &mut [u8], side: usize, centre: (f64, f64), radius: f64, color: [u8; 3]) {
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::cast_precision_loss
-    )]
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let min_x = ((centre.0 - radius - 1.0).floor().max(0.0) as usize).min(side - 1);
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::cast_precision_loss
-    )]
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let max_x = ((centre.0 + radius + 1.0).ceil().max(0.0) as usize).min(side - 1);
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::cast_precision_loss
-    )]
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let min_y = ((centre.1 - radius - 1.0).floor().max(0.0) as usize).min(side - 1);
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::cast_precision_loss
-    )]
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let max_y = ((centre.1 + radius + 1.0).ceil().max(0.0) as usize).min(side - 1);
     for y in min_y..=max_y {
         for x in min_x..=max_x {
@@ -606,7 +590,6 @@ mod tests {
     fn board_with(strokes: &[(u32, u32, Vec<CanvasPoint>)]) -> CanvasBoard {
         let mut board = CanvasBoard::default();
         for (index, (color, width, points)) in strokes.iter().enumerate() {
-            #[expect(clippy::cast_possible_truncation)]
             let op = CanvasOp::Segment {
                 conversation_id: Uuid::nil(),
                 stroke_id: Uuid::new_v4(),
@@ -779,7 +762,7 @@ mod tests {
         };
         board.apply("alice", &stroke);
         let svg = render_svg(&board);
-        assert!(svg.contains("<image x=\"1000\" y=\"1000\" width=\"8000\" height=\"8000\""));
+        assert!(svg.contains("<svg x=\"1000\" y=\"1000\" width=\"8000\" height=\"8000\" "));
         assert!(svg.contains("href=\"data:image/png;base64,"));
         assert!(!svg.contains("alice"));
         let (_, _, rgb) = decode_rgb(&render_png(&board, 256).unwrap());

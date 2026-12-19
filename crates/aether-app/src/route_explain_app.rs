@@ -15,6 +15,7 @@
 //! shows one row per member with that member's first planned
 //! route instead of pretending there is one group route.
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use aether_messaging::delivery_planner::{RouteExplanation, RouteKind};
@@ -149,23 +150,25 @@ fn build_rows(
             let mut detail = format!("{} · {evidence}", route_what(row.kind, bn));
             if row.rank.is_none() && row.parked_remaining_ms > 0 {
                 let rest = duration_label(row.parked_remaining_ms, bn);
-                detail.push_str(&if bn {
-                    format!(
+                if bn {
+                    let _ = write!(
+                        detail,
                         " · পরপর {} বার ব্যর্থ, আরও {rest} বিশ্রামে, তারপর একবার পরীক্ষা হবে",
                         row.failure_streak
-                    )
+                    );
                 } else {
-                    format!(
+                    let _ = write!(
+                        detail,
                         " · {} failures in a row, resting {rest} more, then one probe",
                         row.failure_streak
-                    )
-                });
+                    );
+                }
             } else if row.failure_streak > 0 {
-                detail.push_str(&if bn {
-                    format!(" · পরপর {} বার ব্যর্থ হয়েছে", row.failure_streak)
+                if bn {
+                    let _ = write!(detail, " · পরপর {} বার ব্যর্থ হয়েছে", row.failure_streak);
                 } else {
-                    format!(" · {} failures in a row", row.failure_streak)
-                });
+                    let _ = write!(detail, " · {} failures in a row", row.failure_streak);
+                }
             }
             RouteRow {
                 badge,
@@ -242,11 +245,11 @@ fn show(app: &AppWindow, state: &AppState, conversation_id: &str) {
                 };
                 if let Some((remaining_ms, _)) = gate {
                     let wait = duration_label(remaining_ms, bn);
-                    detail.push_str(&if bn {
-                        format!(" · আবার চেষ্টা {wait} পরে")
+                    if bn {
+                        let _ = write!(detail, " · আবার চেষ্টা {wait} পরে");
                     } else {
-                        format!(" · next attempt in {wait}")
-                    });
+                        let _ = write!(detail, " · next attempt in {wait}");
+                    }
                 }
                 RouteRow {
                     badge: pick(bn, "Member", "সদস্য").to_string(),

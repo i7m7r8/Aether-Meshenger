@@ -75,8 +75,7 @@ fn inflight() -> &'static Mutex<HashSet<CacheKey>> {
 fn ensure_loaded(state: &AppState) {
     let first = loaded_dirs()
         .lock()
-        .map(|mut guard| guard.insert(state.data_dir.clone()))
-        .unwrap_or(false);
+        .is_ok_and(|mut guard| guard.insert(state.data_dir.clone()));
     if !first {
         return;
     }
@@ -94,16 +93,13 @@ fn ensure_loaded(state: &AppState) {
 }
 
 fn persist(state: &AppState) {
-    let map: HashMap<String, Entry> = cache()
-        .lock()
-        .map(|guard| {
-            guard
-                .iter()
-                .filter(|((dir, _), _)| dir == &state.data_dir)
-                .map(|((_, media_id), entry)| (media_id.clone(), entry.clone()))
-                .collect()
-        })
-        .unwrap_or_default();
+    let map: HashMap<String, Entry> = cache().lock().map_or_default(|guard| {
+        guard
+            .iter()
+            .filter(|((dir, _), _)| dir == &state.data_dir)
+            .map(|((_, media_id), entry)| (media_id.clone(), entry.clone()))
+            .collect()
+    });
     if let Err(error) = state.store.put_app_state(APP_STATE_KEY, &map) {
         tracing::warn!("voice chapter cache persist failed: {error}");
     }
@@ -245,8 +241,7 @@ fn schedule(state: &Arc<AppState>, media_id: &str) {
     let key = (state.data_dir.clone(), media_id.to_string());
     let claimed = inflight()
         .lock()
-        .map(|mut guard| guard.insert(key.clone()))
-        .unwrap_or(false);
+        .is_ok_and(|mut guard| guard.insert(key.clone()));
     if !claimed {
         return;
     }
@@ -265,9 +260,7 @@ fn schedule(state: &Arc<AppState>, media_id: &str) {
     let state = state.clone();
     let media_id = media_id.to_string();
     std::thread::spawn(move || {
-        let peaks = std::fs::read(&path)
-            .map(|bytes| derive_peaks(&bytes))
-            .unwrap_or_default();
+        let peaks = std::fs::read(&path).map_or_default(|bytes| derive_peaks(&bytes));
         insert_entry(&state, &media_id, entry_from_peaks(peaks));
         if let Ok(mut guard) = inflight().lock() {
             guard.remove(&key);
@@ -394,6 +387,6 @@ mod tests {
         let peaks = derive_peaks(&wav);
         assert_eq!(peaks.len(), 4, "{peaks:?}");
         assert!(peaks[0] > 100 && peaks[3] == 0);
-        assert!(derive_peaks(b"not audio at all").is_empty());
+        assert_eq!(derive_peaks(b"not audio at all").len(), 0);
     }
 }

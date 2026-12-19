@@ -353,14 +353,17 @@ pub struct BridgeNode {
     pub column_index: Option<i32>,
 }
 
+#[expect(clippy::trivially_copy_pass_by_ref)] // serde skip_serializing_if signature
 const fn is_false(value: &bool) -> bool {
     !*value
 }
 
+#[expect(clippy::trivially_copy_pass_by_ref)] // serde skip_serializing_if signature
 const fn is_true(value: &bool) -> bool {
     *value
 }
 
+#[expect(clippy::trivially_copy_pass_by_ref)] // serde skip_serializing_if signature
 const fn is_zero(value: &i32) -> bool {
     *value == 0
 }
@@ -734,8 +737,7 @@ pub fn collect_snapshot(component: &impl ComponentHandle) -> CollectedSnapshot {
                         if existing.label.is_empty() {
                             existing.label = element
                                 .accessible_label()
-                                .map(|label| label.trim().to_string())
-                                .unwrap_or_default();
+                                .map_or_default(|label| label.trim().to_string());
                         }
                     }
                 } else {
@@ -753,8 +755,7 @@ pub fn collect_snapshot(component: &impl ComponentHandle) -> CollectedSnapshot {
                         declared_count: element.accessible_item_count(),
                         label: element
                             .accessible_label()
-                            .map(|label| label.trim().to_string())
-                            .unwrap_or_default(),
+                            .map_or_default(|label| label.trim().to_string()),
                     });
                 }
             }
@@ -773,8 +774,7 @@ pub fn collect_snapshot(component: &impl ComponentHandle) -> CollectedSnapshot {
         }
         let label = element
             .accessible_label()
-            .map(|label| label.trim().to_string())
-            .unwrap_or_default();
+            .map_or_default(|label| label.trim().to_string());
         let accessible_id = element.accessible_id();
         let is_password = accessible_id.as_deref() == Some(PASSWORD_ACCESSIBLE_ID);
         let long_press_label =
@@ -786,8 +786,7 @@ pub fn collect_snapshot(component: &impl ComponentHandle) -> CollectedSnapshot {
         } else {
             element
                 .accessible_value()
-                .map(|value| value.to_string())
-                .unwrap_or_default()
+                .map_or_default(|value| value.to_string())
         };
         if label.is_empty() && value.is_empty() {
             return std::ops::ControlFlow::Continue(());
@@ -843,8 +842,7 @@ pub fn collect_snapshot(component: &impl ComponentHandle) -> CollectedSnapshot {
         let hint = if editable {
             element
                 .accessible_placeholder_text()
-                .map(|hint| hint.trim().to_string())
-                .unwrap_or_default()
+                .map_or_default(|hint| hint.trim().to_string())
         } else {
             String::new()
         };
@@ -865,8 +863,7 @@ pub fn collect_snapshot(component: &impl ComponentHandle) -> CollectedSnapshot {
             live.push(LiveRegion {
                 key: element
                     .accessible_id()
-                    .map(|id| id.to_string())
-                    .unwrap_or_else(|| format!("live-{}", live.len())),
+                    .map_or_else(|| format!("live-{}", live.len()), |id| id.to_string()),
                 text: label.clone(),
                 assertive: liveness == AccessibleLiveness::Assertive,
             });
@@ -948,7 +945,7 @@ pub fn collect_snapshot(component: &impl ComponentHandle) -> CollectedSnapshot {
     let mut parent_container: Vec<Option<usize>> = Vec::with_capacity(nodes.len());
     let mut scroll_container: Vec<Option<usize>> = Vec::with_capacity(nodes.len());
     for node in &nodes {
-        let centre = ((node.l + node.r) / 2, (node.t + node.b) / 2);
+        let centre = (i32::midpoint(node.l, node.r), i32::midpoint(node.t, node.b));
         parent_container.push(scroll_target_for(centre.0, centre.1, &container_bounds));
         scroll_container.push(if node.editable || node.actions & ACTION_INCREMENT != 0 {
             None
@@ -973,8 +970,8 @@ pub fn collect_snapshot(component: &impl ComponentHandle) -> CollectedSnapshot {
         .enumerate()
         .map(|(index, container)| {
             let centre = (
-                (container.l + container.r) / 2,
-                (container.t + container.b) / 2,
+                i32::midpoint(container.l, container.r),
+                i32::midpoint(container.t, container.b),
             );
             scroll_target_for(centre.0, centre.1, &container_bounds[..index])
         })
@@ -1018,7 +1015,6 @@ pub fn collect_snapshot(component: &impl ComponentHandle) -> CollectedSnapshot {
     // inconsistent declaration — dimensions and positions
     // stay unknown rather than folding by a guessed width),
     // `None` when no cell is marked (one-dimensional).
-    #[expect(clippy::option_option)] // None = not a grid, Some(None) = unknown width
     let mut grid: Vec<Option<Option<usize>>> = vec![None; containers.len()];
     for (node_index, parent) in parent_container.iter().enumerate() {
         let Some(parent) = *parent else { continue };
@@ -1337,6 +1333,12 @@ fn is_word_char(ch: char) -> bool {
 /// Move a cursor (UTF-8 byte offset) by one movement
 /// granularity. Returns the new cursor offset; the caller keeps
 /// or collapses the anchor for extend-selection.
+///
+/// # Panics
+///
+/// Panics if `cursor` (after clamping to `text.len()`) is not a
+/// UTF-8 char boundary of `text`, for the word, line and
+/// paragraph granularities that slice `text` at the cursor.
 #[must_use]
 pub fn move_cursor(text: &str, cursor: usize, granularity: i32, forward: bool) -> usize {
     let cursor = cursor.min(text.len());
@@ -1428,7 +1430,10 @@ pub fn move_cursor(text: &str, cursor: usize, granularity: i32, forward: bool) -
 /// non-password nodes. Typing through the IME is followed when
 /// the cursor sat at the old end of text (the append case);
 /// other external edits clamp the tracked offsets.
-pub fn overlay_text_state(nodes: &mut [BridgeNode], state: &mut HashMap<String, TextFieldState>) {
+pub fn overlay_text_state<S: std::hash::BuildHasher>(
+    nodes: &mut [BridgeNode],
+    state: &mut HashMap<String, TextFieldState, S>,
+) {
     for node in nodes.iter_mut() {
         if !node.editable {
             continue;
@@ -1469,8 +1474,8 @@ pub fn overlay_text_state(nodes: &mut [BridgeNode], state: &mut HashMap<String, 
 /// newly appearing polite one only records its baseline (opening
 /// a screen must not read every status line aloud).
 #[must_use]
-pub fn live_announcements(
-    previous: &HashMap<String, String>,
+pub fn live_announcements<S: std::hash::BuildHasher>(
+    previous: &HashMap<String, String, S>,
     live: &[LiveRegion],
 ) -> Vec<(String, bool)> {
     live.iter()
@@ -1534,20 +1539,21 @@ pub fn queue_action(
     granularity: i32,
     extend_selection: bool,
 ) {
-    if let Ok(mut queue) = ACTION_QUEUE.lock() {
+    if let Ok(mut queue) = ACTION_QUEUE.lock()
+        && queue.len() < 64
+    {
         // Bound the queue: a misbehaving accessibility service
         // must not grow it without limit between timer drains.
-        if queue.len() < 64 {
-            queue.push(QueuedAction {
-                node_id,
-                action,
-                argument,
-                selection_start,
-                selection_end,
-                granularity,
-                extend_selection,
-            });
-        }
+
+        queue.push(QueuedAction {
+            node_id,
+            action,
+            argument,
+            selection_start,
+            selection_end,
+            granularity,
+            extend_selection,
+        });
     }
 }
 
@@ -1557,8 +1563,7 @@ pub fn queue_action(
 pub fn drain_actions() -> Vec<QueuedAction> {
     ACTION_QUEUE
         .lock()
-        .map(|mut queue| std::mem::take(&mut *queue))
-        .unwrap_or_default()
+        .map_or_default(|mut queue| std::mem::take(&mut *queue))
 }
 
 /// Dispatch a pointer press/release at the element centre —
@@ -1591,13 +1596,14 @@ fn dispatch_centre_tap(window: &slint::Window, element: &ElementHandle) {
 /// stale or the action is unknown — the caller logs and moves
 /// on. Text-field actions update the tracked [`TextFieldState`]
 /// so the next snapshot reports focus and selection.
-pub fn apply_action(
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
+pub fn apply_action<S: std::hash::BuildHasher>(
     window: &slint::Window,
     handles: &[ElementHandle],
     scroll_handles: &[Option<ElementHandle>],
     nodes: &[BridgeNode],
     queued: &QueuedAction,
-    text_state: &mut HashMap<String, TextFieldState>,
+    text_state: &mut HashMap<String, TextFieldState, S>,
 ) -> bool {
     let index = usize::try_from(queued.node_id - 1).unwrap_or(usize::MAX);
     let (Some(element), Some(node)) = (handles.get(index), nodes.get(index)) else {
@@ -1717,11 +1723,11 @@ pub fn apply_action(
 /// Focus a text field the way a tap does, then place the
 /// cursor at the tracked selection (end of text first time) —
 /// the centre tap alone would leave it mid-text.
-fn focus_text_field(
+fn focus_text_field<S: std::hash::BuildHasher>(
     window: &slint::Window,
     element: &ElementHandle,
     node: &BridgeNode,
-    text_state: &mut HashMap<String, TextFieldState>,
+    text_state: &mut HashMap<String, TextFieldState, S>,
 ) {
     dispatch_centre_tap(window, element);
     for field in text_state.values_mut() {
@@ -1752,12 +1758,12 @@ fn focus_text_field(
 }
 
 /// Apply a selection to the element and record it.
-fn set_selection(
+fn set_selection<S: std::hash::BuildHasher>(
     element: &ElementHandle,
     node: &BridgeNode,
     anchor: usize,
     cursor: usize,
-    text_state: &mut HashMap<String, TextFieldState>,
+    text_state: &mut HashMap<String, TextFieldState, S>,
 ) {
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     element.set_accessible_selection_offsets(anchor as i32, cursor as i32);
@@ -1907,7 +1913,7 @@ mod android_bridge {
         let json = snapshot_json(&nodes, &[]);
         state.handles = handles;
         state.scroll_handles = scroll_handles;
-        state.nodes = nodes.clone();
+        state.nodes.clone_from(&nodes);
         state.ticks_since_push += 1;
         // Force a re-push every ~3 s even when unchanged: the
         // Java view install is posted asynchronously, so an
@@ -2436,7 +2442,7 @@ mod tests {
         assert_eq!(drained[0].node_id, 3);
         assert_eq!(drained[1].granularity, -GRANULARITY_WORD);
         assert!(drained[1].extend_selection);
-        assert!(drain_actions().is_empty());
+        assert_eq!(drain_actions().len(), 0);
     }
 
     #[test]

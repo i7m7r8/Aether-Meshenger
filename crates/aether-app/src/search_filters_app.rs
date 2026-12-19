@@ -87,10 +87,10 @@ pub fn message_matches(
     if !sender_ok {
         return false;
     }
-    if let Some(since) = date_since_millis(date, now_millis) {
-        if message.sent_millis < since {
-            return false;
-        }
+    if let Some(since) = date_since_millis(date, now_millis)
+        && message.sent_millis < since
+    {
+        return false;
     }
     let kinds = kind_group(kind);
     kinds.is_empty() || kinds.contains(&message.kind.as_str())
@@ -349,7 +349,8 @@ mod tests {
         // No hit (filter-only / typo): plain truncated snippet.
         let (before, matched, after) = snippet("voice note", "");
         assert_eq!(before, "voice note");
-        assert!(matched.is_empty() && after.is_empty());
+        assert_eq!(matched, "");
+        assert_eq!(after, "");
         // Long text windows with ellipses on both sides.
         let long = format!("{} needle {}", "word ".repeat(30), "tail ".repeat(30));
         let (before, matched, after) = snippet(&long, "needle");

@@ -133,7 +133,9 @@ static CIRCLE: Mutex<Option<TrustedCircle>> = Mutex::new(None);
 static BOOK: Mutex<Option<SosBook>> = Mutex::new(None);
 
 fn with_circle<R>(state: &AppState, f: impl FnOnce(&mut TrustedCircle) -> R) -> R {
-    let mut guard = CIRCLE.lock().unwrap_or_else(|p| p.into_inner());
+    let mut guard = CIRCLE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if guard.is_none() {
         *guard = Some(
             state
@@ -153,7 +155,9 @@ fn with_circle<R>(state: &AppState, f: impl FnOnce(&mut TrustedCircle) -> R) -> 
 }
 
 fn with_book<R>(state: &AppState, f: impl FnOnce(&mut SosBook) -> R) -> R {
-    let mut guard = BOOK.lock().unwrap_or_else(|p| p.into_inner());
+    let mut guard = BOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if guard.is_none() {
         *guard = Some(
             state
@@ -296,6 +300,7 @@ fn kind_label(state: &AppState, kind: SosKind) -> &'static str {
 /// Banner + panel repaint from the book. The banner shows
 /// the newest live alert that is not mine; when only my own
 /// alert is live it shows the ack count instead.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub(crate) fn refresh(app: &AppWindow, state: &AppState) {
     let now = now_millis();
     let (banner, banner_id, mine_active) = with_book(state, |book| {
@@ -476,7 +481,7 @@ fn send_sos(
         let now = now_millis();
         let mut last = LAST_UPDATE_ATTEMPT_MILLIS
             .lock()
-            .unwrap_or_else(|p| p.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *last = if location.is_some() {
             now
         } else {
@@ -524,7 +529,7 @@ pub(crate) fn tick(state: &Arc<AppState>) {
     {
         let mut last = LAST_UPDATE_ATTEMPT_MILLIS
             .lock()
-            .unwrap_or_else(|p| p.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if *last != 0 && now.saturating_sub(*last) < SOS_UPDATE_INTERVAL_MILLIS {
             return;
         }
@@ -587,7 +592,7 @@ fn send_location_update(state: &Arc<AppState>, alert: &SosAlert) {
     let sequence = with_book(state, |book| {
         book.my_live_alert(now)
             .filter(|record| record.alert.alert_id == alert.alert_id)
-            .map(|record| record.next_location_sequence())
+            .map(aether_messaging::SosRecord::next_location_sequence)
     });
     let Some(sequence) = sequence else {
         info!("sos location update: alert no longer live; not sent");
@@ -611,8 +616,7 @@ fn send_location_update(state: &Arc<AppState>, alert: &SosAlert) {
     }
     let queued = update
         .to_custom_frame()
-        .map(|frame| fan_out(state, &frame, None, None))
-        .unwrap_or_default();
+        .map_or_default(|frame| fan_out(state, &frame, None, None));
     info!("sos location update #{sequence} sent live to {queued} circle member(s)");
 }
 
@@ -629,7 +633,7 @@ fn handle_location_update(
     state: &Arc<AppState>,
     weak: &Weak<AppWindow>,
     peer: &str,
-    update: SosLocationUpdate,
+    update: &SosLocationUpdate,
 ) {
     if update.origin_peer_id == state.local_peer_id {
         return; // My own update coming back around the mesh.
@@ -642,15 +646,14 @@ fn handle_location_update(
         return;
     }
     let known_alert = with_book(state, |book| book.get(update.alert_id).cloned());
-    let verified = match &known_alert {
-        Some(record) => update.verify_for(&record.alert),
-        None => {
-            let known = state
-                .session
-                .peer_signing_public(&update.origin_peer_id)
-                .ok();
-            update.verify(known.as_ref())
-        }
+    let verified = if let Some(record) = &known_alert {
+        update.verify_for(&record.alert)
+    } else {
+        let known = state
+            .session
+            .peer_signing_public(&update.origin_peer_id)
+            .ok();
+        update.verify(known.as_ref())
     };
     if let Err(e) = verified {
         warn!("sos location update from {peer} failed verification: {e}");
@@ -670,11 +673,12 @@ fn handle_location_update(
         return;
     }
     let relay = with_circle(state, |c| c.relay_enabled);
-    if relay && let Some(copy) = update.relay_copy() {
-        if let Ok(frame) = copy.to_custom_frame() {
-            let queued = fan_out(state, &frame, Some(peer), Some(&update.origin_peer_id));
-            info!("sos location update relayed live to {queued} circle member(s)");
-        }
+    if relay
+        && let Some(copy) = update.relay_copy()
+        && let Ok(frame) = copy.to_custom_frame()
+    {
+        let queued = fan_out(state, &frame, Some(peer), Some(&update.origin_peer_id));
+        info!("sos location update relayed live to {queued} circle member(s)");
     }
     if decision == SosUpdateDecision::Applied {
         refresh_from_event_loop(state, weak);
@@ -691,7 +695,7 @@ pub(crate) fn handle_frame(
 ) -> bool {
     match SosAlert::from_custom_frame(custom) {
         Ok(Some(alert)) => {
-            handle_alert(state, weak, peer, alert);
+            handle_alert(state, weak, peer, &alert);
             return true;
         }
         Ok(None) => {}
@@ -702,7 +706,7 @@ pub(crate) fn handle_frame(
     }
     match SosCancel::from_custom_frame(custom) {
         Ok(Some(cancel)) => {
-            handle_cancel(state, weak, peer, cancel);
+            handle_cancel(state, weak, peer, &cancel);
             return true;
         }
         Ok(None) => {}
@@ -713,7 +717,7 @@ pub(crate) fn handle_frame(
     }
     match SosAck::from_custom_frame(custom) {
         Ok(Some(ack)) => {
-            handle_ack(state, weak, peer, ack);
+            handle_ack(state, weak, peer, &ack);
             return true;
         }
         Ok(None) => {}
@@ -724,7 +728,7 @@ pub(crate) fn handle_frame(
     }
     match SosLocationUpdate::from_custom_frame(custom) {
         Ok(Some(update)) => {
-            handle_location_update(state, weak, peer, update);
+            handle_location_update(state, weak, peer, &update);
             return true;
         }
         Ok(None) => {}
@@ -741,7 +745,7 @@ pub(crate) fn handle_frame(
 /// link the alert arrived on). No live route = the ack goes
 /// no further; nothing is deposited for later. Only a *new*
 /// ack is forwarded, so mesh duplicates cannot loop it.
-fn handle_ack(state: &Arc<AppState>, weak: &Weak<AppWindow>, peer: &str, ack: SosAck) {
+fn handle_ack(state: &Arc<AppState>, weak: &Weak<AppWindow>, peer: &str, ack: &SosAck) {
     if is_blocked(state, peer) || is_blocked(state, &ack.from_peer_id) {
         return;
     }
@@ -751,8 +755,8 @@ fn handle_ack(state: &Arc<AppState>, weak: &Weak<AppWindow>, peer: &str, ack: So
         return;
     }
     let (is_new, route) = with_book(state, |book| {
-        let is_new = book.record_ack(&ack);
-        let route = book.ack_route(&ack, peer, &state.local_peer_id);
+        let is_new = book.record_ack(ack);
+        let route = book.ack_route(ack, peer, &state.local_peer_id);
         (is_new, route)
     });
     if !is_new {
@@ -776,7 +780,7 @@ fn handle_ack(state: &Arc<AppState>, weak: &Weak<AppWindow>, peer: &str, ack: So
     }
 }
 
-fn handle_alert(state: &Arc<AppState>, weak: &Weak<AppWindow>, peer: &str, alert: SosAlert) {
+fn handle_alert(state: &Arc<AppState>, weak: &Weak<AppWindow>, peer: &str, alert: &SosAlert) {
     if alert.origin_peer_id == state.local_peer_id {
         return; // My own alert coming back around the mesh.
     }
@@ -809,9 +813,8 @@ fn handle_alert(state: &Arc<AppState>, weak: &Weak<AppWindow>, peer: &str, alert
     // note and location stay in-app, never in the notification
     // shade / wearable / desktop argv.
     let body = kind_label(state, alert.kind).to_string();
-    let conversation_id = direct_conversation_for(state, &alert.origin_peer_id)
-        .map(|id| id.to_string())
-        .unwrap_or_default();
+    let conversation_id =
+        direct_conversation_for(state, &alert.origin_peer_id).map_or_default(|id| id.to_string());
     state
         .push
         .notify_request(aether_push::NotificationRequest::plain_with_kind(
@@ -823,16 +826,17 @@ fn handle_alert(state: &Arc<AppState>, weak: &Weak<AppWindow>, peer: &str, alert
     // Mesh relay: forward live to my circle with one hop
     // spent. Members not reached live get nothing stored.
     let relay = with_circle(state, |c| c.relay_enabled);
-    if relay && let Some(copy) = alert.relay_copy() {
-        if let Ok(frame) = copy.to_custom_frame() {
-            let queued = fan_out(state, &frame, Some(peer), Some(&alert.origin_peer_id));
-            info!("sos alert relayed live to {queued} circle member(s)");
-        }
+    if relay
+        && let Some(copy) = alert.relay_copy()
+        && let Ok(frame) = copy.to_custom_frame()
+    {
+        let queued = fan_out(state, &frame, Some(peer), Some(&alert.origin_peer_id));
+        info!("sos alert relayed live to {queued} circle member(s)");
     }
     refresh_from_event_loop(state, weak);
 }
 
-fn handle_cancel(state: &Arc<AppState>, weak: &Weak<AppWindow>, peer: &str, cancel: SosCancel) {
+fn handle_cancel(state: &Arc<AppState>, weak: &Weak<AppWindow>, peer: &str, cancel: &SosCancel) {
     if cancel.origin_peer_id == state.local_peer_id || is_blocked(state, peer) {
         return;
     }
@@ -853,7 +857,7 @@ fn handle_cancel(state: &Arc<AppState>, weak: &Weak<AppWindow>, peer: &str, canc
     let was_live = known_alert
         .as_ref()
         .is_some_and(|r| !r.cancelled && now_millis() < r.alert.expires_millis);
-    with_book(state, |book| book.record_cancel(&cancel, now_millis()));
+    with_book(state, |book| book.record_cancel(cancel, now_millis()));
     if was_live {
         let who = display_name_for(state, &cancel.origin_peer_id);
         state
@@ -872,10 +876,11 @@ fn handle_cancel(state: &Arc<AppState>, weak: &Weak<AppWindow>, peer: &str, canc
     // Relay the cancel like the alert so banners clear
     // across the mesh, not just here.
     let relay = with_circle(state, |c| c.relay_enabled);
-    if relay && let Some(copy) = cancel.relay_copy() {
-        if let Ok(frame) = copy.to_custom_frame() {
-            fan_out(state, &frame, Some(peer), Some(&cancel.origin_peer_id));
-        }
+    if relay
+        && let Some(copy) = cancel.relay_copy()
+        && let Ok(frame) = copy.to_custom_frame()
+    {
+        fan_out(state, &frame, Some(peer), Some(&cancel.origin_peer_id));
     }
     refresh_from_event_loop(state, weak);
 }
@@ -1008,8 +1013,7 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
         });
         let queued = cancel
             .to_custom_frame()
-            .map(|frame| fan_out(&state_clone, &frame, None, None))
-            .unwrap_or_default();
+            .map_or_default(|frame| fan_out(&state_clone, &frame, None, None));
         app.set_sos_status(SharedString::from(format!(
             "{} {queued} {}",
             tr(

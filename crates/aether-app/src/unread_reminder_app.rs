@@ -255,7 +255,7 @@ fn entry_label(state: &AppState, entry: Option<&UnreadReminder>) -> String {
         return tr(state, "Reminder due", "মনে করানোর সময় হয়েছে").to_string();
     }
     let remaining = entry.due_millis - now;
-    let (amount, unit_en, unit_bn) = if remaining < 3_600_000 {
+    let (amount, ascii_suffix, bengali_word) = if remaining < 3_600_000 {
         (remaining.div_ceil(60_000), "m", "মিনিট")
     } else if remaining < 86_400_000 {
         (remaining.div_ceil(3_600_000), "h", "ঘণ্টা")
@@ -263,9 +263,9 @@ fn entry_label(state: &AppState, entry: Option<&UnreadReminder>) -> String {
         (remaining.div_ceil(86_400_000), "d", "দিন")
     };
     if tr(state, "en", "bn") == "bn" {
-        format!("আরও {amount} {unit_bn} পরে মনে করিয়ে দেবে")
+        format!("আরও {amount} {bengali_word} পরে মনে করিয়ে দেবে")
     } else {
-        format!("Reminder in {amount}{unit_en}")
+        format!("Reminder in {amount}{ascii_suffix}")
     }
 }
 

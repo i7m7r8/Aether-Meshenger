@@ -500,12 +500,11 @@ impl Parser<'_> {
                     return Ok(());
                 };
                 let mut points = parse_points(points)?;
-                if name == "polygon" {
-                    if let Some(first) = points.first().copied() {
-                        if points.last() != Some(&first) {
-                            points.push(first);
-                        }
-                    }
+                if name == "polygon"
+                    && let Some(first) = points.first().copied()
+                    && points.last() != Some(&first)
+                {
+                    points.push(first);
                 }
                 vec![points]
             }
@@ -527,22 +526,22 @@ impl Parser<'_> {
         };
         // Our own export's paper: a full-viewBox white rect
         // with no stroke is background, not a border.
-        if name == "rect" && matches!(style.stroke, Paint::None) {
-            if let (Some((min_x, min_y, w, h)), Paint::Color(color, alpha)) =
+        if name == "rect"
+            && matches!(style.stroke, Paint::None)
+            && let (Some((min_x, min_y, w, h)), Paint::Color(color, alpha)) =
                 (self.view_box, style.fill)
-            {
-                let x = length_attr(attrs, "x");
-                let y = length_attr(attrs, "y");
-                let rect_w = length_attr(attrs, "width");
-                let rect_h = length_attr(attrs, "height");
-                let covers = x <= min_x + w * 0.01
-                    && y <= min_y + h * 0.01
-                    && x + rect_w >= min_x + w * 0.99
-                    && y + rect_h >= min_y + h * 0.99;
-                let white = color == 0xFF_FFFF && alpha > 0.99;
-                if covers && white {
-                    return Ok(());
-                }
+        {
+            let x = length_attr(attrs, "x");
+            let y = length_attr(attrs, "y");
+            let rect_w = length_attr(attrs, "width");
+            let rect_h = length_attr(attrs, "height");
+            let covers = x <= min_x + w * 0.01
+                && y <= min_y + h * 0.01
+                && x + rect_w >= min_x + w * 0.99
+                && y + rect_h >= min_y + h * 0.99;
+            let white = color == 0xFF_FFFF && alpha > 0.99;
+            if covers && white {
+                return Ok(());
             }
         }
         let (paint, paint_opacity) = match style.stroke {
@@ -693,10 +692,9 @@ fn find_tag_close(bytes: &[u8], open: usize) -> Option<usize> {
     for (index, byte) in bytes.iter().enumerate().skip(open + 1) {
         match quote {
             Some(q) if *byte == q => quote = None,
-            Some(_) => {}
             None if *byte == b'"' || *byte == b'\'' => quote = Some(*byte),
             None if *byte == b'>' => return Some(index),
-            None => {}
+            Some(_) | None => {}
         }
     }
     None
@@ -907,17 +905,17 @@ fn apply_style_attrs(style: &mut Style, attrs: &[(String, String)]) {
                 }
             }
             "opacity" => {
-                if let Some(opacity) = value.trim().parse::<f64>().ok() {
+                if let Ok(opacity) = value.trim().parse::<f64>() {
                     style.opacity = opacity.clamp(0.0, 1.0);
                 }
             }
             "stroke-opacity" => {
-                if let Some(opacity) = value.trim().parse::<f64>().ok() {
+                if let Ok(opacity) = value.trim().parse::<f64>() {
                     style.stroke_opacity = opacity.clamp(0.0, 1.0);
                 }
             }
             "fill-opacity" => {
-                if let Some(opacity) = value.trim().parse::<f64>().ok() {
+                if let Ok(opacity) = value.trim().parse::<f64>() {
                     style.fill_opacity = opacity.clamp(0.0, 1.0);
                 }
             }
@@ -976,7 +974,7 @@ fn parse_paint(value: &str) -> Option<Paint> {
         })
     {
         let parts: Vec<&str> = inner
-            .split(|ch| ch == ',' || ch == '/' || ch == ' ')
+            .split([',', '/', ' '])
             .filter(|part| !part.is_empty())
             .collect();
         if parts.len() < 3 {
@@ -1097,13 +1095,23 @@ fn parse_transform(value: &str) -> Result<Matrix, SvgImportError> {
             },
             ("rotate", [degrees]) => rotation(*degrees, (0.0, 0.0)),
             ("rotate", [degrees, cx, cy]) => rotation(*degrees, (*cx, *cy)),
-            ("matrix", [a, b, c, d, e, f]) => Matrix {
-                a: *a,
-                b: *b,
-                c: *c,
-                d: *d,
-                e: *e,
-                f: *f,
+            (
+                "matrix",
+                [
+                    horizontal_scale,
+                    vertical_skew,
+                    horizontal_skew,
+                    vertical_scale,
+                    horizontal_shift,
+                    vertical_shift,
+                ],
+            ) => Matrix {
+                a: *horizontal_scale,
+                b: *vertical_skew,
+                c: *horizontal_skew,
+                d: *vertical_scale,
+                e: *horizontal_shift,
+                f: *vertical_shift,
             },
             ("skewx", [degrees]) => Matrix {
                 c: degrees.to_radians().tan(),
@@ -1381,7 +1389,7 @@ fn parse_path_data(data: &str, tolerance: f64) -> Result<Vec<Vec<Pt>>, SvgImport
                 last_quad_control = None;
             }
             b'C' | b'S' => {
-                let control1 = if cmd.to_ascii_uppercase() == b'C' {
+                let control1 = if cmd.eq_ignore_ascii_case(&b'C') {
                     read_point(&mut scanner)?
                 } else {
                     last_cubic_control.map_or(point, |control| {
@@ -1398,7 +1406,7 @@ fn parse_path_data(data: &str, tolerance: f64) -> Result<Vec<Vec<Pt>>, SvgImport
                 last_quad_control = None;
             }
             b'Q' | b'T' => {
-                let control = if cmd.to_ascii_uppercase() == b'Q' {
+                let control = if cmd.eq_ignore_ascii_case(&b'Q') {
                     read_point(&mut scanner)?
                 } else {
                     last_quad_control.map_or(point, |control| {
@@ -1457,15 +1465,15 @@ fn flatten_cubic(
     if depth >= 20 || flatness <= tolerance {
         return emit(p3);
     }
-    let midpoint = |a: Pt, b: Pt| ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+    let midpoint = |a: Pt, b: Pt| (f64::midpoint(a.0, b.0), f64::midpoint(a.1, b.1));
     let p01 = midpoint(p0, p1);
     let p12 = midpoint(p1, p2);
     let p23 = midpoint(p2, p3);
-    let p012 = midpoint(p01, p12);
-    let p123 = midpoint(p12, p23);
-    let centre = midpoint(p012, p123);
-    flatten_cubic(p0, p01, p012, centre, tolerance, depth + 1, emit)?;
-    flatten_cubic(centre, p123, p23, p3, tolerance, depth + 1, emit)
+    let left_inner = midpoint(p01, p12);
+    let right_inner = midpoint(p12, p23);
+    let centre = midpoint(left_inner, right_inner);
+    flatten_cubic(p0, p01, left_inner, centre, tolerance, depth + 1, emit)?;
+    flatten_cubic(centre, right_inner, p23, p3, tolerance, depth + 1, emit)
 }
 
 fn flatten_quad(
@@ -1479,7 +1487,7 @@ fn flatten_quad(
     if depth >= 20 || point_line_distance(p1, p0, p2) <= tolerance {
         return emit(p2);
     }
-    let midpoint = |a: Pt, b: Pt| ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+    let midpoint = |a: Pt, b: Pt| (f64::midpoint(a.0, b.0), f64::midpoint(a.1, b.1));
     let p01 = midpoint(p0, p1);
     let p12 = midpoint(p1, p2);
     let centre = midpoint(p01, p12);
@@ -1538,8 +1546,8 @@ fn flatten_arc(
         (numerator / denominator).max(0.0).sqrt() * if large_arc == sweep { -1.0 } else { 1.0 };
     let centre_prime = (factor * rx * prime.1 / ry, -factor * ry * prime.0 / rx);
     let centre = (
-        cos_phi * centre_prime.0 - sin_phi * centre_prime.1 + (from.0 + to.0) / 2.0,
-        sin_phi * centre_prime.0 + cos_phi * centre_prime.1 + (from.1 + to.1) / 2.0,
+        cos_phi * centre_prime.0 - sin_phi * centre_prime.1 + f64::midpoint(from.0, to.0),
+        sin_phi * centre_prime.0 + cos_phi * centre_prime.1 + f64::midpoint(from.1, to.1),
     );
     let angle = |point: Pt| -> f64 {
         let dx = (point.0 - centre_prime.0) / rx;
@@ -1664,9 +1672,9 @@ mod tests {
 
     #[test]
     fn unsafe_and_unsupported_never_execute_or_fetch() {
-        let doctype = r##"<?xml version="1.0"?>
+        let doctype = r#"<?xml version="1.0"?>
             <!DOCTYPE svg [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>
-            <svg viewBox="0 0 10 10"><path d="M0 0 L10 10" stroke="red"/></svg>"##;
+            <svg viewBox="0 0 10 10"><path d="M0 0 L10 10" stroke="red"/></svg>"#;
         assert_eq!(parse_svg_import(doctype), Err(SvgImportError::Unsafe));
         let svg = r##"<svg viewBox="0 0 100 100">
             <script>alert(1)</script>
@@ -1683,11 +1691,11 @@ mod tests {
             Err(SvgImportError::NotSvg)
         );
         assert_eq!(
-            parse_svg_import(r##"<svg viewBox="0 0 10 10"></svg>"##),
+            parse_svg_import(r#"<svg viewBox="0 0 10 10"></svg>"#),
             Err(SvgImportError::Empty)
         );
         assert_eq!(
-            parse_svg_import(r##"<svg viewBox="0 0 10 10"><path d="M0" stroke="red"/></svg>"##),
+            parse_svg_import(r#"<svg viewBox="0 0 10 10"><path d="M0" stroke="red"/></svg>"#),
             Err(SvgImportError::Malformed)
         );
     }

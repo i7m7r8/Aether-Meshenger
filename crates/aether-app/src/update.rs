@@ -27,7 +27,7 @@ pub const UPDATE_REPO: &str = "Aether-Meshenger";
 /// Minimum spacing between automatic update checks. A manual
 /// check from settings always runs; a rate-limited check also
 /// waits this long (GitHub's unauthenticated budget is shared).
-pub const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+pub const CHECK_INTERVAL: Duration = Duration::from_hours(6);
 /// Subdirectory of the app data dir holding verified update APKs.
 /// Must stay under the files dir the file provider serves.
 pub const UPDATE_DIR: &str = "updates";

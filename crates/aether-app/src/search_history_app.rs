@@ -435,6 +435,7 @@ impl SearchHistoryBook {
     /// cannot plant a filter the resolver would ignore.
     /// Returns whether anything changed. Applying the
     /// merged result must not echo a sync frame back.
+    #[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
     pub fn merge_synced(&mut self, other: &SearchHistoryBook) -> bool {
         let before = serde_json::to_string(self).unwrap_or_default();
         for t in &other.tombstones {
@@ -550,7 +551,7 @@ impl SearchHistoryBook {
                 })
         });
         self.recents
-            .sort_by(|a, b| b.last_used_millis.cmp(&a.last_used_millis));
+            .sort_by_key(|recent| std::cmp::Reverse(recent.last_used_millis));
         serde_json::to_string(self).unwrap_or_default() != before
     }
 
@@ -639,7 +640,7 @@ mod tests {
         assert_eq!(book.spec_for("s3"), Some(spec("invoice")));
         // Clearing recents keeps saved; deletes are exact.
         assert!(book.clear_recents(500));
-        assert!(book.recents.is_empty());
+        assert_eq!(book.recents.len(), 0);
         assert_eq!(book.saved.len(), 2);
         assert!(book.delete_saved("s1", 600));
         assert!(!book.delete_saved("s1", 600));
@@ -672,13 +673,13 @@ mod tests {
         // Tablet still holds the stale snapshot; merging it
         // must not resurrect the deleted/cleared entries.
         assert!(!phone.merge_synced(&stale) || phone.saved.is_empty());
-        assert!(phone.saved.is_empty());
-        assert!(phone.recents.is_empty());
+        assert_eq!(phone.saved.len(), 0);
+        assert_eq!(phone.recents.len(), 0);
         // Tablet merges phone's book: deletions propagate.
         let mut tablet = stale.clone();
         tablet.merge_synced(&phone);
-        assert!(tablet.saved.is_empty());
-        assert!(tablet.recents.is_empty());
+        assert_eq!(tablet.saved.len(), 0);
+        assert_eq!(tablet.recents.len(), 0);
         // Newer rename wins; concurrent new saved unions.
         let mut a = SearchHistoryBook::default();
         a.save(&spec("invoice"), "Old", 100, "s1");

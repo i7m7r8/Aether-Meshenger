@@ -270,7 +270,7 @@ pub(crate) fn queue_story(
 /// outbox, poll contacts' story slots. Spawned off the node
 /// loop, overlapping runs refused. Urgent first publishes
 /// bypass the minute throttle (15 s floor).
-pub(crate) async fn poll(state: &Arc<AppState>) {
+pub(crate) fn poll(state: &Arc<AppState>) {
     if !state.dht_enabled() {
         return;
     }
@@ -387,31 +387,27 @@ async fn publish_entry(
     entry: &OutboxEntry,
     now: u64,
 ) {
-    let slot = match entry.slot {
-        Some(slot) => slot,
-        None => {
-            let _guard = book_guard();
-            let mut book = load_outbox(state);
-            match book.free_slot(&entry.to_peer) {
-                Some(slot) => {
-                    if let Some(kept) = book
-                        .entries
-                        .iter_mut()
-                        .find(|kept| kept.deposit_id == entry.deposit_id)
-                    {
-                        kept.slot = Some(slot);
-                    }
-                    save_outbox(state, &book);
-                    slot
-                }
-                None => {
-                    info!(
-                        "story dht slots full for {}; story {} stays queued",
-                        entry.to_peer, entry.story_id
-                    );
-                    return;
-                }
+    let slot = if let Some(slot) = entry.slot {
+        slot
+    } else {
+        let _guard = book_guard();
+        let mut book = load_outbox(state);
+        if let Some(slot) = book.free_slot(&entry.to_peer) {
+            if let Some(kept) = book
+                .entries
+                .iter_mut()
+                .find(|kept| kept.deposit_id == entry.deposit_id)
+            {
+                kept.slot = Some(slot);
             }
+            save_outbox(state, &book);
+            slot
+        } else {
+            info!(
+                "story dht slots full for {}; story {} stays queued",
+                entry.to_peer, entry.story_id
+            );
+            return;
         }
     };
     let Some(prefix) = payload_prefix(&entry.frame) else {

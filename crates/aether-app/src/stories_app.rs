@@ -23,6 +23,7 @@
 //! created whether or not anyone saw it.
 
 use std::fmt::Write as _;
+use std::io::Read as _;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -127,7 +128,10 @@ pub fn autosave_story_draft(
 pub fn clear_story_draft(state: &AppState) {
     delete_staged_media_files(state);
     let existing = load_story_draft(&state.store);
-    if existing.as_ref().is_some_and(|row| row.is_cleared()) {
+    if existing
+        .as_ref()
+        .is_some_and(aether_messaging::drafts::StoryDraft::is_cleared)
+    {
         return;
     }
     let draft = aether_messaging::drafts::StoryDraft::local_clear(existing.as_ref(), now_millis());
@@ -180,6 +184,7 @@ fn delete_staged_media_files(state: &AppState) {
 ///
 /// Returns an error when the file is not a photo/video,
 /// is empty, or a photo does not decode.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub fn stage_story_media(
     state: &AppState,
     path: &Path,
@@ -206,7 +211,10 @@ pub fn stage_story_media(
             anyhow::anyhow!(tr(state, "That photo could not be read.", "ছবিটি পড়া যায়নি।",))
         })?
     } else {
-        probe.map_or((0, 0), |probe| probe.display_dimensions())
+        probe.map_or(
+            (0, 0),
+            super::media_quality_app::VideoProbe::display_dimensions,
+        )
     };
     let duration_ms = probe.map_or(0, |probe| probe.duration_us / 1000);
     let ext = safe_story_ext(
@@ -529,15 +537,12 @@ pub fn restore_story_draft(app: &AppWindow, state: &AppState) {
                             .ok()
                             .and_then(|bytes| load_image_bytes(&bytes, Some("jpg")))
                     };
-                    match preview {
-                        Some(image) => {
-                            app.set_story_draft_media_preview(image);
-                            app.set_story_draft_media_has_preview(true);
-                        }
-                        None => {
-                            app.set_story_draft_media_preview(slint::Image::default());
-                            app.set_story_draft_media_has_preview(false);
-                        }
+                    if let Some(image) = preview {
+                        app.set_story_draft_media_preview(image);
+                        app.set_story_draft_media_has_preview(true);
+                    } else {
+                        app.set_story_draft_media_preview(slint::Image::default());
+                        app.set_story_draft_media_has_preview(false);
                     }
                 }
                 None => clear_media_preview(app),
@@ -571,8 +576,7 @@ pub fn story_privacy(state: &AppState) -> StoryPrivacy {
     match state
         .extra_settings
         .lock()
-        .map(|guard| guard.story_privacy.clone())
-        .unwrap_or_default()
+        .map_or_default(|guard| guard.story_privacy.clone())
         .as_str()
     {
         "hidden" => StoryPrivacy::Hidden,
@@ -985,7 +989,6 @@ pub fn post_media_story_trim(
         if !send_custom_blocking(state, peer, custom) {
             continue;
         }
-        use std::io::Read as _;
         let Ok(mut file) = std::fs::File::open(&spool) else {
             break;
         };
@@ -995,9 +998,8 @@ pub fn post_media_story_trim(
             let mut filled = 0;
             while filled < buffer.len() {
                 match file.read(&mut buffer[filled..]) {
-                    Ok(0) => break,
+                    Ok(0) | Err(_) => break,
                     Ok(n) => filled += n,
-                    Err(_) => break,
                 }
             }
             if filled == 0 {
@@ -1209,7 +1211,8 @@ fn resample_pcm(
     if frames == 0 || rate == 0 {
         return Vec::new();
     }
-    let out_frames = (frames as u64 * u64::from(out_rate) / u64::from(rate)) as usize;
+    let out_frames = usize::try_from(frames as u64 * u64::from(out_rate) / u64::from(rate))
+        .unwrap_or(usize::MAX);
     let mut out = Vec::with_capacity(out_frames * usize::from(out_channels));
     for i in 0..out_frames {
         let src = i * frames / out_frames.max(1);
@@ -1303,6 +1306,9 @@ pub(crate) fn play_video_path_on_played(
     render_player(app, &control);
     let weak = app.as_weak();
     let _ = state;
+    #[cfg(target_os = "android")]
+    let mut on_played = on_played;
+    #[cfg(not(target_os = "android"))]
     let on_played = on_played;
     std::thread::spawn(move || {
         let fail = |control: &Arc<PlayerControl>, weak: &Weak<AppWindow>, msg: String| {
@@ -1381,7 +1387,8 @@ pub(crate) fn play_video_path_on_played(
                         pts_millis,
                     } => {
                         let due = base_millis.saturating_add(pts_millis);
-                        let elapsed = epoch.elapsed().as_millis() as u64;
+                        let elapsed =
+                            u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
                         let media_now = base_millis + elapsed;
                         if due > media_now + 5 {
                             std::thread::sleep(std::time::Duration::from_millis(
@@ -1538,6 +1545,7 @@ fn chunked_descriptor_ok(peer: &str, frame: &StoryFrame, media: &StoryMedia, now
 /// `handle_frame`. Returns `Some(outcome)` when the frame
 /// was consumed here (story inserted on completion), `None`
 /// to fall through to the book.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn handle_chunked(state: &Arc<AppState>, peer: &str, frame: &StoryFrame) -> Option<StoryOutcome> {
     match &frame.action {
         StoryAction::Post {
@@ -1573,6 +1581,8 @@ fn handle_chunked(state: &Arc<AppState>, peer: &str, frame: &StoryFrame) -> Opti
             total,
             data_b64,
         } => {
+            use std::io::{Seek, SeekFrom, Write as _};
+
             let Ok(bytes) = story_chunk_bytes(data_b64) else {
                 return Some(StoryOutcome::Ignored);
             };
@@ -1587,7 +1597,6 @@ fn handle_chunked(state: &Arc<AppState>, peer: &str, frame: &StoryFrame) -> Opti
             {
                 return Some(StoryOutcome::Ignored);
             }
-            use std::io::{Seek, SeekFrom, Write as _};
             // Only a chunk that actually landed on disk
             // counts as received.
             let wrote = std::fs::OpenOptions::new()

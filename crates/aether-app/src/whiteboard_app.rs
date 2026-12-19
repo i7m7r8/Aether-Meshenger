@@ -286,12 +286,14 @@ fn paint(app: &AppWindow, state: &AppState, conversation_id: Uuid) {
                 clip_width: 0,
                 clip_height: 0,
             };
-            let mut cache = IMAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut cache = IMAGE_CACHE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             cache.retain(|(id, _, _)| {
                 board
                     .images
                     .get(id)
-                    .is_some_and(|image| image.is_complete())
+                    .is_some_and(aether_messaging::CanvasImage::is_complete)
             });
             let mut items: Vec<CanvasItem> = Vec::with_capacity(ordered.len());
             for item in &ordered {
@@ -393,41 +395,36 @@ fn paint(app: &AppWindow, state: &AppState, conversation_id: Uuid) {
                         // placeholder with received progress,
                         // never a broken picture.
                         let decoded = if image.is_complete() {
-                            match cache
+                            if let Some((_, _, decoded)) = cache
                                 .iter()
                                 .find(|(id, digest, _)| *id == image.id && *digest == image.blake3)
                             {
-                                Some((_, _, decoded)) => {
-                                    Some(slint::Image::from_rgba8(decoded.clone()))
+                                Some(slint::Image::from_rgba8(decoded.clone()))
+                            } else {
+                                let decoded = image.bytes().and_then(|bytes| {
+                                    load_image_bytes(
+                                        &bytes,
+                                        Some(match image.format {
+                                            CanvasImageFormat::Png => "png",
+                                            CanvasImageFormat::Jpeg => "jpg",
+                                            CanvasImageFormat::Gif => "gif",
+                                            CanvasImageFormat::WebP => "webp",
+                                        }),
+                                    )
+                                });
+                                if let Some(buffer) =
+                                    decoded.as_ref().and_then(slint::Image::to_rgba8)
+                                {
+                                    cache.push((image.id, image.blake3.clone(), buffer));
                                 }
-                                None => {
-                                    let decoded = image.bytes().and_then(|bytes| {
-                                        load_image_bytes(
-                                            &bytes,
-                                            Some(match image.format {
-                                                CanvasImageFormat::Png => "png",
-                                                CanvasImageFormat::Jpeg => "jpg",
-                                                CanvasImageFormat::Gif => "gif",
-                                                CanvasImageFormat::WebP => "webp",
-                                            }),
-                                        )
-                                    });
-                                    if let Some(buffer) =
-                                        decoded.as_ref().and_then(|d| d.to_rgba8())
-                                    {
-                                        cache.push((image.id, image.blake3.clone(), buffer));
-                                    }
-                                    decoded
-                                }
+                                decoded
                             }
                         } else {
                             None
                         };
-                        let percent = if image.total_len > 0 {
-                            image.received_len() * 100 / image.total_len
-                        } else {
-                            0
-                        };
+                        let percent = (image.received_len() * 100)
+                            .checked_div(image.total_len)
+                            .unwrap_or(0);
                         // Crop window in source pixels for
                         // Slint's source-clip: the full
                         // verified bytes stay cached, only
@@ -690,8 +687,7 @@ fn finish_stroke(app: &AppWindow, state: &Arc<AppState>, color_index: i32, width
     };
     let raw = CURRENT_STROKE
         .lock()
-        .map(|mut guard| std::mem::take(&mut *guard))
-        .unwrap_or_default();
+        .map_or_default(|mut guard| std::mem::take(&mut *guard));
     let points = simplify_points(&raw, MIN_POINT_DISTANCE);
     if points.is_empty() {
         paint(app, state, conversation_id);
@@ -1123,27 +1119,24 @@ fn rotate_item(app: &AppWindow, state: &Arc<AppState>, direction: i32) {
         }
         op
     };
-    match op {
-        Some(op) => {
-            fan_out_op(state, &op);
-            paint(app, state, conversation_id);
-            let angle = load_book(state)
-                .board(conversation_id)
-                .and_then(|board| board.item_rotation(item_id))
-                .map_or(0, |(millidegrees, _)| millidegrees / 1000);
-            app.set_canvas_status(SharedString::from(if bn {
-                format!("ঘোরানো হয়েছে — এখন {angle}°।")
-            } else {
-                format!("Rotated — now {angle}°.")
-            }));
-        }
-        None => {
-            // Erased/cleared since it was picked, or not
-            // ours: drop the stale selection.
-            select_only(None, None, None, None);
-            paint(app, state, conversation_id);
-            app.set_canvas_status(SharedString::from(select_first));
-        }
+    if let Some(op) = op {
+        fan_out_op(state, &op);
+        paint(app, state, conversation_id);
+        let angle = load_book(state)
+            .board(conversation_id)
+            .and_then(|board| board.item_rotation(item_id))
+            .map_or(0, |(millidegrees, _)| millidegrees / 1000);
+        app.set_canvas_status(SharedString::from(if bn {
+            format!("ঘোরানো হয়েছে — এখন {angle}°।")
+        } else {
+            format!("Rotated — now {angle}°.")
+        }));
+    } else {
+        // Erased/cleared since it was picked, or not
+        // ours: drop the stale selection.
+        select_only(None, None, None, None);
+        paint(app, state, conversation_id);
+        app.set_canvas_status(SharedString::from(select_first));
     }
 }
 
@@ -1187,40 +1180,37 @@ fn crop_item(app: &AppWindow, state: &Arc<AppState>, direction: i32) {
         }
         op
     };
-    match op {
-        Some(op) => {
-            fan_out_op(state, &op);
-            paint(app, state, conversation_id);
-            let (width, height) = load_book(state)
-                .board(conversation_id)
-                .and_then(|board| board.image_crop(image_id))
-                .map_or((100, 100), |(crop, _)| {
-                    (crop.width_permille() / 10, crop.height_permille() / 10)
-                });
+    if let Some(op) = op {
+        fan_out_op(state, &op);
+        paint(app, state, conversation_id);
+        let (width, height) = load_book(state)
+            .board(conversation_id)
+            .and_then(|board| board.image_crop(image_id))
+            .map_or((100, 100), |(crop, _)| {
+                (crop.width_permille() / 10, crop.height_permille() / 10)
+            });
+        app.set_canvas_status(SharedString::from(if bn {
+            format!("ক্রপ করা হয়েছে — ছবির {width}% × {height}% দেখা যাচ্ছে।")
+        } else {
+            format!("Cropped — showing {width}% × {height}% of the image.")
+        }));
+    } else {
+        // Erased/cleared since it was picked, not ours,
+        // or already at that window: say so honestly.
+        let still_ours = load_book(state)
+            .board(conversation_id)
+            .and_then(|board| board.images.get(&image_id))
+            .is_some_and(|image| image.author == state.local_peer_id);
+        if still_ours {
             app.set_canvas_status(SharedString::from(if bn {
-                format!("ক্রপ করা হয়েছে — ছবির {width}% × {height}% দেখা যাচ্ছে।")
+                "ইতিমধ্যে সেই ক্রপেই আছে।"
             } else {
-                format!("Cropped — showing {width}% × {height}% of the image.")
+                "Already at that crop."
             }));
-        }
-        None => {
-            // Erased/cleared since it was picked, not ours,
-            // or already at that window: say so honestly.
-            let still_ours = load_book(state)
-                .board(conversation_id)
-                .and_then(|board| board.images.get(&image_id))
-                .is_some_and(|image| image.author == state.local_peer_id);
-            if still_ours {
-                app.set_canvas_status(SharedString::from(if bn {
-                    "ইতিমধ্যে সেই ক্রপেই আছে।"
-                } else {
-                    "Already at that crop."
-                }));
-            } else {
-                select_only(None, None, None, None);
-                paint(app, state, conversation_id);
-                app.set_canvas_status(SharedString::from(select_first));
-            }
+        } else {
+            select_only(None, None, None, None);
+            paint(app, state, conversation_id);
+            app.set_canvas_status(SharedString::from(select_first));
         }
     }
 }
@@ -1289,40 +1279,35 @@ fn crop_aspect_item(app: &AppWindow, state: &Arc<AppState>, preset: i32) {
         }
         op
     };
-    match op {
-        Some(op) => {
-            fan_out_op(state, &op);
-            paint(app, state, conversation_id);
-            let (width, height) = load_book(state)
-                .board(conversation_id)
-                .and_then(|board| board.image_crop(image_id))
-                .map_or((100, 100), |(crop, _)| {
-                    (crop.width_permille() / 10, crop.height_permille() / 10)
-                });
+    if let Some(op) = op {
+        fan_out_op(state, &op);
+        paint(app, state, conversation_id);
+        let (width, height) = load_book(state)
+            .board(conversation_id)
+            .and_then(|board| board.image_crop(image_id))
+            .map_or((100, 100), |(crop, _)| {
+                (crop.width_permille() / 10, crop.height_permille() / 10)
+            });
+        app.set_canvas_status(SharedString::from(if bn {
+            format!("{ratio_width}:{ratio_height} অনুপাতে ক্রপ — ছবির {width}% × {height}% দেখা যাচ্ছে।")
+        } else {
+            format!("Cropped to {ratio_width}:{ratio_height} — showing {width}% × {height}%.")
+        }));
+    } else {
+        let still_ours = load_book(state)
+            .board(conversation_id)
+            .and_then(|board| board.images.get(&image_id))
+            .is_some_and(|image| image.author == state.local_peer_id);
+        if still_ours {
             app.set_canvas_status(SharedString::from(if bn {
-                format!(
-                    "{ratio_width}:{ratio_height} অনুপাতে ক্রপ — ছবির {width}% × {height}% দেখা যাচ্ছে।"
-                )
+                "ইতিমধ্যে সেই অনুপাতেই আছে।"
             } else {
-                format!("Cropped to {ratio_width}:{ratio_height} — showing {width}% × {height}%.")
+                "Already at that aspect ratio."
             }));
-        }
-        None => {
-            let still_ours = load_book(state)
-                .board(conversation_id)
-                .and_then(|board| board.images.get(&image_id))
-                .is_some_and(|image| image.author == state.local_peer_id);
-            if still_ours {
-                app.set_canvas_status(SharedString::from(if bn {
-                    "ইতিমধ্যে সেই অনুপাতেই আছে।"
-                } else {
-                    "Already at that aspect ratio."
-                }));
-            } else {
-                select_only(None, None, None, None);
-                paint(app, state, conversation_id);
-                app.set_canvas_status(SharedString::from(select_first));
-            }
+        } else {
+            select_only(None, None, None, None);
+            paint(app, state, conversation_id);
+            app.set_canvas_status(SharedString::from(select_first));
         }
     }
 }
@@ -1340,7 +1325,7 @@ fn crop_aspect_item(app: &AppWindow, state: &Arc<AppState>, preset: i32) {
 /// the pointer into its own frame first. Preview is
 /// local; pointer-up fans exactly one crop op out,
 /// cancel discards the preview.
-#[expect(clippy::too_many_arguments)]
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn crop_drag(
     app: &AppWindow,
     state: &Arc<AppState>,
@@ -1428,12 +1413,12 @@ fn crop_drag(
                 .unwrap_or(0);
                 let next = dragged_image_crop(drag.orig_crop, drag.handle, dx, dy)
                     .unwrap_or(drag.orig_crop);
-                if next != drag.current {
+                if next == drag.current {
+                    None
+                } else {
                     drag.current = next;
                     drag.moved = next != drag.orig_crop;
                     Some(())
-                } else {
-                    None
                 }
             });
             if changed.is_some() {
@@ -1464,28 +1449,25 @@ fn crop_drag(
                 }
                 op
             };
-            match op {
-                Some(op) => {
-                    fan_out_op(state, &op);
-                    paint(app, state, conversation_id);
-                    let width = drag.current.width_permille() / 10;
-                    let height = drag.current.height_permille() / 10;
-                    app.set_canvas_status(SharedString::from(if bn {
-                        format!("ক্রপ করা হয়েছে — ছবির {width}% × {height}% দেখা যাচ্ছে।")
-                    } else {
-                        format!("Cropped — showing {width}% × {height}% of the image.")
-                    }));
-                }
-                None => {
-                    // Erased / no longer ours since grab:
-                    // preview discarded, nothing sent.
-                    paint(app, state, conversation_id);
-                    app.set_canvas_status(SharedString::from(if bn {
-                        "আগে নিজের ছবি বেছে নিন।"
-                    } else {
-                        "Select your own image first."
-                    }));
-                }
+            if let Some(op) = op {
+                fan_out_op(state, &op);
+                paint(app, state, conversation_id);
+                let width = drag.current.width_permille() / 10;
+                let height = drag.current.height_permille() / 10;
+                app.set_canvas_status(SharedString::from(if bn {
+                    format!("ক্রপ করা হয়েছে — ছবির {width}% × {height}% দেখা যাচ্ছে।")
+                } else {
+                    format!("Cropped — showing {width}% × {height}% of the image.")
+                }));
+            } else {
+                // Erased / no longer ours since grab:
+                // preview discarded, nothing sent.
+                paint(app, state, conversation_id);
+                app.set_canvas_status(SharedString::from(if bn {
+                    "আগে নিজের ছবি বেছে নিন।"
+                } else {
+                    "Select your own image first."
+                }));
             }
         }
     }
@@ -1501,7 +1483,6 @@ fn crop_drag(
 /// transform op out — strokes included: dragging a
 /// selected stroke moves it, and the resize buttons
 /// scale it about its centre.
-#[expect(clippy::too_many_arguments)]
 #[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn label_drag(
     app: &AppWindow,
@@ -1525,16 +1506,14 @@ fn label_drag(
             let board = book.board(conversation_id);
             // Paint position per item: at equal tap
             // distance the topmost layer is grabbed.
-            let zpos: std::collections::HashMap<Uuid, usize> = board
-                .map(|board| {
-                    board
-                        .ordered_items()
-                        .iter()
-                        .enumerate()
-                        .map(|(index, item)| (item.id, index))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let zpos: std::collections::HashMap<Uuid, usize> = board.map_or_default(|board| {
+                board
+                    .ordered_items()
+                    .iter()
+                    .enumerate()
+                    .map(|(index, item)| (item.id, index))
+                    .collect()
+            });
             let label_hit = board.and_then(|board| {
                 board
                     .ordered_texts()
@@ -1732,12 +1711,12 @@ fn label_drag(
             let label_changed = LABEL_DRAG.lock().ok().and_then(|mut guard| {
                 let drag = guard.as_mut()?;
                 let position = clamp_point(tap[0] - drag.grab[0], tap[1] - drag.grab[1]);
-                if position != drag.position {
+                if position == drag.position {
+                    None
+                } else {
                     drag.position = position;
                     drag.moved = true;
                     Some(())
-                } else {
-                    None
                 }
             });
             let shape_changed = SHAPE_MOVE_DRAG.lock().ok().and_then(|mut guard| {
@@ -1748,13 +1727,13 @@ fn label_drag(
                     tap[0] - drag.grab[0],
                     tap[1] - drag.grab[1],
                 );
-                if (start, end) != (drag.start, drag.end) {
+                if (start, end) == (drag.start, drag.end) {
+                    None
+                } else {
                     drag.start = start;
                     drag.end = end;
                     drag.moved = true;
                     Some(())
-                } else {
-                    None
                 }
             });
             let image_changed = IMAGE_MOVE_DRAG.lock().ok().and_then(|mut guard| {
@@ -1765,13 +1744,13 @@ fn label_drag(
                     tap[0] - drag.grab[0],
                     tap[1] - drag.grab[1],
                 );
-                if (start, end) != (drag.start, drag.end) {
+                if (start, end) == (drag.start, drag.end) {
+                    None
+                } else {
                     drag.start = start;
                     drag.end = end;
                     drag.moved = true;
                     Some(())
-                } else {
-                    None
                 }
             });
             // Stroke preview recomputes from the stored
@@ -2073,6 +2052,7 @@ fn shape_drag(
 /// it to the system share sheet. On desktop there is no
 /// share sheet/MediaStore, so the status honestly names
 /// the saved path instead. An empty board exports nothing.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn export_board(state: &Arc<AppState>, weak: &Weak<AppWindow>, kind: &str) {
     let bn = is_bn(state);
     let set_status = |weak: &Weak<AppWindow>, en: &str, bn_text: &str| {
@@ -2334,6 +2314,7 @@ fn image_placement(pixel_width: u32, pixel_height: u32) -> (CanvasPoint, CanvasP
 /// sequentially on a background thread; members show a
 /// progress placeholder until the digest verifies.
 /// Cancelling the picker changes nothing.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn insert_image(state: &Arc<AppState>, weak: &Weak<AppWindow>) {
     let Some(conversation_id) = open_conversation_id(state) else {
         return;

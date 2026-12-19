@@ -40,6 +40,7 @@
 //! background thread; the UI thread only paints results.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -133,7 +134,12 @@ fn category_of(name: &str) -> &'static str {
         | "chat-exports"
         | "call-history-exports" => "exports",
         "identity.bin" | "store-key.bin" | "key-wrap.bin" | "key-salt.bin" => "identity",
-        _ if name.ends_with(".redb") => "database",
+        _ if name
+            .get(name.len().saturating_sub(5)..)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(".redb")) =>
+        {
+            "database"
+        }
         _ => "other",
     }
 }
@@ -442,12 +448,12 @@ pub(crate) fn chat_usage(state: &AppState) -> Vec<ChatUsage> {
             let seen = counted_media
                 .entry(message.conversation_id.clone())
                 .or_default();
-            if seen.insert(media_id.clone()) {
-                if let Some(size) = media.get(media_id) {
-                    usage.media_count += 1;
-                    usage.media_bytes += size;
-                    usage.total_bytes += size;
-                }
+            if seen.insert(media_id.clone())
+                && let Some(size) = media.get(media_id)
+            {
+                usage.media_count += 1;
+                usage.media_bytes += size;
+                usage.total_bytes += size;
             }
         }
     }
@@ -729,6 +735,7 @@ fn snapshot(state: &AppState) -> StorageSnapshot {
     }
 }
 
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn paint(app: &AppWindow, state: &AppState, snap: &StorageSnapshot) {
     let bn = is_bn(state);
     let total = snap.scan.total_bytes;
@@ -933,18 +940,18 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
                     )
                 };
                 if report.kept > 0 {
-                    status.push_str(&if bn {
-                        format!(" {}টি রাখা হয়েছে (এখনো দরকার)।", report.kept)
+                    if bn {
+                        let _ = write!(status, " {}টি রাখা হয়েছে (এখনো দরকার)।", report.kept);
                     } else {
-                        format!(" {} kept (still in use).", report.kept)
-                    });
+                        let _ = write!(status, " {} kept (still in use).", report.kept);
+                    }
                 }
                 if report.errors > 0 {
-                    status.push_str(&if bn {
-                        format!(" {}টি মোছা যায়নি।", report.errors)
+                    if bn {
+                        let _ = write!(status, " {}টি মোছা যায়নি।", report.errors);
                     } else {
-                        format!(" {} could not be deleted.", report.errors)
-                    });
+                        let _ = write!(status, " {} could not be deleted.", report.errors);
+                    }
                 }
                 // Paint first (it may set the unreadable-items
                 // note), then the cleanup result wins the line.
@@ -1080,7 +1087,7 @@ mod tests {
         write(&orphan, 20);
         write(&fresh, 30);
         write(&dir.path().join("downloads/spool.partial"), 40);
-        let referenced: HashSet<PathBuf> = [normalised(&kept)].into_iter().collect();
+        let referenced: HashSet<PathBuf> = std::iter::once(normalised(&kept)).collect();
         // Two hours later the hour-old rule passes for the
         // files written above; the partial still never counts.
         let later = SystemTime::now() + Duration::from_hours(2);
@@ -1091,7 +1098,10 @@ mod tests {
             .collect();
         assert_eq!(names, ["fresh.jpg", "orphan.jpg"]);
         // Right now, everything is too fresh to sweep.
-        assert!(orphan_files(dir.path(), &referenced, SystemTime::now()).is_empty());
+        assert_eq!(
+            orphan_files(dir.path(), &referenced, SystemTime::now()).len(),
+            0
+        );
     }
 
     #[test]
@@ -1107,8 +1117,8 @@ mod tests {
     #[test]
     fn category_labels_exist_in_both_languages() {
         for code in CATEGORIES {
-            assert!(!category_label(code, false).is_empty());
-            assert!(!category_label(code, true).is_empty());
+            assert_ne!(category_label(code, false), "");
+            assert_ne!(category_label(code, true), "");
         }
     }
 }

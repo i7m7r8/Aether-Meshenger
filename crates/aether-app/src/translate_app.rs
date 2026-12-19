@@ -1186,11 +1186,11 @@ fn lookup_roman(word: &str) -> Option<&'static str> {
 fn stem_en(word: &str) -> Option<&'static str> {
     let mut candidates: Vec<String> = Vec::new();
     for suffix in ["'s", "ing", "ed", "es", "s"] {
-        if let Some(base) = word.strip_suffix(suffix) {
-            if base.chars().count() >= 2 {
-                candidates.push(base.to_string());
-                candidates.push(format!("{base}e"));
-            }
+        if let Some(base) = word.strip_suffix(suffix)
+            && base.chars().count() >= 2
+        {
+            candidates.push(base.to_string());
+            candidates.push(format!("{base}e"));
         }
     }
     if let Some(base) = word.strip_suffix("ies") {
@@ -1226,12 +1226,11 @@ fn stem_bn(word: &str) -> Option<&'static str> {
         "ও",
     ];
     for suffix in SUFFIXES {
-        if let Some(base) = word.strip_suffix(suffix) {
-            if base.chars().count() >= 2 {
-                if let Some(meaning) = lookup_bn(base) {
-                    return Some(meaning);
-                }
-            }
+        if let Some(base) = word.strip_suffix(suffix)
+            && base.chars().count() >= 2
+            && let Some(meaning) = lookup_bn(base)
+        {
+            return Some(meaning);
         }
     }
     None
@@ -1239,6 +1238,7 @@ fn stem_bn(word: &str) -> Option<&'static str> {
 
 /// Gloss one message body. Pure: same input, same output, no
 /// I/O — unit-tested below and safe to call on the UI thread.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub(crate) fn gloss(text: &str) -> Gloss {
     let words = tokens(text);
     if words.is_empty() {
@@ -1397,9 +1397,9 @@ pub(crate) fn copy_text(original: &str, result: &Gloss, bn: bool) -> String {
     let mut out = format!("{}\n{}\n", original.trim(), summary(result, bn));
     for row in &result.rows {
         if row.state == "unknown" {
-            let _ = write!(out, "{} → ?\n", row.word);
+            let _ = writeln!(out, "{} → ?", row.word);
         } else {
-            let _ = write!(out, "{} → {}\n", row.word, row.meaning);
+            let _ = writeln!(out, "{} → {}", row.word, row.meaning);
         }
     }
     out.trim_end().to_string()
@@ -1779,14 +1779,13 @@ pub(crate) fn apply_compose_suggestion(
     }
     let suffix = &draft[replace_end..];
     let (separator, cursor) = match suffix.chars().next() {
-        None => (" ", replace_start + insert.len() + 1),
         Some(first) if first.is_whitespace() => {
             ("", replace_start + insert.len() + first.len_utf8())
         }
         Some(first) if ".,!?;:%)]}।…\"\u{2019}".contains(first) => {
             ("", replace_start + insert.len())
         }
-        Some(_) => (" ", replace_start + insert.len() + 1),
+        None | Some(_) => (" ", replace_start + insert.len() + 1),
     };
     Some((
         format!("{}{insert}{separator}{suffix}", &draft[..replace_start]),
@@ -1911,18 +1910,17 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
             let draft = app.get_message_input().to_string();
             let start = usize::try_from(replace_start).unwrap_or(usize::MAX);
             let end = usize::try_from(replace_end).unwrap_or(usize::MAX);
-            match apply_compose_suggestion(&draft, insert.as_str(), start, end, expected.as_str()) {
-                Some((next, new_cursor)) => {
-                    app.set_composer_sendable(!next.trim().is_empty());
-                    app.set_message_input(SharedString::from(next.clone()));
-                    let new_cursor_i32 = i32::try_from(new_cursor).unwrap_or(i32::MAX);
-                    refresh_compose_chips(&app, &next, new_cursor_i32, new_cursor_i32);
-                    new_cursor_i32
-                }
-                None => {
-                    refresh_compose_chips(&app, &draft, cursor, anchor);
-                    -1
-                }
+            if let Some((next, new_cursor)) =
+                apply_compose_suggestion(&draft, insert.as_str(), start, end, expected.as_str())
+            {
+                app.set_composer_sendable(!next.trim().is_empty());
+                app.set_message_input(SharedString::from(next.clone()));
+                let new_cursor_i32 = i32::try_from(new_cursor).unwrap_or(i32::MAX);
+                refresh_compose_chips(&app, &next, new_cursor_i32, new_cursor_i32);
+                new_cursor_i32
+            } else {
+                refresh_compose_chips(&app, &draft, cursor, anchor);
+                -1
             }
         },
     );
@@ -1951,7 +1949,7 @@ mod tests {
         assert_eq!(result.total, 3);
         assert_eq!(result.rows[1].state, "approx");
         assert_eq!(result.rows[2].state, "unknown");
-        assert!(result.rows[2].meaning.is_empty());
+        assert_eq!(result.rows[2].meaning.len(), 0);
     }
 
     #[test]
@@ -2148,9 +2146,9 @@ mod tests {
             "chips: {chips:?}"
         );
         // Unknown text and finished sentences: no guessing.
-        assert!(compose_suggestions("xyzqq").is_empty());
-        assert!(compose_suggestions("thanks!").is_empty());
-        assert!(compose_suggestions("").is_empty());
+        assert_eq!(compose_suggestions("xyzqq").len(), 0);
+        assert_eq!(compose_suggestions("thanks!").len(), 0);
+        assert_eq!(compose_suggestions("").len(), 0);
     }
 
     #[test]
@@ -2231,7 +2229,7 @@ mod tests {
         );
         // Cursor at a word boundary keys off the preceding
         // text: no chip for the following word yet.
-        assert!(compose_suggestions_at("hi thanks", 3).is_empty());
+        assert_eq!(compose_suggestions_at("hi thanks", 3).len(), 0);
         // Phrase completion mid-text, cursor before and
         // after the space following the matched head.
         for cursor in [7, 8] {
@@ -2294,8 +2292,8 @@ mod tests {
         // Cursor at the very start, or after finished
         // punctuation, suggests nothing; an out-of-range
         // cursor clamps to the draft end.
-        assert!(compose_suggestions_at("thanks friend", 0).is_empty());
-        assert!(compose_suggestions_at("thanks! friend", 7).is_empty());
+        assert_eq!(compose_suggestions_at("thanks friend", 0).len(), 0);
+        assert_eq!(compose_suggestions_at("thanks! friend", 7).len(), 0);
         assert_eq!(
             compose_suggestions_at("tha", 999),
             compose_suggestions("tha")

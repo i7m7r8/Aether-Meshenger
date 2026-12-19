@@ -39,7 +39,9 @@ static VIEW_ONCE_NEXT: AtomicBool = AtomicBool::new(false);
 static BOOK: Mutex<Option<ViewOnceBook>> = Mutex::new(None);
 
 fn with_book<R>(state: &AppState, f: impl FnOnce(&mut ViewOnceBook) -> R) -> R {
-    let mut guard = BOOK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut guard = BOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if guard.is_none() {
         *guard = Some(
             state
@@ -178,19 +180,19 @@ pub fn burn_after_open(state: &Arc<AppState>, message_id: &str) -> bool {
         return false;
     };
     if let Ok(Some(message)) = state.store.get_message(message_id) {
-        if let Some(media_id) = message.media_id.as_deref() {
-            if let Ok(Some(mut media)) = state.store.get_media(media_id) {
-                if let Some(path) = media.local_path.take() {
-                    remove_under_data_dir(state, &path);
-                }
-                let _ = state.store.put_media(&media);
+        if let Some(media_id) = message.media_id.as_deref()
+            && let Ok(Some(mut media)) = state.store.get_media(media_id)
+        {
+            if let Some(path) = media.local_path.take() {
+                remove_under_data_dir(state, &path);
             }
+            let _ = state.store.put_media(&media);
         }
         // The bubble becomes a tombstone label, not a preview:
         // body keeps only the kind word, never the file name.
         let mut record = message;
         record.body.zeroize();
-        record.body = record.kind.clone();
+        record.body.clone_from(&record.kind);
         let _ = state.store.put_message(&record);
     }
     send_receipt(state, &receipt);
@@ -277,15 +279,14 @@ pub fn handle_frame(
     if changed {
         // Our copy burns too: Signal keeps no viewable sender
         // copy once the recipient has opened it.
-        if let Ok(Some(message)) = state.store.get_message(&frame.message_id.to_string()) {
-            if let Some(media_id) = message.media_id.as_deref() {
-                if let Ok(Some(mut media)) = state.store.get_media(media_id) {
-                    if let Some(path) = media.local_path.take() {
-                        remove_under_data_dir(state, &path);
-                    }
-                    let _ = state.store.put_media(&media);
-                }
+        if let Ok(Some(message)) = state.store.get_message(&frame.message_id.to_string())
+            && let Some(media_id) = message.media_id.as_deref()
+            && let Ok(Some(mut media)) = state.store.get_media(media_id)
+        {
+            if let Some(path) = media.local_path.take() {
+                remove_under_data_dir(state, &path);
             }
+            let _ = state.store.put_media(&media);
         }
         let weak = weak.clone();
         let state_clone = state.clone();
@@ -308,11 +309,10 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
         // sender believes it is protected — refuse to arm
         // instead of pretending. Unknown peers keep baseline
         // behaviour with the honest note below.
-        if on {
-            if let Some(peer) = crate::open_conversation_id(&state_clone)
+        if on
+            && let Some(peer) = crate::open_conversation_id(&state_clone)
                 .and_then(|id| state_clone.session.peer_of_conversation(id).ok())
-            {
-                if crate::capabilities_app::gate(&state_clone, &peer, "view_once")
+                && crate::capabilities_app::gate(&state_clone, &peer, "view_once")
                     == aether_messaging::capabilities::CapabilityGate::Unsupported
                 {
                     set_view_once_next(false);
@@ -329,8 +329,6 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
                     );
                     return;
                 }
-            }
-        }
         set_view_once_next(on);
         if on {
             show_error(
