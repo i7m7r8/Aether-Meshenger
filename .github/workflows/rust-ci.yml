@@ -7,7 +7,7 @@
 #     (same cert as Kotlin releases; NOT the yzchat keystore)
 #   - zero warnings: RUSTFLAGS=-D warnings + clippy -D warnings +
 #     SLINT_COMPILER_DENY_WARNINGS=1 (Slint diagnostics fail too)
-#   - arm64-v8a only; tag v2.* publishes a GitHub Release with
+#   - arm64-v8a only; tag v* publishes a GitHub Release with
 #     .aedelta + aether-update.json (same format the Kotlin
 #     in-app updater already understands)
 # Prerequisites carried over from the Kotlin tree onto the branch:
@@ -19,7 +19,7 @@ name: Rust CI
 on:
   push:
     branches: [rewrite/pure-rust, main]
-    tags: ["v2.*"]
+    tags: ["v*"]
   pull_request:
     branches: [rewrite/pure-rust, main]
   workflow_dispatch:
@@ -63,6 +63,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      # A published version is immutable: reusing its tag (or
+      # re-running a completed release) must never silently
+      # replace the APK/delta/checksums users already fetched
+      # under that version. Fail before any compile minute.
+      # Partial-publish recovery is manual and deliberate:
+      # delete the incomplete release (not the tag), then
+      # re-run. See docs/audit/version-bump-release-guard.md.
+      - name: Refuse reused release tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "::error::Release $GITHUB_REF_NAME already exists; refusing to reuse the tag. Bump the version for a new release, or delete the partial release manually if publishing failed midway."
+            exit 1
+          fi
       - run: sh tools/check-feature-guard.sh
 
   fmt:
@@ -307,7 +323,7 @@ jobs:
     name: Publish GitHub Release (delta + update manifest)
     runs-on: ubuntu-latest
     needs: android-apk
-    if: startsWith(github.ref, 'refs/tags/v2.')
+    if: startsWith(github.ref, 'refs/tags/v')
     steps:
       - uses: actions/checkout@v7
         with:
@@ -369,13 +385,16 @@ jobs:
         run: |
           TAG="v$VERSION_NAME"
           NOTES="docs/releases/$TAG.md"
+          # Defence in depth behind the feature-guard tag
+          # check: never clobber a published release's assets.
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
+            echo "::error::Release $TAG already exists; refusing to replace its assets. Bump the version, or delete the partial release manually if publishing failed midway."
+            exit 1
           elif [ -f "$NOTES" ]; then
             gh release create "$TAG" --target "$GITHUB_SHA" --title "AetherMesh $TAG" --notes-file "$NOTES"
-            gh release upload "$TAG" dist/* --clobber
+            gh release upload "$TAG" dist/*
           else
             gh release create "$TAG" --target "$GITHUB_SHA" --title "AetherMesh $TAG" --generate-notes
-            gh release upload "$TAG" dist/* --clobber
+            gh release upload "$TAG" dist/*
           fi
           gh release view "$TAG" --json url,assets
