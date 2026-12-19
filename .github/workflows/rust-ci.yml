@@ -315,7 +315,7 @@ jobs:
           # Cert must be the Kotlin-era debug cert, or install-over
           # breaks. SHA-256 read from the committed
           # debug.keystore.base64 itself (apksigner verify on a
-          # locally signed APK, 2026-12-19): a different keystore
+          # locally signed APK, 2026-12-19); a different keystore
           # fails here instead of on the user's phone.
           grep -qi "SHA-256 digest: d6fbd95d38399314b05d40fe6821296a3d2f7e0d286060705edb9194afed06c7" /tmp/apksigner-verify.txt || { echo "FATAL: signing cert is not the pinned Kotlin-era debug cert"; exit 1; }
           ls -l "$APK"
