@@ -1311,31 +1311,117 @@ fn probe_video_file_via_vm(
 /// worker thread, never the UI thread. Returns
 /// `(frames_rendered, frames_dropped)` on success; `None`
 /// on desktop, on any codec failure (the helper deletes
-/// its partial output), or when the JNI call fails — the
-/// caller then sends the original exactly as picked, and
-/// keeps the output only when it is smaller.
+/// its partial output), on user cancel, or when the JNI
+/// call fails — the caller tells cancel from failure by
+/// its own `cancel` flag, sends the original exactly as
+/// picked on failure, and keeps the output only when it
+/// is smaller.
+///
+/// Progress + cancel: `job_id` keys the helper's per-job
+/// state. While the blocking JNI call runs, a poller
+/// thread reads the helper's measured permille every
+/// 200 ms and reports whole percents through `on_progress`
+/// (`-1` while the container states no duration), and
+/// forwards `cancel` to the helper the moment the UI sets
+/// it, so the codec loop stops cooperatively and deletes
+/// its partial output. The poller is scoped and always
+/// joined before this returns.
 #[must_use]
 pub fn transcode_video_file(
     input: &Path,
     output: &Path,
     plan: &crate::media_quality_app::VideoTranscodePlan,
+    job_id: u64,
+    cancel: &AtomicBool,
+    on_progress: &(dyn Fn(i32) + Sync),
 ) -> Option<(u64, u64)> {
     #[cfg(target_os = "android")]
     {
         let app = android_app()?;
         let vm = java_vm(&app)?;
-        transcode_video_file_via_vm(&vm, input, output, plan)
+        let done = AtomicBool::new(false);
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut cancel_sent = false;
+                let mut last_percent = i32::MIN;
+                while !done.load(Ordering::Relaxed) {
+                    if cancel.load(Ordering::Relaxed) && !cancel_sent {
+                        request_video_transcode_cancel(&vm, job_id);
+                        cancel_sent = true;
+                    }
+                    let percent = video_transcode_progress_percent(&vm, job_id);
+                    if percent != last_percent {
+                        last_percent = percent;
+                        on_progress(percent);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+            });
+            let result = transcode_video_file_via_vm(&vm, input, output, plan, job_id);
+            done.store(true, Ordering::Relaxed);
+            result
+        });
+        result
     }
     #[cfg(not(target_os = "android"))]
     {
-        let _ = (input, output, plan);
+        let _ = (input, output, plan, job_id, cancel, on_progress);
         None
+    }
+}
+
+/// Measured progress of a running transcode job as a whole
+/// percent, `-1` while unknown or when no such job runs.
+/// Desktop has no transcoder, so always `-1` there.
+#[cfg(target_os = "android")]
+fn video_transcode_progress_percent(vm: &jni::JavaVM, job_id: u64) -> i32 {
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<i32> {
+        let helper_class = env.find_class(jni::jni_str!("org/aether/VideoTranscoder"))?;
+        let result = env.call_static_method(
+            helper_class,
+            jni::jni_str!("progressPermille"),
+            jni::jni_sig!("(J)I"),
+            &[jni::objects::JValue::Long(
+                i64::try_from(job_id).unwrap_or(0),
+            )],
+        )?;
+        result.i()
+    });
+    match outcome {
+        Ok(permille) if permille >= 0 => (permille / 10).min(100),
+        Ok(_) => -1,
+        Err(error) => {
+            eprintln!("aether: video transcode progress failed: {error}");
+            -1
+        }
+    }
+}
+
+/// Forward a user cancel to a running transcode job; the
+/// Java codec loop stops cooperatively and deletes its
+/// partial output. Unknown ids are a no-op in Java.
+#[cfg(target_os = "android")]
+fn request_video_transcode_cancel(vm: &jni::JavaVM, job_id: u64) {
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        let helper_class = env.find_class(jni::jni_str!("org/aether/VideoTranscoder"))?;
+        env.call_static_method(
+            helper_class,
+            jni::jni_str!("requestCancel"),
+            jni::jni_sig!("(J)V"),
+            &[jni::objects::JValue::Long(
+                i64::try_from(job_id).unwrap_or(0),
+            )],
+        )?;
+        Ok(())
+    });
+    if let Err(error) = outcome {
+        eprintln!("aether: video transcode cancel failed: {error}");
     }
 }
 
 /// The JNI half of [`transcode_video_file`]: call the
 /// static `VideoTranscoder.transcode(String, String, int,
-/// int, int, int, int)` and decode its
+/// int, int, int, int, long)` and decode its
 /// `long[] {outWidth, outHeight, durationUs,
 /// framesRendered, framesDropped}`.
 #[cfg(target_os = "android")]
@@ -1344,6 +1430,7 @@ fn transcode_video_file_via_vm(
     input: &Path,
     output: &Path,
     plan: &crate::media_quality_app::VideoTranscodePlan,
+    job_id: u64,
 ) -> Option<(u64, u64)> {
     let input_text = input.to_string_lossy().into_owned();
     let output_text = output.to_string_lossy().into_owned();
@@ -1355,7 +1442,7 @@ fn transcode_video_file_via_vm(
         let result = env.call_static_method(
             helper_class,
             jni::jni_str!("transcode"),
-            jni::jni_sig!("(Ljava/lang/String;Ljava/lang/String;IIIII)[J"),
+            jni::jni_sig!("(Ljava/lang/String;Ljava/lang/String;IIIIIJ)[J"),
             &[
                 jni::objects::JValue::Object(input_arg.as_ref()),
                 jni::objects::JValue::Object(output_arg.as_ref()),
@@ -1364,6 +1451,7 @@ fn transcode_video_file_via_vm(
                 int_arg(plan.fps),
                 int_arg(plan.video_bitrate_bps),
                 int_arg(plan.audio_bitrate_bps),
+                jni::objects::JValue::Long(i64::try_from(job_id).unwrap_or(0)),
             ],
         )?;
         if result.is_null() {
@@ -1522,6 +1610,170 @@ fn copy_text_to_clipboard_via_vm(
         Ok(()) => true,
         Err(error) => {
             eprintln!("aether: copy to clipboard failed: {error}");
+            false
+        }
+    }
+}
+
+/// Current primary-clip text, for the sensitive-clipboard
+/// auto-clear timer's clear-if-unchanged check
+/// (`src/clipboard_app.rs`). `None` when there is no clip,
+/// the clip holds no text, or Android refuses the read —
+/// since Android 10 only the focused app (or the default
+/// IME) may read the clipboard, so a backgrounded Aether
+/// gets `None` and the timer retries instead of clearing
+/// blind.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn clipboard_text() -> Option<String> {
+    let app = android_app()?;
+    let vm = java_vm(&app)?;
+    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<Option<String>> {
+        // Safety: `activity_raw` is the live activity
+        // reference, and the wrapper is a non-owning borrow
+        // tied to this JNI frame.
+        let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+        let service_name = env.new_string("clipboard")?;
+        let manager = env
+            .call_method(
+                &activity,
+                jni::jni_str!("getSystemService"),
+                jni::jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"),
+                &[jni::objects::JValue::Object(service_name.as_ref())],
+            )?
+            .l()?;
+        let clip = env
+            .call_method(
+                &manager,
+                jni::jni_str!("getPrimaryClip"),
+                jni::jni_sig!("()Landroid/content/ClipData;"),
+                &[],
+            )?
+            .l()?;
+        if clip.is_null() {
+            return Ok(None);
+        }
+        let count = env
+            .call_method(
+                &clip,
+                jni::jni_str!("getItemCount"),
+                jni::jni_sig!("()I"),
+                &[],
+            )?
+            .i()?;
+        if count < 1 {
+            return Ok(None);
+        }
+        let item = env
+            .call_method(
+                &clip,
+                jni::jni_str!("getItemAt"),
+                jni::jni_sig!("(I)Landroid/content/ClipData$Item;"),
+                &[jni::objects::JValue::Int(0)],
+            )?
+            .l()?;
+        if item.is_null() {
+            return Ok(None);
+        }
+        let text = env
+            .call_method(
+                &item,
+                jni::jni_str!("coerceToText"),
+                jni::jni_sig!("(Landroid/content/Context;)Ljava/lang/CharSequence;"),
+                &[jni::objects::JValue::Object(activity.as_ref())],
+            )?
+            .l()?;
+        if text.is_null() {
+            return Ok(None);
+        }
+        let text = env
+            .call_method(
+                &text,
+                jni::jni_str!("toString"),
+                jni::jni_sig!("()Ljava/lang/String;"),
+                &[],
+            )?
+            .l()?;
+        let text: String = env
+            .cast_local::<jni::objects::JString>(text)?
+            .try_to_string(env)?;
+        Ok(Some(text))
+    });
+    outcome.ok().flatten()
+}
+
+/// Clear the primary clip, for the auto-clear timer after
+/// it verified the clip still holds Aether's copy.
+/// `clearPrimaryClip` exists since API 28 (our minSdk is
+/// 26), so older devices get an empty plain-text clip
+/// instead — the secret is gone either way. Returns
+/// `false` when the JNI call fails; the timer retries,
+/// bounded.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn clear_clipboard() -> bool {
+    let Some(app) = android_app() else {
+        return false;
+    };
+    let Some(vm) = java_vm(&app) else {
+        return false;
+    };
+    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+    let use_clear_primary = sdk_int_via_vm(&vm) >= 28;
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        // Safety: `activity_raw` is the live activity
+        // reference, and the wrapper is a non-owning borrow
+        // tied to this JNI frame.
+        let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+        let service_name = env.new_string("clipboard")?;
+        let manager = env
+            .call_method(
+                &activity,
+                jni::jni_str!("getSystemService"),
+                jni::jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"),
+                &[jni::objects::JValue::Object(service_name.as_ref())],
+            )?
+            .l()?;
+        if use_clear_primary {
+            env.call_method(
+                &manager,
+                jni::jni_str!("clearPrimaryClip"),
+                jni::jni_sig!("()V"),
+                &[],
+            )?
+            .v()?;
+        } else {
+            let label = env.new_string("aether")?;
+            let body = env.new_string("")?;
+            let clip_data_class = env.find_class(jni::jni_str!("android/content/ClipData"))?;
+            let clip = env
+                .call_static_method(
+                    clip_data_class,
+                    jni::jni_str!("newPlainText"),
+                    jni::jni_sig!(
+                        "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Landroid/content/ClipData;"
+                    ),
+                    &[
+                        jni::objects::JValue::Object(label.as_ref()),
+                        jni::objects::JValue::Object(body.as_ref()),
+                    ],
+                )?
+                .l()?;
+            env.call_method(
+                &manager,
+                jni::jni_str!("setPrimaryClip"),
+                jni::jni_sig!("(Landroid/content/ClipData;)V"),
+                &[jni::objects::JValue::Object(clip.as_ref())],
+            )?
+            .v()?;
+        }
+        Ok(())
+    });
+    match outcome {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("aether: clear clipboard failed: {error}");
             false
         }
     }

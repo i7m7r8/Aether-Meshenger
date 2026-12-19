@@ -24,6 +24,7 @@ import java.nio.ByteOrder;
 import java.nio.FloatBuffer;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Signal-style video send-quality transcode, requested from Rust
@@ -40,6 +41,18 @@ import java.util.List;
  * hint stays 0, so players that ignore the hint still show the
  * video upright. Frames above the target frame rate are dropped
  * by presentation time, never duplicated.
+ *
+ * <p>Progress and cancel are keyed by a Rust-issued job id:
+ * {@link #progressPermille(long)} reports measured
+ * presentation-time over stated duration (monotonic, clamped;
+ * -1 while the container states no duration), and
+ * {@link #requestCancel(long)} asks the codec loop to stop
+ * cooperatively — it checks between buffer operations,
+ * deletes the partial output and returns {@code null}, and
+ * Rust tells a user cancel (abort the send) from a codec
+ * failure (send the original) by its own cancel flag.
+ * Several jobs may run at once; the map is the only shared
+ * state and each job removes its own entry when it ends.
  *
  * <p>Every failure returns {@code null} and deletes the partial
  * output; Rust then sends the original file exactly as picked.
@@ -58,6 +71,38 @@ public final class VideoTranscoder {
     private static final String AAC = MediaFormat.MIMETYPE_AUDIO_AAC;
     private static final long NO_PROGRESS_LIMIT_MS = 30_000;
     private static final long PENDING_QUEUE_LIMIT_BYTES = 16L * 1024 * 1024;
+
+    /** Live jobs by Rust-issued id: progress + cancel flag. */
+    private static final ConcurrentHashMap<Long, JobState> JOBS = new ConcurrentHashMap<>();
+
+    /** Per-job progress/cancel state shared with Rust polls. */
+    private static final class JobState {
+        volatile int progressPermille = -1;
+        volatile boolean cancelRequested;
+    }
+
+    /**
+     * Measured progress of a running job in permille
+     * (0..1000), -1 while unknown (no stated duration or
+     * nothing rendered yet) or when no such job is running.
+     */
+    public static int progressPermille(long jobId) {
+        JobState state = JOBS.get(jobId);
+        return state == null ? -1 : state.progressPermille;
+    }
+
+    /**
+     * Ask a running job to stop. Cooperative: the codec loop
+     * notices between buffer operations, deletes its partial
+     * output and returns {@code null}. Unknown ids are a
+     * no-op (the job already ended).
+     */
+    public static void requestCancel(long jobId) {
+        JobState state = JOBS.get(jobId);
+        if (state != null) {
+            state.cancelRequested = true;
+        }
+    }
 
     private VideoTranscoder() {}
 
@@ -132,9 +177,11 @@ public final class VideoTranscoder {
      * {@code videoBitrateBps} and AAC at {@code audioBitrateBps}
      * when the source has audio.
      *
+     * @param jobId Rust-issued id keying progress/cancel (see
+     *     {@link #progressPermille(long)}); 0 runs untracked.
      * @return {@code long[] {outWidth, outHeight, durationUs,
      *     framesRendered, framesDropped}} or {@code null} on any
-     *     failure (partial output deleted).
+     *     failure or user cancel (partial output deleted).
      */
     public static long[] transcode(
             String inPath,
@@ -143,14 +190,26 @@ public final class VideoTranscoder {
             int outHeight,
             int fps,
             int videoBitrateBps,
-            int audioBitrateBps) {
+            int audioBitrateBps,
+            long jobId) {
+        JobState state = new JobState();
+        if (jobId != 0) {
+            JOBS.put(jobId, state);
+        }
         Transcode job = new Transcode(
-                inPath, outPath, outWidth, outHeight, fps, videoBitrateBps, audioBitrateBps);
+                inPath, outPath, outWidth, outHeight, fps, videoBitrateBps, audioBitrateBps,
+                state);
         try {
-            return job.run();
+            long[] result = job.run();
+            state.progressPermille = 1000;
+            return result;
         } catch (IOException | RuntimeException e) {
             job.cleanupAfterFailure();
             return null;
+        } finally {
+            if (jobId != 0) {
+                JOBS.remove(jobId, state);
+            }
         }
     }
 
@@ -171,6 +230,7 @@ public final class VideoTranscoder {
         private final int fps;
         private final int videoBitrateBps;
         private final int audioBitrateBps;
+        private final JobState state;
 
         private MediaExtractor videoExtractor;
         private MediaExtractor audioExtractor;
@@ -203,7 +263,8 @@ public final class VideoTranscoder {
                 int outHeight,
                 int fps,
                 int videoBitrateBps,
-                int audioBitrateBps) {
+                int audioBitrateBps,
+                JobState state) {
             this.inPath = inPath;
             this.outPath = outPath;
             this.outWidth = outWidth;
@@ -211,6 +272,32 @@ public final class VideoTranscoder {
             this.fps = fps;
             this.videoBitrateBps = videoBitrateBps;
             this.audioBitrateBps = audioBitrateBps;
+            this.state = state;
+        }
+
+        /** Stop promptly when Rust forwarded a user cancel. */
+        private void throwIfCancelled() throws IOException {
+            if (state.cancelRequested) {
+                throw new IOException("transcode cancelled by user");
+            }
+        }
+
+        /**
+         * Publish measured progress: presentation time over
+         * stated duration, monotonic and clamped below 1000
+         * while running (1000 is set only on success). No
+         * stated duration leaves progress unknown (-1) rather
+         * than inventing a percent.
+         */
+        private void reportProgress(long presentationTimeUs) {
+            if (durationUs <= 0 || presentationTimeUs < 0) {
+                return;
+            }
+            long permille = presentationTimeUs * 1000L / durationUs;
+            int clamped = (int) Math.max(0, Math.min(999, permille));
+            if (clamped > state.progressPermille) {
+                state.progressPermille = clamped;
+            }
         }
 
         long[] run() throws IOException {
@@ -293,6 +380,7 @@ public final class VideoTranscoder {
 
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
             while (!videoEncoderDone || !audioEncoderDone) {
+                throwIfCancelled();
                 boolean progress = false;
 
                 // --- video: extractor -> decoder ---
@@ -326,6 +414,7 @@ public final class VideoTranscoder {
                             render = false;
                             framesDropped++;
                         }
+                        reportProgress(info.presentationTimeUs);
                         videoDecoder.releaseOutputBuffer(index, render);
                         if (render) {
                             decoderSurface.awaitFrame(1000);
@@ -350,6 +439,7 @@ public final class VideoTranscoder {
                         maybeStartMuxer();
                         progress = true;
                     } else if (index >= 0) {
+                        reportProgress(info.presentationTimeUs);
                         ByteBuffer buffer = videoEncoder.getOutputBuffer(index);
                         writeSample(true, buffer, info);
                         videoEncoder.releaseOutputBuffer(index, false);

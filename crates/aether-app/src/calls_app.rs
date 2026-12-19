@@ -20,8 +20,8 @@ use std::sync::Arc;
 
 use aether_media::{GroupCallKind, MediaKind};
 use aether_messaging::call_history::{
-    CallEndReason, CallHistoryBook, CallOutcome, CallRecord, HistoryDirection, HistoryMedia,
-    derive_outcome,
+    AnsweredElsewhereEvent, CallEndReason, CallHistoryBook, CallOutcome, CallRecord,
+    HistoryDirection, HistoryMedia, derive_outcome,
 };
 use slint::{ModelRc, SharedString, VecModel};
 use tracing::{info, warn};
@@ -229,6 +229,158 @@ pub fn note_group_answered(state: &AppState, call_id: Uuid) {
     }
 }
 
+/// Snapshot of a live incoming call for the own-device
+/// answered-elsewhere sync frame: exactly the facts a
+/// sibling needs to cancel its ring and record the call
+/// honestly (see `linked_devices_app`).
+#[derive(Clone, Debug)]
+pub struct AnsweredSnapshot {
+    /// History id here (shared call id for group calls).
+    pub call_id: Uuid,
+    /// Caller / host peer id.
+    pub peer_id: String,
+    /// Display-name snapshot.
+    pub display_name: String,
+    /// Group conversation id for a group call.
+    pub group_id: Option<Uuid>,
+    /// Audio or video.
+    pub media: HistoryMedia,
+    /// Ring start here (Unix millis).
+    pub started_millis: u64,
+}
+
+fn snapshot_of(id: Uuid, live: &LiveCall) -> AnsweredSnapshot {
+    AnsweredSnapshot {
+        call_id: id,
+        peer_id: live.peer_id.clone(),
+        display_name: live.display_name.clone(),
+        group_id: live.group_id,
+        media: live.media,
+        started_millis: live.started_millis,
+    }
+}
+
+/// Snapshot the live incoming 1:1 call from this peer
+/// (canonical-identity match, so a forked caller endpoint
+/// still finds its entry).
+#[must_use]
+pub fn incoming_snapshot(state: &AppState, peer_id: &str) -> Option<AnsweredSnapshot> {
+    let canonical = state.session.canonical_identity(peer_id);
+    state.call_history.lock().ok().and_then(|history| {
+        history
+            .live
+            .iter()
+            .find(|(_, live)| {
+                live.direction == HistoryDirection::Incoming
+                    && live.group_id.is_none()
+                    && state.session.canonical_identity(&live.peer_id) == canonical
+            })
+            .map(|(id, live)| snapshot_of(*id, live))
+    })
+}
+
+/// Snapshot the live group call by its shared call id.
+#[must_use]
+pub fn group_snapshot(state: &AppState, call_id: Uuid) -> Option<AnsweredSnapshot> {
+    state.call_history.lock().ok().and_then(|history| {
+        history
+            .live
+            .get(&call_id)
+            .filter(|live| live.direction == HistoryDirection::Incoming)
+            .map(|live| snapshot_of(call_id, live))
+    })
+}
+
+/// Apply a sibling device's answered-elsewhere fact to
+/// history here. A still-ringing live entry finishes as
+/// `AnsweredElsewhere` (the caller is told nothing by
+/// this path); a call already answered *here* is never
+/// downgraded; otherwise the book upgrades a missed /
+/// declined row or inserts the row (see
+/// `CallHistoryBook::apply_answered_elsewhere`). The
+/// missed-call notification for the caller / group is
+/// cancelled whenever the fact lands. Returns whether
+/// history changed.
+pub fn apply_answered_elsewhere(state: &AppState, event: &AnsweredElsewhereEvent) -> bool {
+    let canonical = state.session.canonical_identity(&event.peer_id);
+    let live_match: Option<(Uuid, bool)> = state.call_history.lock().ok().and_then(|history| {
+        history
+            .live
+            .iter()
+            .find(|(id, live)| {
+                live.direction == HistoryDirection::Incoming
+                    && ((**id == event.call_id && live.group_id == event.group_id)
+                        || (event.group_id.is_none()
+                            && live.group_id.is_none()
+                            && state.session.canonical_identity(&live.peer_id) == canonical))
+            })
+            .map(|(id, live)| (*id, live.answered))
+    });
+    if let Some((id, answered_here)) = live_match {
+        if answered_here {
+            // Both devices answered in a race and this one
+            // is in the call: completed history stands.
+            return false;
+        }
+        finish(state, id, CallEndReason::AnsweredElsewhere);
+        return true;
+    }
+    let changed = state
+        .call_history
+        .lock()
+        .is_ok_and(|mut history| history.book.apply_answered_elsewhere(event));
+    if changed {
+        save_book(state);
+        cancel_missed_notification(state, &event.peer_id, event.group_id);
+    }
+    changed
+}
+
+/// Apply a sibling device's finished outgoing call to
+/// history here (see
+/// `CallHistoryBook::apply_synced_outgoing` for the
+/// validation/dedupe rules). No echo: applying a synced
+/// record never re-syncs it. A completed outgoing call
+/// settles any earlier missed-call notification from
+/// that peer / group, exactly as dialling from here
+/// would. Returns whether history changed.
+pub fn apply_synced_outgoing(state: &AppState, record: &CallRecord) -> bool {
+    let changed = state
+        .call_history
+        .lock()
+        .is_ok_and(|mut history| history.book.apply_synced_outgoing(record));
+    if changed {
+        save_book(state);
+        if record.outcome == CallOutcome::Completed {
+            cancel_missed_notification(state, &record.peer_id, record.group_id);
+        }
+    }
+    changed
+}
+
+/// Every outgoing record in the book, newest first — the
+/// backlog resent to own devices when a new device is
+/// linked, so its Calls tab starts with the calls dialled
+/// from here. Application on the receiving side is
+/// idempotent, so resending to devices that already hold
+/// the rows is harmless.
+#[must_use]
+pub fn outgoing_records(state: &AppState) -> Vec<CallRecord> {
+    state
+        .call_history
+        .lock()
+        .map(|history| {
+            history
+                .book
+                .entries(false)
+                .into_iter()
+                .filter(|record| record.direction == HistoryDirection::Outgoing)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Finish one live call into the book. No-op when the id is
 /// unknown or already finished — racing exit paths are
 /// expected and harmless.
@@ -287,10 +439,20 @@ pub fn finish(state: &AppState, id: Uuid, reason: CallEndReason) {
         CallOutcome::Missed => notify_missed(state, &finished),
         // Talking to them settles any earlier missed-call
         // notification from the same caller / group.
-        CallOutcome::Completed => {
+        // Answered on a sibling device settles it too: the
+        // call was taken, just not here.
+        CallOutcome::Completed | CallOutcome::AnsweredElsewhere => {
             cancel_missed_notification(state, &finished.peer_id, finished.group_id);
         }
         _ => {}
+    }
+    // A call dialled (or a group call hosted) here belongs
+    // in every own device's history, not only this one's.
+    // `finish` runs exactly once per live call (the entry
+    // is removed above), so this syncs exactly once;
+    // receivers apply idempotently and never echo it back.
+    if finished.direction == HistoryDirection::Outgoing {
+        crate::linked_devices_app::sync_outgoing_call_to_own_devices(state, &finished);
     }
 }
 
@@ -613,6 +775,9 @@ fn subtitle(state: &AppState, record: &CallRecord) -> String {
     let head = match record.outcome {
         CallOutcome::Missed => tr(state, "Missed", "মিসড").to_string(),
         CallOutcome::Declined => tr(state, "Declined", "প্রত্যাখ্যাত").to_string(),
+        CallOutcome::AnsweredElsewhere => {
+            tr(state, "Answered on another device", "অন্য ডিভাইসে ধরা হয়েছে").to_string()
+        }
         CallOutcome::NoAnswer => tr(state, "No answer", "উত্তর নেই").to_string(),
         CallOutcome::Failed => tr(state, "Failed", "ব্যর্থ").to_string(),
         CallOutcome::Completed => match record.direction {

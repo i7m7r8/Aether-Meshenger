@@ -33,9 +33,21 @@ import org.json.JSONObject;
  * and supported actions, collected from Slint's own accessible
  * tree by {@code talkback_bridge_app.rs}).
  *
- * Actions TalkBack performs on a virtual node (click, scroll
- * forward/backward for sliders and for the Flickable/ListView
- * enclosing a row, set text) are forwarded to Rust
+ * The snapshot is a hierarchy, not a flat list: scroll and
+ * collection containers are non-focusable parent nodes and
+ * the rows inside them are their children. A collection
+ * container carries {@code CollectionInfo} (row/column
+ * count, -1 when the UI did not declare one — never the
+ * visible row count of a virtualised list) and a row that
+ * declared its position carries {@code CollectionItemInfo},
+ * so TalkBack can announce "in list" and "item N of M"
+ * where the position is actually known.
+ *
+ * Actions TalkBack performs on a virtual node (click,
+ * long-click and its labelled custom action on chat/message
+ * rows, scroll forward/backward for sliders and for the
+ * Flickable/ListView enclosing a row, set text) are forwarded
+ * to Rust
  * through {@code nativeAction}, which only
  * queues them; the Slint event-loop thread drains the queue and
  * invokes the element's accessible action there. Nothing here
@@ -70,6 +82,18 @@ public final class TalkBackBridgeView extends View {
     // action); a node never carries both.
     static final int ACTION_SCROLL_FORWARD = 256;
     static final int ACTION_SCROLL_BACKWARD = 512;
+    // The node's touch long-press (chat-row / message sheet),
+    // offered as ACTION_LONG_CLICK plus a labelled custom
+    // action so it appears by name ("Chat options" /
+    // "Message options", localised in the snapshot) in
+    // TalkBack's local context menu.
+    static final int ACTION_LONG_PRESS = 1024;
+
+    // Custom accessibility action id for the long-press entry.
+    // Must not collide with the framework ACTION_* ids (small
+    // sequential values); apps normally use an R.id, this
+    // hand-written view has none, so a fixed namespaced value.
+    static final int CUSTOM_ACTION_LONG_PRESS = 0x41540001;
 
     private static TalkBackBridgeView installed;
 
@@ -92,12 +116,26 @@ public final class TalkBackBridgeView extends View {
         int selStart = -1;
         int selEnd = -1;
         int actions;
+        String longPressLabel = "";
         boolean scrollable;
         boolean scrollHorizontal;
         float rangeMin;
         float rangeMax;
         float rangeCurrent;
         boolean hasRange;
+        // Hierarchy/collection (talkback_bridge_app.rs):
+        // parent 0 is the host view; container nodes are
+        // non-focusable parents, collection containers carry
+        // row/column counts (-1 unknown), and a row with a
+        // declared position carries row/column indices.
+        int parent;
+        boolean focusable = true;
+        boolean collection;
+        int rowCount = -1;
+        int columnCount = -1;
+        boolean hierarchical;
+        int rowIndex = -1;
+        int columnIndex = -1;
     }
 
     private final List<Node> nodes = new ArrayList<>();
@@ -222,6 +260,7 @@ public final class TalkBackBridgeView extends View {
                 node.selStart = obj.optInt("selStart", -1);
                 node.selEnd = obj.optInt("selEnd", -1);
                 node.actions = obj.optInt("actions", 0);
+                node.longPressLabel = obj.optString("longPressLabel", "");
                 node.scrollable = obj.optBoolean("scrollable", false);
                 node.scrollHorizontal = obj.optBoolean("scrollHorizontal", false);
                 if (obj.has("rangeMin")) {
@@ -303,6 +342,8 @@ public final class TalkBackBridgeView extends View {
                 }
                 info.setEnabled(node.enabled);
                 info.setClickable(node.clickable);
+                info.setLongClickable(
+                        (node.actions & ACTION_LONG_PRESS) != 0);
                 info.setCheckable(node.checkable);
                 info.setChecked(node.checked);
                 info.setSelected(node.selected);
@@ -342,6 +383,22 @@ public final class TalkBackBridgeView extends View {
                 }
                 if ((node.actions & ACTION_DEFAULT) != 0) {
                     info.addAction(AccessibilityNodeInfo.ACTION_CLICK);
+                }
+                if ((node.actions & ACTION_LONG_PRESS) != 0) {
+                    // Standard long-click (double-tap-and-hold)
+                    // plus the same action by name in the local
+                    // context menu, labelled in the UI language
+                    // by the snapshot. Rust guarantees a
+                    // non-empty label whenever the bit is set;
+                    // the guard keeps a malformed snapshot from
+                    // adding an unlabelled menu entry.
+                    info.addAction(AccessibilityNodeInfo.ACTION_LONG_CLICK);
+                    if (!node.longPressLabel.isEmpty()) {
+                        info.addAction(
+                                new AccessibilityNodeInfo.AccessibilityAction(
+                                        CUSTOM_ACTION_LONG_PRESS,
+                                        node.longPressLabel));
+                    }
                 }
                 if ((node.actions & ACTION_INCREMENT) != 0) {
                     info.addAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD);
@@ -458,6 +515,17 @@ public final class TalkBackBridgeView extends View {
                         return true;
                     case AccessibilityNodeInfo.ACTION_FOCUS:
                         return focusNode(node);
+                    case AccessibilityNodeInfo.ACTION_LONG_CLICK:
+                    case CUSTOM_ACTION_LONG_PRESS:
+                        // Both spellings are the row's touch
+                        // long-press: open its action sheet.
+                        if ((node.actions & ACTION_LONG_PRESS) == 0) {
+                            return false;
+                        }
+                        nativeAction(node.id, ACTION_LONG_PRESS, null, -1, -1, 0, false);
+                        sendEventForVirtual(node,
+                                AccessibilityEvent.TYPE_VIEW_LONG_CLICKED);
+                        return true;
                     case AccessibilityNodeInfo.ACTION_SCROLL_FORWARD:
                         // A slider's scroll action increments it;
                         // any other node's scrolls its container.

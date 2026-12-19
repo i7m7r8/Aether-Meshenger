@@ -13,7 +13,9 @@
 //! Merged posts land as `read` rows — history must not bump
 //! unread counts or fire notifications for old posts. Poll
 //! snapshots, reactions and (on the complete batch) the pin
-//! list merge alongside their posts. Media
+//! list merge alongside their posts, as do aggregate view
+//! counts (count only — viewer identities never leave the
+//! admins' devices). Media
 //! posts are not in these pages; their bytes and rows arrive
 //! through the group-media DHT backfill finalize path.
 
@@ -21,8 +23,8 @@ use std::sync::Arc;
 
 use aether_messaging::channel_history::{
     HISTORY_PAGE_SIZE, HistoryBatch, HistoryCursor, HistoryPoll, HistoryPollVote, HistoryPost,
-    HistoryReaction, HistoryRequest, MergeDecision, ValidatedExtras, merge_decision,
-    serve_page_with_extras, validate_batch, validate_batch_extras,
+    HistoryReaction, HistoryRequest, HistoryViewCount, MergeDecision, ValidatedExtras,
+    merge_decision, serve_page_with_extras, validate_batch, validate_batch_extras,
 };
 use aether_messaging::envelope::{CustomFrame, Envelope};
 use aether_store::MessageRecord;
@@ -135,6 +137,18 @@ fn serve_one_page(
         .flatten()
         .map(|record| record.pinned_message_ids)
         .unwrap_or_default();
+    // Aggregate counts only: the viewer sets behind them
+    // stay on this (admin) device.
+    let view_counts: Vec<HistoryViewCount> = messages
+        .iter()
+        .filter_map(|record| {
+            let count = channel.view_count(&record.id);
+            (count > 0).then(|| HistoryViewCount {
+                message_id: record.id.clone(),
+                count: count as u64,
+            })
+        })
+        .collect();
     let batch = serve_page_with_extras(
         &channel,
         &state.local_peer_id,
@@ -144,6 +158,7 @@ fn serve_one_page(
         &polls,
         &reactions,
         &pinned,
+        &view_counts,
         now_millis(),
     )?;
     let next = batch.next_before.clone();
@@ -305,6 +320,18 @@ fn merge_extras(
             created_millis: reaction.created_millis,
         };
         if state.store.put_reaction(&record).is_ok() {
+            changed += 1;
+        }
+    }
+    if !extras.view_counts.is_empty() {
+        let grew = channel_app::update(&state.store, channel_id, |channel| {
+            let mut any = false;
+            for entry in &extras.view_counts {
+                any |= channel.merge_reported_view_count(&entry.message_id, entry.count);
+            }
+            any
+        });
+        if grew {
             changed += 1;
         }
     }

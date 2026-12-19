@@ -165,20 +165,50 @@ pub fn decision_frame(
     }
 }
 
+/// Result of applying one inbound channel frame.
+pub struct ChannelFrameOutcome {
+    /// Short outcome string for logging/UI.
+    pub outcome: &'static str,
+    /// `(channel_id, post_id, new_count)` when a view report
+    /// grew the count on this (admin) device: the caller
+    /// broadcasts the aggregate count to subscribers.
+    pub view_grew: Option<(String, String, u64)>,
+}
+
 /// Apply an inbound channel frame from authenticated `peer`.
 /// Returns `Some(outcome)` when the frame was a channel frame
 /// (handled or honestly ignored), `None` for other kinds.
-/// State changes persist immediately.
+/// State changes persist immediately. `local_peer` gates view
+/// recording: only admins record who viewed (see core).
 #[must_use]
-pub fn handle_frame(store: &Store, peer: &str, custom: &CustomFrame) -> Option<&'static str> {
+pub fn handle_frame(
+    store: &Store,
+    local_peer: &str,
+    peer: &str,
+    custom: &CustomFrame,
+) -> Option<ChannelFrameOutcome> {
     let frame = ChannelFrame::from_custom_frame(custom).ok()??;
     let mut book = load_book(store);
     let Some(state) = book.get_mut(&frame.channel_id) else {
-        return Some("ignored: unknown channel");
+        return Some(ChannelFrameOutcome {
+            outcome: "ignored: unknown channel",
+            view_grew: None,
+        });
     };
-    let outcome = state.apply_remote_frame(peer, &frame);
+    let outcome = state.apply_remote_frame(local_peer, peer, &frame);
+    let view_grew = (outcome == "view recorded")
+        .then(|| {
+            frame.post_id.as_ref().map(|post_id| {
+                (
+                    frame.channel_id.clone(),
+                    post_id.clone(),
+                    state.view_count(post_id) as u64,
+                )
+            })
+        })
+        .flatten();
     save_book(store, &book);
-    Some(outcome)
+    Some(ChannelFrameOutcome { outcome, view_grew })
 }
 
 /// Honest one-line channel summary for list/header, EN or BN:
@@ -229,6 +259,13 @@ pub fn summary_line(state: &ChannelState, local_peer: &str, bn: bool) -> String 
             " · comments on"
         });
     }
+    // Honesty: counts are subscriber self-reports, and only
+    // admins ever learn who viewed.
+    line.push_str(if bn {
+        " · ভিউ সাবস্ক্রাইবারদের নিজের রিপোর্ট"
+    } else {
+        " · views self-reported"
+    });
     line
 }
 
@@ -278,8 +315,9 @@ mod tests {
         assert!(en.contains("2 subscribers"));
         assert!(!en.contains("max"));
         assert!(en.contains("1 join requests pending"));
-        assert!(!bn.contains("সর্বোচ্চ"));
+        assert!(en.contains("views self-reported"));
         let bn = summary_line(&s, "alice", true);
+        assert!(!bn.contains("সর্বোচ্চ"));
         assert!(bn.contains("পাবলিক চ্যানেল"));
         assert!(bn.contains("সাবস্ক্রাইবার"));
     }
