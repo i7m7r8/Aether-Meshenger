@@ -69,12 +69,16 @@ public class PushNotifications {
     public static final String SOS_CHANNEL_ID = "aether-sos";
     /** Geofence arrival/departure channel. */
     public static final String GEOFENCE_CHANNEL_ID = "aether-location-alerts";
+    /** Unread-chat reminder channel: its own user control,
+     * so silencing reminders never silences messages. */
+    public static final String REMINDER_CHANNEL_ID = "aether-reminders";
 
     // Notification kinds, mirroring aether-push NotificationKind.
     public static final int KIND_MESSAGE = 0;
     public static final int KIND_CONTACT_REQUEST = 1;
     public static final int KIND_SOS = 2;
     public static final int KIND_GEOFENCE = 3;
+    public static final int KIND_REMINDER = 4;
 
     /** Group key every conversation notification belongs to. */
     public static final String MESSAGE_GROUP_KEY = "aether-messages-group";
@@ -151,6 +155,8 @@ public class PushNotifications {
                 return "sos:" + conv;
             case KIND_GEOFENCE:
                 return "geofence:" + conv;
+            case KIND_REMINDER:
+                return "reminder:" + conv;
             default:
                 return conv;
         }
@@ -248,6 +254,11 @@ public class PushNotifications {
                         "Live-location arrival and departure alerts",
                         NotificationManager.IMPORTANCE_DEFAULT);
                 return GEOFENCE_CHANNEL_ID;
+            case KIND_REMINDER:
+                createKindChannel(context, REMINDER_CHANNEL_ID, "Reminders",
+                        "Unread-chat reminder timers",
+                        NotificationManager.IMPORTANCE_HIGH);
+                return REMINDER_CHANNEL_ID;
             default:
                 return messageChannelId(context);
         }
@@ -483,7 +494,9 @@ public class PushNotifications {
                         ? Notification.CATEGORY_SOCIAL
                         : kind == KIND_GEOFENCE
                                 ? Notification.CATEGORY_STATUS
-                                : Notification.CATEGORY_MESSAGE;
+                                : kind == KIND_REMINDER
+                                        ? Notification.CATEGORY_REMINDER
+                                        : Notification.CATEGORY_MESSAGE;
         Notification.Builder builder = newBuilder(context, channelId)
                 .setContentTitle(title)
                 .setContentText(body)
@@ -494,7 +507,7 @@ public class PushNotifications {
                 .setPublicVersion(publicVersion(context, channelId, body))
                 .setWhen(System.currentTimeMillis())
                 .setShowWhen(true)
-                .setPriority(kind == KIND_SOS || isMessage
+                .setPriority(kind == KIND_SOS || kind == KIND_REMINDER || isMessage
                         ? Notification.PRIORITY_HIGH
                         : Notification.PRIORITY_DEFAULT)
                 .setNumber(Math.max(1, unreadCount))
@@ -1003,6 +1016,10 @@ public class PushNotifications {
             return false;
         }
         manager.cancel(conversationId, notificationIdFor(conversationId));
+        // The chat was opened / read: its fired reminder
+        // (if still in the shade) is settled too.
+        manager.cancel(tagFor(KIND_REMINDER, conversationId),
+                notificationIdFor(KIND_REMINDER, conversationId));
         try {
             boolean anyChildLeft = false;
             for (StatusBarNotification active : manager.getActiveNotifications()) {

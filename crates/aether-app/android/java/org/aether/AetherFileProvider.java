@@ -39,7 +39,8 @@ public class AetherFileProvider extends ContentProvider {
         "media-shared", "media-sent", "downloads", "incoming",
         "outgoing-media", "voice-notes", "video-notes",
         "story-media", "story-cache", "updates", "proof-exports",
-        "whiteboard-exports", "trail-exports"
+        "whiteboard-exports", "trail-exports", "chat-exports",
+        "call-history-exports"
     };
 
     /** Must stay in sync with the manifest and `FILE_PROVIDER_AUTHORITY` in `src/android.rs`. */

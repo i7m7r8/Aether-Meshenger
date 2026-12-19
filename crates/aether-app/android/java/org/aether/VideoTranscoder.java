@@ -192,13 +192,36 @@ public final class VideoTranscoder {
             int videoBitrateBps,
             int audioBitrateBps,
             long jobId) {
+        return transcode(inPath, outPath, outWidth, outHeight, fps,
+                videoBitrateBps, audioBitrateBps, jobId, 0, 0);
+    }
+
+    /**
+     * Trimming transcode: keep only
+     * {@code [trimStartUs, trimEndUs)} (0 end = to the end),
+     * output timestamps restart at zero. Frames before the
+     * start (sync-seek overshoot) and at/after the end are
+     * dropped at decode; audio PCM is cut at sample
+     * granularity so neither track leaks outside the range.
+     */
+    public static long[] transcode(
+            String inPath,
+            String outPath,
+            int outWidth,
+            int outHeight,
+            int fps,
+            int videoBitrateBps,
+            int audioBitrateBps,
+            long jobId,
+            long trimStartUs,
+            long trimEndUs) {
         JobState state = new JobState();
         if (jobId != 0) {
             JOBS.put(jobId, state);
         }
         Transcode job = new Transcode(
                 inPath, outPath, outWidth, outHeight, fps, videoBitrateBps, audioBitrateBps,
-                state);
+                state, Math.max(0, trimStartUs), Math.max(0, trimEndUs));
         try {
             long[] result = job.run();
             state.progressPermille = 1000;
@@ -231,6 +254,8 @@ public final class VideoTranscoder {
         private final int videoBitrateBps;
         private final int audioBitrateBps;
         private final JobState state;
+        private final long trimStartUs;
+        private final long trimEndUs;
 
         private MediaExtractor videoExtractor;
         private MediaExtractor audioExtractor;
@@ -264,7 +289,9 @@ public final class VideoTranscoder {
                 int fps,
                 int videoBitrateBps,
                 int audioBitrateBps,
-                JobState state) {
+                JobState state,
+                long trimStartUs,
+                long trimEndUs) {
             this.inPath = inPath;
             this.outPath = outPath;
             this.outWidth = outWidth;
@@ -273,6 +300,8 @@ public final class VideoTranscoder {
             this.videoBitrateBps = videoBitrateBps;
             this.audioBitrateBps = audioBitrateBps;
             this.state = state;
+            this.trimStartUs = trimStartUs;
+            this.trimEndUs = trimEndUs;
         }
 
         /** Stop promptly when Rust forwarded a user cancel. */
@@ -293,7 +322,12 @@ public final class VideoTranscoder {
             if (durationUs <= 0 || presentationTimeUs < 0) {
                 return;
             }
-            long permille = presentationTimeUs * 1000L / durationUs;
+            long span = (trimEndUs > 0 ? Math.min(trimEndUs, durationUs) : durationUs)
+                    - trimStartUs;
+            if (span <= 0) {
+                return;
+            }
+            long permille = Math.max(0, presentationTimeUs - trimStartUs) * 1000L / span;
             int clamped = (int) Math.max(0, Math.min(999, permille));
             if (clamped > state.progressPermille) {
                 state.progressPermille = clamped;
@@ -329,6 +363,16 @@ public final class VideoTranscoder {
                     throw new IOException("unsupported audio shape");
                 }
                 hasAudio = true;
+            }
+
+            if (trimStartUs > 0) {
+                videoExtractor.seekTo(trimStartUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC);
+                if (hasAudio) {
+                    audioExtractor.seekTo(trimStartUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC);
+                }
+            }
+            if (trimEndUs > 0 && trimEndUs <= trimStartUs) {
+                throw new IOException("empty trim range");
             }
 
             // Encoder first: its input Surface is the EGL target
@@ -389,6 +433,10 @@ public final class VideoTranscoder {
                     if (index >= 0) {
                         ByteBuffer buffer = videoDecoder.getInputBuffer(index);
                         int size = videoExtractor.readSampleData(buffer, 0);
+                        if (size >= 0 && trimEndUs > 0
+                                && videoExtractor.getSampleTime() >= trimEndUs) {
+                            size = -1;
+                        }
                         if (size < 0) {
                             videoDecoder.queueInputBuffer(index, 0, 0, 0,
                                     MediaCodec.BUFFER_FLAG_END_OF_STREAM);
@@ -406,7 +454,9 @@ public final class VideoTranscoder {
                     int index = videoDecoder.dequeueOutputBuffer(info, 0);
                     if (index >= 0) {
                         boolean eos = (info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
-                        boolean render = !eos && info.size > 0;
+                        boolean render = !eos && info.size > 0
+                                && info.presentationTimeUs >= trimStartUs
+                                && (trimEndUs == 0 || info.presentationTimeUs < trimEndUs);
                         if (render && frameIntervalUs > 0
                                 && lastRenderedPtsUs != Long.MIN_VALUE
                                 && info.presentationTimeUs
@@ -419,7 +469,8 @@ public final class VideoTranscoder {
                         if (render) {
                             decoderSurface.awaitFrame(1000);
                             decoderSurface.drawFrame(rotation);
-                            encoderSurface.setPresentationTime(info.presentationTimeUs * 1000L);
+                            encoderSurface.setPresentationTime(
+                                    (info.presentationTimeUs - trimStartUs) * 1000L);
                             encoderSurface.swapBuffers();
                             lastRenderedPtsUs = info.presentationTimeUs;
                             framesRendered++;
@@ -457,6 +508,10 @@ public final class VideoTranscoder {
                         if (index >= 0) {
                             ByteBuffer buffer = audioDecoder.getInputBuffer(index);
                             int size = audioExtractor.readSampleData(buffer, 0);
+                            if (size >= 0 && trimEndUs > 0
+                                    && audioExtractor.getSampleTime() >= trimEndUs) {
+                                size = -1;
+                            }
                             if (size < 0) {
                                 audioDecoder.queueInputBuffer(index, 0, 0, 0,
                                         MediaCodec.BUFFER_FLAG_END_OF_STREAM);
@@ -584,6 +639,37 @@ public final class VideoTranscoder {
             // count, so later slices need no own timestamp).
             pcm.position(info.offset);
             pcm.limit(info.offset + info.size);
+            // Cut PCM at sample granularity to the trim range:
+            // 16-bit samples, channel count from the decoder
+            // format is baked into the byte rate below via
+            // the encoder format the caller configured.
+            int channels = Math.max(1,
+                    intOr(audioEncoder.getInputFormat(), MediaFormat.KEY_CHANNEL_COUNT, 2));
+            int sampleRate = Math.max(1,
+                    intOr(audioEncoder.getInputFormat(), MediaFormat.KEY_SAMPLE_RATE, 44100));
+            int frameBytes = channels * 2;
+            long startUs = info.presentationTimeUs;
+            long frames = info.size / frameBytes;
+            long endUs = startUs + frames * 1_000_000L / sampleRate;
+            if (endUs <= trimStartUs || (trimEndUs > 0 && startUs >= trimEndUs)) {
+                return;
+            }
+            long skipFrames = startUs < trimStartUs
+                    ? (trimStartUs - startUs) * sampleRate / 1_000_000L : 0;
+            long keepFrames = frames - skipFrames;
+            if (trimEndUs > 0 && endUs > trimEndUs) {
+                keepFrames = Math.min(keepFrames,
+                        Math.max(0, (trimEndUs - Math.max(startUs, trimStartUs))
+                                * sampleRate / 1_000_000L));
+            }
+            if (keepFrames <= 0) {
+                return;
+            }
+            pcm.position(info.offset + (int) (skipFrames * frameBytes));
+            pcm.limit(info.offset + (int) ((skipFrames + keepFrames) * frameBytes));
+            info = new MediaCodec.BufferInfo();
+            info.set(pcm.position(), pcm.remaining(),
+                    Math.max(startUs, trimStartUs) - trimStartUs, 0);
             boolean first = true;
             while (pcm.hasRemaining()) {
                 int index = audioEncoder.dequeueInputBuffer(10_000);

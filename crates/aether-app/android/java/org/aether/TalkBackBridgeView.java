@@ -269,6 +269,14 @@ public final class TalkBackBridgeView extends View {
                     node.rangeMax = (float) obj.optDouble("rangeMax", 0);
                     node.rangeCurrent = (float) obj.optDouble("rangeCurrent", 0);
                 }
+                node.parent = obj.optInt("parent", 0);
+                node.focusable = obj.optBoolean("focusable", true);
+                node.collection = obj.optBoolean("collection", false);
+                node.rowCount = obj.optInt("rowCount", -1);
+                node.columnCount = obj.optInt("columnCount", -1);
+                node.hierarchical = obj.optBoolean("hierarchical", false);
+                node.rowIndex = obj.optInt("rowIndex", -1);
+                node.columnIndex = obj.optInt("columnIndex", -1);
                 fresh.add(node);
             }
             if (view.getParent() instanceof ViewGroup) {
@@ -323,8 +331,13 @@ public final class TalkBackBridgeView extends View {
                     AccessibilityNodeInfo info =
                             AccessibilityNodeInfo.obtain(TalkBackBridgeView.this);
                     onInitializeAccessibilityNodeInfo(info);
+                    // Only top-level nodes are host children;
+                    // container children hang under their
+                    // container, in snapshot order.
                     for (Node node : nodes) {
-                        info.addChild(TalkBackBridgeView.this, node.id);
+                        if (node.parent == 0 || findNode(node.parent) == null) {
+                            info.addChild(TalkBackBridgeView.this, node.id);
+                        }
                     }
                     return info;
                 }
@@ -367,7 +380,36 @@ public final class TalkBackBridgeView extends View {
                     }
                 }
                 info.setFocused(node.focused);
-                info.setFocusable(true);
+                // Container nodes are hierarchy/collection
+                // parents, not stops: not focusable, and on
+                // API 28+ explicitly not screen-reader
+                // focusable, so swipe lands on their rows.
+                info.setFocusable(node.focusable);
+                if (Build.VERSION.SDK_INT >= 28) {
+                    info.setScreenReaderFocusable(node.focusable);
+                }
+                if (node.collection) {
+                    // Row/column counts are -1 when the UI did
+                    // not declare them (unknown), never the
+                    // visible row count of a virtualised list.
+                    info.setCollectionInfo(
+                            AccessibilityNodeInfo.CollectionInfo.obtain(
+                                    node.rowCount, node.columnCount,
+                                    node.hierarchical,
+                                    AccessibilityNodeInfo.CollectionInfo
+                                            .SELECTION_MODE_NONE));
+                }
+                if (node.rowIndex >= 0 && node.columnIndex >= 0) {
+                    info.setCollectionItemInfo(
+                            AccessibilityNodeInfo.CollectionItemInfo.obtain(
+                                    node.rowIndex, 1, node.columnIndex, 1,
+                                    false, node.selected));
+                }
+                for (Node child : nodes) {
+                    if (child.parent == node.id) {
+                        info.addChild(TalkBackBridgeView.this, child.id);
+                    }
+                }
                 // The node sits inside a Flickable/ListView:
                 // TalkBack's two-finger scroll acts on the
                 // focused node, so the scrollable flag and the
@@ -450,8 +492,12 @@ public final class TalkBackBridgeView extends View {
                     info.addAction(
                             AccessibilityNodeInfo.ACTION_PREVIOUS_AT_MOVEMENT_GRANULARITY);
                 }
-                info.addAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS);
-                info.addAction(AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS);
+                if (node.focusable) {
+                    info.addAction(
+                            AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS);
+                    info.addAction(AccessibilityNodeInfo
+                            .ACTION_CLEAR_ACCESSIBILITY_FOCUS);
+                }
                 Rect parentBounds = new Rect(node.bounds);
                 info.setBoundsInParent(parentBounds);
                 int[] location = new int[2];
@@ -459,7 +505,11 @@ public final class TalkBackBridgeView extends View {
                 Rect screenBounds = new Rect(parentBounds);
                 screenBounds.offset(location[0], location[1]);
                 info.setBoundsInScreen(screenBounds);
-                info.setParent(TalkBackBridgeView.this);
+                if (node.parent != 0 && findNode(node.parent) != null) {
+                    info.setParent(TalkBackBridgeView.this, node.parent);
+                } else {
+                    info.setParent(TalkBackBridgeView.this);
+                }
                 return info;
             }
 
@@ -490,6 +540,9 @@ public final class TalkBackBridgeView extends View {
                 }
                 switch (action) {
                     case AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS:
+                        if (!node.focusable) {
+                            return false;
+                        }
                         accessibilityFocusedId = virtualViewId;
                         sendEventForVirtual(node,
                                 AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED);
