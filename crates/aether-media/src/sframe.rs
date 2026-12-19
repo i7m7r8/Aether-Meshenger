@@ -260,13 +260,25 @@ impl SframeAuthorshipConfig {
             }
             parsed.push((source_id.clone(), verifying));
         }
-        if let Some(secret) = &self.signer_secret {
-            context.set_authorship_signer(*secret);
-        }
-        for (source_id, key) in parsed {
-            context.authorship_verifiers.insert(source_id, key);
-        }
+        // Replace, never accumulate: a re-applied config is
+        // the current roster's pins, so a departed author's
+        // verifier (and a cleared signer) must not linger.
+        context.authorship_signer = self
+            .signer_secret
+            .as_ref()
+            .map(|secret| SigningKey::from_bytes(secret));
+        context.authorship_verifiers = parsed.into_iter().collect();
         context.authorship_required = self.require;
+        if self.require {
+            let pinned: std::collections::BTreeSet<&str> = context
+                .authorship_verifiers
+                .keys()
+                .map(String::as_str)
+                .collect();
+            context
+                .replay
+                .retain(|(source, _), _| pinned.contains(source.as_str()));
+        }
         Ok(())
     }
 }

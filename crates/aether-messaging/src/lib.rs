@@ -38,6 +38,7 @@ pub mod cover;
 pub mod delete;
 pub mod delivery_planner;
 pub mod dht_mailbox;
+pub mod dht_seed_keeper;
 pub mod dht_storage_check;
 pub mod disappearing;
 pub mod drafts;
@@ -72,6 +73,7 @@ pub mod session;
 pub mod sos;
 pub mod sos_mailbox;
 pub mod stories;
+pub mod story_dht_mailbox;
 pub mod transfer;
 pub mod types;
 pub mod typing;
@@ -112,6 +114,7 @@ pub use dht_mailbox::{
     mailbox_segment_count, open_segment_manifest_value, publish_payload, publish_payload_streaming,
     read_manifest_slot, seal_payload, seal_segment_manifest_value,
 };
+pub use dht_seed_keeper::{SeedKind, next_keeper_wake_millis, story_reseed_due};
 pub use dht_storage_check::{
     SeedEntry, StorageAction, StorageCheckEnv, StorageHealth, StorageHealthBook,
     StorageHealthSummary, assess as assess_storage, ensure_seeded, health_summary, summarise,
@@ -143,10 +146,10 @@ pub use location::{
     MAX_LOCATION_ACCURACY_METERS,
 };
 pub use location_trail::{
-    Geofence, GeofenceAlert, GeofenceSide, GeofenceTrigger, GeofenceWatch, GpxExportError,
-    GpxExportOptions, GpxExportStats, LocationTrail, SharePrecision, TrailMapProjection,
-    TrailPoint, bearing_deg, compass_label, haversine_m, trail_map_projection, trail_to_gpx,
-    write_gpx,
+    ElevationProfile, ElevationSample, Geofence, GeofenceAlert, GeofenceSide, GeofenceTrigger,
+    GeofenceWatch, GpxExportError, GpxExportOptions, GpxExportStats, LocationTrail,
+    SharePrecision, TrailMapProjection, TrailPoint, bearing_deg, compass_label,
+    elevation_profile, haversine_m, trail_map_projection, trail_to_gpx, write_gpx,
 };
 pub use media::{
     MediaFrame, MediaKind, MediaReceiver, REPLAY_WINDOW, decrypt_media_frame,
@@ -208,6 +211,12 @@ pub use stories::{
     StoryAction, StoryBook, StoryFrame, StoryMedia, StoryMediaKind, StoryOutcome, StoryPrivacy,
     StoryRing, story_chunk_b64, story_chunk_bytes,
 };
+pub use story_dht_mailbox::{
+    STORY_DHT_EPOCH_MILLIS, STORY_DHT_POLL_INTERVAL_MILLIS, STORY_DHT_REPUBLISH_INTERVAL_MILLIS,
+    STORY_DHT_SLOTS, StoryDhtDeposit, StoryDhtError, StoryDhtManifest, StoryManifestSlotState,
+    ack_story_manifest_slot, fetch_story_deposit, publish_story_deposit, read_story_manifest_slot,
+    story_dht_epoch,
+};
 pub use transfer::{
     CHUNK_SIZE, Chunk, ChunkReader, DownloadState, FileTransfer, Reassembler, ResumeState,
     TransferProgress, chunk_media, reassemble_media, reassemble_media_to_writer,
@@ -236,9 +245,10 @@ pub use view_once::{
 pub use whiteboard::{
     CANVAS_CAPABILITY, CANVAS_COORD_MAX, CANVAS_FRAME_KIND, CANVAS_TEXT_SIZE_MAX,
     CANVAS_TEXT_SIZE_MIN, CANVAS_WIDTH_MAX, CanvasBoard, CanvasBook, CanvasOp, CanvasOutcome,
-    CanvasPoint, CanvasStroke, CanvasText, POINTS_PER_SEGMENT, SNAPSHOT_POINTS_PER_CHUNK,
-    SNAPSHOT_TEXT_CHARS_PER_CHUNK, SNAPSHOT_TOMBSTONES_PER_CHUNK, TEXT_CHARS_PER_PIECE,
-    canvas_text_char_ok, canvas_text_piece_ok, clamp_point, segment_ops, simplify_points, text_ops,
+    CanvasPoint, CanvasStroke, CanvasText, CanvasTextTransform, POINTS_PER_SEGMENT,
+    SNAPSHOT_POINTS_PER_CHUNK, SNAPSHOT_TEXT_CHARS_PER_CHUNK, SNAPSHOT_TOMBSTONES_PER_CHUNK,
+    TEXT_CHARS_PER_PIECE, canvas_text_char_ok, canvas_text_piece_ok, clamp_point, segment_ops,
+    simplify_points, text_ops, text_transform_op,
 };
 
 /// Errors returned by this crate.

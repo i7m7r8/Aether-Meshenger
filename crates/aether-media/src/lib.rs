@@ -244,7 +244,8 @@ pub use webrtc::{
     RemoteTrackSink, SdpOffer, TurnConfig, add_audio_track, add_video_track,
     collect_counter_snapshot, create_answer, create_ice_restart_offer, create_offer,
     create_peer_connection, create_peer_connection_configured, create_peer_connection_with_sink,
-    handle_answer, handle_ice_candidate, run_adaptive_loop, set_remote_offer,
+    handle_answer, handle_ice_candidate, remote_ice_candidate_allowed, run_adaptive_loop,
+    set_remote_offer,
 };
 
 /// Errors returned by this crate.

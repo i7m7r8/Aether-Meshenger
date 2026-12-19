@@ -163,7 +163,12 @@ pub(crate) fn blank_pdf_strings(out: &mut [u8], start: usize, end: usize) -> usi
                 blanked += 1;
                 i = j;
             }
-            b'<' if out.get(i + 1) != Some(&b'<') => {
+            // `<<` opens a dictionary, not a hex string:
+            // without this the second `<` started a "hex
+            // string" running to the next `>`, leaving
+            // non-hex letters of Info values readable.
+            b'<' if out.get(i + 1) == Some(&b'<') => i += 2,
+            b'<' => {
                 let mut j = i + 1;
                 while j < end && out[j] != b'>' {
                     j += 1;

@@ -976,9 +976,7 @@ impl MediaPipeline {
         let Ok(mut relay) = self.relay.lock() else {
             return None;
         };
-        if !relay.local_id.is_empty()
-            && !relay.roster.is_empty()
-            && !relay.roster.contains(source)
+        if !relay.local_id.is_empty() && !relay.roster.is_empty() && !relay.roster.contains(source)
         {
             self.sframe_dropped_packets.fetch_add(1, Ordering::Release);
             return None;

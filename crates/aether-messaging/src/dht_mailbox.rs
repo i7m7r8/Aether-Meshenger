@@ -683,7 +683,7 @@ fn derive(
     )
 }
 
-fn manifest_signing_seed(
+pub(crate) fn manifest_signing_seed(
     secret: &[u8; 32],
     sender: &str,
     recipient: &str,

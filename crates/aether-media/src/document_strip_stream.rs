@@ -41,8 +41,8 @@
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use crate::document_strip::{
-    ANNOT_SUBTYPES, APP_XML_EMPTY, CORE_XML_EMPTY, META_XML_EMPTY, XMP_MINIMAL, blank_pdf_strings,
-    blank_pdf_value, crc32_update, find_all, parse_ref_after, pdf_dict_spans, pdf_name_tokens,
+    ANNOT_SUBTYPES, APP_XML_EMPTY, CORE_XML_EMPTY, META_XML_EMPTY, XMP_MINIMAL, blank_pdf_value,
+    crc32_update, find_all, parse_ref_after, pdf_dict_spans, pdf_name_tokens,
     remove_xml_elements_mentioning, scrub_xml, skip_ws_comments, u16le, u32le, u64le,
 };
 use crate::metadata_strip_stream::{
@@ -509,7 +509,6 @@ struct HeaderMatcher {
     obj_digits: usize,
     generation: u64,
     gen_digits: usize,
-    start: u64,
     line_start: bool,
 }
 
@@ -634,7 +633,9 @@ impl PdfScanner {
         for (needle, id) in PDF_NEEDLES {
             for rel in find_all(&window, needle) {
                 let at = window_start + rel as u64;
-                if at + needle.len() as u64 > chunk_start {
+                if at + needle.len() as u64 > chunk_start
+                    && at + needle.len() as u64 <= chunk_start + chunk.len() as u64
+                {
                     self.note(*id, at);
                 }
             }
@@ -736,20 +737,36 @@ fn pdf_refs<R: Read + Seek>(
         }
         let window_end = (after + 128).min(len);
         let window = read_range(reader, after, window_end)?;
-        match parse_ref_after(&window, 0) {
-            Some(r) => {
-                if !refs.contains(&r) {
-                    refs.push(r);
+        if let Some(r) = parse_ref_after(&window, 0) {
+            if !refs.contains(&r) {
+                refs.push(r);
+            }
+        } else {
+            // Fall back only when the window is still a
+            // prefix of `N G R` (long whitespace/digit
+            // run); any other byte decides it finally,
+            // e.g. `/Type /Metadata /Subtype …`.
+            let mut stage = 0u8;
+            let mut prefix = true;
+            for &byte in &window {
+                match (stage, byte) {
+                    (0, b) if b.is_ascii_whitespace() => {}
+                    (0, b) if b.is_ascii_digit() => stage = 1,
+                    (1, b) if b.is_ascii_digit() => {}
+                    (1, b) if b.is_ascii_whitespace() => stage = 2,
+                    (2, b) if b.is_ascii_whitespace() => {}
+                    (2, b) if b.is_ascii_digit() => stage = 3,
+                    (3, b) if b.is_ascii_digit() => {}
+                    (3, b) if b.is_ascii_whitespace() => stage = 4,
+                    (4, b) if b.is_ascii_whitespace() => {}
+                    _ => {
+                        prefix = false;
+                        break;
+                    }
                 }
             }
-            None => {
-                if window_end < len
-                    && window
-                        .last()
-                        .is_some_and(|b| b.is_ascii_whitespace() || b.is_ascii_digit())
-                {
-                    return fallback("pdf reference too spread out to stream");
-                }
+            if window_end < len && prefix {
+                return fallback("pdf reference too spread out to stream");
             }
         }
     }
@@ -814,7 +831,7 @@ fn pdf_stream_data_range<R: Read + Seek>(
     declared_length: bool,
 ) -> StreamResult<Option<(u64, u64)>> {
     let mut data_start = stream_at + 6;
-    for skip in [b'\r', b'\n'] {
+    for skip in *b"\r\n" {
         if data_start < body_end && read_range(reader, data_start, data_start + 1)?[0] == skip {
             data_start += 1;
         }
@@ -1217,7 +1234,7 @@ struct OleDirEntry {
     size: u64,
 }
 
-/// Seek-reading twin of `strip_ole`: header, FAT, MiniFAT
+/// Seek-reading twin of `strip_ole`: header, FAT, `MiniFAT`
 /// and directory are read sector by sector (never the whole
 /// file), summary streams become patches, then one copy
 /// pass applies them.
@@ -2234,7 +2251,7 @@ pub fn strip_document_metadata_streaming<R: Read + Seek, W: Write + Seek>(
 mod tests {
     use super::*;
     use crate::document_strip::{
-        ZipEntry, read_zip, strip_document_metadata, write_zip, zlib_spaces,
+        ZipEntry, blank_pdf_strings, read_zip, strip_document_metadata, write_zip, zlib_spaces,
     };
     use std::io::Cursor;
 
@@ -2363,12 +2380,12 @@ mod tests {
         // load, with /Info straddling the 64 KiB scan chunk.
         let mut pdf = Vec::new();
         pdf.extend_from_slice(b"%PDF-1.7\n1 0 obj\n<< /Length 3000000 >>\nstream\n");
-        pdf.resize(pdf.len() + 3_000_000, b'x');
+        pdf.resize(pdf.len() + 1_500_000, b'x');
         pdf.extend_from_slice(b"\nendstream\nendobj\n");
         // Pad so "/Info" crosses a scan-buffer boundary.
-        let boundary = STREAM_STRIP_BUFFER_BYTES * 48;
+        let boundary = STREAM_STRIP_BUFFER_BYTES * 24;
         if pdf.len() < boundary - 2 {
-            pdf.resize(boundary - 2, b'\n');
+            pdf.resize(boundary - 2, b' ');
         }
         pdf.extend_from_slice(b"trailer\n<< /Info 2 0 R >>\n");
         pdf.extend_from_slice(b"2 0 obj\n<< /Author (Secret Author) >>\nendobj\n%%EOF\n");
@@ -2385,7 +2402,7 @@ mod tests {
         let scan = scanner.finish();
         assert!(!scan.encrypt);
         assert_eq!(scan.info_at.len(), 1);
-        assert_eq!(scan.metadata_at.len(), 1);
+        assert_eq!(scan.metadata_at.len(), 2); // catalog ref + /Type /Metadata
         assert_eq!(scan.id_at.len(), 1);
         assert_eq!(scan.headers_line.len(), 3);
         assert_eq!(scan.endobj_at.len(), 3);

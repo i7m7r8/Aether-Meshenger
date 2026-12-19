@@ -727,7 +727,38 @@ impl GroupCallSession {
                 }
                 Ok(None)
             }
-            GroupCallSignal::Join => Ok(Some(self.admit(sender, now_millis)?)),
+            GroupCallSignal::Join => {
+                // Join is a roster transition, never an
+                // admission: only a participant the signed
+                // invite already named (invited, or failed
+                // and retrying) may join. A stranger who
+                // learns the call id, and a decliner/leaver
+                // (Left) without a fresh invite, are refused
+                // — otherwise either could trigger the host's
+                // epoch rotation and be sent the new secret.
+                if sender == self.local_id || self.ended {
+                    return Err(MediaError::Invalid(
+                        "group call join from local peer or after end".into(),
+                    ));
+                }
+                let participant = self.participants.get_mut(sender).ok_or_else(|| {
+                    MediaError::Invalid("group call join from non-participant".into())
+                })?;
+                match participant.leg {
+                    LegState::Invited | LegState::Failed => {
+                        participant.leg = LegState::Connecting;
+                        participant.joined_millis = now_millis;
+                        Ok(Some(GroupCallEvent::PeerJoined {
+                            peer_id: sender.to_string(),
+                            we_offer: self.should_initiate_offer(sender),
+                        }))
+                    }
+                    LegState::Connecting | LegState::Connected => Ok(None),
+                    LegState::Left => Err(MediaError::Invalid(
+                        "group call join after leave requires a new invite".into(),
+                    )),
+                }
+            }
             GroupCallSignal::Leave | GroupCallSignal::Decline => {
                 if !self.participants.contains_key(sender) {
                     return Err(MediaError::Invalid(
@@ -880,18 +911,33 @@ mod tests {
             )
             .is_err()
         );
+        // A stranger who learns the call id cannot join:
+        // Join never admits, it only transitions a roster
+        // participant the signed invite already named.
+        assert!(
+            call.apply_signal("stranger", &GroupCallSignal::Join, 0)
+                .is_err()
+        );
+        call.admit("a", 0).unwrap();
         let event = call
             .apply_signal("a", &GroupCallSignal::Join, 0)
             .unwrap()
             .unwrap();
         assert!(matches!(event, GroupCallEvent::PeerJoined { .. }));
-        // Duplicate join rejected; stranger leave rejected.
-        assert!(call.apply_signal("a", &GroupCallSignal::Join, 0).is_err());
+        // Duplicate join is an idempotent no-op; stranger
+        // leave rejected.
+        assert_eq!(
+            call.apply_signal("a", &GroupCallSignal::Join, 0).unwrap(),
+            None
+        );
         assert!(
             call.apply_signal("stranger", &GroupCallSignal::Leave, 0)
                 .is_err()
         );
         call.apply_signal("a", &GroupCallSignal::Leave, 0).unwrap();
         assert_eq!(call.participant_count(), 1);
+        // After leaving/declining, rejoin needs a fresh
+        // invite (host re-admit), not a bare Join signal.
+        assert!(call.apply_signal("a", &GroupCallSignal::Join, 0).is_err());
     }
 }
