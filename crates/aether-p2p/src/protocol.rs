@@ -237,6 +237,8 @@ pub struct IncomingFrame {
 /// Protocol handler installed in the iroh `Router`. It accepts
 /// bidirectional streams, reads length-prefixed frames and forwards
 /// them to the application over an mpsc channel.
+type ObservedAddrs = Arc<Mutex<HashMap<EndpointId, (Instant, Vec<SocketAddr>)>>>;
+
 #[derive(Debug, Clone)]
 pub struct AetherProtocol {
     sender: mpsc::Sender<IncomingFrame>,
@@ -245,7 +247,7 @@ pub struct AetherProtocol {
     /// address as the NAT presented it — dialing it back is the
     /// serverless hole-punch path, and it updates the route on
     /// every incoming connection (accept = route learned).
-    observed: Arc<Mutex<HashMap<EndpointId, (Instant, Vec<SocketAddr>)>>>,
+    observed: ObservedAddrs,
     /// Fragment reassembly state (bounded; see `crate::fragment`).
     fragments: Arc<Mutex<ReassemblyPool<EndpointId>>>,
     /// Inbound connection admission caps (see [`Admission`]).
@@ -279,8 +281,7 @@ impl AetherProtocol {
             |_| Vec::new(),
             |map| {
                 map.get(peer)
-                    .map(|(_, addrs)| addrs.clone())
-                    .unwrap_or_default()
+                    .map_or_else(Vec::new, |(_, addrs)| addrs.clone())
             },
         )
     }
@@ -304,14 +305,14 @@ impl AetherProtocol {
         if let Ok(mut map) = self.observed.lock() {
             // Bound the map: a new peer at capacity evicts the
             // least recently observed entry, never a fresh route.
-            if !map.contains_key(&peer) && map.len() >= MAX_OBSERVED_PEERS {
-                if let Some(oldest) = map
+            if !map.contains_key(&peer)
+                && map.len() >= MAX_OBSERVED_PEERS
+                && let Some(oldest) = map
                     .iter()
                     .min_by_key(|(_, (seen, _))| *seen)
                     .map(|(id, _)| *id)
-                {
-                    map.remove(&oldest);
-                }
+            {
+                map.remove(&oldest);
             }
             let entry = &mut map
                 .entry(peer)
@@ -395,7 +396,7 @@ impl ProtocolHandler for AetherProtocol {
                 let _permit = permit;
                 let _global_permit = global_permit;
                 loop {
-                    let Ok(Some(frame)) = read_frame(&mut recv).await else {
+                    let Ok(Some(frame)) = Box::pin(read_frame(&mut recv)).await else {
                         break;
                     };
                     if frame.is_empty() {
@@ -451,7 +452,7 @@ impl ProtocolHandler for AetherProtocol {
 ///
 /// Returns an error if the operation fails.
 pub async fn read_frame(recv: &mut iroh::endpoint::RecvStream) -> Result<Option<Vec<u8>>> {
-    read_frame_inner(recv).await
+    Box::pin(read_frame_inner(recv)).await
 }
 
 async fn read_frame_inner(recv: &mut iroh::endpoint::RecvStream) -> Result<Option<Vec<u8>>> {
@@ -479,7 +480,7 @@ async fn read_frame_inner(recv: &mut iroh::endpoint::RecvStream) -> Result<Optio
     // a header claiming 64 MiB costs only what actually arrives.
     let mut payload = Vec::with_capacity(len.min(64 * 1024));
     let mut remaining = len;
-    let mut chunk = [0u8; 64 * 1024];
+    let mut chunk = vec![0u8; 64 * 1024].into_boxed_slice();
     while remaining > 0 {
         let want = remaining.min(chunk.len());
         let n = tokio::time::timeout(

@@ -1,7 +1,7 @@
 //! Strict Ed25519 re-verification for records verified upstream
 //! with plain `Verifier::verify`.
 //!
-//! Audit (2026-12-19, verify_strict sweep): every signature check
+//! Audit (2026-12-19, `verify_strict` sweep): every signature check
 //! in our own code already used `verify_strict` (hybrid identity
 //! signatures in `aether-crypto::sig`, username claims in
 //! `aether-messaging::username_dht`). The two exceptions were

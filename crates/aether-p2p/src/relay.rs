@@ -153,7 +153,7 @@ pub const MAX_POLICY_SESSION_BYTES: u64 = 65_535 * 1024 * 1024;
 /// Ceiling for one relay session's lifetime (365 days; the
 /// volunteer's own policy default is far below it, and
 /// consent expiry / idle timeout still end sessions sooner).
-pub const MAX_POLICY_SESSION_DURATION: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+pub const MAX_POLICY_SESSION_DURATION: Duration = Duration::from_hours(365 * 24);
 
 /// Largest sealed datagram the relay will forward (header +
 /// ciphertext): 1 MiB, a per-datagram memory bound only.
@@ -396,8 +396,8 @@ impl RelayCapability {
 
     /// Encode as the DHT user-data segment (`yzrelay1-…`, 32
     /// chars: 21 binary bytes base64url). Binary layout:
-    /// version(1) features(1) rate_kib_s(2 BE) session_mib(2 BE)
-    /// load(1) valid_until_unix(4 BE) reserved(10, zero) — rate
+    /// version(1) features(1) `rate_kib_s`(2 BE) `session_mib`(2 BE)
+    /// load(1) `valid_until_unix`(4 BE) reserved(10, zero) — rate
     /// and session cap are advertised at KiB/MiB granularity; the
     /// exact granted caps come back in `Bound`.
     #[must_use]
@@ -454,10 +454,10 @@ pub fn combine_user_data(
     push_segment: Option<&str>,
     capability: Option<&RelayCapability>,
 ) -> Option<String> {
-    if let Some(push) = push_segment {
-        if push.is_empty() || push.contains('.') {
-            return None;
-        }
+    if let Some(push) = push_segment
+        && (push.is_empty() || push.contains('.'))
+    {
+        return None;
     }
     let combined = match (push_segment, capability) {
         (None, None) => return None,
@@ -625,7 +625,7 @@ impl Default for RelayPolicy {
             burst_bytes: 8 * 1024 * 1024,
             global_bytes_per_sec: 16 * 1024 * 1024,
             max_session_bytes: 8 * 1024 * 1024 * 1024,
-            max_session_duration: Duration::from_secs(24 * 60 * 60),
+            max_session_duration: Duration::from_hours(24),
             idle_timeout: Duration::from_secs(600),
             max_datagram_bytes: MAX_RELAY_DATAGRAM_BYTES,
             invite_cooldown: Duration::from_secs(2),
@@ -738,7 +738,7 @@ impl Default for RelayAudience {
 /// **off**: a node relays nothing and advertises nothing until
 /// the user opts in, and [`RelayConsent::revoke`] (or expiry)
 /// stops it immediately.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RelayConsent {
     /// Master switch. `false` = relay nothing, advertise nothing.
     pub enabled: bool,
@@ -754,19 +754,6 @@ pub struct RelayConsent {
     /// Consent lapses at this instant when set ("relay for the
     /// next hour"), after which the volunteer stops on its own.
     pub expires_at: Option<Instant>,
-}
-
-impl Default for RelayConsent {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            policy: RelayPolicy::default(),
-            audience: RelayAudience::default(),
-            blocked: HashSet::new(),
-            allow_on_metered: false,
-            expires_at: None,
-        }
-    }
 }
 
 impl RelayConsent {
@@ -799,7 +786,7 @@ impl RelayConsent {
     #[must_use]
     pub fn is_active(&self, now: Instant, metered: bool) -> bool {
         self.enabled
-            && self.expires_at.map_or(true, |expiry| now < expiry)
+            && self.expires_at.is_none_or(|expiry| now < expiry)
             && (!metered || self.allow_on_metered)
     }
 
@@ -1538,7 +1525,7 @@ impl RelayCloseReason {
 /// Relay control messages. Sent over the authenticated iroh
 /// connection to the relay; the sender's identity is the
 /// connection's, never a field in the frame.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RelayControl {
     /// "I can be reached through you; hold my presence."
     RegisterPresence {
@@ -2247,7 +2234,6 @@ impl RelayService {
         }]
     }
 
-    #[expect(clippy::too_many_arguments)]
     fn bind(
         &mut self,
         initiator: EndpointId,
@@ -2274,10 +2260,10 @@ impl RelayService {
         {
             return self.reject(initiator, session_id, RelayRejectReason::AtCapacity);
         }
-        if let Some(last) = self.last_invite.get(&(initiator, target)) {
-            if now.saturating_duration_since(*last) < policy.invite_cooldown {
-                return self.reject(initiator, session_id, RelayRejectReason::Cooldown);
-            }
+        if let Some(last) = self.last_invite.get(&(initiator, target))
+            && now.saturating_duration_since(*last) < policy.invite_cooldown
+        {
+            return self.reject(initiator, session_id, RelayRejectReason::Cooldown);
         }
         // Presence only counts while unexpired and still offering
         // at least one relayed feature (registration rejects
@@ -2418,20 +2404,19 @@ impl RelayService {
     fn keepalive(&mut self, peer: EndpointId, session_id: RelaySessionId, now: Instant) {
         let policy = self.consent.policy;
         if session_id.0 == [0u8; 16] {
-            if let Some(presence) = self.presence.get_mut(&peer) {
-                if now < presence.expires_at {
-                    presence.expires_at = now + policy.presence_ttl;
-                }
+            if let Some(presence) = self.presence.get_mut(&peer)
+                && now < presence.expires_at
+            {
+                presence.expires_at = now + policy.presence_ttl;
             }
             return;
         }
-        if let Some(session) = self.sessions.get_mut(&session_id) {
-            if session.other_party(&peer).is_some()
-                && session.state == SessionState::Active
-                && now < session.expires_at
-            {
-                session.last_activity = now;
-            }
+        if let Some(session) = self.sessions.get_mut(&session_id)
+            && session.other_party(&peer).is_some()
+            && session.state == SessionState::Active
+            && now < session.expires_at
+        {
+            session.last_activity = now;
         }
     }
 

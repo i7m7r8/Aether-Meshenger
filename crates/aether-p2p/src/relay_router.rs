@@ -109,14 +109,11 @@ impl RelayRouter {
         if !is_relay_frame(payload) {
             return None;
         }
-        let frame = match RelayFrame::from_bytes(payload) {
-            Ok(frame) => frame,
-            Err(_) => {
-                return Some(RelayDispatch {
-                    malformed: true,
-                    ..RelayDispatch::default()
-                });
-            }
+        let Ok(frame) = RelayFrame::from_bytes(payload) else {
+            return Some(RelayDispatch {
+                malformed: true,
+                ..RelayDispatch::default()
+            });
         };
         Some(match frame {
             RelayFrame::Control(control) => RelayDispatch {

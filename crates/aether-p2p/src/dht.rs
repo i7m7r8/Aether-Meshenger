@@ -181,12 +181,12 @@ pub const DHT_RECORD_TTL_SECS: u32 = 3600;
 
 /// Default republish cadence: a quarter of the record TTL, so
 /// three consecutive failed publishes still leave a live record.
-const REPUBLISH_DELAY: Duration = Duration::from_secs(900);
+const REPUBLISH_DELAY: Duration = Duration::from_mins(15);
 
 /// Longest republish interval the battery policy may select:
 /// half the record TTL, so one failed publish cannot expire the
 /// record. Longer requests are clamped, never honoured.
-pub const MAX_REPUBLISH_DELAY: Duration = Duration::from_secs(1800);
+pub const MAX_REPUBLISH_DELAY: Duration = Duration::from_mins(30);
 
 /// Shortest republish interval: republishing more often only
 /// wakes the radio; address changes publish immediately anyway.
@@ -465,10 +465,10 @@ struct Inner {
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        if let Ok(task) = self.publish_task.lock() {
-            if let Some(handle) = task.as_ref() {
-                handle.abort();
-            }
+        if let Ok(task) = self.publish_task.lock()
+            && let Some(handle) = task.as_ref()
+        {
+            handle.abort();
         }
     }
 }
@@ -1493,8 +1493,8 @@ mod tests {
             MIN_REPUBLISH_DELAY
         );
         assert_eq!(
-            clamp_republish_delay(Duration::from_secs(900)),
-            Duration::from_secs(900)
+            clamp_republish_delay(Duration::from_mins(15)),
+            Duration::from_mins(15)
         );
     }
 }

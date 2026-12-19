@@ -554,10 +554,10 @@ impl MdnsDiscovery {
         let (tx, rx) = mpsc::channel(32);
         std::thread::spawn(move || {
             while let Some(event) = events.blocking_recv() {
-                if let MdnsEvent::Found(info) = event {
-                    if tx.blocking_send(info).is_err() {
-                        break;
-                    }
+                if let MdnsEvent::Found(info) = event
+                    && tx.blocking_send(info).is_err()
+                {
+                    break;
                 }
             }
         });
@@ -584,10 +584,10 @@ impl MdnsDiscovery {
                     ServiceEvent::ServiceRemoved(_, fullname) => Some(MdnsEvent::Removed(fullname)),
                     _ => None,
                 };
-                if let Some(mapped) = mapped {
-                    if tx.blocking_send(mapped).is_err() {
-                        break;
-                    }
+                if let Some(mapped) = mapped
+                    && tx.blocking_send(mapped).is_err()
+                {
+                    break;
                 }
             }
         });

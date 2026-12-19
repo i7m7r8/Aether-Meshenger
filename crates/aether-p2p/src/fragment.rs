@@ -38,7 +38,7 @@ pub const MAX_UNFRAGMENTED_BYTES: usize = 256 * 1024;
 /// compatibility with receivers that validate chunk size.
 pub const FRAGMENT_CHUNK_BYTES: usize = 32 * 1024;
 /// Max fragments per message: the full `u16` wire field.
-/// 65_535 * 32 KiB ≈ 2 GiB per message — a protocol ceiling,
+/// `65_535` * 32 KiB ≈ 2 GiB per message — a protocol ceiling,
 /// not a usage limit.
 pub const MAX_FRAGMENTS: u16 = u16::MAX;
 /// Max reassembled message size (~2 GiB; see [`MAX_FRAGMENTS`]).
@@ -128,7 +128,7 @@ impl Fragment {
     }
 
     fn validate(&self) -> Result<()> {
-        if self.total < 2 || self.total > MAX_FRAGMENTS {
+        if self.total < 2 {
             return Err(P2pError::Frame(format!(
                 "fragment total {} out of range 2..={MAX_FRAGMENTS}",
                 self.total

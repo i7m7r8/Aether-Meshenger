@@ -28,6 +28,7 @@ use crate::protocol::MAX_STREAMS_PER_CONNECTION;
 /// silently capped a busy peer (group fan-out, parallel
 /// media chunks, backlog sync) well below what the app
 /// layer admits.
+#[expect(clippy::cast_possible_truncation, reason = "1024 fits in u32")]
 pub const MAX_BIDI_STREAMS: u32 = MAX_STREAMS_PER_CONNECTION as u32;
 /// Incoming unidirectional streams: the aether protocol is
 /// bidirectional-only (`accept_bi` is the only accept
@@ -46,6 +47,7 @@ pub const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// file stream at ~33 Mbps on a 300 ms path; 4 MiB keeps
 /// >100 Mbps possible at that RTT, beyond phone uplinks,
 /// so flow control never throttles a legitimate transfer.
+///
 pub const STREAM_RECEIVE_WINDOW: u32 = 4 * 1024 * 1024;
 /// Whole-connection receive window: 16 MiB, so several
 /// parallel streams (media chunks + messages) are not
@@ -96,6 +98,11 @@ pub const DATAGRAM_SEND_BUFFER: usize = 64 * 1024;
 ///   (32): iroh's overrides, already generous.
 /// - GSO segmentation offload on, persistent-congestion
 ///   threshold 3, crypto buffer 16 KiB: correct defaults.
+///
+/// # Panics
+///
+/// Panics if the constant 60s idle timeout is not a valid
+/// QUIC idle timeout (it is; this cannot happen in practice).
 #[must_use]
 pub fn aether_transport_config() -> QuicTransportConfig {
     let mut ack = AckFrequencyConfig::default();

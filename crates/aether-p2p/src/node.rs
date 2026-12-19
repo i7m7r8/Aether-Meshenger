@@ -805,7 +805,11 @@ impl Node {
             diag.lost_packets = diag.lost_packets.saturating_add(totals.lost_packets);
             diag.sent_bytes = diag.sent_bytes.saturating_add(totals.sent_bytes);
             diag.lost_bytes = diag.lost_bytes.saturating_add(totals.lost_bytes);
-            for path in conn.paths().iter().filter(|path| path.is_selected()) {
+            for path in conn
+                .paths()
+                .iter()
+                .filter(|path| iroh::endpoint::Path::is_selected(path))
+            {
                 let stats = path.stats();
                 diag.selected_paths += 1;
                 if path.is_relay() {
@@ -835,14 +839,14 @@ impl Node {
                 // controller is ours (Bbr3Config in
                 // transport.rs); metrics() is the trait
                 // surface, no downcast needed.
-                if let Some(controller) = conn.congestion_state(path.id()) {
-                    if let Some(pacing_bytes_per_sec) = controller.metrics().pacing_rate {
-                        let pacing_bps = pacing_bytes_per_sec.saturating_mul(8);
-                        diag.total_pacing_bps = Some(
-                            diag.total_pacing_bps
-                                .map_or(pacing_bps, |total| total.saturating_add(pacing_bps)),
-                        );
-                    }
+                if let Some(controller) = conn.congestion_state(path.id())
+                    && let Some(pacing_bytes_per_sec) = controller.metrics().pacing_rate
+                {
+                    let pacing_bps = pacing_bytes_per_sec.saturating_mul(8);
+                    diag.total_pacing_bps = Some(
+                        diag.total_pacing_bps
+                            .map_or(pacing_bps, |total| total.saturating_add(pacing_bps)),
+                    );
                 }
             }
         }
@@ -959,7 +963,7 @@ impl Node {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed) ^ u64::from(std::process::id()) << 32;
         match crate::fragment::split(payload, id)? {
-            None => self.send_to(addr, payload).await,
+            None => Box::pin(self.send_to(addr, payload)).await,
             Some(fragments) => {
                 let (mut send, mut recv) = self.open_stream(addr).await?;
                 for fragment in &fragments {
@@ -967,7 +971,11 @@ impl Node {
                 }
                 send.finish()
                     .map_err(|e| P2pError::Transport(e.to_string()))?;
-                let _ = tokio::time::timeout(SEND_DRAIN_TIMEOUT, read_frame(&mut recv)).await;
+                let _ = Box::pin(tokio::time::timeout(
+                    SEND_DRAIN_TIMEOUT,
+                    read_frame(&mut recv),
+                ))
+                .await;
                 Ok(())
             }
         }
@@ -985,7 +993,11 @@ impl Node {
             .map_err(|e| P2pError::Transport(e.to_string()))?;
         // Drain the peer's response stream (if any) until it closes,
         // so the connection is cleanly finished.
-        let _ = tokio::time::timeout(SEND_DRAIN_TIMEOUT, read_frame(&mut recv)).await;
+        let _ = Box::pin(tokio::time::timeout(
+            SEND_DRAIN_TIMEOUT,
+            read_frame(&mut recv),
+        ))
+        .await;
         Ok(())
     }
 
@@ -1002,7 +1014,7 @@ impl Node {
     ///
     /// Returns an error if the operation fails.
     pub async fn send_handshake(&self, addr: EndpointAddr, frame: &HandshakeFrame) -> Result<()> {
-        self.send_to(addr, &frame.to_bytes()).await
+        Box::pin(self.send_to(addr, &frame.to_bytes())).await
     }
 
     /// Deliver a frame into this node's receiver as if it had arrived

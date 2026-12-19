@@ -79,13 +79,13 @@ pub fn parse_binding_response(bytes: &[u8], txid: &[u8; 12]) -> Option<SocketAdd
             body[offset + 2..offset + 4].try_into().ok()?,
         ));
         let value = body.get(offset + 4..offset + 4 + len)?;
-        if attr == ATTR_XOR_MAPPED || attr == ATTR_MAPPED {
-            if let Some(addr) = parse_address_attr(value, attr == ATTR_XOR_MAPPED, txid) {
-                if attr == ATTR_XOR_MAPPED {
-                    return Some(addr);
-                }
-                mapped = Some(addr);
+        if (attr == ATTR_XOR_MAPPED || attr == ATTR_MAPPED)
+            && let Some(addr) = parse_address_attr(value, attr == ATTR_XOR_MAPPED, txid)
+        {
+            if attr == ATTR_XOR_MAPPED {
+                return Some(addr);
             }
+            mapped = Some(addr);
         }
         offset += 4 + len.div_ceil(4) * 4;
     }
@@ -196,12 +196,11 @@ pub async fn discover_reflexive_classified(
     let request = binding_request(txid);
     let mut sent = false;
     for server in servers {
-        if let Ok(mut addrs) = tokio::net::lookup_host(server).await {
-            if let Some(addr) = addrs.find(SocketAddr::is_ipv4) {
-                if socket.send_to(&request, addr).await.is_ok() {
-                    sent = true;
-                }
-            }
+        if let Ok(mut addrs) = tokio::net::lookup_host(server).await
+            && let Some(addr) = addrs.find(SocketAddr::is_ipv4)
+            && socket.send_to(&request, addr).await.is_ok()
+        {
+            sent = true;
         }
     }
     if !sent {

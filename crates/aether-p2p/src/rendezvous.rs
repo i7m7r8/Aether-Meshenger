@@ -398,7 +398,7 @@ impl RendezvousDht {
                     seq: item.seq(),
                 })
             }
-            Ok(Some(_)) | Ok(None) => RecordLookup::NotFound,
+            Ok(Some(_) | None) => RecordLookup::NotFound,
             Err(_) => RecordLookup::TimedOut,
         }
     }
