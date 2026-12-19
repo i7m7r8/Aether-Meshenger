@@ -1302,6 +1302,11 @@ impl GroupCallManager {
         }
     }
 
+    /// Retire one leg's diagnostics record (peer left).
+    pub fn diag_retire_leg(&mut self, peer_id: &str) {
+        self.leg_diag.retire_leg(peer_id);
+    }
+
     /// Classify stuck legs past their deadline (offer
     /// never arrived / no answer / ICE never connected)
     /// and mirror them into session leg states. Legs
@@ -1960,6 +1965,51 @@ mod tests {
     }
 
     #[test]
+    fn leg_diagnostics_expire_mirrors_into_session_and_panel() {
+        use crate::call_diagnostics_app::LegFailureStage;
+        let call_id = Uuid::now_v7();
+        let mut host = GroupCallManager::new();
+        let invitees = members(&["alice", "bob"]);
+        host.start_hosting(call_id, GroupCallKind::Audio, "me", &invitees, 1_000)
+            .unwrap();
+        host.diag_begin_call(call_id, false, Some(3));
+        // Alice's leg: offered, never answered.
+        host.diag_note_leg("alice", true, true, 1_000);
+        host.diag_with_leg("alice", 1_000, |leg| leg.offer_millis = Some(2_000));
+        // Bob's leg: setup failed immediately.
+        host.diag_note_leg("bob", true, false, 1_000);
+        host.diag_fail_leg(
+            "bob",
+            LegFailureStage::SetupFailed,
+            Some("no mic".to_string()),
+            1_500,
+        );
+        assert_eq!(
+            host.session().unwrap().participant("bob").unwrap().leg,
+            LegState::Failed
+        );
+        // Before the deadline alice is untouched.
+        assert!(host.diag_expire_legs(30_000).is_empty());
+        let newly = host.diag_expire_legs(63_000);
+        assert_eq!(newly, members(&["alice"]));
+        assert_eq!(
+            host.session().unwrap().participant("alice").unwrap().leg,
+            LegState::Failed
+        );
+        let (code, panel) = host.leg_diag_panel(false, |id| id.to_string());
+        assert_eq!(code, "leg-no-answer");
+        assert!(panel.contains("2 of 2 leg(s) failed"), "{panel}");
+        assert!(panel.contains("alice · leg-no-answer"), "{panel}");
+        assert!(panel.contains("bob · leg-setup-failed"), "{panel}");
+        let report = host.leg_diag_report(false).expect("report");
+        assert!(!report.contains("alice"), "{report}");
+        assert!(!report.contains("bob"), "{report}");
+        // Ending the call keeps the failure panel.
+        host.end();
+        assert!(host.leg_diag_report(false).is_some());
+    }
+
+    #[test]
     fn pending_invite_expires_and_reinvite_keeps_the_clock() {
         let call_id = Uuid::now_v7();
         let invite = |received_millis: u64| PendingGroupInvite {
@@ -2439,6 +2489,52 @@ fn verify_frame_from(state: &AppState, peer_id: &str, frame: &GroupCallFrame) ->
     true
 }
 
+/// Begin leg-diagnostics records for this call and attach
+/// the settings facts (STUN / TURN / always-relay) read
+/// once, exactly like the 1:1 diagnostics record.
+fn diag_begin_call(state: &AppState, call_id: Uuid, video: bool, roster_size: usize) {
+    let settings = state.store.settings().ok();
+    let use_stun = state
+        .extra_settings
+        .lock()
+        .is_ok_and(|guard| guard.use_stun);
+    let turn_configured = settings
+        .as_ref()
+        .is_some_and(|settings| !settings.turn_url.trim().is_empty());
+    let always_relay = settings
+        .as_ref()
+        .is_some_and(|settings| settings.turn_relay_only);
+    if let Ok(mut manager) = state.group_call.lock() {
+        manager.diag_begin_call(call_id, video, Some(roster_size));
+        manager.diag_set_settings(use_stun, turn_configured, always_relay);
+    }
+}
+
+/// Mutate one leg's diagnostics record, if the manager
+/// lock is available (diagnostics never block signalling).
+fn diag_with_leg(
+    state: &AppState,
+    peer_id: &str,
+    f: impl FnOnce(&mut crate::call_diagnostics_app::GroupLegDiag),
+) {
+    if let Ok(mut manager) = state.group_call.lock() {
+        manager.diag_with_leg(peer_id, now_millis(), f);
+    }
+}
+
+/// Record a leg failure (book + session leg state move
+/// together inside the manager).
+fn diag_fail_leg(
+    state: &AppState,
+    peer_id: &str,
+    stage: crate::call_diagnostics_app::LegFailureStage,
+    error: Option<String>,
+) {
+    if let Ok(mut manager) = state.group_call.lock() {
+        manager.diag_fail_leg(peer_id, stage, error, now_millis());
+    }
+}
+
 /// Send one group-call frame to a peer; `false` only on a
 /// definite delivery failure. Invite / roster-signal frames
 /// are hybrid-signed for this recipient first.
@@ -2494,7 +2590,14 @@ fn spawn_leg_ice_forwarder(
             // as every other leg message. A candidate gathered
             // before the leg offer is known cannot seal (no
             // offer binding yet) and is dropped, not sent bare.
-            send_leg_signal(&state, &peer_id, call_id, signal).await;
+            // Diagnostics count candidate types only; the
+            // candidate string itself is never stored.
+            if let CallSignaling::IceCandidate(json) = &signal {
+                diag_with_leg(&state, &peer_id, |leg| leg.note_local_candidate(json));
+            }
+            if !send_leg_signal(&state, &peer_id, call_id, signal).await {
+                diag_with_leg(&state, &peer_id, |leg| leg.local_send_failed += 1);
+            }
         }
     });
 }
@@ -2515,15 +2618,30 @@ async fn create_leg(
     we_offer: bool,
     first_leg: bool,
 ) -> Result<(), String> {
+    if let Ok(mut manager) = state.group_call.lock() {
+        manager.diag_note_leg(peer_id, we_offer, first_leg, now_millis());
+    }
+    // Setup failure stage depends on our role: failing to
+    // build a leg we must answer on is an answer failure.
+    let setup_stage = if we_offer {
+        crate::call_diagnostics_app::LegFailureStage::SetupFailed
+    } else {
+        crate::call_diagnostics_app::LegFailureStage::AnswerSetupFailed
+    };
     let (signalling_tx, signalling_rx) = tokio::sync::mpsc::channel::<CallSignaling>(32);
     let media_kind = match kind {
         GroupCallKind::Video => MediaKind::Video,
         GroupCallKind::Audio => MediaKind::Audio,
     };
     let pc = if first_leg {
-        let pc = setup_call_media(state, signalling_tx, media_kind)
-            .await
-            .map_err(|e| e.to_string())?;
+        let pc = match setup_call_media(state, signalling_tx, media_kind).await {
+            Ok(pc) => pc,
+            Err(e) => {
+                let error = e.to_string();
+                diag_fail_leg(state, peer_id, setup_stage, Some(error.clone()));
+                return Err(error);
+            }
+        };
         if let Some(pipeline) = state
             .media_pipeline
             .lock()
@@ -2540,15 +2658,29 @@ async fn create_leg(
             .ok()
             .and_then(|manager| manager.leg_connected_flag(peer_id));
         let sink = RemoteTrackSink::new();
-        let pc = create_peer_connection_configured(
+        let pc = match create_peer_connection_configured(
             Some(signalling_tx),
             Some(sink.clone()),
             connected,
             &ice_config_from_settings(state),
         )
         .await
-        .map_err(|e| e.to_string())?;
-        let audio_track = add_audio_track(&pc).await.map_err(|e| e.to_string())?;
+        {
+            Ok(pc) => pc,
+            Err(e) => {
+                let error = e.to_string();
+                diag_fail_leg(state, peer_id, setup_stage, Some(error.clone()));
+                return Err(error);
+            }
+        };
+        let audio_track = match add_audio_track(&pc).await {
+            Ok(track) => track,
+            Err(e) => {
+                let error = e.to_string();
+                diag_fail_leg(state, peer_id, setup_stage, Some(error.clone()));
+                return Err(error);
+            }
+        };
         let video_track = if kind == GroupCallKind::Video {
             match add_video_track(&pc).await {
                 Ok(track) => Some(track),
@@ -2556,6 +2688,7 @@ async fn create_leg(
                     warn!(
                         "group leg video track failed for {peer_id}: {e}; leg continues audio-only"
                     );
+                    diag_with_leg(state, peer_id, |leg| leg.degraded_audio_only = true);
                     None
                 }
             }
@@ -2582,6 +2715,7 @@ async fn create_leg(
             }
             None => {
                 warn!("group leg for {peer_id} has no media pipeline; media not wired");
+                diag_with_leg(state, peer_id, |leg| leg.media_unwired = true);
             }
         }
         pc
@@ -2592,9 +2726,33 @@ async fn create_leg(
     arm_relay_tree(state);
     spawn_leg_ice_forwarder(state, signalling_rx, peer_id.to_string(), call_id);
     if we_offer {
-        let offer = create_offer(&pc).await.map_err(|e| e.to_string())?;
-        if !send_leg_signal(state, peer_id, call_id, CallSignaling::Offer(offer)).await {
-            return Err(format!("could not deliver group leg offer to {peer_id}"));
+        let offer = match create_offer(&pc).await {
+            Ok(offer) => offer,
+            Err(e) => {
+                let error = e.to_string();
+                diag_fail_leg(
+                    state,
+                    peer_id,
+                    crate::call_diagnostics_app::LegFailureStage::SetupFailed,
+                    Some(error.clone()),
+                );
+                return Err(error);
+            }
+        };
+        if send_leg_signal(state, peer_id, call_id, CallSignaling::Offer(offer)).await {
+            diag_with_leg(state, peer_id, |leg| {
+                if leg.offer_millis.is_none() {
+                    leg.offer_millis = Some(now_millis());
+                }
+            });
+        } else {
+            diag_fail_leg(
+                state,
+                peer_id,
+                crate::call_diagnostics_app::LegFailureStage::OfferUndeliverable,
+                None,
+            );
+            return Err("could not deliver group leg offer".to_string());
         }
     }
     Ok(())
@@ -2787,6 +2945,7 @@ pub fn start_group_call(state: &Arc<AppState>, video: bool) -> Result<(), String
         .lock()
         .map_err(|_| "group call state unavailable".to_string())?
         .start_hosting(call_id, kind, &state.local_peer_id, &invitees, now_millis())?;
+    diag_begin_call(state, call_id, video, invitees.len() + 1);
     // Call history: track the group call from hosting;
     // end / failure paths finish it.
     crate::calls_app::begin(
@@ -2850,6 +3009,9 @@ pub fn start_group_call(state: &Arc<AppState>, video: bool) -> Result<(), String
                     send_frame(&state_for_work, invitee, frame).await;
                 }
             }
+        }
+        if let Ok(mut manager) = state_for_work.group_call.lock() {
+            manager.diag_note_invite_reached(reached);
         }
         if reached == 0 {
             #[cfg(target_os = "android")]
@@ -3009,6 +3171,12 @@ pub fn accept_group_invite(state: &Arc<AppState>) -> Result<bool, String> {
             return Err(e);
         }
     };
+    diag_begin_call(
+        state,
+        invite.call_id,
+        invite.call_kind == GroupCallKind::Video,
+        invite.members.len(),
+    );
     crate::calls_app::note_group_answered(state, invite.call_id);
     // Foreground call service on join, same as hosting
     // above and 1:1 answering.
@@ -3795,14 +3963,21 @@ async fn handle_leg_signal(
     }
     match signal {
         CallSignaling::Offer(offer) => {
+            diag_with_leg(state, peer_id, |leg| {
+                if leg.offer_millis.is_none() {
+                    leg.offer_millis = Some(now_millis());
+                }
+            });
             // Ensure a leg exists, then answer on it.
             let existing = state.group_call.lock().ok().and_then(|m| m.leg_pc(peer_id));
             let pc = match existing {
                 Some(pc) => pc,
                 None => {
                     if let Err(e) = create_leg(state, peer_id, call_id, kind, false, false).await {
+                        // create_leg recorded the failure
+                        // stage; refresh so the panel shows.
                         warn!("group leg create failed for {peer_id}: {e}");
-                        return false;
+                        return true;
                     }
                     let Some(pc) = state.group_call.lock().ok().and_then(|m| m.leg_pc(peer_id))
                     else {
@@ -3820,14 +3995,44 @@ async fn handle_leg_signal(
                     }
                     // Candidates that overtook the leg offer
                     // apply now its remote description is set.
-                    crate::flush_early_ice_to(state, &format!("group:{call_id}:{peer_id}"), &pc)
-                        .await;
-                    send_leg_signal(state, peer_id, call_id, CallSignaling::Answer(answer)).await;
+                    let (applied, total) = crate::flush_early_ice_to(
+                        state,
+                        &format!("group:{call_id}:{peer_id}"),
+                        &pc,
+                    )
+                    .await;
+                    if total > applied {
+                        diag_with_leg(state, peer_id, |leg| {
+                            leg.remote_apply_failed +=
+                                u32::try_from(total - applied).unwrap_or(u32::MAX);
+                        });
+                    }
+                    if send_leg_signal(state, peer_id, call_id, CallSignaling::Answer(answer)).await
+                    {
+                        diag_with_leg(state, peer_id, |leg| {
+                            if leg.answer_millis.is_none() {
+                                leg.answer_millis = Some(now_millis());
+                            }
+                        });
+                    } else {
+                        diag_fail_leg(
+                            state,
+                            peer_id,
+                            crate::call_diagnostics_app::LegFailureStage::AnswerUndeliverable,
+                            None,
+                        );
+                    }
                     true
                 }
                 Err(e) => {
                     warn!("group leg answer failed for {peer_id}: {e}");
-                    false
+                    diag_fail_leg(
+                        state,
+                        peer_id,
+                        crate::call_diagnostics_app::LegFailureStage::AnswerSetupFailed,
+                        Some(e.to_string()),
+                    );
+                    true
                 }
             }
         }
@@ -3837,6 +4042,11 @@ async fn handle_leg_signal(
             };
             match handle_answer(&pc, &answer).await {
                 Ok(()) => {
+                    diag_with_leg(state, peer_id, |leg| {
+                        if leg.answer_millis.is_none() {
+                            leg.answer_millis = Some(now_millis());
+                        }
+                    });
                     if let Ok(mut manager) = state.group_call.lock() {
                         if let Some(session) = manager.session_mut() {
                             let _ = session.set_leg(peer_id, LegState::Connecting);
@@ -3844,13 +4054,29 @@ async fn handle_leg_signal(
                     }
                     // Candidates that overtook the leg answer
                     // were held; apply them now.
-                    crate::flush_early_ice_to(state, &format!("group:{call_id}:{peer_id}"), &pc)
-                        .await;
+                    let (applied, total) = crate::flush_early_ice_to(
+                        state,
+                        &format!("group:{call_id}:{peer_id}"),
+                        &pc,
+                    )
+                    .await;
+                    if total > applied {
+                        diag_with_leg(state, peer_id, |leg| {
+                            leg.remote_apply_failed +=
+                                u32::try_from(total - applied).unwrap_or(u32::MAX);
+                        });
+                    }
                     true
                 }
                 Err(e) => {
                     warn!("group leg answer apply failed for {peer_id}: {e}");
-                    false
+                    diag_fail_leg(
+                        state,
+                        peer_id,
+                        crate::call_diagnostics_app::LegFailureStage::AnswerApplyFailed,
+                        Some(e.to_string()),
+                    );
+                    true
                 }
             }
         }
@@ -3861,15 +4087,42 @@ async fn handle_leg_signal(
             // Hold it for the flush on offer-answer / answer
             // instead of dropping the pair the leg may need.
             let key = format!("group:{call_id}:{peer_id}");
+            // Candidate types counted for diagnostics; the
+            // string (with its IP) is never stored.
+            let note_remote = |held: bool| {
+                diag_with_leg(state, peer_id, |leg| {
+                    leg.note_remote_candidate(&json, held);
+                });
+            };
             let Some(pc) = state.group_call.lock().ok().and_then(|m| m.leg_pc(peer_id)) else {
-                return crate::buffer_early_ice(state, &key, &json);
+                let held = crate::buffer_early_ice(state, &key, &json);
+                note_remote(held);
+                if !held {
+                    diag_with_leg(state, peer_id, |leg| leg.remote_dropped += 1);
+                }
+                return held;
             };
             match handle_ice_candidate(&pc, &json).await {
-                Ok(()) => true,
-                Err(_) => crate::buffer_early_ice(state, &key, &json),
+                Ok(()) => {
+                    note_remote(false);
+                    true
+                }
+                Err(_) => {
+                    let held = crate::buffer_early_ice(state, &key, &json);
+                    note_remote(held);
+                    if !held {
+                        diag_with_leg(state, peer_id, |leg| leg.remote_dropped += 1);
+                    }
+                    held
+                }
             }
         }
         CallSignaling::Hangup => {
+            // Peer left this leg: retire its diagnostics
+            // record so it can never expire into a failure.
+            if let Ok(mut manager) = state.group_call.lock() {
+                manager.diag_retire_leg(peer_id);
+            }
             crate::clear_early_ice(state, &format!("group:{call_id}:{peer_id}"));
             if let Some(pipeline) = state
                 .media_pipeline
@@ -3900,11 +4153,14 @@ async fn handle_leg_signal(
 }
 
 /// Poll leg ICE flags into leg states (called from the node
-/// task tick): a leg whose flag flipped is Connected.
+/// task tick): a leg whose flag flipped is Connected, and
+/// a leg stuck past its connect deadline is classified
+/// failed with its diagnostics stage. Returns `true` when
+/// the call UI should refresh.
 /// Also feeds mixer/mic audio levels into the core's
 /// active-speaker tracking, so tile order and the speaking
 /// marker follow real voices.
-pub fn poll_group_legs(state: &Arc<AppState>) {
+pub fn poll_group_legs(state: &Arc<AppState>) -> bool {
     if let Some(pipeline) = state
         .media_pipeline
         .lock()
@@ -3927,9 +4183,9 @@ pub fn poll_group_legs(state: &Arc<AppState>) {
         }
     }
     let mut any_connected = false;
-    {
+    let newly_failed = {
         let Ok(mut manager) = state.group_call.lock() else {
-            return;
+            return false;
         };
         let peers = manager.leg_peers();
         for peer in peers {
@@ -3937,10 +4193,15 @@ pub fn poll_group_legs(state: &Arc<AppState>) {
                 .leg_connected_flag(&peer)
                 .is_some_and(|flag| flag.load(Ordering::SeqCst));
             if connected {
+                manager.diag_with_leg(&peer, now_millis(), |leg| {
+                    if leg.connected_millis.is_none() {
+                        leg.connected_millis = Some(now_millis());
+                    }
+                });
                 if let Some(session) = manager.session_mut() {
                     if session
                         .participant(&peer)
-                        .is_some_and(|p| p.leg == LegState::Connecting)
+                        .is_some_and(|p| matches!(p.leg, LegState::Invited | LegState::Connecting))
                     {
                         let _ = session.set_leg(&peer, LegState::Connected);
                         any_connected = true;
@@ -3948,6 +4209,14 @@ pub fn poll_group_legs(state: &Arc<AppState>) {
                 }
             }
         }
+        // Stuck legs classify here instead of sitting at
+        // "connecting" forever: offer never arrived / no
+        // answer / ICE never connected, mirrored into the
+        // session leg state and the diagnostics panel.
+        manager.diag_expire_legs(now_millis())
+    };
+    for peer in &newly_failed {
+        warn!("group leg to {peer} failed: stuck past its connect deadline");
     }
     if any_connected {
         crate::calls_app::note_group_connected(state);
@@ -3996,6 +4265,7 @@ pub fn poll_group_legs(state: &Arc<AppState>) {
             }
         });
     }
+    any_connected || !newly_failed.is_empty()
 }
 
 /// Localised equivocation banner body. Pure so both
@@ -4204,6 +4474,30 @@ pub fn group_call_ui_text(state: &AppState) -> (String, String, String, String) 
         verified_packets,
     );
     (roster, limit, warning, authorship)
+}
+
+/// Leg-diagnostics panel state for the call screen:
+/// (stage code, localised summary), both empty when no
+/// leg of the latest group call failed.
+#[must_use]
+pub fn group_leg_diagnostics_text(state: &AppState) -> (&'static str, String) {
+    state
+        .group_call
+        .lock()
+        .map_or(("", String::new()), |manager| {
+            manager.leg_diag_panel(crate::is_bn(state), |id| display_name_for(state, id))
+        })
+}
+
+/// Copyable anonymised leg-diagnostics report for the
+/// latest group call, when a leg failed.
+#[must_use]
+pub fn group_leg_diagnostics_report(state: &AppState) -> Option<String> {
+    state
+        .group_call
+        .lock()
+        .ok()
+        .and_then(|manager| manager.leg_diag_report(crate::is_bn(state)))
 }
 
 /// One remote tile as the call screen renders it: identity,
