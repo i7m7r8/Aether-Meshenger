@@ -92,3 +92,49 @@ starting with segmented controls and attach tray.
   every animate duration, typing dots still, bottom-sheet
   close instant. Platform animator-duration scale is not
   read (no Slint API); in-app toggle is the substitute.
+
+## Follow-up slice (2026-12-19, Signal gap re-audit)
+
+The tree had grown to 348 TouchAreas since the first pass;
+re-scan found four gap classes, all fixed in app.slint /
+strings.slint:
+
+- **Text fields**: 29 of 48 `TextInput`s had no
+  `accessible-label` (placeholder was a sibling `Text`, never
+  associated). All 48 now labelled EN+BN, reusing the visible
+  placeholder/section string; 4 new strings where none existed
+  (`a11y-rename-contact`, `a11y-max-video-quality`,
+  `a11y-profile-start`, `a11y-profile-end`). Poll options are
+  numbered (`Option 1`…), as Signal announces them.
+- **Tab selected state**: 25 of 35 `tab`-role controls
+  (calls row, call filter, channel visibility/join/comments,
+  theme, language, video quality, app-lock timeout, presence /
+  username / story privacy, gallery tabs) announced no
+  selected state. All now carry `accessible-item-selected`
+  bound to the same condition that paints the highlight.
+- **Live regions**: only the typing bubble was a live region;
+  every status/error line (32: unlock/chats/contacts/groups/
+  call/settings/story/media errors, DHT/mDNS/push/relay/
+  profile/backup statuses, QR scan, canvas) was silent to a
+  screen reader. Now `accessible-role: text` +
+  `accessible-live-region: polite`. `lan-status` deliberately
+  excluded — persistent diagnostics would chatter.
+- **Disabled state**: 14 TouchAreas with `enabled:` had no
+  `accessible-enabled` mirror (message media/voice/poll
+  actions in selection mode, QR scan while scanning); the
+  chat security line announced as a button even in group
+  chats where it is not tappable. All mirrored now.
+- **Identical labels**: story background swatches and
+  whiteboard colour/width chips all announced the same label;
+  now numbered, and story swatches carry `accessible-checked`.
+- **Touch targets**: segmented tabs (theme/language/font-size
+  40px visual in a 52px track; app-lock timeout, presence /
+  username / story privacy 40px) now have 48–52px hit areas
+  expanded beyond the visual, switch-style. Folder chips
+  (40px, horizontal Flickable) and attach-tray/emoji cells
+  remain below 48 — expanding those steals neighbour taps.
+
+Verification: static re-scan — 0 unlabelled TextInputs,
+0 tabs without selected state, brace/paren balance 0, all
+new S keys present EN+BN. Integrated compile/CI + TalkBack
+device pass still owed (see Still owed above).

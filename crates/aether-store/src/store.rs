@@ -260,7 +260,7 @@ fn word_index_keys(message: &MessageRecord) -> Vec<String> {
 pub struct Store {
     db: Database,
     key: std::sync::Mutex<[u8; 32]>,
-    #[allow(dead_code)]
+    #[expect(dead_code)]
     path: PathBuf,
     /// Bumped after every successful contact write/delete
     /// and backup restore (see [`Store::contacts_generation`]).
@@ -468,8 +468,13 @@ impl Store {
         rand::rngs::SysRng
             .try_fill_bytes(&mut salt)
             .expect("OS random source unavailable");
-        let new_key =
-            Zeroizing::new(derive_passphrase_key(passphrase, &salt, ARGON2_M_KIB, ARGON2_T, ARGON2_P)?);
+        let new_key = Zeroizing::new(derive_passphrase_key(
+            passphrase,
+            &salt,
+            ARGON2_M_KIB,
+            ARGON2_T,
+            ARGON2_P,
+        )?);
         let header = StoreHeader::sealed(
             HEADER_MODE_PASSPHRASE,
             salt,
@@ -1565,8 +1570,7 @@ impl Store {
             }
             let prefix = format!("{message_id}:");
             for key in self.index_keys_with_prefix(PENDING_REACTIONS, &prefix)? {
-                if let Some(record) =
-                    self.get::<PendingReactionRecord>(PENDING_REACTIONS, &key)?
+                if let Some(record) = self.get::<PendingReactionRecord>(PENDING_REACTIONS, &key)?
                     && record.message_id == message_id
                     && record.attempts >= 1
                 {

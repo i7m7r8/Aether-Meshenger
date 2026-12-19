@@ -139,8 +139,9 @@ no shared canvas; Jami has no group whiteboard.
   set, and index/total are progress diagnostics only.
 - Erase tombstones are kept until the next clear; a board that
   is never cleared keeps one UUID per erased stroke.
-- No per-item colour/size change or move after placement
-  (erase + re-place instead). Text labels
+- No per-item colour change after placement (erase +
+  re-place instead); labels and shapes move/resize with
+  the Move tool (below). Text labels
   render with the device font, so exact glyph shapes vary
   by phone; position/size/colour/content converge exactly.
   PNG export omits text labels (no font rasteriser); SVG
@@ -174,3 +175,33 @@ no shared canvas; Jami has no group whiteboard.
   op kind as an unknown whiteboard op variant only if
   their parser tolerates it — in practice they drop the
   frame and converge via snapshot on next open.
+
+- Shape move/resize: the Move tool also grabs your own
+  shapes — a filled shape by its interior, an unfilled
+  one by its outline (hit distance to the same outline
+  polylines every renderer uses; a label on top wins a
+  tie). Dragging previews locally (geometry clamped so
+  the whole shape stays on the board, size/direction
+  preserved) and fans one `ShapeTransform` op out on
+  pointer-up; Smaller/Bigger scale the selected shape
+  about its centre by 5/4 / 4/5 (board-clamped,
+  degenerate steps send nothing). Placing a shape
+  selects it, so resize works immediately. Author-only,
+  same rule as erase; kind/colour/width/filled never
+  change in a transform. Core is last-writer-wins by
+  `transform_millis` with a deterministic (start, end)
+  tie-break; a transform arriving before its shape is
+  held in `pending_shape_transforms` (author and
+  closed-shape geometry re-checked on landing, so a
+  foreign/degenerate pending transform never applies),
+  duplicate placement never rewinds moved geometry, and
+  snapshot merge carries shape geometry without
+  rewinding a newer transform. Capability
+  `whiteboard_shape_transform` advertised; old
+  boards/snapshots without
+  `transform_millis`/`pending_shape_transforms` still
+  load (`#[serde(default)]`), older builds drop the
+  unknown op and converge via snapshot on next open.
+  Selected shape renders with a translucent halo.
+  Device proof owed: two-phone shape drag + resize
+  (filled/unfilled grab, label-over-shape tie), BN+EN.

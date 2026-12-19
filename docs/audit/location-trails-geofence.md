@@ -492,8 +492,10 @@ end to end (Java helper → JNI → core → UI → geofence):
   proof radius proves nothing, speed/heading jitter
   refusal, label ceil. Java has no unit harness here;
   integrated compile/test + manual CI is the verdict
-  (parallel build contention), especially
-  `isFromMockProvider` against the SDK 37 compile target.
+  (parallel build contention). The Java helper does
+  compile warning-free (`-Xlint:all`) against the local
+  SDK 36 android.jar, using `isMock()` on API 31+ with the
+  deprecated fallback suppressed below that.
   Two-phone proof owed: indoor first fix no longer shares
   at hundreds of metres when a better fix follows, stale
   panel fix refuses, arrival alert still fires on a real
