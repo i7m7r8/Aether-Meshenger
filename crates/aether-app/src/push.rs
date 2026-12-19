@@ -31,7 +31,10 @@ use std::sync::Arc;
 #[cfg(target_os = "android")]
 use std::sync::Mutex;
 
-use aether_push::{LocalNotifier, PushEndpoint, PushManager, RingtonePlayer};
+use aether_push::{
+    LocalNotifier, NotificationLabels, NotificationRequest, PushEndpoint, PushManager,
+    RingtonePlayer,
+};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -95,6 +98,40 @@ pub enum PushEvent {
 /// and the forwarder thread owns the receive end.
 #[cfg(target_os = "android")]
 static PUSH_EVENT_TX: Mutex<Option<std::sync::mpsc::Sender<PushEvent>>> = Mutex::new(None);
+
+/// A notification action the user took in the shade (Signal-style
+/// Reply / Mark as read / tap-to-open), delivered by the Java
+/// `NotificationActionReceiver` / `NotificationOpenActivity`
+/// natives, or replayed from the pending-actions queue when the
+/// process was dead at action time.
+#[cfg(target_os = "android")]
+#[derive(Clone, Debug)]
+pub enum NotificationAction {
+    /// Reply typed in the notification shade.
+    Reply {
+        /// Conversation to reply into.
+        conversation_id: String,
+        /// The typed reply text.
+        text: String,
+    },
+    /// Mark-as-read tapped.
+    MarkRead {
+        /// Conversation to mark read.
+        conversation_id: String,
+    },
+    /// Notification tapped: open this conversation.
+    Open {
+        /// Conversation to open.
+        conversation_id: String,
+    },
+}
+
+/// Channel the notification-action natives forward into; the
+/// action thread in [`start_push`] owns the receive end. A std
+/// channel for the same reason as `PUSH_EVENT_TX`.
+#[cfg(target_os = "android")]
+static NOTIFICATION_ACTION_TX: Mutex<Option<std::sync::mpsc::Sender<NotificationAction>>> =
+    Mutex::new(None);
 
 /// Whether the `PushReceiver` natives were registered this
 /// process lifetime (registration is once; a second activity
@@ -192,7 +229,37 @@ pub fn start_push(state: &Arc<AppState>) {
                     handle_push_event(&state_clone, event).await;
                 });
             }
+        }); // Notification-action thread: Reply sends block on the
+        // P2P dial (bounded, queued at worst), so actions run on
+        // their own thread, never the runtime or a binder thread.
+        let (action_tx, action_rx) = std::sync::mpsc::channel::<NotificationAction>();
+        if let Ok(mut guard) = NOTIFICATION_ACTION_TX.lock() {
+            *guard = Some(action_tx);
+        }
+        let state_for_actions = state.clone();
+        std::thread::spawn(move || {
+            while let Ok(action) = action_rx.recv() {
+                handle_notification_action(&state_for_actions, action);
+            }
         });
+        // Actions taken while the process was dead (queued by the
+        // Java receiver) and a cold-start notification tap (launch
+        // extra) replay now that the store is open and unlocked.
+        for (kind, conversation_id, text) in consume_pending_notification_actions() {
+            match kind.as_str() {
+                "reply" => forward_notification_action(NotificationAction::Reply {
+                    conversation_id,
+                    text,
+                }),
+                "mark_read" => {
+                    forward_notification_action(NotificationAction::MarkRead { conversation_id })
+                }
+                _ => {}
+            }
+        }
+        if let Some(conversation_id) = consume_launch_conversation_id() {
+            forward_notification_action(NotificationAction::Open { conversation_id });
+        }
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -414,9 +481,11 @@ fn notifications_enabled(state: &AppState) -> bool {
 }
 
 /// Notify for one incoming message, when the decision says so.
-/// The title is the sender's display name (or the group title);
-/// the body is always the generic "New message" — never message
-/// content. Called from the message path for 1:1 messages
+/// Signal-style: one grouped notification per conversation with
+/// Reply / Mark-as-read actions and EN/BN labels. The title is
+/// the sender's display name (or the group title); the body is
+/// always the generic "New message" — never message content.
+/// Called from the message path for 1:1 messages
 /// (`group_title` is `None`) and group messages (the group title).
 pub fn notify_for_incoming_message(
     state: &AppState,
@@ -440,11 +509,33 @@ pub fn notify_for_incoming_message(
         blocked,
     }) {
         aether_push::NotificationDecision::Show => {
-            let title =
-                group_title.map_or_else(|| crate::display_name_for(state, peer_id), str::to_string);
-            state
-                .push
-                .notify_message(&title, "New message", conversation_id);
+            let sender_name = crate::display_name_for(state, peer_id);
+            let record = crate::conversation_record(state, conversation_id);
+            let is_group = group_title.is_some()
+                || record
+                    .as_ref()
+                    .is_some_and(|r| matches!(r.kind.as_str(), "group" | "channel"));
+            let title = group_title.map_or_else(|| sender_name.clone(), str::to_string);
+            // Channels are admin-post-only: a subscriber replying
+            // from the shade would only error, so no Reply action
+            // there (Mark as read still applies via the tap).
+            let is_channel = record.as_ref().is_some_and(|r| r.kind == "channel");
+            state.push.notify_request(NotificationRequest {
+                title,
+                body: crate::tr(state, "New message", "নতুন বার্তা").to_string(),
+                conversation_id: conversation_id.to_string(),
+                sender_name,
+                is_group,
+                unread_count: record.map_or(1, |r| r.unread_count.max(1)),
+                allow_reply: !is_channel,
+                labels: NotificationLabels {
+                    reply: crate::tr(state, "Reply", "উত্তর দিন").to_string(),
+                    reply_hint: crate::tr(state, "Reply…", "উত্তর লিখুন…").to_string(),
+                    mark_read: crate::tr(state, "Mark as read", "পঠিত হিসেবে চিহ্নিত করুন")
+                        .to_string(),
+                    summary: crate::tr(state, "New messages", "নতুন বার্তা").to_string(),
+                },
+            });
         }
         aether_push::NotificationDecision::Suppress(reason) => {
             info!("push: no notification for {conversation_id} ({reason})");
@@ -492,8 +583,12 @@ pub struct AndroidNotifier;
 
 #[cfg(target_os = "android")]
 impl LocalNotifier for AndroidNotifier {
-    fn notify_message(&self, title: &str, body: &str, _conversation_id: &str) -> bool {
-        show_message_notification(title, body)
+    fn notify_request(&self, request: &NotificationRequest) -> bool {
+        show_conversation_notification(request)
+    }
+
+    fn cancel_conversation(&self, conversation_id: &str) -> bool {
+        cancel_conversation_notification(conversation_id)
     }
 }
 
@@ -638,25 +733,43 @@ fn call_push_connector_bool(method: &str, distributor: &str, token: &str) -> boo
     }
 }
 
-/// Show a message notification through `PushNotifications`.
+/// Show the Signal-style conversation notification through
+/// `PushNotifications.showConversationNotification`.
 #[cfg(target_os = "android")]
 #[must_use]
-pub fn show_message_notification(title: &str, body: &str) -> bool {
+pub fn show_conversation_notification(request: &NotificationRequest) -> bool {
     let Some(outcome) = with_android_vm(|vm, activity_raw| {
         vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
             // Safety: as in `discover_distributors`.
             let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
             let class = env.find_class(jni::jni_str!("org/aether/PushNotifications"))?;
-            let title = env.new_string(title)?;
-            let body = env.new_string(body)?;
+            let title = env.new_string(&request.title)?;
+            let body = env.new_string(&request.body)?;
+            let conversation_id = env.new_string(&request.conversation_id)?;
+            let sender_name = env.new_string(&request.sender_name)?;
+            let reply = env.new_string(&request.labels.reply)?;
+            let reply_hint = env.new_string(&request.labels.reply_hint)?;
+            let mark_read = env.new_string(&request.labels.mark_read)?;
+            let summary = env.new_string(&request.labels.summary)?;
             env.call_static_method(
                 class,
-                jni::jni_str!("showMessageNotification"),
-                jni::jni_sig!("(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)Z"),
+                jni::jni_str!("showConversationNotification"),
+                jni::jni_sig!("(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZZILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Z"),
                 &[
                     jni::objects::JValue::Object(activity.as_ref()),
                     jni::objects::JValue::Object(title.as_ref()),
                     jni::objects::JValue::Object(body.as_ref()),
+                    jni::objects::JValue::Object(conversation_id.as_ref()),
+                    jni::objects::JValue::Object(sender_name.as_ref()),
+                    jni::objects::JValue::Bool(request.is_group),
+                    jni::objects::JValue::Bool(request.allow_reply),
+                    jni::objects::JValue::Int(
+                        i32::try_from(request.unread_count).unwrap_or(i32::MAX),
+                    ),
+                    jni::objects::JValue::Object(reply.as_ref()),
+                    jni::objects::JValue::Object(reply_hint.as_ref()),
+                    jni::objects::JValue::Object(mark_read.as_ref()),
+                    jni::objects::JValue::Object(summary.as_ref()),
                 ],
             )?
             .z()
@@ -667,7 +780,41 @@ pub fn show_message_notification(title: &str, body: &str) -> bool {
     match outcome {
         Ok(value) => value,
         Err(error) => {
-            warn!("push: showMessageNotification failed: {error}");
+            warn!("push: showConversationNotification failed: {error}");
+            false
+        }
+    }
+}
+
+/// Cancel one conversation's notification through
+/// `PushNotifications.cancelConversationNotification`.
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn cancel_conversation_notification(conversation_id: &str) -> bool {
+    let Some(outcome) = with_android_vm(|vm, activity_raw| {
+        vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
+            // Safety: as in `discover_distributors`.
+            let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+            let class = env.find_class(jni::jni_str!("org/aether/PushNotifications"))?;
+            let conversation_id = env.new_string(conversation_id)?;
+            env.call_static_method(
+                class,
+                jni::jni_str!("cancelConversationNotification"),
+                jni::jni_sig!("(Landroid/content/Context;Ljava/lang/String;)Z"),
+                &[
+                    jni::objects::JValue::Object(activity.as_ref()),
+                    jni::objects::JValue::Object(conversation_id.as_ref()),
+                ],
+            )?
+            .z()
+        })
+    }) else {
+        return false;
+    };
+    match outcome {
+        Ok(value) => value,
+        Err(error) => {
+            warn!("push: cancelConversationNotification failed: {error}");
             false
         }
     }
@@ -785,6 +932,42 @@ pub fn register_push_natives() {
         ];
         unsafe {
             env.register_native_methods(class, &methods)?;
+        }
+        // Notification actions (Reply / Mark as read) and
+        // tap-to-open natives, same registration pattern.
+        let action_class =
+            env.find_class(jni::jni_str!("org/aether/NotificationActionReceiver"))?;
+        // Safety: signatures match the Java declarations exactly.
+        let action_methods = [
+            unsafe {
+                jni::NativeMethod::from_raw_parts(
+                    jni::jni_str!("nativeOnNotificationReply"),
+                    jni::jni_str!("(Ljava/lang/String;Ljava/lang/String;)V"),
+                    notification_reply_native as *mut std::ffi::c_void,
+                )
+            },
+            unsafe {
+                jni::NativeMethod::from_raw_parts(
+                    jni::jni_str!("nativeOnNotificationMarkRead"),
+                    jni::jni_str!("(Ljava/lang/String;)V"),
+                    notification_mark_read_native as *mut std::ffi::c_void,
+                )
+            },
+        ];
+        unsafe {
+            env.register_native_methods(action_class, &action_methods)?;
+        }
+        let open_class = env.find_class(jni::jni_str!("org/aether/NotificationOpenActivity"))?;
+        // Safety: signature matches the Java declaration exactly.
+        let open_methods = [unsafe {
+            jni::NativeMethod::from_raw_parts(
+                jni::jni_str!("nativeOnNotificationOpen"),
+                jni::jni_str!("(Ljava/lang/String;)V"),
+                notification_open_native as *mut std::ffi::c_void,
+            )
+        }];
+        unsafe {
+            env.register_native_methods(open_class, &open_methods)?;
         }
         Ok(())
     });
@@ -945,6 +1128,209 @@ extern "system" fn push_temp_unavailable_native(
             token,
             use_distributor,
         });
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>();
+}
+
+// ---------------------------------------------------------------------------
+// Android: notification actions (Reply / Mark as read / tap-to-open)
+// ---------------------------------------------------------------------------
+
+/// Forward a notification action to the action thread. Actions
+/// that arrive before `start_push` are dropped here — the Java
+/// side queues those in the pending-actions file instead, which
+/// `start_push` replays.
+#[cfg(target_os = "android")]
+fn forward_notification_action(action: NotificationAction) {
+    if let Ok(guard) = NOTIFICATION_ACTION_TX.lock() {
+        if let Some(tx) = guard.as_ref() {
+            let _ = tx.send(action);
+        }
+    }
+}
+
+/// Apply one notification action on the action thread. Reply
+/// sends through the same path as the composer (persisted
+/// Queued at worst, never dropped) and settles the unread badge;
+/// Mark as read and tap-to-open settle badge + shade + UI.
+#[cfg(target_os = "android")]
+fn handle_notification_action(state: &Arc<AppState>, action: NotificationAction) {
+    match action {
+        NotificationAction::Reply {
+            conversation_id,
+            text,
+        } => {
+            let text = text.trim().to_string();
+            let Ok(conversation_id) = Uuid::parse_str(&conversation_id) else {
+                warn!("push: notification reply for invalid conversation id");
+                return;
+            };
+            if text.is_empty() {
+                return;
+            }
+            match crate::send_text_to_conversation(state, conversation_id, &text) {
+                Ok(()) => info!("push: notification reply sent to {conversation_id}"),
+                Err(e) => warn!("push: notification reply failed: {e}"),
+            }
+            crate::mark_conversation_read(state, conversation_id);
+        }
+        NotificationAction::MarkRead { conversation_id } => {
+            if let Ok(conversation_id) = Uuid::parse_str(&conversation_id) {
+                crate::mark_conversation_read(state, conversation_id);
+            }
+        }
+        NotificationAction::Open { conversation_id } => {
+            if let Ok(conversation_id) = Uuid::parse_str(&conversation_id) {
+                crate::open_conversation_from_notification(state, conversation_id);
+            }
+        }
+    }
+}
+
+/// Queued notification actions from while the process was dead:
+/// `(kind, conversation_id, text)` triples, consumed (deleted)
+/// by the Java helper. Empty on any failure.
+#[cfg(target_os = "android")]
+fn consume_pending_notification_actions() -> Vec<(String, String, String)> {
+    let Some(outcome) = with_android_vm(|vm, activity_raw| {
+        vm.attach_current_thread(|env| -> jni::errors::Result<Vec<String>> {
+            // Safety: as in `discover_distributors`.
+            let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+            let class = env.find_class(jni::jni_str!("org/aether/PushNotifications"))?;
+            let result = env
+                .call_static_method(
+                    class,
+                    jni::jni_str!("consumePendingActions"),
+                    jni::jni_sig!("(Landroid/content/Context;)[Ljava/lang/String;"),
+                    &[jni::objects::JValue::Object(activity.as_ref())],
+                )?
+                .l()?;
+            let array: jni::objects::JObjectArray<'_, jni::objects::JString<'_>> =
+                env.cast_local::<jni::objects::JObjectArray<'_, jni::objects::JString<'_>>>(
+                    result,
+                )?;
+            let len = array.len(env)?;
+            let mut lines = Vec::with_capacity(len);
+            for index in 0..len {
+                let element = array.get_element(env, index)?;
+                if !element.is_null() {
+                    lines.push(element.try_to_string(env)?);
+                }
+            }
+            Ok(lines)
+        })
+    }) else {
+        return Vec::new();
+    };
+    match outcome {
+        Ok(lines) => lines
+            .into_iter()
+            .filter_map(|line| {
+                let mut parts = line.splitn(3, '\t');
+                Some((
+                    parts.next()?.to_string(),
+                    parts.next()?.to_string(),
+                    parts.next().unwrap_or_default().to_string(),
+                ))
+            })
+            .collect(),
+        Err(error) => {
+            warn!("push: consuming pending notification actions failed: {error}");
+            Vec::new()
+        }
+    }
+}
+
+/// The conversation id a cold-start notification tap carried in
+/// the launch intent, consumed so a resume does not re-open it.
+#[cfg(target_os = "android")]
+fn consume_launch_conversation_id() -> Option<String> {
+    let outcome = with_android_vm(|vm, activity_raw| {
+        vm.attach_current_thread(|env| -> jni::errors::Result<Option<String>> {
+            // Safety: as in `discover_distributors`.
+            let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+            let class = env.find_class(jni::jni_str!("org/aether/PushNotifications"))?;
+            let result = env
+                .call_static_method(
+                    class,
+                    jni::jni_str!("consumeLaunchConversationId"),
+                    jni::jni_sig!("(Landroid/app/Activity;)Ljava/lang/String;"),
+                    &[jni::objects::JValue::Object(activity.as_ref())],
+                )?
+                .l()?;
+            if result.is_null() {
+                return Ok(None);
+            }
+            let text: jni::objects::JString<'_> =
+                env.cast_local::<jni::objects::JString<'_>>(result)?;
+            Ok(Some(text.try_to_string(env)?))
+        })
+    })?;
+    match outcome {
+        Ok(conversation_id) => conversation_id.filter(|id| !id.is_empty()),
+        Err(error) => {
+            warn!("push: consuming launch conversation id failed: {error}");
+            None
+        }
+    }
+}
+
+/// Native callback for
+/// `NotificationActionReceiver.nativeOnNotificationReply`.
+#[cfg(target_os = "android")]
+extern "system" fn notification_reply_native(
+    mut env: jni::EnvUnowned<'_>,
+    _class: jni::objects::JClass<'_>,
+    conversation_id: jni::objects::JString<'_>,
+    text: jni::objects::JString<'_>,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let (Some(conversation_id), Some(text)) =
+            (java_string(env, conversation_id), java_string(env, text))
+        else {
+            return Ok(());
+        };
+        forward_notification_action(NotificationAction::Reply {
+            conversation_id,
+            text,
+        });
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>();
+}
+
+/// Native callback for
+/// `NotificationActionReceiver.nativeOnNotificationMarkRead`.
+#[cfg(target_os = "android")]
+extern "system" fn notification_mark_read_native(
+    mut env: jni::EnvUnowned<'_>,
+    _class: jni::objects::JClass<'_>,
+    conversation_id: jni::objects::JString<'_>,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let Some(conversation_id) = java_string(env, conversation_id) else {
+            return Ok(());
+        };
+        forward_notification_action(NotificationAction::MarkRead { conversation_id });
+        Ok(())
+    })
+    .resolve::<jni::errors::LogErrorAndDefault>();
+}
+
+/// Native callback for
+/// `NotificationOpenActivity.nativeOnNotificationOpen`.
+#[cfg(target_os = "android")]
+extern "system" fn notification_open_native(
+    mut env: jni::EnvUnowned<'_>,
+    _class: jni::objects::JClass<'_>,
+    conversation_id: jni::objects::JString<'_>,
+) {
+    env.with_env(|env| -> jni::errors::Result<()> {
+        let Some(conversation_id) = java_string(env, conversation_id) else {
+            return Ok(());
+        };
+        forward_notification_action(NotificationAction::Open { conversation_id });
         Ok(())
     })
     .resolve::<jni::errors::LogErrorAndDefault>();

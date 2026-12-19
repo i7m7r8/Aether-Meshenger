@@ -46,7 +46,7 @@ use aether_media::{
     OpusAudio, PeerConnection, PipelineConfig, PipelineStats, RemoteTrackSink, TurnConfig,
     VideoCapture, VideoConfig, VideoFrame, VideoNotePlayer, VideoNotePlayerState, VideoQuality,
     create_camera_back, i420_to_rgba_frame, platform_video_caps, resolve_video_tier,
-    tier_for_quality, video_config_for_tier,
+    ring_timeout_expired, tier_for_quality, video_config_for_tier,
 };
 use aether_media::{VideoNoteRecorder, bundled_gifs};
 use aether_messaging::location::LiveLocationShare;
@@ -122,6 +122,12 @@ mod libcxx_hash_memory;
 #[allow(unsafe_code)] // JNI activity bridge
 mod push;
 
+/// Screen lock core (`src/app_lock.rs`): PIN verifier,
+/// lockout, relock timeout policy.
+mod app_lock;
+/// Screen lock wiring (`src/app_lock_app.rs`): PIN pad,
+/// settings card, biometric prompt, relock tick.
+mod app_lock_app;
 /// Battery-aware node policy (`src/battery_node.rs`): announce /
 /// heartbeat / LAN-discovery cadence, dial concurrency,
 /// peer-helping and bulk-transfer deferral as a pure function
@@ -137,6 +143,12 @@ mod contact_presence;
 /// Group-call app wiring (`src/group_call_app.rs`): manager,
 /// invite fan-out frames, per-leg PeerConnection registry.
 mod group_call_app;
+/// Stories app wiring (`src/stories_app.rs`): 24-hour text
+/// stories, viewer/composer, privacy + view receipts.
+mod linked_devices_app;
+/// Shared-media gallery (`src/media_gallery_app.rs`): Signal
+/// "All media" per chat — Media / Files / Links tabs.
+mod media_gallery_app;
 /// Chat media viewer (`src/media_viewer_app.rs`): full-screen
 /// photo/video, same in-app player as stories.
 mod media_viewer_app;
@@ -149,8 +161,6 @@ mod mesh_vpn_app;
 mod relay_forward_app;
 /// Rendezvous + signed-prekey lifecycle (`src/rendezvous_app.rs`).
 mod rendezvous_app;
-/// Stories app wiring (`src/stories_app.rs`): 24-hour text
-/// stories, viewer/composer, privacy + view receipts.
 mod stories_app;
 pub mod update;
 
@@ -178,7 +188,7 @@ pub const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
 /// File transfer chunk size: 64 KiB per frame.
 pub const FILE_CHUNK_BYTES: usize = 64 * 1024;
 /// Backup file format version.
-pub const BACKUP_VERSION: u32 = 1;
+pub const BACKUP_VERSION: u32 = 3;
 /// Identity file format version.
 const IDENTITY_FILE_VERSION: u32 = 2;
 /// Retry budget for a pending reaction delivery or a pending
@@ -1034,6 +1044,75 @@ pub struct ExtraSettings {
     /// when direct delivery fails. Off by default.
     #[serde(default)]
     pub use_peer_help: bool,
+    /// When the last encrypted backup was exported (millis),
+    /// 0 = never. Shown Signal-style under Backup & security.
+    #[serde(default)]
+    pub last_backup_at_millis: u64,
+    /// Size of the last exported backup file in bytes.
+    #[serde(default)]
+    pub last_backup_bytes: u64,
+    /// Accessibility font scale percent (Settings ->
+    /// Appearance): 85 | 100 | 115 | 130. Multiplies every
+    /// Slint font-size via `Theme.font-scale`.
+    #[serde(default = "default_font_scale_percent")]
+    pub font_scale_percent: u32,
+    /// Accessibility reduced motion: zeroes animation
+    /// durations and stills typing dots (`Theme` tokens).
+    #[serde(default)]
+    pub reduced_motion: bool,
+    /// Signal-style username (`name.42`), empty = none set.
+    /// A local claim only — no server registers it (see
+    /// `aether_messaging::username` for the honest semantics).
+    #[serde(default)]
+    pub username: String,
+    /// Username discovery privacy: "everyone" (DHT-published,
+    /// a bare username resolves to us) | "contacts_only"
+    /// (QR/link only, default) | "nobody".
+    #[serde(default = "default_username_privacy")]
+    pub username_privacy: String,
+    /// Signal-style screen lock on/off. The PIN verifier lives
+    /// separately in the encrypted store (`app_lock_pin`), never
+    /// in settings/backup; enabling without a PIN is refused by
+    /// the app-lock wiring. Off by default.
+    #[serde(default)]
+    pub app_lock_enabled: bool,
+    /// Relock timeout seconds: 0 (immediate) | 60 | 300 |
+    /// 900 | 1800 | 3600 (see `app_lock::LockTimeout`).
+    #[serde(default = "default_app_lock_timeout_secs")]
+    pub app_lock_timeout_secs: u64,
+    /// Allow biometric / device-credential unlock (Android)
+    /// in front of the PIN. On by default; only effective
+    /// when the device can authenticate.
+    #[serde(default = "default_app_lock_biometric")]
+    pub app_lock_biometric: bool,
+}
+
+fn default_username_privacy() -> String {
+    "contacts_only".to_string()
+}
+
+fn default_app_lock_timeout_secs() -> u64 {
+    60
+}
+
+fn default_app_lock_biometric() -> bool {
+    true
+}
+
+fn default_font_scale_percent() -> u32 {
+    100
+}
+
+/// Snap a UI font-scale float to the stored percent bucket;
+/// anything unexpected falls back to 100 (never a wild scale
+/// that breaks the 360px layout).
+fn font_scale_percent_of(scale: f32) -> u32 {
+    match scale {
+        s if (s - 0.85).abs() < 0.01 => 85,
+        s if (s - 1.15).abs() < 0.01 => 115,
+        s if (s - 1.3).abs() < 0.01 => 130,
+        _ => 100,
+    }
 }
 
 fn default_presence_privacy() -> String {
@@ -1071,6 +1150,65 @@ fn is_bn(state: &AppState) -> bool {
 /// callback repaints after flipping it.
 static UI_BN: AtomicBool = AtomicBool::new(false);
 
+/// Weak handle to the live window, registered by `init_app`, so
+/// notification actions (Reply / Mark as read / tap-to-open,
+/// which arrive on Java binder threads with no UI handle) can
+/// repaint the chat list. `None` before init / after the window
+/// is gone — actions still apply to the store, only the repaint
+/// is skipped.
+static APP_WEAK: Mutex<Option<Weak<AppWindow>>> = Mutex::new(None);
+
+/// Repaint chats + messages from any thread (notification
+/// actions). No-op when no window is live.
+pub(crate) fn refresh_ui_from_notification(state: &Arc<AppState>) {
+    let weak = APP_WEAK.lock().ok().and_then(|guard| guard.clone());
+    let Some(weak) = weak else { return };
+    let state = state.clone();
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(app) = weak.upgrade() {
+            refresh_chats(&app, &state);
+            refresh_messages(&app, &state);
+        }
+    });
+}
+
+/// Mark one conversation read from a notification action: clear
+/// the unread badge and cancel its notification. (Read receipts
+/// already go out when the message arrives, per the receipts
+/// setting; this only settles the local badge/shade state.)
+pub(crate) fn mark_conversation_read(state: &Arc<AppState>, conversation_id: Uuid) {
+    clear_unread(state, conversation_id);
+    state.push.cancel_notification(conversation_id);
+    refresh_ui_from_notification(state);
+}
+
+/// Open one conversation from a notification tap: make it the
+/// current chat, clear unread, cancel its notification, and
+/// switch the UI to it. Unknown conversation ids are ignored
+/// (a stale notification after the chat was deleted).
+pub(crate) fn open_conversation_from_notification(state: &Arc<AppState>, conversation_id: Uuid) {
+    let Some(record) = conversation_record(state, conversation_id) else {
+        return;
+    };
+    if let Ok(mut current) = state.current_conversation.lock() {
+        *current = Some(conversation_id);
+    }
+    clear_unread(state, conversation_id);
+    state.push.cancel_notification(conversation_id);
+    let weak = APP_WEAK.lock().ok().and_then(|guard| guard.clone());
+    let Some(weak) = weak else { return };
+    let state = state.clone();
+    let title = record.title;
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(app) = weak.upgrade() {
+            app.set_current_chat(SharedString::from(title));
+            app.set_current_page(SharedString::from("chats"));
+            refresh_chats(&app, &state);
+            refresh_messages(&app, &state);
+        }
+    });
+}
+
 /// Pick the UI string for the current language. Every
 /// Rust-generated string that reaches the Slint UI goes
 /// through here (or the `S` global in strings.slint) so BN
@@ -1094,6 +1232,7 @@ fn localise_ui_text(message: &str) -> String {
     }
     let exact = match message {
         "Sending…" => Some("পাঠানো হচ্ছে…"),
+        "Starting…" => Some("শুরু হচ্ছে…"),
         "Picking sticker pack…" => Some("স্টিকার প্যাক বাছা হচ্ছে…"),
         "Picking file…" => Some("ফাইল বাছা হচ্ছে…"),
         "Setting up call…" => Some("কল সেট আপ হচ্ছে…"),
@@ -1166,6 +1305,12 @@ fn localise_ui_text(message: &str) -> String {
         "video note is missing from the store" => Some("স্টোরে ভিডিও নোট নেই"),
         "video note is not saved on this device yet" => Some("ভিডিও নোট এখনো এই ডিভাইসে সংরক্ষিত নয়"),
         "no incoming call to accept" => Some("উত্তর দেওয়ার মতো আসা কল নেই"),
+        "That call expired before you answered — it is in your call history as missed." => {
+            Some("উত্তর দেওয়ার আগেই কলটির সময় শেষ হয়ে গেছে — কল হিস্ট্রিতে এটি মিসড হিসেবে আছে।")
+        }
+        "That group call invite expired — it is in your call history as missed." => {
+            Some("গ্রুপ কলের আমন্ত্রণটির সময় শেষ হয়ে গেছে — কল হিস্ট্রিতে এটি মিসড হিসেবে আছে।")
+        }
         "no incoming call to decline" => Some("প্রত্যাখ্যানের মতো আসা কল নেই"),
         "Call media is not running — try calling again." => {
             Some("কল মিডিয়া চলছে না — আবার কল করার চেষ্টা করুন।")
@@ -1177,7 +1322,43 @@ fn localise_ui_text(message: &str) -> String {
         "enter the backup passphrase first" => Some("ব্যাকআপ পাসফ্রেজ দিন"),
         "no invite text to copy yet" => Some("কপি করার মতো invite এখনো নেই"),
         "Backup exported." => Some("ব্যাকআপ রপ্তানি হয়েছে।"),
+        "backup passphrase must be at least 8 characters" => {
+            Some("ব্যাকআপ পাসফ্রেজ কমপক্ষে ৮ অক্ষরের হতে হবে")
+        }
+        "backup passphrases do not match" => Some("ব্যাকআপ পাসফ্রেজ দুটি মিলছে না"),
+        "Verifying backup…" => Some("ব্যাকআপ যাচাই হচ্ছে…"),
+        "Checking backup…" => Some("ব্যাকআপ পরীক্ষা হচ্ছে…"),
+        "Restoring backup…" => Some("ব্যাকআপ ফিরিয়ে আনা হচ্ছে…"),
+        "no backup is waiting to be restored" => Some("ফিরিয়ে আনার অপেক্ষায় কোনো ব্যাকআপ নেই"),
+        "Restore cancelled." => Some("ফিরিয়ে আনা বাতিল হয়েছে।"),
+        "Backup verified." => Some("ব্যাকআপ যাচাই হয়েছে।"),
         "Invite copied to clipboard." => Some("Invite ক্লিপবোর্ডে কপি হয়েছে।"),
+        "Username saved. Share your link or QR so people can find you." => {
+            Some("ব্যবহারকারীর নাম সংরক্ষিত। লিংক বা QR শেয়ার করুন যাতে সবাই আপনাকে খুঁজে পায়।")
+        }
+        "Username deleted. Old links still work as plain invites." => {
+            Some("ব্যবহারকারীর নাম মুছে ফেলা হয়েছে। পুরনো লিংক সাধারণ invite হিসেবে কাজ করবে।")
+        }
+        "Username privacy updated." => Some("ব্যবহারকারীর নামের গোপনীয়তা হালনাগাদ হয়েছে।"),
+        "Username link copied to clipboard." => Some("ব্যবহারকারীর নামের লিংক ক্লিপবোর্ডে কপি হয়েছে।"),
+        "Set a username first, then copy your link." => {
+            Some("আগে ব্যবহারকারীর নাম সেট করুন, তারপর লিংক কপি করুন।")
+        }
+        "Could not save the username — try again." => {
+            Some("ব্যবহারকারীর নাম সংরক্ষণ করা যায়নি — আবার চেষ্টা করুন।")
+        }
+        "Username must be at least 3 characters." => Some("ব্যবহারকারীর নাম কমপক্ষে ৩ অক্ষরের হতে হবে।"),
+        "Username must be at most 32 characters." => Some("ব্যবহারকারীর নাম সর্বোচ্চ ৩২ অক্ষরের হতে পারে।"),
+        "Username can only use lowercase letters, numbers and underscores." => {
+            Some("ব্যবহারকারীর নামে শুধু ছোট হাতের অক্ষর, সংখ্যা আর আন্ডারস্কোর চলবে।")
+        }
+        "Username must start with a letter or underscore." => {
+            Some("ব্যবহারকারীর নাম অক্ষর বা আন্ডারস্কোর দিয়ে শুরু হতে হবে।")
+        }
+        "Username needs a discriminator like .42 (at least two digits)." => {
+            Some("ব্যবহারকারীর নামে .42-এর মতো নম্বর লাগবে (কমপক্ষে দুই অঙ্ক)।")
+        }
+        "That is not a valid username or username link." => Some("এটা বৈধ ব্যবহারকারীর নাম বা লিংক নয়।"),
         "Push endpoint copied to clipboard." => Some("Push endpoint ক্লিপবোর্ডে কপি হয়েছে।"),
         "Copy didn't work — share the QR code below instead." => {
             Some("কপি কাজ করেনি — বদলে নিচের QR কোড শেয়ার করুন।")
@@ -1992,6 +2173,15 @@ impl Default for ExtraSettings {
             peer_relay_volunteer: false,
             custody_carry: false,
             use_peer_help: false,
+            last_backup_at_millis: 0,
+            last_backup_bytes: 0,
+            font_scale_percent: default_font_scale_percent(),
+            reduced_motion: false,
+            username: String::new(),
+            username_privacy: default_username_privacy(),
+            app_lock_enabled: false,
+            app_lock_timeout_secs: default_app_lock_timeout_secs(),
+            app_lock_biometric: default_app_lock_biometric(),
         }
     }
 }
@@ -2203,35 +2393,147 @@ pub fn split_chunks(data: &[u8], chunk_size: usize) -> Vec<&[u8]> {
 }
 
 // ---------------------------------------------------------------------------
-// Backup export / import
+// Backup export / import (Signal-style encrypted local backup)
 // ---------------------------------------------------------------------------
 
-/// Versioned backup payload: identity, settings and all records.
-/// The identity is stored as hex-encoded full identity bytes
-/// (secrets included), so a restored backup can sign and
-/// decapsulate exactly like the original.
+/// Versioned backup payload: identity, settings and every store
+/// record. The identity is stored as hex-encoded full identity
+/// bytes (secrets included), so a restored backup can sign and
+/// decapsulate exactly like the original. Version 2 carries the
+/// full table snapshot (`tables`: groups, reactions, drafts,
+/// scheduled messages, sticker packs, polls, emoji sets, media
+/// metadata and every app-state blob — channels, stories,
+/// contact book, call history, known peers) plus a creation
+/// time for the restore preview; the legacy contact /
+/// conversation / message lists are still written so a v1 build
+/// can read the basics, and v1 files still import. Version 3 is
+/// media-inclusive like Signal's local backup: the actual media
+/// file bytes ride inside the encrypted payload (deduplicated by
+/// content hash), so a restore on a new phone brings photos,
+/// videos, voice notes and files back, not just their metadata.
 #[derive(Serialize, Deserialize)]
 struct BackupPayload {
     version: u32,
+    #[serde(default)]
+    created_at_millis: u64,
     identity: String,
     settings: SettingsRecord,
     extra: ExtraSettings,
     contacts: Vec<ContactRecord>,
     conversations: Vec<ConversationRecord>,
     messages: Vec<MessageRecord>,
+    #[serde(default)]
+    tables: std::collections::BTreeMap<String, Vec<(String, serde_json::Value)>>,
+    /// Media file bytes (v3+), deduplicated by BLAKE3 hash.
+    /// Empty in v1/v2 files — those restore metadata only and
+    /// media whose file is absent on this device is honestly
+    /// marked not-downloaded.
+    #[serde(default)]
+    media: Vec<BackupMedia>,
 }
 
-/// What an import restored.
+/// One media file inside a v3 backup: content hash (the join key
+/// back to media records), a display file name, and the bytes
+/// base64-encoded. The whole payload is Argon2id + ChaCha20-
+/// Poly1305 encrypted, so media is never plaintext in the file.
+#[derive(Serialize, Deserialize)]
+struct BackupMedia {
+    blake3_hex: String,
+    #[serde(default)]
+    file_name: Option<String>,
+    bytes_b64: String,
+}
+
+/// What an import restored (or, from
+/// [`inspect_backup_bytes`], what it would restore).
 #[derive(Clone, Debug)]
 pub struct BackupSummary {
     /// Identity restored from the backup.
     pub identity: PersistedIdentity,
+    /// When the backup was created (millis; 0 for v1 files).
+    pub created_at_millis: u64,
     /// Contacts restored.
     pub contacts: usize,
     /// Conversations restored.
     pub conversations: usize,
     /// Messages restored.
     pub messages: usize,
+    /// Total records across every table.
+    pub records: usize,
+    /// Media files embedded in the backup (v3+; 0 for older).
+    pub media_files: usize,
+    /// Total embedded media bytes before base64.
+    pub media_bytes: u64,
+}
+
+impl BackupPayload {
+    fn summary(&self) -> anyhow::Result<BackupSummary> {
+        let count = |name: &str, legacy: usize| self.tables.get(name).map_or(legacy, Vec::len);
+        Ok(BackupSummary {
+            identity: PersistedIdentity::from_hex(&self.identity)?,
+            created_at_millis: self.created_at_millis,
+            contacts: count("contacts", self.contacts.len()),
+            conversations: count("conversations", self.conversations.len()),
+            messages: count("messages", self.messages.len()),
+            records: if self.tables.is_empty() {
+                self.contacts.len() + self.conversations.len() + self.messages.len()
+            } else {
+                self.tables.values().map(Vec::len).sum()
+            },
+            media_files: self.media.len(),
+            media_bytes: self
+                .media
+                .iter()
+                .map(|m| (m.bytes_b64.len() as u64).saturating_mul(3) / 4)
+                .sum(),
+        })
+    }
+}
+
+/// Minimum backup passphrase length (export only; import accepts
+/// whatever the file was created with).
+pub const BACKUP_PASSPHRASE_MIN: usize = 8;
+
+/// Collect media file bytes for a v3 backup: every media record
+/// whose file is present on this device and still hashes to the
+/// recorded BLAKE3. Missing files (not downloaded, shipped
+/// sticker/GIF assets, deleted downloads) and hash mismatches
+/// are skipped and counted in the log — never faked into the
+/// backup. Identical bytes are embedded once.
+fn collect_backup_media(store: &Store) -> Vec<BackupMedia> {
+    use base64::Engine as _;
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    let (mut missing, mut mismatched) = (0usize, 0usize);
+    for record in store.list_media().unwrap_or_default() {
+        if !seen.insert(record.blake3_hex.clone()) {
+            continue;
+        }
+        let Some(path) = record.local_path.as_deref() else {
+            missing += 1;
+            continue;
+        };
+        let Ok(bytes) = std::fs::read(path) else {
+            missing += 1;
+            continue;
+        };
+        if aether_crypto::blake3_hex(&bytes) != record.blake3_hex {
+            mismatched += 1;
+            continue;
+        }
+        out.push(BackupMedia {
+            blake3_hex: record.blake3_hex,
+            file_name: record.file_name,
+            bytes_b64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+        });
+    }
+    if missing > 0 || mismatched > 0 {
+        info!(
+            "backup media: {} files embedded, {missing} not on device, {mismatched} hash mismatch skipped",
+            out.len()
+        );
+    }
+    out
 }
 
 /// Build the encrypted backup bytes: `salt (16 bytes) ||
@@ -2253,12 +2555,15 @@ pub fn export_backup_bytes(
 ) -> anyhow::Result<Vec<u8>> {
     let payload = BackupPayload {
         version: BACKUP_VERSION,
+        created_at_millis: now_millis(),
         identity: identity.to_hex(),
         settings: store.settings()?,
         extra: extra.clone(),
         contacts: store.list_contacts()?,
         conversations: store.list_conversations()?,
         messages: store.list_messages()?,
+        tables: store.export_all_tables()?,
+        media: collect_backup_media(store),
     };
     let json = serde_json::to_vec(&payload)?;
     let mut salt = [0u8; 16];
@@ -2271,10 +2576,12 @@ pub fn export_backup_bytes(
     let mut out = salt.to_vec();
     out.extend_from_slice(&ciphertext);
     info!(
-        "backup exported: {} contacts, {} conversations, {} messages",
+        "backup exported: {} contacts, {} conversations, {} messages, {} records, {} media files",
         payload.contacts.len(),
         payload.conversations.len(),
-        payload.messages.len()
+        payload.messages.len(),
+        payload.tables.values().map(Vec::len).sum::<usize>(),
+        payload.media.len()
     );
     Ok(out)
 }
@@ -2299,6 +2606,172 @@ pub fn export_backup(
     Ok(())
 }
 
+/// Decrypt and parse backup bytes without touching the store —
+/// the verify / restore-preview step. A wrong passphrase fails
+/// here, before anything is overwritten.
+///
+/// # Errors
+///
+/// Returns an error if the bytes are malformed, the version is
+/// unsupported, or the passphrase is wrong.
+fn decrypt_backup_payload(data: &[u8], passphrase: &str) -> anyhow::Result<BackupPayload> {
+    if data.len() < 16 + 28 {
+        anyhow::bail!("backup file is too short to be valid");
+    }
+    let (salt, ciphertext) = data.split_at(16);
+    let key = derive_store_key(passphrase, salt)?;
+    let json = decrypt(&key, ciphertext, b"aether backup v1").map_err(|_| {
+        anyhow::anyhow!("backup decryption failed: wrong passphrase or corrupt file")
+    })?;
+    let payload: BackupPayload = serde_json::from_slice(&json)?;
+    if payload.version == 0 || payload.version > BACKUP_VERSION {
+        anyhow::bail!("unsupported backup version {}", payload.version);
+    }
+    Ok(payload)
+}
+
+/// Verify a backup file and report what restoring it would
+/// bring back, without changing anything.
+///
+/// # Errors
+///
+/// As [`decrypt_backup_payload`].
+pub fn inspect_backup_bytes(data: &[u8], passphrase: &str) -> anyhow::Result<BackupSummary> {
+    decrypt_backup_payload(data, passphrase)?.summary()
+}
+
+/// Write embedded v3 media bytes back to disk under
+/// `<data_dir>/downloads/`, hash-verified, returning
+/// hash -> restored path. File names come from the backup, so
+/// only the final component is kept (same C1 rule as incoming
+/// transfers) and the content hash prefixes the name, which
+/// also makes collisions between different files impossible.
+/// A file that fails base64 or hash verification is skipped —
+/// its record is then marked not-downloaded, never pointed at
+/// corrupt bytes.
+fn restore_backup_media(
+    payload: &BackupPayload,
+    data_dir: &Path,
+) -> std::collections::HashMap<String, String> {
+    use base64::Engine as _;
+    let mut restored = std::collections::HashMap::new();
+    if payload.media.is_empty() {
+        return restored;
+    }
+    let downloads = data_dir.join("downloads");
+    if std::fs::create_dir_all(&downloads).is_err() {
+        return restored;
+    }
+    for media in &payload.media {
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&media.bytes_b64) else {
+            continue;
+        };
+        if aether_crypto::blake3_hex(&bytes) != media.blake3_hex {
+            warn!(
+                "backup media {} failed hash check, skipped",
+                media.blake3_hex
+            );
+            continue;
+        }
+        let safe_name = media
+            .file_name
+            .as_deref()
+            .and_then(|name| Path::new(name).file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty() && !name.starts_with('.'))
+            .unwrap_or_else(|| "media".to_string());
+        let short_hash: String = media.blake3_hex.chars().take(16).collect();
+        let path = downloads.join(format!("{short_hash}-{safe_name}"));
+        if path.parent() != Some(downloads.as_path()) {
+            continue;
+        }
+        // Same hash prefix + name means identical bytes; an
+        // existing file is already the restored media.
+        if !path.exists() && std::fs::write(&path, &bytes).is_err() {
+            continue;
+        }
+        restored.insert(
+            media.blake3_hex.clone(),
+            path.to_string_lossy().into_owned(),
+        );
+    }
+    restored
+}
+
+/// Point restored media records at the files written by
+/// [`restore_backup_media`]. Records whose bytes were not in
+/// the backup (v1/v2 file, or not on the exporting device)
+/// keep their path only if that file still exists here;
+/// otherwise `local_path` is cleared so the UI honestly shows
+/// not-downloaded instead of a broken path from another phone.
+fn rewrite_restored_media_paths(
+    tables: &mut std::collections::BTreeMap<String, Vec<(String, serde_json::Value)>>,
+    restored: &std::collections::HashMap<String, String>,
+) {
+    let Some(rows) = tables.get_mut("media") else {
+        return;
+    };
+    for (_, value) in rows {
+        let Some(object) = value.as_object_mut() else {
+            continue;
+        };
+        let hash = object
+            .get("blake3_hex")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if let Some(path) = restored.get(&hash) {
+            object.insert(
+                "local_path".to_string(),
+                serde_json::Value::String(path.clone()),
+            );
+        } else if let Some(old) = object.get("local_path").and_then(serde_json::Value::as_str) {
+            if !Path::new(old).exists() {
+                object.insert("local_path".to_string(), serde_json::Value::Null);
+            }
+        }
+    }
+}
+
+/// Apply a decrypted payload: Signal restore semantics — the
+/// backup replaces the store (no stale records survive), extra
+/// settings included. Embedded media bytes are written under
+/// `data_dir` (when given) and media records repointed at them.
+/// The caller must save the returned identity with
+/// `save_identity` and restart.
+fn apply_backup_payload(
+    store: &Store,
+    payload: &BackupPayload,
+    data_dir: Option<&Path>,
+) -> anyhow::Result<BackupSummary> {
+    let summary = payload.summary()?;
+    if payload.tables.is_empty() {
+        // v1 file: legacy lists only.
+        for contact in &payload.contacts {
+            store.put_contact(contact)?;
+        }
+        for conversation in &payload.conversations {
+            store.put_conversation(conversation)?;
+        }
+        for message in &payload.messages {
+            store.put_message(message)?;
+        }
+        store.put_settings(&payload.settings)?;
+    } else {
+        let restored =
+            data_dir.map_or_else(Default::default, |dir| restore_backup_media(payload, dir));
+        let mut tables = payload.tables.clone();
+        rewrite_restored_media_paths(&mut tables, &restored);
+        store.import_all_tables(&tables, true)?;
+    }
+    // Extra settings ride in the payload (and in the app_state
+    // table for v2); write them explicitly so a v1 file — or a
+    // snapshot taken before a settings key existed — still
+    // restores language, privacy and toggles.
+    store.put_app_state(APP_STATE_EXTRA_SETTINGS, &payload.extra)?;
+    Ok(summary)
+}
+
 /// Import a backup file: validates the version, decrypts with the
 /// passphrase-derived key, and restores every record into the store.
 /// The caller must save the returned identity with `save_identity`.
@@ -2312,35 +2785,66 @@ pub fn import_backup(
     path: &Path,
     passphrase: &str,
 ) -> anyhow::Result<BackupSummary> {
+    import_backup_to(store, path, passphrase, None)
+}
+
+/// As [`import_backup`], plus writing embedded media bytes
+/// under `data_dir` so restored photos/videos/files open on
+/// this device (the UI restore path passes the real data dir).
+///
+/// # Errors
+///
+/// As [`import_backup`].
+pub fn import_backup_to(
+    store: &Store,
+    path: &Path,
+    passphrase: &str,
+    data_dir: Option<&Path>,
+) -> anyhow::Result<BackupSummary> {
     let data = std::fs::read(path)?;
-    if data.len() < 16 + 28 {
-        anyhow::bail!("backup file is too short to be valid");
+    let payload = decrypt_backup_payload(&data, passphrase)?;
+    apply_backup_payload(store, &payload, data_dir)
+}
+
+/// A decrypted backup waiting for the user's restore
+/// confirmation (Signal shows the backup's date and counts and
+/// warns that current data is replaced before applying).
+/// Single app instance, so one slot is enough; cancelled or
+/// replaced previews drop the plaintext payload.
+static PENDING_BACKUP: std::sync::Mutex<Option<BackupPayload>> = std::sync::Mutex::new(None);
+
+/// Human line for the restore preview / verify result.
+fn backup_preview_line(summary: &BackupSummary, bn: bool) -> String {
+    let when = if summary.created_at_millis == 0 {
+        if bn {
+            "অজানা তারিখ".to_string()
+        } else {
+            "unknown date".to_string()
+        }
+    } else {
+        let day = (summary.created_at_millis / 86_400_000) as i64;
+        let (year, month, date) = civil_date(day);
+        format!("{year:04}-{month:02}-{date:02}")
+    };
+    if bn {
+        format!(
+            "ব্যাকআপ: {when} · {} যোগাযোগ · {} কথোপকথন · {} বার্তা · {} মিডিয়া ফাইল · মোট {} রেকর্ড। ফিরিয়ে আনলে বর্তমান ডেটা বদলে যাবে।",
+            summary.contacts,
+            summary.conversations,
+            summary.messages,
+            summary.media_files,
+            summary.records
+        )
+    } else {
+        format!(
+            "Backup from {when} · {} contacts · {} conversations · {} messages · {} media files · {} records total. Restoring replaces current data.",
+            summary.contacts,
+            summary.conversations,
+            summary.messages,
+            summary.media_files,
+            summary.records
+        )
     }
-    let (salt, ciphertext) = data.split_at(16);
-    let key = derive_store_key(passphrase, salt)?;
-    let json = decrypt(&key, ciphertext, b"aether backup v1").map_err(|_| {
-        anyhow::anyhow!("backup decryption failed: wrong passphrase or corrupt file")
-    })?;
-    let payload: BackupPayload = serde_json::from_slice(&json)?;
-    if payload.version != BACKUP_VERSION {
-        anyhow::bail!("unsupported backup version {}", payload.version);
-    }
-    for contact in &payload.contacts {
-        store.put_contact(contact)?;
-    }
-    for conversation in &payload.conversations {
-        store.put_conversation(conversation)?;
-    }
-    for message in &payload.messages {
-        store.put_message(message)?;
-    }
-    store.put_settings(&payload.settings)?;
-    Ok(BackupSummary {
-        identity: PersistedIdentity::from_hex(&payload.identity)?,
-        contacts: payload.contacts.len(),
-        conversations: payload.conversations.len(),
-        messages: payload.messages.len(),
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2479,6 +2983,30 @@ struct FileHeader {
     blake3_hex: String,
 }
 
+/// Messages loaded per history page. Opening a conversation
+/// loads only the newest page; "load older" grows the window
+/// by one page at a time (Signal behaviour), so a years-long
+/// chat never decrypts/renders its whole history at once.
+const MESSAGE_PAGE_SIZE: usize = 60;
+
+/// Paged-history window for the open conversation.
+#[derive(Default)]
+struct MessageWindow {
+    conversation: Option<Uuid>,
+    /// Newest messages currently shown (grows per page).
+    loaded: usize,
+    /// Older messages exist beyond the window.
+    has_more: bool,
+    /// Row count at the previous refresh, to anchor scroll
+    /// after older messages are prepended.
+    shown: usize,
+    /// A load-older is waiting for its refresh to anchor.
+    anchor_pending: bool,
+    /// Monotonic triggers the UI watches to scroll.
+    bottom_trigger: i32,
+    anchor_trigger: i32,
+}
+
 /// Shared state behind the Slint callbacks.
 pub struct AppState {
     store: Arc<Store>,
@@ -2495,6 +3023,7 @@ pub struct AppState {
     /// the session is built on this, not on the fingerprint.
     local_peer_id: String,
     current_conversation: Mutex<Option<Uuid>>,
+    message_window: Mutex<MessageWindow>,
     chat_peer: Mutex<HashMap<String, String>>,
     chat_id: Mutex<HashMap<String, Uuid>>,
     reply_to: Mutex<Option<Uuid>>,
@@ -2854,6 +3383,51 @@ struct PendingCallOffer {
     addr: iroh::EndpointAddr,
     /// The SDP offer to answer if the user accepts.
     offer: aether_media::SdpOffer,
+    /// Unix millis when the offer first arrived. The offer
+    /// auto-expires one ring timeout after this (see
+    /// [`expire_pending_call_offer`]); a re-offer from the
+    /// same caller refreshes the SDP but never this clock,
+    /// so a caller cannot ring forever by re-sending offers.
+    received_millis: u64,
+}
+
+impl PendingCallOffer {
+    /// Whether the ring timeout has run out by
+    /// `now_millis`: the call becomes missed instead of
+    /// waiting for accept / decline forever (the ringtone
+    /// stopping at its own cap was never enough — the
+    /// accept panel and the history entry stayed live).
+    fn is_expired(&self, now_millis: u64) -> bool {
+        ring_timeout_expired(self.received_millis, now_millis)
+    }
+}
+
+/// Take the pending incoming offer when its ring timeout
+/// has run out: stop the ringtone and record it as a
+/// missed call. Returns the expired offer so the caller
+/// can tell the caller (Hangup) in its own context — the
+/// node-task poll sends async, the accept / decline taps
+/// send sync. `None` while still ringable or absent.
+fn expire_pending_call_offer(state: &Arc<AppState>) -> Option<PendingCallOffer> {
+    let offer = {
+        let mut guard = state.pending_call_offer.lock().ok()?;
+        if guard
+            .as_ref()
+            .is_some_and(|offer| offer.is_expired(now_millis()))
+        {
+            guard.take()
+        } else {
+            None
+        }
+    }?;
+    state.push.ringtone().stop_ringing();
+    calls_app::finish_peer(
+        state,
+        &offer.peer_id,
+        aether_messaging::call_history::CallEndReason::Timeout,
+    );
+    info!("incoming call from {} expired unanswered", offer.peer_id);
+    Some(offer)
 }
 
 impl AppState {
@@ -5291,7 +5865,7 @@ fn clear_busy(weak: &Weak<AppWindow>) {
 /// user was at the backup-passphrase area. Nothing in `work` may
 /// touch the `AppWindow`; everything UI-facing happens in `done`,
 /// which runs via `invoke_from_event_loop`. This mirrors the
-/// unlock flow (`run_unlock_flow`), which already used this
+/// unlock flow (`wire_unlock_flow`), which already used this
 /// thread-then-repaint shape for its Argon2id work.
 fn run_in_background<T: Send + 'static>(
     weak: Weak<AppWindow>,
@@ -5856,6 +6430,87 @@ pub fn resample_pcm_i16(samples: &[i16], in_rate: u32, out_rate: u32, channels: 
 /// disk (under the 8 MiB preview cap), or a shipped sticker / GIF
 /// asset by name. Returns the default (empty) image otherwise, so
 /// the row falls back to its file label.
+/// Bubble thumbnails are decoded at most this wide: a phone
+/// bubble is ~280 dp, so 720 px covers 2.5x density. Decoding
+/// the full camera frame (often 4000x3000, ~48 MiB RGBA) for
+/// every image row on every refresh was the scroll/memory
+/// killer; the full-screen viewer still loads full resolution.
+const MESSAGE_THUMB_EDGE: u32 = 720;
+/// Decoded bubble thumbnails kept in memory. 48 x 720x720 RGBA
+/// worst case is ~95 MiB; typical 720x540 is ~72 MiB total, and
+/// the cache is dropped whole when full (simple, bounded).
+const MESSAGE_THUMB_CACHE_CAP: usize = 48;
+
+fn message_thumb_cache() -> &'static Mutex<HashMap<String, Image>> {
+    static CACHE: std::sync::OnceLock<Mutex<HashMap<String, Image>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached_thumbnail(key: &str) -> Option<Image> {
+    message_thumb_cache()
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(key).cloned())
+}
+
+fn store_thumbnail(key: String, image: &Image) {
+    if let Ok(mut cache) = message_thumb_cache().lock() {
+        if cache.len() >= MESSAGE_THUMB_CACHE_CAP && !cache.contains_key(&key) {
+            cache.clear();
+        }
+        cache.insert(key, image.clone());
+    }
+}
+
+/// Decode image bytes downscaled to a bubble thumbnail, EXIF
+/// orientation applied. `None` on undecodable bytes.
+fn decode_thumbnail_bytes(bytes: &[u8]) -> Option<Image> {
+    let decoded = image::load_from_memory(bytes).ok()?;
+    let thumb = decoded
+        .thumbnail(MESSAGE_THUMB_EDGE, MESSAGE_THUMB_EDGE)
+        .to_rgba8();
+    let (width, height) = thumb.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let orientation = aether_media::exif_orientation(bytes).unwrap_or(1);
+    let (pixels, width, height) =
+        aether_media::apply_orientation_rgba(thumb.as_raw(), width, height, orientation);
+    let buffer = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&pixels, width, height);
+    Some(Image::from_rgba8(buffer))
+}
+
+/// Cached bubble thumbnail for a media file. The key carries
+/// size + mtime so a replaced file never serves a stale thumb.
+fn message_thumbnail_path(path: &Path) -> Option<Image> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    let key = format!("{}:{}:{mtime}", path.display(), meta.len());
+    if let Some(image) = cached_thumbnail(&key) {
+        return Some(image);
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let image = decode_thumbnail_bytes(&bytes)?;
+    store_thumbnail(key, &image);
+    Some(image)
+}
+
+/// Cached bubble thumbnail for a bundled GIF/sticker asset.
+fn message_thumbnail_asset(subdir: &str, name: &str, _ext: &str) -> Option<Image> {
+    let key = format!("asset:{subdir}/{name}");
+    if let Some(image) = cached_thumbnail(&key) {
+        return Some(image);
+    }
+    let bytes = asset_bytes(subdir, name).ok()?;
+    let image = decode_thumbnail_bytes(&bytes)?;
+    store_thumbnail(key, &image);
+    Some(image)
+}
+
 fn message_image(state: &AppState, record: &MessageRecord) -> Image {
     if !matches!(record.kind.as_str(), "image" | "gif" | "sticker") {
         return Image::default();
@@ -5867,8 +6522,8 @@ fn message_image(state: &AppState, record: &MessageRecord) -> Image {
     if let Some(media) = &media {
         if let Some(path) = &media.local_path {
             let path = Path::new(path);
-            if media.size_bytes <= 8 * 1024 * 1024 && path.exists() {
-                if let Some(image) = load_image_path(path) {
+            if media.size_bytes <= 8 * 1024 * 1024 {
+                if let Some(image) = message_thumbnail_path(path) {
                     return image;
                 }
             }
@@ -5881,10 +6536,8 @@ fn message_image(state: &AppState, record: &MessageRecord) -> Image {
                     "stickers"
                 };
                 let ext = if record.kind == "gif" { "gif" } else { "png" };
-                if let Ok(bytes) = asset_bytes(subdir, name) {
-                    if let Some(image) = load_image_bytes(&bytes, Some(ext)) {
-                        return image;
-                    }
+                if let Some(image) = message_thumbnail_asset(subdir, name, ext) {
+                    return image;
                 }
             }
         }
@@ -6033,11 +6686,13 @@ fn refresh_chats(app: &AppWindow, state: &AppState) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     for conversation in conversations {
+        // Only the newest message is shown; decrypting the whole
+        // history per chat made every refresh O(total messages).
         let last = state
             .store
-            .list_messages_for(&conversation.id)
+            .last_message_for(&conversation.id)
             .ok()
-            .and_then(|messages| messages.into_iter().last());
+            .flatten();
         let (last_text, time) = match &last {
             Some(message) => (display_text(message), format_time(message.sent_millis)),
             None => (String::new(), String::new()),
@@ -6744,6 +7399,7 @@ fn refresh_messages(app: &AppWindow, state: &AppState) {
         .and_then(|guard| *guard)
     else {
         app.set_messages(ModelRc::new(VecModel::from(Vec::<MessageItem>::new())));
+        app.set_messages_has_more(false);
         app.set_current_chat_kind(SharedString::from(""));
         app.set_current_chat_members_text(SharedString::from(localise_ui("")));
         app.set_current_chat_safety(SharedString::from(localise_ui("")));
@@ -6753,7 +7409,28 @@ fn refresh_messages(app: &AppWindow, state: &AppState) {
         return;
     };
     refresh_conversation_header(app, state, conversation_id);
-    let Ok(records) = state.session.history(conversation_id) else {
+    // Paged history: only the newest `loaded` messages are
+    // decrypted/rendered. Switching conversation resets the
+    // window to one page and scrolls to the newest message.
+    let (loaded, switched) = {
+        let mut window = state
+            .message_window
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let switched = window.conversation != Some(conversation_id);
+        if switched {
+            window.conversation = Some(conversation_id);
+            window.loaded = MESSAGE_PAGE_SIZE;
+            window.shown = 0;
+            window.anchor_pending = false;
+        }
+        (window.loaded, switched)
+    };
+    let Ok((records, has_more)) =
+        state
+            .store
+            .list_messages_for_before(&conversation_id.to_string(), None, loaded)
+    else {
         return;
     };
     // Reactions that failed permanently (retry budget spent):
@@ -6824,7 +7501,29 @@ fn refresh_messages(app: &AppWindow, state: &AppState) {
             item.seen_label = SharedString::from(label);
         }
     }
+    let shown = items.len();
     app.set_messages(ModelRc::new(VecModel::from(items)));
+    app.set_messages_has_more(has_more);
+    {
+        let mut window = state
+            .message_window
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        window.has_more = has_more;
+        if window.anchor_pending {
+            // Older page prepended: keep the previously first
+            // visible row on screen instead of jumping to top.
+            let anchor_row = shown.saturating_sub(window.shown);
+            window.anchor_pending = false;
+            window.anchor_trigger = window.anchor_trigger.wrapping_add(1);
+            app.set_messages_anchor_row(i32::try_from(anchor_row).unwrap_or(0));
+            app.set_messages_anchor_trigger(window.anchor_trigger);
+        } else if switched {
+            window.bottom_trigger = window.bottom_trigger.wrapping_add(1);
+            app.set_messages_bottom_trigger(window.bottom_trigger);
+        }
+        window.shown = shown;
+    }
     refresh_pinned(app, state);
     refresh_scheduled(app, state);
     refresh_live_locations(app, state);
@@ -7193,12 +7892,12 @@ fn sync_call_ui(app: &AppWindow, state: &AppState) {
     let (roster, limit) = group_call_app::group_call_ui_text(state);
     app.set_group_call_roster(SharedString::from(roster));
     app.set_group_call_limit(SharedString::from(limit));
-    if let Some(offer) = state
-        .pending_call_offer
-        .lock()
-        .ok()
-        .and_then(|guard| guard.as_ref().map(|offer| offer.peer_id.clone()))
-    {
+    if let Some(offer) = state.pending_call_offer.lock().ok().and_then(|guard| {
+        guard
+            .as_ref()
+            .filter(|offer| !offer.is_expired(now_millis()))
+            .map(|offer| offer.peer_id.clone())
+    }) {
         app.set_incoming_call(true);
         app.set_call_peer(SharedString::from(display_name_for(state, &offer)));
         app.set_call_peer_initial(SharedString::from(peer_initial(&display_name_for(
@@ -7566,6 +8265,44 @@ pub fn send_text_message(state: &AppState, text: &str) -> anyhow::Result<()> {
         }
         return send_message_edit(state, conversation_id, &message_id, text);
     }
+    let result = send_text_to_conversation(state, conversation_id, text);
+    // The message is persisted by the send (Queued, then Sent on
+    // success), so the reply reference can be attached to it now.
+    attach_reply(state, conversation_id, text);
+    if result.is_ok() {
+        if let Some(record) = latest_own_message(state, conversation_id, text) {
+            linked_devices_app::sync_sent_to_own_devices(
+                state,
+                conversation_id,
+                &record.id,
+                &record.body,
+                record.sent_millis,
+            );
+        }
+    }
+    result
+}
+
+/// Send a text message into one named conversation, whether or
+/// not it is the open chat — the notification Reply action sends
+/// through here, so it must not depend on composer state (edit
+/// mode, quote-reply context, current chat). Group/channel goes
+/// under the shared group key; 1:1 resolves the peer from the
+/// stored conversation record, queues locally while the ratchet
+/// session is being set up, and queues through the session when
+/// no dialable address is known. The message is always persisted
+/// (Queued at worst), never dropped.
+///
+/// # Errors
+///
+/// Returns an error when the message is too large, the peer is
+/// unknown, or persistence fails.
+pub(crate) fn send_text_to_conversation(
+    state: &AppState,
+    conversation_id: Uuid,
+    text: &str,
+) -> anyhow::Result<()> {
+    validate_text_message(text)?;
     // Disappearing messages: the conversation's timer, if on,
     // gives this message its expiry — assigned before the send,
     // so the stored record and the wire copy agree.
@@ -7576,33 +8313,32 @@ pub fn send_text_message(state: &AppState, text: &str) -> anyhow::Result<()> {
     let expires_at =
         timer.and_then(|secs| aether_messaging::disappearing::expiry_for(now_millis(), Some(secs)));
     if is_group_conversation(state, conversation_id) {
-        let result = send_group_text_message(state, conversation_id, text);
-        attach_reply(state, conversation_id, text);
-        return result;
+        return send_group_text_message(state, conversation_id, text);
     }
-    let Some(peer_id) = current_peer_id(state) else {
-        anyhow::bail!("no peer for this conversation");
-    };
+    let peer_id = conversation_record(state, conversation_id)
+        .and_then(|record| {
+            record
+                .members
+                .into_iter()
+                .find(|member| member != &state.local_peer_id)
+        })
+        .or_else(|| current_peer_id(state))
+        .ok_or_else(|| anyhow::anyhow!("no peer for this conversation"))?;
     if !state.session.has_session(&peer_id) {
         // No ratchet session yet: start the handshake / identity
         // exchange and keep the message locally as Queued. The
         // ratchet does not exist, so `send_text` would fail before
         // persisting anything and the message would be lost.
         establish_peer_session(state, &peer_id)?;
-        contact_presence::request_contact(state, &peer_id, conversation.id);
+        contact_presence::request_contact(state, &peer_id, conversation_id);
         queue_text_locally(state, conversation_id, text, expires_at);
         touch_conversation(state, conversation_id);
-        attach_reply(state, conversation_id, text);
         info!("message queued locally; secure session with {peer_id} is being set up");
         return Ok(());
     }
     touch_conversation(state, conversation_id);
     if let Some(addr) = state.peer_addr(&peer_id) {
         let outcome = state.send_text_via_node(&addr, conversation_id, text, expires_at);
-        // The message is persisted by the send (Queued, then
-        // Sent on success), so the reply reference can be
-        // attached to it now.
-        attach_reply(state, conversation_id, text);
         let sent = outcome.is_none();
         if let Some(error) = outcome {
             info!("message queued, send failed: {error}");
@@ -7619,7 +8355,6 @@ pub fn send_text_message(state: &AppState, text: &str) -> anyhow::Result<()> {
             state
                 .session
                 .send_text_with_expiry(conversation_id, text, &[0u8; 32], expires_at)?;
-        attach_reply(state, conversation_id, text);
         info!("message queued ({} in queue)", state.session.queued_count());
     }
     Ok(())
@@ -7718,11 +8453,20 @@ fn send_envelope_to_peer(
     peer_id: &str,
     envelope: &aether_messaging::envelope::Envelope,
 ) {
-    let Some(addr) = state.peer_addr(peer_id) else {
-        return;
-    };
-    if let Ok(bytes) = state.session.encrypt_envelope_for_peer(peer_id, envelope) {
-        state.send_envelope(&addr, &bytes);
+    // Per-device fan-out: one ratchet-encrypted copy per
+    // known device of this peer (primary + linked devices
+    // from its signed list). A device with no session or
+    // address is skipped, never faked.
+    for device_id in linked_devices_app::peer_device_ids(state, peer_id) {
+        let Some(addr) = state.peer_addr(&device_id) else {
+            continue;
+        };
+        if let Ok(bytes) = state
+            .session
+            .encrypt_envelope_for_peer(&device_id, envelope)
+        {
+            state.send_envelope(&addr, &bytes);
+        }
     }
 }
 
@@ -8238,7 +8982,7 @@ fn asset_items(subdir: &str, extension: &str) -> Vec<AssetItem> {
                 .to_string();
             let (image, has_image) = asset_bytes(subdir, &name)
                 .ok()
-                .and_then(|bytes| load_image_bytes(&bytes, Some(extension)))
+                .and_then(|bytes| decode_thumbnail_bytes(&bytes))
                 .map_or((Image::default(), false), |image| {
                     let has_image = image.size().width > 0 && image.size().height > 0;
                     (image, has_image)
@@ -8667,6 +9411,7 @@ fn startup_with_key(data_dir: PathBuf, store_key: [u8; 32]) -> anyhow::Result<St
         fingerprint,
         local_peer_id,
         current_conversation: Mutex::new(None),
+        message_window: Mutex::new(MessageWindow::default()),
         chat_peer: Mutex::new(HashMap::new()),
         chat_id: Mutex::new(HashMap::new()),
         reply_to: Mutex::new(None),
@@ -9397,6 +10142,19 @@ fn reregister_mdns_if_needed(state: &Arc<AppState>, node: &Node) {
 /// JNI `ClipboardManager` on Android. Returns `false` when the
 /// copy fails; callers fall back to telling the user to copy the
 /// text manually.
+/// Fire Android haptic feedback for a UI gesture (long-press,
+/// swipe-threshold tick, send confirm). Desktop is a no-op;
+/// on Android `View.performHapticFeedback` honours the system
+/// haptic setting, so this never buzzes against it.
+fn haptic_feedback(kind: &str) {
+    #[cfg(target_os = "android")]
+    if let Some(kind) = crate::android::HapticKind::from_ui_str(kind) {
+        let _ = crate::android::perform_haptic(kind);
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = kind;
+}
+
 fn copy_text_to_clipboard(text: &str) -> bool {
     #[cfg(target_os = "android")]
     {
@@ -9574,14 +10332,27 @@ fn end_call_from_peer(state: &Arc<AppState>, peer_id: &str) -> bool {
         peer_id,
         aether_messaging::call_history::CallEndReason::PeerHangup,
     );
+    // Only this peer's pending offer / live call ends: a
+    // stray Hangup from someone else must not kill the call
+    // that is actually ringing or connected.
+    let mut ended_something = false;
     if let Ok(mut guard) = state.pending_call_offer.lock() {
-        *guard = None;
+        if guard.as_ref().is_some_and(|offer| offer.peer_id == peer_id) {
+            *guard = None;
+            ended_something = true;
+        }
     }
     if let Ok(mut guard) = state.call.lock() {
-        if let Some(call) = guard.as_mut() {
-            call.end();
+        if guard.as_ref().is_some_and(|call| call.peer_id == peer_id) {
+            if let Some(call) = guard.as_mut() {
+                call.end();
+            }
+            *guard = None;
+            ended_something = true;
         }
-        *guard = None;
+    }
+    if !ended_something {
+        return false;
     }
     end_call_cleanup(state);
     info!("peer {peer_id} hung up");
@@ -9666,17 +10437,42 @@ async fn handle_call_signaling(
                 } else {
                     aether_messaging::call_history::HistoryMedia::Audio
                 };
-                if let Ok(mut guard) = state.pending_call_offer.lock() {
-                    *guard = Some(PendingCallOffer {
-                        peer_id: peer_id.clone(),
-                        addr,
-                        offer,
-                    });
+                // A re-offer from the same caller refreshes
+                // the SDP but keeps the original ring clock;
+                // a different caller's offer supersedes the
+                // pending one, and the superseded caller is
+                // told (Hangup) instead of ringing on — their
+                // history entry is finished as missed by
+                // `begin_incoming` below.
+                let superseded = {
+                    let mut received_millis = now_millis();
+                    let mut superseded = None;
+                    if let Ok(mut guard) = state.pending_call_offer.lock() {
+                        if let Some(existing) = guard.as_ref() {
+                            if existing.peer_id == peer_id {
+                                received_millis = existing.received_millis;
+                            } else {
+                                superseded = Some(existing.addr.clone());
+                            }
+                        }
+                        *guard = Some(PendingCallOffer {
+                            peer_id: peer_id.clone(),
+                            addr,
+                            offer,
+                            received_millis,
+                        });
+                    }
+                    superseded
+                };
+                if let Some(old_addr) = superseded {
+                    send_signaling_async(state, &old_addr, &CallSignaling::Hangup).await;
                 }
                 calls_app::begin_incoming(state, &peer_id, offer_media);
                 info!("incoming call offer from {peer_id} — waiting for accept / decline");
-                // Ring until the user answers, declines, or the
-                // caller hangs up (or the 45 s cap expires, see
+                // Ring until the user answers, declines, the
+                // caller hangs up, or the ring timeout expires
+                // the offer as missed (see
+                // `expire_pending_call_offer`, driven by
                 // `poll_call_and_mdns`): the player stays silent
                 // when the phone is on silent / vibrate.
                 state
@@ -9718,6 +10514,23 @@ async fn handle_call_signaling(
 /// unreachable) — in which case a Hangup is sent to the caller
 /// so they do not ring for 45 s.
 pub fn accept_pending_call(state: &Arc<AppState>) -> Result<bool, String> {
+    // An accept tap after the ring ran out is a missed
+    // call, never an answer to a stale offer.
+    if let Some(offer) = expire_pending_call_offer(state) {
+        send_signaling(state, &offer.addr, &CallSignaling::Hangup);
+        // Unless a live group invite is what the tap meant:
+        // that still gets accepted below.
+        let group_pending = state
+            .group_call
+            .lock()
+            .is_ok_and(|manager| manager.pending_invite().is_some());
+        if !group_pending {
+            return Err(
+                "That call expired before you answered — it is in your call history as missed."
+                    .to_string(),
+            );
+        }
+    }
     // A pending group invite takes the same Accept button.
     if group_call_app::accept_group_invite(state)? {
         return Ok(true);
@@ -9760,6 +10573,12 @@ pub fn accept_pending_call(state: &Arc<AppState>) -> Result<bool, String> {
 /// and clear the offer. Returns `true` when there was an offer to
 /// decline.
 pub fn decline_pending_call(state: &Arc<AppState>) -> bool {
+    // A decline tap after the ring ran out is a missed
+    // call, not a decline.
+    if let Some(offer) = expire_pending_call_offer(state) {
+        send_signaling(state, &offer.addr, &CallSignaling::Hangup);
+        return true;
+    }
     if group_call_app::decline_group_invite(state) {
         return true;
     }
@@ -10119,6 +10938,9 @@ fn handle_custom_frame(
         return true;
     }
     if stories_app::handle_frame(state, weak, peer, custom) {
+        return true;
+    }
+    if linked_devices_app::handle_frame(state, weak, peer, custom) {
         return true;
     }
     if let Some(outcome) = channel_app::handle_frame(&state.store, peer, custom) {
@@ -10926,10 +11748,21 @@ async fn poll_call_and_mdns(state: &Arc<AppState>, node: &Node) -> (bool, bool) 
             }
         }
     }
-    // An incoming-call ringtone past its 45 s cap stops itself:
-    // the offer stays on screen (the caller may still be
-    // ringing), but the phone stops ringing. The controller
-    // tracks its own start time, so this is a single call.
+    // Incoming ring auto-expire: a pending 1:1 offer or
+    // group invite nobody answered within the ring timeout
+    // becomes a missed call — ringtone stopped, history
+    // recorded, caller / host told — instead of an accept
+    // panel waiting forever after the ringtone cap.
+    if let Some(offer) = expire_pending_call_offer(state) {
+        send_signaling_async(state, &offer.addr, &CallSignaling::Hangup).await;
+        call_changed = true;
+    }
+    if group_call_app::expire_group_invite(state) {
+        call_changed = true;
+    }
+    // Safety net: an incoming-call ringtone past its cap
+    // stops itself even if the offer state was already
+    // cleared by another path.
     state.push.ringtone().stop_if_expired();
     // A call ringing/connecting past the timeout has failed: end
     // it instead of showing "Ringing" forever.
@@ -10985,7 +11818,7 @@ async fn node_task(
     mut mdns_rx: Option<tokio::sync::mpsc::Receiver<PeerInfo>>,
 ) {
     // Last voice-timer text pushed to the UI, so the timer updates
-    // once a second instead of every 50 ms poll.
+    // once a second instead of every loop tick.
     let mut voice_timer_shown = String::new();
     let mut video_note_timer_shown = String::new();
     // The DHT handle, for global endpoint-id search from the UI:
@@ -11005,9 +11838,16 @@ async fn node_task(
     // new remote frame arrives the preview refreshes at once
     // instead of waiting for the 500 ms poll (see below).
     let mut last_remote_video_seq = 0u64;
+    // A request the `select!` wait below woke for, handled at
+    // the top of the next iteration before housekeeping.
+    let mut pending_request: Option<NodeRequest> = None;
+    // Set false when the request channel closes, so the
+    // `select!` branch is disabled instead of spinning on
+    // an immediately-ready `None`.
+    let mut rx_open = true;
     loop {
         // Drain pending send requests first.
-        while let Ok(request) = rx.try_recv() {
+        while let Some(request) = pending_request.take().or_else(|| rx.try_recv().ok()) {
             match request {
                 NodeRequest::Send {
                     addr,
@@ -11327,8 +12167,8 @@ async fn node_task(
         // refreshes at once: the old fixed 500 ms cadence capped
         // remote video at 2 fps, a slideshow the user reads as
         // "video not working" even when frames were decoding.
-        // The loop itself polls roughly every 50 ms, so a live
-        // remote stream repaints up to ~20 times a second and
+        // While media is live the loop ticks every 50 ms, so a
+        // live remote stream repaints up to ~20 times a second and
         // only while a new frame exists; `refresh_call_video`
         // itself is a no-op when no pipeline is running.
         let now = now_millis();
@@ -11451,32 +12291,111 @@ async fn node_task(
                 });
             }
         }
-        match tokio::time::timeout(std::time::Duration::from_millis(50), node.next_frame()).await {
-            Ok(Some(frame)) => {
-                if handle_incoming_frame(&state, &node, frame, &weak).await {
-                    // A frame from a peer means the peer is
-                    // reachable: flush the offline queue to it
-                    // (throttled to once per 5 s).
-                    let _ = flush_if_due(&state, &node, 5_000).await;
-                    let weak = weak.clone();
-                    let state_clone = state.clone();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(app) = weak.upgrade() {
-                            refresh_chats(&app, &state_clone);
-                            refresh_messages(&app, &state_clone);
-                            sync_call_ui(&app, &state_clone);
-                        }
-                    });
+        // Wait for the next event instead of polling every
+        // 50 ms: a UI request, an incoming frame, or an mDNS
+        // discovery wakes the loop at once, and the adaptive
+        // tick only bounds how stale the periodic housekeeping
+        // above (timers, throttled flushes, status lines) can
+        // get. Idle that is 1 s — twenty times fewer wakeups
+        // than the old fixed poll, with no added latency for
+        // real events. All three receive futures are
+        // cancel-safe (`mpsc::Receiver::recv`), so losing the
+        // race drops nothing.
+        let tick = node_tick_interval(&state);
+        tokio::select! {
+            biased;
+            request = rx.recv(), if rx_open => match request {
+                Some(request) => pending_request = Some(request),
+                None => rx_open = false,
+            },
+            frame = node.next_frame() => match frame {
+                Some(frame) => {
+                    if handle_incoming_frame(&state, &node, frame, &weak).await {
+                        // A frame from a peer means the peer is
+                        // reachable: flush the offline queue to
+                        // it (throttled to once per 5 s).
+                        let _ = flush_if_due(&state, &node, 5_000).await;
+                        let weak = weak.clone();
+                        let state_clone = state.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(app) = weak.upgrade() {
+                                refresh_chats(&app, &state_clone);
+                                refresh_messages(&app, &state_clone);
+                                sync_call_ui(&app, &state_clone);
+                            }
+                        });
+                    }
                 }
-            }
-            Ok(None) => {
-                info!("P2P node closed; node task ending");
-                return;
-            }
-            Err(_) => {
-                // Timeout: loop back and drain requests again.
-            }
+                None => {
+                    info!("P2P node closed; node task ending");
+                    return;
+                }
+            },
+            peer = async {
+                match mdns_rx.as_mut() {
+                    Some(receiver) => receiver.recv().await,
+                    None => std::future::pending().await,
+                }
+            }, if mdns_rx.is_some() => match peer {
+                Some(peer) => {
+                    if merge_lan_peer(&state, peer) {
+                        let weak = weak.clone();
+                        let state_clone = state.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(app) = weak.upgrade() {
+                                refresh_lan_peers(&app, &state_clone);
+                                refresh_chats(&app, &state_clone);
+                            }
+                        });
+                    }
+                }
+                // Browser gone: drop the receiver so this
+                // branch stops being selected.
+                None => mdns_rx = None,
+            },
+            () = tokio::time::sleep(tick) => {}
         }
+    }
+}
+
+/// How long the node loop may sleep before the next
+/// housekeeping pass when no event arrives. Live media needs
+/// the old 50 ms cadence (remote-video frame sequence is
+/// polled, there is no frame-arrival channel); a ringing or
+/// connected call and an active recording only need their
+/// once-a-second timers and ring-expiry checks kept honest;
+/// idle, every housekeeping job is throttled to 5 s or more
+/// internally, so 1 s bounds status-line staleness without
+/// burning wakeups.
+fn node_tick_interval(state: &AppState) -> std::time::Duration {
+    let media_live = state
+        .media_pipeline
+        .lock()
+        .is_ok_and(|guard| guard.is_some());
+    let call_or_recording = state.call.lock().is_ok_and(|guard| guard.is_some())
+        || state
+            .pending_call_offer
+            .lock()
+            .is_ok_and(|guard| guard.is_some())
+        || state
+            .voice_recording
+            .lock()
+            .is_ok_and(|guard| guard.is_some())
+        || state
+            .video_note_recording
+            .lock()
+            .is_ok_and(|guard| guard.is_some());
+    tick_interval_for(media_live, call_or_recording)
+}
+
+/// Pure core of [`node_tick_interval`], split out for tests.
+fn tick_interval_for(media_live: bool, call_or_recording: bool) -> std::time::Duration {
+    if media_live {
+        std::time::Duration::from_millis(50)
+    } else if call_or_recording {
+        std::time::Duration::from_millis(250)
+    } else {
+        std::time::Duration::from_secs(1)
     }
 }
 
@@ -11556,6 +12475,27 @@ fn wire_send_message(app: &AppWindow, state: &Arc<AppState>) {
 }
 
 fn wire_chat(app: &AppWindow, state: &Arc<AppState>) {
+    // Paged history: grow the window by one page; the refresh
+    // anchors scroll on the previously first visible row.
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_load_older_messages(move || {
+        {
+            let mut window = state_clone
+                .message_window
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !window.has_more {
+                return;
+            }
+            window.loaded = window.loaded.saturating_add(MESSAGE_PAGE_SIZE);
+            window.anchor_pending = true;
+        }
+        if let Some(app) = weak.upgrade() {
+            refresh_messages(&app, &state_clone);
+        }
+    });
+
     // The search box is live: every edit re-filters the chat list
     // (refresh_chats reads `search-text`).
     let weak = app.as_weak();
@@ -11583,6 +12523,7 @@ fn wire_chat(app: &AppWindow, state: &Arc<AppState>) {
         // Opening a chat marks it read: the unread badge clears.
         if let Some(id) = id {
             clear_unread(&state_clone, id);
+            state_clone.push.cancel_notification(id);
         }
         if let Some(app) = weak.upgrade() {
             app.set_current_chat(SharedString::from(name));
@@ -11654,6 +12595,7 @@ fn wire_contacts(app: &AppWindow, state: &Arc<AppState>) {
                     *current = Some(conversation_id);
                 }
                 clear_unread(&state_clone, conversation_id);
+                state_clone.push.cancel_notification(conversation_id);
                 clear_error(&weak);
                 if let Some(app) = weak.upgrade() {
                     let title = conversation_record(&state_clone, conversation_id).map_or_else(
@@ -12027,6 +12969,9 @@ fn run_qr_scan_loop(
                 if let Some(text) = qr_scan::decode_rgba_frame(&frame) {
                     match KnownPeerCache::parse_invite_full(&text) {
                         Ok(_) => break QrScanOutcome::Found(text),
+                        Err(_) if aether_messaging::parse_username_link(&text).is_ok() => {
+                            break QrScanOutcome::Found(text);
+                        }
                         Err(_) => {
                             set_qr_scan_status_once(
                                 &mut last_status,
@@ -14437,6 +15382,33 @@ fn wire_telegram_gifs(app: &AppWindow, state: &Arc<AppState>) {
 ///
 /// Returns an error when the invite is malformed or the store fails.
 fn add_contact(state: &AppState, invite: &str, name: &str) -> anyhow::Result<()> {
+    // Signal-style username link: unwrap to the invite inside
+    // (the trust anchor) and default the display name to the
+    // username. A bare username carries no invite and no
+    // fingerprint, so it cannot add anyone by itself — only an
+    // Everyone-mode DHT claim could resolve it, and trusting
+    // that without the link/QR fingerprint would let a
+    // squatter impersonate the name. Say so honestly.
+    let mut link_username = String::new();
+    let invite_owned;
+    let invite = if aether_messaging::is_username_link(invite) {
+        let link = aether_messaging::parse_username_link(invite)
+            .map_err(|e| anyhow::anyhow!("{}", e.message()))?;
+        link_username = link.username.to_string();
+        invite_owned = link.invite_text;
+        &invite_owned
+    } else if aether_messaging::Username::parse(invite).is_ok() {
+        anyhow::bail!(
+            "A username alone cannot add a contact — ask them for their username link or QR code, which carries their verified invite."
+        );
+    } else {
+        invite
+    };
+    let name = if name.is_empty() && !link_username.is_empty() {
+        &link_username
+    } else {
+        name
+    };
     let parsed = KnownPeerCache::parse_invite_full(invite)
         .map_err(|e| anyhow::anyhow!("invalid invite: {e}"))?;
     let safety_number = parsed.safety_number_against(&state.fingerprint);
@@ -14581,7 +15553,12 @@ fn pick_backup_file() -> anyhow::Result<Option<robius_file_picker::LocalFile>> {
 fn save_backup_bytes(bytes: Vec<u8>) -> anyhow::Result<bool> {
     run_picker_blocking(|tx| {
         robius_file_picker::FileDialog::new()
-            .set_file_name("aether-backup.yzbak")
+            .set_file_name(&format!(
+                "aether-backup-{:04}-{:02}-{:02}.yzbak",
+                civil_date((now_millis() / 86_400_000) as i64).0,
+                civil_date((now_millis() / 86_400_000) as i64).1,
+                civil_date((now_millis() / 86_400_000) as i64).2
+            ))
             .save_data(bytes, move |result| {
                 let saved = match result {
                     Ok(Some(_file)) => Ok(true),
@@ -16433,6 +17410,38 @@ fn wire_theme_settings(app: &AppWindow, state: &Arc<AppState>) {
         }
     });
 
+    // Accessibility (Appearance): font scale + reduced
+    // motion persist in ExtraSettings at once and apply live
+    // through the Theme global (AppWindow mirrors them).
+    let state_clone = state.clone();
+    app.on_font_scale_changed(move |scale| {
+        let mut extra = state_clone
+            .extra_settings
+            .lock()
+            .map_or_else(|_| ExtraSettings::default(), |guard| guard.clone());
+        extra.font_scale_percent = font_scale_percent_of(scale);
+        if let Err(e) = save_extra_settings(&state_clone.store, &state_clone.data_dir, &extra) {
+            warn!("failed to save font scale: {e}");
+        }
+        if let Ok(mut guard) = state_clone.extra_settings.lock() {
+            *guard = extra;
+        }
+    });
+    let state_clone = state.clone();
+    app.on_reduced_motion_changed(move |reduced| {
+        let mut extra = state_clone
+            .extra_settings
+            .lock()
+            .map_or_else(|_| ExtraSettings::default(), |guard| guard.clone());
+        extra.reduced_motion = reduced;
+        if let Err(e) = save_extra_settings(&state_clone.store, &state_clone.data_dir, &extra) {
+            warn!("failed to save reduced motion: {e}");
+        }
+        if let Ok(mut guard) = state_clone.extra_settings.lock() {
+            *guard = extra;
+        }
+    });
+
     // Presence privacy (Settings → Messages & privacy):
     // persist in ExtraSettings at once, then apply live —
     // going hidden sends one offline heartbeat so peers stop
@@ -16486,6 +17495,14 @@ fn wire_theme_settings(app: &AppWindow, state: &Arc<AppState>) {
     // Chat media viewer: tap photo/video bubble, full-screen
     // in-app (see media_viewer_app).
     media_viewer_app::wire(app, state);
+
+    // Shared-media gallery: Signal "All media" per chat
+    // (see media_gallery_app).
+    media_gallery_app::wire(app, state);
+
+    // Screen lock (see app_lock_app): PIN pad overlay,
+    // settings card, biometric, relock timeout.
+    app_lock_app::wire(app, state);
 }
 
 /// Wire the custom reaction emoji sets (Settings → Reaction
@@ -16650,6 +17667,71 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
         },
     );
 
+    // Linked devices: link code, approval, unlink — all
+    // persist immediately and repaint the Settings card.
+    {
+        let weak = app.as_weak();
+        let state_clone = state.clone();
+        app.on_link_device_start(move || {
+            let message = match linked_devices_app::begin_link(&state_clone) {
+                Ok(code) => format!(
+                    "Link code {code} — enter it on the new device within 5 minutes, then approve here."
+                ),
+                Err(_) => "Could not start linking (device limit reached?).".to_string(),
+            };
+            if let Some(app) = weak.upgrade() {
+                app.set_settings_status(SharedString::from(localise_ui(message)));
+                linked_devices_app::refresh(&app, &state_clone);
+            }
+        });
+    }
+    {
+        let weak = app.as_weak();
+        let state_clone = state.clone();
+        app.on_approve_device(move || {
+            let message = match linked_devices_app::approve_link(&state_clone) {
+                Ok(()) => "Device linked.".to_string(),
+                Err(_) => "No device is waiting for approval.".to_string(),
+            };
+            if let Some(app) = weak.upgrade() {
+                app.set_settings_status(SharedString::from(localise_ui(message)));
+                linked_devices_app::refresh(&app, &state_clone);
+            }
+        });
+    }
+    {
+        let weak = app.as_weak();
+        let state_clone = state.clone();
+        app.on_unlink_device(move |device_id| {
+            let message = match linked_devices_app::unlink(&state_clone, device_id.as_str()) {
+                Ok(()) => "Device unlinked.".to_string(),
+                Err(_) => "Could not unlink that device.".to_string(),
+            };
+            if let Some(app) = weak.upgrade() {
+                app.set_settings_status(SharedString::from(localise_ui(message)));
+                linked_devices_app::refresh(&app, &state_clone);
+            }
+        });
+    }
+    {
+        let weak = app.as_weak();
+        let state_clone = state.clone();
+        app.on_link_device_join(move |primary_id, code| {
+            let message = match linked_devices_app::join_as_secondary(
+                &state_clone,
+                primary_id.as_str(),
+                code.as_str(),
+            ) {
+                Ok(()) => "Link request sent. Approve it on the primary device.".to_string(),
+                Err(e) => e.to_string(),
+            };
+            if let Some(app) = weak.upgrade() {
+                app.set_settings_status(SharedString::from(localise_ui(message)));
+                linked_devices_app::refresh(&app, &state_clone);
+            }
+        });
+    }
+
     // Peer-help consent toggles persist immediately (like
     // presence privacy), apply to the relay router at once,
     // and refresh the honest status line. Revoking volunteer
@@ -16697,6 +17779,7 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
     wire_backup(app, state);
     wire_updates(app, state);
     wire_identity_actions(app, state);
+    wire_username(app, state);
     wire_identity_passphrase(app, state);
     wire_push(app, state);
 
@@ -16747,6 +17830,9 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
     });
     app.on_back_to_chats(|| {
         info!("back to chats");
+    });
+    app.on_haptic_feedback(|kind| {
+        haptic_feedback(kind.as_str());
     });
 }
 
@@ -17013,8 +18099,37 @@ fn wire_updates(app: &AppWindow, state: &Arc<AppState>) {
     });
 }
 
+/// Signal-style "Last backup … · size" line, or the honest
+/// never-backed-up line.
+fn refresh_last_backup_info(app: &AppWindow, state: &AppState) {
+    let extra = state
+        .extra_settings
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
+    let bn = is_bn(state);
+    let text = if extra.last_backup_at_millis == 0 {
+        if bn {
+            "এখনো কোনো ব্যাকআপ নেওয়া হয়নি।".to_string()
+        } else {
+            "No backup has been created yet.".to_string()
+        }
+    } else {
+        let day = (extra.last_backup_at_millis / 86_400_000) as i64;
+        let (year, month, date) = civil_date(day);
+        let kib = extra.last_backup_bytes.div_ceil(1024);
+        if bn {
+            format!("শেষ ব্যাকআপ: {year:04}-{month:02}-{date:02} · {kib} KiB")
+        } else {
+            format!("Last backup: {year:04}-{month:02}-{date:02} · {kib} KiB")
+        }
+    };
+    app.set_backup_last_info(SharedString::from(text));
+}
+
 /// Wire backup export / import callbacks.
 fn wire_backup(app: &AppWindow, state: &Arc<AppState>) {
+    refresh_last_backup_info(app, state);
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_export_backup(move || {
@@ -17022,41 +18137,55 @@ fn wire_backup(app: &AppWindow, state: &Arc<AppState>) {
             return;
         };
         let passphrase = app.get_backup_passphrase().to_string();
-        if passphrase.is_empty() {
-            show_error(&weak, "enter a backup passphrase first");
+        if passphrase.chars().count() < BACKUP_PASSPHRASE_MIN {
+            show_error(&weak, "backup passphrase must be at least 8 characters");
+            return;
+        }
+        if passphrase != app.get_backup_confirm_passphrase().as_str() {
+            show_error(&weak, "backup passphrases do not match");
             return;
         }
         let extra = state_clone
             .extra_settings
             .lock()
-            .ok()
-            .map_or(ExtraSettings::default(), |guard| guard.clone());
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
         // Build the encrypted bytes first, then hand them to the
         // native save picker — both steps block for seconds and
-        // must not run on the UI thread: the export runs Argon2id
-        // over the whole store (every message serialised to JSON
-        // and encrypted), and the save picker blocks in `rx.recv()`
-        // for as long as the user spends in the system picker
-        // (unbounded). Both now run on a worker thread; the UI
-        // stays responsive and the busy line paints while they run.
+        // must not run on the UI thread.
         set_busy(&weak, "Exporting backup…");
         let store = state_clone.store.clone();
         let identity = state_clone.identity.clone();
         let weak_for_done = weak.clone();
+        let state_for_done = state_clone.clone();
         run_in_background(
             weak.clone(),
             move || {
                 let bytes = export_backup_bytes(&store, &identity, &extra, &passphrase)?;
-                save_backup_bytes(bytes)
+                let len = bytes.len() as u64;
+                Ok((save_backup_bytes(bytes)?, len))
             },
             move |app, result| {
                 clear_busy(&weak_for_done);
                 match result {
-                    Ok(true) => {
+                    Ok((true, len)) => {
                         clear_error(&weak_for_done);
+                        if let Ok(mut guard) = state_for_done.extra_settings.lock() {
+                            guard.last_backup_at_millis = now_millis();
+                            guard.last_backup_bytes = len;
+                            let snapshot = guard.clone();
+                            let _ = save_extra_settings(
+                                &state_for_done.store,
+                                &state_for_done.data_dir,
+                                &snapshot,
+                            );
+                        }
+                        app.set_backup_passphrase(SharedString::from(""));
+                        app.set_backup_confirm_passphrase(SharedString::from(""));
+                        refresh_last_backup_info(app, &state_for_done);
                         set_success_status(app, "Backup exported.");
                     }
-                    Ok(false) => {}
+                    Ok((false, _)) => {}
                     Err(e) => show_error(&weak_for_done, &e.to_string()),
                 }
             },
@@ -17072,32 +18201,100 @@ fn wire_backup(app: &AppWindow, state: &Arc<AppState>) {
     wire_backup_import(app, state);
 }
 
-/// Wire backup import: pick a file, decrypt with the backup
-/// passphrase, and stage the restored identity for a restart.
+/// Wire backup import (pick → preview → confirm restore, Signal
+/// style), verify-only, and cancel.
 fn wire_backup_import(app: &AppWindow, state: &Arc<AppState>) {
+    // Shared pick+decrypt for import-preview and verify; the
+    // difference is only whether the payload is stashed for a
+    // confirmed restore.
+    for verify_only in [false, true] {
+        let weak = app.as_weak();
+        let state_clone = state.clone();
+        let handler = move || {
+            let Some(app) = weak.upgrade() else {
+                return;
+            };
+            let passphrase = app.get_backup_passphrase().to_string();
+            if passphrase.is_empty() {
+                show_error(&weak, "enter the backup passphrase first");
+                return;
+            }
+            set_busy(
+                &weak,
+                if verify_only {
+                    "Verifying backup…"
+                } else {
+                    "Checking backup…"
+                },
+            );
+            let weak_for_done = weak.clone();
+            let state_for_done = state_clone.clone();
+            run_in_background(
+                weak.clone(),
+                move || -> anyhow::Result<Option<BackupSummary>> {
+                    let local = pick_backup_file()?;
+                    let Some(local) = local else {
+                        return Ok(None);
+                    };
+                    let data = std::fs::read(local.path())?;
+                    let payload = decrypt_backup_payload(&data, &passphrase)?;
+                    let summary = payload.summary()?;
+                    if !verify_only {
+                        if let Ok(mut slot) = PENDING_BACKUP.lock() {
+                            *slot = Some(payload);
+                        }
+                    }
+                    Ok(Some(summary))
+                },
+                move |app, result| {
+                    clear_busy(&weak_for_done);
+                    match result {
+                        Ok(Some(summary)) => {
+                            clear_error(&weak_for_done);
+                            let line = backup_preview_line(&summary, is_bn(&state_for_done));
+                            app.set_backup_preview(SharedString::from(line));
+                            app.set_backup_restore_pending(!verify_only);
+                            if verify_only {
+                                set_success_status(app, "Backup verified.");
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => show_error(&weak_for_done, &e.to_string()),
+                    }
+                },
+            );
+        };
+        if verify_only {
+            app.on_verify_backup(handler);
+        } else {
+            app.on_import_backup(handler);
+        }
+    }
+
+    let weak = app.as_weak();
+    app.on_cancel_restore_backup(move || {
+        if let Ok(mut slot) = PENDING_BACKUP.lock() {
+            *slot = None;
+        }
+        if let Some(app) = weak.upgrade() {
+            app.set_backup_restore_pending(false);
+            app.set_backup_preview(SharedString::from(""));
+            set_success_status(&app, "Restore cancelled.");
+        }
+    });
+
     let weak = app.as_weak();
     let state_clone = state.clone();
-    app.on_import_backup(move || {
-        let Some(app) = weak.upgrade() else {
+    app.on_confirm_restore_backup(move || {
+        let payload = PENDING_BACKUP
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        let Some(payload) = payload else {
+            show_error(&weak, "no backup is waiting to be restored");
             return;
         };
-        let passphrase = app.get_backup_passphrase().to_string();
-        if passphrase.is_empty() {
-            show_error(&weak, "enter the backup passphrase first");
-            return;
-        }
-        // The whole import blocks for seconds and must not run on
-        // the UI thread: the file picker blocks in `rx.recv()`
-        // for as long as the user spends in the system picker
-        // (unbounded), and the import itself runs Argon2id, then
-        // decrypts and writes every record back into the store.
-        // All of it runs on a worker thread now; the UI stays
-        // responsive and the busy line paints while it runs.
-        // (Previously the picker wait and the import both ran
-        // inline here, and a cancelled pick left the "Importing
-        // backup…" line stuck, because the early return never
-        // cleared it.)
-        set_busy(&weak, "Importing backup…");
+        set_busy(&weak, "Restoring backup…");
         let store = state_clone.store.clone();
         let data_dir = state_clone.data_dir.clone();
         let store_key = state_clone.store_key;
@@ -17105,29 +18302,22 @@ fn wire_backup_import(app: &AppWindow, state: &Arc<AppState>) {
         let state_for_done = state_clone.clone();
         run_in_background(
             weak.clone(),
-            move || -> anyhow::Result<Option<BackupSummary>> {
-                let local = pick_backup_file()?;
-                let Some(local) = local else {
-                    return Ok(None);
-                };
-                // `local` stays alive until `import_backup` has
-                // read the bytes; on Android that is when the
-                // staged temp copy is deleted.
-                let summary = import_backup(&store, local.path(), &passphrase)?;
+            move || -> anyhow::Result<BackupSummary> {
+                let summary = apply_backup_payload(&store, &payload, Some(&data_dir))?;
                 save_identity(&data_dir, &store_key, &summary.identity)?;
-                Ok(Some(summary))
+                Ok(summary)
             },
             move |app, result| {
                 clear_busy(&weak_for_done);
                 match result {
-                    Ok(Some(summary)) => {
+                    Ok(summary) => {
                         clear_error(&weak_for_done);
+                        app.set_backup_restore_pending(false);
+                        app.set_backup_preview(SharedString::from(""));
+                        app.set_backup_passphrase(SharedString::from(""));
                         // The restored identity only takes effect
                         // after a restart: the in-memory session
-                        // still runs the old identity. The
-                        // settings page now offers a real
-                        // Restart button instead of a bare
-                        // instruction.
+                        // still runs the old identity.
                         app.set_backup_restart_needed(true);
                         set_success_status(
                             app,
@@ -17139,11 +18329,171 @@ fn wire_backup_import(app: &AppWindow, state: &Arc<AppState>) {
                         refresh_chats(app, &state_for_done);
                         refresh_messages(app, &state_for_done);
                     }
-                    Ok(None) => {}
                     Err(e) => show_error(&weak_for_done, &e.to_string()),
                 }
             },
         );
+    });
+}
+
+/// Refresh the username card (Settings → Messages & privacy)
+/// from ExtraSettings: current username, privacy choice, and —
+/// when a username is set and privacy allows showing it — the
+/// share link + its QR. Nobody mode shows no link/QR at all.
+fn refresh_username_ui(app: &AppWindow, state: &Arc<AppState>) {
+    let extra = state
+        .extra_settings
+        .lock()
+        .map_or_else(|_| ExtraSettings::default(), |guard| guard.clone());
+    let privacy = aether_messaging::UsernamePrivacy::from_stored(&extra.username_privacy);
+    app.set_username(SharedString::from(extra.username.clone()));
+    app.set_username_privacy(SharedString::from(match privacy {
+        aether_messaging::UsernamePrivacy::Everyone => "everyone",
+        aether_messaging::UsernamePrivacy::Nobody => "nobody",
+        aether_messaging::UsernamePrivacy::ContactsOnly => "contacts",
+    }));
+    let link = aether_messaging::Username::parse(&extra.username)
+        .ok()
+        .filter(|_| privacy.may_show(true))
+        .map(|username| {
+            aether_messaging::username_link(&username, &app.get_invite_text().to_string())
+        })
+        .unwrap_or_default();
+    if let Some(png) = invite_qr_png(&link) {
+        app.set_username_qr_image(
+            slint::Image::load_from_data(&png, Some("png")).unwrap_or_default(),
+        );
+    } else {
+        app.set_username_qr_image(slint::Image::default());
+    }
+    app.set_username_link(SharedString::from(link));
+}
+
+/// Persist a mutated ExtraSettings clone and repaint the
+/// username card; returns false (with status shown) on failure.
+fn save_username_settings(
+    app: &AppWindow,
+    state: &Arc<AppState>,
+    extra: ExtraSettings,
+    done_en: &str,
+) {
+    if let Err(e) = save_extra_settings(&state.store, &state.data_dir, &extra) {
+        warn!("failed to save username settings: {e}");
+        app.set_settings_status(SharedString::from(localise_ui(
+            "Could not save the username — try again.",
+        )));
+        return;
+    }
+    if let Ok(mut guard) = state.extra_settings.lock() {
+        *guard = extra;
+    }
+    refresh_username_ui(app, state);
+    app.set_settings_status(SharedString::from(localise_ui(done_en.to_string())));
+}
+
+/// Wire the Signal-style username card: set/change/delete the
+/// username (discriminator auto-assigned from CSPRNG when the
+/// user types only a name, kept stable across renames of the
+/// same name), discovery-privacy picker, copy link. All
+/// persist immediately, never via Save.
+fn wire_username(app: &AppWindow, state: &Arc<AppState>) {
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_set_username(move |input| {
+        let Some(app) = weak.upgrade() else { return };
+        let input = input.trim().trim_start_matches('@').to_string();
+        let mut extra = state_clone
+            .extra_settings
+            .lock()
+            .map_or_else(|_| ExtraSettings::default(), |guard| guard.clone());
+        // Full `name.42` typed: take it as-is. Bare name: keep
+        // the existing discriminator when only the name part is
+        // unchanged, otherwise assign a fresh random one
+        // (Signal-style) so links people saved stay meaningful.
+        let parsed = if input.contains('.') {
+            aether_messaging::Username::parse(&input)
+        } else {
+            let existing = aether_messaging::Username::parse(&extra.username).ok();
+            let discriminator = match &existing {
+                Some(old) if old.name == input.to_ascii_lowercase() => old.discriminator.clone(),
+                _ => {
+                    let mut entropy = [0u8; 8];
+                    let _ = SysRng.try_fill_bytes(&mut entropy);
+                    aether_messaging::Username::discriminator_from_entropy(&entropy)
+                }
+            };
+            aether_messaging::Username::new(&input, &discriminator)
+        };
+        match parsed {
+            Ok(username) => {
+                extra.username = username.to_string();
+                save_username_settings(
+                    &app,
+                    &state_clone,
+                    extra,
+                    "Username saved. Share your link or QR so people can find you.",
+                );
+            }
+            Err(e) => {
+                app.set_settings_status(SharedString::from(localise_ui(e.message())));
+            }
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_delete_username(move || {
+        let Some(app) = weak.upgrade() else { return };
+        let mut extra = state_clone
+            .extra_settings
+            .lock()
+            .map_or_else(|_| ExtraSettings::default(), |guard| guard.clone());
+        extra.username = String::new();
+        save_username_settings(
+            &app,
+            &state_clone,
+            extra,
+            "Username deleted. Old links still work as plain invites.",
+        );
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_username_privacy_changed(move |choice| {
+        let Some(app) = weak.upgrade() else { return };
+        let mut extra = state_clone
+            .extra_settings
+            .lock()
+            .map_or_else(|_| ExtraSettings::default(), |guard| guard.clone());
+        extra.username_privacy = match choice.as_str() {
+            "everyone" => "everyone",
+            "nobody" => "nobody",
+            _ => "contacts_only",
+        }
+        .to_string();
+        save_username_settings(&app, &state_clone, extra, "Username privacy updated.");
+    });
+
+    let weak = app.as_weak();
+    app.on_copy_username_link(move || {
+        let Some(app) = weak.upgrade() else { return };
+        let link = app.get_username_link().to_string();
+        if link.is_empty() {
+            app.set_settings_status(SharedString::from(localise_ui(
+                "Set a username first, then copy your link.",
+            )));
+        } else if copy_text_to_clipboard(&link) {
+            app.set_settings_status(SharedString::from(localise_ui(
+                "Username link copied to clipboard.",
+            )));
+            app.set_contacts_status(SharedString::from(localise_ui(
+                "Username link copied to clipboard.",
+            )));
+        } else {
+            app.set_settings_status(SharedString::from(localise_ui(
+                "Copy didn't work — share the QR code instead.",
+            )));
+        }
     });
 }
 
@@ -17400,6 +18750,61 @@ fn save_settings(state: &AppState, form: &SettingsForm<'_>) -> anyhow::Result<()
             |_| default_story_view_receipts(),
             |guard| guard.story_view_receipts,
         ),
+        // Peer-help consent and last-backup info persist on
+        // their own paths; a save must not reset them.
+        peer_relay_volunteer: state
+            .extra_settings
+            .lock()
+            .is_ok_and(|guard| guard.peer_relay_volunteer),
+        custody_carry: state
+            .extra_settings
+            .lock()
+            .is_ok_and(|guard| guard.custody_carry),
+        use_peer_help: state
+            .extra_settings
+            .lock()
+            .is_ok_and(|guard| guard.use_peer_help),
+        last_backup_at_millis: state
+            .extra_settings
+            .lock()
+            .map_or(0, |guard| guard.last_backup_at_millis),
+        last_backup_bytes: state
+            .extra_settings
+            .lock()
+            .map_or(0, |guard| guard.last_backup_bytes),
+        // Accessibility persists on its own callbacks too.
+        font_scale_percent: state.extra_settings.lock().map_or_else(
+            |_| default_font_scale_percent(),
+            |guard| guard.font_scale_percent,
+        ),
+        reduced_motion: state
+            .extra_settings
+            .lock()
+            .is_ok_and(|guard| guard.reduced_motion),
+        // Username + screen lock persist on their own
+        // callbacks; a Settings save must not reset them.
+        username: state
+            .extra_settings
+            .lock()
+            .map_or_else(String::new, |guard| guard.username.clone()),
+        username_privacy: state.extra_settings.lock().map_or_else(
+            |_| default_username_privacy(),
+            |guard| guard.username_privacy.clone(),
+        ),
+        app_lock_enabled: state
+            .extra_settings
+            .lock()
+            .is_ok_and(|guard| guard.app_lock_enabled),
+        app_lock_timeout_secs: state
+            .extra_settings
+            .lock()
+            .map_or_else(default_app_lock_timeout_secs, |guard| {
+                guard.app_lock_timeout_secs
+            }),
+        app_lock_biometric: state
+            .extra_settings
+            .lock()
+            .map_or_else(default_app_lock_biometric, |guard| guard.app_lock_biometric),
     };
     save_extra_settings(&state.store, &state.data_dir, &extra)?;
     if let Ok(mut guard) = state.extra_settings.lock() {
@@ -17424,22 +18829,54 @@ pub fn run_app() -> anyhow::Result<()> {
     init_logging();
     let data_dir = resolve_data_dir();
     let _ = std::fs::create_dir_all(&data_dir);
-    match startup() {
-        Ok(startup) => {
-            let app = AppWindow::new()?;
-            init_app(&app, startup);
-            app.run()?;
-            Ok(())
-        }
-        Err(e) if store_needs_passphrase(&data_dir) => {
-            // The store is passphrase-protected and no passphrase
-            // was available (on Android there is no terminal for
-            // the stdin prompt): ask for it in the UI instead of
-            // exiting.
-            warn!("store is locked ({e}); showing the unlock screen");
-            run_unlock_flow(data_dir)
-        }
-        Err(e) => Err(e),
+    // First paint first: the window goes up with a busy shell
+    // and `startup` (store open, identity, node bind — the
+    // bind alone can take seconds on a cold network) runs on
+    // a worker thread. The result is delivered back to the
+    // event loop, which runs the same `init_app` as before;
+    // callbacks are simply unwired until then, so taps during
+    // the brief startup are no-ops behind the busy line.
+    let app = AppWindow::new()?;
+    app.set_busy_text(SharedString::from(localise_ui("Starting…")));
+    app.set_status_text(SharedString::from(localise_ui("Starting…")));
+    let weak = app.as_weak();
+    // A hard startup failure is reported after the event loop
+    // quits, so the caller still sees the real error.
+    let startup_error: Arc<Mutex<Option<anyhow::Error>>> = Arc::new(Mutex::new(None));
+    let error_slot = startup_error.clone();
+    std::thread::spawn(move || {
+        let result = startup();
+        let _ = slint::invoke_from_event_loop(move || match result {
+            Ok(startup) => {
+                if let Some(app) = weak.upgrade() {
+                    app.set_busy_text(SharedString::from(""));
+                    init_app(&app, startup);
+                }
+            }
+            Err(e) if store_needs_passphrase(&data_dir) => {
+                // The store is passphrase-protected and no
+                // passphrase was available (on Android there
+                // is no terminal for the stdin prompt): ask
+                // for it in the UI instead of exiting.
+                warn!("store is locked ({e}); showing the unlock screen");
+                if let Some(app) = weak.upgrade() {
+                    app.set_busy_text(SharedString::from(""));
+                    wire_unlock_flow(&app, data_dir);
+                }
+            }
+            Err(e) => {
+                error!("startup failed: {e:#}");
+                if let Ok(mut guard) = error_slot.lock() {
+                    *guard = Some(e);
+                }
+                let _ = slint::quit_event_loop();
+            }
+        });
+    });
+    app.run()?;
+    match startup_error.lock().ok().and_then(|mut guard| guard.take()) {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
 }
 
@@ -17488,6 +18925,10 @@ fn hydrate_sticker_packs(state: &AppState) {
 fn init_app(app: &AppWindow, startup: Startup) {
     let state = startup.state;
     let _ = is_bn(&state);
+    // Notification actions repaint through this handle.
+    if let Ok(mut guard) = APP_WEAK.lock() {
+        *guard = Some(app.as_weak());
+    }
     app.set_my_fingerprint(SharedString::from(state.fingerprint.clone()));
     app.set_my_safety_number(SharedString::from(localise_ui(
         "Add a peer to compare safety numbers out of band.",
@@ -17500,6 +18941,7 @@ fn init_app(app: &AppWindow, startup: Startup) {
             slint::Image::load_from_data(&png, Some("png")).unwrap_or_default(),
         );
     }
+    refresh_username_ui(app, &state);
     app.set_display_name(SharedString::from(startup.settings.display_name.clone()));
     // Theme restore (Appearance, Settings): Signal light is
     // the default; only an explicit stored "dark" restores
@@ -17545,6 +18987,8 @@ fn init_app(app: &AppWindow, startup: Startup) {
         "contacts"
     }));
     app.set_story_view_receipts(extra.story_view_receipts);
+    app.set_font_scale(extra.font_scale_percent as f32 / 100.0);
+    app.set_reduced_motion(extra.reduced_motion);
     app.set_peer_relay_volunteer(extra.peer_relay_volunteer);
     app.set_custody_carry(extra.custody_carry);
     app.set_use_peer_help(extra.use_peer_help);
@@ -17561,6 +19005,7 @@ fn init_app(app: &AppWindow, startup: Startup) {
         let (en, bn) = rendezvous_app::status_text(&state);
         app.set_prekey_status(SharedString::from(tr(&state, &en, &bn).to_string()));
     }
+    linked_devices_app::refresh(app, &state);
     app.set_mdns_status(SharedString::from(localise_ui(state.mdns_status_text())));
     app.set_relay_url(SharedString::from(extra.relay_url.clone()));
     app.set_turn_url(SharedString::from(startup.settings.turn_url.clone()));
@@ -17627,11 +19072,19 @@ fn init_app(app: &AppWindow, startup: Startup) {
         state
             .runtime
             .spawn(node_task(state_clone, node, startup.node_rx, weak, mdns_rx));
-        for peer_id in known {
-            if let Err(e) = establish_peer_session(&state, &peer_id) {
-                warn!("could not establish session for {peer_id}: {e}");
+        // Eager session establishment can block per peer (a
+        // DHT lookup waits out its timeout for an offline
+        // peer), so it runs on a worker thread: first paint
+        // and the chat list must not wait for every known
+        // peer to answer or time out in sequence.
+        let state_for_sessions = state.clone();
+        std::thread::spawn(move || {
+            for peer_id in known {
+                if let Err(e) = establish_peer_session(&state_for_sessions, &peer_id) {
+                    warn!("could not establish session for {peer_id}: {e}");
+                }
             }
-        }
+        });
     }
     // Push notifications start last: the node task must already
     // be running, because registering (re-)publishes our push
@@ -17658,13 +19111,9 @@ fn init_app(app: &AppWindow, startup: Startup) {
 /// error stays on the unlock screen for a retry. The unlock attempt
 /// runs on a worker thread (Argon2id + startup take seconds) and
 /// the result is delivered back to the UI thread, so the window
-/// never freezes.
-///
-/// # Errors
-///
-/// Returns an error when the window cannot be created or run.
-fn run_unlock_flow(data_dir: PathBuf) -> anyhow::Result<()> {
-    let app = AppWindow::new()?;
+/// never freezes. Wired onto the already-running window that
+/// `run_app` painted first; the caller owns the event loop.
+fn wire_unlock_flow(app: &AppWindow, data_dir: PathBuf) {
     app.set_locked(true);
     app.set_status_text(SharedString::from(localise_ui(
         "Locked — enter your passphrase to unlock.",
@@ -17701,8 +19150,6 @@ fn run_unlock_flow(data_dir: PathBuf) -> anyhow::Result<()> {
             });
         });
     });
-    app.run()?;
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -17749,6 +19196,29 @@ mod tests {
         assert_eq!(hex_decode(&hex_encode(&bytes)).unwrap(), bytes);
         assert!(hex_decode("zz").is_err());
         assert!(hex_decode("abc").is_err());
+    }
+
+    #[test]
+    fn node_tick_interval_adapts_to_activity() {
+        // Idle: no 50 ms polling, events wake the select.
+        assert_eq!(
+            tick_interval_for(false, false),
+            std::time::Duration::from_secs(1)
+        );
+        // Ringing/recording: timers stay honest.
+        assert_eq!(
+            tick_interval_for(false, true),
+            std::time::Duration::from_millis(250)
+        );
+        // Live media: remote-frame cadence preserved.
+        assert_eq!(
+            tick_interval_for(true, false),
+            std::time::Duration::from_millis(50)
+        );
+        assert_eq!(
+            tick_interval_for(true, true),
+            std::time::Duration::from_millis(50)
+        );
     }
 
     #[test]
@@ -17861,6 +19331,102 @@ mod tests {
     }
 
     #[test]
+    fn backup_v2_round_trip_inspect_and_replace() {
+        let dir = temp_dir();
+        let store = test_store(dir.path(), "backup.redb");
+        let identity = PersistedIdentity::from_identity(&Identity::generate());
+        store
+            .put_app_state("known_peers", &"peer-blob".to_string())
+            .unwrap();
+        let extra = ExtraSettings {
+            language: "bn".to_string(),
+            ..ExtraSettings::default()
+        };
+        let bytes = export_backup_bytes(&store, &identity, &extra, "correct horse").unwrap();
+        // Inspect (verify) without touching the store.
+        let summary = inspect_backup_bytes(&bytes, "correct horse").unwrap();
+        assert!(summary.created_at_millis > 0);
+        assert!(summary.records >= 1);
+        assert!(inspect_backup_bytes(&bytes, "wrong passphrase").is_err());
+        // Stale blob must not survive a replace-restore, and
+        // extra settings come back with the backup.
+        store
+            .put_app_state("known_peers", &"stale".to_string())
+            .unwrap();
+        let path = dir.path().join("backup.yzbak");
+        std::fs::write(&path, &bytes).unwrap();
+        let restored = import_backup(&store, &path, "correct horse").unwrap();
+        assert_eq!(restored.records, summary.records);
+        assert_eq!(
+            store
+                .get_app_state::<String>("known_peers")
+                .unwrap()
+                .as_deref(),
+            Some("peer-blob")
+        );
+        assert_eq!(
+            load_extra_settings(&store, dir.path()).unwrap().language,
+            "bn"
+        );
+    }
+
+    #[test]
+    fn backup_v3_includes_media_bytes_and_restores_paths() {
+        let dir = temp_dir();
+        let store = test_store(dir.path(), "backup-media.redb");
+        let identity = PersistedIdentity::from_identity(&Identity::generate());
+        // A downloaded photo on disk + a not-downloaded record.
+        let photo = dir.path().join("photo.jpg");
+        std::fs::write(&photo, b"fake-jpeg-bytes").unwrap();
+        let hash = aether_crypto::blake3_hex(b"fake-jpeg-bytes");
+        store
+            .put_media(&aether_store::MediaRecord {
+                id: "media-photo".to_string(),
+                kind: "image".to_string(),
+                file_name: Some("photo.jpg".to_string()),
+                mime_type: Some("image/jpeg".to_string()),
+                size_bytes: 15,
+                blake3_hex: hash.clone(),
+                local_path: Some(photo.to_string_lossy().into_owned()),
+            })
+            .unwrap();
+        store
+            .put_media(&aether_store::MediaRecord {
+                id: "media-gone".to_string(),
+                kind: "video".to_string(),
+                file_name: Some("gone.mp4".to_string()),
+                mime_type: None,
+                size_bytes: 10,
+                blake3_hex: aether_crypto::blake3_hex(b"not-here!!"),
+                local_path: Some("/nonexistent/other-phone/gone.mp4".to_string()),
+            })
+            .unwrap();
+        let bytes = export_backup_bytes(
+            &store,
+            &identity,
+            &ExtraSettings::default(),
+            "correct horse",
+        )
+        .unwrap();
+        let summary = inspect_backup_bytes(&bytes, "correct horse").unwrap();
+        assert_eq!(summary.media_files, 1);
+        assert!(summary.media_bytes >= 15);
+        // Restore into a fresh store + fresh data dir (new phone).
+        let dir2 = temp_dir();
+        let store2 = test_store(dir2.path(), "restored.redb");
+        let path = dir2.path().join("backup.yzbak");
+        std::fs::write(&path, &bytes).unwrap();
+        import_backup_to(&store2, &path, "correct horse", Some(dir2.path())).unwrap();
+        let restored = store2.get_media("media-photo").unwrap().unwrap();
+        let restored_path = restored.local_path.expect("media path restored");
+        assert!(restored_path.starts_with(dir2.path().to_string_lossy().as_ref()));
+        assert_eq!(std::fs::read(&restored_path).unwrap(), b"fake-jpeg-bytes");
+        // Not-in-backup media is honestly not-downloaded.
+        let gone = store2.get_media("media-gone").unwrap().unwrap();
+        assert!(gone.local_path.is_none());
+    }
+
+    #[test]
     fn extra_settings_round_trip() {
         let dir = temp_dir();
         let settings = ExtraSettings {
@@ -17873,6 +19439,18 @@ mod tests {
             presence_privacy: "hidden".to_string(),
             story_privacy: "hidden".to_string(),
             story_view_receipts: false,
+            peer_relay_volunteer: true,
+            custody_carry: true,
+            use_peer_help: true,
+            last_backup_at_millis: 123,
+            last_backup_bytes: 456,
+            font_scale_percent: 115,
+            reduced_motion: true,
+            username: "imran.42".to_string(),
+            username_privacy: "everyone".to_string(),
+            app_lock_enabled: true,
+            app_lock_timeout_secs: 300,
+            app_lock_biometric: false,
         };
         let store = test_store(dir.path(), "extra.redb");
         save_extra_settings(&store, dir.path(), &settings).unwrap();
@@ -19345,6 +20923,7 @@ mod tests {
             fingerprint,
             local_peer_id: local_peer_id.to_string(),
             current_conversation: Mutex::new(None),
+            message_window: Mutex::new(MessageWindow::default()),
             chat_peer: Mutex::new(HashMap::new()),
             chat_id: Mutex::new(HashMap::new()),
             reply_to: Mutex::new(None),
@@ -19980,6 +21559,79 @@ mod tests {
         // Nothing left to decline.
         assert!(!decline_pending_call(&state));
         assert!(!accept_pending_call(&state).unwrap());
+    }
+
+    #[test]
+    fn incoming_offer_auto_expires_as_missed_and_reoffer_keeps_clock() {
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        let peer_secret = iroh::SecretKey::generate();
+        let peer = peer_secret.public();
+        let make_offer = |state: &Arc<AppState>| {
+            state
+                .runtime
+                .block_on(async {
+                    let pc = Box::pin(create_peer_connection(None)).await.unwrap();
+                    add_audio_track(&pc).await.unwrap();
+                    create_offer(&pc).await
+                })
+                .unwrap()
+        };
+        assert!(state.runtime.block_on(handle_call_signaling(
+            &state,
+            &peer,
+            CallSignaling::Offer(make_offer(&state)),
+        )));
+        // Backdate the ring clock to just inside the timeout,
+        // then re-offer: the SDP refreshes, the clock does not.
+        let started = now_millis().saturating_sub(44_000);
+        if let Ok(mut guard) = state.pending_call_offer.lock() {
+            guard.as_mut().unwrap().received_millis = started;
+        }
+        assert!(state.runtime.block_on(handle_call_signaling(
+            &state,
+            &peer,
+            CallSignaling::Offer(make_offer(&state)),
+        )));
+        assert_eq!(
+            state
+                .pending_call_offer
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .received_millis,
+            started,
+            "a re-offer must not extend the ring"
+        );
+        // Not yet expired; past the boundary it expires once,
+        // records a missed call and clears the panel state.
+        assert!(expire_pending_call_offer(&state).is_none());
+        if let Ok(mut guard) = state.pending_call_offer.lock() {
+            guard.as_mut().unwrap().received_millis =
+                now_millis().saturating_sub(aether_media::RING_TIMEOUT_MILLIS);
+        }
+        let expired = expire_pending_call_offer(&state).unwrap();
+        assert_eq!(expired.peer_id, peer.to_string());
+        assert!(state.pending_call_offer.lock().unwrap().is_none());
+        assert!(expire_pending_call_offer(&state).is_none());
+        assert_eq!(calls_app::unseen_missed(&state), 1);
+        // An accept tap after expiry is a missed call with a
+        // human reason, never an answer to the stale offer.
+        assert!(state.runtime.block_on(handle_call_signaling(
+            &state,
+            &peer,
+            CallSignaling::Offer(make_offer(&state)),
+        )));
+        if let Ok(mut guard) = state.pending_call_offer.lock() {
+            guard.as_mut().unwrap().received_millis =
+                now_millis().saturating_sub(aether_media::RING_TIMEOUT_MILLIS + 1);
+        }
+        let err = accept_pending_call(&state).unwrap_err();
+        assert!(err.contains("expired"), "{err}");
+        assert!(state.pending_call_offer.lock().unwrap().is_none());
+        assert!(state.peer_connection.lock().unwrap().is_none());
+        assert_eq!(calls_app::unseen_missed(&state), 2);
     }
 
     #[test]
