@@ -71,6 +71,12 @@ pub const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Per-read, not per-frame — a large frame arriving steadily
 /// over a slow link is never cut for its total duration.
 pub const FRAME_READ_TIMEOUT: Duration = Duration::from_secs(120);
+/// Idle window between frame bytes written: a peer that stops
+/// reading (flow window full, app wedged) must not pin the
+/// sending task forever. Per chunk, not per frame — a large
+/// frame draining steadily over a slow link is never cut for
+/// its total duration.
+pub const FRAME_WRITE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Observed peer addresses kept per peer (freshest first).
 const MAX_OBSERVED_PER_PEER: usize = 32;
 
@@ -388,6 +394,12 @@ impl ProtocolHandler for AetherProtocol {
                 self.stream_permits.clone().try_acquire_owned(),
             ) else {
                 warn!("peer {peer} stream refused: stream limit reached");
+                // Refuse explicitly (reset + stop) so the
+                // sender's write/drain fails honestly instead
+                // of buffering into a dropped stream and
+                // reporting success for a frame nobody read.
+                let _ = send.reset(VarInt::from_u32(3));
+                let _ = recv.stop(VarInt::from_u32(3));
                 continue;
             };
             self.note_observed(peer, &connection);
@@ -395,9 +407,20 @@ impl ProtocolHandler for AetherProtocol {
             tokio::spawn(async move {
                 let _permit = permit;
                 let _global_permit = global_permit;
+                // Clean EOF finishes our send side; a read
+                // error or a dead application channel resets
+                // it, so the sender's drain sees the failure
+                // instead of a clean finish for a frame that
+                // was never delivered.
+                let mut clean = false;
                 loop {
-                    let Ok(Some(frame)) = Box::pin(read_frame(&mut recv)).await else {
-                        break;
+                    let frame = match Box::pin(read_frame(&mut recv)).await {
+                        Ok(Some(frame)) => frame,
+                        Ok(None) => {
+                            clean = true;
+                            break;
+                        }
+                        Err(_) => break,
                     };
                     if frame.is_empty() {
                         continue; // empty frames carry nothing; drop
@@ -437,7 +460,12 @@ impl ProtocolHandler for AetherProtocol {
                         break;
                     }
                 }
-                let _ = send.finish();
+                if clean {
+                    let _ = send.finish();
+                } else {
+                    let _ = send.reset(VarInt::from_u32(4));
+                    let _ = recv.stop(VarInt::from_u32(4));
+                }
             });
         }
         let _ = connection.closed().await;
@@ -456,20 +484,36 @@ pub async fn read_frame(recv: &mut iroh::endpoint::RecvStream) -> Result<Option<
 }
 
 async fn read_frame_inner(recv: &mut iroh::endpoint::RecvStream) -> Result<Option<Vec<u8>>> {
-    let mut len_buf = [0u8; 4];
     // Idle timeout per read (see FRAME_READ_TIMEOUT): total
     // frame duration is unbounded while bytes keep arriving.
-    let header = tokio::time::timeout(
+    // The first header byte is read separately so a clean EOF
+    // between frames (`Ok(None)`) is never confused with a
+    // truncated header (1-3 bytes then FIN), which is an
+    // error: `read_exact` reports both as UnexpectedEof.
+    let mut len_buf = [0u8; 4];
+    let first = tokio::time::timeout(
         FRAME_READ_TIMEOUT,
-        tokio::io::AsyncReadExt::read_exact(&mut *recv, &mut len_buf),
+        tokio::io::AsyncReadExt::read(&mut *recv, &mut len_buf[..1]),
     )
     .await
-    .map_err(|_| P2pError::Frame("frame read timed out (slow-loris?)".into()))?;
-    match header {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(P2pError::Frame(e.to_string())),
+    .map_err(|_| P2pError::Frame("frame read timed out (slow-loris?)".into()))?
+    .map_err(|e| P2pError::Frame(e.to_string()))?;
+    if first == 0 {
+        return Ok(None);
     }
+    tokio::time::timeout(
+        FRAME_READ_TIMEOUT,
+        tokio::io::AsyncReadExt::read_exact(&mut *recv, &mut len_buf[1..]),
+    )
+    .await
+    .map_err(|_| P2pError::Frame("frame read timed out (slow-loris?)".into()))?
+    .map_err(|e| {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            P2pError::Frame("frame header truncated by peer".into())
+        } else {
+            P2pError::Frame(e.to_string())
+        }
+    })?;
     let len = u32::from_be_bytes(len_buf) as usize;
     if len > MAX_FRAME_BYTES {
         return Err(P2pError::Frame(format!(
@@ -505,6 +549,12 @@ async fn read_frame_inner(recv: &mut iroh::endpoint::RecvStream) -> Result<Optio
 ///
 /// Returns an error if the operation fails.
 pub async fn write_frame(send: &mut iroh::endpoint::SendStream, payload: &[u8]) -> Result<()> {
+    // Empty frames are dropped by the receiving handler, so
+    // writing one would report success for a payload that is
+    // never delivered. Reject it here, honestly.
+    if payload.is_empty() {
+        return Err(P2pError::Frame("empty frame payload".into()));
+    }
     if payload.len() > MAX_FRAME_BYTES {
         return Err(P2pError::Frame(format!(
             "frame too large: {} bytes (max {MAX_FRAME_BYTES})",
@@ -513,12 +563,17 @@ pub async fn write_frame(send: &mut iroh::endpoint::SendStream, payload: &[u8]) 
     }
     let len =
         u32::try_from(payload.len()).map_err(|_| P2pError::Frame("frame too large".into()))?;
-    send.write_all(&len.to_be_bytes())
-        .await
-        .map_err(|e| P2pError::Transport(e.to_string()))?;
-    send.write_all(payload)
-        .await
-        .map_err(|e| P2pError::Transport(e.to_string()))?;
+    // Chunked with a per-chunk stall timeout (see
+    // FRAME_WRITE_TIMEOUT): one `write_all` of a large frame
+    // to a peer that stopped reading would otherwise block
+    // the sending task forever, while a steadily draining
+    // slow link never trips the per-chunk bound.
+    for chunk in std::iter::once(&len.to_be_bytes()[..]).chain(payload.chunks(64 * 1024)) {
+        tokio::time::timeout(FRAME_WRITE_TIMEOUT, send.write_all(chunk))
+            .await
+            .map_err(|_| P2pError::Transport("frame write timed out (peer not reading?)".into()))?
+            .map_err(|e| P2pError::Transport(e.to_string()))?;
+    }
     Ok(())
 }
 

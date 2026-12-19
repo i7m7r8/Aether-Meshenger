@@ -21,6 +21,7 @@
 //! [`RelayConsent::default`] forwards nothing and its dispatch
 //! returns no actions for bind attempts.
 
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use iroh::EndpointId;
@@ -96,6 +97,41 @@ impl RelayRouter {
         self.service.stats()
     }
 
+    /// Expire presence/invites/sessions; returned close frames
+    /// must be delivered. Call periodically: without it, idle
+    /// and lifetime closes are only noticed lazily on the next
+    /// control frame (caps still cannot wedge — dispatch
+    /// expires stale entries before applying them).
+    pub fn tick(&mut self, now: Instant) -> Vec<RelayOutbound> {
+        encode_actions(self.service.tick(now))
+    }
+
+    /// Tell the service the volunteer's link is metered or not.
+    /// Going metered without `allow_on_metered` tears down every
+    /// session; returned close frames must be delivered.
+    pub fn set_metered(&mut self, metered: bool, now: Instant) -> Vec<RelayOutbound> {
+        encode_actions(self.service.set_metered(metered, now))
+    }
+
+    /// Live load percent for the capability advertisement, so a
+    /// full volunteer does not keep advertising itself as idle.
+    #[must_use]
+    pub fn load_percent(&self) -> u8 {
+        self.service.load_percent()
+    }
+
+    /// Live sessions (pending + active).
+    #[must_use]
+    pub fn session_count(&self) -> usize {
+        self.service.session_count()
+    }
+
+    /// Presence registrations held.
+    #[must_use]
+    pub fn presence_count(&self) -> usize {
+        self.service.presence_count()
+    }
+
     /// Dispatch one incoming payload from transport-authenticated
     /// `from`. Non-relay payloads return `None` so the caller can
     /// route them elsewhere; relay payloads always return a
@@ -162,6 +198,14 @@ pub struct RelayClient {
     presence_ttl: Option<Duration>,
     presence_registered_at: Option<Instant>,
     bound: Option<BoundCaps>,
+    bound_session: Option<RelaySessionId>,
+    /// Sessions this client asked the relay to bind (or accepted
+    /// an invite for) and has not seen resolved yet. A `Bound`
+    /// naming anything else is not ours: without this, any peer
+    /// that learns a session id could forge `Bound` and make the
+    /// app flush queued payloads to the forger / mark a dead
+    /// route live. Bounded; see `note_pending`.
+    pending_sessions: HashSet<RelaySessionId>,
 }
 
 /// Caps granted by the relay in `Bound`.
@@ -185,6 +229,8 @@ impl RelayClient {
             presence_ttl: None,
             presence_registered_at: None,
             bound: None,
+            bound_session: None,
+            pending_sessions: HashSet::new(),
         }
     }
 
@@ -208,16 +254,41 @@ impl RelayClient {
         })
     }
 
+    fn note_pending(&mut self, session_id: RelaySessionId) {
+        // Anti-DoS bound only: a client with more unresolved
+        // binds than this has a leak, not a legitimate burst;
+        // an arbitrary expectation is simply forgotten (its
+        // `Bound` will be ignored, never misattributed).
+        if self.pending_sessions.len() >= 1024
+            && !self.pending_sessions.contains(&session_id)
+            && let Some(evicted) = self.pending_sessions.iter().next().copied()
+        {
+            self.pending_sessions.remove(&evicted);
+        }
+        self.pending_sessions.insert(session_id);
+    }
+
+    /// Record that an invite for `session_id` was accepted, so
+    /// the relay's `Bound` for it is recognised as ours. Callers
+    /// using the static [`RelayClient::accept_frame`] must call
+    /// this too; [`RelayClient::accept_frame_for`] does both.
+    pub fn note_invite(&mut self, session_id: RelaySessionId) {
+        self.note_pending(session_id);
+    }
+
     /// Encoded `Bind` frame asking the relay to invite `target`.
-    /// Zero caps mean "policy default".
+    /// Zero caps mean "policy default". Records the session as
+    /// pending so only its `Bound` is accepted by
+    /// [`RelayClient::on_control`].
     #[must_use]
     pub fn bind_frame(
-        &self,
+        &mut self,
         session_id: RelaySessionId,
         target: EndpointId,
         requested_bytes_per_sec: u32,
         requested_session_bytes: u64,
     ) -> Vec<u8> {
+        self.note_pending(session_id);
         encode_control(&RelayControl::Bind {
             session_id,
             target,
@@ -227,37 +298,77 @@ impl RelayClient {
     }
 
     /// Encoded `Accept` frame for an invite (target side).
+    /// Prefer [`RelayClient::accept_frame_for`], which also
+    /// records the pending session for `Bound` verification.
     #[must_use]
     pub fn accept_frame(session_id: RelaySessionId) -> Vec<u8> {
         encode_control(&RelayControl::Accept { session_id })
     }
 
+    /// [`RelayClient::accept_frame`] plus pending-session
+    /// recording (see [`RelayClient::note_invite`]).
+    #[must_use]
+    pub fn accept_frame_for(&mut self, session_id: RelaySessionId) -> Vec<u8> {
+        self.note_pending(session_id);
+        Self::accept_frame(session_id)
+    }
+
     /// Feed a control frame received from the relay. Returns
     /// `true` when it changed client state (`PresenceRegistered`
     /// arms the refresh timer; `Bound` records granted caps;
-    /// `Closed` clears them).
+    /// a `Closed`/`Reject` for the bound session clears them).
+    /// The caller must only feed frames from this client's relay
+    /// (transport-authenticated); within that, zero caps/TTLs a
+    /// real relay never grants are ignored, a `Bound` for a
+    /// session this client never bound/accepted is ignored, and
+    /// a close/reject naming some other session cannot clear
+    /// this session's caps.
     pub fn on_control(&mut self, control: &RelayControl, now: Instant) -> bool {
         match control {
             RelayControl::PresenceRegistered { ttl_secs } => {
+                if *ttl_secs == 0 {
+                    return false;
+                }
                 self.presence_ttl = Some(Duration::from_secs(u64::from(*ttl_secs)));
                 self.presence_registered_at = Some(now);
                 true
             }
             RelayControl::Bound {
+                session_id,
                 granted_bytes_per_sec,
                 granted_session_bytes,
                 ttl_secs,
-                ..
             } => {
+                if *granted_bytes_per_sec == 0 || *granted_session_bytes == 0 || *ttl_secs == 0 {
+                    return false;
+                }
+                // Only a session we bound/accepted (or a duplicate
+                // Bound for the already-bound session) may record
+                // caps. A forged Bound for an unknown session is
+                // ignored, not adopted.
+                if !self.pending_sessions.contains(session_id)
+                    && self.bound_session != Some(*session_id)
+                {
+                    return false;
+                }
+                self.pending_sessions.remove(session_id);
                 self.bound = Some(BoundCaps {
                     bytes_per_sec: *granted_bytes_per_sec,
                     session_bytes: *granted_session_bytes,
                     ttl_secs: *ttl_secs,
                 });
+                self.bound_session = Some(*session_id);
                 true
             }
-            RelayControl::Closed { .. } => {
-                self.bound = None;
+            RelayControl::Closed { session_id, .. } | RelayControl::Reject { session_id, .. }
+                if self.bound_session == Some(*session_id)
+                    || self.pending_sessions.contains(session_id) =>
+            {
+                self.pending_sessions.remove(session_id);
+                if self.bound_session == Some(*session_id) {
+                    self.bound = None;
+                    self.bound_session = None;
+                }
                 true
             }
             _ => false,
@@ -270,14 +381,14 @@ impl RelayClient {
     #[must_use]
     pub fn presence_refresh_due(&self, now: Instant) -> bool {
         match (self.presence_registered_at, self.presence_ttl) {
-            (Some(at), Some(ttl)) => now.duration_since(at) >= ttl / 2,
+            (Some(at), Some(ttl)) => now.saturating_duration_since(at) >= ttl / 2,
             _ => true,
         }
     }
 }
 
 fn encode_control(control: &RelayControl) -> Vec<u8> {
-    RelayFrame::Control(control.clone()).to_bytes()
+    RelayFrame::Control(*control).to_bytes()
 }
 
 #[cfg(test)]
@@ -314,7 +425,7 @@ mod tests {
         bad.extend_from_slice(&[99, 1, 2]);
         let dispatch = router.dispatch(peer(1), &bad, now).unwrap();
         assert!(dispatch.malformed);
-        assert!(dispatch.outbound.is_empty());
+        assert_eq!(dispatch.outbound, [] as [_; 0]);
     }
 
     #[test]
@@ -354,5 +465,106 @@ mod tests {
         assert!(matches!(control, RelayControl::PresenceRegistered { .. }));
         assert!(client.on_control(&control, now));
         assert!(!client.presence_refresh_due(now));
+    }
+
+    #[test]
+    fn client_ignores_zero_caps_and_foreign_close() {
+        let now = Instant::now();
+        let mut client = RelayClient::new(peer(9), RelayFeatures::all());
+        // Zero TTL presence ack arms nothing.
+        assert!(!client.on_control(&RelayControl::PresenceRegistered { ttl_secs: 0 }, now));
+        assert!(client.presence_refresh_due(now));
+        // Zero-cap Bound records nothing.
+        let session_id = RelaySessionId([7; 16]);
+        assert!(!client.on_control(
+            &RelayControl::Bound {
+                session_id,
+                granted_bytes_per_sec: 0,
+                granted_session_bytes: 1024,
+                ttl_secs: 60,
+            },
+            now
+        ));
+        assert!(client.bound_caps().is_none());
+        // A Bound for a session we never bound/accepted is a
+        // forgery (or another client's session): ignored.
+        assert!(!client.on_control(
+            &RelayControl::Bound {
+                session_id,
+                granted_bytes_per_sec: 1024,
+                granted_session_bytes: 4096,
+                ttl_secs: 60,
+            },
+            now
+        ));
+        assert!(client.bound_caps().is_none());
+        // Real Bound for our pending session, then a close for
+        // another session must not clear it; the matching close
+        // does.
+        let _bind = client.bind_frame(session_id, peer(2), 0, 0);
+        assert!(client.on_control(
+            &RelayControl::Bound {
+                session_id,
+                granted_bytes_per_sec: 1024,
+                granted_session_bytes: 4096,
+                ttl_secs: 60,
+            },
+            now
+        ));
+        assert!(!client.on_control(
+            &RelayControl::Closed {
+                session_id: RelaySessionId([8; 16]),
+                reason: crate::relay::RelayCloseReason::PeerClosed,
+            },
+            now
+        ));
+        assert!(client.bound_caps().is_some());
+        assert!(client.on_control(
+            &RelayControl::Closed {
+                session_id,
+                reason: crate::relay::RelayCloseReason::PeerClosed,
+            },
+            now
+        ));
+        assert!(client.bound_caps().is_none());
+    }
+
+    #[test]
+    fn router_tick_expires_pending_and_metered_tears_down() {
+        let now = Instant::now();
+        let (initiator, target) = (peer(1), peer(2));
+        let mut router = consenting_router(now);
+        let mut client = RelayClient::new(peer(9), RelayFeatures::all());
+        router.dispatch(target, &client.register_presence_frame(), now);
+        let session_id = RelaySessionId([3; 16]);
+        let dispatch = router
+            .dispatch(initiator, &client.bind_frame(session_id, target, 0, 0), now)
+            .unwrap();
+        assert_eq!(dispatch.outbound.len(), 1, "invite to target");
+        assert_eq!(router.session_count(), 1);
+        // Pending invite (120 s TTL) expires via tick, notifying
+        // the initiator.
+        let outbound = router.tick(now + Duration::from_secs(121));
+        assert_eq!(router.session_count(), 0);
+        assert_eq!(outbound.len(), 1);
+        assert_eq!(outbound[0].peer, initiator);
+        // Metered without allow_on_metered tears down a bound
+        // session through the router.
+        let later = now + Duration::from_secs(200);
+        router.dispatch(target, &client.register_presence_frame(), later);
+        router.dispatch(
+            initiator,
+            &client.bind_frame(session_id, target, 0, 0),
+            later,
+        );
+        let dispatch = router
+            .dispatch(target, &RelayClient::accept_frame(session_id), later)
+            .unwrap();
+        assert_eq!(dispatch.outbound.len(), 2, "Bound to both");
+        assert_eq!(router.load_percent(), 1);
+        let outbound = router.set_metered(true, later);
+        assert_eq!(outbound.len(), 2, "closes to both parties");
+        assert_eq!(router.session_count(), 0);
+        assert_eq!(router.presence_count(), 0);
     }
 }

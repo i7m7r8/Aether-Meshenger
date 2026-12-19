@@ -45,9 +45,8 @@ pub const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Per-stream receive window: 4 MiB. The noq default
 /// (~1.25 MiB, sized for 100 Mbps at 100 ms) caps a single
 /// file stream at ~33 Mbps on a 300 ms path; 4 MiB keeps
-/// >100 Mbps possible at that RTT, beyond phone uplinks,
+/// over 100 Mbps possible at that RTT, beyond phone uplinks,
 /// so flow control never throttles a legitimate transfer.
-///
 pub const STREAM_RECEIVE_WINDOW: u32 = 4 * 1024 * 1024;
 /// Whole-connection receive window: 16 MiB, so several
 /// parallel streams (media chunks + messages) are not
@@ -239,7 +238,7 @@ mod tests {
         let ceiling_bps = u64::from(STREAM_RECEIVE_WINDOW) * 8 * 1000 / 300;
         assert!(ceiling_bps > 100_000_000, "ceiling {ceiling_bps} bps");
         // Connection window holds several full streams.
-        assert!(RECEIVE_WINDOW >= 4 * STREAM_RECEIVE_WINDOW);
+        const { assert!(RECEIVE_WINDOW >= 4 * STREAM_RECEIVE_WINDOW) };
         assert_eq!(SEND_WINDOW, u64::from(RECEIVE_WINDOW));
     }
 

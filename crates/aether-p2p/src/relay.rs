@@ -209,6 +209,12 @@ fn malformed<T>(reason: &str) -> RelayResult<T> {
     Err(RelayError::Malformed(reason.to_string()))
 }
 
+/// `now + ttl`, saturating to `now` (already expired) instead of
+/// panicking on an absurd TTL from a caller or a `Bound` frame.
+fn instant_after(now: Instant, ttl: Duration) -> Instant {
+    now.checked_add(ttl).unwrap_or(now)
+}
+
 // ---------------------------------------------------------------------
 // Base64url (unpadded), small self-contained codec: aether-p2p has
 // no base64 dependency and the capability segment must survive the
@@ -385,6 +391,11 @@ impl RelayCapability {
                 "capability offers neither messaging nor calls".to_string(),
             ));
         }
+        if self.valid_until_unix > u64::from(u32::MAX) {
+            return Err(RelayError::InvalidPolicy(
+                "valid_until_unix over the u32 wire field".to_string(),
+            ));
+        }
         Ok(())
     }
 
@@ -455,7 +466,18 @@ pub fn combine_user_data(
     capability: Option<&RelayCapability>,
 ) -> Option<String> {
     if let Some(push) = push_segment
-        && (push.is_empty() || push.contains('.'))
+        && (push.is_empty() || push.contains('.') || push.starts_with(RELAY_USER_DATA_PREFIX))
+    {
+        return None;
+    }
+    // Capability fields are public, so a caller can construct one
+    // that `RelayCapability::new` would have refused (zero/over-
+    // ceiling caps, load over 100, no feature, expiry past the
+    // wire field). Publishing it would advertise a segment every
+    // decoder rejects — or worse, caps the volunteer never
+    // validated. Refuse to combine it at all.
+    if let Some(capability) = capability
+        && capability.validate().is_err()
     {
         return None;
     }
@@ -480,7 +502,11 @@ pub fn split_user_data(value: &str) -> (Option<String>, Option<String>) {
     let mut relay = None;
     for segment in value.split('.') {
         if segment.starts_with(RELAY_USER_DATA_PREFIX) {
-            relay = Some(segment.to_string());
+            // First relay segment wins, like the push segment:
+            // a duplicated segment cannot silently replace it.
+            if relay.is_none() {
+                relay = Some(segment.to_string());
+            }
         } else if !segment.is_empty() && push.is_none() {
             push = Some(segment.to_string());
         }
@@ -533,7 +559,8 @@ pub fn rank_relay_candidates(
         .into_iter()
         .filter(|candidate| {
             let capability = &candidate.capability;
-            capability.is_fresh(now_unix)
+            capability.validate().is_ok()
+                && capability.is_fresh(now_unix)
                 && capability.load_percent < 100
                 && capability.max_bytes_per_sec >= min_bytes_per_sec
                 && (!need.messaging || capability.features.messaging)
@@ -563,6 +590,10 @@ pub fn rank_relay_candidates(
                     .cmp(b.capability.relay.as_bytes()),
             )
     });
+    // One attempt per relay: duplicate sightings of the same
+    // volunteer must not burn several fallback attempts.
+    let mut seen = HashSet::new();
+    kept.retain(|candidate| seen.insert(candidate.capability.relay));
     kept.truncate(cap);
     kept
 }
@@ -676,7 +707,7 @@ impl RelayPolicy {
         if self.max_session_bytes == 0 || self.max_session_bytes > MAX_POLICY_SESSION_BYTES {
             return invalid("max_session_bytes");
         }
-        if self.max_session_duration.is_zero()
+        if self.max_session_duration < Duration::from_secs(1)
             || self.max_session_duration > MAX_POLICY_SESSION_DURATION
         {
             return invalid("max_session_duration");
@@ -687,8 +718,13 @@ impl RelayPolicy {
         if self.max_datagram_bytes == 0 || self.max_datagram_bytes > MAX_RELAY_DATAGRAM_BYTES {
             return invalid("max_datagram_bytes");
         }
-        if self.presence_ttl.is_zero() || self.pending_ttl.is_zero() {
-            return invalid("presence_ttl/pending_ttl");
+        if self.presence_ttl < Duration::from_secs(1)
+            || self.presence_ttl > MAX_POLICY_SESSION_DURATION
+            || self.pending_ttl < Duration::from_secs(1)
+            || self.pending_ttl > MAX_POLICY_SESSION_DURATION
+            || self.invite_cooldown > MAX_POLICY_SESSION_DURATION
+        {
+            return invalid("presence_ttl/pending_ttl/invite_cooldown");
         }
         Ok(())
     }
@@ -915,7 +951,16 @@ impl FallbackPlanner {
             });
         }
         if input.relay_use_consented {
-            for relay in &input.relay_candidates {
+            // One attempt per relay even when the caller did not
+            // rank/dedupe first: a duplicated candidate must not
+            // burn two 10 s attempts (and two invite cooldowns)
+            // on the same volunteer.
+            let mut seen_relays = HashSet::new();
+            for relay in input
+                .relay_candidates
+                .iter()
+                .filter(|relay| seen_relays.insert(**relay))
+            {
                 attempts.push(RouteAttempt {
                     kind: RouteKind::Relay,
                     relay: Some(*relay),
@@ -1197,7 +1242,8 @@ impl SealedDatagram {
             bytes[31..35].try_into().unwrap_or([0; 4]),
         ))
         .unwrap_or(usize::MAX);
-        if bytes.len() != DATAGRAM_HEADER_BYTES + len || len < SEAL_OVERHEAD_BYTES {
+        if DATAGRAM_HEADER_BYTES.checked_add(len) != Some(bytes.len()) || len < SEAL_OVERHEAD_BYTES
+        {
             return malformed("ciphertext length mismatch or too short");
         }
         Ok(Self {
@@ -1286,7 +1332,7 @@ impl RelayPeerSession {
             bytes_sent: 0,
             bytes_received: 0,
             max_session_bytes: granted_session_bytes,
-            expires_at: now + ttl,
+            expires_at: instant_after(now, ttl),
         }
     }
 
@@ -1341,6 +1387,15 @@ impl RelayPeerSession {
             ));
         }
         let seq = self.next_seq;
+        if seq == u64::MAX {
+            // Reserved as the exhaustion sentinel: reusing a seq
+            // would be replay-dropped by the peer and wedge the
+            // session silently. Fail loudly instead; the caller
+            // must rekey with a fresh session secret.
+            return Err(RelayError::Sealed(
+                "relay session sequence exhausted".to_string(),
+            ));
+        }
         let mut datagram = SealedDatagram {
             session_id: self.keys.session_id(),
             seq,
@@ -1358,7 +1413,7 @@ impl RelayPeerSession {
         datagram.ciphertext =
             aether_crypto::encrypt(self.keys.send_key(self.role), &plaintext, &aad)
                 .map_err(|e| RelayError::Sealed(e.to_string()))?;
-        self.next_seq = seq.saturating_add(1);
+        self.next_seq = seq + 1;
         self.bytes_sent = self
             .bytes_sent
             .saturating_add(u64::try_from(wire_len).unwrap_or(u64::MAX));
@@ -1392,6 +1447,29 @@ impl RelayPeerSession {
                 "datagram direction is our own (reflection)".to_string(),
             ));
         }
+        // The cap is on the whole wire datagram (header +
+        // ciphertext), matching `SealedDatagram::from_bytes`; a
+        // directly constructed datagram must not bypass it by
+        // header length, and a ciphertext shorter than the AEAD
+        // overhead can never open.
+        if datagram.ciphertext.len() < SEAL_OVERHEAD_BYTES
+            || DATAGRAM_HEADER_BYTES + datagram.ciphertext.len() > MAX_RELAY_DATAGRAM_BYTES
+        {
+            return Err(RelayError::Sealed(
+                "datagram over the relay size cap".to_string(),
+            ));
+        }
+        let wire_len = DATAGRAM_HEADER_BYTES + datagram.ciphertext.len();
+        if self
+            .bytes_sent
+            .saturating_add(self.bytes_received)
+            .saturating_add(u64::try_from(wire_len).unwrap_or(u64::MAX))
+            > self.max_session_bytes
+        {
+            return Err(RelayError::Sealed(
+                "granted relay session byte cap reached".to_string(),
+            ));
+        }
         // Peek the replay window without marking: only an
         // authenticated datagram may consume its seq.
         let mut probe = self.replay;
@@ -1411,17 +1489,6 @@ impl RelayPeerSession {
             .ok_or_else(|| RelayError::Sealed("empty sealed payload".to_string()))?;
         let kind = RelayPayloadKind::from_byte(*kind_byte)
             .ok_or_else(|| RelayError::Sealed("unknown sealed payload kind".to_string()))?;
-        let wire_len = DATAGRAM_HEADER_BYTES + datagram.ciphertext.len();
-        if self
-            .bytes_sent
-            .saturating_add(self.bytes_received)
-            .saturating_add(u64::try_from(wire_len).unwrap_or(u64::MAX))
-            > self.max_session_bytes
-        {
-            return Err(RelayError::Sealed(
-                "granted relay session byte cap reached".to_string(),
-            ));
-        }
         self.replay = probe;
         self.bytes_received = self
             .bytes_received
@@ -1849,39 +1916,88 @@ impl RelayFrame {
 // Relay-side service: consent, presence, sessions, caps, abuse
 // ---------------------------------------------------------------------
 
-/// Token bucket: `rate` units/sec, `burst` capacity. Integer
-/// math only; refill is computed from elapsed time on each use.
+/// Token bucket: `rate` units/sec, `burst` capacity. Tokens are
+/// tracked in micro-units so fractional refill is never lost:
+/// with whole-token integer refill, a peer retrying faster than
+/// one token's refill period reset the refill clock on every
+/// attempt and the bucket starved forever. A single amount
+/// larger than `burst` (e.g. a 1 MiB datagram against a small
+/// burst/global rate) may overdraft a *full* bucket, going into
+/// debt that refill must repay first — sustained rate is still
+/// capped, but the datagram is not permanently unforwardable.
 #[derive(Clone, Copy, Debug)]
 struct TokenBucket {
     rate_per_sec: u64,
     burst: u64,
-    tokens: u64,
+    tokens_micro: i128,
     last_refill: Instant,
 }
+
+const MICRO: i128 = 1_000_000;
 
 impl TokenBucket {
     fn new(rate_per_sec: u64, burst: u64, now: Instant) -> Self {
         Self {
             rate_per_sec,
             burst,
-            tokens: burst,
+            tokens_micro: i128::from(burst) * MICRO,
             last_refill: now,
         }
     }
 
-    fn try_consume(&mut self, amount: u64, now: Instant) -> bool {
-        let elapsed_ms = now.saturating_duration_since(self.last_refill).as_millis();
-        if elapsed_ms > 0 {
-            let refill = u128::from(self.rate_per_sec) * elapsed_ms / 1000;
-            let refill = u64::try_from(refill).unwrap_or(u64::MAX);
-            self.tokens = self.tokens.saturating_add(refill).min(self.burst);
-            self.last_refill = now;
+    fn burst_micro(&self) -> i128 {
+        i128::from(self.burst) * MICRO
+    }
+
+    fn refill(&mut self, now: Instant) {
+        let elapsed_micros = now.saturating_duration_since(self.last_refill).as_micros();
+        if elapsed_micros == 0 {
+            return;
         }
-        if amount > self.tokens {
+        // Refill in micro-units: rate/sec * elapsed micros is
+        // already micro-units. Cap at the burst ceiling so a
+        // long idle gap cannot overflow or bank extra credit.
+        let ceiling = self.burst_micro();
+        if self.tokens_micro < ceiling {
+            let refill =
+                i128::try_from(u128::from(self.rate_per_sec).saturating_mul(elapsed_micros))
+                    .unwrap_or(i128::MAX);
+            self.tokens_micro = self.tokens_micro.saturating_add(refill).min(ceiling);
+        }
+        self.last_refill = now;
+    }
+
+    /// Whether `amount` may be consumed after [`Self::refill`]:
+    /// enough tokens, or a full bucket overdrafting one oversize
+    /// amount into debt (see the type docs).
+    fn can_consume(&self, amount: u64) -> bool {
+        if self.burst == 0 {
             return false;
         }
-        self.tokens -= amount;
+        let amount_micro = i128::from(amount) * MICRO;
+        amount_micro <= self.tokens_micro || self.tokens_micro >= self.burst_micro()
+    }
+
+    fn consume(&mut self, amount: u64) {
+        self.tokens_micro -= i128::from(amount) * MICRO;
+    }
+
+    fn try_consume(&mut self, amount: u64, now: Instant) -> bool {
+        self.refill(now);
+        if !self.can_consume(amount) {
+            return false;
+        }
+        self.consume(amount);
         true
+    }
+
+    /// Apply new rate/burst (policy change), refilling at the old
+    /// rate first and preserving any debt.
+    fn set_limits(&mut self, rate_per_sec: u64, burst: u64, now: Instant) {
+        self.refill(now);
+        self.rate_per_sec = rate_per_sec;
+        self.burst = burst;
+        self.tokens_micro = self.tokens_micro.min(self.burst_micro());
     }
 }
 
@@ -2002,17 +2118,37 @@ pub struct RelayService {
     metered: bool,
     presence: HashMap<EndpointId, Presence>,
     sessions: HashMap<RelaySessionId, RelaySession>,
+    /// Recently closed *active* session ids and when the
+    /// tombstone lapses. A bound session id must not be
+    /// immediately rebindable: the peers' replay windows start
+    /// fresh on a new session, so reusing the id (deterministic
+    /// for `RelayPeerSession` keys, or replayed by a malicious
+    /// initiator who learned it) would let captured datagrams
+    /// from the closed session be forwarded into the new one,
+    /// and a late `Closed` for the old session could tear down
+    /// the new one at the app layer. Pending invites that never
+    /// bound are not tombstoned — retrying the same bind after
+    /// a decline/expiry is legitimate.
+    closed_sessions: HashMap<RelaySessionId, Instant>,
     last_invite: HashMap<(EndpointId, EndpointId), Instant>,
     control_buckets: HashMap<EndpointId, TokenBucket>,
     global_bucket: TokenBucket,
     stats: RelayStats,
+    last_prune: Option<Instant>,
 }
 
 impl RelayService {
     /// A service with the given consent (default: off, relays
     /// nothing). `now` seeds the global bandwidth bucket.
     #[must_use]
-    pub fn new(consent: RelayConsent, now: Instant) -> Self {
+    pub fn new(mut consent: RelayConsent, now: Instant) -> Self {
+        // Consent fields are public, so a caller can bypass
+        // `RelayConsent::opt_in`'s validation. An invalid policy
+        // (unbounded sessions/presence/rate, overflowing TTLs)
+        // must fail closed, never volunteer unbounded resources.
+        if consent.policy.validate().is_err() {
+            consent.enabled = false;
+        }
         let global_bucket = TokenBucket::new(
             u64::from(consent.policy.global_bytes_per_sec),
             u64::from(consent.policy.global_bytes_per_sec),
@@ -2023,10 +2159,12 @@ impl RelayService {
             metered: false,
             presence: HashMap::new(),
             sessions: HashMap::new(),
+            closed_sessions: HashMap::new(),
             last_invite: HashMap::new(),
             control_buckets: HashMap::new(),
             global_bucket,
             stats: RelayStats::default(),
+            last_prune: None,
         }
     }
 
@@ -2066,16 +2204,63 @@ impl RelayService {
     /// closed with [`RelayCloseReason::ConsentRevoked`] and
     /// presence is dropped — immediately, not at next expiry.
     /// Returns the close notifications to send.
-    pub fn set_consent(&mut self, consent: RelayConsent, now: Instant) -> Vec<RelayAction> {
-        self.consent = consent;
-        self.global_bucket.rate_per_sec = u64::from(self.consent.policy.global_bytes_per_sec);
-        self.global_bucket.burst = u64::from(self.consent.policy.global_bytes_per_sec);
-        self.global_bucket.tokens = self.global_bucket.tokens.min(self.global_bucket.burst);
-        if self.consent.is_active(now, self.metered) {
-            Vec::new()
-        } else {
-            self.teardown_all(RelayCloseReason::ConsentRevoked)
+    pub fn set_consent(&mut self, mut consent: RelayConsent, now: Instant) -> Vec<RelayAction> {
+        if consent.policy.validate().is_err() {
+            consent.enabled = false;
         }
+        self.consent = consent;
+        self.global_bucket.set_limits(
+            u64::from(self.consent.policy.global_bytes_per_sec),
+            u64::from(self.consent.policy.global_bytes_per_sec),
+            now,
+        );
+        if !self.consent.is_active(now, self.metered) {
+            return self.teardown_all(RelayCloseReason::ConsentRevoked, now);
+        }
+        // Still active, but the audience/blocklist/policy may have
+        // tightened (the app re-applies consent as contacts
+        // change): a peer the volunteer no longer permits must not
+        // keep relaying until session expiry, and granted caps are
+        // clamped to the new policy.
+        let policy = self.consent.policy;
+        self.presence
+            .retain(|peer, _| !self.consent.blocked.contains(peer));
+        let mut ids: Vec<RelaySessionId> = self.sessions.keys().copied().collect();
+        ids.sort();
+        let mut actions = Vec::new();
+        for id in ids {
+            let permitted = self.sessions.get(&id).is_some_and(|session| {
+                self.consent
+                    .permits(&session.initiator, &session.target, now, self.metered)
+            });
+            if !permitted {
+                if let Some(session) = self.remove_session(&id, now) {
+                    for peer in [session.initiator, session.target] {
+                        actions.push(RelayAction::SendTo {
+                            peer,
+                            frame: RelayFrame::Control(RelayControl::Closed {
+                                session_id: id,
+                                reason: RelayCloseReason::ConsentRevoked,
+                            }),
+                        });
+                    }
+                }
+            } else if let Some(session) = self.sessions.get_mut(&id) {
+                session.granted_bytes_per_sec = session
+                    .granted_bytes_per_sec
+                    .min(policy.bytes_per_sec_per_session);
+                session.granted_session_bytes =
+                    session.granted_session_bytes.min(policy.max_session_bytes);
+                for bucket in &mut session.buckets {
+                    bucket.set_limits(
+                        u64::from(session.granted_bytes_per_sec),
+                        u64::from(policy.burst_bytes),
+                        now,
+                    );
+                }
+            }
+        }
+        actions
     }
 
     /// Tell the service whether the volunteer's connection is
@@ -2086,16 +2271,36 @@ impl RelayService {
         if self.consent.is_active(now, self.metered) {
             Vec::new()
         } else {
-            self.teardown_all(RelayCloseReason::ConsentRevoked)
+            self.teardown_all(RelayCloseReason::ConsentRevoked, now)
         }
     }
 
-    fn teardown_all(&mut self, reason: RelayCloseReason) -> Vec<RelayAction> {
+    /// Remove a session, tombstoning its id when it had bound
+    /// (see `closed_sessions`). Every removal path goes through
+    /// here so no close route forgets the tombstone.
+    fn remove_session(
+        &mut self,
+        session_id: &RelaySessionId,
+        now: Instant,
+    ) -> Option<RelaySession> {
+        let session = self.sessions.remove(session_id)?;
+        if session.state == SessionState::Active {
+            self.closed_sessions.retain(|_, expiry| now < *expiry);
+            if self.closed_sessions.len() > 65_536 {
+                self.closed_sessions.clear();
+            }
+            self.closed_sessions
+                .insert(*session_id, instant_after(now, Duration::from_hours(24)));
+        }
+        Some(session)
+    }
+
+    fn teardown_all(&mut self, reason: RelayCloseReason, now: Instant) -> Vec<RelayAction> {
         let mut actions = Vec::new();
         let mut ids: Vec<RelaySessionId> = self.sessions.keys().copied().collect();
         ids.sort();
         for id in ids {
-            if let Some(session) = self.sessions.remove(&id) {
+            if let Some(session) = self.remove_session(&id, now) {
                 for peer in [session.initiator, session.target] {
                     actions.push(RelayAction::SendTo {
                         peer,
@@ -2133,6 +2338,13 @@ impl RelayService {
             .count()
     }
 
+    fn pending_to(&self, target: &EndpointId) -> usize {
+        self.sessions
+            .values()
+            .filter(|s| s.state == SessionState::Pending && s.target == *target)
+            .count()
+    }
+
     fn pending_of(&self, initiator: &EndpointId) -> usize {
         self.sessions
             .values()
@@ -2164,11 +2376,18 @@ impl RelayService {
         control: RelayControl,
         now: Instant,
     ) -> Vec<RelayAction> {
+        // Expire stale presence/sessions first (throttled to one
+        // scan/sec): without this, expired entries count against
+        // the presence/session caps until someone calls `tick`,
+        // and a full table of dead registrations would refuse
+        // every live peer. Close notifications from expiry are
+        // returned even if this frame itself is rate-limited.
+        let mut actions = self.expire_due(now);
         if !self.control_allowed(peer, now) {
             self.stats.control_rate_limited = self.stats.control_rate_limited.saturating_add(1);
-            return Vec::new();
+            return actions;
         }
-        match control {
+        actions.extend(match control {
             RelayControl::RegisterPresence { features } => {
                 self.register_presence(peer, features, now)
             }
@@ -2190,8 +2409,8 @@ impl RelayService {
                 now,
             ),
             RelayControl::Accept { session_id } => self.accept(peer, session_id, now),
-            RelayControl::Reject { session_id, .. } => self.decline(peer, session_id),
-            RelayControl::Closed { session_id, .. } => self.close(peer, session_id),
+            RelayControl::Reject { session_id, .. } => self.decline(peer, session_id, now),
+            RelayControl::Closed { session_id, .. } => self.close(peer, session_id, now),
             RelayControl::Keepalive { session_id } => {
                 self.keepalive(peer, session_id, now);
                 Vec::new()
@@ -2200,7 +2419,8 @@ impl RelayService {
             RelayControl::PresenceRegistered { .. }
             | RelayControl::Invite { .. }
             | RelayControl::Bound { .. } => Vec::new(),
-        }
+        });
+        actions
     }
 
     fn register_presence(
@@ -2223,7 +2443,7 @@ impl RelayService {
             peer,
             Presence {
                 features,
-                expires_at: now + policy.presence_ttl,
+                expires_at: instant_after(now, policy.presence_ttl),
             },
         );
         vec![RelayAction::SendTo {
@@ -2244,7 +2464,18 @@ impl RelayService {
         now: Instant,
     ) -> Vec<RelayAction> {
         let policy = self.consent.policy;
-        if initiator == target || self.sessions.contains_key(&session_id) {
+        if self
+            .closed_sessions
+            .get(&session_id)
+            .is_some_and(|expiry| now >= *expiry)
+        {
+            self.closed_sessions.remove(&session_id);
+        }
+        if initiator == target
+            || session_id.0 == [0u8; 16]
+            || self.sessions.contains_key(&session_id)
+            || self.closed_sessions.contains_key(&session_id)
+        {
             return self.reject(initiator, session_id, RelayRejectReason::InvalidSession);
         }
         if !self.consent.is_active(now, self.metered) {
@@ -2257,6 +2488,12 @@ impl RelayService {
             || self.sessions_of(&initiator) >= policy.max_sessions_per_peer
             || self.sessions_of(&target) >= policy.max_sessions_per_peer
             || self.pending_of(&initiator) >= policy.max_pending_invites_per_peer
+            // The same bound on the receiving side: without it,
+            // many initiators (or one per cooldown pair) can fill
+            // a target's whole per-peer session budget with
+            // unanswered invites, blocking legitimate binds and
+            // spamming invite notifications.
+            || self.pending_to(&target) >= policy.max_pending_invites_per_peer
         {
             return self.reject(initiator, session_id, RelayRejectReason::AtCapacity);
         }
@@ -2289,9 +2526,15 @@ impl RelayService {
         };
         self.last_invite.insert((initiator, target), now);
         // Bound the cooldown table like the control buckets.
+        // Retaining only unexpired entries is not a bound when
+        // the cooldown is long, so clear as a last resort
+        // (cooldowns reset; session/presence caps still hold).
         if self.last_invite.len() > 65_536 {
             self.last_invite
                 .retain(|_, at| now.saturating_duration_since(*at) < policy.invite_cooldown);
+            if self.last_invite.len() > 65_536 {
+                self.last_invite.clear();
+            }
         }
         let bucket = TokenBucket::new(
             u64::from(granted_bytes_per_sec),
@@ -2310,7 +2553,7 @@ impl RelayService {
                 buckets: [bucket, bucket],
                 replay: [ReplayWindow::default(), ReplayWindow::default()],
                 created_at: now,
-                expires_at: now + policy.pending_ttl,
+                expires_at: instant_after(now, policy.pending_ttl),
                 last_activity: now,
             },
         );
@@ -2340,7 +2583,9 @@ impl RelayService {
         if session.state != SessionState::Pending
             || session.target != peer
             || now >= session.expires_at
-            || !self.consent.is_active(now, self.metered)
+            || !self
+                .consent
+                .permits(&session.initiator, &session.target, now, self.metered)
         {
             return Vec::new();
         }
@@ -2348,21 +2593,26 @@ impl RelayService {
         // Absolute lifetime cap from creation (pending invite time
         // plus the active duration), so a late accept cannot stretch
         // a session past what the volunteer's policy granted.
-        session.expires_at = (now + policy.max_session_duration)
-            .min(session.created_at + policy.pending_ttl + policy.max_session_duration);
+        session.expires_at = instant_after(now, policy.max_session_duration).min(instant_after(
+            instant_after(session.created_at, policy.pending_ttl),
+            policy.max_session_duration,
+        ));
         session.last_activity = now;
         let bound = RelayControl::Bound {
             session_id,
             granted_bytes_per_sec: session.granted_bytes_per_sec,
             granted_session_bytes: session.granted_session_bytes,
-            ttl_secs: u32::try_from(policy.max_session_duration.as_secs()).unwrap_or(u32::MAX),
+            // Remaining lifetime, not the full policy duration:
+            // a policy change since bind can make them differ.
+            ttl_secs: u32::try_from(session.expires_at.saturating_duration_since(now).as_secs())
+                .unwrap_or(u32::MAX),
         };
         let (initiator, target) = (session.initiator, session.target);
         self.stats.sessions_bound = self.stats.sessions_bound.saturating_add(1);
         vec![
             RelayAction::SendTo {
                 peer: initiator,
-                frame: RelayFrame::Control(bound.clone()),
+                frame: RelayFrame::Control(bound),
             },
             RelayAction::SendTo {
                 peer: target,
@@ -2371,7 +2621,12 @@ impl RelayService {
         ]
     }
 
-    fn decline(&mut self, peer: EndpointId, session_id: RelaySessionId) -> Vec<RelayAction> {
+    fn decline(
+        &mut self,
+        peer: EndpointId,
+        session_id: RelaySessionId,
+        now: Instant,
+    ) -> Vec<RelayAction> {
         let Some(session) = self.sessions.get(&session_id) else {
             return Vec::new();
         };
@@ -2379,19 +2634,24 @@ impl RelayService {
             return Vec::new();
         }
         let initiator = session.initiator;
-        self.sessions.remove(&session_id);
+        self.remove_session(&session_id, now);
         self.stats.invites_declined = self.stats.invites_declined.saturating_add(1);
         self.reject(initiator, session_id, RelayRejectReason::Declined)
     }
 
-    fn close(&mut self, peer: EndpointId, session_id: RelaySessionId) -> Vec<RelayAction> {
+    fn close(
+        &mut self,
+        peer: EndpointId,
+        session_id: RelaySessionId,
+        now: Instant,
+    ) -> Vec<RelayAction> {
         let Some(session) = self.sessions.get(&session_id) else {
             return Vec::new();
         };
         let Some((other, _)) = session.other_party(&peer) else {
             return Vec::new();
         };
-        self.sessions.remove(&session_id);
+        self.remove_session(&session_id, now);
         vec![RelayAction::SendTo {
             peer: other,
             frame: RelayFrame::Control(RelayControl::Closed {
@@ -2403,11 +2663,14 @@ impl RelayService {
 
     fn keepalive(&mut self, peer: EndpointId, session_id: RelaySessionId, now: Instant) {
         let policy = self.consent.policy;
+        if !self.consent.is_active(now, self.metered) || self.consent.blocked.contains(&peer) {
+            return;
+        }
         if session_id.0 == [0u8; 16] {
             if let Some(presence) = self.presence.get_mut(&peer)
                 && now < presence.expires_at
             {
-                presence.expires_at = now + policy.presence_ttl;
+                presence.expires_at = instant_after(now, policy.presence_ttl);
             }
             return;
         }
@@ -2415,6 +2678,9 @@ impl RelayService {
             && session.other_party(&peer).is_some()
             && session.state == SessionState::Active
             && now < session.expires_at
+            && self
+                .consent
+                .permits(&session.initiator, &session.target, now, self.metered)
         {
             session.last_activity = now;
         }
@@ -2454,12 +2720,23 @@ impl RelayService {
         if datagram.from_responder != (direction == 1) {
             return drop(self, RelayDropReason::WrongDirection);
         }
+        if !self
+            .consent
+            .permits(&session.initiator, &session.target, now, self.metered)
+        {
+            // Audience/blocklist no longer permits this pair
+            // (set_consent normally tears it down with closes;
+            // this is the backstop so no datagram forwards).
+            let session_id = datagram.session_id;
+            self.remove_session(&session_id, now);
+            return drop(self, RelayDropReason::Expired);
+        }
         if now >= session.expires_at
             || now.saturating_duration_since(session.last_activity)
                 > self.consent.policy.idle_timeout
         {
             let session_id = datagram.session_id;
-            self.sessions.remove(&session_id);
+            self.remove_session(&session_id, now);
             return drop(self, RelayDropReason::Expired);
         }
         // Replay peek: a rate-limited datagram must not consume
@@ -2472,12 +2749,19 @@ impl RelayService {
         if session.bytes_forwarded.saturating_add(wire_bytes) > session.granted_session_bytes {
             return drop(self, RelayDropReason::ByteCapReached);
         }
-        if !session.buckets[direction].try_consume(wire_bytes, now) {
+        // Atomic across both buckets: consuming the per-session
+        // bucket and then failing the global bucket would burn
+        // the session's allowance (or push it into debt) for a
+        // datagram that never forwarded.
+        session.buckets[direction].refill(now);
+        self.global_bucket.refill(now);
+        if !session.buckets[direction].can_consume(wire_bytes)
+            || !self.global_bucket.can_consume(wire_bytes)
+        {
             return drop(self, RelayDropReason::RateLimited);
         }
-        if !self.global_bucket.try_consume(wire_bytes, now) {
-            return drop(self, RelayDropReason::RateLimited);
-        }
+        session.buckets[direction].consume(wire_bytes);
+        self.global_bucket.consume(wire_bytes);
         session.replay[direction] = probe;
         session.bytes_forwarded = session.bytes_forwarded.saturating_add(wire_bytes);
         session.last_activity = now;
@@ -2489,12 +2773,37 @@ impl RelayService {
     /// Expire presence, pending invites, and active sessions
     /// (lifetime or idle). Returns close notifications to send.
     /// Call periodically (e.g. every few seconds) and before
-    /// advertising load.
+    /// advertising load. (`handle_control` also expires lazily,
+    /// throttled, so caps cannot wedge if tick is never called;
+    /// tick is still what sends idle/lifetime closes promptly
+    /// when no control traffic arrives.)
     pub fn tick(&mut self, now: Instant) -> Vec<RelayAction> {
+        self.last_prune = Some(now);
+        let cooldown = self.consent.policy.invite_cooldown;
+        self.last_invite
+            .retain(|_, at| now.saturating_duration_since(*at) < cooldown);
+        self.control_buckets.retain(|_, bucket| {
+            now.saturating_duration_since(bucket.last_refill) < Duration::from_hours(1)
+        });
+        self.expire(now)
+    }
+
+    fn expire_due(&mut self, now: Instant) -> Vec<RelayAction> {
+        if let Some(last) = self.last_prune
+            && now.saturating_duration_since(last) < Duration::from_secs(1)
+        {
+            return Vec::new();
+        }
+        self.last_prune = Some(now);
+        self.expire(now)
+    }
+
+    fn expire(&mut self, now: Instant) -> Vec<RelayAction> {
+        self.closed_sessions.retain(|_, expiry| now < *expiry);
         self.presence
             .retain(|_, presence| now < presence.expires_at);
-        if !self.consent.is_active(now, self.metered) && !self.sessions.is_empty() {
-            return self.teardown_all(RelayCloseReason::ConsentRevoked);
+        if !self.consent.is_active(now, self.metered) {
+            return self.teardown_all(RelayCloseReason::ConsentRevoked, now);
         }
         let idle_timeout = self.consent.policy.idle_timeout;
         let mut expired: Vec<(RelaySessionId, RelayCloseReason)> = self
@@ -2520,7 +2829,7 @@ impl RelayService {
         expired.sort_by_key(|(id, _)| *id);
         let mut actions = Vec::new();
         for (id, reason) in expired {
-            if let Some(session) = self.sessions.remove(&id) {
+            if let Some(session) = self.remove_session(&id, now) {
                 // Pending expiry notifies the initiator (the
                 // target never agreed to anything); active expiry
                 // notifies both.
@@ -2621,7 +2930,7 @@ mod tests {
     ) -> (RelayPeerSession, RelayPeerSession, RelaySessionId) {
         let keys = RelaySessionKeys::derive(&[7u8; 32], &initiator, &target);
         let session_id = keys.session_id();
-        let ttl = Duration::from_secs(30 * 60);
+        let ttl = Duration::from_mins(30);
         (
             RelayPeerSession::new(
                 keys.clone(),
@@ -2707,10 +3016,42 @@ mod tests {
         );
         assert!(RelayCapability::new(relay, RelayFeatures::default(), 1024, 1024, 0, 100).is_err());
         assert!(RelayCapability::new(relay, RelayFeatures::all(), 1024, 1024, 101, 100).is_err());
+        assert!(
+            RelayCapability::new(
+                relay,
+                RelayFeatures::all(),
+                1024,
+                1024,
+                0,
+                u64::from(u32::MAX) + 1
+            )
+            .is_err(),
+            "valid_until over the u32 wire field must not saturate silently"
+        );
+        assert_eq!(
+            combine_user_data(Some("yzrelay1-notpush"), Some(&capability(relay))),
+            None,
+            "a push segment with the relay prefix would not split back"
+        );
         let mut policy = RelayPolicy::default();
         assert!(policy.validate().is_ok());
         policy.max_sessions = MAX_POLICY_SESSIONS + 1;
         assert!(policy.validate().is_err());
+        policy = RelayPolicy::default();
+        policy.presence_ttl = Duration::MAX;
+        assert!(policy.validate().is_err(), "presence TTL must be bounded");
+        policy = RelayPolicy::default();
+        policy.pending_ttl = Duration::from_millis(500);
+        assert!(
+            policy.validate().is_err(),
+            "sub-second pending TTL cannot be reported"
+        );
+        policy = RelayPolicy::default();
+        policy.invite_cooldown = Duration::MAX;
+        assert!(
+            policy.validate().is_err(),
+            "invite cooldown must be bounded"
+        );
         policy = RelayPolicy::default();
         policy.bytes_per_sec_per_session = 0;
         assert!(RelayConsent::opt_in(policy, RelayAudience::Anyone).is_err());
@@ -2754,6 +3095,7 @@ mod tests {
                 slow,
                 stranger_fast.clone(),
                 contact_busy.clone(),
+                contact_idle.clone(),
                 contact_idle.clone(),
             ],
             now,
@@ -2834,7 +3176,7 @@ mod tests {
             relay_candidates: Vec::new(),
             ..input
         });
-        assert!(planner.attempts().is_empty());
+        assert_eq!(planner.attempts(), [] as [_; 0]);
         assert!(planner.is_exhausted());
     }
 
@@ -2917,16 +3259,15 @@ mod tests {
         let (_, _, session_id) = peer_sessions(initiator, target, now);
         // Default consent off: no presence ack, bind refused.
         let mut service = RelayService::new(RelayConsent::default(), now);
-        assert!(
-            service
-                .handle_control(
-                    target,
-                    RelayControl::RegisterPresence {
-                        features: RelayFeatures::all()
-                    },
-                    now
-                )
-                .is_empty()
+        assert_eq!(
+            service.handle_control(
+                target,
+                RelayControl::RegisterPresence {
+                    features: RelayFeatures::all()
+                },
+                now
+            ),
+            [] as [_; 0]
         );
         let actions = service.handle_control(
             initiator,
@@ -2968,6 +3309,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines)] // one cohesive consent scenario
     fn relay_audience_blocklist_and_target_consent() {
         let now = Instant::now();
         let (initiator, target, stranger) = (peer(), peer(), peer());
@@ -3026,10 +3368,9 @@ mod tests {
         );
         assert_eq!(actions.len(), 1);
         // A third party cannot accept on the target's behalf.
-        assert!(
-            service
-                .handle_control(stranger, RelayControl::Accept { session_id }, now)
-                .is_empty()
+        assert_eq!(
+            service.handle_control(stranger, RelayControl::Accept { session_id }, now),
+            [] as [_; 0]
         );
         let actions = service.handle_control(
             target,
@@ -3172,7 +3513,7 @@ mod tests {
             RelayForward::Forward { .. }
         ));
         let d3 = alice
-            .seal(RelayPayloadKind::Data, &vec![0u8; 100], later)
+            .seal(RelayPayloadKind::Data, &[0u8; 100], later)
             .unwrap();
         assert_eq!(
             service.handle_datagram(initiator, d3, later + Duration::from_secs(2)),
@@ -3303,19 +3644,18 @@ mod tests {
         assert_eq!(acked, 0, "keepalive has no ack");
         assert!(service.stats().control_rate_limited > 0);
         // Forged relay statements from a peer are ignored.
-        assert!(
-            service
-                .handle_control(
-                    flooder,
-                    RelayControl::Bound {
-                        session_id: RelaySessionId([1; 16]),
-                        granted_bytes_per_sec: u32::MAX,
-                        granted_session_bytes: u64::MAX,
-                        ttl_secs: u32::MAX,
-                    },
-                    now + Duration::from_secs(60),
-                )
-                .is_empty()
+        assert_eq!(
+            service.handle_control(
+                flooder,
+                RelayControl::Bound {
+                    session_id: RelaySessionId([1; 16]),
+                    granted_bytes_per_sec: u32::MAX,
+                    granted_session_bytes: u64::MAX,
+                    ttl_secs: u32::MAX,
+                },
+                now + Duration::from_secs(60),
+            ),
+            [] as [_; 0]
         );
     }
 
@@ -3375,14 +3715,13 @@ mod tests {
             }] if *peer == initiator
         ));
         // Accept after expiry does nothing.
-        assert!(
-            service
-                .handle_control(
-                    target,
-                    RelayControl::Accept { session_id },
-                    now + Duration::from_secs(12),
-                )
-                .is_empty()
+        assert_eq!(
+            service.handle_control(
+                target,
+                RelayControl::Accept { session_id },
+                now + Duration::from_secs(12),
+            ),
+            [] as [_; 0]
         );
         // Live session idle-times-out via tick.
         let later = now + Duration::from_secs(20);
@@ -3390,6 +3729,225 @@ mod tests {
         let actions = service.tick(later + Duration::from_secs(21));
         assert_eq!(service.session_count(), 0);
         assert_eq!(actions.len(), 2, "both parties notified: {actions:?}");
+    }
+
+    #[test]
+    fn relay_token_bucket_fractional_refill_and_oversize_debt() {
+        let now = Instant::now();
+        // Control-rate bucket: retrying every 50 ms must not
+        // starve refill (whole-token refill reset the clock on
+        // every attempt and never refilled).
+        let mut bucket = TokenBucket::new(10, 20, now);
+        for _ in 0..20 {
+            assert!(bucket.try_consume(1, now));
+        }
+        assert!(!bucket.try_consume(1, now + Duration::from_millis(50)));
+        assert!(
+            bucket.try_consume(1, now + Duration::from_millis(100)),
+            "fractional refill must accumulate across retries"
+        );
+        // Oversize amount against a small burst: a full bucket
+        // overdrafts once, then debt must be repaid at rate.
+        let mut bucket = TokenBucket::new(1024, 2048, now);
+        assert!(bucket.try_consume(100_000, now));
+        assert!(!bucket.try_consume(1, now + Duration::from_secs(50)));
+        assert!(bucket.try_consume(1, now + Duration::from_secs(100)));
+        // A zero-burst bucket never forwards.
+        let mut bucket = TokenBucket::new(1024, 0, now);
+        assert!(!bucket.try_consume(1, now));
+    }
+
+    #[test]
+    fn relay_global_rate_limit_does_not_burn_session_bucket() {
+        let now = Instant::now();
+        let (initiator, target) = (peer(), peer());
+        // Session bucket: burst fits two 1564 B datagrams, rate
+        // ~0. Global bucket: 1024 B/s, burst 1024 (one datagram
+        // overdrafts it into debt).
+        let policy = RelayPolicy {
+            bytes_per_sec_per_session: 1,
+            burst_bytes: 3200,
+            global_bytes_per_sec: 1024,
+            ..RelayPolicy::default()
+        };
+        let mut service = RelayService::new(
+            RelayConsent::opt_in(policy, RelayAudience::Anyone).unwrap(),
+            now,
+        );
+        let (mut alice, _bob, session_id) = peer_sessions(initiator, target, now);
+        bound_session(&mut service, initiator, target, session_id, now);
+        let big = vec![0u8; 1500];
+        let d1 = alice.seal(RelayPayloadKind::Data, &big, now).unwrap();
+        assert!(matches!(
+            service.handle_datagram(initiator, d1, now),
+            RelayForward::Forward { .. }
+        ));
+        let d2 = alice.seal(RelayPayloadKind::Data, &big, now).unwrap();
+        assert_eq!(
+            service.handle_datagram(initiator, d2.clone(), now),
+            RelayForward::Drop(RelayDropReason::RateLimited),
+            "global bucket is in debt"
+        );
+        // After the global bucket refills, the same datagram must
+        // forward: the failed attempt must not have consumed the
+        // per-session bucket (which refills at 1 B/s).
+        assert!(
+            matches!(
+                service.handle_datagram(initiator, d2, now + Duration::from_secs(2)),
+                RelayForward::Forward { .. }
+            ),
+            "session bucket must not be burned by a global rate-limit drop"
+        );
+    }
+
+    #[test]
+    fn relay_expired_presence_and_sessions_do_not_wedge_caps() {
+        let now = Instant::now();
+        let policy = RelayPolicy {
+            max_sessions: 1,
+            max_sessions_per_peer: 1,
+            max_pending_invites_per_peer: 1,
+            max_presence: 2,
+            presence_ttl: Duration::from_secs(10),
+            pending_ttl: Duration::from_secs(5),
+            invite_cooldown: Duration::ZERO,
+            ..RelayPolicy::default()
+        };
+        let mut service = RelayService::new(
+            RelayConsent::opt_in(policy, RelayAudience::Anyone).unwrap(),
+            now,
+        );
+        let (a, b, c, d) = (peer(), peer(), peer(), peer());
+        let register = RelayControl::RegisterPresence {
+            features: RelayFeatures::all(),
+        };
+        assert_eq!(service.handle_control(a, register, now).len(), 1);
+        assert_eq!(service.handle_control(b, register, now).len(), 1);
+        assert_eq!(
+            service.handle_control(c, register, now),
+            [] as [_; 0],
+            "presence cap full"
+        );
+        // One pending session fills the session cap.
+        let bind = |n: u8| RelayControl::Bind {
+            session_id: RelaySessionId([n; 16]),
+            target: b,
+            requested_bytes_per_sec: 0,
+            requested_session_bytes: 0,
+        };
+        assert_eq!(service.handle_control(a, bind(1), now).len(), 1);
+        // No tick(): the next control frame after pending expiry
+        // must lazily expire it instead of refusing AtCapacity.
+        let later = now + Duration::from_secs(6);
+        let actions = service.handle_control(c, bind(2), later);
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                RelayAction::SendTo {
+                    peer,
+                    frame: RelayFrame::Control(RelayControl::Invite { .. })
+                } if *peer == b
+            )),
+            "expired pending session must not wedge the session cap: {actions:?}"
+        );
+        // Same for presence: after both registrations lapse, a
+        // new peer registers without any tick().
+        let actions = service.handle_control(d, register, now + Duration::from_secs(11));
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                RelayAction::SendTo {
+                    peer,
+                    frame: RelayFrame::Control(RelayControl::PresenceRegistered { .. })
+                } if *peer == d
+            )),
+            "expired presence must not wedge the cap: {actions:?}"
+        );
+    }
+
+    #[test]
+    fn relay_consent_tightening_and_invalid_policy_fail_closed() {
+        let now = Instant::now();
+        let (initiator, target) = (peer(), peer());
+        let (_, _, session_id) = peer_sessions(initiator, target, now);
+        // Live session under Anyone; tightening the audience to
+        // contacts-only (initiator not listed) tears it down now,
+        // not at session expiry.
+        let mut service = anyone_service(now);
+        bound_session(&mut service, initiator, target, session_id, now);
+        let tightened = RelayConsent::opt_in(
+            RelayPolicy::default(),
+            RelayAudience::ContactsOnly(HashSet::new()),
+        )
+        .unwrap();
+        let actions = service.set_consent(tightened, now);
+        assert_eq!(actions.len(), 2, "both parties closed: {actions:?}");
+        assert_eq!(service.session_count(), 0);
+        // Invalid policy smuggled past opt_in via public fields
+        // fails closed in both new() and set_consent().
+        let mut bad = RelayConsent::opt_in(RelayPolicy::default(), RelayAudience::Anyone).unwrap();
+        bad.policy.max_sessions = usize::MAX;
+        bad.policy.presence_ttl = Duration::MAX;
+        let mut service = RelayService::new(bad.clone(), now);
+        assert!(!service.consent().enabled);
+        assert_eq!(
+            service.handle_control(
+                target,
+                RelayControl::RegisterPresence {
+                    features: RelayFeatures::all()
+                },
+                now
+            ),
+            [] as [_; 0]
+        );
+        let mut service = anyone_service(now);
+        bound_session(&mut service, initiator, target, session_id, now);
+        let actions = service.set_consent(bad, now);
+        assert_eq!(actions.len(), 2);
+        assert_eq!(service.session_count(), 0);
+        assert!(!service.consent().enabled);
+        // Zero session id is the keepalive presence sentinel and
+        // can never be bound.
+        let mut service = anyone_service(now);
+        service.handle_control(
+            target,
+            RelayControl::RegisterPresence {
+                features: RelayFeatures::all(),
+            },
+            now,
+        );
+        let actions = service.handle_control(
+            initiator,
+            RelayControl::Bind {
+                session_id: RelaySessionId([0; 16]),
+                target,
+                requested_bytes_per_sec: 0,
+                requested_session_bytes: 0,
+            },
+            now,
+        );
+        assert!(matches!(
+            &actions[..],
+            [RelayAction::SendTo {
+                frame: RelayFrame::Control(RelayControl::Reject {
+                    reason: RelayRejectReason::InvalidSession,
+                    ..
+                }),
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn relay_peer_session_seq_exhaustion_fails_loudly() {
+        let now = Instant::now();
+        let (initiator, target) = (peer(), peer());
+        let (mut alice, _bob, _session_id) = peer_sessions(initiator, target, now);
+        alice.next_seq = u64::MAX;
+        assert!(
+            alice.seal(RelayPayloadKind::Data, b"x", now).is_err(),
+            "seq must never repeat at u64::MAX"
+        );
     }
 
     #[test]
@@ -3450,5 +4008,177 @@ mod tests {
         wire.push(0);
         assert!(RelayFrame::from_bytes(&wire).is_err());
         assert!(RelayFrame::from_bytes(&vec![0u8; MAX_RELAY_DATAGRAM_BYTES + 1]).is_err());
+    }
+
+    #[test]
+    fn relay_closed_active_session_id_cannot_rebind_but_pending_retry_can() {
+        let now = Instant::now();
+        let (initiator, target) = (peer(), peer());
+        let mut service = anyone_service(now);
+        let session_id = RelaySessionId([42; 16]);
+        bound_session(&mut service, initiator, target, session_id, now);
+        // Close the bound session, then try to rebind the same id:
+        // replay windows would restart, so this must be refused.
+        let later = now + Duration::from_secs(10);
+        service.handle_control(
+            initiator,
+            RelayControl::Closed {
+                session_id,
+                reason: RelayCloseReason::PeerClosed,
+            },
+            later,
+        );
+        assert_eq!(service.session_count(), 0);
+        let actions = service.handle_control(
+            initiator,
+            RelayControl::Bind {
+                session_id,
+                target,
+                requested_bytes_per_sec: 0,
+                requested_session_bytes: 0,
+            },
+            later + Duration::from_secs(10),
+        );
+        assert!(
+            matches!(
+                &actions[..],
+                [RelayAction::SendTo {
+                    frame: RelayFrame::Control(RelayControl::Reject {
+                        reason: RelayRejectReason::InvalidSession,
+                        ..
+                    }),
+                    ..
+                }]
+            ),
+            "closed active id must stay tombstoned: {actions:?}"
+        );
+        // A fresh id still binds (presence is still registered).
+        let fresh = RelaySessionId([43; 16]);
+        let actions = service.handle_control(
+            initiator,
+            RelayControl::Bind {
+                session_id: fresh,
+                target,
+                requested_bytes_per_sec: 0,
+                requested_session_bytes: 0,
+            },
+            later + Duration::from_secs(20),
+        );
+        assert_eq!(actions.len(), 1, "fresh bind invites: {actions:?}");
+        // Declining that pending invite does not tombstone it:
+        // the same bind may be retried after the cooldown.
+        service.handle_control(
+            target,
+            RelayControl::Reject {
+                session_id: fresh,
+                reason: RelayRejectReason::Declined,
+            },
+            later + Duration::from_secs(21),
+        );
+        let actions = service.handle_control(
+            initiator,
+            RelayControl::Bind {
+                session_id: fresh,
+                target,
+                requested_bytes_per_sec: 0,
+                requested_session_bytes: 0,
+            },
+            later + Duration::from_secs(30),
+        );
+        assert_eq!(actions.len(), 1, "pending retry invites: {actions:?}");
+    }
+
+    #[test]
+    fn relay_pending_invites_capped_per_target_not_just_initiator() {
+        let now = Instant::now();
+        let target = peer();
+        let policy = RelayPolicy {
+            max_pending_invites_per_peer: 1,
+            invite_cooldown: Duration::ZERO,
+            ..RelayPolicy::default()
+        };
+        let mut service = RelayService::new(
+            RelayConsent::opt_in(policy, RelayAudience::Anyone).unwrap(),
+            now,
+        );
+        service.handle_control(
+            target,
+            RelayControl::RegisterPresence {
+                features: RelayFeatures::all(),
+            },
+            now,
+        );
+        let bind = |service: &mut RelayService, initiator: EndpointId, id: u8| {
+            service.handle_control(
+                initiator,
+                RelayControl::Bind {
+                    session_id: RelaySessionId([id; 16]),
+                    target,
+                    requested_bytes_per_sec: 0,
+                    requested_session_bytes: 0,
+                },
+                now,
+            )
+        };
+        assert_eq!(bind(&mut service, peer(), 1).len(), 1, "first invite");
+        // A different initiator is under its own pending cap, but
+        // the target already holds the maximum unanswered invites.
+        let actions = bind(&mut service, peer(), 2);
+        assert!(
+            matches!(
+                &actions[..],
+                [RelayAction::SendTo {
+                    frame: RelayFrame::Control(RelayControl::Reject {
+                        reason: RelayRejectReason::AtCapacity,
+                        ..
+                    }),
+                    ..
+                }]
+            ),
+            "second pending invite to same target refused: {actions:?}"
+        );
+    }
+
+    #[test]
+    fn relay_invalid_capability_never_combined_or_ranked() {
+        let relay = peer();
+        // Public fields bypass `RelayCapability::new`.
+        let invalid = RelayCapability {
+            relay,
+            features: RelayFeatures::all(),
+            max_bytes_per_sec: 0,
+            max_session_bytes: 1024,
+            load_percent: 0,
+            valid_until_unix: 2_000_000_000,
+        };
+        assert!(combine_user_data(None, Some(&invalid)).is_none());
+        let ranked = rank_relay_candidates(
+            [RelayCandidate {
+                capability: invalid,
+                addr: EndpointAddr::new(relay),
+                trusted_contact: true,
+                rtt_ms: None,
+            }],
+            1_700_000_000,
+            RelayFeatures::all(),
+            0,
+            None,
+            4,
+        );
+        assert_eq!(ranked, [] as [_; 0]);
+    }
+
+    #[test]
+    fn relay_fallback_planner_dedupes_candidates() {
+        let relay = peer();
+        let planner = FallbackPlanner::new(&RoutePlanInput {
+            has_direct_addr: false,
+            has_reflexive_addr: false,
+            nat: NatKind::Unknown,
+            relay_use_consented: true,
+            relay_candidates: vec![relay, relay, relay],
+            total_budget: Duration::from_mins(5),
+        });
+        assert_eq!(planner.attempts().len(), 1);
     }
 }

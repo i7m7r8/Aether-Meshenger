@@ -7,7 +7,7 @@ use std::time::Duration;
 use std::net::SocketAddr;
 
 use iroh::{
-    EndpointAddr, EndpointId, RelayMap, RelayMode, SecretKey,
+    EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey,
     endpoint::{BindOpts, Connection, Endpoint, presets},
     protocol::Router,
 };
@@ -60,25 +60,79 @@ pub enum NodeMode {
 /// Anything else is an `InvalidAddress` error: the caller supplied a
 /// bad relay address, not a transport failure.
 fn relay_map_for(relay_url: &str) -> Result<RelayMap> {
+    // Never echo the supplied URL in the error: a pasted relay
+    // URL can carry credentials in userinfo/query, and errors
+    // land in logs and UI.
     let parsed = url::Url::parse(relay_url)
-        .map_err(|e| P2pError::InvalidAddress(format!("invalid relay URL {relay_url:?}: {e}")))?;
+        .map_err(|e| P2pError::InvalidAddress(format!("invalid relay URL: {e}")))?;
     if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(P2pError::InvalidAddress(format!(
-            "invalid relay URL {relay_url:?}: scheme must be http or https"
-        )));
+        return Err(P2pError::InvalidAddress(
+            "invalid relay URL: scheme must be http or https".to_string(),
+        ));
     }
     if parsed.host_str().is_none() {
-        return Err(P2pError::InvalidAddress(format!(
-            "invalid relay URL {relay_url:?}: missing host"
-        )));
+        return Err(P2pError::InvalidAddress(
+            "invalid relay URL: missing host".to_string(),
+        ));
+    }
+    // Userinfo/query/fragment have no meaning for a relay
+    // endpoint (iroh strips them for handshake signing); a URL
+    // carrying them is either a paste mistake or a credential
+    // leak waiting to happen. Refuse it instead of silently
+    // dialing a different authority than the user reviewed.
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(P2pError::InvalidAddress(
+            "invalid relay URL: userinfo, query and fragment are not allowed".to_string(),
+        ));
     }
     RelayMap::try_from_iter([relay_url])
-        .map_err(|e| P2pError::InvalidAddress(format!("invalid relay URL {relay_url:?}: {e}")))
+        .map_err(|e| P2pError::InvalidAddress(format!("invalid relay URL: {e}")))
+}
+
+/// Whether dialing through `relay_url` is within what the user
+/// consented to in `mode`. A peer's address can carry any relay
+/// URL (invite, DHT record, lookup result), and iroh's relay
+/// transport will happily connect to a relay outside the
+/// configured map — so without this filter, choosing a
+/// user-run relay (or n0's) would not stop an invite from
+/// routing our connection metadata through an attacker's
+/// relay server. Local/DHT modes allow no relay URL at all
+/// (their relay transport is disabled; this is defence in
+/// depth so the dial set itself never carries one).
+fn relay_url_allowed(mode: &NodeMode, relay_url: &RelayUrl) -> bool {
+    use std::str::FromStr as _;
+    let Some(candidate) = relay_url.signature_canonical() else {
+        return false;
+    };
+    match mode {
+        NodeMode::Local | NodeMode::WithDht => false,
+        NodeMode::CustomRelay { url } => RelayUrl::from_str(url)
+            .ok()
+            .and_then(|configured| configured.signature_canonical())
+            .is_some_and(|configured| configured == candidate),
+        NodeMode::WithN0Relay => iroh::endpoint::default_relay_mode()
+            .relay_map()
+            .urls::<Vec<RelayUrl>>()
+            .iter()
+            .any(|allowed| allowed.signature_canonical().as_deref() == Some(candidate.as_str())),
+    }
 }
 
 /// A running aether node: an iroh endpoint + a router for the aether ALPN.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const SEND_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bound on opening one stream on an established connection.
+/// Normally instant; the bound only bites when the peer has
+/// exhausted stream credit and never accepts, or the path
+/// died without the connection noticing — either way the
+/// sending task must fail honestly instead of pinning
+/// forever. Generous, so a legitimate burst queueing behind
+/// `MAX_STREAMS_PER_CONNECTION` active streams is not cut.
+pub const OPEN_STREAM_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Default simultaneous outbound dials before the app's
 /// battery policy sets a tighter limit (see
@@ -187,6 +241,18 @@ impl Drop for DialPermit {
     }
 }
 
+/// Per-peer dial single-flight state (see `Node::dial_locks`).
+/// `last_failure` is shared with callers that queued behind
+/// the failed dial: without it, N concurrent sends to a dead
+/// peer would each redial serially (N × connect timeout)
+/// instead of failing together like the parallel dials did.
+/// A caller arriving *after* the failure completed dials
+/// fresh — only queued waiters inherit the result.
+#[derive(Debug, Default)]
+struct DialSlot {
+    last_failure: Option<(std::time::Instant, String)>,
+}
+
 pub struct Node {
     endpoint: Endpoint,
     router: Router,
@@ -224,6 +290,13 @@ pub struct Node {
     /// validated on checkout (`close_reason`) and evicted
     /// on stream-open failure, with one honest redial.
     connections: Mutex<HashMap<EndpointId, Connection>>,
+    /// Per-peer dial single-flight locks: parallel sends to
+    /// one peer (group fan-out, media chunks, backlog sync)
+    /// must share one dial, not each pay a QUIC handshake and
+    /// overwrite each other's pooled connection. Weak entries
+    /// are pruned when the last dialer finishes, so the map
+    /// cannot grow past the peers currently being dialed.
+    dial_locks: Mutex<HashMap<EndpointId, std::sync::Weak<tokio::sync::Mutex<DialSlot>>>>,
 }
 
 /// Warm-connection pool bound. Memory-safety only: each
@@ -391,6 +464,7 @@ impl Node {
             dht_error,
             dial_gate: Arc::new(DialGate::new(DEFAULT_MAX_CONCURRENT_DIALS)),
             connections: Mutex::new(HashMap::new()),
+            dial_locks: Mutex::new(HashMap::new()),
         })
     }
 
@@ -640,10 +714,51 @@ impl Node {
     ) {
         use std::str::FromStr as _;
 
-        let push_segment = push.and_then(aether_push::PushEndpoint::to_user_data_string);
+        // Encoding failure is a no-op, never a clear: the
+        // caller asked to publish something, so wiping the
+        // previously published push/relay segments (the old
+        // behaviour when the combination overflowed) would
+        // silently unpublish a working endpoint. Only an
+        // explicit both-`None` call clears.
+        let push_segment = if let Some(endpoint) = push {
+            let Some(segment) = endpoint.to_user_data_string() else {
+                warn!("push endpoint does not encode for DHT user data; keeping previous");
+                return;
+            };
+            Some(segment)
+        } else {
+            None
+        };
+        // The segment does not encode an endpoint id: readers
+        // bind it to the record signer (us). Publishing a
+        // capability naming another relay would advertise
+        // ourselves with someone else's caps, and an expired
+        // capability is dead weight every resolver drops.
+        // Keep the previous record instead of publishing either.
+        if let Some(capability) = relay {
+            let now_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_secs());
+            if capability.relay != self.id() || !capability.is_fresh(now_unix) {
+                warn!("relay capability not ours or expired; keeping previous DHT user data");
+                return;
+            }
+        }
         let combined = crate::relay::combine_user_data(push_segment.as_deref(), relay);
-        let user_data =
-            combined.and_then(|encoded| iroh::endpoint_info::UserData::from_str(&encoded).ok());
+        if (push.is_some() || relay.is_some()) && combined.is_none() {
+            warn!("push + relay user data exceeds DHT record limit; keeping previous");
+            return;
+        }
+        let user_data = match combined {
+            Some(encoded) => match iroh::endpoint_info::UserData::from_str(&encoded) {
+                Ok(data) => Some(data),
+                Err(e) => {
+                    warn!("DHT user data rejected ({e}); keeping previous");
+                    return;
+                }
+            },
+            None => None,
+        };
         self.endpoint
             .set_user_data_for_address_lookup(user_data.clone());
         if let Some(dht) = &self.dht {
@@ -757,7 +872,11 @@ impl Node {
         let candidates = crate::endpoints::with_canonical_variants(&ranked);
         let mut dial = EndpointAddr::new(addr.id);
         for relay in addr.relay_urls() {
-            dial = dial.with_relay_url(relay.clone());
+            // Only relays the user consented to in this mode;
+            // see `relay_url_allowed`.
+            if relay_url_allowed(&self.mode, relay) {
+                dial = dial.with_relay_url(relay.clone());
+            }
         }
         for socket in candidates {
             dial = dial.with_ip_addr(socket);
@@ -776,7 +895,10 @@ impl Node {
     /// Warm pooled connections currently held (diagnostics).
     #[must_use]
     pub fn pooled_connections(&self) -> usize {
-        self.connections.lock().map_or(0, |pool| pool.len())
+        match self.connections.lock() {
+            Ok(pool) => pool.len(),
+            Err(_) => 0,
+        }
     }
 
     /// Live QUIC/BBR3 diagnostics snapshot (see
@@ -808,7 +930,7 @@ impl Node {
             for path in conn
                 .paths()
                 .iter()
-                .filter(|path| iroh::endpoint::Path::is_selected(path))
+                .filter(iroh::endpoint::Path::is_selected)
             {
                 let stats = path.stats();
                 diag.selected_paths += 1;
@@ -861,31 +983,111 @@ impl Node {
         addr: EndpointAddr,
         source: crate::endpoints::AddrSource,
     ) -> Result<Connection> {
-        if let Ok(mut pool) = self.connections.lock() {
-            match pool.get(&addr.id) {
-                Some(conn) if conn.close_reason().is_none() => return Ok(conn.clone()),
-                Some(_) => {
-                    pool.remove(&addr.id);
+        let peer = addr.id;
+        if let Some(conn) = self.pooled_live(&peer) {
+            return Ok(conn);
+        }
+        // Single-flight per peer: concurrent senders to the
+        // same peer queue on this lock and then reuse the
+        // winner's pooled connection instead of dialing in
+        // parallel (each parallel dial also evicted the
+        // previous winner from the pool). Different peers
+        // still dial fully in parallel.
+        let lock = {
+            let mut locks = self
+                .dial_locks
+                .lock()
+                .map_err(|_| P2pError::Transport("dial lock table poisoned".to_string()))?;
+            // Prune dead entries opportunistically so a long
+            // session dialing many peers cannot grow the table.
+            if locks.len() > MAX_POOLED_CONNECTIONS {
+                locks.retain(|_, weak| weak.strong_count() > 0);
+            }
+            if let Some(existing) = locks.get(&peer).and_then(std::sync::Weak::upgrade) {
+                existing
+            } else {
+                let fresh = Arc::new(tokio::sync::Mutex::new(DialSlot::default()));
+                locks.insert(peer, Arc::downgrade(&fresh));
+                fresh
+            }
+        };
+        let arrived = std::time::Instant::now();
+        let result = {
+            let mut slot = lock.lock().await;
+            // The dial we queued behind may have pooled a live
+            // connection for us.
+            if let Some(conn) = self.pooled_live(&peer) {
+                Ok(conn)
+            } else if let Some((failed_at, message)) = &slot.last_failure
+                && *failed_at >= arrived
+            {
+                // We queued behind that dial; share its failure
+                // instead of serially redialing a dead peer.
+                Err(P2pError::Transport(message.clone()))
+            } else {
+                match self.connect_from(addr, source).await {
+                    Ok(conn) => {
+                        if let Ok(mut pool) = self.connections.lock() {
+                            pool.retain(|_, held| held.close_reason().is_none());
+                            while pool.len() >= MAX_POOLED_CONNECTIONS {
+                                let Some(victim) = pool.keys().next().copied() else {
+                                    break;
+                                };
+                                pool.remove(&victim);
+                            }
+                            pool.insert(conn.remote_id(), conn.clone());
+                        }
+                        slot.last_failure = None;
+                        Ok(conn)
+                    }
+                    Err(e) => {
+                        slot.last_failure = Some((std::time::Instant::now(), e.to_string()));
+                        Err(e)
+                    }
                 }
-                None => {}
             }
+        };
+        // Last dialer out prunes the table entry. Waiters hold
+        // their own `Arc`, so a count above one means someone
+        // is still queued and the entry must stay for them;
+        // a newcomer after pruning re-checks the pool first
+        // (populated above before pruning), so it cannot race
+        // into a duplicate dial.
+        if Arc::strong_count(&lock) == 1
+            && let Ok(mut locks) = self.dial_locks.lock()
+            && locks
+                .get(&peer)
+                .is_some_and(|weak| weak.ptr_eq(&Arc::downgrade(&lock)))
+        {
+            locks.remove(&peer);
         }
-        let conn = self.connect_from(addr, source).await?;
-        if let Ok(mut pool) = self.connections.lock() {
-            pool.retain(|_, held| held.close_reason().is_none());
-            while pool.len() >= MAX_POOLED_CONNECTIONS {
-                let Some(victim) = pool.keys().next().copied() else {
-                    break;
-                };
-                pool.remove(&victim);
-            }
-            pool.insert(conn.remote_id(), conn.clone());
-        }
-        Ok(conn)
+        result
     }
 
-    fn evict_connection(&self, peer: EndpointId) {
-        if let Ok(mut pool) = self.connections.lock() {
+    /// The pooled connection to `peer` when it is still open;
+    /// a closed entry is evicted on sight.
+    fn pooled_live(&self, peer: &EndpointId) -> Option<Connection> {
+        let mut pool = self.connections.lock().ok()?;
+        match pool.get(peer) {
+            Some(conn) if conn.close_reason().is_none() => Some(conn.clone()),
+            Some(_) => {
+                pool.remove(peer);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Evict `failed` from the pool — only if it is still the
+    /// pooled connection. A concurrent send may already have
+    /// replaced it with a fresh dial; evicting by peer alone
+    /// would throw that healthy connection away.
+    fn evict_connection(&self, peer: EndpointId, failed: &Connection) {
+        if let Ok(mut pool) = self.connections.lock()
+            && pool
+                .get(&peer)
+                .is_some_and(|held| held.stable_id() == failed.stable_id())
+        {
             pool.remove(&peer);
         }
     }
@@ -905,19 +1107,33 @@ impl Node {
         let conn = self
             .pooled_connection(addr.clone(), crate::endpoints::AddrSource::Invite)
             .await?;
-        match conn.open_bi().await {
+        match Self::open_bi_bounded(&conn).await {
             Ok(streams) => Ok(streams),
             Err(first) => {
-                self.evict_connection(peer);
+                self.evict_connection(peer, &conn);
                 let conn = self
                     .pooled_connection(addr, crate::endpoints::AddrSource::Invite)
                     .await
-                    .map_err(|_| P2pError::Transport(first.to_string()))?;
-                conn.open_bi()
+                    .map_err(|_| P2pError::Transport(first.clone()))?;
+                Self::open_bi_bounded(&conn)
                     .await
-                    .map_err(|e| P2pError::Transport(e.to_string()))
+                    .map_err(P2pError::Transport)
             }
         }
+    }
+
+    async fn open_bi_bounded(
+        conn: &Connection,
+    ) -> std::result::Result<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream), String> {
+        tokio::time::timeout(OPEN_STREAM_TIMEOUT, conn.open_bi())
+            .await
+            .map_err(|_| {
+                format!(
+                    "open stream timed out after {}s (peer not accepting streams?)",
+                    OPEN_STREAM_TIMEOUT.as_secs()
+                )
+            })?
+            .map_err(|e| e.to_string())
     }
 
     /// Actual bound UDP port: canonical 42420 normally, the
@@ -951,6 +1167,24 @@ impl Node {
         self.handler.observed_addrs(peer)
     }
 
+    /// Drain the peer's response stream after writing.
+    ///
+    /// A clean finish (or a response frame) is success. A
+    /// reset/stop is a definitive refusal — the peer's stream
+    /// limit, a dead application channel, a truncated read —
+    /// and is reported as an error so the caller's outbox
+    /// retries instead of believing a dropped frame was
+    /// delivered. A drain timeout is *not* an error: the peer
+    /// may still be enqueueing behind a full channel, and
+    /// delivery confirmation is the application ack's job,
+    /// not this layer's.
+    async fn drain_response(recv: &mut iroh::endpoint::RecvStream) -> Result<()> {
+        match Box::pin(tokio::time::timeout(SEND_DRAIN_TIMEOUT, read_frame(recv))).await {
+            Ok(Ok(_)) | Err(_) => Ok(()),
+            Ok(Err(e)) => Err(P2pError::Transport(format!("peer refused the stream: {e}"))),
+        }
+    }
+
     /// Send a payload, fragmenting only when it exceeds the
     /// whole-frame fast path (see `crate::fragment`). Small
     /// envelopes and handshakes travel as one ordinary frame.
@@ -971,12 +1205,7 @@ impl Node {
                 }
                 send.finish()
                     .map_err(|e| P2pError::Transport(e.to_string()))?;
-                let _ = Box::pin(tokio::time::timeout(
-                    SEND_DRAIN_TIMEOUT,
-                    read_frame(&mut recv),
-                ))
-                .await;
-                Ok(())
+                Self::drain_response(&mut recv).await
             }
         }
     }
@@ -991,14 +1220,7 @@ impl Node {
         write_frame(&mut send, payload).await?;
         send.finish()
             .map_err(|e| P2pError::Transport(e.to_string()))?;
-        // Drain the peer's response stream (if any) until it closes,
-        // so the connection is cleanly finished.
-        let _ = Box::pin(tokio::time::timeout(
-            SEND_DRAIN_TIMEOUT,
-            read_frame(&mut recv),
-        ))
-        .await;
-        Ok(())
+        Self::drain_response(&mut recv).await
     }
 
     /// Send one handshake frame to a peer over a fresh stream.
@@ -1130,6 +1352,40 @@ mod tests {
         assert!(relay_map_for("").is_err());
         assert!(relay_map_for("https://relay.example.com").is_ok());
         assert!(relay_map_for("http://127.0.0.1:12345").is_ok());
+    }
+
+    #[test]
+    fn relay_url_validation_rejects_credentials_and_never_echoes_them() {
+        for bad in [
+            "https://user:secretpass@relay.example.com",
+            "https://relay.example.com/?token=secretpass",
+            "https://relay.example.com/#secretpass",
+        ] {
+            let err = relay_map_for(bad).unwrap_err().to_string();
+            assert!(
+                !err.contains("secretpass"),
+                "error must not echo the URL: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn dial_relay_urls_filtered_to_consented_mode() {
+        let custom: RelayUrl = "https://relay.example.com".parse().unwrap();
+        let foreign: RelayUrl = "https://attacker.example.net".parse().unwrap();
+        // Local/DHT: no relay URL is ever dialed.
+        assert!(!relay_url_allowed(&NodeMode::Local, &custom));
+        assert!(!relay_url_allowed(&NodeMode::WithDht, &custom));
+        // Custom: only the configured relay (equivalent
+        // spellings canonicalise), never a foreign one from a
+        // peer's address.
+        let mode = NodeMode::CustomRelay {
+            url: "https://relay.example.com/".to_string(),
+        };
+        assert!(relay_url_allowed(&mode, &custom));
+        assert!(!relay_url_allowed(&mode, &foreign));
+        // n0: a foreign relay is not in the default map.
+        assert!(!relay_url_allowed(&NodeMode::WithN0Relay, &foreign));
     }
 
     #[tokio::test]

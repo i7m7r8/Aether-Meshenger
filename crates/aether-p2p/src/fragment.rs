@@ -472,7 +472,7 @@ mod tests {
         // The full u16 total field is legitimate now (~2 GiB
         // ceiling); only a total below 2 is malformed.
         assert_eq!(MAX_FRAGMENTS, u16::MAX);
-        assert!(MAX_MESSAGE_BYTES > 1024 * 1024 * 1024);
+        const { assert!(MAX_MESSAGE_BYTES > 1024 * 1024 * 1024) };
         let mut evil = fragments[0].to_bytes();
         evil[16..18].copy_from_slice(&1u16.to_be_bytes());
         assert!(Fragment::from_bytes(&evil).is_err());

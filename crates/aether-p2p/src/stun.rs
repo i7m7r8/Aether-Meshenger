@@ -134,7 +134,7 @@ fn parse_address_attr(value: &[u8], xor: bool, txid: &[u8; 12]) -> Option<Socket
 /// NAT mapping behaviour inferred from STUN answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NatMapping {
-    /// Same reflexive port seen by two servers: hole-punching
+    /// Same reflexive address seen by two servers: hole-punching
     /// with the published reflexive address can work.
     Cone,
     /// Different reflexive port per destination (symmetric NAT,
@@ -155,6 +155,19 @@ pub struct Reflexive {
     pub nat: NatMapping,
 }
 
+/// Classify NAT mapping from two servers' answers. Cone
+/// requires the *same* reflexive address from both: the same
+/// port on a different egress IP (multi-homed / NAT pool) is
+/// still per-destination mapping, and the first address will
+/// not necessarily hole-punch.
+fn classify(first: SocketAddr, second: SocketAddr) -> NatMapping {
+    if first == second {
+        NatMapping::Cone
+    } else {
+        NatMapping::Symmetric
+    }
+}
+
 /// Probe STUN servers from a socket bound to `local_port`
 /// (the canonical port in production) and return the reflexive
 /// address. Servers are resolved and probed in parallel; the
@@ -172,7 +185,7 @@ pub async fn discover_reflexive(
 }
 
 /// [`discover_reflexive`] plus NAT classification: answers from
-/// two distinct servers are compared — same reflexive port means
+/// two distinct servers are compared — same reflexive address means
 /// cone NAT, different port means symmetric (CGNAT) and the
 /// published port likely will not hole-punch. Waits at most a
 /// short grace period after the first answer for the second.
@@ -181,32 +194,44 @@ pub async fn discover_reflexive_classified(
     local_port: u16,
     timeout: Duration,
 ) -> Option<Reflexive> {
+    // The deadline covers resolution and sending too, not just
+    // the receive wait: a stalled DNS lookup must never hold
+    // node bind hostage past `timeout`.
+    let mut deadline = tokio::time::Instant::now() + timeout;
     let socket = tokio::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, local_port))
         .await
         .ok()?;
+    // Transaction id from the OS RNG (via a throwaway secret
+    // key): a time+pid seed is guessable by an off-path
+    // attacker who knows roughly when the app started, and a
+    // forged answer would publish an attacker-chosen reflexive
+    // address in our DHT record.
     let mut txid = [0u8; 12];
-    // Transaction id from time+pid+port: uniqueness against
-    // off-path spoofing within the probe window is what matters.
-    let seed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos())
-        ^ (u128::from(std::process::id()) << 64)
-        ^ u128::from(local_port);
-    txid.copy_from_slice(&seed.to_be_bytes()[4..16]);
+    txid.copy_from_slice(&iroh::SecretKey::generate().to_bytes()[..12]);
     let request = binding_request(txid);
-    let mut sent = false;
+    // Exact server addresses we queried. A binding response is
+    // only accepted from one of these (RFC 5389: the response
+    // comes from the address the request was sent to); without
+    // this check any host that learns or guesses the txid can
+    // race the real server and poison the published address.
+    let mut queried: Vec<SocketAddr> = Vec::new();
     for server in servers {
-        if let Ok(mut addrs) = tokio::net::lookup_host(server).await
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let resolved = tokio::time::timeout(remaining, tokio::net::lookup_host(server)).await;
+        if let Ok(Ok(mut addrs)) = resolved
             && let Some(addr) = addrs.find(SocketAddr::is_ipv4)
             && socket.send_to(&request, addr).await.is_ok()
+            && !queried.contains(&addr)
         {
-            sent = true;
+            queried.push(addr);
         }
     }
-    if !sent {
+    if queried.is_empty() {
         return None;
     }
-    let mut deadline = tokio::time::Instant::now() + timeout;
     let mut buf = [0u8; 512];
     let mut first: Option<(SocketAddr, SocketAddr)> = None; // (reflexive, server)
     loop {
@@ -216,6 +241,9 @@ pub async fn discover_reflexive_classified(
         }
         match tokio::time::timeout(remaining, socket.recv_from(&mut buf)).await {
             Ok(Ok((n, from))) => {
+                if !queried.contains(&from) {
+                    continue;
+                }
                 if let Some(addr) = parse_binding_response(&buf[..n], &txid) {
                     // A reflexive loopback/unspecified answer is a
                     // broken or spoofed server, not a dialable addr.
@@ -232,11 +260,7 @@ pub async fn discover_reflexive_classified(
                                 .min(tokio::time::Instant::now() + Duration::from_millis(300));
                         }
                         Some((first_addr, first_from)) if from.ip() != first_from.ip() => {
-                            let nat = if addr.port() == first_addr.port() {
-                                NatMapping::Cone
-                            } else {
-                                NatMapping::Symmetric
-                            };
+                            let nat = classify(first_addr, addr);
                             return Some(Reflexive {
                                 addr: first_addr,
                                 nat,
@@ -300,6 +324,21 @@ mod tests {
         assert_eq!(parse_binding_response(&response, &[9u8; 12]), None);
         assert_eq!(parse_binding_response(b"garbage", &txid), None);
         assert_eq!(binding_request(txid)[0..2], [0, 1]);
+    }
+
+    #[test]
+    fn classify_needs_same_address_not_just_same_port() {
+        let a: SocketAddr = "93.184.216.34:42420".parse().unwrap();
+        assert_eq!(classify(a, a), NatMapping::Cone);
+        // Same port, different egress IP: per-destination.
+        assert_eq!(
+            classify(a, "93.184.216.35:42420".parse().unwrap()),
+            NatMapping::Symmetric
+        );
+        assert_eq!(
+            classify(a, "93.184.216.34:55555".parse().unwrap()),
+            NatMapping::Symmetric
+        );
     }
 
     #[tokio::test]

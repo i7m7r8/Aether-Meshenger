@@ -68,13 +68,30 @@ enum Scope {
     Unusable = 7, // unspecified, multicast, broadcast, port 0
 }
 
+/// IPv4 ranges that are never a peer's dialable address:
+/// `0.0.0.0/8` ("this network"), `192.0.0.0/29` (IETF special
+/// registry), the three TEST-NET documentation ranges,
+/// `198.18.0.0/15` (benchmarking) and `240.0.0.0/4`
+/// (reserved, incl. broadcast). Classifying them Global
+/// would spend dial timeouts on addresses no peer can own —
+/// and a DHT record carrying one is foreign by construction.
+fn is_non_global_v4(o: [u8; 4]) -> bool {
+    matches!(o, [0 | 240..=255, ..] | [198, 18..=19, ..])
+        || matches!(&o[..3], [192, 0, 2] | [198, 51, 100] | [203, 0, 113])
+        || matches!(o, [192, 0, 0, 0..=7])
+}
+
 fn scope(addr: &SocketAddr) -> Scope {
     if addr.port() == 0 {
         return Scope::Unusable;
     }
     match addr.ip() {
         IpAddr::V4(v4) => {
-            if v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast() {
+            if v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || is_non_global_v4(v4.octets())
+            {
                 Scope::Unusable
             } else if v4.is_loopback() {
                 Scope::Loopback
@@ -89,18 +106,72 @@ fn scope(addr: &SocketAddr) -> Scope {
             }
         }
         IpAddr::V6(v6) => {
-            if v6.is_unspecified() || v6.is_multicast() {
+            // An IPv4-mapped address (`::ffff:a.b.c.d`) dials
+            // the embedded IPv4 address on a dual-stack
+            // socket, so it must classify as that address —
+            // otherwise `::ffff:127.0.0.1` / `::ffff:192.168.x`
+            // in a DHT record bypass the loopback/foreign-
+            // private filters entirely.
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return scope(&SocketAddr::from((v4, addr.port())));
+            }
+            // Other IPv4-embedding forms classify as the
+            // embedded address too, or a DHT record could reach
+            // loopback/private space through a translator:
+            // NAT64 well-known prefix 64:ff9b::/96, local-use
+            // NAT64 64:ff9b:1::/48, and IPv4-translated
+            // ::ffff:0:0/96 all carry the IPv4 in the last
+            // 32 bits.
+            let seg = v6.segments();
+            if seg[..3] == [0x0064, 0xff9b, 0x0001] {
+                // Local-use NAT64: embedding position varies by
+                // prefix length, so no last-32-bits reading is
+                // trustworthy; it is never a global peer address.
+                return Scope::Unusable;
+            }
+            let embedded = (seg[..6] == [0x0064, 0xff9b, 0, 0, 0, 0]
+                || seg[..6] == [0, 0, 0, 0, 0, 0xffff])
+            .then(|| {
+                std::net::Ipv4Addr::new(
+                    u8::try_from(seg[6] >> 8).unwrap_or(0),
+                    u8::try_from(seg[6] & 0xff).unwrap_or(0),
+                    u8::try_from(seg[7] >> 8).unwrap_or(0),
+                    u8::try_from(seg[7] & 0xff).unwrap_or(0),
+                )
+            });
+            if let Some(v4) = embedded {
+                return scope(&SocketAddr::from((v4, addr.port())));
+            }
+            if v6.is_unspecified()
+                || v6.is_multicast()
+                // 2001:db8::/32 documentation, 100::/64 discard.
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8)
+                || (seg[0] == 0x0100 && seg[1..4] == [0, 0, 0])
+            {
                 Scope::Unusable
             } else if v6.is_loopback() {
                 Scope::Loopback
-            } else if (v6.segments()[0] & 0xffc0) == 0xfe80 {
+            } else if (seg[0] & 0xffc0) == 0xfe80 {
                 Scope::LinkLocal
-            } else if (v6.segments()[0] & 0xfe00) == 0xfc00 {
+            } else if (seg[0] & 0xfe00) == 0xfc00 || (seg[0] & 0xffc0) == 0xfec0 {
+                // fc00::/7 ULA; fec0::/10 deprecated site-local
+                // ranks with it instead of as global.
                 Scope::UlaV6
             } else {
                 Scope::GlobalV6
             }
         }
+    }
+}
+
+/// Normalize an IPv4-mapped IPv6 socket to its IPv4 form, so
+/// dedup, same-LAN checks and dialing all see one address.
+fn normalize(addr: SocketAddr) -> SocketAddr {
+    match addr.ip() {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map_or(addr, |v4| SocketAddr::from((v4, addr.port()))),
+        IpAddr::V4(_) => addr,
     }
 }
 
@@ -123,6 +194,7 @@ pub fn rank_addrs(
     // stale one of the same scope/port instead of address luck.
     let mut kept: Vec<(usize, SocketAddr)> = addrs
         .into_iter()
+        .map(normalize)
         .enumerate()
         .filter(|(_, a)| seen.insert(*a))
         .filter(|(_, a)| match (source, scope(a)) {
@@ -286,6 +358,35 @@ mod tests {
     }
 
     #[test]
+    fn mapped_and_non_global_addrs_do_not_bypass_dht_filter() {
+        let local = vec!["192.168.0.5".parse().unwrap()];
+        let ranked = rank_addrs(
+            [
+                sa("[::ffff:127.0.0.1]:42420"),     // mapped loopback
+                sa("[::ffff:10.9.9.9]:42420"),      // mapped foreign private
+                sa("[::ffff:169.254.1.2]:42420"),   // mapped link-local
+                sa("203.0.113.7:42420"),            // TEST-NET-3
+                sa("192.0.2.7:42420"),              // TEST-NET-1
+                sa("240.0.0.7:42420"),              // reserved
+                sa("0.9.9.9:42420"),                // 0.0.0.0/8
+                sa("[2001:db8::7]:42420"),          // v6 documentation
+                sa("[64:ff9b::7f00:1]:42420"),      // NAT64 loopback
+                sa("[64:ff9b:1::a09:909]:42420"),   // local NAT64 foreign private
+                sa("[::ffff:0:a9fe:102]:42420"),    // translated link-local
+                sa("[::ffff:192.168.0.111]:42420"), // mapped same-LAN: keep, as v4
+                sa("[::ffff:93.184.216.7]:42420"),  // mapped global: keep, as v4
+            ],
+            AddrSource::Dht,
+            &local,
+            MAX_DIAL_ADDRS,
+        );
+        assert_eq!(
+            ranked,
+            vec![sa("192.168.0.111:42420"), sa("93.184.216.7:42420")]
+        );
+    }
+
+    #[test]
     fn publish_cap_and_no_loopback() {
         let id = iroh::SecretKey::generate().public();
         let mut addr = EndpointAddr::new(id);
@@ -304,7 +405,7 @@ mod tests {
         let addr = EndpointAddr::new(id)
             .with_ip_addr(sa("10.0.0.2:55555")) // VPN iface listed first
             .with_ip_addr(sa("192.168.0.5:42420"))
-            .with_ip_addr(sa("203.0.113.7:42420"));
+            .with_ip_addr(sa("93.184.216.7:42420"));
         assert_eq!(canonical_advertise_port(&addr), CANONICAL_PORT);
     }
 
@@ -312,17 +413,17 @@ mod tests {
     fn canonical_port_wins_ties_and_freshness_breaks_rest() {
         let ranked = rank_addrs(
             [
-                sa("203.0.113.7:55555"),
-                sa("203.0.113.8:42420"),
-                sa("203.0.113.9:55555"),
+                sa("93.184.216.7:55555"),
+                sa("93.184.216.8:42420"),
+                sa("93.184.216.9:55555"),
             ],
             AddrSource::Dht,
             &[],
             MAX_DIAL_ADDRS,
         );
-        assert_eq!(ranked[0], sa("203.0.113.8:42420"));
+        assert_eq!(ranked[0], sa("93.184.216.8:42420"));
         // Same scope+port class: fresher (earlier input) first.
-        assert_eq!(ranked[1], sa("203.0.113.7:55555"));
+        assert_eq!(ranked[1], sa("93.184.216.7:55555"));
     }
 
     #[test]

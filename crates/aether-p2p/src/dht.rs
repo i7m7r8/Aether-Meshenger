@@ -179,6 +179,29 @@ pub const DEFAULT_DHT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(20);
 /// and therefore unresolvable.
 pub const DHT_RECORD_TTL_SECS: u32 = 3600;
 
+/// Clock skew tolerated on a resolved record's authored
+/// timestamp (5 min, the same bound the username-claim and
+/// prekey-bundle freshness checks use).
+const MAX_RECORD_CLOCK_SKEW_SECS: u64 = 300;
+
+/// Whether a pkarr packet's *authored* timestamp is fresh:
+/// not future-dated beyond the skew bound, and not older than
+/// the record TTL plus skew.
+///
+/// This check is ours because `pkarr`'s own expiry compares
+/// the TTL against `last_seen`, which it sets to the receipt
+/// time — a replayed record authored days ago therefore looks
+/// "fresh" to the client and would otherwise be trusted with
+/// its stale addresses and push endpoint. The authored
+/// timestamp is inside the signed bytes, so it cannot be
+/// refreshed by a replaying node.
+fn pkarr_timestamp_is_fresh(timestamp_micros: u64, now_micros: u64) -> bool {
+    let skew_micros = MAX_RECORD_CLOCK_SKEW_SECS * 1_000_000;
+    let max_age_micros = (u64::from(DHT_RECORD_TTL_SECS) + MAX_RECORD_CLOCK_SKEW_SECS) * 1_000_000;
+    timestamp_micros <= now_micros.saturating_add(skew_micros)
+        && now_micros <= timestamp_micros.saturating_add(max_age_micros)
+}
+
 /// Default republish cadence: a quarter of the record TTL, so
 /// three consecutive failed publishes still leave a live record.
 const REPUBLISH_DELAY: Duration = Duration::from_mins(15);
@@ -719,7 +742,9 @@ impl DhtDiscovery {
                 // still bootstrapping, a query got no responses).
                 // Wait briefly and retry until the deadline.
                 Ok(ResolveOutcome::Unreachable(_)) | Err(_) => {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    // Never sleep past the caller's deadline.
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    tokio::time::sleep(remaining.min(Duration::from_millis(200))).await;
                 }
                 Ok(ResolveOutcome::Invalid(_)) if !retried_invalid => {
                     retried_invalid = true;
@@ -826,6 +851,21 @@ impl DhtDiscovery {
                             .to_string(),
                     );
                 }
+                // Reject expired / future-dated records: pkarr
+                // expiry runs from receipt time, so without
+                // this a replayed old record (stale addresses,
+                // rotated-away push endpoint) is trusted as
+                // current. `Invalid` makes the lookup path
+                // retry once bypassing the cache before
+                // giving up, in case a fresh record exists.
+                if !pkarr_timestamp_is_fresh(
+                    packet.timestamp().as_u64(),
+                    now_millis().saturating_mul(1000),
+                ) {
+                    return ResolveOutcome::Invalid(
+                        "DHT returned an expired or future-dated record".to_string(),
+                    );
+                }
                 let iroh_packet = match iroh_dns::pkarr::SignedPacket::from_bytes(packet.as_bytes())
                 {
                     Ok(packet) => packet,
@@ -893,13 +933,26 @@ fn outcome_to_lookup(outcome: ResolveOutcome) -> DhtLookup {
 
 impl AddressLookup for DhtDiscovery {
     fn publish(&self, data: &EndpointData) {
-        if self.inner.secret_key.is_none() {
+        let Some(secret) = self.inner.secret_key.clone() else {
             debug!("DHT publish skipped: no secret key (resolve-only handle)");
             return;
-        }
+        };
         let data = data.apply_filter(&AddrFilter::unfiltered()).into_owned();
-        if !data.has_addrs() {
-            debug!("DHT publish skipped: endpoint has no direct addresses yet");
+        // Nothing publishable (no direct address a remote peer
+        // could dial, and no relay): clear any pending data
+        // instead of merely skipping, or the republish task
+        // would keep re-signing the *previous* addresses with
+        // a fresh timestamp forever after they stop being
+        // ours. The already-published record then expires on
+        // its TTL, which is the honest outcome.
+        let probe = EndpointAddr::from_parts(secret.public(), data.addrs().cloned());
+        if crate::endpoints::publishable_addrs(&probe).is_empty()
+            && data.relay_urls().next().is_none()
+        {
+            debug!("DHT publish skipped: no publishable addresses; pending record cleared");
+            if let Ok(mut pending) = self.inner.pending_publish.lock() {
+                *pending = None;
+            }
             return;
         }
         // Coalesce into the pending slot; the single publish task
@@ -965,9 +1018,49 @@ impl AddressLookup for DhtDiscovery {
     ) -> Option<BoxStream<Result<AddressLookupItem, AddressLookupError>>> {
         let this = self.clone();
         let stream = futures::stream::once(async move {
-            match this.resolve_info(endpoint_id, true).await {
+            // Bounded like every other lookup: an unbounded
+            // resolve would leave iroh's connect waiting on
+            // the DHT with no deadline of ours.
+            let outcome = match tokio::time::timeout(
+                DEFAULT_DHT_LOOKUP_TIMEOUT,
+                this.resolve_info(endpoint_id, true),
+            )
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(_) => ResolveOutcome::Unreachable(format!(
+                    "DHT lookup timed out after {}s",
+                    DEFAULT_DHT_LOOKUP_TIMEOUT.as_secs()
+                )),
+            };
+            match outcome {
                 ResolveOutcome::Found(info) => {
-                    Some(Ok(AddressLookupItem::new(info, "pkarr-dht", None)))
+                    // Same dial filtering as the direct lookup
+                    // paths: never hand iroh the record's raw
+                    // loopback / link-local / foreign-LAN
+                    // addresses to dial. User data and relay
+                    // URLs are preserved.
+                    let ranked = crate::endpoints::rank_endpoint_addr(
+                        &info.to_endpoint_addr(),
+                        crate::endpoints::AddrSource::Dht,
+                        &crate::discovery::local_ipv4_addrs(),
+                    );
+                    if ranked.ip_addrs().next().is_none() && ranked.relay_urls().next().is_none() {
+                        // No dialable address in the record:
+                        // an empty stream, like no record.
+                        None
+                    } else {
+                        let sockets: Vec<std::net::SocketAddr> =
+                            ranked.ip_addrs().copied().collect();
+                        let mut data =
+                            EndpointData::from_iter(crate::endpoints::transport_addrs(&sockets));
+                        for relay in ranked.relay_urls() {
+                            data.add_relay_url(relay.clone());
+                        }
+                        data.set_user_data(info.user_data().cloned());
+                        let info = EndpointInfo::from_parts(info.endpoint_id, data);
+                        Some(Ok(AddressLookupItem::new(info, "pkarr-dht", None)))
+                    }
                 }
                 // No record: an empty stream, so iroh reports
                 // "no results" instead of an invented address.
@@ -1012,9 +1105,14 @@ fn build_shrink_to_fit_packet(
     // Rank for a remote reader; global/reflexive first.
     let probe = EndpointAddr::from_parts(secret.public(), data.addrs().cloned());
     let mut sockets = crate::endpoints::publishable_addrs(&probe);
-    let relays: Vec<_> = data.relay_urls().cloned().collect();
+    let mut relays: Vec<_> = data.relay_urls().cloned().collect();
     let mut user_data = data.user_data().cloned();
     loop {
+        if sockets.is_empty() && relays.is_empty() {
+            // An address-less record would overwrite a good
+            // one and make us undiscoverable; refuse instead.
+            return Err("signed DHT record has no publishable addresses".to_string());
+        }
         let mut attempt = EndpointData::from_iter(crate::endpoints::transport_addrs(&sockets));
         for relay in &relays {
             attempt.add_relay_url(relay.clone());
@@ -1038,6 +1136,10 @@ fn build_shrink_to_fit_packet(
                 } else if user_data.take().is_some() {
                     // Push user-data goes before the last address:
                     // being dialable beats being wakeable.
+                } else if relays.pop().is_some() {
+                    // Relay URLs go before the last direct
+                    // address; without this, oversized relay
+                    // lists made every publish fail outright.
                 } else {
                     return Err(format!("signed DHT record does not fit BEP44 cap: {e}"));
                 }
@@ -1483,9 +1585,65 @@ mod tests {
     }
 
     #[test]
+    fn pkarr_authored_timestamp_freshness_bounds() {
+        let now_micros: u64 = 1_700_000_000_000_000;
+        let sec = 1_000_000u64;
+        // Just authored, at the TTL+skew edge, and at the
+        // future-skew edge: fresh. One second past either
+        // edge (replayed old record / future-dated record):
+        // rejected.
+        assert!(pkarr_timestamp_is_fresh(now_micros, now_micros));
+        let max_age = (u64::from(DHT_RECORD_TTL_SECS) + MAX_RECORD_CLOCK_SKEW_SECS) * sec;
+        assert!(pkarr_timestamp_is_fresh(now_micros - max_age, now_micros));
+        assert!(!pkarr_timestamp_is_fresh(
+            now_micros - max_age - sec,
+            now_micros
+        ));
+        let skew = MAX_RECORD_CLOCK_SKEW_SECS * sec;
+        assert!(pkarr_timestamp_is_fresh(now_micros + skew, now_micros));
+        assert!(!pkarr_timestamp_is_fresh(
+            now_micros + skew + sec,
+            now_micros
+        ));
+        assert!(!pkarr_timestamp_is_fresh(0, now_micros));
+        assert!(!pkarr_timestamp_is_fresh(u64::MAX, now_micros));
+    }
+
+    #[test]
+    fn shrink_to_fit_drops_relays_and_refuses_addressless() {
+        use std::str::FromStr as _;
+        let secret = SecretKey::generate();
+        // One direct address plus many long relay URLs: the
+        // packet must still build by dropping relays, not
+        // fail every publish.
+        let addr =
+            EndpointAddr::new(secret.public()).with_ip_addr("203.0.113.7:42420".parse().unwrap());
+        let mut data = endpoint_data_for(&addr);
+        for i in 0..30 {
+            data.add_relay_url(
+                iroh::RelayUrl::from_str(&format!(
+                    "https://relay-{i}.example.com/some/fairly/long/path/segment"
+                ))
+                .unwrap(),
+            );
+        }
+        let packet =
+            build_shrink_to_fit_packet(&secret, &data).expect("relay shrink must build a packet");
+        let parsed = iroh_dns::pkarr::SignedPacket::from_bytes(packet.as_bytes()).unwrap();
+        let info = EndpointInfo::from_pkarr_signed_packet(&parsed).unwrap();
+        assert_eq!(info.ip_addrs().count(), 1);
+        // Loopback-only data has nothing publishable: refuse
+        // rather than publish an address-less record.
+        let lo =
+            EndpointAddr::new(secret.public()).with_ip_addr("127.0.0.1:42420".parse().unwrap());
+        let lo_data = EndpointData::from_iter([TransportAddr::Ip(*lo.ip_addrs().next().unwrap())]);
+        assert!(build_shrink_to_fit_packet(&secret, &lo_data).is_err());
+    }
+
+    #[test]
     fn republish_interval_is_clamped_to_ttl_safe_range() {
         assert_eq!(
-            clamp_republish_delay(Duration::from_secs(3600)),
+            clamp_republish_delay(Duration::from_hours(1)),
             MAX_REPUBLISH_DELAY
         );
         assert_eq!(

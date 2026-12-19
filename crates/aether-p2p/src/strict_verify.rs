@@ -183,6 +183,31 @@ mod tests {
     }
 
     #[test]
+    fn bep44_empty_salt_is_not_no_salt() {
+        // `Some(b"")` and `None` produce different signable
+        // bytes (mainline encodes `4:salt0:` for the former),
+        // so a record signed under one must not verify under
+        // the other.
+        let signer = keypair();
+        let public = signer.verifying_key().to_bytes();
+        let signature = signer
+            .sign(&bep44_signable(1, b"value", Some(b"")))
+            .to_bytes();
+        assert!(verify_bep44_record_strict(
+            &public,
+            Some(b""),
+            &public,
+            Some(b""),
+            1,
+            b"value",
+            &signature,
+        ));
+        assert!(!verify_bep44_record_strict(
+            &public, None, &public, None, 1, b"value", &signature,
+        ));
+    }
+
+    #[test]
     fn strict_rejects_small_order_key_and_r() {
         // Identity point encoding (y = 1): a small-order public
         // key. Plain cofactored verify can accept signatures

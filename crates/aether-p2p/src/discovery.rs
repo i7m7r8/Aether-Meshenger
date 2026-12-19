@@ -53,6 +53,7 @@ fn is_valid_fingerprint(text: &str) -> bool {
 /// on Windows — the same mechanism on every platform, Android
 /// included). Returns an empty list when the table cannot be read
 /// or no usable interface exists.
+#[must_use]
 pub fn local_ipv4_addrs() -> Vec<Ipv4Addr> {
     match if_addrs::get_if_addrs() {
         Ok(interfaces) => interfaces
@@ -108,6 +109,7 @@ pub fn pick_advertise_addr(addrs: &[Ipv4Addr]) -> Ipv4Addr {
 /// only when no LAN address exists, and logs that fallback so a
 /// loopback-only advertisement is visible instead of silently
 /// unreachable.
+#[must_use]
 pub fn advertise_addr() -> Ipv4Addr {
     let addr = pick_advertise_addr(&local_ipv4_addrs());
     if addr.is_loopback() {
@@ -196,6 +198,12 @@ pub trait Discovery {
     fn note_seen(&mut self, peer: PeerInfo);
 }
 
+/// Peers kept in the known-peer cache. `mDNS` ids are free to
+/// mint, so an unbounded cache is a memory/persistence `DoS` on
+/// a hostile LAN; 8192 is far beyond a phone's contacts, and
+/// the least recently seen entry is evicted first.
+pub const MAX_KNOWN_PEERS: usize = 8192;
+
 /// In-memory known-peer cache. The app persists this via `aether-store`.
 #[derive(Default, Debug)]
 pub struct KnownPeerCache {
@@ -219,6 +227,19 @@ impl KnownPeerCache {
     /// keeps its display name; direct addresses are unioned and the
     /// last-seen time is refreshed.
     pub fn merge_mdns_peer(&mut self, info: PeerInfo) {
+        self.merge_peer(info);
+    }
+
+    /// Merge `info` into the cache: an existing entry keeps
+    /// its display name and identity fingerprint when the new
+    /// sighting lacks them (a sighting without a fingerprint
+    /// must never wipe the one the safety number is computed
+    /// from), addresses are unioned fresh-first/ranked/capped,
+    /// and last-seen only moves forward. New entries are
+    /// bounded by [`MAX_KNOWN_PEERS`], evicting the least
+    /// recently seen peer — and a stale newcomer never evicts
+    /// a fresher entry.
+    fn merge_peer(&mut self, info: PeerInfo) {
         if let Some(existing) = self.peers.get_mut(&info.id) {
             // Fresh first, ranked, capped: stale ports fall
             // off instead of unioning forever.
@@ -237,16 +258,30 @@ impl KnownPeerCache {
                     .clone_from(&info.identity_fingerprint);
             }
             existing.last_seen_millis = existing.last_seen_millis.max(info.last_seen_millis);
-        } else {
-            let mut info = info;
-            info.direct_addresses = crate::endpoints::merge_ranked(
-                info.direct_addresses.iter().copied(),
-                [],
-                crate::endpoints::AddrSource::Lan,
-                &local_ipv4_addrs(),
-            );
-            self.peers.insert(info.id, info);
+            return;
         }
+        if self.peers.len() >= MAX_KNOWN_PEERS {
+            let Some((oldest_id, oldest_seen)) = self
+                .peers
+                .iter()
+                .min_by_key(|(_, peer)| peer.last_seen_millis)
+                .map(|(id, peer)| (*id, peer.last_seen_millis))
+            else {
+                return;
+            };
+            if info.last_seen_millis < oldest_seen {
+                return;
+            }
+            self.peers.remove(&oldest_id);
+        }
+        let mut info = info;
+        info.direct_addresses = crate::endpoints::merge_ranked(
+            info.direct_addresses.iter().copied(),
+            [],
+            crate::endpoints::AddrSource::Lan,
+            &local_ipv4_addrs(),
+        );
+        self.peers.insert(info.id, info);
     }
 
     /// Parse an invite string into an `EndpointAddr`.
@@ -440,14 +475,10 @@ impl Discovery for KnownPeerCache {
     }
 
     fn note_seen(&mut self, peer: PeerInfo) {
-        let mut peer = peer;
-        peer.direct_addresses = crate::endpoints::merge_ranked(
-            peer.direct_addresses.iter().copied(),
-            [],
-            crate::endpoints::AddrSource::Lan,
-            &local_ipv4_addrs(),
-        );
-        self.peers.insert(peer.id, peer);
+        // Merge, never overwrite: a sighting that carries no
+        // display name / fingerprint must not erase the ones
+        // already known for this peer.
+        self.merge_peer(peer);
     }
 }
 
@@ -1016,6 +1047,80 @@ mod tests {
         // builder falls back to v1 instead of emitting bad text.
         let addr = EndpointAddr::new(id.parse().unwrap());
         assert_eq!(KnownPeerCache::format_invite(&addr, Some("too-short")), id);
+    }
+
+    #[test]
+    fn note_seen_never_erases_name_or_fingerprint() {
+        let mut cache = KnownPeerCache::new();
+        let id: EndpointId = "44".repeat(32).parse().unwrap();
+        cache.note_seen(PeerInfo {
+            id,
+            direct_addresses: vec!["192.168.1.9:42420".parse().unwrap()],
+            display_name: Some("Bob".into()),
+            identity_fingerprint: Some("ab".repeat(32)),
+            last_seen_millis: 100,
+        });
+        // A later sighting with no name/fingerprint and an
+        // older timestamp merges addresses only.
+        cache.note_seen(PeerInfo {
+            id,
+            direct_addresses: vec!["192.168.1.10:42420".parse().unwrap()],
+            display_name: None,
+            identity_fingerprint: None,
+            last_seen_millis: 50,
+        });
+        let peers = cache.peers();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].display_name.as_deref(), Some("Bob"));
+        assert_eq!(
+            peers[0].identity_fingerprint.as_deref(),
+            Some("ab".repeat(32).as_str())
+        );
+        assert_eq!(peers[0].last_seen_millis, 100);
+        assert_eq!(peers[0].direct_addresses.len(), 2);
+    }
+
+    #[test]
+    fn known_peer_cache_evicts_least_recently_seen_at_cap() {
+        let mut cache = KnownPeerCache::new();
+        // Fill directly: merging MAX_KNOWN_PEERS peers would
+        // re-list interfaces per insert for no extra coverage.
+        for i in 0..MAX_KNOWN_PEERS {
+            let mut seed = [0u8; 32];
+            seed[..8].copy_from_slice(&u64::try_from(i + 1).unwrap().to_be_bytes());
+            let id = iroh::SecretKey::from_bytes(&seed).public();
+            cache.peers.insert(
+                id,
+                PeerInfo {
+                    id,
+                    direct_addresses: Vec::new(),
+                    display_name: None,
+                    identity_fingerprint: None,
+                    last_seen_millis: u64::try_from(i).unwrap(),
+                },
+            );
+        }
+        let fresh: EndpointId = "55".repeat(32).parse().unwrap();
+        cache.note_seen(PeerInfo {
+            id: fresh,
+            direct_addresses: Vec::new(),
+            display_name: None,
+            identity_fingerprint: None,
+            last_seen_millis: u64::MAX,
+        });
+        assert_eq!(cache.peers.len(), MAX_KNOWN_PEERS);
+        assert!(cache.find(&fresh).is_some());
+        // A stale newcomer does not evict fresher entries.
+        let stale: EndpointId = "66".repeat(32).parse().unwrap();
+        cache.note_seen(PeerInfo {
+            id: stale,
+            direct_addresses: Vec::new(),
+            display_name: None,
+            identity_fingerprint: None,
+            last_seen_millis: 0,
+        });
+        assert_eq!(cache.peers.len(), MAX_KNOWN_PEERS);
+        assert!(cache.find(&stale).is_none());
     }
 
     #[tokio::test]

@@ -71,12 +71,15 @@ impl EndpointIdResolver for DhtDiscovery {
     }
 }
 
-/// Parse user input into an endpoint id: 64 hex characters, with
-/// surrounding whitespace ignored. Returns `None` for anything
-/// else — the search field shows "not found" instead of an error.
+/// Parse user input into an endpoint id: 64 hex characters
+/// (either case), with surrounding whitespace ignored. Returns
+/// `None` for anything else — the search field shows "not
+/// found" instead of an error.
 #[must_use]
 pub fn parse_endpoint_id(text: &str) -> Option<EndpointId> {
-    EndpointId::from_str(text.trim()).ok()
+    // iroh's hex decoder is lowercase-only; normalise first so
+    // an uppercase paste is not rejected as invalid.
+    EndpointId::from_str(&text.trim().to_ascii_lowercase()).ok()
 }
 
 /// Search for a peer by endpoint id through `resolver`, giving up
@@ -99,9 +102,24 @@ pub async fn search_with_resolver(
     let push_endpoint = info
         .user_data()
         .and_then(|user_data| PushEndpoint::from_user_data_str(user_data.as_ref()));
+    // Rank/filter exactly like the direct DHT lookup: the
+    // record is signed, but it can carry the peer's own
+    // loopback / link-local / foreign-LAN addresses, which on
+    // our network point at unrelated devices. The result is
+    // turned into an invite by the caller, so raw addresses
+    // must never leave this layer. A record with no dialable
+    // address and no relay is a not-found, not a hit.
+    let addr = crate::endpoints::rank_endpoint_addr(
+        &info.to_endpoint_addr(),
+        crate::endpoints::AddrSource::Dht,
+        &crate::discovery::local_ipv4_addrs(),
+    );
+    if addr.ip_addrs().next().is_none() && addr.relay_urls().next().is_none() {
+        return None;
+    }
     Some(EndpointSearchResult {
         endpoint_id: peer,
-        addr: info.to_endpoint_addr(),
+        addr,
         push_endpoint,
     })
 }
@@ -191,6 +209,10 @@ mod tests {
             parse_endpoint_id(&format!("  {hex}\n")),
             Some(secret.public())
         );
+        assert_eq!(
+            parse_endpoint_id(&hex.to_ascii_uppercase()),
+            Some(secret.public())
+        );
         assert_eq!(parse_endpoint_id(""), None);
         assert_eq!(parse_endpoint_id("not-an-id"), None);
         assert_eq!(parse_endpoint_id(&"zz".repeat(32)), None);
@@ -258,6 +280,23 @@ mod tests {
         // never an address for the wrong peer.
         assert_eq!(
             search_with_resolver(&resolver, other.public(), Duration::from_secs(5)).await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn search_loopback_only_record_is_not_a_hit() {
+        // A signed record carrying only loopback must not be
+        // handed to the UI/invite layer as a dialable peer.
+        use iroh::address_lookup::EndpointData;
+        let secret = SecretKey::generate();
+        let socket: std::net::SocketAddr = "127.0.0.1:42420".parse().unwrap();
+        let data = EndpointData::from_iter([iroh::TransportAddr::Ip(socket)]);
+        let resolver = FakeResolver {
+            info: Some(EndpointInfo::from_parts(secret.public(), data)),
+        };
+        assert_eq!(
+            search_with_resolver(&resolver, secret.public(), Duration::from_secs(5)).await,
             None
         );
     }
