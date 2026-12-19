@@ -24,10 +24,8 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// Retention safety bound, not a feature cap: records are
-/// tiny and a lifetime of calls fits far below this; it only
-/// stops a missed-call flood growing the book (and its
-/// encrypted-store blob) without bound. Oldest fall off first.
+/// Call history has no fixed record limit (Jami-style);
+/// kept as `usize::MAX` for API compatibility.
 pub const MAX_CALL_HISTORY_RECORDS: usize = usize::MAX;
 
 /// Which way the call went.

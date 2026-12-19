@@ -58,6 +58,7 @@ pub const LOCAL_CAPABILITIES: &[&str] = &[
     "seen_events",
     "live_location",
     "linked_devices",
+    "reaction_device_copy",
     "username",
     "frame_padding",
     "sealed_sender",
@@ -71,7 +72,7 @@ pub const LOCAL_CAPABILITIES: &[&str] = &[
     "cover_traffic",
     "whiteboard",
     "sos_mesh",
-    "sos_mailbox",
+    "sframe_media",
 ];
 
 /// Whether `id` is a well-formed capability id.

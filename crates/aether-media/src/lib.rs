@@ -61,6 +61,12 @@
 //!   a deterministic relay tree, forward streams along tree
 //!   edges, and adapt quality to device/network as the
 //!   roster grows, Jami-style.
+//! - SFrame E2E media (`sframe.rs`): group-call codec
+//!   payloads sealed per sender/epoch before the relay tag,
+//!   opened only at the final receiver; forwarders copy
+//!   ciphertext and cannot re-attribute a stream. Optional
+//!   per-frame Ed25519 authorship signatures stop a roster
+//!   member forging another member's stream.
 //! - Spatial audio rooms (`spatial.rs`): group-call
 //!   participants seated on a stereo arc (equal-power
 //!   pan + interaural delay), rendered in the mixer.
@@ -88,6 +94,7 @@ pub mod pipeline;
 pub mod player;
 pub mod relay_tree;
 pub mod rotation;
+pub mod sframe;
 pub mod spatial;
 pub mod stickers;
 pub mod video;
@@ -171,8 +178,8 @@ pub use metadata_strip_stream::{
     strip_media_metadata_streaming,
 };
 pub use pipeline::{
-    AppliedAdaptation, MediaPipeline, PipelineConfig, PipelineStats, ScreenCaptureFactory,
-    should_drop_frame,
+    AppliedAdaptation, MediaPipeline, PipelineConfig, PipelineStats, SFRAME_KIND_AUDIO,
+    SFRAME_KIND_VIDEO, ScreenCaptureFactory, should_drop_frame,
 };
 pub use player::{CONTROLS_HIDE_AFTER_MILLIS, PlayerState, VideoPlayer};
 pub use relay_tree::{
@@ -181,6 +188,11 @@ pub use relay_tree::{
 };
 pub use rotation::{
     apply_orientation_rgba, exif_orientation, mp4_rotation_degrees, rotate_rgba_degrees,
+};
+pub use sframe::{
+    MAX_FRAMES_PER_EPOCH, SFRAME_AUTHORSHIP_SIG_LEN, SFRAME_HEADER_LEN, SFRAME_MAGIC,
+    SFRAME_OVERHEAD, SFRAME_REPLAY_WINDOW, SFRAME_SIGNED_OVERHEAD, SFRAME_TAG_LEN,
+    SframeAuthorshipConfig, SframeContext, SframeError, is_sealed,
 };
 pub use spatial::{
     MAX_ITD_SAMPLES, MAX_SEAT_ANGLE_DEG, Seat, SpatialVoice, equal_power_gains, seat_for,

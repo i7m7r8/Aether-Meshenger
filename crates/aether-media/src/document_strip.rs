@@ -5,10 +5,18 @@
 //!
 //! PDF is neutralised in place (same byte length, so every
 //! xref offset stays valid): Info-dictionary strings, the XMP
-//! metadata stream and the trailer `/ID` are blanked. An
-//! encrypted PDF, or Info/XMP objects hidden in an object
-//! stream we cannot rewrite in place, is an error — the send
-//! is refused rather than leaking the original.
+//! metadata stream and the trailer `/ID` are blanked, and so
+//! is annotation/form metadata — annotation author (`/T`),
+//! dates, subject, name and review state, form-field tooltip
+//! (`/TU`) and mapping name (`/TM`), embedded-file
+//! description/dates/checksum, `PieceInfo` last-modified, and
+//! JavaScript action code. Annotation comment text and
+//! filled form-field values are document content and stay.
+//! An encrypted or signed PDF (stripping would invalidate
+//! the signature), an XFA form, or Info/XMP/annotation/form
+//! objects hidden in an object stream we cannot rewrite in
+//! place, is an error — the send is refused rather than
+//! leaking the original.
 //!
 //! OOXML (docx/xlsx/pptx) and ODF (odt/ods/odp) are ZIP
 //! containers: the archive is rewritten with core/app/custom
@@ -31,6 +39,7 @@ use crate::metadata_strip::{StripOutcome, strip_media_metadata};
 
 /// Try to strip `bytes` as a document. `None` when the magic
 /// is not a document container we handle.
+#[must_use]
 pub fn strip_document_metadata(bytes: &[u8]) -> Option<Result<StripOutcome<'_>, String>> {
     if bytes.starts_with(b"%PDF-") {
         Some(strip_pdf(bytes))
@@ -46,7 +55,7 @@ pub fn strip_document_metadata(bytes: &[u8]) -> Option<Result<StripOutcome<'_>, 
     }
 }
 
-fn find_all(haystack: &[u8], needle: &[u8]) -> Vec<usize> {
+pub(crate) fn find_all(haystack: &[u8], needle: &[u8]) -> Vec<usize> {
     let mut out = Vec::new();
     if needle.is_empty() || haystack.len() < needle.len() {
         return out;
@@ -65,7 +74,7 @@ fn find_all(haystack: &[u8], needle: &[u8]) -> Vec<usize> {
 
 // ---------------------------------------------------------------- PDF
 
-fn parse_ref_after(bytes: &[u8], mut at: usize) -> Option<(u32, u32)> {
+pub(crate) fn parse_ref_after(bytes: &[u8], mut at: usize) -> Option<(u32, u32)> {
     let skip_ws = |bytes: &[u8], mut i: usize| {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
@@ -98,13 +107,13 @@ fn refs_for_key(bytes: &[u8], key: &[u8]) -> Vec<(u32, u32)> {
         // The key must end at a delimiter, not continue into a
         // longer name (`/Info` vs `/Information`).
         let after = at + key.len();
-        if bytes.get(after).is_some_and(|b| b.is_ascii_alphanumeric()) {
+        if bytes.get(after).is_some_and(u8::is_ascii_alphanumeric) {
             continue;
         }
-        if let Some(r) = parse_ref_after(bytes, after) {
-            if !refs.contains(&r) {
-                refs.push(r);
-            }
+        if let Some(r) = parse_ref_after(bytes, after)
+            && !refs.contains(&r)
+        {
+            refs.push(r);
         }
     }
     refs
@@ -130,7 +139,7 @@ fn object_ranges(bytes: &[u8], obj: u32, generation: u32) -> Vec<(usize, usize)>
 
 /// Blank every literal `(…)` and hex `<…>` string in a range,
 /// same length. Returns how many strings were blanked.
-fn blank_pdf_strings(out: &mut [u8], start: usize, end: usize) -> usize {
+pub(crate) fn blank_pdf_strings(out: &mut [u8], start: usize, end: usize) -> usize {
     let mut blanked = 0;
     let mut i = start;
     while i < end {
@@ -177,10 +186,322 @@ fn blank_pdf_strings(out: &mut [u8], start: usize, end: usize) -> usize {
     blanked
 }
 
+/// One `/Name` token in a PDF dictionary region, with `#xx`
+/// escapes decoded. Strings and comments are skipped while
+/// scanning, so a `/T (…)` lookalike inside comment text or a
+/// content string is never mistaken for a dictionary key.
+pub(crate) struct PdfName {
+    pub(crate) name: String,
+    pub(crate) end: usize,
+}
+
+pub(crate) fn pdf_name_tokens(bytes: &[u8], start: usize, end: usize) -> Vec<PdfName> {
+    let mut tokens = Vec::new();
+    let mut i = start;
+    while i < end {
+        match bytes[i] {
+            b'%' => {
+                while i < end && !matches!(bytes[i], b'\n' | b'\r') {
+                    i += 1;
+                }
+            }
+            b'(' => {
+                let mut depth = 1usize;
+                i += 1;
+                while i < end && depth > 0 {
+                    match bytes[i] {
+                        b'\\' => i += 1,
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            }
+            b'<' if bytes.get(i + 1) == Some(&b'<') => i += 2,
+            b'>' if bytes.get(i + 1) == Some(&b'>') => i += 2,
+            b'<' => {
+                while i < end && bytes[i] != b'>' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            b'/' => {
+                let mut name = Vec::new();
+                let mut j = i + 1;
+                while j < end {
+                    let b = bytes[j];
+                    if b.is_ascii_whitespace()
+                        || matches!(
+                            b,
+                            b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+                        )
+                    {
+                        break;
+                    }
+                    if b == b'#'
+                        && j + 2 < end
+                        && let (Some(hi), Some(lo)) = (
+                            char::from(bytes[j + 1]).to_digit(16),
+                            char::from(bytes[j + 2]).to_digit(16),
+                        )
+                    {
+                        name.push(u8::try_from(hi * 16 + lo).unwrap_or(b'?'));
+                        j += 3;
+                    } else {
+                        name.push(b);
+                        j += 1;
+                    }
+                }
+                if !name.is_empty() {
+                    tokens.push(PdfName {
+                        name: String::from_utf8_lossy(&name).into_owned(),
+                        end: j,
+                    });
+                }
+                i = j.max(i + 1);
+            }
+            _ => i += 1,
+        }
+    }
+    tokens
+}
+
+pub(crate) fn skip_ws_comments(bytes: &[u8], mut i: usize, end: usize) -> usize {
+    loop {
+        while i < end && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < end && bytes[i] == b'%' {
+            while i < end && !matches!(bytes[i], b'\n' | b'\r') {
+                i += 1;
+            }
+        } else {
+            return i;
+        }
+    }
+}
+
+/// Blank one value at `at` in place (literal/hex string,
+/// array of strings, or — with `allow_name` — a name value
+/// such as a review `/State`). Returns whether bytes changed.
+pub(crate) fn blank_pdf_value(out: &mut [u8], at: usize, end: usize, allow_name: bool) -> bool {
+    let before: Vec<u8> = out[at..end.min(out.len())].to_vec();
+    match out.get(at) {
+        Some(b'(' | b'<') if out.get(at + 1) != Some(&b'<') => {
+            // Only this string: later strings in the dict
+            // (annotation /Contents, field /V) are content.
+            let value_end = if out[at] == b'(' {
+                let mut depth = 1usize;
+                let mut j = at + 1;
+                while j < end && depth > 0 {
+                    match out[j] {
+                        b'\\' => j += 1,
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                j
+            } else {
+                let mut j = at + 1;
+                while j < end && out[j] != b'>' {
+                    j += 1;
+                }
+                (j + 1).min(end)
+            };
+            blank_pdf_strings(out, at, value_end);
+        }
+        Some(b'[') => {
+            // Blank strings up to the matching bracket.
+            let mut depth = 0usize;
+            let mut j = at;
+            while j < end {
+                match out[j] {
+                    b'(' => {
+                        let mut inner = 1usize;
+                        j += 1;
+                        while j < end && inner > 0 {
+                            match out[j] {
+                                b'\\' => j += 1,
+                                b'(' => inner += 1,
+                                b')' => inner -= 1,
+                                _ => {}
+                            }
+                            j += 1;
+                        }
+                        continue;
+                    }
+                    b'[' => depth += 1,
+                    b']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            blank_pdf_strings(out, at, (j + 1).min(end));
+        }
+        Some(b'/') if allow_name => {
+            let mut j = at + 1;
+            while j < end
+                && !out[j].is_ascii_whitespace()
+                && !matches!(
+                    out[j],
+                    b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+                )
+            {
+                out[j] = b'X';
+                j += 1;
+            }
+        }
+        _ => return false,
+    }
+    out[at..end.min(out.len())] != before[..]
+}
+
+/// Body ranges of every plain indirect object in the file.
+fn plain_object_bodies(bytes: &[u8]) -> Vec<(usize, usize)> {
+    let mut bodies = Vec::new();
+    let mut line_start = 0;
+    while line_start < bytes.len() {
+        let mut i = line_start;
+        let digits = |bytes: &[u8], mut i: usize| {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            (i > start).then_some(i)
+        };
+        if let Some(after_obj_num) = digits(bytes, i) {
+            i = after_obj_num;
+            if bytes.get(i) == Some(&b' ')
+                && let Some(after_gen) = digits(bytes, i + 1)
+                && bytes.get(after_gen..after_gen + 4) == Some(b" obj")
+                && bytes
+                    .get(after_gen + 4)
+                    .is_none_or(|b| b.is_ascii_whitespace() || *b == b'<')
+            {
+                let body_start = after_gen + 4;
+                if let Some(rel) = find_all(&bytes[body_start..], b"endobj").first().copied() {
+                    bodies.push((body_start, body_start + rel));
+                }
+            }
+        }
+        match find_all(&bytes[line_start..], b"\n").first() {
+            Some(rel) => line_start += rel + 1,
+            None => break,
+        }
+    }
+    bodies
+}
+
+/// Neutralise a stream object's data in place (JavaScript
+/// action streams): same length, flate streams replaced by a
+/// valid zlib stream of spaces.
+fn neutralise_pdf_stream(
+    out: &mut [u8],
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+) -> Result<bool, String> {
+    let body = &bytes[start..end];
+    let Some(stream_rel) = find_all(body, b"stream").first().copied() else {
+        return Ok(false);
+    };
+    let dict = &body[..stream_rel];
+    let mut data_start = start + stream_rel + b"stream".len();
+    if out.get(data_start) == Some(&b'\r') {
+        data_start += 1;
+    }
+    if out.get(data_start) == Some(&b'\n') {
+        data_start += 1;
+    }
+    let Some(rel) = find_all(&bytes[data_start..end], b"endstream")
+        .first()
+        .copied()
+    else {
+        return Err("malformed pdf: stream has no end".to_string());
+    };
+    let mut data_end = data_start + rel;
+    while data_end > data_start && matches!(bytes[data_end - 1], b'\n' | b'\r') {
+        data_end -= 1;
+    }
+    if data_end <= data_start {
+        return Ok(false);
+    }
+    let len = data_end - data_start;
+    if find_all(dict, b"FlateDecode").is_empty() {
+        let changed = out[data_start..data_end].iter().any(|b| *b != b' ');
+        out[data_start..data_end].fill(b' ');
+        Ok(changed)
+    } else {
+        let Some(replacement) = zlib_spaces(len) else {
+            return Err("pdf javascript stream too small to neutralise safely".to_string());
+        };
+        let changed = out[data_start..data_end] != replacement[..];
+        out[data_start..data_end].copy_from_slice(&replacement);
+        Ok(changed)
+    }
+}
+
+/// Every `<< … >>` dictionary span in a region, nested spans
+/// included. Strings/comments are skipped so `<<` inside
+/// comment text cannot fake a dictionary.
+pub(crate) fn pdf_dict_spans(bytes: &[u8], start: usize, end: usize) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
+    let mut i = start;
+    while i < end {
+        match bytes[i] {
+            b'%' => {
+                while i < end && !matches!(bytes[i], b'\n' | b'\r') {
+                    i += 1;
+                }
+            }
+            b'(' => {
+                let mut depth = 1usize;
+                i += 1;
+                while i < end && depth > 0 {
+                    match bytes[i] {
+                        b'\\' => i += 1,
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            }
+            b'<' if bytes.get(i + 1) == Some(&b'<') => {
+                stack.push(i);
+                i += 2;
+            }
+            b'<' => {
+                while i < end && bytes[i] != b'>' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            b'>' if bytes.get(i + 1) == Some(&b'>') => {
+                if let Some(open) = stack.pop() {
+                    spans.push((open, i + 2));
+                }
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    spans
+}
+
 /// A zlib stream of exactly `len` bytes decoding to spaces
-/// (stored blocks only), for replacing a FlateDecode XMP
+/// (stored blocks only), for replacing a `FlateDecode` XMP
 /// stream in place.
-fn zlib_spaces(len: usize) -> Option<Vec<u8>> {
+pub(crate) fn zlib_spaces(len: usize) -> Option<Vec<u8>> {
     if len < 11 {
         return None;
     }
@@ -223,6 +544,39 @@ fn zlib_spaces(len: usize) -> Option<Vec<u8>> {
     (out.len() == len).then_some(out)
 }
 
+pub(crate) const ANNOT_SUBTYPES: &[&str] = &[
+    "Text",
+    "Link",
+    "FreeText",
+    "Line",
+    "Square",
+    "Circle",
+    "Polygon",
+    "PolyLine",
+    "Highlight",
+    "Underline",
+    "Squiggly",
+    "StrikeOut",
+    "Stamp",
+    "Caret",
+    "Ink",
+    "Popup",
+    "FileAttachment",
+    "Sound",
+    "Movie",
+    "Widget",
+    "Screen",
+    "PrinterMark",
+    "TrapNet",
+    "Watermark",
+    "3D",
+    "Redact",
+    "Projection",
+    "RichMedia",
+    "XFAWidget",
+];
+
+#[allow(clippy::too_many_lines)]
 fn strip_pdf(bytes: &[u8]) -> Result<StripOutcome<'_>, String> {
     if !find_all(bytes, b"/Encrypt").is_empty() {
         return Err("encrypted pdf: metadata cannot be stripped safely".to_string());
@@ -239,8 +593,7 @@ fn strip_pdf(bytes: &[u8]) -> Result<StripOutcome<'_>, String> {
         if out.get(i) == Some(&b'[') {
             let close = find_all(&out[i..], b"]")
                 .first()
-                .map(|rel| i + rel)
-                .unwrap_or(out.len());
+                .map_or(out.len(), |rel| i + rel);
             if blank_pdf_strings(&mut out, i, close) > 0 {
                 removed += 1;
             }
@@ -326,8 +679,7 @@ fn strip_pdf(bytes: &[u8]) -> Result<StripOutcome<'_>, String> {
                 };
                 out[data_start..data_end].copy_from_slice(&replacement);
             } else {
-                let minimal: &[u8] = b"<?xpacket begin=\"\"?><x:xmpmeta \
-                    xmlns:x=\"adobe:ns:meta/\"></x:xmpmeta><?xpacket end=\"w\"?>";
+                let minimal: &[u8] = XMP_MINIMAL;
                 if len >= minimal.len() {
                     out[data_start..data_start + minimal.len()].copy_from_slice(minimal);
                     out[data_start + minimal.len()..data_end].fill(b' ');
@@ -336,6 +688,154 @@ fn strip_pdf(bytes: &[u8]) -> Result<StripOutcome<'_>, String> {
                 }
             }
             removed += 1;
+        }
+    }
+
+    // Annotation / form / embedded-file / JavaScript metadata.
+    // A signature's /ByteRange covers the whole file, so any
+    // in-place blanking would silently invalidate it; an XFA
+    // stream carries the form definition and filled datasets
+    // together. Both fail closed like encryption.
+    let bodies = plain_object_bodies(bytes);
+    let mut js_stream_refs: Vec<(u32, u32)> = Vec::new();
+    let mut has_objstm = false;
+    let mut has_annot_or_form = false;
+    for &(start, end) in &bodies {
+        let dict_end = find_all(&bytes[start..end], b"stream")
+            .first()
+            .map_or(end, |rel| start + rel);
+        let tokens = pdf_name_tokens(bytes, start, dict_end);
+        let has = |key: &str| tokens.iter().any(|t| t.name == key);
+        if has("ByteRange") {
+            return Err("signed pdf: stripping metadata would invalidate \
+                 the signature"
+                .to_string());
+        }
+        if has("XFA") {
+            return Err("pdf xfa form: metadata cannot be stripped safely".to_string());
+        }
+        has_objstm |= has("ObjStm");
+        has_annot_or_form |= has("Annots") || has("AcroForm");
+    }
+    if has_objstm && has_annot_or_form {
+        return Err("pdf annotations/form are inside an object stream; \
+             cannot strip safely"
+            .to_string());
+    }
+    // Classify every dictionary span (inline annotation /
+    // field / params dicts included), inheriting the
+    // classification of enclosing dicts, and blank metadata
+    // keys only in their innermost dict — so a widget's /T
+    // field name survives even inline on a page whose other
+    // annotations lose their /T author.
+    for &(start, end) in &bodies {
+        let dict_end = find_all(&bytes[start..end], b"stream")
+            .first()
+            .map_or(end, |rel| start + rel);
+        let spans = pdf_dict_spans(bytes, start, dict_end);
+        let spans = if spans.is_empty() {
+            vec![(start, dict_end)]
+        } else {
+            spans
+        };
+        let classify = |span: (usize, usize)| {
+            let tokens = pdf_name_tokens(bytes, span.0, span.1);
+            let has = |key: &str| tokens.iter().any(|t| t.name == key);
+            let value_name = |key: &str| -> Option<String> {
+                tokens
+                    .iter()
+                    .position(|t| t.name == key)
+                    .and_then(|i| tokens.get(i + 1))
+                    .map(|t| t.name.clone())
+            };
+            let subtype = value_name("Subtype");
+            let obj_type = value_name("Type");
+            (
+                obj_type.as_deref() == Some("Annot")
+                    || subtype
+                        .as_deref()
+                        .is_some_and(|s| ANNOT_SUBTYPES.contains(&s))
+                    || has("Annots"),
+                subtype.as_deref() == Some("Widget"),
+                has("AcroForm") || has("FT"),
+                matches!(obj_type.as_deref(), Some("Filespec" | "EmbeddedFile")) || has("EF"),
+                value_name("S").as_deref() == Some("JavaScript"),
+                has("PieceInfo"),
+            )
+        };
+        for &span in &spans {
+            let (mut is_annot, is_widget, mut is_form, mut is_filespec, mut is_js, mut piece) =
+                classify(span);
+            for &ancestor in &spans {
+                if ancestor.0 <= span.0 && span.1 <= ancestor.1 && ancestor != span {
+                    let (a, _, f, fs, js, p) = classify(ancestor);
+                    is_annot |= a;
+                    is_form |= f;
+                    is_filespec |= fs;
+                    is_js |= js;
+                    piece |= p;
+                }
+            }
+            if !is_annot && !is_form && !is_filespec && !is_js && !piece {
+                continue;
+            }
+            let mut keys: Vec<&str> = Vec::new();
+            if is_annot {
+                if !is_widget {
+                    keys.push("T");
+                }
+                keys.extend(["M", "CreationDate", "Subj", "NM", "Title"]);
+            }
+            if is_form {
+                keys.extend(["TU", "TM"]);
+            }
+            if is_filespec {
+                keys.extend(["Desc", "CreationDate", "ModDate", "CheckSum"]);
+            }
+            if piece {
+                keys.push("LastModified");
+            }
+            for token in pdf_name_tokens(bytes, span.0, span.1) {
+                // Only the innermost dict owning this token
+                // acts on it.
+                let innermost = spans
+                    .iter()
+                    .filter(|s| s.0 <= token.end && token.end <= s.1)
+                    .min_by_key(|s| s.1 - s.0);
+                if innermost != Some(&span) {
+                    continue;
+                }
+                let allow_name = token.name == "State" && is_annot;
+                if allow_name || keys.contains(&token.name.as_str()) {
+                    let at = skip_ws_comments(bytes, token.end, span.1);
+                    if blank_pdf_value(&mut out, at, span.1, allow_name) {
+                        removed += 1;
+                    }
+                }
+                if is_js && token.name == "JS" {
+                    let at = skip_ws_comments(bytes, token.end, span.1);
+                    if let Some(r) = parse_ref_after(bytes, at) {
+                        if !js_stream_refs.contains(&r) {
+                            js_stream_refs.push(r);
+                        }
+                    } else if blank_pdf_value(&mut out, at, span.1, false) {
+                        removed += 1;
+                    }
+                }
+            }
+        }
+    }
+    for (obj, generation) in js_stream_refs {
+        let ranges = object_ranges(bytes, obj, generation);
+        if ranges.is_empty() {
+            return Err("pdf javascript stream is inside an object stream; \
+                 cannot strip safely"
+                .to_string());
+        }
+        for (start, end) in ranges {
+            if neutralise_pdf_stream(&mut out, bytes, start, end)? {
+                removed += 1;
+            }
         }
     }
 
@@ -366,7 +866,7 @@ fn strip_pdf(bytes: &[u8]) -> Result<StripOutcome<'_>, String> {
 
 // ---------------------------------------------------------------- ZIP
 
-fn crc32(data: &[u8]) -> u32 {
+fn crc32_table() -> [u32; 256] {
     let mut table = [0u32; 256];
     for (i, slot) in table.iter_mut().enumerate() {
         let mut c = u32::try_from(i).unwrap_or(0);
@@ -379,20 +879,32 @@ fn crc32(data: &[u8]) -> u32 {
         }
         *slot = c;
     }
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc = table[usize::from((crc ^ u32::from(b)) as u8)] ^ (crc >> 8);
-    }
-    crc ^ 0xFFFF_FFFF
+    table
 }
 
-fn u16le(bytes: &[u8], at: usize) -> Option<u16> {
+/// Incremental CRC-32 (ZIP): feed chunks, read
+/// `crc ^ 0xFFFF_FFFF` at the end. Starts at `0xFFFF_FFFF`.
+pub(crate) fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
+    static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(crc32_table);
+    for &b in data {
+        crc =
+            table[usize::from(u8::try_from((crc ^ u32::from(b)) & 0xFF).unwrap_or(0))] ^ (crc >> 8);
+    }
+    crc
+}
+
+pub(crate) fn crc32(data: &[u8]) -> u32 {
+    crc32_update(0xFFFF_FFFF, data) ^ 0xFFFF_FFFF
+}
+
+pub(crate) fn u16le(bytes: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?))
 }
-fn u32le(bytes: &[u8], at: usize) -> Option<u32> {
+pub(crate) fn u32le(bytes: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
 }
-fn u64le(bytes: &[u8], at: usize) -> Option<u64> {
+pub(crate) fn u64le(bytes: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?))
 }
 
@@ -403,6 +915,7 @@ struct ZipEntry {
     dos_date: u16,
 }
 
+#[allow(clippy::too_many_lines)]
 fn read_zip(bytes: &[u8]) -> Result<Vec<ZipEntry>, String> {
     let malformed = |what: &str| format!("malformed zip: {what}");
     // End of central directory (last 64 KiB + fixed part).
@@ -536,6 +1049,7 @@ fn read_zip(bytes: &[u8]) -> Result<Vec<ZipEntry>, String> {
     Ok(entries)
 }
 
+#[allow(clippy::too_many_lines)]
 fn write_zip(entries: &[ZipEntry]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut central = Vec::new();
@@ -649,7 +1163,7 @@ fn write_zip(entries: &[ZipEntry]) -> Vec<u8> {
 
 /// Scrub author/date attributes and creator/date element text
 /// from an XML part. Returns (bytes, changed).
-fn scrub_xml(xml: &[u8]) -> (Vec<u8>, bool) {
+pub(crate) fn scrub_xml(xml: &[u8]) -> (Vec<u8>, bool) {
     let Ok(text) = std::str::from_utf8(xml) else {
         return (xml.to_vec(), false);
     };
@@ -724,7 +1238,11 @@ fn scrub_xml(xml: &[u8]) -> (Vec<u8>, bool) {
 /// Remove XML elements (self-closing or paired) whose text
 /// mentions any of `markers` (dropped-part relationships /
 /// content-type overrides).
-fn remove_xml_elements_mentioning(xml: &[u8], element: &str, markers: &[&str]) -> (Vec<u8>, bool) {
+pub(crate) fn remove_xml_elements_mentioning(
+    xml: &[u8],
+    element: &str,
+    markers: &[&str],
+) -> (Vec<u8>, bool) {
     let Ok(text) = std::str::from_utf8(xml) else {
         return (xml.to_vec(), false);
     };
@@ -765,6 +1283,34 @@ fn remove_xml_elements_mentioning(xml: &[u8], element: &str, markers: &[&str]) -
     (out.into_bytes(), changed)
 }
 
+/// Empty OOXML core-properties part (streaming stripper
+/// writes the same bytes; one definition, no drift).
+pub(crate) const CORE_XML_EMPTY: &[u8] =
+    b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+      <cp:coreProperties \
+      xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" \
+      xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
+      xmlns:dcterms=\"http://purl.org/dc/terms/\" \
+      xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"/>";
+
+/// Empty OOXML app/custom-properties part.
+pub(crate) const APP_XML_EMPTY: &[u8] =
+    b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+      <Properties \
+      xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties\"/>";
+
+/// Empty ODF meta part.
+pub(crate) const META_XML_EMPTY: &[u8] = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+      <office:document-meta \
+      xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" \
+      xmlns:meta=\"urn:oasis:names:tc:opendocument:xmlns:meta:1.0\">\
+      <office:meta/></office:document-meta>";
+
+/// Minimal empty XMP packet replacing a plain-text PDF
+/// metadata stream (padded with spaces to the same length).
+pub(crate) const XMP_MINIMAL: &[u8] = b"<?xpacket begin=\"\"?><x:xmpmeta \
+    xmlns:x=\"adobe:ns:meta/\"></x:xmpmeta><?xpacket end=\"w\"?>";
+
 fn strip_zip_document(bytes: &[u8]) -> Option<Result<StripOutcome<'_>, String>> {
     // Cheap office sniff before full parse: a generic ZIP is
     // not claimed as stripped.
@@ -776,6 +1322,10 @@ fn strip_zip_document(bytes: &[u8]) -> Option<Result<StripOutcome<'_>, String>> 
     Some(strip_office_zip(bytes))
 }
 
+#[allow(
+    clippy::too_many_lines,
+    clippy::case_sensitive_file_extension_comparisons
+)]
 fn strip_office_zip(bytes: &[u8]) -> Result<StripOutcome<'_>, String> {
     let entries = read_zip(bytes)?;
     let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
@@ -802,26 +1352,9 @@ fn strip_office_zip(bytes: &[u8]) -> Result<StripOutcome<'_>, String> {
             continue;
         }
         let replacement: Option<&[u8]> = match lower.as_str() {
-            "docprops/core.xml" => Some(
-                b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
-                  <cp:coreProperties \
-                  xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" \
-                  xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
-                  xmlns:dcterms=\"http://purl.org/dc/terms/\" \
-                  xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"/>",
-            ),
-            "docprops/app.xml" | "docprops/custom.xml" => Some(
-                b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
-                  <Properties \
-                  xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties\"/>",
-            ),
-            "meta.xml" => Some(
-                b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
-                  <office:document-meta \
-                  xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" \
-                  xmlns:meta=\"urn:oasis:names:tc:opendocument:xmlns:meta:1.0\">\
-                  <office:meta/></office:document-meta>",
-            ),
+            "docprops/core.xml" => Some(CORE_XML_EMPTY),
+            "docprops/app.xml" | "docprops/custom.xml" => Some(APP_XML_EMPTY),
+            "meta.xml" => Some(META_XML_EMPTY),
             _ => None,
         };
         if let Some(replacement) = replacement {
@@ -893,7 +1426,14 @@ fn strip_office_zip(bytes: &[u8]) -> Result<StripOutcome<'_>, String> {
 
 // ---------------------------------------------------------------- OLE
 
+#[allow(clippy::too_many_lines)]
 fn strip_ole(bytes: &[u8]) -> Result<StripOutcome<'_>, String> {
+    struct DirEntry {
+        name: String,
+        kind: u8,
+        start: u32,
+        size: u64,
+    }
     let malformed = |what: &str| format!("malformed ole document: {what}");
     if bytes.len() < 512 {
         return Err(malformed("truncated header"));
@@ -966,21 +1506,17 @@ fn strip_ole(bytes: &[u8]) -> Result<StripOutcome<'_>, String> {
         let at = sector_at(sid).ok_or_else(|| malformed("directory"))?;
         dir_bytes.extend_from_slice(&bytes[at..at + sector_size]);
     }
-    struct DirEntry {
-        name: String,
-        kind: u8,
-        start: u32,
-        size: u64,
-    }
     let mut dir: Vec<DirEntry> = Vec::new();
-    for chunk in dir_bytes.chunks_exact(128) {
+    for chunk in dir_bytes.as_chunks::<128>().0 {
         let name_len = usize::from(u16le(chunk, 64).unwrap_or(0));
-        if name_len < 2 || name_len > 64 {
+        if !(2..=64).contains(&name_len) {
             continue;
         }
         let units: Vec<u16> = chunk[..name_len - 2]
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
             .collect();
         dir.push(DirEntry {
             name: String::from_utf16_lossy(&units),
@@ -1160,16 +1696,98 @@ mod tests {
         // The replacement stream still decodes (to spaces).
         let start = find_all(&out.bytes, b"stream\n")[0] + 7;
         let mut decoder = flate2::read::ZlibDecoder::new(&out.bytes[start..start + 200]);
-        let mut decoded = Vec::new();
-        decoder.read_to_end(&mut decoded).unwrap();
-        assert!(decoded.iter().all(|b| *b == b' '));
+        let mut plain = Vec::new();
+        decoder.read_to_end(&mut plain).unwrap();
+        assert!(plain.iter().all(|b| *b == b' '));
     }
 
     #[test]
     fn pdf_encrypted_and_object_stream_info_fail_closed() {
-        let encrypted = b"%PDF-1.7\ntrailer\n<< /Encrypt 5 0 R /Info 2 0 R >>\n%%EOF\n";
-        assert!(strip_document_metadata(encrypted).unwrap().is_err());
+        let locked = b"%PDF-1.7\ntrailer\n<< /Encrypt 5 0 R /Info 2 0 R >>\n%%EOF\n";
+        assert!(strip_document_metadata(locked).unwrap().is_err());
         let hidden = b"%PDF-1.7\ntrailer\n<< /Info 9 0 R >>\n%%EOF\n";
+        assert!(strip_document_metadata(hidden).unwrap().is_err());
+    }
+
+    #[test]
+    fn pdf_annotation_and_form_metadata_blanked_content_kept() {
+        let pdf = b"%PDF-1.7\n\
+            1 0 obj\n<< /Type /Page /Annots [4 0 R \
+              << /Type /Annot /Subtype /Text /T (Inline Author) \
+                 /M (D:20261219000000) /Contents (inline note) >> \
+              << /Type /Annot /Subtype /Widget /FT /Tx /T (field_name) \
+                 /V (filled value) /TU (secret tooltip) >>] >>\nendobj\n\
+            4 0 obj\n<< /Type /Annot /Subtype /Highlight /T (Secret Author) \
+              /M (D:20261219000000) /CreationDate (D:20261218000000) \
+              /Subj (Secret Subject) /NM (annot-id-42) /State /Accepted \
+              /Contents (keep this comment) >>\nendobj\n\
+            5 0 obj\n<< /FT /Tx /T (applicant_name) /V (Imran) \
+              /TU (type your name) /TM (mapping_secret) >>\nendobj\n\
+            6 0 obj\n<< /Type /Filespec /F (attachment.txt) \
+              /Desc (secret description) /EF << /F 7 0 R >> >>\nendobj\n\
+            7 0 obj\n<< /Type /EmbeddedFile /Params \
+              << /Size 3 /CreationDate (D:20261219000000) \
+                 /ModDate (D:20261219000000) /CheckSum <DEADBEEF> >> \
+              /Length 3 >>\nstream\nabc\nendstream\nendobj\n\
+            8 0 obj\n<< /S /JavaScript /JS (app.alert\\('secret'\\)) >>\nendobj\n\
+            9 0 obj\n<< /Type /Catalog /AcroForm << /Fields [5 0 R] >> \
+              /PieceInfo << /App << /LastModified (D:20261219000000) >> >> \
+              /OpenAction 8 0 R >>\nendobj\n%%EOF\n";
+        let out = strip_document_metadata(pdf).unwrap().unwrap();
+        assert_eq!(out.bytes.len(), pdf.len());
+        for secret in [
+            &b"Inline Author"[..],
+            b"Secret Author",
+            b"Secret Subject",
+            b"annot-id-42",
+            b"secret tooltip",
+            b"type your name",
+            b"mapping_secret",
+            b"secret description",
+            b"20261219",
+            b"20261218",
+            b"DEADBEEF",
+            b"app.alert",
+            b"Accepted",
+        ] {
+            assert!(!contains(&out.bytes, secret), "leaked {secret:?}");
+        }
+        // Content and structure survive: comment text, field
+        // names, filled values, attachment name and bytes.
+        for kept in [
+            &b"inline note"[..],
+            b"keep this comment",
+            b"field_name",
+            b"filled value",
+            b"applicant_name",
+            b"(Imran)",
+            b"attachment.txt",
+            b"abc",
+        ] {
+            assert!(contains(&out.bytes, kept), "lost {kept:?}");
+        }
+    }
+
+    #[test]
+    fn pdf_javascript_stream_neutralised_and_signed_xfa_objstm_refused() {
+        let js = b"var secret = 'leak';";
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.7\n1 0 obj\n<< /S /JavaScript /JS 2 0 R >>\nendobj\n");
+        pdf.extend_from_slice(format!("2 0 obj\n<< /Length {} >>\nstream\n", js.len()).as_bytes());
+        pdf.extend_from_slice(js);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
+        let out = strip_document_metadata(&pdf).unwrap().unwrap();
+        assert_eq!(out.bytes.len(), pdf.len());
+        assert!(!contains(&out.bytes, b"secret"));
+
+        let signed = b"%PDF-1.7\n1 0 obj\n<< /Type /Sig /ByteRange [0 100 200 300] \
+            /Name (Secret Signer) >>\nendobj\n%%EOF\n";
+        assert!(strip_document_metadata(signed).unwrap().is_err());
+        let xfa = b"%PDF-1.7\n1 0 obj\n<< /AcroForm << /XFA 2 0 R >> >>\nendobj\n%%EOF\n";
+        assert!(strip_document_metadata(xfa).unwrap().is_err());
+        let hidden = b"%PDF-1.7\n1 0 obj\n<< /Type /ObjStm /N 1 /First 4 /Length 4 >>\n\
+            stream\nxxxx\nendstream\nendobj\n\
+            2 0 obj\n<< /Type /Page /Annots [3 0 R] >>\nendobj\n%%EOF\n";
         assert!(strip_document_metadata(hidden).unwrap().is_err());
     }
 

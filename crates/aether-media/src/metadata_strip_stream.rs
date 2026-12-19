@@ -48,7 +48,7 @@ impl StreamStripOutcome {
 /// Format name when `head` (first bytes of a file) starts a
 /// container the streaming stripper handles, else `None`.
 /// Documents return `None`: they take the whole-buffer
-/// document path. MP3 with only an ID3v1 tail tag also
+/// document path. MP3 with only an `ID3v1` tail tag also
 /// returns `None` here (the tag is not in the head); the
 /// streaming entry point itself still detects it.
 #[must_use]
@@ -72,7 +72,7 @@ pub fn streaming_strip_format(head: &[u8]) -> Option<&'static str> {
     }
 }
 
-fn io_err(context: &str, err: std::io::Error) -> String {
+fn io_err(context: &str, err: &std::io::Error) -> String {
     format!("{context}: {err}")
 }
 
@@ -94,7 +94,7 @@ impl Ctx {
     fn write<W: Write>(&mut self, writer: &mut W, bytes: &[u8]) -> Result<(), String> {
         writer
             .write_all(bytes)
-            .map_err(|e| io_err("writing stripped media", e))?;
+            .map_err(|e| io_err("writing stripped media", &e))?;
         self.written += bytes.len() as u64;
         Ok(())
     }
@@ -114,20 +114,20 @@ impl Ctx {
         }
         reader
             .seek(SeekFrom::Start(start))
-            .map_err(|e| io_err("seeking in media", e))?;
+            .map_err(|e| io_err("seeking in media", &e))?;
         let mut remaining = end - start;
         while remaining > 0 {
             let want = usize::try_from(remaining.min(self.buffer.len() as u64))
                 .map_err(|_| "media range too large".to_string())?;
             reader
                 .read_exact(&mut self.buffer[..want])
-                .map_err(|e| io_err("reading media", e))?;
+                .map_err(|e| io_err("reading media", &e))?;
             // Split the borrow: write from a copied slice
             // reference without holding `self` mutably twice.
             let (buffer, written) = (&self.buffer, &mut self.written);
             writer
                 .write_all(&buffer[..want])
-                .map_err(|e| io_err("writing stripped media", e))?;
+                .map_err(|e| io_err("writing stripped media", &e))?;
             *written += want as u64;
             remaining -= want as u64;
         }
@@ -135,16 +135,14 @@ impl Ctx {
     }
 
     fn write_zeros<W: Write>(&mut self, writer: &mut W, mut count: u64) -> Result<(), String> {
-        for byte in &mut self.buffer {
-            *byte = 0;
-        }
+        self.buffer.fill(0);
         while count > 0 {
             let want = usize::try_from(count.min(self.buffer.len() as u64))
                 .map_err(|_| "media range too large".to_string())?;
             let (buffer, written) = (&self.buffer, &mut self.written);
             writer
                 .write_all(&buffer[..want])
-                .map_err(|e| io_err("writing stripped media", e))?;
+                .map_err(|e| io_err("writing stripped media", &e))?;
             *written += want as u64;
             count -= want as u64;
         }
@@ -155,10 +153,10 @@ impl Ctx {
 fn read_exact_at<R: Read + Seek>(reader: &mut R, at: u64, buf: &mut [u8]) -> Result<(), String> {
     reader
         .seek(SeekFrom::Start(at))
-        .map_err(|e| io_err("seeking in media", e))?;
+        .map_err(|e| io_err("seeking in media", &e))?;
     reader
         .read_exact(buf)
-        .map_err(|e| io_err("reading media", e))
+        .map_err(|e| io_err("reading media", &e))
 }
 
 fn read_array<const N: usize, R: Read + Seek>(reader: &mut R, at: u64) -> Result<[u8; N], String> {
@@ -170,7 +168,7 @@ fn read_array<const N: usize, R: Read + Seek>(reader: &mut R, at: u64) -> Result
 fn file_len<R: Seek>(reader: &mut R) -> Result<u64, String> {
     reader
         .seek(SeekFrom::End(0))
-        .map_err(|e| io_err("seeking in media", e))
+        .map_err(|e| io_err("seeking in media", &e))
 }
 
 /// EXIF orientation from a TIFF block at `start..start+len`,
@@ -276,7 +274,7 @@ pub fn strip_media_metadata_streaming<R: Read + Seek, W: Write + Seek>(
     };
     writer
         .flush()
-        .map_err(|e| io_err("writing stripped media", e))?;
+        .map_err(|e| io_err("writing stripped media", &e))?;
     Ok(StreamStripOutcome {
         format,
         removed_blocks: removed,
@@ -536,13 +534,13 @@ fn strip_webp<R: Read + Seek, W: Write + Seek>(
         let riff_len = u32::try_from(ctx.written - 8).map_err(|_| "webp too large".to_string())?;
         writer
             .seek(SeekFrom::Start(4))
-            .map_err(|e| io_err("seeking in stripped media", e))?;
+            .map_err(|e| io_err("seeking in stripped media", &e))?;
         writer
             .write_all(&riff_len.to_le_bytes())
-            .map_err(|e| io_err("writing stripped media", e))?;
+            .map_err(|e| io_err("writing stripped media", &e))?;
         writer
             .seek(SeekFrom::Start(ctx.written))
-            .map_err(|e| io_err("seeking in stripped media", e))?;
+            .map_err(|e| io_err("seeking in stripped media", &e))?;
     }
     Ok(removed)
 }
@@ -780,13 +778,12 @@ fn strip_isobmff<R: Read + Seek, W: Write>(
     // HEIC/AVIF share the container with MP4 but their
     // `meta` describes the image and must not be neutralised
     // wholesale; brand detection decides the path.
-    match heif_format(reader, len) {
-        Some(format) => Ok((Some(format), strip_heif(reader, writer, ctx, len)?)),
-        None => {
-            let mut removed = 0usize;
-            strip_mp4_boxes(reader, writer, ctx, 0, len, 0, &mut removed)?;
-            Ok((Some("mp4"), removed))
-        }
+    if let Some(format) = heif_format(reader, len) {
+        Ok((Some(format), strip_heif(reader, writer, ctx, len)?))
+    } else {
+        let mut removed = 0usize;
+        strip_mp4_boxes(reader, writer, ctx, 0, len, 0, &mut removed)?;
+        Ok((Some("mp4"), removed))
     }
 }
 
@@ -955,13 +952,13 @@ fn range_nonzero<R: Read + Seek>(
 ) -> Result<bool, String> {
     reader
         .seek(SeekFrom::Start(start))
-        .map_err(|e| io_err("seeking in media", e))?;
+        .map_err(|e| io_err("seeking in media", &e))?;
     let mut remaining = end - start;
     while remaining > 0 {
         let want = usize::try_from(remaining.min(ctx.buffer.len() as u64)).unwrap_or(0);
         reader
             .read_exact(&mut ctx.buffer[..want])
-            .map_err(|e| io_err("reading media", e))?;
+            .map_err(|e| io_err("reading media", &e))?;
         if ctx.buffer[..want].iter().any(|b| *b != 0) {
             return Ok(true);
         }
@@ -1165,29 +1162,14 @@ fn heif_item_extents<R: Read + Seek>(
             if extent_length == 0 {
                 return Err("malformed heif: metadata extent has no length".to_string());
             }
-            let offset = base_offset
-                .checked_add(extent_offset)
-                .ok_or_else(|| "malformed heif: extent too large".to_string())?;
-            let from = match construction {
-                0 => offset,
-                1 => {
-                    let Some((idat_start, idat_end)) = idat else {
-                        return Err("malformed heif: metadata item in missing idat".to_string());
-                    };
-                    let from = idat_start + offset;
-                    if from > idat_end {
-                        return Err("malformed heif: extent overruns idat".to_string());
-                    }
-                    from
-                }
-                _ => {
-                    return Err("unsupported heif: metadata item construction method".to_string());
-                }
-            };
-            let to = from
-                .checked_add(extent_length)
-                .filter(|to| *to <= file_len)
-                .ok_or_else(|| "malformed heif: extent overruns file".to_string())?;
+            let (from, to) = heif_extent_range(
+                construction,
+                base_offset,
+                extent_offset,
+                extent_length,
+                idat,
+                file_len,
+            )?;
             ranges.push((from, to, item_id));
         }
         if at > end {
@@ -1201,6 +1183,41 @@ fn heif_item_extents<R: Read + Seek>(
         return Err("malformed heif: metadata item has no iloc entry".to_string());
     }
     Ok(ranges)
+}
+
+/// Resolve one `iloc` extent to a `(from, to)` file range:
+/// construction 0 is file-offset based, construction 1 is
+/// relative to the `idat` payload.
+fn heif_extent_range(
+    construction: u64,
+    base_offset: u64,
+    extent_offset: u64,
+    extent_length: u64,
+    idat: Option<(u64, u64)>,
+    file_len: u64,
+) -> Result<(u64, u64), String> {
+    let offset = base_offset
+        .checked_add(extent_offset)
+        .ok_or_else(|| "malformed heif: extent too large".to_string())?;
+    let from = match construction {
+        0 => offset,
+        1 => {
+            let Some((idat_start, idat_end)) = idat else {
+                return Err("malformed heif: metadata item in missing idat".to_string());
+            };
+            let from = idat_start + offset;
+            if from > idat_end {
+                return Err("malformed heif: extent overruns idat".to_string());
+            }
+            from
+        }
+        _ => return Err("unsupported heif: metadata item construction method".to_string()),
+    };
+    let to = from
+        .checked_add(extent_length)
+        .filter(|to| *to <= file_len)
+        .ok_or_else(|| "malformed heif: extent overruns file".to_string())?;
+    Ok((from, to))
 }
 
 /// HEIC/AVIF: neutralise in place, same size, so every

@@ -80,6 +80,7 @@ use crate::capture::{
 };
 use crate::group_mix::{AudioMixer, TileStore, rms_level};
 use crate::relay_tree::{tag_payload, untag_payload};
+use crate::sframe::{SframeAuthorshipConfig, SframeContext};
 #[cfg(target_os = "android")]
 use crate::video::rgba_to_i420;
 use crate::video::{VideoConfig, VideoFrame};
@@ -94,6 +95,12 @@ use crate::webrtc::{RemoteTrackPayload, RemoteTrackSink};
 pub const OPUS_PAYLOAD_TYPE: u8 = 111;
 /// RTP timestamp step per 20 ms Opus frame at 48 kHz.
 pub const OPUS_RTP_TIMESTAMP_STEP: u32 = 960;
+
+/// SFrame kind byte for Opus audio payloads (bound into
+/// the AEAD AAD, so audio cannot be spliced onto video).
+pub const SFRAME_KIND_AUDIO: u8 = 1;
+/// SFrame kind byte for VP8 video payloads.
+pub const SFRAME_KIND_VIDEO: u8 = 2;
 
 /// Factory that builds a screen capturer (Android's
 /// `MediaProjection` bridge) when the pipeline switches to screen
@@ -212,6 +219,16 @@ pub struct PipelineStats {
     /// Mic frames where residual echo suppression
     /// engaged (gain below unity).
     pub echo_suppressed_frames: u64,
+    /// Local payloads sealed with SFrame before the relay tag.
+    pub sframe_sealed_packets: u64,
+    /// Remote payloads opened with SFrame at this receiver.
+    pub sframe_opened_packets: u64,
+    /// Remote payloads dropped by SFrame (plaintext downgrade,
+    /// tamper, re-attribution, replay, unknown epoch).
+    pub sframe_dropped_packets: u64,
+    /// Remote payloads whose per-frame Ed25519 authorship
+    /// signature verified against the pinned author key.
+    pub sframe_authorship_verified_packets: u64,
 }
 
 /// The adaptation decision currently applied to this
@@ -295,6 +312,10 @@ pub struct MediaPipeline {
     relay: Mutex<RelayState>,
     /// Packets forwarded for other participants.
     relay_forwarded_packets: AtomicU64,
+    sframe_sealed_packets: AtomicU64,
+    sframe_opened_packets: AtomicU64,
+    sframe_dropped_packets: AtomicU64,
+    sframe_authorship_verified_packets: AtomicU64,
     /// Group-call fan-out: extra video tracks with per-track
     /// RTP sequence state; the video sender encodes once and
     /// writes the same VP8 fragments to every track.
@@ -367,6 +388,20 @@ struct RelayState {
     local_id: String,
     neighbors: std::collections::BTreeSet<String>,
     sequences: std::collections::BTreeMap<(String, String, String), u16>,
+    /// SFrame E2E context for this group call, when the
+    /// host-distributed call secret has arrived. `None`
+    /// before that (and in 1:1 calls): payloads travel
+    /// tagged but unsealed inside per-leg DTLS-SRTP only.
+    /// Once armed, sealing is mandatory — a seal failure
+    /// drops the packet, never sends it plaintext — and
+    /// unsealed remote payloads are refused, not decoded.
+    sframe: Option<SframeContext>,
+    /// Authorship configuration handed over before (or
+    /// after) the SFrame context exists: applied when the
+    /// context is created and immediately when already
+    /// armed, so key-distribution order cannot silently
+    /// leave authorship off.
+    sframe_authorship: Option<SframeAuthorshipConfig>,
 }
 
 /// One extra video track in the group fan-out, with its own
@@ -439,6 +474,10 @@ impl MediaPipeline {
             primary_video_track: Mutex::new(None),
             relay: Mutex::new(RelayState::default()),
             relay_forwarded_packets: AtomicU64::new(0),
+            sframe_sealed_packets: AtomicU64::new(0),
+            sframe_opened_packets: AtomicU64::new(0),
+            sframe_dropped_packets: AtomicU64::new(0),
+            sframe_authorship_verified_packets: AtomicU64::new(0),
             fanout_video: Arc::new(Mutex::new(Vec::new())),
             mixer: Arc::new(Mutex::new(AudioMixer::new())),
             group_mixing: Arc::new(AtomicBool::new(false)),
@@ -798,19 +837,135 @@ impl MediaPipeline {
             .is_ok_and(|relay| !relay.local_id.is_empty())
     }
 
-    /// Tag a locally captured payload with our own id in
-    /// relay mode; unchanged bytes otherwise (1:1 calls
-    /// stay plain Opus / VP8 on the wire).
-    #[must_use]
-    pub fn tag_local_payload(&self, payload: &Bytes) -> Bytes {
-        let local_id = self
-            .relay
-            .lock()
-            .map_or_else(|_| String::new(), |relay| relay.local_id.clone());
-        if local_id.is_empty() {
-            return payload.clone();
+    /// Arm SFrame E2E sealing for this group call with the
+    /// host-distributed call secret. Call after
+    /// `set_relay_neighbors`; re-arming with a newer epoch
+    /// rotates (previous epoch stays openable for in-flight
+    /// packets), re-arming the same epoch is a no-op so a
+    /// repeated key frame cannot reset counters/replay
+    /// state. Returns whether sealing is armed afterwards.
+    pub fn arm_sframe(&self, call_id: [u8; 16], epoch: u32, secret: [u8; 32]) -> bool {
+        let Ok(mut relay) = self.relay.lock() else {
+            return false;
+        };
+        match relay.sframe.as_mut() {
+            None => {
+                let mut context = SframeContext::new(call_id, epoch, secret);
+                if let Some(config) = &relay.sframe_authorship {
+                    // A config that fails validation must not
+                    // arm a membership-only context the app
+                    // believes is authorship-checked.
+                    if config.apply(&mut context).is_err() {
+                        return false;
+                    }
+                }
+                relay.sframe = Some(context);
+                true
+            }
+            Some(context) if epoch == context.epoch() => true,
+            Some(context) => context.rotate(epoch, secret).is_ok(),
         }
-        tag_payload(&local_id, payload).map_or_else(|| payload.clone(), Bytes::from)
+    }
+
+    /// Whether SFrame sealing is armed for this call.
+    #[must_use]
+    pub fn sframe_armed(&self) -> bool {
+        self.relay.lock().is_ok_and(|relay| relay.sframe.is_some())
+    }
+
+    /// Arm per-frame Ed25519 authorship (see
+    /// `sframe::SframeAuthorshipConfig`): local payloads
+    /// are signed, payloads from pinned authors must carry
+    /// a valid signature, and with `require` unpinned
+    /// authors are refused. Safe before or after
+    /// `arm_sframe` — the configuration is stored and
+    /// applied to the context when it is created, and
+    /// epoch rotation keeps it. Returns false (installing
+    /// nothing) when a pinned key is invalid.
+    pub fn arm_sframe_authorship(&self, config: SframeAuthorshipConfig) -> bool {
+        let Ok(mut relay) = self.relay.lock() else {
+            return false;
+        };
+        if let Some(context) = relay.sframe.as_mut() {
+            if config.apply(context).is_err() {
+                return false;
+            }
+        } else {
+            // Validate now so a bad key fails at arm time,
+            // not silently when the host secret arrives.
+            let mut probe = SframeContext::new([0; 16], 1, [0; 32]);
+            if config.apply(&mut probe).is_err() {
+                return false;
+            }
+        }
+        relay.sframe_authorship = Some(config);
+        true
+    }
+
+    /// Tag a locally captured payload with our own id in
+    /// relay mode, sealing it with SFrame first when armed;
+    /// unchanged bytes otherwise (1:1 calls stay plain
+    /// Opus / VP8 inside DTLS-SRTP). `None` means drop the
+    /// packet: sealing/tagging failed and sending it
+    /// plaintext or untagged would leak or misattribute it.
+    #[must_use]
+    pub fn tag_local_payload(&self, kind: u8, payload: &Bytes) -> Option<Bytes> {
+        let Ok(mut relay) = self.relay.lock() else {
+            return None;
+        };
+        if relay.local_id.is_empty() {
+            return Some(payload.clone());
+        }
+        let local_id = relay.local_id.clone();
+        let sealed = match relay.sframe.as_mut() {
+            Some(context) => match context.seal(&local_id, kind, payload) {
+                Ok(sealed) => {
+                    self.sframe_sealed_packets.fetch_add(1, Ordering::Release);
+                    sealed
+                }
+                Err(_) => {
+                    self.sframe_dropped_packets.fetch_add(1, Ordering::Release);
+                    return None;
+                }
+            },
+            None => payload.to_vec(),
+        };
+        tag_payload(&local_id, &sealed).map(Bytes::from)
+    }
+
+    /// Open one demuxed remote codec payload. Unarmed
+    /// (1:1 / secret not yet arrived): bytes pass through.
+    /// Armed: only a valid SFrame payload from `source`
+    /// opens — plaintext, tampered, re-attributed and
+    /// replayed packets return `None` and are counted,
+    /// never decoded. Forwarding is unaffected: it already
+    /// copied the sealed bytes along the tree.
+    fn open_remote_codec<'a>(
+        &self,
+        source: &str,
+        kind: u8,
+        codec: &'a [u8],
+    ) -> Option<std::borrow::Cow<'a, [u8]>> {
+        let Ok(mut relay) = self.relay.lock() else {
+            return None;
+        };
+        match relay.sframe.as_mut() {
+            None => Some(std::borrow::Cow::Borrowed(codec)),
+            Some(context) => match context.open(source, kind, codec) {
+                Ok(plaintext) => {
+                    self.sframe_opened_packets.fetch_add(1, Ordering::Release);
+                    if context.authorship_pinned(source) {
+                        self.sframe_authorship_verified_packets
+                            .fetch_add(1, Ordering::Release);
+                    }
+                    Some(std::borrow::Cow::Owned(plaintext))
+                }
+                Err(_) => {
+                    self.sframe_dropped_packets.fetch_add(1, Ordering::Release);
+                    None
+                }
+            },
+        }
     }
 
     /// Drop one neighbour leg's fan-out tracks (tree
@@ -1221,6 +1376,12 @@ impl MediaPipeline {
                 .echo
                 .lock()
                 .map_or(0, |guard| guard.suppressed_frames()),
+            sframe_sealed_packets: self.sframe_sealed_packets.load(Ordering::Acquire),
+            sframe_opened_packets: self.sframe_opened_packets.load(Ordering::Acquire),
+            sframe_dropped_packets: self.sframe_dropped_packets.load(Ordering::Acquire),
+            sframe_authorship_verified_packets: self
+                .sframe_authorship_verified_packets
+                .load(Ordering::Acquire),
         }
     }
 
@@ -1453,7 +1614,12 @@ pub(crate) fn mic_loop(
         // Relay-tree mode: prefix our source tag so every
         // hop (and the final receiver) knows whose voice
         // this is on a shared leg track.
-        let packet = pipeline.tag_local_payload(&Bytes::from(packet));
+        let Some(packet) = pipeline.tag_local_payload(SFRAME_KIND_AUDIO, &Bytes::from(packet))
+        else {
+            // SFrame armed but sealing failed: drop, never
+            // send plaintext into the relay tree.
+            continue;
+        };
         let rtp = RtpPacket {
             header: RtpHeader {
                 version: 2,
@@ -1833,12 +1999,24 @@ pub(crate) async fn remote_media_loop(
                     continue;
                 }
                 forward_relay_if_enabled(&pipeline, &leg_peer, &received, tagged.as_ref()).await;
+                // SFrame: forwarding above copied the sealed
+                // bytes; decoding here requires opening them
+                // as `source`. Armed + invalid = drop.
+                let kind_byte = if received.kind == "video" {
+                    SFRAME_KIND_VIDEO
+                } else {
+                    SFRAME_KIND_AUDIO
+                };
+                let Some(codec) = pipeline.open_remote_codec(&source, kind_byte, codec)
+                else {
+                    continue;
+                };
                 if received.kind == "video" {
                     route_remote_video(
                         &pipeline,
                         &leg_peer,
                         &source,
-                        codec,
+                        &codec,
                         &mut assemblers,
                         &mut tile_txs,
                         &video_frame_tx,
@@ -1849,7 +2027,7 @@ pub(crate) async fn remote_media_loop(
                     &pipeline,
                     &mut sources,
                     &source,
-                    codec,
+                    &codec,
                     received.sequence,
                     started,
                     "Opus decoder could not be created",
@@ -2188,12 +2366,21 @@ async fn leg_media_loop(
                     continue;
                 }
                 forward_relay_if_enabled(&pipeline, &peer_id, &received, tagged.as_ref()).await;
+                let kind_byte = if received.kind == "video" {
+                    SFRAME_KIND_VIDEO
+                } else {
+                    SFRAME_KIND_AUDIO
+                };
+                let Some(codec) = pipeline.open_remote_codec(&source, kind_byte, codec)
+                else {
+                    continue;
+                };
                 if received.kind == "video" {
                     route_remote_video(
                         &pipeline,
                         &peer_id,
                         &source,
-                        codec,
+                        &codec,
                         &mut assemblers,
                         &mut tile_txs,
                         &video_frame_tx,
@@ -2204,7 +2391,7 @@ async fn leg_media_loop(
                     &pipeline,
                     &mut sources,
                     &source,
-                    codec,
+                    &codec,
                     received.sequence,
                     started,
                     "Opus decoder could not be created for a group leg",
@@ -2399,7 +2586,9 @@ impl VideoTrackSender {
         let count = fragments.len();
         let primary_sheds = pipeline.primary_sheds_frame(vp8_frame.keyframe);
         for (index, fragment) in fragments.into_iter().enumerate() {
-            let fragment = pipeline.tag_local_payload(&fragment);
+            let Some(fragment) = pipeline.tag_local_payload(SFRAME_KIND_VIDEO, &fragment) else {
+                continue;
+            };
             if !primary_sheds {
                 let packet = RtpPacket {
                     header: RtpHeader {
@@ -2581,7 +2770,10 @@ impl VideoTrackSender {
             let count = fragments.len();
             let primary_sheds = pipeline.primary_sheds_frame(encoded_frame.is_keyframe);
             for (index, fragment) in fragments.into_iter().enumerate() {
-                let fragment = pipeline.tag_local_payload(&fragment);
+                let Some(fragment) = pipeline.tag_local_payload(SFRAME_KIND_VIDEO, &fragment)
+                else {
+                    continue;
+                };
                 if !primary_sheds {
                     let packet = RtpPacket {
                         header: RtpHeader {
