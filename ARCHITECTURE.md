@@ -100,16 +100,20 @@ small and testable.
    on); a frame for a peer with no session establishes one first
    and retries once.
 5. Peer decrypts, verifies sender, persists, shows a receipt.
-6. Peer offline? The message stays in the offline queue (store,
-   status `Queued`) and is retried when the peer is reachable.
+6. Peer offline? Online-only P2P: the message retries briefly
+   (2 minutes, status `Queued`) while both peers/app run, then
+   is marked failed. No offline mailbox, store-and-forward or
+   custody deposit delivers it later.
 7. Files are split by the messaging layer's `FileTransfer` into
    64 KiB chunks: a JSON `file-header` frame first, then one JSON
-   `Chunk` frame per chunk. The receiver buffers out-of-order
-   chunks (they can arrive before the header), reassembles them,
-   verifies the BLAKE3 hash, saves the file under
-   `downloads/` and persists media + message records. Text is
-   limited to 64 KiB and files to 100 MiB, enforced in the app
-   layer. Media frames are ratchet-encrypted too: each media chunk
+   `Chunk` frame per chunk. The receiver spills out-of-order
+   chunks to a partial file on disk at their chunk offset
+   (they can arrive before the header), stream-verifies the
+   BLAKE3 hash, stream-copies the file under `downloads/` and
+   persists media + message records. Text and file size have
+   no fixed product cap; the bounds are the transport frame
+   safety bound (text) and device storage/bandwidth plus the
+   in-flight disk safety budget (files). Media frames are ratchet-encrypted too: each media chunk
    is one encrypted `MediaFrame` (`aether-messaging::media`,
    media sub-key HKDF-derived from the conversation ratchet root
    / group key, AAD binds conversation + kind + seq + timestamp,

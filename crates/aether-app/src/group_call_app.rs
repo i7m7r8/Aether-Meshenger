@@ -18,20 +18,26 @@
 //! - invite planning: who gets invited — no fixed people
 //!   limit (Jami-style); capacity is dynamic and quality
 //!   adapts to device and network as the roster grows;
-//! - the per-leg `PeerConnection` registry (one leg per remote
-//!   participant) and each leg's ICE-connected flag;
+//! - the per-leg `PeerConnection` registry (one leg per
+//!   relay-tree neighbour — parent + children — never one
+//!   per roster member, however large the call) and each
+//!   leg's ICE-connected flag;
 //! - roster text for the call screen (tile order from the
 //!   core, leg states, active speaker marker).
 //!
-//! Media: one capture pipeline, fanned out. The first leg
-//! runs through it exactly like a 1:1 call; every extra
-//! leg's tracks join the pipeline's capture fan-out (encode
-//! once, packet copies per leg), its remote Opus decodes
-//! into the group mixer (all voices, one speaker tick) and
-//! its remote VP8 decodes into its own tile. Audio levels
-//! from the mixer + mic feed the core's active-speaker
-//! tracking, which orders the tiles. Still not
-//! device-proven: no multi-phone group call has run on
+//! Media: one capture pipeline over the relay tree. The
+//! first neighbour leg runs through it exactly like a 1:1
+//! call; every other neighbour leg's tracks join the
+//! pipeline's capture fan-out (encode once, packet copies
+//! per neighbour). Streams are source-tagged (see
+//! `aether_media::relay_tree::tag_payload`): a leg carries
+//! its peer's own stream plus everything forwarded for the
+//! subtree behind it, the pipeline demuxes per source into
+//! the mixer / tiles, and forwards each packet to every
+//! other neighbour — packet copy, no re-encode. Audio
+//! levels from the mixer + mic feed the core's
+//! active-speaker tracking, which orders the tiles. Still
+//! not device-proven: no multi-phone group call has run on
 //! hardware yet, and the UI must not claim otherwise.
 
 use std::collections::HashMap;
@@ -494,11 +500,11 @@ impl GroupCallManager {
                     .map_err(|e| e.to_string())?,
             );
         }
-        self.legs = invitees
-            .iter()
-            .map(|id| (id.clone(), GroupLeg::new()))
-            .collect();
         self.session = Some(session);
+        // Legs only to tree neighbours; the rest of the
+        // roster is reached by forwarding.
+        self.legs.clear();
+        self.sync_legs_to_tree();
         self.pending_invite = None;
         self.reset_budget_state();
         Ok(events)
@@ -666,12 +672,9 @@ impl GroupCallManager {
                 events.push(event);
             }
         }
-        self.legs = session
-            .remote_peers()
-            .iter()
-            .map(|p| (p.peer_id.clone(), GroupLeg::new()))
-            .collect();
         self.session = Some(session);
+        self.legs.clear();
+        self.sync_legs_to_tree();
         self.reset_budget_state();
         Ok((invite, events))
     }
@@ -700,18 +703,15 @@ impl GroupCallManager {
         let event = session
             .apply_signal(sender, signal, now_millis)
             .map_err(|e| e.to_string())?;
-        match &event {
-            Some(GroupCallEvent::PeerJoined { peer_id, .. }) => {
-                self.legs
-                    .entry(peer_id.clone())
-                    .or_insert_with(GroupLeg::new);
-            }
-            Some(GroupCallEvent::PeerLeft { peer_id }) => {
-                self.legs.remove(peer_id);
-                self.leg_health.remove(peer_id);
-                self.leg_counters.remove(peer_id);
-            }
-            _ => {}
+        // Join / leave reshapes the tree: leg slots follow
+        // the neighbour set (repair), not the roster. The
+        // app reconciles actual peer connections from
+        // `sync_legs_to_tree`'s diff via `reconcile_legs`.
+        if matches!(
+            event,
+            Some(GroupCallEvent::PeerJoined { .. } | GroupCallEvent::PeerLeft { .. })
+        ) {
+            self.sync_legs_to_tree();
         }
         Ok(event)
     }
@@ -745,10 +745,66 @@ impl GroupCallManager {
         peers
     }
 
+    /// Tree neighbours of the local participant (parent +
+    /// children) in the current session — the only peers
+    /// legs are held for. Empty without a live session.
+    /// Deterministic from the signed roster with default
+    /// capacities, so every phone computes the same tree
+    /// and the same neighbour sets without negotiation.
+    #[must_use]
+    pub fn tree_neighbors(&self) -> Vec<String> {
+        self.session.as_ref().map_or_else(Vec::new, |session| {
+            session.relay_tree(&[]).neighbors(session.local_id())
+        })
+    }
+
+    /// Whether `peer_id` is a current tree neighbour.
+    #[must_use]
+    pub fn is_tree_neighbor(&self, peer_id: &str) -> bool {
+        self.tree_neighbors().iter().any(|n| n == peer_id)
+    }
+
+    /// Sync leg slots to the current tree neighbours
+    /// (join / leave repair): retained neighbours keep
+    /// their leg (and its peer connection), new neighbours
+    /// get a fresh slot, departed / reparented-away peers
+    /// lose theirs. Returns `(added, removed)` peer ids so
+    /// the app creates / closes exactly those legs.
+    pub fn sync_legs_to_tree(&mut self) -> (Vec<String>, Vec<String>) {
+        let neighbors = self.tree_neighbors();
+        let removed: Vec<String> = self
+            .legs
+            .keys()
+            .filter(|peer| !neighbors.contains(peer))
+            .cloned()
+            .collect();
+        for peer in &removed {
+            self.legs.remove(peer);
+            self.leg_health.remove(peer);
+            self.leg_counters.remove(peer);
+        }
+        let mut added = Vec::new();
+        for neighbor in &neighbors {
+            if !self.legs.contains_key(neighbor) {
+                self.legs.insert(neighbor.clone(), GroupLeg::new());
+                added.push(neighbor.clone());
+            }
+        }
+        (added, removed)
+    }
+
     /// End the call: drop every leg and the session.
-    /// Returns the peer ids to send Leave to.
+    /// Returns the roster peer ids to send Leave to (the
+    /// whole roster, not only tree neighbours — everyone
+    /// must hear we left, or their tree keeps a dead node).
     pub fn end(&mut self) -> Vec<String> {
-        let peers = self.leg_peers();
+        let peers: Vec<String> = self.session.as_ref().map_or_else(Vec::new, |session| {
+            session
+                .remote_peers()
+                .iter()
+                .map(|p| p.peer_id.clone())
+                .collect()
+        });
         if let Some(session) = self.session.as_mut() {
             session.end();
         }
@@ -1065,7 +1121,9 @@ mod tests {
                 .is_err()
         );
 
-        // Alice accepts the invite and meshes with host + bob.
+        // Alice accepts: her only leg is to the host (her
+        // tree parent); bob's stream reaches her forwarded
+        // through the host, not over a direct leg.
         let mut alice = GroupCallManager::new();
         alice
             .note_invite(PendingGroupInvite {
@@ -1078,7 +1136,9 @@ mod tests {
             })
             .unwrap();
         let (_invite, _events) = alice.accept_invite("alice", 1_200).unwrap();
-        assert_eq!(alice.leg_peers(), members(&["bob", "me"]));
+        assert_eq!(alice.leg_peers(), members(&["me"]));
+        assert!(alice.is_tree_neighbor("me"));
+        assert!(!alice.is_tree_neighbor("bob"));
 
         // Bob leaves on the host: leg slot is dropped.
         host.apply_signal("bob", &GroupCallSignal::Leave, 1_300)
@@ -1186,6 +1246,59 @@ mod tests {
         // After expiry the entry is pruned (the frame itself
         // is dead by then; this only bounds the cache).
         assert!(manager.accept_signed_nonce("host", nonce, 122_000, 61_000));
+    }
+
+    #[test]
+    fn legs_are_tree_neighbors_not_the_whole_roster() {
+        // 200-person call: the host holds legs only to its
+        // fan-out children, a deep leaf only to its parent.
+        // Nobody is capped; degree is bounded, depth grows.
+        let invitees: Vec<String> = (0..199).map(|i| format!("peer{i:03}")).collect();
+        let mut host = GroupCallManager::new();
+        host.start_hosting(
+            Uuid::now_v7(),
+            GroupCallKind::Video,
+            "host",
+            &invitees,
+            1_000,
+        )
+        .unwrap();
+        assert!(
+            host.leg_peers().len() <= aether_media::MAX_RELAY_FANOUT,
+            "host legs {}",
+            host.leg_peers().len()
+        );
+        assert_eq!(host.tree_neighbors(), host.leg_peers());
+        // A leaf joiner from the same roster: one leg (its
+        // parent), however large the call.
+        let mut roster = vec!["host".to_string()];
+        roster.extend(invitees.iter().cloned());
+        let mut leaf = GroupCallManager::new();
+        leaf.note_invite(PendingGroupInvite {
+            host_id: "host".into(),
+            group_id: None,
+            call_id: Uuid::now_v7(),
+            call_kind: GroupCallKind::Video,
+            members: roster,
+            received_millis: 1_000,
+        })
+        .unwrap();
+        leaf.accept_invite("peer198", 1_100).unwrap();
+        assert!(
+            leaf.leg_peers().len() <= aether_media::MAX_RELAY_FANOUT + 1,
+            "leaf legs {:?}",
+            leaf.leg_peers()
+        );
+        // Leave repair: a neighbour leaving re-syncs slots
+        // to the rebuilt tree, never back to full mesh.
+        let neighbor = host.leg_peers()[0].clone();
+        host.apply_signal(&neighbor, &GroupCallSignal::Leave, 1_200)
+            .unwrap();
+        assert_eq!(host.tree_neighbors(), host.leg_peers());
+        assert!(!host.leg_peers().contains(&neighbor));
+        // End still tells the whole roster (minus the
+        // leaver), not only neighbours.
+        assert_eq!(host.end().len(), 198);
     }
 
     #[test]
@@ -1386,13 +1499,14 @@ fn spawn_leg_ice_forwarder(
     });
 }
 
-/// Create the PeerConnection for one leg. The first leg of
-/// the call runs through the shared media pipeline (mic /
-/// camera / speaker, exactly like a 1:1 call); further legs
-/// negotiate real PeerConnections with tracks, but capture
-/// fan-out / remote mixing for them is not wired yet — see
-/// the module honesty note. Offers are created only when the
-/// glare-free rule says we offer.
+/// Create the PeerConnection for one tree-neighbour leg.
+/// The first neighbour leg runs through the shared media
+/// pipeline (mic / camera / speaker, exactly like a 1:1
+/// call); further neighbour legs join the pipeline's
+/// capture fan-out and remote demux. Offers are created
+/// only when the glare-free rule says we offer. Legs are
+/// never created for non-neighbours — their streams arrive
+/// forwarded along tree edges.
 async fn create_leg(
     state: &Arc<AppState>,
     peer_id: &str,
@@ -1460,7 +1574,7 @@ async fn create_leg(
             .and_then(|guard| guard.clone())
         {
             Some(pipeline) => {
-                pipeline.add_fanout_audio_track(audio_track).await;
+                pipeline.add_fanout_audio_track(peer_id, audio_track).await;
                 if let Some(track) = video_track {
                     pipeline.add_fanout_video_track(peer_id, track).await;
                 }
@@ -1475,6 +1589,7 @@ async fn create_leg(
     if let Ok(mut manager) = state.group_call.lock() {
         manager.set_leg_pc(peer_id, pc.clone());
     }
+    arm_relay_tree(state);
     spawn_leg_ice_forwarder(state, signalling_rx, peer_id.to_string(), call_id);
     if we_offer {
         let offer = create_offer(&pc).await.map_err(|e| e.to_string())?;
@@ -1483,6 +1598,108 @@ async fn create_leg(
         }
     }
     Ok(())
+}
+
+/// Arm the pipeline's relay-tree forwarding from the
+/// manager's current neighbour set. Safe to call after
+/// every leg creation / tree repair; a no-op without a
+/// pipeline or a live session.
+fn arm_relay_tree(state: &Arc<AppState>) {
+    let neighbors = state
+        .group_call
+        .lock()
+        .map_or_else(|_| Vec::new(), |manager| manager.tree_neighbors());
+    if let Some(pipeline) = state
+        .media_pipeline
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+    {
+        pipeline.set_relay_neighbors(&state.local_peer_id, &neighbors);
+    }
+}
+
+/// Reconcile actual peer connections with the tree
+/// neighbour set after join / leave repair: create legs
+/// for new neighbours that have none, close and detach
+/// legs that are no longer neighbours. The primary
+/// (pipeline) leg is never closed here — if repair ever
+/// reparents it away, its media keeps flowing and the
+/// tree simply has one extra edge until the call ends;
+/// closing it would kill capture for everyone.
+async fn reconcile_legs(state: &Arc<AppState>, call_id: Uuid, kind: GroupCallKind) {
+    let (neighbors, existing) = state.group_call.lock().map_or_else(
+        |_| (Vec::new(), Vec::new()),
+        |manager| {
+            (
+                manager.tree_neighbors(),
+                manager
+                    .leg_peers()
+                    .into_iter()
+                    .filter(|peer| manager.leg_pc(peer).is_some())
+                    .collect::<Vec<_>>(),
+            )
+        },
+    );
+    // Close legs that repair moved away from us — except
+    // the primary pipeline leg, whose closure would kill
+    // capture for the whole call.
+    let primary_peer = state
+        .media_pipeline
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .map_or_else(String::new, |pipeline| pipeline.primary_peer_id());
+    for peer in existing
+        .iter()
+        .filter(|peer| !neighbors.contains(peer) && peer.as_str() != primary_peer)
+    {
+        let pc = state
+            .group_call
+            .lock()
+            .ok()
+            .and_then(|manager| manager.leg_pc(peer));
+        if let Some(pipeline) = state
+            .media_pipeline
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+        {
+            pipeline.detach_remote_leg(peer);
+        }
+        if let Some(pc) = pc {
+            let _ = pc.close().await;
+        }
+        info!("group leg to {peer} closed by relay-tree repair");
+    }
+    // Create legs for neighbours that have none yet.
+    for neighbor in &neighbors {
+        let has_pc = state
+            .group_call
+            .lock()
+            .is_ok_and(|manager| manager.leg_pc(neighbor).is_some());
+        if has_pc {
+            continue;
+        }
+        let we_offer = state.local_peer_id.as_str() < neighbor.as_str();
+        // Extra leg once the pipeline exists; if the first
+        // leg never got created (setup failure), this
+        // neighbour becomes the pipeline leg instead of
+        // negotiating media-less.
+        let first_leg = state
+            .media_pipeline
+            .lock()
+            .is_ok_and(|guard| guard.is_none());
+        if let Err(e) = create_leg(state, neighbor, call_id, kind, we_offer, first_leg).await {
+            warn!("group neighbour leg setup failed for {neighbor}: {e}");
+            if let Ok(mut manager) = state.group_call.lock() {
+                if let Some(session) = manager.session_mut() {
+                    let _ = session.set_leg(neighbor, LegState::Failed);
+                }
+            }
+        }
+    }
+    arm_relay_tree(state);
 }
 
 /// Start a group call in the current group conversation:
@@ -1584,9 +1801,19 @@ pub fn start_group_call(state: &Arc<AppState>, video: bool) -> Result<(), String
                     .to_string(),
             );
         }
+        // Legs only to tree neighbours (the host's
+        // children); everyone else is reached by
+        // forwarding along tree edges.
+        let neighbors = state_for_work
+            .group_call
+            .lock()
+            .map_or_else(|_| Vec::new(), |manager| manager.tree_neighbors());
         let mut first = true;
         for event in events {
             if let GroupCallEvent::PeerJoined { peer_id, we_offer } = event {
+                if !neighbors.contains(&peer_id) {
+                    continue;
+                }
                 if let Err(e) =
                     create_leg(&state_for_work, &peer_id, call_id, kind, we_offer, first).await
                 {
@@ -1600,6 +1827,7 @@ pub fn start_group_call(state: &Arc<AppState>, video: bool) -> Result<(), String
                 first = false;
             }
         }
+        arm_relay_tree(&state_for_work);
         info!("group call started ({kind:?}, {} invitees)", invitees.len());
         Ok(())
     })
@@ -1725,36 +1953,45 @@ pub fn accept_group_invite(state: &Arc<AppState>) -> Result<bool, String> {
                 send_frame(&state_for_work, member, &join).await;
             }
         }
-        // Host leg first (pipeline), then the rest of the mesh.
-        let host_we_offer = state_for_work.local_peer_id < invite.host_id;
-        if let Err(e) = create_leg(
-            &state_for_work,
-            &invite.host_id,
-            invite.call_id,
-            invite.call_kind,
-            host_we_offer,
-            true,
-        )
-        .await
-        {
-            warn!("group host leg setup failed: {e}");
-        }
+        // Legs only to tree neighbours: parent first (the
+        // pipeline leg — for a deep node that is not the
+        // host), then children. The rest of the roster is
+        // reached by forwarding.
+        let neighbors = state_for_work
+            .group_call
+            .lock()
+            .map_or_else(|_| Vec::new(), |manager| manager.tree_neighbors());
+        let mut offers: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+        offers.insert(
+            invite.host_id.clone(),
+            state_for_work.local_peer_id < invite.host_id,
+        );
         for event in events {
             if let GroupCallEvent::PeerJoined { peer_id, we_offer } = event {
-                if let Err(e) = create_leg(
-                    &state_for_work,
-                    &peer_id,
-                    invite.call_id,
-                    invite.call_kind,
-                    we_offer,
-                    false,
-                )
-                .await
-                {
-                    warn!("group leg setup failed for {peer_id}: {e}");
-                }
+                offers.insert(peer_id, we_offer);
             }
         }
+        let mut first = true;
+        for neighbor in &neighbors {
+            let we_offer = offers
+                .get(neighbor)
+                .copied()
+                .unwrap_or_else(|| state_for_work.local_peer_id.as_str() < neighbor.as_str());
+            if let Err(e) = create_leg(
+                &state_for_work,
+                neighbor,
+                invite.call_id,
+                invite.call_kind,
+                we_offer,
+                first,
+            )
+            .await
+            {
+                warn!("group neighbour leg setup failed for {neighbor}: {e}");
+            }
+            first = false;
+        }
+        arm_relay_tree(&state_for_work);
         Ok(true)
     })
 }
@@ -2260,25 +2497,23 @@ pub async fn handle_group_call_frame(
                     pipeline.detach_remote_leg(left);
                 }
             }
-            if let Some(GroupCallEvent::PeerJoined {
-                peer_id: joined,
-                we_offer,
-            }) = event
-            {
-                let kind = state
-                    .group_call
-                    .lock()
-                    .ok()
-                    .and_then(|m| m.session().map(|s| s.kind()))
-                    .unwrap_or(GroupCallKind::Audio);
-                let call_id = state
-                    .group_call
-                    .lock()
-                    .ok()
-                    .and_then(|m| m.session().map(|s| s.id()))
-                    .unwrap_or_else(Uuid::nil);
-                if let Err(e) = create_leg(state, &joined, call_id, kind, we_offer, false).await {
-                    warn!("group leg setup failed for {joined}: {e}");
+            if matches!(
+                event,
+                Some(GroupCallEvent::PeerJoined { .. } | GroupCallEvent::PeerLeft { .. })
+            ) {
+                // Tree repair: create legs for new
+                // neighbours (a joiner may become our child,
+                // a leaver's children may reparent to us),
+                // close legs repair moved away.
+                let (kind, call_id) = state.group_call.lock().map_or_else(
+                    |_| (GroupCallKind::Audio, Uuid::nil()),
+                    |m| {
+                        m.session()
+                            .map_or((GroupCallKind::Audio, Uuid::nil()), |s| (s.kind(), s.id()))
+                    },
+                );
+                if call_id != Uuid::nil() {
+                    reconcile_legs(state, call_id, kind).await;
                 }
             }
             true
@@ -2380,6 +2615,19 @@ async fn handle_leg_signal(
         warn!("group leg signal from {peer_id} for a different call");
         return false;
     }
+    // Legs exist only between tree neighbours (the tree is
+    // deterministic from the signed roster, so both sides
+    // agree). A leg signal from a non-neighbour with no
+    // existing leg is a stale-roster / protocol error:
+    // drop it instead of meshing back to full mesh. An
+    // existing leg (repair in flight) still signals.
+    let neighbor_or_existing = state.group_call.lock().is_ok_and(|manager| {
+        manager.is_tree_neighbor(peer_id) || manager.leg_pc(peer_id).is_some()
+    });
+    if !neighbor_or_existing {
+        warn!("group leg signal from non-neighbour {peer_id} dropped");
+        return false;
+    }
     match signal {
         CallSignaling::Offer(offer) => {
             // Ensure a leg exists, then answer on it.
@@ -2451,6 +2699,8 @@ async fn handle_leg_signal(
             if let Ok(mut manager) = state.group_call.lock() {
                 let _ = manager.apply_signal(peer_id, &GroupCallSignal::Leave, now_millis());
             }
+            // Their departure reshapes the tree: repair legs.
+            reconcile_legs(state, call_id, kind).await;
             true
         }
         CallSignaling::ScreenShare(sharing) => {

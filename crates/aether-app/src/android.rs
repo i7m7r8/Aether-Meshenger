@@ -1848,7 +1848,7 @@ fn export_file_via_vm(
                 &[jni::objects::JValue::Object(item_uri.as_ref())],
             )?
             .l()?;
-        // Write in 64 KiB chunks: the file can be up to 100 MiB
+        // Write in 64 KiB chunks: files are unlimited in size
         // and must not become one JNI byte array.
         for chunk in bytes.chunks(64 * 1024) {
             let array = env.byte_array_from_slice(chunk)?;

@@ -1,26 +1,11 @@
-//! Adaptive Delivery Planner wiring: persists the learned
-//! route-health book in the encrypted store and gates queued
-//! flushes per peer with the planner's adaptive retry delay.
+//! Adaptive Delivery Planner wiring for online-only P2P.
 //!
-//! Before this, every flush cycle re-dialled every queued peer
-//! with a 10 s timeout, however often that peer had just timed
-//! out — burning battery and delaying reachable peers behind
-//! unreachable ones. Now a failed flush records the outcome,
-//! and the peer is not re-dialled until its learned retry time;
-//! a success clears the gate immediately. The gate never drops
-//! mail: the record stays queued, and a peer coming online
-//! (presence/LAN sighting) can call [`clear_gate`] to flush now.
-//!
-//! Relay and custody outcomes feed the same book through
-//! [`record_route_outcome`]: a relay `Bound` is a relay-route
-//! success, `Reject`/`Closed`/bind-timeout before `Bound` is a
-//! failure, a verified custody receipt is a custody-route
-//! success, and a deposit expiring unreceipted is a failure.
-//! Neither is ever treated as message delivery — that still
-//! needs the recipient's own delivered receipt. Fallback
-//! attempts consume [`planned_fallback_routes`], so a route the
-//! circuit breaker has parked is skipped while the other route
-//! is live, and learned health decides which is tried first.
+//! Persists learned direct/relay route health and gates the
+//! short in-session online retry per peer. There is no
+//! offline queue: a failed message retries only briefly while
+//! the app is running and the peer may be reachable now, then
+//! it is marked failed. Relay outcomes feed the same book; a
+//! relay bind is never treated as message delivery.
 
 use std::collections::BTreeMap;
 
@@ -93,7 +78,7 @@ pub(crate) fn record_flush_outcome(
         *attempt = attempt.saturating_add(1);
         let plan = book.planner.plan(
             peer_id,
-            &[RouteKind::Direct, RouteKind::Relay, RouteKind::Custody],
+            &[RouteKind::Direct, RouteKind::Relay],
             PlanConstraints {
                 constrained_link,
                 bulk_payload,
@@ -108,10 +93,10 @@ pub(crate) fn record_flush_outcome(
     save(state, &book);
 }
 
-/// Record one relay/custody route outcome in the learned book.
+/// Record one live relay route outcome in the learned book.
 /// Deliberately does not touch the direct-flush retry gate: a
-/// relay bind or custody receipt proves that route worked, not
-/// that the peer is directly dialable or the mail delivered.
+/// relay bind proves that route worked, not that the peer is
+/// directly dialable or the mail delivered.
 pub(crate) fn record_route_outcome(
     state: &AppState,
     peer_id: &str,
@@ -127,8 +112,8 @@ pub(crate) fn record_route_outcome(
     save(state, &book);
 }
 
-/// Pure fallback ranking, split out for tests: relay/custody in
-/// learned order, parked routes dropped while a live one exists.
+/// Pure fallback ranking: live peer relay only. There is no
+/// custody/store-forward fallback in online-only P2P.
 fn fallback_routes(
     planner: &DeliveryPlanner,
     peer_id: &str,
@@ -138,7 +123,7 @@ fn fallback_routes(
     planner
         .plan(
             peer_id,
-            &[RouteKind::Relay, RouteKind::Custody],
+            &[RouteKind::Relay],
             PlanConstraints::default(),
             attempt,
             now,
@@ -146,11 +131,8 @@ fn fallback_routes(
         .routes
 }
 
-/// Fallback routes to attempt after a direct flush failure, in
-/// planner order. Both are attempted unless the circuit breaker
-/// has parked one (then only the live route runs); when both
-/// are parked the planner still returns the least-bad one, so
-/// queued mail always keeps a path.
+/// Fallback routes after a direct failure: live peer relay
+/// only, unless its breaker is parked.
 pub(crate) fn planned_fallback_routes(state: &AppState, peer_id: &str) -> Vec<RouteKind> {
     let book = load(state);
     #[allow(clippy::cast_possible_wrap)]
@@ -163,8 +145,7 @@ pub(crate) fn planned_fallback_routes(state: &AppState, peer_id: &str) -> Vec<Ro
 /// preference order. LAN is not listed separately: a LAN
 /// address is dialled by the direct route, so inventing a
 /// fourth row would claim a path the flush never takes.
-pub(crate) const FLUSH_ROUTES: [RouteKind; 3] =
-    [RouteKind::Direct, RouteKind::Relay, RouteKind::Custody];
+pub(crate) const FLUSH_ROUTES: [RouteKind; 2] = [RouteKind::Direct, RouteKind::Relay];
 
 /// Snapshot for the route-explanation sheet: the planner's
 /// current try-order with learned evidence, plus the retry
@@ -188,8 +169,7 @@ pub(crate) fn explain_peer(
 }
 
 /// Peer sighted online (presence/LAN): drop its retry gate so
-/// queued mail flushes on the next cycle instead of waiting
-/// out a delay learned while it was unreachable.
+/// the short online retry runs on the next cycle.
 pub(crate) fn clear_gate(state: &AppState, peer_id: &str) {
     let mut book = load(state);
     if book.next_retry_millis.remove(peer_id).is_some() {
@@ -203,44 +183,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fallback_defaults_to_relay_then_custody() {
+    fn fallback_is_live_relay_only() {
         let planner = DeliveryPlanner::new();
         assert_eq!(
             fallback_routes(&planner, "peer-a", 0, 1_000),
-            vec![RouteKind::Relay, RouteKind::Custody]
+            vec![RouteKind::Relay]
         );
+        assert_eq!(FLUSH_ROUTES, [RouteKind::Direct, RouteKind::Relay]);
     }
 
     #[test]
-    fn relay_failures_park_relay_and_custody_successes_reorder() {
+    fn parked_relay_still_offers_least_bad_online_route() {
         let mut planner = DeliveryPlanner::new();
-        // Three bind failures trip the relay breaker; custody
-        // receipts keep succeeding, so only custody is offered.
         for i in 0..3 {
             planner.record_outcome("peer-a", RouteKind::Relay, false, 90_000, i * 1_000);
-            planner.record_outcome("peer-a", RouteKind::Custody, true, 1_000, i * 1_000);
         }
+        // Online-only: no custody route appears as a fallback.
         assert_eq!(
             fallback_routes(&planner, "peer-a", 1, 10_000),
-            vec![RouteKind::Custody]
+            vec![RouteKind::Relay]
         );
-        // After the breaker cooldown relay is probed again, but
-        // learned custody health still ranks it first.
-        let later = 10_000 + aether_messaging::delivery_planner::BREAKER_BASE_COOLDOWN_MILLIS + 1;
-        assert_eq!(
-            fallback_routes(&planner, "peer-a", 2, later),
-            vec![RouteKind::Custody, RouteKind::Relay]
-        );
-    }
-
-    #[test]
-    fn both_parked_still_offers_least_bad_route() {
-        let mut planner = DeliveryPlanner::new();
-        for i in 0..3 {
-            planner.record_outcome("peer-a", RouteKind::Relay, false, 90_000, i * 1_000);
-            planner.record_outcome("peer-a", RouteKind::Custody, false, 90_000, i * 1_000);
-        }
-        let routes = fallback_routes(&planner, "peer-a", 1, 10_000);
-        assert_eq!(routes.len(), 1);
     }
 }

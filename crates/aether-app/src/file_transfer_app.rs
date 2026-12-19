@@ -1,90 +1,132 @@
-//! In-flight incoming file-transfer pool with transfer-id
-//! count caps.
+//! In-flight incoming file-transfer pool: an adaptive queue,
+//! never a count/size rejection.
 //!
-//! Before this pool, every sealed header/chunk frame with a
-//! fresh transfer id created a new entry in an unbounded
-//! `HashMap<Uuid, (Reassembler, Option<FileHeader>)>` — and
-//! a header also created a placeholder message row in the
-//! store. One peer (or a rotation of free identities) could
-//! mint transfer ids forever: each entry pins its buffered
-//! chunks in RAM, nothing ever expired an abandoned
-//! transfer, and the store grew a queued row per id. The
-//! fragment layer already caps concurrent reassemblies per
-//! peer and globally (`aether_p2p::fragment`); the file
-//! layer above it had no equivalent bound.
+//! Legitimate transfers are unlimited (Jami-like): any number
+//! of concurrent transfers, from any number of peers, of any
+//! declared size the wire shape can express (a `u32` chunk
+//! count at [`crate::FILE_CHUNK_BYTES`] per chunk, ~256 TiB),
+//! are admitted and queued here. Nothing is refused for being
+//! the 9th transfer from a peer, the 33rd overall, or larger
+//! than some app-chosen file cap — those caps used to break
+//! real multi-file sends and large files.
 //!
-//! Rules, applied only when a *new* transfer id arrives
-//! (an admitted transfer can always finish, however full
-//! the pool is):
+//! What remains is shape/ownership validation and memory
+//! adaptivity, neither of which rejects legitimate use:
 //!
-//! - at most [`MAX_INFLIGHT_PER_PEER`] concurrent transfers
-//!   from one peer;
-//! - at most [`MAX_INFLIGHT_GLOBAL`] concurrent transfers
-//!   across all peers, so identity rotation does not help;
-//! - a transfer idle for [`INFLIGHT_TTL`] is pruned before
-//!   admission is decided, so abandoned transfers cannot
-//!   squat the pool forever — a sender that goes quiet for
-//!   an hour mid-file restarts that file, it does not block
-//!   every later file;
 //! - a transfer id is bound to the peer that opened it:
 //!   another peer's header/chunk for the same id is
 //!   rejected, never merged (id collision or injection
 //!   cannot overwrite the header or poison the chunks);
 //! - the first header wins: a duplicate header from the
 //!   owning peer refreshes activity but cannot swap the
-//!   file name/hash mid-transfer.
+//!   file name/hash mid-transfer;
+//! - declared totals must be non-zero and agree between
+//!   header and chunks, and a chunk payload may not exceed
+//!   one chunk — a legitimate sender
+//!   (`FileTransfer::chunk`) always satisfies these, so a
+//!   rejection means abuse or corruption, never a normal
+//!   file;
+//! - a soft memory budget is derived from the device's
+//!   available RAM ([`soft_budget_for`]). It never gates
+//!   admission: crossing it only makes stale-transfer
+//!   pruning more aggressive (see below) and is reported
+//!   to the caller, so concurrency adapts to memory
+//!   instead of to an arbitrary count;
+//! - a transfer idle for [`INFLIGHT_TTL`] is pruned before
+//!   admission is decided, so abandoned transfers cannot
+//!   pin RAM forever. Under memory pressure (buffered
+//!   bytes over the soft budget) the idle threshold drops
+//!   to [`PRESSURE_IDLE_TTL`]: an actively-streaming
+//!   transfer refreshes on every chunk and is never
+//!   pruned, only silent ones are reclaimed sooner. A
+//!   sender that goes quiet mid-file restarts that file;
+//!   it does not block every later file.
 //!
-//! Shape validation rides along because admission is the
-//! one place every transfer passes through: the chunk
-//! count must fit the app's file-size cap
-//! ([`crate::MAX_FILE_BYTES`] at [`crate::FILE_CHUNK_BYTES`]
-//! per chunk) and a chunk payload may not exceed one chunk.
-//! A legitimate sender (`FileTransfer::chunk` after
-//! `validate_file_size`) is always inside these bounds, so
-//! a rejection means abuse or corruption, never a normal
-//! file — the same rule the fragment caps follow.
+//! Flood/rate guards upstream (`message_flood_app`,
+//! `incoming_flood_app`) bound noise; this pool bounds
+//! nothing legitimate.
 //!
-//! State is in-memory only, like the reassemblers it
-//! replaces: restarting the app drops in-flight transfers
-//! (their placeholder rows stay queued, as before).
+//! Chunk payloads spool to disk (one sparse file per
+//! transfer under the pool's spool directory), never RAM:
+//! a multi-gigabyte download holds one 64 KiB chunk plus a
+//! received-index set in memory. Restarting the app drops
+//! in-flight transfers (their placeholder rows stay queued,
+//! as before) and stale spool files are swept on pool
+//! creation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::{Seek, SeekFrom, Write};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use aether_messaging::{Chunk, Reassembler};
+use aether_messaging::Chunk;
 use uuid::Uuid;
 
-/// Concurrent in-flight incoming transfers from one peer.
-/// A sender streams one file's chunks sequentially, so a
-/// legitimate peer is at one; eight leaves room for
-/// several chats/groups sending at once.
-pub const MAX_INFLIGHT_PER_PEER: usize = 8;
-/// Concurrent in-flight incoming transfers across all
-/// peers (identity-rotation bound), matching the fragment
-/// layer's global reassembly cap.
-pub const MAX_INFLIGHT_GLOBAL: usize = 32;
 /// Idle time after which an in-flight transfer is pruned.
 /// Activity (an accepted chunk or the header) refreshes
 /// it, so a slow-but-moving large file never expires.
 pub const INFLIGHT_TTL: Duration = Duration::from_secs(60 * 60);
-/// Largest chunk count a transfer may declare: the app
-/// file cap at one chunk per [`crate::FILE_CHUNK_BYTES`]
-/// (an empty file still declares one chunk).
-pub const MAX_TOTAL_CHUNKS: u32 = 1_600;
+/// Idle threshold while buffered bytes exceed the soft
+/// memory budget: silent transfers are reclaimed sooner
+/// under pressure, active ones are untouched.
+pub const PRESSURE_IDLE_TTL: Duration = Duration::from_secs(5 * 60);
+/// Floor for the soft budget, so a device reporting very
+/// little available RAM still queues a useful amount
+/// before pressure pruning engages.
+const MIN_SOFT_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+/// Assumed available RAM when the platform does not report
+/// it (non-Linux desktop): a conservative phone-class value.
+const FALLBACK_AVAILABLE_BYTES: u64 = 512 * 1024 * 1024;
 
-/// Why a header/chunk was refused admission.
+/// Soft buffered-bytes budget for a device with
+/// `available_bytes` of RAM available: a quarter of it,
+/// floored at [`MIN_SOFT_BUDGET_BYTES`]. Crossing the
+/// budget never rejects a transfer; it only tightens
+/// stale pruning (see module docs).
+#[must_use]
+pub fn soft_budget_for(available_bytes: u64) -> u64 {
+    (available_bytes / 4).max(MIN_SOFT_BUDGET_BYTES)
+}
+
+/// Suggested parallel-transfer concurrency for a soft
+/// budget: roughly one active stream per 8 MiB of budget,
+/// at least 4. A scheduling hint for callers that fan work
+/// out — admission itself is never capped by it.
+#[must_use]
+pub fn adaptive_concurrency(soft_budget_bytes: u64) -> usize {
+    usize::try_from(soft_budget_bytes / (8 * 1024 * 1024))
+        .unwrap_or(usize::MAX)
+        .max(4)
+}
+
+/// Available RAM in bytes, from `/proc/meminfo`
+/// (`MemAvailable`, present on Linux and Android), or a
+/// conservative fallback where that does not exist.
+fn available_memory_bytes() -> u64 {
+    let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") else {
+        return FALLBACK_AVAILABLE_BYTES;
+    };
+    for line in meminfo.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            if let Some(kib) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|value| value.parse::<u64>().ok())
+            {
+                return kib.saturating_mul(1024);
+            }
+        }
+    }
+    FALLBACK_AVAILABLE_BYTES
+}
+
+/// Why a header/chunk was refused admission. Count and
+/// size are never reasons.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reject {
-    /// The peer already has [`MAX_INFLIGHT_PER_PEER`]
-    /// transfers in flight.
-    PerPeerCap,
-    /// The pool already holds [`MAX_INFLIGHT_GLOBAL`]
-    /// transfers.
-    GlobalCap,
     /// The transfer id belongs to a different peer.
     PeerMismatch,
-    /// Declared chunk count is zero or above
-    /// [`MAX_TOTAL_CHUNKS`], or disagrees with the
+    /// Declared chunk count is zero, or disagrees with the
     /// in-flight transfer.
     InvalidTotal,
     /// Chunk payload larger than one chunk.
@@ -101,12 +143,184 @@ impl Reject {
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::PerPeerCap => "per-peer in-flight transfer cap",
-            Self::GlobalCap => "global in-flight transfer cap",
             Self::PeerMismatch => "transfer id owned by another peer",
             Self::InvalidTotal => "invalid total chunk count",
             Self::ChunkTooLarge => "chunk payload over one chunk",
             Self::ChunkRejected => "chunk rejected by reassembler",
+        }
+    }
+}
+
+/// Disk-spooled reassembler: each accepted chunk is written
+/// at its file offset in a sparse spool file, so RAM holds
+/// only the received-index set — file size is bounded by
+/// storage, not memory. Duplicate chunks are ignored (first
+/// copy wins, matching the in-memory reassembler).
+#[derive(Debug)]
+pub struct DiskReassembler {
+    transfer_id: Uuid,
+    total: u32,
+    spool_path: PathBuf,
+    file: Option<std::fs::File>,
+    received: HashSet<u32>,
+    received_bytes: u64,
+    finalized: bool,
+}
+
+impl DiskReassembler {
+    /// New spool for `transfer_id` under `dir` (created lazily
+    /// on the first chunk).
+    #[must_use]
+    pub fn new(transfer_id: Uuid, total: u32, dir: &std::path::Path) -> Self {
+        Self {
+            transfer_id,
+            total,
+            spool_path: dir.join(format!("{transfer_id}.partial")),
+            file: None,
+            received: HashSet::new(),
+            received_bytes: 0,
+            finalized: false,
+        }
+    }
+
+    /// Total chunks expected.
+    #[must_use]
+    pub fn total(&self) -> u32 {
+        self.total
+    }
+
+    /// Whether every chunk has arrived.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        u64::try_from(self.received.len()).unwrap_or(u64::MAX) == u64::from(self.total)
+    }
+
+    /// Bytes received so far (first copy of each chunk).
+    #[must_use]
+    pub fn received_bytes(&self) -> u64 {
+        self.received_bytes
+    }
+
+    /// Spool file path (may not exist before the first chunk).
+    #[must_use]
+    pub fn spool_path(&self) -> &std::path::Path {
+        &self.spool_path
+    }
+
+    /// Accept one chunk, writing it to the spool at its
+    /// offset. Errors on shape mismatch or spool I/O failure.
+    ///
+    /// # Errors
+    /// Shape mismatch, or the spool cannot be written (disk
+    /// full is reported, never silently buffered in RAM).
+    pub fn accept(&mut self, chunk: Chunk) -> Result<(), String> {
+        if chunk.transfer_id != self.transfer_id
+            || chunk.total != self.total
+            || chunk.index >= self.total
+        {
+            return Err("chunk does not belong to this transfer".to_string());
+        }
+        if self.received.contains(&chunk.index) {
+            return Ok(());
+        }
+        if self.file.is_none() {
+            if let Some(parent) = self.spool_path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("could not create spool dir: {e}"))?;
+            }
+            self.file = Some(
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .read(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&self.spool_path)
+                    .map_err(|e| format!("could not open spool file: {e}"))?,
+            );
+        }
+        let offset = u64::from(chunk.index) * crate::FILE_CHUNK_BYTES as u64;
+        let file = self.file.as_mut().ok_or("spool file missing")?;
+        file.seek(SeekFrom::Start(offset))
+            .and_then(|_| file.write_all(&chunk.data))
+            .map_err(|e| format!("could not write spool chunk: {e}"))?;
+        self.received_bytes += chunk.data.len() as u64;
+        self.received.insert(chunk.index);
+        Ok(())
+    }
+
+    /// Hand the spool file to the caller (finalization streams
+    /// hash/copy from it and deletes it). `None` when no chunk
+    /// ever wrote bytes (the empty-file transfer).
+    pub fn into_partial_path(mut self) -> Option<PathBuf> {
+        if let Some(mut file) = self.file.take() {
+            let _ = file.flush();
+        }
+        self.finalized = true; // caller owns cleanup now
+        if self.received_bytes == 0 {
+            let _ = std::fs::remove_file(&self.spool_path);
+            None
+        } else {
+            Some(self.spool_path.clone())
+        }
+    }
+
+    /// Verify size + BLAKE3 by streaming the spool, then move
+    /// it to `dest` (never overwriting: `dest` must not exist).
+    /// On any mismatch the spool is deleted and an error
+    /// returned — a corrupt transfer never lands in downloads.
+    ///
+    /// # Errors
+    /// Incomplete, size/hash mismatch, or I/O failure.
+    pub fn finalize_to(
+        mut self,
+        dest: &std::path::Path,
+        expected_size: u64,
+        expected_blake3_hex: &str,
+    ) -> Result<(), String> {
+        if !self.is_complete() {
+            return Err("transfer incomplete".to_string());
+        }
+        // Flush + close before hashing/renaming.
+        if let Some(mut file) = self.file.take() {
+            file.flush().map_err(|e| format!("spool flush: {e}"))?;
+        }
+        if expected_size == 0 {
+            // Empty file: spool may never have been created.
+            std::fs::File::create_new(dest)
+                .map_err(|e| format!("could not create download: {e}"))?;
+            self.finalized = true;
+            return Ok(());
+        }
+        let actual_size = std::fs::metadata(&self.spool_path)
+            .map(|m| m.len())
+            .map_err(|e| format!("spool missing: {e}"))?;
+        if actual_size != expected_size {
+            return Err(format!(
+                "size mismatch: spool {actual_size} != declared {expected_size}"
+            ));
+        }
+        let mut spool = std::fs::File::open(&self.spool_path)
+            .map_err(|e| format!("could not open spool: {e}"))?;
+        let hash = aether_crypto::blake3_hex_reader(&mut spool)
+            .map_err(|e| format!("could not hash spool: {e}"))?;
+        drop(spool);
+        if hash != expected_blake3_hex {
+            return Err("hash mismatch".to_string());
+        }
+        if dest.exists() {
+            return Err("download already exists".to_string());
+        }
+        std::fs::rename(&self.spool_path, dest)
+            .map_err(|e| format!("could not move download into place: {e}"))?;
+        self.finalized = true;
+        Ok(())
+    }
+}
+
+impl Drop for DiskReassembler {
+    fn drop(&mut self) {
+        if !self.finalized {
+            let _ = std::fs::remove_file(&self.spool_path);
         }
     }
 }
@@ -116,7 +330,7 @@ impl Reject {
 #[derive(Debug)]
 pub struct InFlight<H> {
     /// Chunks received so far.
-    pub reassembler: Reassembler,
+    pub reassembler: DiskReassembler,
     /// Header, once it has arrived (chunks can beat it).
     pub header: Option<H>,
     /// Peer that opened this transfer id.
@@ -125,39 +339,110 @@ pub struct InFlight<H> {
     last_activity: Instant,
 }
 
+impl<H> InFlight<H> {
+    /// Split into (header, spool partial path, received bytes)
+    /// for streaming finalization.
+    pub fn into_parts(self) -> (Option<H>, Option<PathBuf>, u64) {
+        let received = self.reassembler.received_bytes();
+        (self.header, self.reassembler.into_partial_path(), received)
+    }
+}
+
 /// Outcome of an accepted chunk.
 #[derive(Debug)]
 pub struct ChunkOutcome {
     /// Bytes buffered for this transfer so far.
     pub received_bytes: u64,
+    /// Bytes buffered across every in-flight transfer.
+    pub buffered_bytes: u64,
+    /// Whether buffered bytes now exceed the soft memory
+    /// budget. Informational only — the chunk was still
+    /// admitted; pressure only tightens stale pruning.
+    pub over_soft_budget: bool,
     /// Transfer ids pruned as idle-expired while admitting
     /// (the caller drops their progress rows too).
     pub pruned: Vec<Uuid>,
 }
 
-/// Bounded pool of in-flight incoming transfers, keyed by
-/// transfer id. See the module docs for the rules.
+/// Adaptive queue of in-flight incoming transfers, keyed
+/// by transfer id. See the module docs for the rules:
+/// unlimited count/size, peer binding, shape validation,
+/// memory-adaptive stale pruning.
 #[derive(Debug)]
 pub struct TransferPool<H> {
     transfers: HashMap<Uuid, InFlight<H>>,
+    /// Sum of `reassembler.received_bytes()` over the pool,
+    /// maintained incrementally so admission stays O(1) in
+    /// pool size however many transfers are queued.
+    buffered_bytes: u64,
+    /// Soft memory budget (see [`soft_budget_for`]).
+    soft_budget_bytes: u64,
+    /// Directory chunk payloads spool to.
+    spool_dir: PathBuf,
 }
 
 impl<H> Default for TransferPool<H> {
     fn default() -> Self {
-        Self {
-            transfers: HashMap::new(),
-        }
+        Self::with_soft_budget(soft_budget_for(available_memory_bytes()))
     }
 }
 
 impl<H> TransferPool<H> {
-    /// An empty pool.
+    /// An empty pool with a soft budget derived from this
+    /// device's available RAM.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Transfers currently in flight.
+    /// An empty pool with an explicit soft budget (tests,
+    /// or a caller that knows the device's memory better).
+    #[must_use]
+    pub fn with_soft_budget(soft_budget_bytes: u64) -> Self {
+        Self::in_dir(
+            std::env::temp_dir().join(format!("aether-transfer-spool-{}", Uuid::now_v7())),
+            soft_budget_bytes,
+        )
+    }
+
+    /// Pool spooling chunks under `spool_dir` (the app passes
+    /// `<data_dir>/transfer-spool`). Stale spool files from a
+    /// previous run are swept: in-flight state does not
+    /// survive restart, so their bytes are unreachable.
+    #[must_use]
+    pub fn in_dir(spool_dir: PathBuf, soft_budget_bytes: u64) -> Self {
+        if let Ok(entries) = std::fs::read_dir(&spool_dir) {
+            for entry in entries.flatten() {
+                if entry.path().extension().is_some_and(|e| e == "partial") {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+        Self {
+            transfers: HashMap::new(),
+            buffered_bytes: 0,
+            soft_budget_bytes,
+            spool_dir,
+        }
+    }
+
+    /// Pool spooling under `dir` with a RAM-derived soft budget.
+    #[must_use]
+    pub fn with_dir(dir: PathBuf) -> Self {
+        Self::in_dir(dir, soft_budget_for(available_memory_bytes()))
+    }
+
+    /// Take a transfer out of the pool unconditionally
+    /// (finalization after completeness was checked).
+    pub fn take(&mut self, transfer_id: &Uuid) -> Option<InFlight<H>> {
+        let flight = self.transfers.remove(transfer_id)?;
+        self.buffered_bytes = self
+            .buffered_bytes
+            .saturating_sub(flight.reassembler.received_bytes());
+        Some(flight)
+    }
+
+    /// Transfers currently in flight. Unbounded.
     #[must_use]
     pub fn len(&self) -> usize {
         self.transfers.len()
@@ -169,6 +454,32 @@ impl<H> TransferPool<H> {
         self.transfers.is_empty()
     }
 
+    /// Bytes buffered across every in-flight transfer.
+    #[must_use]
+    pub fn buffered_bytes(&self) -> u64 {
+        self.buffered_bytes
+    }
+
+    /// The soft memory budget this pool adapts to.
+    #[must_use]
+    pub fn soft_budget_bytes(&self) -> u64 {
+        self.soft_budget_bytes
+    }
+
+    /// Whether buffered bytes exceed the soft budget.
+    /// Never a rejection reason; see module docs.
+    #[must_use]
+    pub fn over_soft_budget(&self) -> bool {
+        self.buffered_bytes > self.soft_budget_bytes
+    }
+
+    /// Suggested parallel-transfer concurrency for this
+    /// device's memory (see [`adaptive_concurrency`]).
+    #[must_use]
+    pub fn concurrency_hint(&self) -> usize {
+        adaptive_concurrency(self.soft_budget_bytes)
+    }
+
     /// The in-flight transfer for `transfer_id`, if any.
     pub fn get_mut(&mut self, transfer_id: &Uuid) -> Option<&mut InFlight<H>> {
         self.transfers.get_mut(transfer_id)
@@ -177,20 +488,58 @@ impl<H> TransferPool<H> {
     /// Drop a transfer (finalized or failed). Returns
     /// whether one was present.
     pub fn remove(&mut self, transfer_id: &Uuid) -> bool {
-        self.transfers.remove(transfer_id).is_some()
+        match self.transfers.remove(transfer_id) {
+            Some(flight) => {
+                self.buffered_bytes = self
+                    .buffered_bytes
+                    .saturating_sub(flight.reassembler.received_bytes());
+                true
+            }
+            None => false,
+        }
     }
 
-    /// Drop transfers idle for [`INFLIGHT_TTL`] or more at
+    /// Take a transfer out of the pool when it is complete
+    /// and its header has arrived (finalization). `None`
+    /// leaves it in flight.
+    pub fn take_if_complete(&mut self, transfer_id: &Uuid) -> Option<InFlight<H>> {
+        let ready = self
+            .transfers
+            .get(transfer_id)
+            .is_some_and(|f| f.reassembler.is_complete() && f.header.is_some());
+        if !ready {
+            return None;
+        }
+        let flight = self.transfers.remove(transfer_id)?;
+        self.buffered_bytes = self
+            .buffered_bytes
+            .saturating_sub(flight.reassembler.received_bytes());
+        Some(flight)
+    }
+
+    /// Idle threshold in force right now: the full
+    /// [`INFLIGHT_TTL`], tightened to
+    /// [`PRESSURE_IDLE_TTL`] while over the soft budget.
+    fn idle_ttl(&self) -> Duration {
+        if self.over_soft_budget() {
+            PRESSURE_IDLE_TTL
+        } else {
+            INFLIGHT_TTL
+        }
+    }
+
+    /// Drop transfers idle past the current threshold at
     /// `now`; returns their ids.
     pub fn prune_expired(&mut self, now: Instant) -> Vec<Uuid> {
+        let ttl = self.idle_ttl();
         let expired: Vec<Uuid> = self
             .transfers
             .iter()
-            .filter(|(_, flight)| now.duration_since(flight.last_activity) >= INFLIGHT_TTL)
+            .filter(|(_, flight)| now.duration_since(flight.last_activity) >= ttl)
             .map(|(id, _)| *id)
             .collect();
         for id in &expired {
-            self.transfers.remove(id);
+            self.remove(id);
         }
         expired
     }
@@ -198,12 +547,13 @@ impl<H> TransferPool<H> {
     /// Admit a header for `transfer_id` from `peer_id`, or
     /// attach it to the already-admitted transfer. Returns
     /// the ids pruned as idle-expired while admitting.
+    /// Count and declared size never refuse admission.
     ///
     /// # Errors
     ///
-    /// [`Reject`] when the declared total is invalid, the
-    /// id belongs to another peer, or a cap would be
-    /// exceeded by *starting* a new transfer.
+    /// [`Reject`] when the declared total is zero or
+    /// disagrees with the in-flight transfer, or the id
+    /// belongs to another peer.
     pub fn admit_header(
         &mut self,
         peer_id: &str,
@@ -212,7 +562,7 @@ impl<H> TransferPool<H> {
         header: H,
         now: Instant,
     ) -> Result<Vec<Uuid>, Reject> {
-        if !(1..=MAX_TOTAL_CHUNKS).contains(&total_chunks) {
+        if total_chunks == 0 {
             return Err(Reject::InvalidTotal);
         }
         let pruned = self.prune_expired(now);
@@ -231,11 +581,10 @@ impl<H> TransferPool<H> {
             flight.last_activity = now;
             return Ok(pruned);
         }
-        self.check_caps(peer_id)?;
         self.transfers.insert(
             transfer_id,
             InFlight {
-                reassembler: Reassembler::new(transfer_id, total_chunks),
+                reassembler: DiskReassembler::new(transfer_id, total_chunks, &self.spool_dir),
                 header: Some(header),
                 peer_id: peer_id.to_string(),
                 last_activity: now,
@@ -246,13 +595,14 @@ impl<H> TransferPool<H> {
 
     /// Accept one chunk from `peer_id`, admitting its
     /// transfer first when the id is new (chunks can
-    /// arrive before the header).
+    /// arrive before the header). Count and declared size
+    /// never refuse admission, however full the pool is
+    /// or however far over the soft budget it sits.
     ///
     /// # Errors
     ///
     /// [`Reject`] when the chunk shape is invalid, the id
-    /// belongs to another peer, a cap would be exceeded by
-    /// *starting* a new transfer, or the reassembler
+    /// belongs to another peer, or the reassembler
     /// rejects the chunk.
     pub fn accept_chunk(
         &mut self,
@@ -260,7 +610,7 @@ impl<H> TransferPool<H> {
         chunk: Chunk,
         now: Instant,
     ) -> Result<ChunkOutcome, Reject> {
-        if !(1..=MAX_TOTAL_CHUNKS).contains(&chunk.total) {
+        if chunk.total == 0 {
             return Err(Reject::InvalidTotal);
         }
         if chunk.data.len() > crate::FILE_CHUNK_BYTES {
@@ -270,11 +620,10 @@ impl<H> TransferPool<H> {
         let pruned = self.prune_expired(now);
         let is_new = !self.transfers.contains_key(&transfer_id);
         if is_new {
-            self.check_caps(peer_id)?;
             self.transfers.insert(
                 transfer_id,
                 InFlight {
-                    reassembler: Reassembler::new(transfer_id, chunk.total),
+                    reassembler: DiskReassembler::new(transfer_id, chunk.total, &self.spool_dir),
                     header: None,
                     peer_id: peer_id.to_string(),
                     last_activity: now,
@@ -287,6 +636,7 @@ impl<H> TransferPool<H> {
         if flight.peer_id != peer_id {
             return Err(Reject::PeerMismatch);
         }
+        let before = flight.reassembler.received_bytes();
         if flight.reassembler.accept(chunk).is_err() {
             if is_new {
                 self.transfers.remove(&transfer_id);
@@ -294,26 +644,16 @@ impl<H> TransferPool<H> {
             return Err(Reject::ChunkRejected);
         }
         flight.last_activity = now;
+        let received_bytes = flight.reassembler.received_bytes();
+        self.buffered_bytes = self
+            .buffered_bytes
+            .saturating_add(received_bytes.saturating_sub(before));
         Ok(ChunkOutcome {
-            received_bytes: flight.reassembler.received_bytes(),
+            received_bytes,
+            buffered_bytes: self.buffered_bytes,
+            over_soft_budget: self.over_soft_budget(),
             pruned,
         })
-    }
-
-    /// Cap check for *starting* a transfer from `peer_id`.
-    fn check_caps(&self, peer_id: &str) -> Result<(), Reject> {
-        let per_peer = self
-            .transfers
-            .values()
-            .filter(|flight| flight.peer_id == peer_id)
-            .count();
-        if per_peer >= MAX_INFLIGHT_PER_PEER {
-            return Err(Reject::PerPeerCap);
-        }
-        if self.transfers.len() >= MAX_INFLIGHT_GLOBAL {
-            return Err(Reject::GlobalCap);
-        }
-        Ok(())
     }
 }
 
@@ -331,59 +671,69 @@ mod tests {
     }
 
     #[test]
-    fn per_peer_cap_rejects_new_ids_but_admitted_finish() {
+    fn count_is_unlimited_per_peer_and_globally() {
         let now = Instant::now();
         let mut pool: TransferPool<&str> = TransferPool::new();
-        let mut ids = Vec::new();
-        for _ in 0..MAX_INFLIGHT_PER_PEER {
-            let id = Uuid::now_v7();
-            ids.push(id);
-            pool.accept_chunk("alice", chunk(id, 0, 2), now).unwrap();
-        }
-        // The next fresh id from alice is refused, by chunk
-        // and by header alike; bob is unaffected.
-        assert_eq!(
-            pool.accept_chunk("alice", chunk(Uuid::now_v7(), 0, 1), now)
-                .unwrap_err(),
-            Reject::PerPeerCap
-        );
-        assert_eq!(
-            pool.admit_header("alice", Uuid::now_v7(), 1, "h", now)
-                .unwrap_err(),
-            Reject::PerPeerCap
-        );
-        pool.accept_chunk("bob", chunk(Uuid::now_v7(), 0, 1), now)
-            .unwrap();
-        // An admitted transfer still accepts its remaining
-        // chunk and header while the peer is at cap.
-        pool.accept_chunk("alice", chunk(ids[0], 1, 2), now)
-            .unwrap();
-        pool.admit_header("alice", ids[0], 2, "h", now).unwrap();
-        assert!(pool.get_mut(&ids[0]).unwrap().reassembler.is_complete());
-        // Finishing one frees a slot for the next file.
-        assert!(pool.remove(&ids[0]));
-        pool.accept_chunk("alice", chunk(Uuid::now_v7(), 0, 1), now)
-            .unwrap();
-    }
-
-    #[test]
-    fn global_cap_bounds_identity_rotation() {
-        let now = Instant::now();
-        let mut pool: TransferPool<&str> = TransferPool::new();
-        for peer in 0..(MAX_INFLIGHT_GLOBAL / MAX_INFLIGHT_PER_PEER) {
-            for _ in 0..MAX_INFLIGHT_PER_PEER {
-                pool.accept_chunk(&format!("peer-{peer}"), chunk(Uuid::now_v7(), 0, 1), now)
+        // Far past the old 8-per-peer / 32-global caps:
+        // every legitimate transfer is queued, none refused.
+        for peer in 0..20 {
+            for _ in 0..20 {
+                pool.accept_chunk(&format!("peer-{peer}"), chunk(Uuid::now_v7(), 0, 2), now)
                     .unwrap();
             }
         }
-        assert_eq!(pool.len(), MAX_INFLIGHT_GLOBAL);
-        // A brand-new identity is still refused.
-        assert_eq!(
-            pool.accept_chunk("peer-new", chunk(Uuid::now_v7(), 0, 1), now)
-                .unwrap_err(),
-            Reject::GlobalCap
+        assert_eq!(pool.len(), 400);
+        assert_eq!(pool.buffered_bytes(), 400 * 16);
+    }
+
+    #[test]
+    fn declared_size_is_unlimited() {
+        let now = Instant::now();
+        let mut pool: TransferPool<&str> = TransferPool::new();
+        // The largest total the wire shape can declare
+        // (~256 TiB at 64 KiB per chunk), by header and by
+        // chunk, is admitted; only zero is invalid shape.
+        let id = Uuid::now_v7();
+        pool.admit_header("alice", id, u32::MAX, "h", now).unwrap();
+        pool.accept_chunk("alice", chunk(id, 0, u32::MAX), now)
+            .unwrap();
+        pool.accept_chunk("bob", chunk(Uuid::now_v7(), 0, 1_000_000), now)
+            .unwrap();
+        assert_eq!(pool.len(), 2);
+    }
+
+    #[test]
+    fn soft_budget_adapts_to_memory_and_never_rejects() {
+        // Budget scales with available RAM, with a floor.
+        assert_eq!(soft_budget_for(0), MIN_SOFT_BUDGET_BYTES);
+        assert_eq!(soft_budget_for(4 * 1024 * 1024 * 1024), 1024 * 1024 * 1024);
+        assert!(
+            adaptive_concurrency(soft_budget_for(8 * 1024 * 1024 * 1024))
+                > adaptive_concurrency(soft_budget_for(512 * 1024 * 1024))
         );
-        assert_eq!(pool.len(), MAX_INFLIGHT_GLOBAL);
+        assert!(adaptive_concurrency(0) >= 4);
+        // Over budget: chunks still land, pressure is only
+        // reported (and tightens stale pruning, below).
+        let now = Instant::now();
+        let mut pool: TransferPool<&str> = TransferPool::with_soft_budget(32);
+        let first = pool
+            .accept_chunk("alice", chunk(Uuid::now_v7(), 0, 2), now)
+            .unwrap();
+        assert!(!first.over_soft_budget);
+        let second = pool
+            .accept_chunk("alice", chunk(Uuid::now_v7(), 0, 2), now)
+            .unwrap();
+        assert_eq!(second.buffered_bytes, 32);
+        let third = pool
+            .accept_chunk("alice", chunk(Uuid::now_v7(), 0, 2), now)
+            .unwrap();
+        assert!(third.over_soft_budget);
+        assert_eq!(pool.len(), 3);
+        // Removing a transfer releases its buffered bytes.
+        let id = Uuid::now_v7();
+        pool.accept_chunk("alice", chunk(id, 0, 2), now).unwrap();
+        assert!(pool.remove(&id));
+        assert_eq!(pool.buffered_bytes(), 48);
     }
 
     #[test]
@@ -437,20 +787,42 @@ mod tests {
         assert_eq!(pruned, vec![stale]);
         assert!(pool.get_mut(&active).is_some());
         assert!(pool.get_mut(&stale).is_none());
+        assert_eq!(pool.buffered_bytes(), 32);
+    }
+
+    #[test]
+    fn pressure_tightens_idle_pruning_but_active_transfers_survive() {
+        let now = Instant::now();
+        // Tiny budget: two 16-byte chunks already exceed it.
+        let mut pool: TransferPool<&str> = TransferPool::with_soft_budget(16);
+        let silent = Uuid::now_v7();
+        pool.accept_chunk("alice", chunk(silent, 0, 2), now)
+            .unwrap();
+        let active = Uuid::now_v7();
+        pool.accept_chunk("alice", chunk(active, 0, 2), now)
+            .unwrap();
+        assert!(pool.over_soft_budget());
+        // The active transfer keeps streaming under
+        // pressure; at PRESSURE_IDLE_TTL the silent one is
+        // reclaimed on the next admission, the active one
+        // (refreshed inside the window) is not.
+        let refresh = now + PRESSURE_IDLE_TTL - Duration::from_secs(1);
+        pool.accept_chunk("alice", chunk(active, 1, 2), refresh)
+            .unwrap();
+        let pruned = pool
+            .admit_header("bob", Uuid::now_v7(), 1, "h", now + PRESSURE_IDLE_TTL)
+            .unwrap();
+        assert_eq!(pruned, vec![silent]);
+        assert!(pool.get_mut(&active).is_some());
     }
 
     #[test]
     fn invalid_shapes_never_squat_a_slot() {
         let now = Instant::now();
         let mut pool: TransferPool<&str> = TransferPool::new();
-        // Zero / over-cap totals, by header and by chunk.
+        // Zero totals, by header and by chunk.
         assert_eq!(
             pool.admit_header("alice", Uuid::now_v7(), 0, "h", now)
-                .unwrap_err(),
-            Reject::InvalidTotal
-        );
-        assert_eq!(
-            pool.admit_header("alice", Uuid::now_v7(), MAX_TOTAL_CHUNKS + 1, "h", now)
                 .unwrap_err(),
             Reject::InvalidTotal
         );
@@ -473,10 +845,47 @@ mod tests {
             Reject::ChunkRejected
         );
         assert!(pool.is_empty());
-        // The cap boundary itself is legitimate (a max-size
-        // file), by header and chunk.
-        pool.admit_header("alice", Uuid::now_v7(), MAX_TOTAL_CHUNKS, "h", now)
+        assert_eq!(pool.buffered_bytes(), 0);
+    }
+    #[test]
+    fn chunks_spool_to_disk_and_finalize_streaming() {
+        let dir = std::env::temp_dir().join(format!("aether-spool-test-{}", Uuid::now_v7()));
+        let mut pool: TransferPool<&str> = TransferPool::in_dir(dir.clone(), soft_budget_for(0));
+        let id = Uuid::now_v7();
+        let payload: Vec<u8> = (0..crate::FILE_CHUNK_BYTES + 5)
+            .map(|i| u8::try_from(i % 251).unwrap_or(0))
+            .collect();
+        pool.admit_header("alice", id, 2, "h", Instant::now())
             .unwrap();
-        assert_eq!(pool.len(), 1);
+        for (index, data) in [
+            (1u32, payload[crate::FILE_CHUNK_BYTES..].to_vec()),
+            (0u32, payload[..crate::FILE_CHUNK_BYTES].to_vec()),
+            (0u32, payload[..crate::FILE_CHUNK_BYTES].to_vec()),
+        ] {
+            pool.accept_chunk(
+                "alice",
+                Chunk {
+                    transfer_id: id,
+                    index,
+                    total: 2,
+                    data,
+                },
+                Instant::now(),
+            )
+            .unwrap();
+        }
+        let flight = pool.take_if_complete(&id).expect("complete");
+        assert_eq!(flight.reassembler.received_bytes(), payload.len() as u64);
+        let dest = dir.join("out.bin");
+        flight
+            .reassembler
+            .finalize_to(
+                &dest,
+                payload.len() as u64,
+                &aether_crypto::blake3_hex(&payload),
+            )
+            .unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

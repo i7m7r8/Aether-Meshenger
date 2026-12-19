@@ -66,7 +66,7 @@ A peer-to-peer messenger where:
   groups, settings, media index, with a test that the file on disk
   contains no plaintext.
 - **Messaging** — message types (text, image, video, voice, file, GIF,
-  sticker, replies, reactions), envelopes, offline queue, receipts
+  sticker, replies, reactions), envelopes, short online retry queue, receipts
   and typing types, session that persists messages.
 - **Media** — Opus 48 kHz audio (real encode/decode test), call state
   machine, video config up to 4K, WebRTC peer-connection creation
@@ -88,8 +88,9 @@ A peer-to-peer messenger where:
     full-text search across stored messages. Incoming frames are
     handled by a background node task that owns the P2P node.
   - Voice, file, image and video sending through a real file
-    dialog; files over 100 MiB are rejected in the UI and files
-    are transferred in 64 KiB chunks.
+    dialog; there is no fixed file-size limit — files are
+    transferred in 64 KiB chunks and reassembled on disk, so
+    larger files just take more time, data and storage.
   - A shipped sticker pack (8 PNGs) and GIF pack (2 GIFs) under
     `crates/aether-app/assets/`; sending one sends the real file
     bytes as a media message.
@@ -121,9 +122,10 @@ A peer-to-peer messenger where:
   `encrypt_group_message`, with rekey on member add/remove, tested
   including removal blocking the old key). Group creation is wired
   in the app UI (Groups page: name, member picker, create, add/remove
-  members, group messages). Tested size is 10 members, plus a
-  50-member in-memory key-distribution stress test (363.6 ms); larger
-  groups need a relay fan-out design that is not built yet.
+  members, group messages). There is no fixed member limit:
+  capacity is dynamic — every message/rekey costs one send
+  per member, so very large groups get slower on the
+  sender's device/network instead of anyone being refused.
 - **Per-conversation key agreement**: Double Ratchet sessions are
   established by a real hybrid KEM (ML-KEM-768 + X25519) + Noise IK
   handshake exchanging fresh ephemeral DH keys (signed with the
@@ -243,8 +245,19 @@ restored identity.
 
 ### Limits
 
-- Text messages: 64 KiB maximum (rejected in the UI with an error).
-- Files: 100 MiB maximum, sent in 64 KiB chunks.
+No fixed product caps (Jami-style): group/channel size,
+group-call participants, contacts, linked devices, poll
+options, scheduled messages and file size have no fixed
+limit — capacity adapts to device, network and storage,
+and quality adapts down as mesh fan-out grows. What
+remains are documented safety bounds against flooding /
+resource exhaustion (transport frame and reassembly
+bounds, in-flight transfer count + disk budget, flood
+rate guards, volunteer live-relay quotas the relay
+chooses) and protocol format bounds (DHT record sizes,
+identifier formats). See `docs/audit/unlimited-core.md`,
+`docs/audit/unlimited-ui.md` and
+`docs/audit/unlimited-caps.md`.
 
 Android cross-check and APK (no Gradle / Kotlin / Java — pure Rust).
 The `ring` and `opus` crates compile C code, so the Android NDK

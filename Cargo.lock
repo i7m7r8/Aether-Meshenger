@@ -270,6 +270,7 @@ dependencies = [
  "bytes",
  "chacha20poly1305",
  "cpal",
+ "flate2",
  "ndk 0.9.0",
  "ndk-sys 0.6.0+11769913",
  "nokhwa",
@@ -322,6 +323,7 @@ dependencies = [
  "mainline",
  "mdns-sd",
  "n0-future",
+ "noq-proto",
  "pkarr",
  "serde",
  "thiserror 2.0.21",
@@ -2444,6 +2446,18 @@ checksum = "8be9f3dfaaffdae2972880079a491a1a8bb7cbed0b8dd7a347f668b4150a3b93"
 dependencies = [
  "event-listener",
  "pin-project-lite",
+]
+
+[[package]]
+name = "fastbloom"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef975e30683b2d965054bb0a836f8973857c4ebf6acf274fe46617cd285060d8"
+dependencies = [
+ "foldhash",
+ "libm",
+ "portable-atomic",
+ "siphasher",
 ]
 
 [[package]]
@@ -5400,6 +5414,7 @@ dependencies = [
  "bytes",
  "derive_more",
  "enum-assoc",
+ "fastbloom",
  "getrandom 0.4.4",
  "identity-hash",
  "lru-slab",
