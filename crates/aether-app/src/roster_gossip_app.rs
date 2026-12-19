@@ -44,14 +44,19 @@
 use std::collections::HashMap;
 
 use aether_crypto::sig::HybridVerifyingKey;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::app_lock::{from_hex, to_hex};
 use crate::group_roster_signature_app::SignedGroupInvite;
 
-/// Copies kept per `(call, host)`: one per roster member is
-/// enough (cap 8); the bound stops a spammer filling memory
-/// with validly-signed junk for calls that never ring.
-const MAX_COPIES_PER_CALL: usize = 16;
+/// Copies kept per `(call, host)` scale with the roster (one
+/// per member, no fixed participant limit); the dynamic bound
+/// stops a spammer filling memory with validly-signed junk
+/// for calls that never ring.
+fn max_copies_for(roster_len: usize) -> usize {
+    roster_len.max(16)
+}
 /// Calls tracked at once; oldest observations are pruned by
 /// expiry first, then this bound drops whole calls.
 const MAX_TRACKED_CALLS: usize = 32;
@@ -61,7 +66,7 @@ const MAX_PROOFS: usize = 16;
 /// Two host-signed copies of one call's invite carrying
 /// different rosters over overlapping windows: transferable
 /// proof the host equivocated.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EquivocationProof {
     /// Call both copies claim.
     pub call_id: Uuid,
@@ -143,6 +148,160 @@ impl EquivocationProof {
         let (a, b) = self.commitment_pair();
         format!("host sent different rosters for this call ({a} vs {b})")
     }
+
+    /// Export this proof as a self-contained JSON bundle:
+    /// both signed copies plus the host signing public key,
+    /// so anyone can re-verify it offline with
+    /// [`EquivocationProof::import_json`] — no trust in the
+    /// exporter, and no server involved. The bundle reveals
+    /// every participant peer id in both rosters; the share
+    /// text says so before the user sends it anywhere.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason when the proof does not verify
+    /// against `host_public` (never export a proof we cannot
+    /// stand behind) or serialisation fails.
+    pub fn export_json(
+        &self,
+        host_public: &HybridVerifyingKey,
+        exported_millis: u64,
+    ) -> Result<String, String> {
+        if !self.verify(host_public) {
+            return Err(
+                "equivocation proof does not verify against the host key; not exported".to_string(),
+            );
+        }
+        let bundle = EquivocationProofExport {
+            format: EQUIVOCATION_PROOF_FORMAT.to_string(),
+            version: EQUIVOCATION_PROOF_VERSION,
+            exported_millis,
+            host_signing_public_hex: to_hex(&host_public.to_bytes()),
+            proof: self.clone(),
+        };
+        serde_json::to_string_pretty(&bundle)
+            .map_err(|e| format!("could not serialise equivocation proof: {e}"))
+    }
+
+    /// Human-readable share text: what happened, the two
+    /// roster fingerprints, who was shown to only one side,
+    /// the peer-id disclosure warning, then the verifiable
+    /// JSON bundle. [`EquivocationProof::import_json`]
+    /// accepts this whole text back, so a copied proof stays
+    /// machine-verifiable, not just a claim.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`EquivocationProof::export_json`].
+    pub fn share_text(
+        &self,
+        bn: bool,
+        host_public: &HybridVerifyingKey,
+        exported_millis: u64,
+    ) -> Result<String, String> {
+        let json = self.export_json(host_public, exported_millis)?;
+        let (a, b) = self.commitment_pair();
+        let (only_first, only_second) = self.differing_members();
+        let list = |ids: &[String]| {
+            if ids.is_empty() {
+                "—".to_string()
+            } else {
+                ids.join(", ")
+            }
+        };
+        let header = if bn {
+            format!(
+                "Aether equivocation proof — হোস্ট {} কল {}-এর জন্য দুটি ভিন্ন অংশগ্রহণকারী-তালিকায় সই করেছে।\n\
+                 তালিকার fingerprint: {a} বনাম {b}\n\
+                 শুধু প্রথম তালিকায়: {}\n\
+                 শুধু দ্বিতীয় তালিকায়: {}\n\
+                 নিচের JSON-এ দুটি সই-করা তালিকা আর হোস্টের signing public key আছে — যে কেউ নিজে যাচাই করতে পারবে। সতর্কতা: এটি শেয়ার করলে দুই তালিকার সব অংশগ্রহণকারীর peer id প্রকাশ পাবে।",
+                self.host_id,
+                self.call_id,
+                list(&only_first),
+                list(&only_second),
+            )
+        } else {
+            format!(
+                "Aether equivocation proof — host {} signed two different participant lists for call {}.\n\
+                 Roster fingerprints: {a} vs {b}\n\
+                 Only in the first list: {}\n\
+                 Only in the second list: {}\n\
+                 The JSON below carries both signed lists and the host signing public key — anyone can verify it themselves. Warning: sharing this reveals every participant peer id in both lists.",
+                self.host_id,
+                self.call_id,
+                list(&only_first),
+                list(&only_second),
+            )
+        };
+        Ok(format!("{header}\n\n{json}"))
+    }
+
+    /// Parse and verify an exported proof bundle (pure JSON,
+    /// or the whole [`EquivocationProof::share_text`] with
+    /// its human header). Returns the proof and the host
+    /// signing key it verified against.
+    ///
+    /// Verification is the point: a bundle whose copies do
+    /// not both verify against the bundled host key, whose
+    /// rosters agree, or whose windows do not overlap is
+    /// rejected — an edited export proves nothing and must
+    /// never be presented as proof. Note the bundled key is
+    /// only as trustworthy as the channel it came from;
+    /// callers who know the host should compare it with the
+    /// session-established key.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reason on any malformed, unknown-format,
+    /// unsupported-version, or non-verifying bundle.
+    pub fn import_json(text: &str) -> Result<(Self, HybridVerifyingKey), String> {
+        // Share text wraps the JSON in a human header; pure
+        // JSON is the same object alone. Take the outermost
+        // object either way.
+        let start = text
+            .find('{')
+            .ok_or_else(|| "no equivocation proof JSON found".to_string())?;
+        let end = text
+            .rfind('}')
+            .ok_or_else(|| "no equivocation proof JSON found".to_string())?;
+        let bundle: EquivocationProofExport = serde_json::from_str(&text[start..=end])
+            .map_err(|e| format!("equivocation proof bundle is malformed: {e}"))?;
+        if bundle.format != EQUIVOCATION_PROOF_FORMAT {
+            return Err("not an Aether equivocation proof bundle".to_string());
+        }
+        if bundle.version != EQUIVOCATION_PROOF_VERSION {
+            return Err(format!(
+                "unsupported equivocation proof version {}",
+                bundle.version
+            ));
+        }
+        let key_bytes = from_hex(&bundle.host_signing_public_hex)
+            .ok_or_else(|| "host signing key in proof bundle is not hex".to_string())?;
+        let host_public = HybridVerifyingKey::from_bytes(&key_bytes)
+            .map_err(|e| format!("host signing key in proof bundle is invalid: {e}"))?;
+        if !bundle.proof.verify(&host_public) {
+            return Err("equivocation proof bundle does not verify; it proves nothing".to_string());
+        }
+        Ok((bundle.proof, host_public))
+    }
+}
+
+/// Format tag inside every exported proof bundle.
+pub const EQUIVOCATION_PROOF_FORMAT: &str = "aether-equivocation-proof";
+/// Export bundle version this build writes and reads.
+pub const EQUIVOCATION_PROOF_VERSION: u32 = 1;
+
+/// Serialised export bundle. The proof copies are the
+/// evidence; the host key travels with them so verification
+/// needs nothing else.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct EquivocationProofExport {
+    format: String,
+    version: u32,
+    exported_millis: u64,
+    host_signing_public_hex: String,
+    proof: EquivocationProof,
 }
 
 /// Whether two invite windows overlap in time. Disjoint
@@ -226,10 +385,11 @@ impl RosterGossipBook {
                 }
             }
         }
+        let copy_bound = max_copies_for(invite.members.len());
         let entry = self.copies.entry(key).or_default();
         // One copy per recipient is enough evidence; a
         // re-gossip of the same copy adds nothing.
-        if !entry.iter().any(|c| c.nonce == invite.nonce) && entry.len() < MAX_COPIES_PER_CALL {
+        if !entry.iter().any(|c| c.nonce == invite.nonce) && entry.len() < copy_bound {
             entry.push(invite);
         }
         GossipVerdict::Consistent
@@ -361,6 +521,49 @@ mod tests {
         let (a, b) = proof.commitment_pair();
         assert_ne!(a, b);
         assert_eq!(a.len(), 8);
+    }
+
+    #[test]
+    fn exported_proof_round_trips_and_tampering_is_rejected() {
+        let host = Identity::generate();
+        let public = host.signing_public();
+        let call = Uuid::now_v7();
+        let mut book = RosterGossipBook::new();
+        let alice = copy(&host, call, &["host", "alice", "bob"], "alice", NOW);
+        assert_eq!(book.observe(alice, &public, NOW), GossipVerdict::Consistent);
+        let bob = copy(&host, call, &["host", "bob", "mallory"], "bob", NOW + 1_000);
+        let GossipVerdict::Equivocation(proof) = book.observe(bob, &public, NOW + 1_000) else {
+            panic!("split roster must be equivocation");
+        };
+
+        // Pure JSON bundle: a third party imports and
+        // re-verifies from the bundle alone.
+        let json = proof.export_json(&public, NOW + 2_000).unwrap();
+        let (imported, imported_key) = EquivocationProof::import_json(&json).unwrap();
+        assert_eq!(imported, *proof);
+        assert_eq!(imported_key, public);
+
+        // The human share text (EN and BN) imports back too,
+        // and warns about the peer-id disclosure.
+        for bn in [false, true] {
+            let text = proof.share_text(bn, &public, NOW + 2_000).unwrap();
+            assert!(text.contains("mallory"));
+            let (from_text, _) = EquivocationProof::import_json(&text).unwrap();
+            assert_eq!(from_text, *proof);
+        }
+
+        // Exporting against the wrong key refuses outright.
+        let stranger = Identity::generate();
+        assert!(proof.export_json(&stranger.signing_public(), NOW).is_err());
+
+        // Editing a roster inside the bundle breaks the host
+        // signature: import rejects, never presents as proof.
+        let tampered = json.replace("mallory", "carol");
+        assert!(EquivocationProof::import_json(&tampered).is_err());
+        // Unknown format / version are rejected, not guessed.
+        let wrong_format = json.replace(EQUIVOCATION_PROOF_FORMAT, "something-else");
+        assert!(EquivocationProof::import_json(&wrong_format).is_err());
+        assert!(EquivocationProof::import_json("no proof here").is_err());
     }
 
     #[test]

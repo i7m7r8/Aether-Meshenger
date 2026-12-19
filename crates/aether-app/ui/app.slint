@@ -1201,6 +1201,8 @@ export component AppWindow inherits Window {
     callback copy-push-endpoint();
     callback dismiss-dht-notice();
     callback dismiss-equivocation-warning();
+    callback copy-equivocation-proof();
+    callback share-equivocation-proof();
     callback set-identity-passphrase(string, string);
     callback unlock(string);
     callback export-backup();
@@ -8650,10 +8652,43 @@ export component AppWindow inherits Window {
                 font-size: 13px * Theme.font-scale; color: col-text; wrap: word-wrap;
                 accessible-label: equivocation-warning;
             }
+            Text {
+                text: S.equivocation-proof-note;
+                font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap;
+                accessible-label: S.equivocation-proof-note;
+            }
             HorizontalLayout {
-                alignment: end;
+                spacing: 8px;
                 Rectangle {
-                    width: 120px; height: 44px; background: col-danger; border-radius: 10px;
+                    horizontal-stretch: 1; height: 44px; background: col-surface; border-radius: 10px;
+                    border-width: 1px; border-color: col-danger;
+                    Text {
+                        text: S.equivocation-copy-proof; color: col-danger; font-weight: 700;
+                        horizontal-alignment: center; vertical-alignment: center;
+                    }
+                    TouchArea {
+                        accessible-role: button;
+                        accessible-label: S.equivocation-copy-proof;
+                        accessible-action-default => { root.copy-equivocation-proof(); }
+                        clicked => { root.copy-equivocation-proof(); }
+                    }
+                }
+                if is-android: Rectangle {
+                    horizontal-stretch: 1; height: 44px; background: col-surface; border-radius: 10px;
+                    border-width: 1px; border-color: col-danger;
+                    Text {
+                        text: S.equivocation-share-proof; color: col-danger; font-weight: 700;
+                        horizontal-alignment: center; vertical-alignment: center;
+                    }
+                    TouchArea {
+                        accessible-role: button;
+                        accessible-label: S.equivocation-share-proof;
+                        accessible-action-default => { root.share-equivocation-proof(); }
+                        clicked => { root.share-equivocation-proof(); }
+                    }
+                }
+                Rectangle {
+                    horizontal-stretch: 1; height: 44px; background: col-danger; border-radius: 10px;
                     Text {
                         text: S.equivocation-dismiss; color: white; font-weight: 700;
                         horizontal-alignment: center; vertical-alignment: center;

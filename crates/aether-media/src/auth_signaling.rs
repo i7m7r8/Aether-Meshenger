@@ -25,7 +25,7 @@
 //!   `aether-crypto` without this crate depending on it.
 //!   [`SignalingReceiver::verify_signed`] can *require* it.
 //! - **Replay-rejected**: monotonic per-sender sequence numbers
-//!   with a 256-message sliding window, a short expiry, and
+//!   with a 4096-message sliding window, a short expiry, and
 //!   binding to call id + sender + recipient. A captured offer
 //!   cannot be replayed into another call, reflected back at the
 //!   sender (direction-separated keys + recipient check), or
@@ -52,20 +52,28 @@ use crate::{MediaError, Result};
 /// Envelope version. Version 1 was the plain unauthenticated
 /// `CallSignaling` JSON; receivers must not accept it any more.
 pub const SIGNALING_VERSION: u8 = 2;
-/// Largest SDP we will seal or accept (real offers are ~2-5 KiB).
-pub const MAX_SDP_BYTES: usize = 64 * 1024;
-/// Largest ICE candidate JSON we will seal or accept.
-pub const MAX_ICE_BYTES: usize = 4 * 1024;
-/// Largest peer id (fingerprint hex is 64 chars).
-pub const MAX_PEER_ID_BYTES: usize = 128;
+/// Largest SDP we will seal or accept. Anti-DoS memory bound
+/// only: real offers are ~2-5 KiB, and even a many-m-line
+/// group/relay-tree offer with every codec and candidate
+/// inline stays far below 1 MiB.
+pub const MAX_SDP_BYTES: usize = 1024 * 1024;
+/// Largest ICE candidate JSON we will seal or accept
+/// (anti-DoS bound; real candidates are well under 1 KiB).
+pub const MAX_ICE_BYTES: usize = 64 * 1024;
+/// Largest peer id (fingerprint hex is 64 chars; anti-DoS
+/// bound only).
+pub const MAX_PEER_ID_BYTES: usize = 1024;
 /// A signalling message is valid for at most this long. Each
 /// message is issued fresh (trickle ICE included), so two
 /// minutes is generous and bounds replay of a captured frame.
 pub const MAX_SIGNALING_LIFETIME_MILLIS: u64 = 120_000;
 /// How far in the future `issued_millis` may be (clock skew).
 pub const MAX_CLOCK_SKEW_MILLIS: u64 = 30_000;
-/// Replay window width, in sequence numbers.
-const REPLAY_WINDOW: u64 = 256;
+/// Replay window width, in sequence numbers. Wide enough
+/// that a large group call's worth of trickle ICE arriving
+/// badly out of order is never rejected as "too old"; the
+/// bitmap is 512 bytes.
+const REPLAY_WINDOW: u64 = 4096;
 
 const KEY_CONTEXT: &str = "aether call signaling key v2";
 const MAC_CONTEXT: &[u8] = b"aether call signaling mac v2";
@@ -406,7 +414,7 @@ pub struct SignalingReceiver {
     expected_sender: String,
     local_id: String,
     highest_seq: u64,
-    window: [u64; 4],
+    window: [u64; 64],
     remote_offer_binding: Option<[u8; 32]>,
     local_offer_binding: Option<[u8; 32]>,
     seen_answer: bool,
@@ -434,7 +442,7 @@ impl SignalingReceiver {
             expected_sender: expected_sender.to_string(),
             local_id: local_id.to_string(),
             highest_seq: 0,
-            window: [0; 4],
+            window: [0; 64],
             remote_offer_binding: None,
             local_offer_binding: None,
             seen_answer: false,
@@ -542,7 +550,7 @@ impl SignalingReceiver {
             (Some(hex), Some(verifier)) => {
                 let signature =
                     hex_decode(hex).ok_or_else(|| invalid("malformed signalling signature"))?;
-                if signature.is_empty() || signature.len() > 8192 {
+                if signature.is_empty() || signature.len() > 64 * 1024 {
                     return Err(invalid("signalling signature size out of range"));
                 }
                 if !verifier.verify(&canonical, &signature) {
@@ -637,7 +645,7 @@ impl SignalingReceiver {
         if seq > self.highest_seq {
             let shift = seq - self.highest_seq;
             if shift >= REPLAY_WINDOW {
-                self.window = [0; 4];
+                self.window = [0; 64];
             } else {
                 shift_window(&mut self.window, shift);
             }
@@ -659,10 +667,10 @@ impl SignalingReceiver {
     }
 }
 
-fn shift_window(window: &mut [u64; 4], shift: u64) {
+fn shift_window(window: &mut [u64; 64], shift: u64) {
     // Bit `behind` lives at window[behind/64] bit behind%64,
     // so ageing by `shift` moves bit b to b+shift.
-    let mut aged = [0u64; 4];
+    let mut aged = [0u64; 64];
     for behind in 0..REPLAY_WINDOW {
         let word = usize::try_from(behind / 64).unwrap_or(usize::MAX);
         if window[word] & (1u64 << (behind % 64)) != 0 {

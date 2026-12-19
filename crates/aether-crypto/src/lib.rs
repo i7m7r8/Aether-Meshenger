@@ -59,7 +59,7 @@ pub use noise::{
     derive_ratchet_root_key, initiator_begin_session, responder_accept_session,
 };
 pub use persist::IdentityStore;
-pub use ratchet::{MultiDeviceRatchet, Ratchet, RatchetMessage};
+pub use ratchet::{MAX_SKIPPED_KEYS, MultiDeviceRatchet, Ratchet, RatchetMessage};
 pub use sig::{HybridSignature, HybridSigningKeypair, HybridVerifyingKey};
 
 /// Errors returned by this crate.

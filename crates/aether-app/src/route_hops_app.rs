@@ -1,8 +1,10 @@
 //! Per-message route hop records, app wiring: persists the
 //! [`RouteHopBook`] in the encrypted store and records hops
 //! where attempts really end — direct outbox flush, media
-//! chunk transfers and per-member group fan-out (`lib.rs`),
-//! relay bind outcome and custody deposit/receipt/expiry
+//! chunk transfers, per-member group fan-out,
+//! edit/delete frame fan-out and the reaction
+//! pending-delivery lifecycle (`lib.rs`), relay bind
+//! outcome and custody deposit/receipt/expiry
 //! (`relay_forward_app.rs`).
 //!
 //! The book is local-only: never transmitted, so relays and

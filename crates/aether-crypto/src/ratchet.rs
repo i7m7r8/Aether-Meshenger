@@ -12,8 +12,9 @@
 //!   created, and the 40-byte header
 //!   is ChaCha20-Poly1305 encrypted under it. Message bodies are
 //!   ChaCha20-Poly1305 AEAD, AAD-bound to the encrypted header.
-//! - Out-of-order delivery: a bounded skipped-message store (1000 keys,
-//!   oldest evicted first) holds message keys for messages that arrive
+//! - Out-of-order delivery: a memory-bounded skipped-message store
+//!   ([`MAX_SKIPPED_KEYS`] keys, oldest evicted first) holds message
+//!   keys for messages that arrive
 //!   late. A message that arrives after a DH rotation finalises the
 //!   previous receiving chain up to the header's previous-chain length,
 //!   caching its skipped keys.
@@ -43,11 +44,20 @@ const HEADER_LEN: usize = 40;
 /// Length of an AEAD-encrypted header on the wire: nonce (12) +
 /// plaintext header (40) + tag (16).
 const HEADER_CIPHERTEXT_LEN: usize = 12 + HEADER_LEN + 16;
-/// Maximum number of skipped message keys held per ratchet. Older keys
-/// are evicted first. Gaps larger than this are rejected instead of
-/// being stepped through, which also bounds the work a single message
-/// can force.
-const MAX_SKIPPED_KEYS: u32 = 1000;
+/// Maximum number of skipped message keys held per ratchet:
+/// 65_536. This is a memory/work bound, not a usage limit — a
+/// peer who was offline while a busy group sent tens of
+/// thousands of messages still decrypts the backlog arriving
+/// out of order, where the old 1000-key bound rejected it.
+/// Each cached key costs roughly 128 bytes with map overhead,
+/// so the worst case is ~8 MiB per session, reached only when
+/// an authenticated peer really sent that many undelivered
+/// messages (the header AEAD must verify before any stepping
+/// happens, so a stranger cannot force the allocation).
+/// Older keys are evicted first. A single gap larger than
+/// this is rejected instead of being stepped through, which
+/// bounds the HKDF work one message can force.
+pub const MAX_SKIPPED_KEYS: u32 = 65_536;
 
 /// Rotate the DH keypair (rekey) after this many messages have been
 /// sent in the current chain. [`Ratchet::should_rekey`] reports when
@@ -455,16 +465,26 @@ impl Ratchet {
     }
 
     /// Cache a message key for a message that has not arrived yet.
-    /// When the store is full, the oldest cached key is evicted.
+    /// When the store is full, the oldest cached keys are evicted
+    /// until there is room. `skipped_order` may hold stale ids
+    /// (keys already taken); eviction skips those, and the order
+    /// queue is compacted whenever stale entries dominate, so
+    /// both structures stay proportional to live keys.
     fn store_skipped_key(&mut self, dh_public: [u8; 32], message_number: u32, key: [u8; 32]) {
         let id = (dh_public, message_number);
         if self.skipped_keys.contains_key(&id) {
             return;
         }
-        if self.skipped_order.len() >= MAX_SKIPPED_KEYS as usize
-            && let Some(oldest) = self.skipped_order.pop_front()
-        {
+        while self.skipped_keys.len() >= MAX_SKIPPED_KEYS as usize {
+            let Some(oldest) = self.skipped_order.pop_front() else {
+                break;
+            };
             self.skipped_keys.remove(&oldest);
+        }
+        if self.skipped_order.len() > self.skipped_keys.len() * 2 + 1024 {
+            let live = &self.skipped_keys;
+            self.skipped_order
+                .retain(|stored| live.contains_key(stored));
         }
         self.skipped_order.push_back(id);
         self.skipped_keys.insert(id, key);
@@ -478,13 +498,15 @@ impl Ratchet {
     /// already delivered, or it was never cached).
     fn take_skipped_key(&mut self, dh_public: [u8; 32], message_number: u32) -> Result<[u8; 32]> {
         let id = (dh_public, message_number);
-        let key = self.skipped_keys.remove(&id).ok_or_else(|| {
+        // The id stays in `skipped_order` as a stale entry:
+        // removing it eagerly would make every late delivery
+        // O(store size), which matters at 65k cached keys.
+        // Eviction/compaction in `store_skipped_key` reclaims it.
+        self.skipped_keys.remove(&id).ok_or_else(|| {
             CryptoError::VerificationFailed(format!(
                 "no skipped message key for message {message_number} (already delivered or never cached)"
             ))
-        })?;
-        self.skipped_order.retain(|stored| *stored != id);
-        Ok(key)
+        })
     }
 
     /// Derive the message key for the current `recv_number`, advance
@@ -671,6 +693,30 @@ impl Ratchet {
     ///
     /// Returns an error if the operation fails.
     pub fn decrypt(&mut self, message: &RatchetMessage, associated_data: &[u8]) -> Result<Vec<u8>> {
+        // Fast path for a late message whose key is already in
+        // the skipped store: verify the AEAD against a copy of
+        // the cached key and only then delete it. This mutates
+        // nothing on failure (audit C3) and avoids cloning the
+        // whole skipped store — which can now hold tens of
+        // thousands of keys — for every backlog message.
+        if let Ok(header) = self.decrypt_header(message, associated_data)
+            && header.dh_public != self.dh_public
+            && ((Some(header.dh_public) == self.remote_public
+                && header.message_number < self.recv_number)
+                || Some(header.dh_public) == self.previous_remote_public)
+            && let Some(message_key) = self
+                .skipped_keys
+                .get(&(header.dh_public, header.message_number))
+                .copied()
+        {
+            let mut aad = message.encrypted_header.clone();
+            aad.extend_from_slice(associated_data);
+            let padded = decrypt(&message_key, &message.ciphertext, &aad)?;
+            let plaintext = crate::padding::unpad(&padded)?;
+            self.skipped_keys
+                .remove(&(header.dh_public, header.message_number));
+            return Ok(plaintext);
+        }
         // Audit C3: verify before mutating. Run the whole decrypt
         // (header, chain finalisation, DH step, skipped-key caching)
         // on a trial copy and commit only on AEAD success, so a
@@ -903,16 +949,29 @@ mod tests {
     }
 
     #[test]
-    fn ratchet_gap_too_large_is_rejected() {
+    fn ratchet_large_gap_within_bound_decrypts_out_of_order() {
+        // Far past the old 1000-key bound: an offline peer's
+        // backlog arriving newest-first still decrypts, and
+        // the oldest skipped message is still cached after.
         let (mut a, mut b) = pair();
         let mut messages = Vec::new();
-        for i in 0..1002 {
+        for i in 0..5001 {
             messages.push(a.encrypt(format!("message {i}").as_bytes(), b"").unwrap());
         }
-        // A gap of 1001 exceeds the skipped-message limit.
-        assert!(b.decrypt(&messages[1001], b"").is_err());
-        // The failed attempt changed nothing: message 0 still decrypts.
+        assert_eq!(b.decrypt(&messages[5000], b"").unwrap(), b"message 5000");
         assert_eq!(b.decrypt(&messages[0], b"").unwrap(), b"message 0");
+        assert_eq!(b.decrypt(&messages[2500], b"").unwrap(), b"message 2500");
+    }
+
+    #[test]
+    fn ratchet_gap_beyond_memory_bound_is_rejected() {
+        let (_a, mut b) = pair();
+        // A gap past MAX_SKIPPED_KEYS is refused before any
+        // chain stepping (work/memory bound), and the failed
+        // attempt changes nothing.
+        assert!(b.step_receiving_to(MAX_SKIPPED_KEYS + 1).is_err());
+        assert_eq!(b.recv_number, 0);
+        assert!(b.skipped_keys.is_empty());
     }
 
     #[test]
