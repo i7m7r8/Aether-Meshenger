@@ -81,19 +81,30 @@ const VALUE_TABLES: [TableDefinition<&str, &[u8]>; 15] = [
 /// Index: `conversation_id:timestamp:message_id` -> message id.
 /// Keys sort by timestamp, so a range scan yields send order.
 const MSG_BY_CONV: TableDefinition<&str, &[u8]> = TableDefinition::new("msg_by_conv");
-/// Index: `blake3(word):message_id` -> `message_id\0conversation_id`.
-/// Words are hashed so the index keys never contain message text
-/// in clear. Carrying the conversation id in the value lets the
+/// Index: `keyed_blake3(word):message_id` ->
+/// `message_id\0conversation_id`. The hash is *keyed* with a
+/// subkey derived from the store key (v3; v2 used a plain
+/// BLAKE3): a plain hash of a single word is
+/// dictionary-reversible from the database file alone, so the
+/// v2 index leaked the message vocabulary to anyone holding
+/// the file. Keying means the index reveals nothing without
+/// the store key — and means [`Store::rekey`] must rebuild it
+/// under the new subkey, which it does. Carrying the
+/// conversation id in the value lets the
 /// chat-list search answer "which conversations match?" from the
 /// index alone, without decrypting every matching body per
 /// keystroke (the conversation id is already plaintext in
 /// `msg_by_conv` keys, so this exposes nothing new).
 const WORD_INDEX: TableDefinition<&str, &[u8]> = TableDefinition::new("word_index");
 /// Marker key in [`STORE_HEADER`] recording that `word_index`
-/// holds v2 entries (whole-script tokens, conversation-carrying
-/// values). Absent on stores written before v2: open rebuilds
-/// the index once and sets it (see
-/// `Store::migrate_word_index_v2`).
+/// holds v3 entries (keyed word hashes, whole-script tokens,
+/// conversation-carrying values) and `typo_index` values are
+/// the same keyed word hashes. Absent on stores written
+/// before v3 (v2 plain-hash entries, or v1 shredded tokens):
+/// open rebuilds both indexes once and sets it (see
+/// `Store::migrate_word_index_v3`).
+const WORD_INDEX_V3_KEY: &str = "word_index_v3";
+/// Superseded v2 marker, removed by the v3 rebuild.
 const WORD_INDEX_V2_KEY: &str = "word_index_v2";
 /// Index: `keyed_blake3(trigram):message_id` ->
 /// `message_id\0conversation_id`, one entry per distinct
@@ -139,8 +150,9 @@ const TRIGRAM_INDEX_V1_KEY: &str = "trigram_index_v1";
 /// 4-char token deletes to 3 chars) are
 /// dictionary-reversible under a plain hash, and the
 /// variant set of a word would reconstruct it. The word
-/// hash suffix/value is the same plain `blake3(word)` the
-/// word index already exposes. Keying means
+/// hash suffix/value is the same keyed word hash the word
+/// index uses, so it is not dictionary-reversible either.
+/// Keying means
 /// [`Store::rekey`] rebuilds it under the new subkey,
 /// which it does in the rekey transaction.
 const TYPO_INDEX: TableDefinition<&str, &[u8]> = TableDefinition::new("typo_index");
@@ -151,6 +163,16 @@ const TYPO_INDEX: TableDefinition<&str, &[u8]> = TableDefinition::new("typo_inde
 const TYPO_INDEX_V1_KEY: &str = "typo_index_v1";
 /// Index: `conversation_id:media_id` -> media id.
 const MEDIA_BY_CONV: TableDefinition<&str, &[u8]> = TableDefinition::new("media_by_conv");
+/// Index: `blake3_hex:media_id` -> media id, so finding a
+/// media record by content hash (sticker packs identify
+/// stickers by hash) is a prefix seek instead of decrypting
+/// every media record. The hash is the content hash peers
+/// already exchange, not a secret, so it needs no keying.
+const MEDIA_BY_HASH: TableDefinition<&str, &[u8]> = TableDefinition::new("media_by_hash");
+/// Marker key in [`STORE_HEADER`] recording that
+/// `media_by_hash` has been built (see
+/// `Store::migrate_media_by_hash_v1`).
+const MEDIA_BY_HASH_V1_KEY: &str = "media_by_hash_v1";
 /// Store header (audit C5/H5): one plaintext record, key
 /// [`HEADER_KEY`], holding the key mode, the per-database Argon2id
 /// salt + parameters (passphrase mode), and an AEAD key-check canary
@@ -299,17 +321,25 @@ fn conv_index_key(message: &MessageRecord) -> String {
     )
 }
 
+/// Subkey for the word index hashes, derived from the
+/// store key so the index is useless without it (see
+/// [`WORD_INDEX`]). Wiped on drop like every key copy.
+fn word_index_subkey(store_key: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    derive_key(store_key, b"aether store", b"aether word index v3")
+}
+
+/// Keyed hash of one token: the `word_index` key prefix and
+/// the `typo_index` word identifier. Never a plain hash —
+/// that is dictionary-reversible from the file alone.
+fn word_hash(word: &str, subkey: &[u8; 32]) -> String {
+    aether_crypto::hash::blake3_keyed_hex(subkey, word.as_bytes())
+}
+
 /// Index keys for the words in a message body.
-fn word_index_keys(message: &MessageRecord) -> Vec<String> {
+fn word_index_keys(message: &MessageRecord, subkey: &[u8; 32]) -> Vec<String> {
     tokenize(&message.body)
         .into_iter()
-        .map(|word| {
-            format!(
-                "{}:{}",
-                aether_crypto::hash::blake3_hex(word.as_bytes()),
-                message.id
-            )
-        })
+        .map(|word| format!("{}:{}", word_hash(&word, subkey), message.id))
         .collect()
 }
 
@@ -390,6 +420,7 @@ fn typo_index_subkey(store_key: &[u8; 32]) -> Zeroizing<[u8; 32]> {
 /// derived together wherever message indexes are written
 /// so no path can maintain one index and forget the other.
 struct IndexSubkeys {
+    word: Zeroizing<[u8; 32]>,
     trigram: Zeroizing<[u8; 32]>,
     typo: Zeroizing<[u8; 32]>,
 }
@@ -397,6 +428,7 @@ struct IndexSubkeys {
 impl IndexSubkeys {
     fn derive(store_key: &[u8; 32]) -> Self {
         Self {
+            word: word_index_subkey(store_key),
             trigram: trigram_index_subkey(store_key),
             typo: typo_index_subkey(store_key),
         }
@@ -406,15 +438,15 @@ impl IndexSubkeys {
 /// Typo-index entries for one token: `(key, word_hash)`
 /// per distinct deletion variant, empty when the token
 /// can never typo-match.
-fn typo_token_entries(token: &str, subkey: &[u8; 32]) -> Vec<(String, String)> {
-    let word_hash = aether_crypto::hash::blake3_hex(token.as_bytes());
+fn typo_token_entries(token: &str, subkeys: &IndexSubkeys) -> Vec<(String, String)> {
+    let word_hash = word_hash(token, &subkeys.word);
     crate::smart_search::typo_index_variants(token)
         .into_iter()
         .map(|variant| {
             (
                 format!(
                     "{}:{word_hash}",
-                    aether_crypto::hash::blake3_keyed_hex(subkey, variant.as_bytes())
+                    aether_crypto::hash::blake3_keyed_hex(&subkeys.typo, variant.as_bytes())
                 ),
                 word_hash.clone(),
             )
@@ -425,10 +457,10 @@ fn typo_token_entries(token: &str, subkey: &[u8; 32]) -> Vec<(String, String)> {
 /// Typo-index entries for every distinct token in a
 /// message body. Idempotent across messages holding the
 /// same token: same key, same value.
-fn typo_index_entries(message: &MessageRecord, subkey: &[u8; 32]) -> Vec<(String, String)> {
+fn typo_index_entries(message: &MessageRecord, subkeys: &IndexSubkeys) -> Vec<(String, String)> {
     tokenize(&message.body)
         .iter()
-        .flat_map(|token| typo_token_entries(token, subkey))
+        .flat_map(|token| typo_token_entries(token, subkeys))
         .collect()
 }
 
@@ -455,10 +487,13 @@ fn body_contains_needle(body: &str, needle: &str) -> bool {
 /// The AAD for each value is `table_name || ":" || key`, so a value
 /// cannot be moved between tables/keys without detection.
 ///
-/// The key lives behind a `Mutex`: every read/write holds it for
-/// the whole operation, and [`Store::rekey`] holds it for the whole
-/// migration, so a value is never encrypted with a key that a
-/// concurrent rekey has already replaced.
+/// The key lives behind an `RwLock`: ordinary operations hold
+/// a shared read guard for the whole operation (so parallel
+/// reads decrypt in parallel instead of serialising on one
+/// mutex — redb itself already serialises writers), and
+/// [`Store::rekey`] holds the exclusive write guard for the
+/// whole migration, so a value is never encrypted with a key
+/// that a concurrent rekey has already replaced.
 ///
 /// Index tables (`msg_by_conv`, `word_index`, `trigram_index`,
 /// `typo_index`,
@@ -467,7 +502,7 @@ fn body_contains_needle(body: &str, needle: &str) -> bool {
 /// so lookups by conversation, word and media do not scan whole tables.
 pub struct Store {
     db: Database,
-    key: std::sync::Mutex<[u8; 32]>,
+    key: std::sync::RwLock<[u8; 32]>,
     #[expect(dead_code)]
     path: PathBuf,
     /// Bumped after every successful contact write/delete
@@ -479,20 +514,30 @@ impl Drop for Store {
     /// Wipe the store key when the store closes (logout / app
     /// shutdown / replacement after rekey-restore).
     fn drop(&mut self) {
-        let mut key = self
-            .key
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        key.zeroize();
+        self.key
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .zeroize();
     }
 }
 
 impl Store {
-    /// Lock the store key for the duration of one operation,
-    /// recovering the value if a previous holder panicked.
-    fn lock_key(&self) -> std::sync::MutexGuard<'_, [u8; 32]> {
+    /// Shared-lock the store key for the duration of one
+    /// ordinary operation, recovering the value if a previous
+    /// holder panicked. Holders must not call back into
+    /// `Store` methods that lock again while holding it.
+    fn lock_key(&self) -> std::sync::RwLockReadGuard<'_, [u8; 32]> {
         self.key
-            .lock()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Exclusive-lock the store key: rekey and the
+    /// open-with-passphrase key installation, which must
+    /// exclude every concurrent operation.
+    fn lock_key_write(&self) -> std::sync::RwLockWriteGuard<'_, [u8; 32]> {
+        self.key
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
@@ -505,7 +550,8 @@ impl Store {
         let store = Self::open_unverified(path, key.clone())?;
         store.verify_or_seal_header(&key)?;
         store.migrate_pending_reaction_keys()?;
-        store.migrate_word_index_v2()?;
+        store.migrate_word_index_v3()?;
+        store.migrate_media_by_hash_v1()?;
         store.migrate_trigram_index_v1()?;
         store.migrate_typo_index_v1()?;
         Ok(store)
@@ -518,7 +564,20 @@ impl Store {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
+            && !parent.exists()
         {
+            // A directory we create for the store is private
+            // (0700 on Unix); an existing directory is the
+            // caller's and is left exactly as found.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)?;
+            }
+            #[cfg(not(unix))]
             std::fs::create_dir_all(parent)?;
         }
         // redb 5 reads/writes file format v3 only. A database
@@ -537,9 +596,19 @@ impl Store {
             )),
             other => crate::StoreError::Database(other),
         })?;
+        // The values are encrypted, but index keys (ids,
+        // timestamps, conversation structure) are not: keep
+        // the file owner-only on Unix instead of inheriting a
+        // world-readable umask default. Best-effort — a
+        // filesystem without Unix modes must not block open.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
         let store = Self {
             db,
-            key: std::sync::Mutex::new(*key),
+            key: std::sync::RwLock::new(*key),
             path,
             contacts_generation: AtomicU64::new(0),
         };
@@ -665,9 +734,10 @@ impl Store {
             if !header.verify_key(&key) {
                 return Err(crate::StoreError::Invalid("wrong passphrase".into()));
             }
-            *store.lock_key() = *key;
+            *store.lock_key_write() = *key;
             store.migrate_pending_reaction_keys()?;
-            store.migrate_word_index_v2()?;
+            store.migrate_word_index_v3()?;
+            store.migrate_media_by_hash_v1()?;
             store.migrate_trigram_index_v1()?;
             store.migrate_typo_index_v1()?;
             return Ok(store);
@@ -688,7 +758,7 @@ impl Store {
         )?;
         if !store.has_any_record()? {
             store.write_header(&header)?;
-            *store.lock_key() = *new_key;
+            *store.lock_key_write() = *new_key;
             return Ok(store);
         }
         // Legacy migration: verify the passphrase against the old
@@ -701,10 +771,11 @@ impl Store {
         if !store.key_decrypts_a_record(&legacy_key)? {
             return Err(crate::StoreError::Invalid("wrong passphrase".into()));
         }
-        *store.lock_key() = *legacy_key;
+        *store.lock_key_write() = *legacy_key;
         store.rekey_with_header(new_key, &header)?;
         store.migrate_pending_reaction_keys()?;
-        store.migrate_word_index_v2()?;
+        store.migrate_word_index_v3()?;
+        store.migrate_media_by_hash_v1()?;
         store.migrate_trigram_index_v1()?;
         store.migrate_typo_index_v1()?;
         Ok(store)
@@ -732,6 +803,12 @@ impl Store {
             let _ = txn.open_table(TRIGRAM_INDEX)?;
             let _ = txn.open_table(TYPO_INDEX)?;
             let _ = txn.open_table(MEDIA_BY_CONV)?;
+            let _ = txn.open_table(MEDIA_BY_HASH)?;
+            // APP_STATE was missing here: a fresh store's
+            // first `get_app_state` (before any put created
+            // the table) failed with a table error instead
+            // of answering `None`.
+            let _ = txn.open_table(APP_STATE)?;
             let _ = txn.open_table(STORE_HEADER)?;
         }
         txn.commit()?;
@@ -762,7 +839,7 @@ impl Store {
         value: &T,
         store_key: &[u8; 32],
     ) -> Result<()> {
-        let json = serde_json::to_vec(value)?;
+        let json = Zeroizing::new(serde_json::to_vec(value)?);
         let mut aad = table.name().as_bytes().to_vec();
         aad.push(b':');
         aad.extend_from_slice(key.as_bytes());
@@ -803,7 +880,33 @@ impl Store {
         let mut aad = table.name().as_bytes().to_vec();
         aad.push(b':');
         aad.extend_from_slice(key.as_bytes());
-        let json = decrypt(store_key, &ciphertext, &aad)?;
+        let json = Zeroizing::new(decrypt(store_key, &ciphertext, &aad)?);
+        Ok(Some(serde_json::from_slice(&json)?))
+    }
+
+    /// The record currently stored under `key`, read inside
+    /// an open write transaction — import paths use it to
+    /// remove a overwritten record's index entries before
+    /// replacing it, so a non-replace restore cannot leave
+    /// stale search/media index entries pointing at new
+    /// content.
+    fn existing_record<T: DeserializeOwned>(
+        txn: &WriteTransaction,
+        table: TableDefinition<&str, &[u8]>,
+        key: &str,
+        store_key: &[u8; 32],
+    ) -> Result<Option<T>> {
+        let ciphertext = {
+            let t = txn.open_table(table)?;
+            t.get(key)?.map(|v| v.value().to_vec())
+        };
+        let Some(ciphertext) = ciphertext else {
+            return Ok(None);
+        };
+        let mut aad = table.name().as_bytes().to_vec();
+        aad.push(b':');
+        aad.extend_from_slice(key.as_bytes());
+        let json = Zeroizing::new(decrypt(store_key, &ciphertext, &aad)?);
         Ok(Some(serde_json::from_slice(&json)?))
     }
 
@@ -833,7 +936,7 @@ impl Store {
         &self,
         table: TableDefinition<&str, &[u8]>,
         store_key: &[u8; 32],
-    ) -> Result<Vec<(String, Vec<u8>)>> {
+    ) -> Result<Vec<(String, Zeroizing<Vec<u8>>)>> {
         let txn = self.db.begin_read()?;
         let entries: Vec<(String, Vec<u8>)> = {
             let t = txn.open_table(table)?;
@@ -849,7 +952,7 @@ impl Store {
             let mut aad = table.name().as_bytes().to_vec();
             aad.push(b':');
             aad.extend_from_slice(key.as_bytes());
-            let json = decrypt(store_key, &ciphertext, &aad)?;
+            let json = Zeroizing::new(decrypt(store_key, &ciphertext, &aad)?);
             result.push((key, json));
         }
         Ok(result)
@@ -865,8 +968,9 @@ impl Store {
     /// whole migration back instead of leaving a half-rekeyed
     /// store. The in-memory key is swapped only after the commit
     /// succeeds. Index tables hold only plaintext ids, so they need
-    /// no re-encryption — except the trigram and typo indexes,
-    /// whose hashes are keyed by store-key subkeys: they are
+    /// no re-encryption — except the word, trigram and typo
+    /// indexes, whose hashes are keyed by store-key subkeys:
+    /// they are
     /// rebuilt under the new subkeys in the same transaction.
     ///
     /// # Errors
@@ -892,7 +996,7 @@ impl Store {
     /// transaction as the record rewrite, so a crash cannot leave
     /// records and header sealed under different keys.
     fn rekey_with_header(&self, new_key: Zeroizing<[u8; 32]>, header: &StoreHeader) -> Result<()> {
-        let mut guard = self.lock_key();
+        let mut guard = self.lock_key_write();
         let old_key = Zeroizing::new(*guard);
         if *old_key == *new_key {
             return Ok(());
@@ -901,14 +1005,11 @@ impl Store {
         // record buffer is wiped on drop, success or failure.
         let mut plaintext = Vec::with_capacity(VALUE_TABLES.len());
         for table in VALUE_TABLES {
-            let entries: Vec<(String, Zeroizing<Vec<u8>>)> = self
-                .list_raw(table, &old_key)?
-                .into_iter()
-                .map(|(key, json)| (key, Zeroizing::new(json)))
-                .collect();
+            let entries: Vec<(String, Zeroizing<Vec<u8>>)> = self.list_raw(table, &old_key)?;
             plaintext.push((table, entries));
         }
-        // The trigram and typo indexes are keyed by store-key
+        // The word, trigram and typo indexes are keyed by
+        // store-key
         // subkeys, so they must be rebuilt under the new
         // key's subkeys or substring and typo search would
         // silently find nothing after the rekey. They are
@@ -932,6 +1033,8 @@ impl Store {
                 }
             }
             {
+                let mut word = txn.open_table(WORD_INDEX)?;
+                word.retain(|_, _| false)?;
                 let mut trigram = txn.open_table(TRIGRAM_INDEX)?;
                 trigram.retain(|_, _| false)?;
                 let mut typo = txn.open_table(TYPO_INDEX)?;
@@ -941,10 +1044,13 @@ impl Store {
                         for (_, json) in entries {
                             let message: MessageRecord = serde_json::from_slice(json)?;
                             let value = word_index_value(&message);
+                            for key in word_index_keys(&message, &subkeys.word) {
+                                word.insert(key.as_str(), value.as_bytes())?;
+                            }
                             for key in trigram_index_keys(&message, &subkeys.trigram) {
                                 trigram.insert(key.as_str(), value.as_bytes())?;
                             }
-                            for (key, word_hash) in typo_index_entries(&message, &subkeys.typo) {
+                            for (key, word_hash) in typo_index_entries(&message, &subkeys) {
                                 typo.insert(key.as_str(), word_hash.as_bytes())?;
                             }
                         }
@@ -956,6 +1062,7 @@ impl Store {
                 t.insert(HEADER_KEY, header.encode().as_slice())?;
                 // The indexes just rebuilt above are current,
                 // even if this store predated them.
+                t.insert(WORD_INDEX_V3_KEY, b"1".as_slice())?;
                 t.insert(TRIGRAM_INDEX_V1_KEY, b"1".as_slice())?;
                 t.insert(TYPO_INDEX_V1_KEY, b"1".as_slice())?;
             }
@@ -1037,10 +1144,11 @@ impl Store {
     /// every word in `words`, from the word index alone — no
     /// message record is decrypted.
     fn matching_word_index_entries(&self, words: &[String]) -> Result<Vec<(String, String)>> {
-        let hashes: Vec<String> = words
-            .iter()
-            .map(|word| aether_crypto::hash::blake3_hex(word.as_bytes()))
-            .collect();
+        let hashes: Vec<String> = {
+            let guard = self.lock_key();
+            let subkey = word_index_subkey(&guard);
+            words.iter().map(|word| word_hash(word, &subkey)).collect()
+        };
         self.matching_index_entries(WORD_INDEX, &hashes)
     }
 
@@ -1056,32 +1164,71 @@ impl Store {
         if hashes.is_empty() {
             return Ok(Vec::new());
         }
+        // Dedupe (a repeated word/trigram must not probe
+        // itself), then count posting lists without
+        // allocating their values and intersect from the
+        // smallest: intersecting in query order built a
+        // hash set of the *first* term's postings — a common
+        // word ("the", "আমি") made every multi-word search
+        // allocate and hash its whole posting list before
+        // the rare term could cut it down. Counting still
+        // scans each list's keys, but probing the other
+        // lists per surviving candidate is a point lookup,
+        // and no large set is ever built.
+        let mut unique: Vec<&String> = Vec::with_capacity(hashes.len());
+        for hash in hashes {
+            if !unique.contains(&hash) {
+                unique.push(hash);
+            }
+        }
         let txn = self.db.begin_read()?;
         let t = txn.open_table(table)?;
-        let mut common: Option<std::collections::HashSet<(String, String)>> = None;
-        for hash in hashes {
+        let mut smallest: Option<(&String, usize)> = None;
+        for hash in &unique {
             let prefix = format!("{hash}:");
-            let mut entries: std::collections::HashSet<(String, String)> =
-                std::collections::HashSet::new();
+            let mut count = 0usize;
             for item in t.range(prefix.as_str()..)? {
-                let (k, v) = item?;
+                let (k, _) = item?;
                 if !k.value().starts_with(&prefix) {
                     break;
                 }
-                entries.insert(parse_word_index_value(v.value()));
+                count += 1;
             }
-            common = Some(match common {
-                None => entries,
-                Some(prev) => prev.intersection(&entries).cloned().collect(),
-            });
-            if common
-                .as_ref()
-                .is_some_and(std::collections::HashSet::is_empty)
-            {
-                break;
+            if count == 0 {
+                return Ok(Vec::new());
+            }
+            if smallest.is_none_or(|(_, best)| count < best) {
+                smallest = Some((hash, count));
             }
         }
-        Ok(common.unwrap_or_default().into_iter().collect())
+        let (base_hash, base_count) = smallest.expect("non-empty hashes");
+        let prefix = format!("{base_hash}:");
+        let mut out: Vec<(String, String)> = Vec::with_capacity(base_count);
+        for item in t.range(prefix.as_str()..)? {
+            let (k, v) = item?;
+            if !k.value().starts_with(&prefix) {
+                break;
+            }
+            let entry = parse_word_index_value(v.value());
+            let mut present_everywhere = true;
+            for hash in &unique {
+                if *hash == base_hash {
+                    continue;
+                }
+                let probe = format!("{hash}:{}", entry.0);
+                match t.get(probe.as_str())? {
+                    Some(value) if parse_word_index_value(value.value()) == entry => {}
+                    _ => {
+                        present_everywhere = false;
+                        break;
+                    }
+                }
+            }
+            if present_everywhere {
+                out.push(entry);
+            }
+        }
+        Ok(out)
     }
 
     /// Distinct values present under *any* hash in
@@ -1171,9 +1318,12 @@ impl Store {
                 count
             }
             None => {
+                // Table metadata, not a scan: counting by
+                // iteration walked every message key on
+                // every smart search.
                 let txn = self.db.begin_read()?;
                 let t = txn.open_table(MESSAGES)?;
-                t.iter()?.count()
+                usize::try_from(t.len()?).unwrap_or(usize::MAX)
             }
         };
         let mut candidate_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1280,7 +1430,7 @@ impl Store {
             let value = word_index_value(message);
             {
                 let mut t = txn.open_table(WORD_INDEX)?;
-                for key in word_index_keys(message) {
+                for key in word_index_keys(message, &subkeys.word) {
                     t.insert(key.as_str(), value.as_bytes())?;
                 }
             }
@@ -1292,7 +1442,7 @@ impl Store {
             }
             {
                 let mut t = txn.open_table(TYPO_INDEX)?;
-                for (key, word_hash) in typo_index_entries(message, &subkeys.typo) {
+                for (key, word_hash) in typo_index_entries(message, subkeys) {
                     t.insert(key.as_str(), word_hash.as_bytes())?;
                 }
             }
@@ -1316,7 +1466,7 @@ impl Store {
         }
         {
             let mut t = txn.open_table(WORD_INDEX)?;
-            for key in word_index_keys(message) {
+            for key in word_index_keys(message, &subkeys.word) {
                 t.remove(key.as_str())?;
             }
         }
@@ -1338,14 +1488,14 @@ impl Store {
             let word_index = txn.open_table(WORD_INDEX)?;
             let mut typo = txn.open_table(TYPO_INDEX)?;
             for token in tokenize(&message.body) {
-                let word_hash = aether_crypto::hash::blake3_hex(token.as_bytes());
+                let word_hash = word_hash(&token, &subkeys.word);
                 let prefix = format!("{word_hash}:");
                 let still_posted = match word_index.range(prefix.as_str()..)?.next() {
                     Some(item) => item?.0.value().starts_with(&prefix),
                     None => false,
                 };
                 if !still_posted {
-                    for (key, _) in typo_token_entries(&token, &subkeys.typo) {
+                    for (key, _) in typo_token_entries(&token, subkeys) {
                         typo.remove(key.as_str())?;
                     }
                 }
@@ -1940,7 +2090,36 @@ impl Store {
     ///
     /// Returns an error if the operation fails.
     pub fn put_media(&self, media: &MediaRecord) -> Result<()> {
-        self.put(MEDIA, &media.id, media)
+        // Value and hash index in one transaction under one
+        // key guard, removing the old hash entry when a
+        // re-stored record's content hash changed — a stale
+        // entry would keep answering hash lookups for bytes
+        // this record no longer holds.
+        let guard = self.lock_key();
+        let old = self.get_with_key::<MediaRecord>(MEDIA, &media.id, &guard)?;
+        let json = Zeroizing::new(serde_json::to_vec(media)?);
+        let mut aad = MEDIA.name().as_bytes().to_vec();
+        aad.push(b':');
+        aad.extend_from_slice(media.id.as_bytes());
+        let ciphertext = encrypt(&guard, &json, &aad)?;
+        let txn = self.db.begin_write()?;
+        {
+            let mut t = txn.open_table(MEDIA)?;
+            t.insert(media.id.as_str(), ciphertext.as_slice())?;
+        }
+        {
+            let mut t = txn.open_table(MEDIA_BY_HASH)?;
+            if let Some(old) = &old
+                && old.blake3_hex != media.blake3_hex
+            {
+                let old_key = format!("{}:{}", old.blake3_hex, old.id);
+                t.remove(old_key.as_str())?;
+            }
+            let key = format!("{}:{}", media.blake3_hex, media.id);
+            t.insert(key.as_str(), media.id.as_bytes())?;
+        }
+        txn.commit()?;
+        Ok(())
     }
 
     /// Get a media record by id.
@@ -1962,10 +2141,22 @@ impl Store {
     ///
     /// Returns an error if the operation fails.
     pub fn get_media_by_hash(&self, blake3_hex: &str) -> Result<Option<MediaRecord>> {
-        let media: Vec<MediaRecord> = self.list(MEDIA)?;
-        Ok(media
-            .into_iter()
-            .find(|record| record.blake3_hex == blake3_hex))
+        // Prefix seek on `media_by_hash`, decrypting only
+        // the candidate record(s) — this used to decrypt
+        // every media record in the store per lookup. The
+        // record's own hash is verified before answering,
+        // so a crafted `blake3_hex` containing `:` cannot
+        // prefix-match another record's entry.
+        let prefix = format!("{blake3_hex}:");
+        for id in self.index_values_with_prefix(MEDIA_BY_HASH, &prefix)? {
+            let id = String::from_utf8_lossy(&id).into_owned();
+            if let Some(record) = self.get_media(&id)?
+                && record.blake3_hex == blake3_hex
+            {
+                return Ok(Some(record));
+            }
+        }
+        Ok(None)
     }
 
     /// Store a reaction (keyed by message + peer + emoji, so one peer
@@ -2060,7 +2251,7 @@ impl Store {
     fn migrate_pending_reaction_keys(&self) -> Result<()> {
         let guard = self.lock_key();
         let entries = self.list_raw(PENDING_REACTIONS, &guard)?;
-        let mut moves: Vec<(String, String, Vec<u8>)> = Vec::new();
+        let mut moves: Vec<(String, String, Zeroizing<Vec<u8>>)> = Vec::new();
         for (key, json) in &entries {
             let record: PendingReactionRecord = serde_json::from_slice(json)?;
             let new_key =
@@ -2094,24 +2285,34 @@ impl Store {
         Ok(())
     }
 
-    /// One-time `word_index` v2 rebuild: v1 entries tokenised on
-    /// bare `is_alphanumeric` (shredding Bengali words at their
-    /// combining marks, so whole-word search never matched them)
-    /// and carried only the message id. When the v2 marker is
-    /// absent, clear the index and rebuild it from the decrypted
-    /// messages with whole-script tokens and
-    /// conversation-carrying values, setting the marker in the
-    /// same transaction — a crash mid-rebuild leaves no marker,
-    /// so the next open simply rebuilds again. With the marker
-    /// present this is one header-table read.
-    fn migrate_word_index_v2(&self) -> Result<()> {
+    /// One-time `word_index` v3 rebuild: v2 entries used a
+    /// plain BLAKE3 of each word — dictionary-reversible
+    /// from the database file alone, leaking the message
+    /// vocabulary — and v1 entries additionally tokenised
+    /// on bare `is_alphanumeric`, shredding Bengali words
+    /// at their combining marks. When the v3 marker is
+    /// absent, clear the word *and* typo indexes (typo
+    /// values are word hashes, so they change format too)
+    /// and rebuild both from the decrypted messages with
+    /// keyed hashes, setting both markers and dropping the
+    /// v2 marker in the same transaction — a crash
+    /// mid-rebuild leaves no v3 marker, so the next open
+    /// simply rebuilds again. With the marker present this
+    /// is one header-table read.
+    fn migrate_word_index_v3(&self) -> Result<()> {
         {
             let txn = self.db.begin_read()?;
             let t = txn.open_table(STORE_HEADER)?;
-            if t.get(WORD_INDEX_V2_KEY)?.is_some() {
+            if t.get(WORD_INDEX_V3_KEY)?.is_some() {
                 return Ok(());
             }
         }
+        // Derive before `list_messages`, which takes the key
+        // lock itself.
+        let subkeys = {
+            let guard = self.lock_key();
+            IndexSubkeys::derive(&guard)
+        };
         let messages = self.list_messages()?;
         let txn = self.db.begin_write()?;
         {
@@ -2119,14 +2320,58 @@ impl Store {
             t.retain(|_, _| false)?;
             for message in &messages {
                 let value = word_index_value(message);
-                for key in word_index_keys(message) {
+                for key in word_index_keys(message, &subkeys.word) {
                     t.insert(key.as_str(), value.as_bytes())?;
                 }
             }
         }
         {
+            let mut t = txn.open_table(TYPO_INDEX)?;
+            t.retain(|_, _| false)?;
+            for message in &messages {
+                for (key, word_hash) in typo_index_entries(message, &subkeys) {
+                    t.insert(key.as_str(), word_hash.as_bytes())?;
+                }
+            }
+        }
+        {
             let mut t = txn.open_table(STORE_HEADER)?;
-            t.insert(WORD_INDEX_V2_KEY, b"1".as_slice())?;
+            t.insert(WORD_INDEX_V3_KEY, b"1".as_slice())?;
+            t.insert(TYPO_INDEX_V1_KEY, b"1".as_slice())?;
+            t.remove(WORD_INDEX_V2_KEY)?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
+    /// One-time `media_by_hash` build: stores written
+    /// before the index existed have no marker, so
+    /// hash lookup would find nothing through it. Build
+    /// it from the decrypted media records and set the
+    /// marker in the same transaction. With the marker
+    /// present this is one header-table read; records
+    /// stored afterwards maintain it in `put_media`.
+    fn migrate_media_by_hash_v1(&self) -> Result<()> {
+        {
+            let txn = self.db.begin_read()?;
+            let t = txn.open_table(STORE_HEADER)?;
+            if t.get(MEDIA_BY_HASH_V1_KEY)?.is_some() {
+                return Ok(());
+            }
+        }
+        let media = self.list_media()?;
+        let txn = self.db.begin_write()?;
+        {
+            let mut t = txn.open_table(MEDIA_BY_HASH)?;
+            t.retain(|_, _| false)?;
+            for record in &media {
+                let key = format!("{}:{}", record.blake3_hex, record.id);
+                t.insert(key.as_str(), record.id.as_bytes())?;
+            }
+        }
+        {
+            let mut t = txn.open_table(STORE_HEADER)?;
+            t.insert(MEDIA_BY_HASH_V1_KEY, b"1".as_slice())?;
         }
         txn.commit()?;
         Ok(())
@@ -2200,9 +2445,9 @@ impl Store {
         }
         // Derive before `list_messages`, which takes the key
         // lock itself.
-        let typo_subkey = {
+        let subkeys = {
             let guard = self.lock_key();
-            typo_index_subkey(&guard)
+            IndexSubkeys::derive(&guard)
         };
         let messages = self.list_messages()?;
         let txn = self.db.begin_write()?;
@@ -2210,7 +2455,7 @@ impl Store {
             let mut t = txn.open_table(TYPO_INDEX)?;
             t.retain(|_, _| false)?;
             for message in &messages {
-                for (key, word_hash) in typo_index_entries(message, &typo_subkey) {
+                for (key, word_hash) in typo_index_entries(message, &subkeys) {
                     t.insert(key.as_str(), word_hash.as_bytes())?;
                 }
             }
@@ -2738,16 +2983,41 @@ impl Store {
                         TRIGRAM_INDEX,
                         TYPO_INDEX,
                         MEDIA_BY_CONV,
+                        MEDIA_BY_HASH,
                     ]
                     .iter(),
                 ) {
+                    // retain, not collect-then-remove: clearing
+                    // a large store must not allocate every
+                    // key in it first.
                     let mut t = txn.open_table(*table)?;
-                    let keys: Vec<String> = t
-                        .iter()?
-                        .map(|item| item.map(|(k, _)| k.value().to_string()))
-                        .collect::<std::result::Result<_, _>>()?;
-                    for key in keys {
-                        t.remove(key.as_str())?;
+                    t.retain(|_, _| false)?;
+                }
+            }
+            let subkeys = IndexSubkeys::derive(&guard);
+            if !replace {
+                // Overwritten messages/media must lose their
+                // old index entries first, or search keeps
+                // finding replaced bodies and hash lookup
+                // keeps answering for replaced media.
+                if let Some(rows) = tables.get(MESSAGES.name()) {
+                    for (key, _) in rows {
+                        if let Some(old) =
+                            Self::existing_record::<MessageRecord>(&txn, MESSAGES, key, &guard)?
+                        {
+                            Self::remove_message_indexes(&txn, &old, &subkeys)?;
+                        }
+                    }
+                }
+                if let Some(rows) = tables.get(MEDIA.name()) {
+                    let mut index = txn.open_table(MEDIA_BY_HASH)?;
+                    for (key, _) in rows {
+                        if let Some(old) =
+                            Self::existing_record::<MediaRecord>(&txn, MEDIA, key, &guard)?
+                        {
+                            let old_key = format!("{}:{}", old.blake3_hex, old.id);
+                            index.remove(old_key.as_str())?;
+                        }
                     }
                 }
             }
@@ -2757,7 +3027,7 @@ impl Store {
                 };
                 let mut t = txn.open_table(table)?;
                 for (key, value) in rows {
-                    let json = serde_json::to_vec(value)?;
+                    let json = Zeroizing::new(serde_json::to_vec(value)?);
                     let mut aad = table.name().as_bytes().to_vec();
                     aad.push(b':');
                     aad.extend_from_slice(key.as_bytes());
@@ -2767,10 +3037,17 @@ impl Store {
                 }
             }
             if let Some(rows) = tables.get(MESSAGES.name()) {
-                let subkeys = IndexSubkeys::derive(&guard);
                 for (_, value) in rows {
                     let message: MessageRecord = serde_json::from_value(value.clone())?;
                     Self::insert_message_indexes(&txn, &message, &subkeys)?;
+                }
+            }
+            if let Some(rows) = tables.get(MEDIA.name()) {
+                let mut index = txn.open_table(MEDIA_BY_HASH)?;
+                for (_, value) in rows {
+                    let media: MediaRecord = serde_json::from_value(value.clone())?;
+                    let key = format!("{}:{}", media.blake3_hex, media.id);
+                    index.insert(key.as_str(), media.id.as_bytes())?;
                 }
             }
         }
@@ -2810,8 +3087,9 @@ impl Store {
                 let mut aad = table.name().as_bytes().to_vec();
                 aad.push(b':');
                 aad.extend_from_slice(key.as_bytes());
-                let json =
-                    decrypt(&guard, ciphertext.value(), &aad).map_err(crate::StoreError::from)?;
+                let json = Zeroizing::new(
+                    decrypt(&guard, ciphertext.value(), &aad).map_err(crate::StoreError::from)?,
+                );
                 visit(table.name(), key, &json).map_err(BackupStreamError::Callback)?;
                 visited += 1;
             }
@@ -2850,6 +3128,7 @@ impl Store {
                     TRIGRAM_INDEX,
                     TYPO_INDEX,
                     MEDIA_BY_CONV,
+                    MEDIA_BY_HASH,
                 ]
                 .iter(),
             ) {
@@ -2926,13 +3205,35 @@ impl BackupRowWriter<'_> {
             .iter()
             .find(|t| t.name() == table)
             .ok_or_else(|| crate::StoreError::Invalid(format!("unknown backup table {table}")))?;
-        // Validate message rows before writing anything, so a
-        // malformed row cannot leave a value without indexes.
+        // Validate message/media rows before writing
+        // anything, so a malformed row cannot leave a value
+        // without indexes.
         let message = if table == MESSAGES.name() {
             Some(serde_json::from_slice::<MessageRecord>(json)?)
         } else {
             None
         };
+        let media = if table == MEDIA.name() {
+            Some(serde_json::from_slice::<MediaRecord>(json)?)
+        } else {
+            None
+        };
+        // An overwritten record loses its old index entries
+        // first (see `Store::existing_record`).
+        if message.is_some()
+            && let Some(old) =
+                Store::existing_record::<MessageRecord>(self.txn, MESSAGES, key, &self.store_key)?
+        {
+            Store::remove_message_indexes(self.txn, &old, &self.subkeys)?;
+        }
+        if media.is_some()
+            && let Some(old) =
+                Store::existing_record::<MediaRecord>(self.txn, MEDIA, key, &self.store_key)?
+        {
+            let mut index = self.txn.open_table(MEDIA_BY_HASH)?;
+            let old_key = format!("{}:{}", old.blake3_hex, old.id);
+            index.remove(old_key.as_str())?;
+        }
         let mut aad = table.as_bytes().to_vec();
         aad.push(b':');
         aad.extend_from_slice(key.as_bytes());
@@ -2943,6 +3244,11 @@ impl BackupRowWriter<'_> {
         }
         if let Some(message) = &message {
             Store::insert_message_indexes(self.txn, message, &self.subkeys)?;
+        }
+        if let Some(media) = &media {
+            let mut index = self.txn.open_table(MEDIA_BY_HASH)?;
+            let index_key = format!("{}:{}", media.blake3_hex, media.id);
+            index.insert(index_key.as_str(), media.id.as_bytes())?;
         }
         self.written += 1;
         Ok(())
