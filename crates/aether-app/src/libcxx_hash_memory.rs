@@ -315,7 +315,7 @@ fn cityhash64(data: &[u8]) -> u64 {
 /// mangled name is `_ZNSt6__ndk113__hash_memoryEPKvm`. The prebuilt
 /// Skia binary references it as undefined; NDK 27.2's libc++ neither
 /// declares nor defines it, so the app's own library must. On
-/// AArch64 Android `size_t` is `unsigned long` (64-bit) and the C++
+/// `AArch64` Android `size_t` is `unsigned long` (64-bit) and the C++
 /// calling convention for `(const void*, size_t) -> size_t` is the
 /// same as C, so an `extern "C"` function with this signature binds
 /// exactly.

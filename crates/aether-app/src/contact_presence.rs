@@ -139,8 +139,7 @@ pub fn presence_privacy(state: &AppState) -> PresencePrivacy {
     match state
         .extra_settings
         .lock()
-        .map(|guard| guard.presence_privacy.clone())
-        .unwrap_or_default()
+        .map_or_default(|guard| guard.presence_privacy.clone())
         .as_str()
     {
         "everyone" => PresencePrivacy::Everyone,
@@ -220,8 +219,7 @@ pub fn request_contact(state: &AppState, peer_id: &str, conversation_id: Uuid) {
     let display_name = state
         .store
         .settings()
-        .map(|settings| settings.display_name)
-        .unwrap_or_default();
+        .map_or_default(|settings| settings.display_name);
     let frame = state.contact_book.lock().ok().and_then(|mut book| {
         // Keep the conversation the app already created for
         // this peer when the book is fresh: seed via request,
@@ -438,25 +436,21 @@ fn refresh_ui(state: &Arc<AppState>, weak: &Weak<AppWindow>) {
 /// Pending incoming requests for the contacts UI (Signal
 /// message-requests style), oldest first, EN/BN labels.
 pub fn refresh_pending_contacts(app: &AppWindow, state: &AppState) {
-    let items: Vec<PendingContactItem> = state
-        .contact_book
-        .lock()
-        .map(|book| {
-            book.pending_incoming()
-                .into_iter()
-                .map(|entry| PendingContactItem {
-                    name: SharedString::from(
-                        entry
-                            .display_name
-                            .clone()
-                            .unwrap_or_else(|| display_name_for(state, &entry.peer_id)),
-                    ),
-                    peer_id: SharedString::from(entry.peer_id.clone()),
-                    greeting: SharedString::from(entry.greeting.clone().unwrap_or_default()),
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let items: Vec<PendingContactItem> = state.contact_book.lock().map_or_default(|book| {
+        book.pending_incoming()
+            .into_iter()
+            .map(|entry| PendingContactItem {
+                name: SharedString::from(
+                    entry
+                        .display_name
+                        .clone()
+                        .unwrap_or_else(|| display_name_for(state, &entry.peer_id)),
+                ),
+                peer_id: SharedString::from(entry.peer_id.clone()),
+                greeting: SharedString::from(entry.greeting.clone().unwrap_or_default()),
+            })
+            .collect()
+    });
     app.set_pending_contacts(ModelRc::new(VecModel::from(items)));
 }
 

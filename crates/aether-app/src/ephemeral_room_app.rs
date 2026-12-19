@@ -4,7 +4,7 @@
 //! (core: `aether_messaging::ephemeral_room`) wrapping the
 //! permanent invite, valid for the expiry-picker preset the
 //! issuer chose (`ROOM_TTL_PRESETS_MILLIS`, default
-//! [`DEFAULT_ROOM_TTL_MILLIS`]) and redeemable exactly once.
+//! `DEFAULT_ROOM_TTL_MILLIS`) and redeemable exactly once.
 //! The choice is session-only: every launch starts back at
 //! the 10-minute default, so a long-lived QR is always a
 //! deliberate per-room decision, never a sticky setting.
@@ -22,8 +22,8 @@ use std::sync::{Arc, Mutex};
 
 use aether_messaging::envelope::CustomFrame;
 use aether_messaging::ephemeral_room::{
-    DEFAULT_ROOM_TTL_MILLIS, EphemeralRoomBook, EphemeralRoomInvite, EphemeralRoomOutcome,
-    EphemeralRoomRedeemFrame, EphemeralRoomState, is_room_ttl_preset,
+    EphemeralRoomBook, EphemeralRoomInvite, EphemeralRoomOutcome, EphemeralRoomRedeemFrame,
+    EphemeralRoomState, is_room_ttl_preset,
 };
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel, Weak};
 use tracing::{info, warn};
@@ -40,7 +40,9 @@ const APP_STATE_ROOM_BOOK: &str = "ephemeral_room_book";
 static BOOK: Mutex<Option<EphemeralRoomBook>> = Mutex::new(None);
 
 fn with_book<R>(state: &AppState, f: impl FnOnce(&mut EphemeralRoomBook) -> R) -> R {
-    let mut guard = BOOK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut guard = BOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if guard.is_none() {
         *guard = Some(
             state
@@ -67,7 +69,7 @@ static PERMANENT_INVITE: Mutex<Option<String>> = Mutex::new(None);
 pub fn permanent_invite() -> Option<String> {
     PERMANENT_INVITE
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone()
 }
 
@@ -79,7 +81,7 @@ fn ttl_label(state: &AppState, ttl_millis: u64) -> &'static str {
         3_600_000 => tr(state, "1 hour", "১ ঘণ্টা"),
         86_400_000 => tr(state, "1 day", "১ দিন"),
         604_800_000 => tr(state, "7 days", "৭ দিন"),
-        DEFAULT_ROOM_TTL_MILLIS | _ => tr(state, "10 minutes", "১০ মিনিট"),
+        _ => tr(state, "10 minutes", "১০ মিনিট"),
     }
 }
 

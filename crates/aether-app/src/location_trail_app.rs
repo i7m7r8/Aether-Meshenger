@@ -121,9 +121,11 @@ impl SavedGeofence {
         self.conversation_id == other.conversation_id
             && self.peer_id == other.peer_id
             && self.label == other.label
-            && self.lat == other.lat
-            && self.lon == other.lon
-            && self.radius_m == other.radius_m
+            // Exact duplicate detection, not approximate
+            // equality: compare bit patterns.
+            && self.lat.to_bits() == other.lat.to_bits()
+            && self.lon.to_bits() == other.lon.to_bits()
+            && self.radius_m.to_bits() == other.radius_m.to_bits()
             && self.trigger_code == other.trigger_code
     }
 }
@@ -238,10 +240,10 @@ pub(crate) fn attach_saved_geofences(
     let mut attached = 0;
     if let Ok(mut tracker) = state.location_tracker.lock() {
         for entry in saved {
-            if let Some(fence) = entry.to_fence() {
-                if tracker.add_geofence(share_id, fence) {
-                    attached += 1;
-                }
+            if let Some(fence) = entry.to_fence()
+                && tracker.add_geofence(share_id, fence)
+            {
+                attached += 1;
             }
         }
     }
@@ -618,19 +620,16 @@ pub(crate) fn refresh_saved_trail_items(app: &AppWindow, state: &AppState) {
                 detail: SharedString::from(detail),
                 has_map: map.is_some(),
                 map_note: SharedString::from(
-                    map.as_ref()
-                        .map(|render| render.note.clone())
-                        .unwrap_or_default(),
+                    map.as_ref().map_or_default(|render| render.note.clone()),
                 ),
-                map: map.map(|render| render.image).unwrap_or_default(),
+                map: map.map_or_default(|render| render.image),
                 has_profile: profile.is_some(),
                 profile_note: SharedString::from(
                     profile
                         .as_ref()
-                        .map(|render| render.note.clone())
-                        .unwrap_or_default(),
+                        .map_or_default(|render| render.note.clone()),
                 ),
-                profile: profile.map(|render| render.image).unwrap_or_default(),
+                profile: profile.map_or_default(|render| render.image),
             });
         }
     }
@@ -761,10 +760,10 @@ pub(crate) fn trail_text(trail: Option<&LocationTrail>, bn: bool, now: u64) -> S
     } else {
         format!("Trail: {} points · {distance_text}", trail.received())
     }];
-    if let Some(speed) = trail.current_speed_mps(now) {
-        if speed >= 0.5 {
-            parts.push(format!("{:.0} km/h", speed * 3.6));
-        }
+    if let Some(speed) = trail.current_speed_mps(now)
+        && speed >= 0.5
+    {
+        parts.push(format!("{:.0} km/h", speed * 3.6));
     }
     if let Some(heading) = trail.heading_deg() {
         parts.push(compass_label(heading, bn).to_string());
@@ -784,6 +783,9 @@ pub(crate) struct TrailMapRender {
 /// aspect, so the scale is uniform on both axes.
 const MAP_WIDTH: u32 = 640;
 const MAP_HEIGHT: u32 = 320;
+const N_BITMAP: [&str; 7] = [
+    "#...#", "##..#", "#.#.#", "#..##", "#...#", "#...#", "#...#",
+];
 
 type Rgba = (u8, u8, u8, u8);
 const GRID: Rgba = (128, 128, 128, 70);
@@ -794,10 +796,10 @@ const FENCE: Rgba = (217, 119, 6, 255);
 const INK: Rgba = (128, 128, 128, 255);
 
 fn blend(pixels: &mut [u8], x: i32, y: i32, colour: Rgba) {
-    if x < 0 || y < 0 || x >= MAP_WIDTH as i32 || y >= MAP_HEIGHT as i32 {
+    if x < 0 || y < 0 || x >= MAP_WIDTH.cast_signed() || y >= MAP_HEIGHT.cast_signed() {
         return;
     }
-    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // clamped/bounded above
+    #[expect(clippy::cast_sign_loss)] // clamped/bounded above
     let idx = ((y as u32 * MAP_WIDTH + x as u32) * 4) as usize;
     let alpha = u32::from(colour.3);
     for (channel, value) in [colour.0, colour.1, colour.2].into_iter().enumerate() {
@@ -809,9 +811,13 @@ fn blend(pixels: &mut [u8], x: i32, y: i32, colour: Rgba) {
 }
 
 fn disc(pixels: &mut [u8], cx: f64, cy: f64, radius: f64, colour: Rgba) {
-    let r = radius.ceil() as i32;
-    for y in (cy as i32 - r)..=(cy as i32 + r) {
-        for x in (cx as i32 - r)..=(cx as i32 + r) {
+    // Pixel coordinates are bounded by the fixed map raster;
+    // saturating conversion keeps out-of-range centres safe.
+    #[expect(clippy::cast_possible_truncation)] // map-bounded pixel geometry
+    let to_px = |v: f64| i32::try_from(v.round() as i64).unwrap_or(i32::MAX);
+    let r = to_px(radius.ceil());
+    for y in (to_px(cy) - r)..=(to_px(cy) + r) {
+        for x in (to_px(cx) - r)..=(to_px(cx) + r) {
             if (f64::from(x) - cx).hypot(f64::from(y) - cy) <= radius {
                 blend(pixels, x, y, colour);
             }
@@ -866,6 +872,7 @@ fn thick_line(pixels: &mut [u8], from: (f64, f64), to: (f64, f64), radius: f64, 
 /// scale bar. No tiles exist to draw and none are fetched —
 /// the background stays transparent grid, honestly empty
 /// where a street map would show roads we do not have.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn render_rgba(
     trail: &LocationTrail,
     fences: &[aether_messaging::location_trail::GeofenceWatch],
@@ -906,16 +913,17 @@ fn render_rgba(
         disc(&mut pixels, cx, cy, 3.0, FENCE);
     }
     let points = trail.points();
-    if let Some(current) = points.last() {
+    if let Some(current) = points.last()
+        && current.accuracy_meters < aether_messaging::MAX_LOCATION_ACCURACY_METERS
+    {
         // Accuracy disc, clipped by the canvas. A manual
         // point's unknown accuracy is not drawn as a fake
         // precise circle.
-        if current.accuracy_meters < aether_messaging::MAX_LOCATION_ACCURACY_METERS {
-            let (cx, cy) = px(current.lat, current.lon);
-            let radius_px = current.accuracy_meters / map.width_m * f64::from(MAP_WIDTH);
-            if radius_px > 6.0 {
-                disc(&mut pixels, cx, cy, radius_px.min(320.0), TRAIL_SOFT);
-            }
+
+        let (cx, cy) = px(current.lat, current.lon);
+        let radius_px = current.accuracy_meters / map.width_m * f64::from(MAP_WIDTH);
+        if radius_px > 6.0 {
+            disc(&mut pixels, cx, cy, radius_px.min(320.0), TRAIL_SOFT);
         }
     }
     // Trail polyline through every kept point, oldest first.
@@ -960,9 +968,6 @@ fn render_rgba(
     thick_line(&mut pixels, (nx, ny - 14.0), (nx - 6.0, ny - 2.0), 1.8, INK);
     thick_line(&mut pixels, (nx, ny - 14.0), (nx + 6.0, ny - 2.0), 1.8, INK);
     // Tiny "N" under the arrow (5x7 bitmap, 2 px cells).
-    const N_BITMAP: [&str; 7] = [
-        "#...#", "##..#", "#.#.#", "#..##", "#...#", "#...#", "#...#",
-    ];
     for (row, line) in N_BITMAP.iter().enumerate() {
         for (col, cell) in line.chars().enumerate() {
             if cell == '#' {
@@ -1048,6 +1053,7 @@ const PROFILE_HEIGHT: u32 = 160;
 /// source honestly: GPS altitude / GPX elevation is
 /// approximate, and the coverage count says how many of the
 /// kept points the profile rests on.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub(crate) fn elevation_profile_render(
     trail: Option<&LocationTrail>,
     bn: bool,
@@ -1060,7 +1066,7 @@ pub(crate) fn elevation_profile_render(
     // flat trail still gets a 10 m span so jitter does not
     // draw as a mountain range.
     let span = (profile.max_m - profile.min_m).max(10.0);
-    let mid = (profile.max_m + profile.min_m) / 2.0;
+    let mid = f64::midpoint(profile.max_m, profile.min_m);
     let (lo, hi) = (mid - span * 0.62, mid + span * 0.62);
     let total_distance = profile
         .samples
@@ -1531,9 +1537,9 @@ fn export_trail_gpx(
                 std::fs::create_dir_all(&scratch_dir)?;
                 let file = std::fs::File::create(&path)?;
                 let mut writer = std::io::BufWriter::new(file);
-                let stats = write_gpx(&trail, options, &mut writer)?;
+                let gpx_stats = write_gpx(&trail, options, &mut writer)?;
                 std::io::Write::flush(&mut writer)?;
-                Ok(stats)
+                Ok(gpx_stats)
             })();
         if written.is_err() {
             // A refused/failed export leaves no plaintext
@@ -1569,17 +1575,17 @@ fn export_trail_gpx(
                         "The GPX file could not be created.".to_string()
                     }
                 }
-                Ok(stats) => {
+                Ok(gpx_stats) => {
                     let summary = gpx_privacy_summary(options, bn);
                     let counts = if bn {
                         format!(
                             "{}টি পয়েন্ট, {}টি বাদ",
-                            stats.points_written, stats.points_omitted
+                            gpx_stats.points_written, gpx_stats.points_omitted
                         )
                     } else {
                         format!(
                             "{} points, {} omitted",
-                            stats.points_written, stats.points_omitted
+                            gpx_stats.points_written, gpx_stats.points_omitted
                         )
                     };
                     if share {
@@ -1861,16 +1867,16 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
         if book.remove(fence_id) {
             save_book(&state_clone, &book);
         }
-        if let Some(conversation_id) = open_conversation_id(&state_clone) {
-            if let Ok(mut tracker) = state_clone.location_tracker.lock() {
-                let ids: Vec<Uuid> = tracker
-                    .active_for(conversation_id, now_millis())
-                    .iter()
-                    .map(|share| share.share_id)
-                    .collect();
-                for share_id in ids {
-                    tracker.remove_geofence(share_id, fence_id);
-                }
+        if let Some(conversation_id) = open_conversation_id(&state_clone)
+            && let Ok(mut tracker) = state_clone.location_tracker.lock()
+        {
+            let ids: Vec<Uuid> = tracker
+                .active_for(conversation_id, now_millis())
+                .iter()
+                .map(|share| share.share_id)
+                .collect();
+            for share_id in ids {
+                tracker.remove_geofence(share_id, fence_id);
             }
         }
         crate::refresh_messages(&app, &state_clone);
@@ -2161,8 +2167,7 @@ pub(crate) fn spawn_share_updates(
             let precision = state
                 .location_tracker
                 .lock()
-                .map(|tracker| tracker.precision(share_id))
-                .unwrap_or_default();
+                .map_or_default(|tracker| tracker.precision(share_id));
             let fix = precision.apply(fix);
             let mut updated: LiveLocationShare = share;
             if updated.update_location_from_fix(fix, now_millis()).is_err() {
@@ -2207,6 +2212,8 @@ mod tests {
 
     #[test]
     fn trail_and_alert_text_en_bn() {
+        use aether_messaging::location_trail::{Geofence, GeofenceTrigger, GeofenceWatch};
+
         assert_eq!(trail_text(None, false, 0), "");
         let mut trail = LocationTrail::new();
         let point = |lat: f64, at: u64| TrailPoint {
@@ -2223,7 +2230,7 @@ mod tests {
         let en = trail_text(Some(&trail), false, 130_000);
         assert!(en.contains("2 points"), "{en}");
         assert!(en.contains("km"), "{en}");
-        assert!(en.contains("N"), "{en}");
+        assert!(en.contains('N'), "{en}");
         let bn = trail_text(Some(&trail), true, 130_000);
         assert!(bn.contains("ট্রেইল"), "{bn}");
         assert_eq!(
@@ -2234,7 +2241,6 @@ mod tests {
         assert_eq!(fence_text(&[], false), "");
         // Multiple fences on one share list side by side,
         // each with its own radius/trigger, EN and BN.
-        use aether_messaging::location_trail::{Geofence, GeofenceTrigger, GeofenceWatch};
         let watches = vec![
             GeofenceWatch::new(
                 Geofence::new(
@@ -2297,7 +2303,9 @@ mod tests {
         // Trail cobalt and fence amber actually rasterised.
         let has_colour = |want: Rgba| {
             pixels
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .any(|px| px[0] == want.0 && px[1] == want.1 && px[2] == want.2 && px[3] == 255)
         };
         assert!(has_colour(TRAIL), "trail polyline missing");
@@ -2420,7 +2428,7 @@ mod tests {
         assert!(book.remove(home_id));
         assert!(!book.remove(home_id));
         assert_eq!(book.clear_conversation(conv), 2);
-        assert!(book.fences.is_empty());
+        assert_eq!(book.fences.len(), 0);
     }
     #[test]
     fn saved_trail_book_is_opt_in_and_off_deletes_all() {
@@ -2451,7 +2459,7 @@ mod tests {
         let mut book = TrailBook::default();
         assert!(!book.enabled);
         assert!(!book.upsert(saved(vec![point(23.8103, 0)])));
-        assert!(book.trails.is_empty());
+        assert_eq!(book.trails.len(), 0);
         // Opt in: snapshot saves, unchanged points skip,
         // a new kept point replaces the same share's row.
         book.enabled = true;
@@ -2475,13 +2483,14 @@ mod tests {
         assert_eq!(dirty.sanitised().trails.len(), 1);
         let mut off = back.clone();
         off.enabled = false;
-        assert!(off.sanitised().trails.is_empty());
+        assert_eq!(off.sanitised().trails.len(), 0);
         // Remove one, then off deletes everything.
         assert!(book.remove(share));
         assert!(!book.remove(share));
         assert!(book.upsert(saved(vec![point(23.8103, 0)])));
         assert_eq!(book.disable_and_clear(), 1);
-        assert!(!book.enabled && book.trails.is_empty());
+        assert!(!book.enabled);
+        assert_eq!(book.trails.len(), 0);
     }
     #[test]
     fn gpx_options_default_private_and_refuse_unknown_codes() {

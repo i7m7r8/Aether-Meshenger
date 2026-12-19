@@ -112,7 +112,7 @@ pub fn apply_tone(emoji: &str, tone: i32, tone_capable: bool) -> String {
     if emoji.chars().any(|c| TONES.contains(&c)) {
         return emoji.to_string();
     }
-    let modifier = TONES[(tone - 1) as usize];
+    let modifier = TONES[usize::try_from(tone - 1).unwrap_or(0)];
     let bases = tone_bases();
     let mut out = String::with_capacity(emoji.len() + 4);
     let mut chars = emoji.chars().peekable();
@@ -411,13 +411,12 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
         // Keep an open Recents tab honest after a pick; other
         // tabs do not reorder, so no grid rebuild (no jank
         // while tapping several emoji into a draft).
-        if let Some(app) = weak.upgrade() {
-            if app.get_emoji_sheet_visible()
-                && app.get_emoji_sheet_category() == CATEGORY_RECENTS
-                && app.get_emoji_sheet_search().is_empty()
-            {
-                refresh(&app, &state_clone);
-            }
+        if let Some(app) = weak.upgrade()
+            && app.get_emoji_sheet_visible()
+            && app.get_emoji_sheet_category() == CATEGORY_RECENTS
+            && app.get_emoji_sheet_search().is_empty()
+        {
+            refresh(&app, &state_clone);
         }
     });
 
@@ -477,7 +476,7 @@ mod tests {
         for (emoji, name, _, _) in EMOJI_CATALOG {
             assert!(seen.insert(*emoji), "duplicate {emoji}");
             assert!(!emoji.chars().any(|c| TONES.contains(&c)), "{emoji}");
-            assert!(!name.is_empty());
+            assert_ne!(*name, "");
         }
     }
 

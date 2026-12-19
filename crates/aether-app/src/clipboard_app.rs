@@ -106,10 +106,10 @@ pub fn set_clear_secs(secs: u32) {
     // Supersede any timer armed under the old setting.
     let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     if secs == 0 {
-        if let Ok(mut guard) = PENDING.lock() {
-            if let Some(mut pending) = guard.take() {
-                pending.hash.zeroize();
-            }
+        if let Ok(mut guard) = PENDING.lock()
+            && let Some(mut pending) = guard.take()
+        {
+            pending.hash.zeroize();
         }
         return;
     }
@@ -186,13 +186,13 @@ pub fn schedule_auto_clear(copied_text: &str) {
     let secs = clear_secs();
     let expected_hash = aether_crypto::blake3_hex(copied_text.as_bytes());
     let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-    if let Ok(mut guard) = PENDING.lock() {
-        if let Some(mut old) = guard.replace(Pending {
+    if let Ok(mut guard) = PENDING.lock()
+        && let Some(mut old) = guard.replace(Pending {
             hash: expected_hash.clone(),
             copied_at: Instant::now(),
-        }) {
-            old.hash.zeroize();
-        }
+        })
+    {
+        old.hash.zeroize();
     }
     if secs == 0 {
         // "Never": no timer, but the pending record stays

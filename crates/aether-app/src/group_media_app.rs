@@ -273,7 +273,7 @@ fn pair_keys(state: &AppState, from: &str, to: &str) -> Option<PairKeys> {
 /// Node-loop tick (throttled): keeper publish/re-seed/ack for
 /// our deposits, then fetch deposits addressed to us.
 /// Returns true when a message row changed.
-pub(crate) async fn tick(state: &Arc<AppState>) -> bool {
+pub(crate) fn tick(state: &Arc<AppState>) -> bool {
     let now = now_millis();
     let last = LAST_TICK_MILLIS.load(Ordering::Relaxed);
     if now.saturating_sub(last) < TICK_INTERVAL_MILLIS {
@@ -830,11 +830,12 @@ async fn fetch_chunks(
     manifest: &GroupMediaManifest,
     spool: &std::path::Path,
 ) -> bool {
+    // Bounded concurrency window; results written in order.
+    const WINDOW: u64 = 32;
+
     let Ok(mut file) = std::fs::File::create(spool) else {
         return false;
     };
-    // Bounded concurrency window; results written in order.
-    const WINDOW: u64 = 32;
     let mut index = 0u64;
     while index < manifest.chunk_count {
         let batch_end = (index + WINDOW).min(manifest.chunk_count);

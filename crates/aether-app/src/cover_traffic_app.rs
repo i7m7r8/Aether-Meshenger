@@ -25,9 +25,10 @@ use crate::{AppState, NodeRequest, is_blocked, now_millis};
 static SCHEDULER: Mutex<Option<CoverScheduler>> = Mutex::new(None);
 
 fn os_random<const N: usize>() -> [u8; N] {
-    let mut bytes = [0u8; N];
     // Same SysRng path as the crypto crate (rand 0.10).
     use rand::TryRng as _;
+
+    let mut bytes = [0u8; N];
     let _ = rand::rngs::SysRng.try_fill_bytes(&mut bytes);
     bytes
 }
@@ -119,9 +120,9 @@ pub(crate) fn tick(state: &std::sync::Arc<AppState>) {
 /// Record real outbound activity so cover only fills true
 /// silence. Called from the message-send paths.
 pub(crate) fn note_real_traffic() {
-    if let Ok(mut slot) = SCHEDULER.lock() {
-        if let Some(scheduler) = slot.as_mut() {
-            scheduler.note_real_traffic(now_millis());
-        }
+    if let Ok(mut slot) = SCHEDULER.lock()
+        && let Some(scheduler) = slot.as_mut()
+    {
+        scheduler.note_real_traffic(now_millis());
     }
 }

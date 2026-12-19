@@ -176,24 +176,22 @@ pub fn status_text(state: &AppState) -> (String, String) {
 pub fn refresh(app: &AppWindow, state: &AppState) {
     let (en, bn) = status_text(state);
     app.set_linked_devices_status(SharedString::from(tr(state, &en, &bn).to_string()));
-    let items: Vec<LinkedDeviceItem> = load_book(state)
-        .map(|book| {
-            book.list
-                .devices
-                .iter()
-                .map(|d| LinkedDeviceItem {
-                    device_id: SharedString::from(d.device_id.clone()),
-                    name: SharedString::from(d.name.clone()),
-                    detail: SharedString::from(if d.primary {
-                        tr(state, "Primary device", "প্রধান ডিভাইস").to_string()
-                    } else {
-                        tr(state, "Linked device", "লিংক করা ডিভাইস").to_string()
-                    }),
-                    primary: d.primary,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let items: Vec<LinkedDeviceItem> = load_book(state).map_or_default(|book| {
+        book.list
+            .devices
+            .iter()
+            .map(|d| LinkedDeviceItem {
+                device_id: SharedString::from(d.device_id.clone()),
+                name: SharedString::from(d.name.clone()),
+                detail: SharedString::from(if d.primary {
+                    tr(state, "Primary device", "প্রধান ডিভাইস").to_string()
+                } else {
+                    tr(state, "Linked device", "লিংক করা ডিভাইস").to_string()
+                }),
+                primary: d.primary,
+            })
+            .collect()
+    });
     app.set_linked_devices(ModelRc::new(VecModel::from(items)));
 }
 
@@ -429,16 +427,14 @@ pub fn own_other_device_ids(state: &AppState) -> Vec<String> {
 
 /// Own other devices from our signed list.
 fn own_other_devices(state: &AppState) -> Vec<String> {
-    load_book(state)
-        .map(|book| {
-            book.list
-                .devices
-                .iter()
-                .map(|d| d.device_id.clone())
-                .filter(|id| id != &state.local_peer_id)
-                .collect()
-        })
-        .unwrap_or_default()
+    load_book(state).map_or_default(|book| {
+        book.list
+            .devices
+            .iter()
+            .map(|d| d.device_id.clone())
+            .filter(|id| id != &state.local_peer_id)
+            .collect()
+    })
 }
 
 /// Broadcast our signed list to own devices and every known
@@ -1029,9 +1025,8 @@ fn refresh_ui(state: &Arc<AppState>, weak: &Weak<AppWindow>) {
 fn park_pending_sync(state: &AppState, message_id: &str, held: PendingSync) {
     let mut pending = load_pending_sync(state);
     let keep = match (pending.get(message_id), &held) {
-        (Some(PendingSync::DeleteForMe { .. }), _) => false,
         (Some(PendingSync::Delete { .. }), PendingSync::DeleteForMe { .. }) => true,
-        (Some(PendingSync::Delete { .. }), _) => false,
+        (Some(PendingSync::DeleteForMe { .. } | PendingSync::Delete { .. }), _) => false,
         (
             Some(PendingSync::Edit {
                 edited_millis: held_millis,
@@ -1798,8 +1793,7 @@ pub fn handle_frame(
                             let editing = state
                                 .editing_message_id
                                 .lock()
-                                .ok()
-                                .is_some_and(|guard| guard.is_some());
+                                .is_ok_and(|guard| guard.is_some());
                             if is_current && !editing {
                                 app.set_composer_sendable(!body.trim().is_empty());
                                 app.set_message_input(SharedString::from(body));
@@ -1908,7 +1902,7 @@ pub fn handle_frame(
                 return true;
             }
             let Ok(remote) =
-                serde_json::from_str::<aether_messaging::read_state::ReadStateBook>(&book_json)
+                serde_json::from_str::<aether_messaging::read_state::ReadStateBook>(book_json)
             else {
                 warn!("sync-read-state malformed book; dropped");
                 return true;
@@ -2015,6 +2009,6 @@ mod tests {
             fan_out_targets("peer", None, "me"),
             vec!["peer".to_string()]
         );
-        assert!(fan_out_targets("me", None, "me").is_empty());
+        assert_eq!(fan_out_targets("me", None, "me").len(), 0);
     }
 }

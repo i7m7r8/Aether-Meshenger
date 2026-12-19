@@ -707,8 +707,7 @@ fn apply_statement_text_inner(
         let fingerprints = state
             .expected_fingerprints
             .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_default();
+            .map_or_default(|guard| guard.clone());
         let text: std::collections::HashMap<String, String> = peers
             .iter()
             .map(|(id, addr)| {

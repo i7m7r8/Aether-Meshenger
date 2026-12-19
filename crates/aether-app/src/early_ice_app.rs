@@ -95,8 +95,7 @@ impl EarlyIceBuffer {
         self.prune(now_millis);
         self.peers
             .remove(peer_id)
-            .map(|queue| queue.into_iter().map(|entry| entry.json).collect())
-            .unwrap_or_default()
+            .map_or_default(|queue| queue.into_iter().map(|entry| entry.json).collect())
     }
 
     /// Drop everything held for `peer_id` (hangup, decline,
@@ -147,7 +146,7 @@ mod tests {
         assert_eq!(buffer.len("alice"), 3);
         assert_eq!(buffer.take("alice", 2_000), ["host", "srflx", "relay"]);
         assert_eq!(buffer.len("alice"), 0);
-        assert!(buffer.take("alice", 2_000).is_empty());
+        assert_eq!(buffer.take("alice", 2_000).len(), 0);
     }
 
     #[test]

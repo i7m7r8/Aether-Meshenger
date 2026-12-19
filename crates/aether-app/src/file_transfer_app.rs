@@ -107,14 +107,13 @@ fn available_memory_bytes() -> u64 {
         return FALLBACK_AVAILABLE_BYTES;
     };
     for line in meminfo.lines() {
-        if let Some(rest) = line.strip_prefix("MemAvailable:") {
-            if let Some(kib) = rest
+        if let Some(rest) = line.strip_prefix("MemAvailable:")
+            && let Some(kib) = rest
                 .split_whitespace()
                 .next()
                 .and_then(|value| value.parse::<u64>().ok())
-            {
-                return kib.saturating_mul(1024);
-            }
+        {
+            return kib.saturating_mul(1024);
         }
     }
     FALLBACK_AVAILABLE_BYTES
@@ -214,7 +213,7 @@ impl DiskReassembler {
     /// # Errors
     /// Shape mismatch, or the spool cannot be written (disk
     /// full is reported, never silently buffered in RAM).
-    pub fn accept(&mut self, chunk: Chunk) -> Result<(), String> {
+    pub fn accept(&mut self, chunk: &Chunk) -> Result<(), String> {
         if chunk.transfer_id != self.transfer_id
             || chunk.total != self.total
             || chunk.index >= self.total
@@ -617,7 +616,7 @@ impl<H> TransferPool<H> {
     pub fn accept_chunk(
         &mut self,
         peer_id: &str,
-        chunk: Chunk,
+        chunk: &Chunk,
         now: Instant,
     ) -> Result<ChunkOutcome, Reject> {
         if chunk.total == 0 {
@@ -688,7 +687,7 @@ mod tests {
         // every legitimate transfer is queued, none refused.
         for peer in 0..20 {
             for _ in 0..20 {
-                pool.accept_chunk(&format!("peer-{peer}"), chunk(Uuid::now_v7(), 0, 2), now)
+                pool.accept_chunk(&format!("peer-{peer}"), &chunk(Uuid::now_v7(), 0, 2), now)
                     .unwrap();
             }
         }
@@ -705,9 +704,9 @@ mod tests {
         // chunk, is admitted; only zero is invalid shape.
         let id = Uuid::now_v7();
         pool.admit_header("alice", id, u32::MAX, "h", now).unwrap();
-        pool.accept_chunk("alice", chunk(id, 0, u32::MAX), now)
+        pool.accept_chunk("alice", &chunk(id, 0, u32::MAX), now)
             .unwrap();
-        pool.accept_chunk("bob", chunk(Uuid::now_v7(), 0, 1_000_000), now)
+        pool.accept_chunk("bob", &chunk(Uuid::now_v7(), 0, 1_000_000), now)
             .unwrap();
         assert_eq!(pool.len(), 2);
     }
@@ -727,21 +726,21 @@ mod tests {
         let now = Instant::now();
         let mut pool: TransferPool<&str> = TransferPool::with_soft_budget(32);
         let first = pool
-            .accept_chunk("alice", chunk(Uuid::now_v7(), 0, 2), now)
+            .accept_chunk("alice", &chunk(Uuid::now_v7(), 0, 2), now)
             .unwrap();
         assert!(!first.over_soft_budget);
         let second = pool
-            .accept_chunk("alice", chunk(Uuid::now_v7(), 0, 2), now)
+            .accept_chunk("alice", &chunk(Uuid::now_v7(), 0, 2), now)
             .unwrap();
         assert_eq!(second.buffered_bytes, 32);
         let third = pool
-            .accept_chunk("alice", chunk(Uuid::now_v7(), 0, 2), now)
+            .accept_chunk("alice", &chunk(Uuid::now_v7(), 0, 2), now)
             .unwrap();
         assert!(third.over_soft_budget);
         assert_eq!(pool.len(), 3);
         // Removing a transfer releases its buffered bytes.
         let id = Uuid::now_v7();
-        pool.accept_chunk("alice", chunk(id, 0, 2), now).unwrap();
+        pool.accept_chunk("alice", &chunk(id, 0, 2), now).unwrap();
         assert!(pool.remove(&id));
         assert_eq!(pool.buffered_bytes(), 48);
     }
@@ -755,7 +754,7 @@ mod tests {
         // Another peer can neither inject chunks nor swap
         // the header for alice's id.
         assert_eq!(
-            pool.accept_chunk("mallory", chunk(id, 0, 2), now)
+            pool.accept_chunk("mallory", &chunk(id, 0, 2), now)
                 .unwrap_err(),
             Reject::PeerMismatch
         );
@@ -779,14 +778,17 @@ mod tests {
         let now = Instant::now();
         let mut pool: TransferPool<&str> = TransferPool::new();
         let stale = Uuid::now_v7();
-        pool.accept_chunk("alice", chunk(stale, 0, 2), now).unwrap();
+        pool.accept_chunk("alice", &chunk(stale, 0, 2), now)
+            .unwrap();
         // Activity refreshes the idle clock: a chunk just
         // before the TTL keeps the transfer alive past it.
         let active = Uuid::now_v7();
-        pool.accept_chunk("alice", chunk(active, 0, 2), now)
+        pool.accept_chunk("alice", &chunk(active, 0, 2), now)
             .unwrap();
-        let later = now + INFLIGHT_TTL - Duration::from_secs(1);
-        pool.accept_chunk("alice", chunk(active, 1, 2), later)
+        let later = (now + INFLIGHT_TTL)
+            .checked_sub(Duration::from_secs(1))
+            .unwrap();
+        pool.accept_chunk("alice", &chunk(active, 1, 2), later)
             .unwrap();
         // At the TTL the stale transfer is pruned on the
         // next admission and reported for progress cleanup;
@@ -806,18 +808,20 @@ mod tests {
         // Tiny budget: two 16-byte chunks already exceed it.
         let mut pool: TransferPool<&str> = TransferPool::with_soft_budget(16);
         let silent = Uuid::now_v7();
-        pool.accept_chunk("alice", chunk(silent, 0, 2), now)
+        pool.accept_chunk("alice", &chunk(silent, 0, 2), now)
             .unwrap();
         let active = Uuid::now_v7();
-        pool.accept_chunk("alice", chunk(active, 0, 2), now)
+        pool.accept_chunk("alice", &chunk(active, 0, 2), now)
             .unwrap();
         assert!(pool.over_soft_budget());
         // The active transfer keeps streaming under
         // pressure; at PRESSURE_IDLE_TTL the silent one is
         // reclaimed on the next admission, the active one
         // (refreshed inside the window) is not.
-        let refresh = now + PRESSURE_IDLE_TTL - Duration::from_secs(1);
-        pool.accept_chunk("alice", chunk(active, 1, 2), refresh)
+        let refresh = (now + PRESSURE_IDLE_TTL)
+            .checked_sub(Duration::from_secs(1))
+            .unwrap();
+        pool.accept_chunk("alice", &chunk(active, 1, 2), refresh)
             .unwrap();
         let pruned = pool
             .admit_header("bob", Uuid::now_v7(), 1, "h", now + PRESSURE_IDLE_TTL)
@@ -837,7 +841,7 @@ mod tests {
             Reject::InvalidTotal
         );
         assert_eq!(
-            pool.accept_chunk("alice", chunk(Uuid::now_v7(), 0, 0), now)
+            pool.accept_chunk("alice", &chunk(Uuid::now_v7(), 0, 0), now)
                 .unwrap_err(),
             Reject::InvalidTotal
         );
@@ -845,16 +849,16 @@ mod tests {
         let mut big = chunk(Uuid::now_v7(), 0, 1);
         big.data = vec![0; crate::FILE_CHUNK_BYTES + 1];
         assert_eq!(
-            pool.accept_chunk("alice", big, now).unwrap_err(),
+            pool.accept_chunk("alice", &big, now).unwrap_err(),
             Reject::ChunkTooLarge
         );
         // Out-of-range first chunk: entry removed again.
         assert_eq!(
-            pool.accept_chunk("alice", chunk(Uuid::now_v7(), 5, 2), now)
+            pool.accept_chunk("alice", &chunk(Uuid::now_v7(), 5, 2), now)
                 .unwrap_err(),
             Reject::ChunkRejected
         );
-        assert!(pool.is_empty());
+        assert_eq!(pool.len(), 0);
         assert_eq!(pool.buffered_bytes(), 0);
     }
     #[test]
@@ -874,7 +878,7 @@ mod tests {
         ] {
             pool.accept_chunk(
                 "alice",
-                Chunk {
+                &Chunk {
                     transfer_id: id,
                     index,
                     total: 2,

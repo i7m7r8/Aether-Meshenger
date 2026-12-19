@@ -93,7 +93,7 @@ mod tests {
         let positions: Vec<(f32, f32)> = (0..64).map(|i| plot_position(i, 64)).collect();
         for (i, a) in positions.iter().enumerate() {
             for b in &positions[i + 1..] {
-                assert!(a != b);
+                assert_ne!(a, b);
             }
         }
         assert_eq!(plot_position(0, 0), (0.5, 0.5));

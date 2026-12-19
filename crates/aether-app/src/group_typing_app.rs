@@ -182,9 +182,9 @@ mod tests {
         );
         // Channels, saved/unknown kinds, and groups we are not
         // in: nobody is told we are typing.
-        assert!(recipients("channel", &members(), "me").is_empty());
-        assert!(recipients("saved", &members(), "me").is_empty());
-        assert!(recipients("group", &members(), "outsider").is_empty());
+        assert_eq!(recipients("channel", &members(), "me").len(), 0);
+        assert_eq!(recipients("saved", &members(), "me").len(), 0);
+        assert_eq!(recipients("group", &members(), "outsider").len(), 0);
     }
 
     #[test]

@@ -32,13 +32,12 @@
 //! rings normally again once their earlier episodes age
 //! out — there is no permanent block to get stuck in.
 //!
-//! State is in-memory only: restarting the app resets the
-//! window. That is deliberate — the guard stops a live
+//! State is in-memory only, held per `AppState` (one per
+//! phone; a process-global ledger would also leak across
+//! parallel tests): restarting the app resets the window. That is deliberate — the guard stops a live
 //! flood, it is not a blocklist, and persisting it would
 //! let a flood before a restart silence real calls after
 //! it.
-
-use std::sync::Mutex;
 
 /// Sliding window the episode limits apply over (5 min).
 pub const WINDOW_MILLIS: u64 = 5 * 60 * 1_000;
@@ -81,23 +80,6 @@ impl IncomingFloodGuard {
         self.episodes.push((peer_id.to_string(), now_millis));
         true
     }
-}
-
-/// The process-wide guard. One app process rings one phone,
-/// so one ledger is the whole state; a poisoned lock fails
-/// open (calls ring) rather than silencing every call.
-static GUARD: Mutex<Option<IncomingFloodGuard>> = Mutex::new(None);
-
-/// Admit (and record) a new incoming episode from
-/// `peer_id`, or refuse it as flood. Refreshes of an
-/// already-ringing/waiting episode must not call this.
-pub fn admit_incoming(peer_id: &str, now_millis: u64) -> bool {
-    let Ok(mut guard) = GUARD.lock() else {
-        return true;
-    };
-    guard
-        .get_or_insert_with(IncomingFloodGuard::new)
-        .admit(peer_id, now_millis)
 }
 
 #[cfg(test)]

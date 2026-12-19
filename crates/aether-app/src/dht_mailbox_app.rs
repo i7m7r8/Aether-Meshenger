@@ -310,17 +310,17 @@ pub(crate) async fn publish_queued(
     };
     let now = now_millis();
     let mut book = load_outbox(state);
-    if let Some(entry) = book.entries.iter().find(|e| e.message_id == message.id) {
-        if !entry.republish_due(now) {
-            // Already on the DHT; the keeper owns refresh.
-            // Backfill its seed entry if it predates the
-            // keeper, so it is actually kept seeded.
-            let mut seed_entries = load_seed_entries(state);
-            if backfill_seed_entries(&book, &mut seed_entries) {
-                save_seed_entries(state, &seed_entries);
-            }
-            return true;
+    if let Some(entry) = book.entries.iter().find(|e| e.message_id == message.id)
+        && !entry.republish_due(now)
+    {
+        // Already on the DHT; the keeper owns refresh.
+        // Backfill its seed entry if it predates the
+        // keeper, so it is actually kept seeded.
+        let mut seed_entries = load_seed_entries(state);
+        if backfill_seed_entries(&book, &mut seed_entries) {
+            save_seed_entries(state, &seed_entries);
         }
+        return true;
     }
     let Some(slot) = book
         .entries
@@ -347,7 +347,7 @@ pub(crate) async fn publish_queued(
             };
             (MailboxPayloadKind::Envelope, payload, None)
         }
-        MediaDeposit::Source(source) => (MailboxPayloadKind::MediaBytes, Vec::new(), Some(source)),
+        MediaDeposit::Source(source) => (MailboxPayloadKind::MediaBytes, Vec::new(), Some(*source)),
         MediaDeposit::Unavailable => return false,
     };
     let epoch = mailbox_epoch(now);
@@ -447,7 +447,8 @@ pub(crate) async fn publish_queued(
 
 enum MediaDeposit {
     NotMedia,
-    Source(MailboxMediaSource),
+    // Boxed: the source dwarfs the unit variants.
+    Source(Box<MailboxMediaSource>),
     Unavailable,
 }
 
@@ -531,15 +532,14 @@ fn media_deposit_source(state: &AppState, message: &Message) -> MediaDeposit {
         );
         return MediaDeposit::Unavailable;
     }
-    MediaDeposit::Source(source)
+    MediaDeposit::Source(Box::new(source))
 }
 
 fn session_peers(state: &AppState) -> Vec<String> {
     let mut peers: Vec<String> = state
         .known_peers
         .lock()
-        .map(|guard| guard.keys().cloned().collect())
-        .unwrap_or_default();
+        .map_or_default(|guard| guard.keys().cloned().collect());
     if let Ok(guard) = state.chat_peer.lock() {
         for peer in guard.values() {
             if !peers.contains(peer) {
@@ -559,7 +559,7 @@ fn session_peers(state: &AppState) -> Vec<String> {
 /// [`MAILBOX_POLL_INTERVAL_MILLIS`], spawned off the node
 /// loop, no-op with DHT discovery off. Call every node
 /// tick.
-pub(crate) async fn poll(state: &Arc<AppState>) {
+pub(crate) fn poll(state: &Arc<AppState>) {
     if !state.dht_enabled() {
         return;
     }
@@ -588,10 +588,10 @@ pub(crate) async fn poll(state: &Arc<AppState>) {
 }
 
 fn mark_message_outcome(state: &AppState, message_id: Uuid, status: &str) {
-    if let Ok(Some(record)) = state.store.get_message(&message_id.to_string()) {
-        if record.status == "queued" {
-            crate::set_message_status(state, &record, status);
-        }
+    if let Ok(Some(record)) = state.store.get_message(&message_id.to_string())
+        && record.status == "queued"
+    {
+        crate::set_message_status(state, &record, status);
     }
 }
 
@@ -637,13 +637,13 @@ async fn maintain_outbox(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht)
             LOOKUP_TIMEOUT,
         )
         .await;
-        if let ManifestSlotState::Tombstone { message_id } = slot_state {
-            if message_id == entry.message_id {
-                retire_deposit(&mut book, &mut seed_entries, &mut health, entry.message_id);
-                changed = true;
-                mark_message_outcome(state, entry.message_id, "delivered");
-                info!("dht mailbox ack for {}", entry.message_id);
-            }
+        if let ManifestSlotState::Tombstone { message_id } = slot_state
+            && message_id == entry.message_id
+        {
+            retire_deposit(&mut book, &mut seed_entries, &mut health, entry.message_id);
+            changed = true;
+            mark_message_outcome(state, entry.message_id, "delivered");
+            info!("dht mailbox ack for {}", entry.message_id);
         }
     }
     if changed {
@@ -915,10 +915,8 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) 
     if inbox_changed {
         save_inbox(state, &inbox);
     }
-    if messages_changed {
-        if let Some(weak) = app_weak() {
-            refresh_messages_from_event_loop(state, &weak);
-        }
+    if messages_changed && let Some(weak) = app_weak() {
+        refresh_messages_from_event_loop(state, &weak);
     }
 }
 
@@ -1060,7 +1058,7 @@ fn ingest(
                     IngestOutcome::Landed
                 }
                 leave_app::LeaveIngest::Retry => IngestOutcome::Retry,
-                _ => IngestOutcome::Refused,
+                leave_app::LeaveIngest::Refused => IngestOutcome::Refused,
             }
         }
     }
@@ -1455,7 +1453,7 @@ async fn publish_and_register_deposit(
     }
     let record = health.entry_mut(message_id);
     record.min_stored_at = Some(min_stored_at);
-    record.missing_chunks = if min_stored_at == 0 { 1 } else { 0 };
+    record.missing_chunks = u32::from(min_stored_at == 0);
     record.last_checked_millis = Some(now);
     book.upsert(entry);
     persist_sender_books(state, &book, &seed_entries, &health);
@@ -1577,12 +1575,12 @@ pub(crate) fn queue_key_rotation_deposit(
 /// expired/blocked/already-registered entries drop.
 async fn drain_pending_rotation_deposits(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) {
     let now = now_millis();
-    let mut pending = load_pending_rotation_deposits(state);
+    let pending = load_pending_rotation_deposits(state);
     if pending.is_empty() {
         return;
     }
     let mut remaining: Vec<PendingRotationDeposit> = Vec::new();
-    for entry in pending.drain(..) {
+    for entry in pending {
         if entry.expires_millis <= now
             || is_blocked(state, &entry.recipient)
             || load_outbox(state).contains(entry.message_id)
@@ -1732,12 +1730,12 @@ pub(crate) fn queue_leave_deposit(state: &AppState, frame: &CustomFrame, recipie
 /// expired/blocked/already-registered entries drop.
 async fn drain_pending_leave_deposits(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) {
     let now = now_millis();
-    let mut pending = load_pending_leave_deposits(state);
+    let pending = load_pending_leave_deposits(state);
     if pending.is_empty() {
         return;
     }
     let mut remaining: Vec<PendingLeaveDeposit> = Vec::new();
-    for entry in pending.drain(..) {
+    for entry in pending {
         if entry.expires_millis <= now
             || is_blocked(state, &entry.recipient)
             || load_outbox(state).contains(entry.message_id)
@@ -1783,7 +1781,9 @@ mod tests {
         MailboxOutboxEntry {
             to_peer: "bob".into(),
             message_id: Uuid::from_u128(id),
-            slot: 0,
+            // Distinct slot per entry: one peer+slot holds
+            // one deposit, so same-slot entries supersede.
+            slot: u8::try_from(id).unwrap_or(0),
             epoch: 1,
             last_seq: 7,
             last_published_millis: 1_000,
@@ -1856,7 +1856,7 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].last_seq, 7);
         assert_eq!(entries[0].last_published_millis, 1_000);
-        assert!(entries[0].records.is_empty());
+        assert_eq!(entries[0].records.len(), 0);
         assert_eq!(entries[0].min_stored_at(), None);
         assert!(!backfill_seed_entries(&book, &mut entries));
         assert_eq!(entries.len(), 2);
@@ -1874,9 +1874,9 @@ mod tests {
         assert!(prune_seed_and_health(&book, &mut entries, &mut health));
         assert_eq!(health.records.len(), 1);
         retire_deposit(&mut book, &mut entries, &mut health, Uuid::from_u128(1));
-        assert!(book.entries.is_empty());
-        assert!(entries.is_empty());
-        assert!(health.records.is_empty());
+        assert_eq!(book.entries.len(), 0);
+        assert_eq!(entries.len(), 0);
+        assert_eq!(health.records.len(), 0);
         assert_eq!(summarise(&entries, &health).waiting, 0);
     }
 

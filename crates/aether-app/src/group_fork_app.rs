@@ -3,7 +3,7 @@
 //!
 //! The signed roster names *identities* (the primary device
 //! id of each member), never devices, so the relay tree,
-//! tiles, SFrame authorship pins and roster gossip all stay
+//! tiles, `SFrame` authorship pins and roster gossip all stay
 //! identity-level and an identity can never occupy two
 //! roster slots. The host nevertheless rings every known
 //! device of every invitee identity (phone + tablet +
@@ -448,7 +448,7 @@ mod tests {
         );
         assert_eq!(book.winner("alice"), Some("alice-tablet"));
         assert_eq!(book.resolve("alice"), "alice-tablet");
-        assert!(book.ringing_devices("alice").is_empty());
+        assert_eq!(book.ringing_devices("alice").len(), 0);
         // Bob untouched, still ringing on his primary.
         assert_eq!(book.resolve("bob"), "bob");
         assert_eq!(book.ringing_devices("bob"), vec!["bob".to_string()]);

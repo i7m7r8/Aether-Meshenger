@@ -587,7 +587,7 @@ impl SignedGroupSignal {
     }
 }
 
-/// One recipient-bound, hybrid-signed SFrame authorship-key
+/// One recipient-bound, hybrid-signed `SFrame` authorship-key
 /// announcement: the sender's per-call ephemeral Ed25519
 /// public key, bound by their hybrid identity to exactly
 /// this call, sender and recipient. Receivers pin the key
