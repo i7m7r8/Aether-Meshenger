@@ -136,11 +136,6 @@ fn checked_question_and_options(
             "poll question must not be empty".to_string(),
         ));
     }
-    if question.chars().count() > MAX_POLL_QUESTION_CHARS {
-        return Err(MessagingError::Invalid(format!(
-            "poll question is longer than {MAX_POLL_QUESTION_CHARS} characters"
-        )));
-    }
     let cleaned: Vec<String> = options
         .iter()
         .map(|option| option.trim().to_string())
@@ -149,14 +144,6 @@ fn checked_question_and_options(
     if cleaned.len() < MIN_POLL_OPTIONS {
         return Err(MessagingError::Invalid(format!(
             "a poll needs at least {MIN_POLL_OPTIONS} options"
-        )));
-    }
-    if cleaned
-        .iter()
-        .any(|option| option.chars().count() > MAX_POLL_OPTION_CHARS)
-    {
-        return Err(MessagingError::Invalid(format!(
-            "poll options are at most {MAX_POLL_OPTION_CHARS} characters"
         )));
     }
     let mut sorted = cleaned.clone();

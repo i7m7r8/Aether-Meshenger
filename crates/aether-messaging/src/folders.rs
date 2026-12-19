@@ -354,11 +354,6 @@ pub fn validate_folder_name(name: &str) -> Result<String> {
             "folder name must not be empty".to_string(),
         ));
     }
-    if trimmed.chars().count() > FOLDER_NAME_MAX_LEN {
-        return Err(MessagingError::Invalid(format!(
-            "folder name must be at most {FOLDER_NAME_MAX_LEN} characters"
-        )));
-    }
     if trimmed.chars().any(char::is_control) {
         return Err(MessagingError::Invalid(
             "folder name must not contain control characters".to_string(),

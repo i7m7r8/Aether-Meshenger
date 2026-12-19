@@ -244,6 +244,12 @@ fn write_line<W: Write>(writer: &mut W, line: &str) -> std::io::Result<u64> {
 /// user before saving/sharing. An empty iterator writes
 /// only the header and an explicit empty-history line;
 /// the app refuses to create a file for an empty chat.
+///
+/// # Errors
+///
+/// Returns the writer's IO error if writing or flushing
+/// fails.
+#[expect(clippy::too_many_lines)]
 pub fn write_chat_export<W: Write>(
     header: &ChatExportHeader,
     messages: impl IntoIterator<Item = ChatExportMessage>,
@@ -477,9 +483,9 @@ fn is_safe_zip_entry_name(name: &str) -> bool {
 
 const CRC32_TABLE: [u32; 256] = {
     let mut table = [0_u32; 256];
-    let mut index = 0;
+    let mut index = 0_u32;
     while index < 256 {
-        let mut crc = u32::try_from(index).unwrap_or(u32::MAX);
+        let mut crc = index;
         let mut bit = 0;
         while bit < 8 {
             crc = if crc & 1 != 0 {
@@ -489,7 +495,7 @@ const CRC32_TABLE: [u32; 256] = {
             };
             bit += 1;
         }
-        table[index] = crc;
+        table[index as usize] = crc;
         index += 1;
     }
     table
@@ -543,6 +549,12 @@ impl<W: Write> ChatExportZipWriter<W> {
 
     /// Stream one entry from `reader`; returns its size.
     /// Refuses unsafe or duplicate names.
+    ///
+    /// # Errors
+    ///
+    /// Returns an `InvalidInput` IO error for an unsafe or
+    /// duplicate entry name, or the reader's/writer's IO
+    /// error if streaming the entry fails.
     pub fn add_reader(
         &mut self,
         name: &str,
@@ -580,7 +592,7 @@ impl<W: Write> ChatExportZipWriter<W> {
 
         let mut crc = 0xFFFF_FFFF_u32;
         let mut size = 0_u64;
-        let mut buffer = [0_u8; 64 * 1024];
+        let mut buffer = vec![0_u8; 64 * 1024];
         loop {
             let read = reader.read(&mut buffer)?;
             if read == 0 {
@@ -609,6 +621,11 @@ impl<W: Write> ChatExportZipWriter<W> {
     }
 
     /// Stream one in-memory entry; returns its size.
+    ///
+    /// # Errors
+    ///
+    /// Same refusals and IO errors as
+    /// [`ChatExportZipWriter::add_reader`].
     pub fn add_bytes(&mut self, name: &str, bytes: &[u8]) -> std::io::Result<u64> {
         self.add_reader(name, &mut std::io::Cursor::new(bytes))
     }
@@ -616,6 +633,12 @@ impl<W: Write> ChatExportZipWriter<W> {
     /// Write the central directory (ZIP64 end records when
     /// required) and flush. Returns the writer and total
     /// bundle bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns the writer's IO error if writing the
+    /// central directory or flushing fails.
+    #[expect(clippy::too_many_lines)]
     pub fn finish(mut self) -> std::io::Result<(W, u64)> {
         let central_offset = self.offset;
         // Take entries out so `write_all` can borrow self.
@@ -630,7 +653,7 @@ impl<W: Write> ChatExportZipWriter<W> {
             };
             let mut record = Vec::with_capacity(46 + entry.name.len() + extra_len);
             record.extend_from_slice(&0x0201_4B50_u32.to_le_bytes());
-            record.extend_from_slice(&((3_u16 << 8) | 45).to_le_bytes());
+            record.extend_from_slice(&((3_u16 << 8) | 0x2D).to_le_bytes());
             record.extend_from_slice(&45_u16.to_le_bytes());
             record.extend_from_slice(&0x0808_u16.to_le_bytes());
             record.extend_from_slice(&0_u16.to_le_bytes());
@@ -687,7 +710,7 @@ impl<W: Write> ChatExportZipWriter<W> {
             let mut record = Vec::with_capacity(56);
             record.extend_from_slice(&0x0606_4B50_u32.to_le_bytes());
             record.extend_from_slice(&44_u64.to_le_bytes());
-            record.extend_from_slice(&((3_u16 << 8) | 45).to_le_bytes());
+            record.extend_from_slice(&((3_u16 << 8) | 0x2D).to_le_bytes());
             record.extend_from_slice(&45_u16.to_le_bytes());
             record.extend_from_slice(&0_u32.to_le_bytes());
             record.extend_from_slice(&0_u32.to_le_bytes());

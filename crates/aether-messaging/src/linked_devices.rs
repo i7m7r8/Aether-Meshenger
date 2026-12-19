@@ -614,15 +614,15 @@ impl fmt::Debug for LinkedDeviceFrame {
 impl Drop for LinkedDeviceFrame {
     fn drop(&mut self) {
         match self {
-            Self::SyncSent { body, .. } => body.zeroize(),
+            Self::SyncSent { body, .. }
+            | Self::SyncDraft { body, .. }
+            | Self::SyncStoryDraft { body, .. } => body.zeroize(),
             Self::SyncEdit { new_body, .. } => new_body.zeroize(),
-            Self::SyncSearchHistory { book_json, .. } => book_json.zeroize(),
-            Self::SyncDraft { body, .. } => body.zeroize(),
-            Self::SyncChatOrganization { book_json, .. } => book_json.zeroize(),
-            Self::SyncReadState { book_json, .. } => book_json.zeroize(),
-            Self::SyncNotificationProfiles { book_json, .. } => book_json.zeroize(),
-            Self::SyncUnreadReminders { book_json, .. } => book_json.zeroize(),
-            Self::SyncStoryDraft { body, .. } => body.zeroize(),
+            Self::SyncSearchHistory { book_json, .. }
+            | Self::SyncChatOrganization { book_json, .. }
+            | Self::SyncReadState { book_json, .. }
+            | Self::SyncNotificationProfiles { book_json, .. }
+            | Self::SyncUnreadReminders { book_json, .. } => book_json.zeroize(),
             _ => {}
         }
     }
@@ -965,6 +965,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn frame_round_trip_and_sync_dedupe() {
         let frame = LinkedDeviceFrame::SyncSent {
             conversation_id: "c1".into(),

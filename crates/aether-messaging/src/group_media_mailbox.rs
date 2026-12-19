@@ -331,7 +331,7 @@ impl PairKeys {
         self.salt("ack", slot, 0)
     }
 
-    fn aad(&self, what: &str, slot: u32, index: u64) -> Vec<u8> {
+    fn aad(what: &str, slot: u32, index: u64) -> Vec<u8> {
         format!("aether group media mailbox {what} v1\0{slot}\0{index}").into_bytes()
     }
 
@@ -347,7 +347,7 @@ impl PairKeys {
         }
         let plain = serde_json::to_vec(manifest).ok()?;
         let sealed =
-            aether_crypto::aead::encrypt(&self.aead_key, &plain, &self.aad("manifest", slot, 0))
+            aether_crypto::aead::encrypt(&self.aead_key, &plain, &Self::aad("manifest", slot, 0))
                 .ok()?;
         (sealed.len() <= MAX_RECORD_VALUE_BYTES).then_some(sealed)
     }
@@ -367,7 +367,7 @@ impl PairKeys {
             return None;
         }
         let plain =
-            aether_crypto::aead::decrypt(&self.aead_key, sealed, &self.aad("manifest", slot, 0))
+            aether_crypto::aead::decrypt(&self.aead_key, sealed, &Self::aad("manifest", slot, 0))
                 .ok()?;
         let manifest: GroupMediaManifest = serde_json::from_slice(&plain).ok()?;
         manifest.is_structurally_valid().then_some(manifest)
@@ -379,7 +379,7 @@ impl PairKeys {
         if !valid_slot(slot) || plain.len() > CHUNK_PLAIN_BYTES {
             return None;
         }
-        aether_crypto::aead::encrypt(&self.aead_key, plain, &self.aad("chunk", slot, index)).ok()
+        aether_crypto::aead::encrypt(&self.aead_key, plain, &Self::aad("chunk", slot, index)).ok()
     }
 
     /// Open one fetched chunk record. AAD binds slot+index, so
@@ -393,7 +393,7 @@ impl PairKeys {
         {
             return None;
         }
-        aether_crypto::aead::decrypt(&self.aead_key, sealed, &self.aad("chunk", slot, index)).ok()
+        aether_crypto::aead::decrypt(&self.aead_key, sealed, &Self::aad("chunk", slot, index)).ok()
     }
 
     /// Seal the receiver ack for `transfer_id` in `slot`.
@@ -411,7 +411,7 @@ impl PairKeys {
         aether_crypto::aead::encrypt(
             &self.aead_key,
             transfer_id.as_bytes(),
-            &self.aad("ack", slot, 0),
+            &Self::aad("ack", slot, 0),
         )
         .ok()
     }
@@ -425,7 +425,8 @@ impl PairKeys {
             return None;
         }
         let plain =
-            aether_crypto::aead::decrypt(&self.aead_key, sealed, &self.aad("ack", slot, 0)).ok()?;
+            aether_crypto::aead::decrypt(&self.aead_key, sealed, &Self::aad("ack", slot, 0))
+                .ok()?;
         let transfer_id = Uuid::from_slice(&plain).ok()?;
         (!transfer_id.is_nil()).then_some(transfer_id)
     }
@@ -437,8 +438,12 @@ impl PairKeys {
         if !valid_slot(slot) {
             return None;
         }
-        aether_crypto::aead::encrypt(&self.aead_key, b"tombstone", &self.aad("manifest", slot, 0))
-            .ok()
+        aether_crypto::aead::encrypt(
+            &self.aead_key,
+            b"tombstone",
+            &Self::aad("manifest", slot, 0),
+        )
+        .ok()
     }
 }
 

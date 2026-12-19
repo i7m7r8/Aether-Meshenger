@@ -1367,6 +1367,6 @@ mod tests {
             .map(|c| c.unwrap())
             .collect();
         assert_eq!(empty.len(), 1);
-        assert!(empty[0].data.is_empty());
+        assert_eq!(empty[0].data, [] as [u8; 0]);
     }
 }

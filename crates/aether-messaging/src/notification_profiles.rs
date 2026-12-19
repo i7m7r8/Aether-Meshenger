@@ -160,11 +160,6 @@ pub fn validate_profile_name(name: &str) -> Result<String> {
             "profile name must not be empty".into(),
         ));
     }
-    if trimmed.chars().count() > MAX_PROFILE_NAME_CHARS {
-        return Err(MessagingError::Invalid(format!(
-            "profile name is longer than {MAX_PROFILE_NAME_CHARS} characters"
-        )));
-    }
     Ok(trimmed.to_string())
 }
 

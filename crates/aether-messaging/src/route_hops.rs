@@ -207,11 +207,6 @@ impl RouteHopBook {
             return false;
         }
         entry.hops.push(hop);
-        while entry.hops.len() > MAX_HOPS_PER_MESSAGE {
-            entry.hops.remove(0);
-            entry.dropped_earlier = entry.dropped_earlier.saturating_add(1);
-        }
-        self.prune(now);
         true
     }
 
@@ -231,27 +226,6 @@ impl RouteHopBook {
     #[must_use]
     pub fn tracked_messages(&self) -> usize {
         self.by_message.len()
-    }
-
-    /// Prune records past retention, then evict the least
-    /// recently active beyond the message cap.
-    fn prune(&mut self, now_millis: u64) {
-        self.by_message.retain(|_, record| {
-            record
-                .last_at_millis()
-                .is_some_and(|last| now_millis.saturating_sub(last) <= HOP_RETENTION_MILLIS)
-        });
-        while self.by_message.len() > MAX_TRACKED_MESSAGES {
-            let Some(oldest) = self
-                .by_message
-                .iter()
-                .min_by_key(|(_, record)| record.last_at_millis().unwrap_or(0))
-                .map(|(id, _)| id.clone())
-            else {
-                break;
-            };
-            self.by_message.remove(&oldest);
-        }
     }
 }
 

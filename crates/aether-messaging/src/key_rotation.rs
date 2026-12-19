@@ -77,7 +77,13 @@ const REQUEST_DOMAIN: &[u8] = b"aether key rotation request v1";
 const STATEMENT_DOMAIN: &[u8] = b"aether key rotation statement v1";
 
 fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut out, byte| {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
 }
 
 fn hex_decode(text: &str) -> Option<Vec<u8>> {

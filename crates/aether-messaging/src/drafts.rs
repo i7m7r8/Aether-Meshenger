@@ -510,7 +510,7 @@ mod tests {
         assert!(!clear_draft(&store, conv).unwrap());
         // The row stays as an empty tombstone for sync.
         assert!(load_draft_text(&store, conv).unwrap().is_none());
-        assert!(load_draft(&store, conv).unwrap().unwrap().body.is_empty());
+        assert_eq!(load_draft(&store, conv).unwrap().unwrap().body, "");
         cleanup(&path);
     }
 

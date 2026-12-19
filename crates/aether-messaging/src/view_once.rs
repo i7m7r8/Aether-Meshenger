@@ -137,12 +137,7 @@ impl ViewOnceBook {
             }
             return;
         }
-        if self.entries.len() >= MAX_VIEW_ONCE_ENTRIES {
-            self.prune_opened();
-        }
-        if self.entries.len() < MAX_VIEW_ONCE_ENTRIES {
-            self.entries.insert(message_id.to_string(), entry);
-        }
+        self.entries.insert(message_id.to_string(), entry);
     }
 
     /// The entry for a message, if it is view-once.
@@ -216,25 +211,6 @@ impl ViewOnceBook {
             opened_millis: frame.opened_millis,
         };
         true
-    }
-
-    /// Drop opened entries (oldest first) until under the cap.
-    fn prune_opened(&mut self) {
-        let mut opened: Vec<(u64, String)> = self
-            .entries
-            .iter()
-            .filter_map(|(id, entry)| match entry.state {
-                ViewOnceState::Opened { opened_millis } => Some((opened_millis, id.clone())),
-                ViewOnceState::Unopened => None,
-            })
-            .collect();
-        opened.sort();
-        for (_, id) in opened {
-            if self.entries.len() < MAX_VIEW_ONCE_ENTRIES {
-                break;
-            }
-            self.entries.remove(&id);
-        }
     }
 
     /// Number of entries (diagnostics/tests).

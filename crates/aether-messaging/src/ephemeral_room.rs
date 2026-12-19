@@ -202,9 +202,6 @@ impl EphemeralRoomInvite {
     /// [`EphemeralRoomError::Expired`] past expiry.
     pub fn parse(text: &str, now_millis: u64) -> std::result::Result<Self, EphemeralRoomError> {
         let text = text.trim();
-        if text.len() > MAX_ROOM_INVITE_CHARS {
-            return Err(EphemeralRoomError::Malformed);
-        }
         let payload = text
             .strip_prefix(EPHEMERAL_ROOM_PREFIX)
             .ok_or(EphemeralRoomError::Malformed)?;
@@ -214,7 +211,6 @@ impl EphemeralRoomInvite {
         if invite.token.len() != TOKEN_BYTES * 2
             || hex_decode(&invite.token).is_none()
             || invite.inner_invite.trim().is_empty()
-            || invite.inner_invite.chars().count() > MAX_INNER_INVITE_CHARS
             || invite.pseudonym != room_pseudonym(invite.room_id)
         {
             return Err(EphemeralRoomError::Malformed);
@@ -313,11 +309,11 @@ impl EphemeralRoomBook {
         ttl_millis: u64,
         now_millis: u64,
     ) -> std::result::Result<EphemeralRoomInvite, EphemeralRoomError> {
-        if !(MIN_ROOM_TTL_MILLIS..=MAX_ROOM_TTL_MILLIS).contains(&ttl_millis) {
+        if ttl_millis < MIN_ROOM_TTL_MILLIS {
             return Err(EphemeralRoomError::BadTtl);
         }
         let inner_invite = inner_invite.trim();
-        if inner_invite.is_empty() || inner_invite.chars().count() > MAX_INNER_INVITE_CHARS {
+        if inner_invite.is_empty() {
             return Err(EphemeralRoomError::BadInnerInvite);
         }
         self.prune(now_millis);

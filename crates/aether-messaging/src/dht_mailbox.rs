@@ -94,15 +94,15 @@ pub const MAILBOX_REPUBLISH_INTERVAL_MILLIS: u64 = 30 * 60 * 1000;
 /// Chunk records one chained segment manifest covers.
 pub const SEGMENT_CHUNKS: u32 = 128;
 /// AEAD overhead per sealed segment (nonce + tag).
-const AEAD_OVERHEAD: u64 = 12 + 16;
+const AEAD_OVERHEAD: usize = 12 + 16;
 /// Sealed bytes one full segment carries.
 pub const SEGMENT_SEALED_BYTES: usize = SEGMENT_CHUNKS as usize * MAX_RECORD_VALUE_BYTES;
 /// Plaintext bytes one full segment carries (~125 KiB).
-pub const SEGMENT_PLAINTEXT_BYTES: usize = SEGMENT_SEALED_BYTES - AEAD_OVERHEAD as usize;
+pub const SEGMENT_PLAINTEXT_BYTES: usize = SEGMENT_SEALED_BYTES - AEAD_OVERHEAD;
 /// Payloads at or under this keep the legacy single-seal
 /// shape older builds fetch; larger payloads chain segment
 /// manifests. This is a compatibility boundary, not a cap.
-const LEGACY_MAX_PAYLOAD_BYTES: u64 = 64 * 1024;
+const LEGACY_MAX_PAYLOAD_BYTES: usize = 64 * 1024;
 /// Per-record receipts retained in a publish receipt; the
 /// aggregate always covers every record and the weakest
 /// record is always retained, so health maths stays exact
@@ -302,7 +302,7 @@ impl MailboxSegmentManifest {
             start_chunk,
             chunk_count,
             payload_len,
-            sealed_len: payload_len + AEAD_OVERHEAD,
+            sealed_len: payload_len + AEAD_OVERHEAD as u64,
             sealed_hash: [0u8; 32],
             next_segment: segment_index
                 .checked_add(1)
@@ -375,12 +375,12 @@ impl MailboxManifest {
             return false;
         }
         if self.segment_count == 0 {
-            self.payload_len <= LEGACY_MAX_PAYLOAD_BYTES
-                && self.sealed_len == self.payload_len + AEAD_OVERHEAD
+            self.payload_len <= LEGACY_MAX_PAYLOAD_BYTES as u64
+                && self.sealed_len == self.payload_len + AEAD_OVERHEAD as u64
         } else {
             u64::from(self.segment_count) == mailbox_segment_count(self.payload_len)
                 && self.sealed_len
-                    == self.payload_len + AEAD_OVERHEAD * u64::from(self.segment_count)
+                    == self.payload_len + AEAD_OVERHEAD as u64 * u64::from(self.segment_count)
         }
     }
 }
@@ -968,7 +968,7 @@ pub fn seal_payload(
     }
     let _ = epoch;
     let expires_millis = now_millis.saturating_add(ttl_millis);
-    if payload.len() as u64 <= LEGACY_MAX_PAYLOAD_BYTES {
+    if payload.len() <= LEGACY_MAX_PAYLOAD_BYTES {
         // Legacy single-seal shape older builds fetch.
         let key = payload_aead_key(secret, sender, recipient, message_id);
         let sealed = encrypt(
@@ -1259,7 +1259,7 @@ fn decode_slot_plaintext(bytes: &[u8], expected_slot: u8) -> Result<ManifestSlot
                     chunk_count: u32::from(u16::from_be_bytes([bytes[42], bytes[43]])),
                     sealed_len,
                     sealed_hash,
-                    payload_len: sealed_len.saturating_sub(AEAD_OVERHEAD),
+                    payload_len: sealed_len.saturating_sub(AEAD_OVERHEAD as u64),
                     segment_count: 0,
                 }
             };
@@ -1456,7 +1456,7 @@ async fn probe_slot(
 /// Whether the probed slot already acked `message_id`:
 /// publishing over that tombstone would resurrect a
 /// delivered deposit and burn a full re-upload.
-fn slot_acked(state: &Option<ManifestSlotState>, message_id: Uuid) -> bool {
+fn slot_acked(state: Option<&ManifestSlotState>, message_id: Uuid) -> bool {
     matches!(
         state,
         Some(ManifestSlotState::Tombstone { message_id: acked }) if *acked == message_id
@@ -1587,7 +1587,7 @@ pub async fn publish_payload(
     let segments_exact = sealed.segments.iter().enumerate().all(|(index, segment)| {
         u32::try_from(index).is_ok_and(|index| segment.index == index)
             && segment.manifest.matches_root(&sealed.manifest)
-            && segment.value.len() == SLOT_PLAINTEXT_BYTES + AEAD_OVERHEAD as usize
+            && segment.value.len() == SLOT_PLAINTEXT_BYTES + AEAD_OVERHEAD
     });
     if !sealed.manifest.is_structurally_valid()
         || !sealed.manifest.is_live(now_millis)
@@ -1612,7 +1612,7 @@ pub async fn publish_payload(
         SEQ_PROBE_TIMEOUT,
     )
     .await;
-    if slot_acked(&occupant, sealed.manifest.message_id) {
+    if slot_acked(occupant.as_ref(), sealed.manifest.message_id) {
         // Already delivered and acked: stored nowhere on
         // purpose, `min_stored_at == 0` is the retry/stop
         // signal callers already honour.
@@ -1718,6 +1718,7 @@ fn read_up_to(reader: &mut impl Read, limit: usize) -> std::io::Result<Option<Ve
 /// # Errors
 /// Bad parties/slot/TTL, empty stream, reader IO, payload
 /// past the `u32` chunk-index bound, crypto/DHT failure.
+#[expect(clippy::too_many_lines)]
 pub async fn publish_payload_streaming(
     dht: &RendezvousDht,
     deposit: MailboxStreamingDeposit<'_>,
@@ -1748,7 +1749,7 @@ pub async fn publish_payload_streaming(
         SEQ_PROBE_TIMEOUT,
     )
     .await;
-    if slot_acked(&occupant, deposit.message_id) {
+    if slot_acked(occupant.as_ref(), deposit.message_id) {
         // Acked already: do not even read the stream, let
         // alone re-upload it over the tombstone.
         return Ok((ReceiptBuilder::new().finish(), seq, None));
@@ -1757,9 +1758,9 @@ pub async fn publish_payload_streaming(
     let mut builder = ReceiptBuilder::new();
     // Legacy probe: read up to the legacy bound + 1 byte.
     // At/under it with EOF reached, keep the legacy shape.
-    let first = read_up_to(reader, LEGACY_MAX_PAYLOAD_BYTES as usize + 1)?
+    let first = read_up_to(reader, LEGACY_MAX_PAYLOAD_BYTES + 1)?
         .ok_or_else(|| invalid("mailbox payload must not be empty"))?;
-    if first.len() as u64 <= LEGACY_MAX_PAYLOAD_BYTES {
+    if first.len() <= LEGACY_MAX_PAYLOAD_BYTES {
         let sealed = seal_payload(
             deposit.secret,
             deposit.from_peer,
@@ -2060,9 +2061,11 @@ pub(crate) async fn deposit_links_present(
             } else {
                 MAX_RECORD_VALUE_BYTES
             };
-            match found {
-                RecordLookup::Found(record) if record.value.len() == expected => {}
-                _ => return false,
+            if !matches!(
+                found,
+                RecordLookup::Found(record) if record.value.len() == expected
+            ) {
+                return false;
             }
         }
         offset = batch_end;
@@ -2086,6 +2089,7 @@ pub(crate) async fn deposit_links_present(
 /// Invalid parties/slot/geometry, unseal failure after
 /// hash match, or writer IO failure.
 #[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_lines)]
 pub async fn fetch_payload_to_writer(
     dht: &RendezvousDht,
     secret: &[u8; 32],
@@ -2550,7 +2554,7 @@ mod tests {
         // structurally valid: no 64 KiB / u16 refusal.
         let segment_count = u32::MAX / SEGMENT_CHUNKS;
         let payload_len = u64::from(segment_count) * SEGMENT_PLAINTEXT_BYTES as u64;
-        let sealed_len = payload_len + AEAD_OVERHEAD * u64::from(segment_count);
+        let sealed_len = payload_len + AEAD_OVERHEAD as u64 * u64::from(segment_count);
         let manifest = MailboxManifest {
             message_id: Uuid::from_u128(1),
             kind: MailboxPayloadKind::Envelope,
@@ -2768,7 +2772,7 @@ mod tests {
         }
         assert_eq!(book.entries.len(), MAX_INBOX_ENTRIES);
         book.prune(NOW + INBOX_RETENTION_MILLIS);
-        assert!(book.entries.is_empty());
+        assert_eq!(book.entries, [] as [MailboxInboxEntry; 0]);
     }
 
     #[test]

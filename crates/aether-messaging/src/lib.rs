@@ -1,6 +1,3 @@
-#![expect(clippy::result_large_err)]
-// MessagingError wraps StoreError, which wraps redb::TransactionError
-// (~160 bytes); boxing it would churn every messaging API for no benefit.
 //! Messaging for aether.
 //!
 //! A message is a JSON envelope, encrypted with the Double Ratchet

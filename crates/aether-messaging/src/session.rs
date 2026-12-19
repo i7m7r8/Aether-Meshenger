@@ -242,6 +242,15 @@ fn local_keys_from_identity(
     Ok((kem, signing))
 }
 
+/// Callback that persists a prekey-store snapshot (see
+/// [`MessagingSession::set_prekey_store`]). The snapshot
+/// contains secrets: the callback must store it encrypted.
+pub type PrekeyPersistCallback = Arc<dyn Fn(&[u8]) + Send + Sync>;
+
+/// Most recent Respond frame per peer id, paired with the
+/// hash of the Initiate it answered.
+type LastRespondByPeer = HashMap<String, ([u8; 32], Vec<u8>)>;
+
 /// A messaging session for one local identity.
 pub struct MessagingSession {
     /// Local peer id (fingerprint hex).
@@ -269,7 +278,7 @@ pub struct MessagingSession {
     /// Persists a prekey-store snapshot after one-time
     /// consumption, so consumption survives restart. The snapshot
     /// contains secrets: the callback must store it encrypted.
-    prekey_persist: Mutex<Option<Arc<dyn Fn(&[u8]) + Send + Sync>>>,
+    prekey_persist: Mutex<Option<PrekeyPersistCallback>>,
     /// BLAKE3 hashes of Initiate payloads already accepted, per
     /// peer. A captured Initiate replayed later must not reset
     /// the installed ratchet (session rollback / denial of
@@ -282,7 +291,7 @@ pub struct MessagingSession {
     /// the Initiate it answered: a retransmitted Initiate (the
     /// Respond was lost) gets the same Respond back, without
     /// reinstalling the ratchet or re-consuming a prekey.
-    last_respond: Mutex<HashMap<String, ([u8; 32], Vec<u8>)>>,
+    last_respond: Mutex<LastRespondByPeer>,
     /// Peers' public keys (and handshake hashes) for established or
     /// in-progress sessions, keyed by peer id.
     peer_keys: Mutex<HashMap<String, PeerSessionKeys>>,
@@ -542,7 +551,7 @@ impl MessagingSession {
     /// must all survive restart, or a consumed one-time prekey
     /// could be resurrected from a stale snapshot. The callback
     /// must not call back into this session.
-    pub fn set_prekey_store(&self, store: PrekeyStore, persist: Arc<dyn Fn(&[u8]) + Send + Sync>) {
+    pub fn set_prekey_store(&self, store: PrekeyStore, persist: PrekeyPersistCallback) {
         if let Ok(mut guard) = self.prekey_store.lock() {
             *guard = Some(store);
         }
@@ -1964,6 +1973,7 @@ impl MessagingSession {
     /// # Errors
     /// On sender mismatch, invalid envelope, foreign
     /// conversation, message-id collision, or store failure.
+    #[expect(clippy::too_many_lines)]
     pub fn handle_envelope(&self, peer_id: &str, envelope: Envelope) -> Result<HandledFrame> {
         self.reject_self_peer(peer_id)?;
         envelope.validate()?;
@@ -3634,7 +3644,7 @@ mod tests {
             session_a.send_handshake_via_node(&node_a, node_b.addr(), &frame1),
         )
         .await;
-        let frame2 = if let Ok(Ok(())) = frame2 {
+        let frame2 = if matches!(frame2, Ok(Ok(()))) {
             let incoming = timeout(Duration::from_secs(10), node_b.next_frame())
                 .await
                 .expect("handshake receive timed out")
@@ -3698,7 +3708,7 @@ mod tests {
             session_a.send_via_node(&node_a, node_b.addr(), conv, "hello e2e"),
         )
         .await;
-        let (message, real_path) = if let Ok(Ok(())) = sent {
+        let (message, real_path) = if matches!(sent, Ok(Ok(()))) {
             let frame = timeout(Duration::from_secs(10), node_b.next_frame())
                 .await
                 .expect("receive timed out")

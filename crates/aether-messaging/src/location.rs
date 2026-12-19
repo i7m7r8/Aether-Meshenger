@@ -315,7 +315,7 @@ fn validate_source_accuracy(source: LocationSource, accuracy_meters: f64) -> Res
             Ok(())
         }
         LocationSource::Manual => {
-            if accuracy_meters != MAX_LOCATION_ACCURACY_METERS {
+            if accuracy_meters.to_bits() != MAX_LOCATION_ACCURACY_METERS.to_bits() {
                 return Err(MessagingError::Invalid(format!(
                     "a manual coordinate must record accuracy {MAX_LOCATION_ACCURACY_METERS}m (unknown), not {accuracy_meters}m"
                 )));
@@ -408,7 +408,6 @@ impl LiveLocationShare {
     /// Returns an error for an invalid position (see
     /// [`Self::validate_position`]) or a duration that is not one
     /// of [`LIVE_LOCATION_DURATIONS_SECS`].
-    #[expect(clippy::too_many_arguments)]
     pub fn start_share(
         conversation_id: Uuid,
         peer_id: String,
@@ -449,7 +448,6 @@ impl LiveLocationShare {
     /// Returns an error for an invalid position, a
     /// source/accuracy mismatch, or a duration that is not one
     /// of [`LIVE_LOCATION_DURATIONS_SECS`].
-    #[expect(clippy::too_many_arguments)]
     pub fn start_share_with_source(
         conversation_id: Uuid,
         peer_id: String,
@@ -795,9 +793,9 @@ impl LiveLocationTracker {
         let watches = self.fences.entry(share_id).or_default();
         let duplicate = watches.iter().any(|watch| {
             watch.fence.label == fence.label
-                && watch.fence.lat == fence.lat
-                && watch.fence.lon == fence.lon
-                && watch.fence.radius_m == fence.radius_m
+                && watch.fence.lat.to_bits() == fence.lat.to_bits()
+                && watch.fence.lon.to_bits() == fence.lon.to_bits()
+                && watch.fence.radius_m.to_bits() == fence.radius_m.to_bits()
                 && watch.fence.trigger == fence.trigger
         });
         if duplicate {
@@ -1318,10 +1316,10 @@ mod tests {
             .unwrap(),
         );
         share.lat = 23.8203;
-        assert!(tracker.observe(share.clone(), now).is_empty());
-        assert!(tracker.observe(share.clone(), now + 30_000).is_empty());
+        assert_eq!(tracker.observe(share.clone(), now), Vec::new());
+        assert_eq!(tracker.observe(share.clone(), now + 30_000), Vec::new());
         share.lat = 23.8103;
-        assert!(tracker.observe(share.clone(), now + 60_000).is_empty());
+        assert_eq!(tracker.observe(share.clone(), now + 60_000), Vec::new());
         let alerts = tracker.observe(share.clone(), now + 90_000);
         assert_eq!(
             alerts,
@@ -1340,7 +1338,7 @@ mod tests {
         // An expired share never alerts and leaves nothing.
         let mut dead = share.clone();
         dead.expires_at_millis = now;
-        assert!(tracker.observe(dead, now).is_empty());
+        assert_eq!(tracker.observe(dead, now), Vec::new());
         assert!(tracker.get(id).is_none());
         assert!(tracker.trail(id).is_none());
     }
@@ -1408,12 +1406,12 @@ mod tests {
         assert_eq!(tracker.geofences(id).len(), 3);
         // Start at Office: first proven sides, no alerts.
         share.lat = 23.8203;
-        assert!(tracker.observe(share.clone(), now).is_empty());
-        assert!(tracker.observe(share.clone(), now + 30_000).is_empty());
+        assert_eq!(tracker.observe(share.clone(), now), Vec::new());
+        assert_eq!(tracker.observe(share.clone(), now + 30_000), Vec::new());
         // Move to Home, twice: Office Left + Home Arrived fire
         // from the same points, independently.
         share.lat = 23.8103;
-        assert!(tracker.observe(share.clone(), now + 60_000).is_empty());
+        assert_eq!(tracker.observe(share.clone(), now + 60_000), Vec::new());
         let mut alerts = tracker.observe(share.clone(), now + 90_000);
         alerts.sort_by(|a, b| a.1.cmp(&b.1));
         assert_eq!(

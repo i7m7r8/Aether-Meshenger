@@ -70,7 +70,6 @@ impl SendDueReport {
 /// Returns an error when the conversation is unknown, the kind
 /// is not a message kind, `send_at_millis` is zero, the body is
 /// empty for a text message, or a `reply_to` message is unknown.
-#[expect(clippy::too_many_arguments)]
 pub fn schedule_message(
     store: &Store,
     conversation_id: Uuid,

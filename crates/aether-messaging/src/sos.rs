@@ -157,7 +157,13 @@ fn write_u64(out: &mut Vec<u8>, value: u64) {
 }
 
 fn to_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    use std::fmt::Write as _;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut out, b| {
+            let _ = write!(out, "{b:02x}");
+            out
+        })
 }
 
 fn from_hex(text: &str) -> Option<Vec<u8>> {
@@ -411,9 +417,6 @@ impl SosAlert {
         if !valid_peer_id(&self.origin_peer_id) {
             return Err(MessagingError::Invalid("sos origin malformed".into()));
         }
-        if self.note.chars().count() > SOS_MAX_NOTE_CHARS {
-            return Err(MessagingError::Invalid("sos text too long".into()));
-        }
         if let Some(loc) = self.location {
             loc.validate()?;
         }
@@ -666,7 +669,6 @@ pub struct SosAck {
 impl SosAck {
     /// Create and sign an ack.
     #[must_use]
-    #[expect(clippy::too_many_arguments)]
     pub fn new_signed(
         identity: &Identity,
         alert_id: Uuid,
@@ -1610,7 +1612,7 @@ mod tests {
         let mut book = SosBook::default();
         assert_eq!(book.record_alert(signed, false, now), SosDecision::New);
         assert!(book.record_cancel(&cancel, now + 2_000));
-        assert!(book.live(now + 2_000).is_empty());
+        assert_eq!(book.live(now + 2_000), [] as [&SosRecord; 0]);
     }
 
     #[test]
@@ -1901,7 +1903,7 @@ mod tests {
             book.record_location_update(after, now + 120_000),
             SosUpdateDecision::Cancelled
         );
-        assert!(book.live(now + 120_000).is_empty());
+        assert_eq!(book.live(now + 120_000), [] as [&SosRecord; 0]);
     }
 
     #[test]

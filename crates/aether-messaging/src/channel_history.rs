@@ -429,7 +429,7 @@ pub fn serve_page_with_extras(
                 .is_none_or(|before| post.cursor() < *before)
         })
         .collect();
-    eligible.sort_by(|a, b| b.cursor().cmp(&a.cursor()));
+    eligible.sort_by_key(|post| std::cmp::Reverse(post.cursor()));
     // Dedupe by id across the whole page, not just adjacent
     // rows: the same id at two send times is one post.
     let mut seen_ids = std::collections::BTreeSet::new();
@@ -495,7 +495,7 @@ pub fn validate_batch(
         .filter(|post| post.sent_millis <= now_millis.saturating_add(HISTORY_CLOCK_SKEW_MILLIS))
         .cloned()
         .collect();
-    posts.sort_by_key(|a| a.cursor());
+    posts.sort_by_key(HistoryPost::cursor);
     let mut seen_ids = std::collections::BTreeSet::new();
     posts.retain(|post| seen_ids.insert(post.id.clone()));
     posts
@@ -812,7 +812,10 @@ mod tests {
             view_counts: Vec::new(),
         };
         // Envelope sender must be the claimed admin responder.
-        assert!(validate_batch(&s, "bob", &batch, 100).is_empty());
+        assert_eq!(
+            validate_batch(&s, "bob", &batch, 100),
+            [] as [HistoryPost; 0]
+        );
         let ok = validate_batch(&s, "owner", &batch, 100);
         assert_eq!(
             ok.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
@@ -905,6 +908,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn poll_reaction_pin_extras_sync_and_validate() {
         let s = state();
         let mut poll_post = post("poll1", "owner", 20);
@@ -1014,12 +1018,12 @@ mod tests {
             kind: CHANNEL_HISTORY_BATCH_KIND.into(),
             payload_json: old.into(),
         };
-        assert!(
+        assert_eq!(
             HistoryBatch::from_custom_frame(&frame)
                 .unwrap()
                 .unwrap()
-                .polls
-                .is_empty()
+                .polls,
+            [] as [HistoryPoll; 0]
         );
     }
 }

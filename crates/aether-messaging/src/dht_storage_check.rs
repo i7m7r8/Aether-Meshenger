@@ -19,7 +19,7 @@
 //!   [`StorageAction::CheckNow`], [`StorageAction::ReseedNow`]
 //!   or [`StorageAction::Expired`].
 //! - [`ensure_seeded`] is the IO half: verify the manifest
-//!   + chunks are still whole, and if anything is missing
+//!   plus chunks are still whole, and if anything is missing
 //!   (or the last publish is old enough that record churn
 //!   is imminent, or expiry is near with thin replication),
 //!   instantly re-seal and republish (auto-seed), updating
@@ -36,7 +36,7 @@
 //! is online periodically; it cannot resurrect a deposit
 //! after mailbox expiry and never extends the expiry the
 //! recipient was promised. The app persists seed entries
-//! + health in the encrypted store with the outbox.
+//! plus health in the encrypted store with the outbox.
 
 use std::time::Duration;
 
@@ -497,8 +497,7 @@ pub async fn ensure_seeded(
             // or replacement that landed since the caller's
             // own guard must not be seeded over. Only the
             // manifest slot is read, never the payload.
-            if let VerifyOutcome::Blocked =
-                slot_outcome(dht, secret, sender, outbox, now_millis).await
+            if slot_outcome(dht, secret, sender, outbox, now_millis).await == VerifyOutcome::Blocked
             {
                 health.missing_chunks = 0;
                 health.last_checked_millis = Some(now_millis);
@@ -514,6 +513,7 @@ pub async fn ensure_seeded(
 }
 
 /// What a deposit verification found.
+#[derive(PartialEq, Eq)]
 enum VerifyOutcome {
     /// Manifest is ours and the deposit verifies.
     Whole,
@@ -572,6 +572,9 @@ async fn verify_deposit(
     outbox: &MailboxOutboxEntry,
     now_millis: u64,
 ) -> VerifyOutcome {
+    // Exact whole-payload verification up to ~1 MiB;
+    // bounded probe beyond that.
+    const EXACT_VERIFY_MAX_PAYLOAD_BYTES: u64 = 8 * SEGMENT_PLAINTEXT_BYTES as u64;
     let state = read_manifest_slot(
         dht,
         secret,
@@ -593,9 +596,6 @@ async fn verify_deposit(
         ManifestSlotState::Empty | ManifestSlotState::Invalid => return VerifyOutcome::Missing,
         ManifestSlotState::TimedOut => return VerifyOutcome::Inconclusive,
     };
-    // Exact whole-payload verification up to ~1 MiB;
-    // bounded probe beyond that.
-    const EXACT_VERIFY_MAX_PAYLOAD_BYTES: u64 = 8 * SEGMENT_PLAINTEXT_BYTES as u64;
     let whole = if manifest.payload_len <= EXACT_VERIFY_MAX_PAYLOAD_BYTES {
         matches!(
             fetch_payload_to_writer(

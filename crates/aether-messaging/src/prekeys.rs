@@ -1224,9 +1224,6 @@ fn announce_infohashes_from_ikm(
 }
 
 fn decode_fingerprint(fingerprint_hex: &str) -> Result<[u8; 32]> {
-    if fingerprint_hex.len() != 64 {
-        return Err(invalid("fingerprint must be 64 hex characters"));
-    }
     // Byte-wise, never &str slicing: a 64-byte multibyte string
     // would slice across a char boundary and panic on peer input.
     fn nibble(byte: u8) -> Result<u8> {
@@ -1236,6 +1233,9 @@ fn decode_fingerprint(fingerprint_hex: &str) -> Result<[u8; 32]> {
             b'A'..=b'F' => Ok(byte - b'A' + 10),
             _ => Err(invalid("fingerprint is not hex")),
         }
+    }
+    if fingerprint_hex.len() != 64 {
+        return Err(invalid("fingerprint must be 64 hex characters"));
     }
     let bytes = fingerprint_hex.as_bytes();
     let mut out = [0u8; 32];
@@ -1465,11 +1465,11 @@ mod tests {
         // No small fixed cap: replenishing past the old
         // 100-prekey ceiling works (the safety ceiling is
         // MAX_ONE_TIME_PREKEYS, far above any real batch).
+        const _: () = assert!(MAX_ONE_TIME_PREKEYS >= 1_000_000);
         let owner = Identity::generate();
         let mut store = PrekeyStore::new(&owner, NOW);
         store.replenish_one_time(150);
         assert_eq!(store.one_time_count(), 150);
-        assert!(MAX_ONE_TIME_PREKEYS >= 1_000_000);
     }
 
     #[test]

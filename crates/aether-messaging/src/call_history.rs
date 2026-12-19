@@ -380,6 +380,11 @@ fn csv_field(out: &mut String, value: &str) {
 /// before/after writing it. Rows are written in the
 /// order given (the book is newest first); an empty
 /// iterator writes just the header.
+///
+/// # Errors
+///
+/// Returns the writer's IO error if writing or flushing
+/// fails.
 pub fn write_call_history_csv<'a, W: std::io::Write>(
     rows: impl IntoIterator<Item = CallHistoryExportRow<'a>>,
     writer: &mut W,

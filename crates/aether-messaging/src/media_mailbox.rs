@@ -505,11 +505,11 @@ mod tests {
             .to_vec();
         prefix.extend_from_slice(&json);
         let bad2 = TempFile::new(&prefix);
-        let mut bad2_file = std::fs::File::open(&bad2.0).unwrap();
-        assert!(read_media_mailbox_header(&mut bad2_file).is_err());
+        let mut declared = std::fs::File::open(&bad2.0).unwrap();
+        assert!(read_media_mailbox_header(&mut declared).is_err());
         let bad3 = TempFile::new(&[0, 0, 0, 10, b'{']);
-        let mut bad3_file = std::fs::File::open(&bad3.0).unwrap();
-        assert!(read_media_mailbox_header(&mut bad3_file).is_err());
+        let mut cutoff = std::fs::File::open(&bad3.0).unwrap();
+        assert!(read_media_mailbox_header(&mut cutoff).is_err());
     }
 
     #[test]
@@ -564,7 +564,7 @@ mod tests {
         // the empty hash (devices/FIFOs take this path too
         // and must fail before any blocking open).
         source.local_path = std::env::temp_dir().to_string_lossy().into_owned();
-        source.header = header(0, &blake3::hash(&[]).to_hex().to_string());
+        source.header = header(0, &blake3::hash(&[]).to_hex());
         assert!(MediaMailboxReader::open(&source).is_err());
         assert!(!verify_media_source(&source));
         let shown = format!("{source:?}");

@@ -231,11 +231,14 @@ fn default_stroke_scale_permille() -> u32 {
 /// Serde skip for default rotation fields, so an
 /// unrotated item serialises exactly as before rotation
 /// existed (snapshot frame sizes unchanged).
+// Serde's `skip_serializing_if` fixes the by-reference signature.
+#[expect(clippy::trivially_copy_pass_by_ref)]
 fn is_zero_i32(value: &i32) -> bool {
     *value == 0
 }
 
 /// See [`is_zero_i32`].
+#[expect(clippy::trivially_copy_pass_by_ref)]
 fn is_zero_u64(value: &u64) -> bool {
     *value == 0
 }
@@ -650,34 +653,34 @@ pub fn stepped_image_crop(crop: CanvasImageCrop, direction: i32) -> Option<Canva
         return None;
     }
     let step = CANVAS_IMAGE_CROP_STEP_PERMILLE;
-    let next = if direction > 0 {
-        // Inset, but never past the minimum window: the
-        // last tap lands exactly on it instead of refusing.
-        let inset_x = step.min((crop.width_permille() - CANVAS_IMAGE_CROP_MIN_PERMILLE) / 2);
-        let inset_y = step.min((crop.height_permille() - CANVAS_IMAGE_CROP_MIN_PERMILLE) / 2);
-        CanvasImageCrop {
-            left: crop.left + inset_x,
-            top: crop.top + inset_y,
-            right: crop.right - inset_x,
-            bottom: crop.bottom - inset_y,
+    let next = match direction.cmp(&0) {
+        std::cmp::Ordering::Greater => {
+            // Inset, but never past the minimum window: the
+            // last tap lands exactly on it instead of refusing.
+            let inset_x = step.min((crop.width_permille() - CANVAS_IMAGE_CROP_MIN_PERMILLE) / 2);
+            let inset_y = step.min((crop.height_permille() - CANVAS_IMAGE_CROP_MIN_PERMILLE) / 2);
+            CanvasImageCrop {
+                left: crop.left + inset_x,
+                top: crop.top + inset_y,
+                right: crop.right - inset_x,
+                bottom: crop.bottom - inset_y,
+            }
         }
-    } else if direction < 0 {
-        CanvasImageCrop {
+        std::cmp::Ordering::Less => CanvasImageCrop {
             left: crop.left.saturating_sub(step),
             top: crop.top.saturating_sub(step),
             right: (crop.right + step).min(1000),
             bottom: (crop.bottom + step).min(1000),
-        }
-    } else {
-        CanvasImageCrop::FULL
+        },
+        std::cmp::Ordering::Equal => CanvasImageCrop::FULL,
     };
     (next != crop && canvas_image_crop_ok(next)).then_some(next)
 }
 
 /// Drag one freeform crop handle: `handle` 0..=7 runs
 /// clockwise from the top-left corner (0 NW, 1 N, 2 NE,
-/// 3 E, 4 SE, 5 S, 6 SW, 7 W); `dx_permille` /
-/// `dy_permille` are the pointer movement expressed in
+/// 3 E, 4 SE, 5 S, 6 SW, 7 W); `horizontal_permille` /
+/// `vertical_permille` are the pointer movement expressed in
 /// source permille (the app converts board movement
 /// through the placement box and the current window, so
 /// the grabbed edge tracks the finger). Only the edges
@@ -690,8 +693,8 @@ pub fn stepped_image_crop(crop: CanvasImageCrop, direction: i32) -> Option<Canva
 pub fn dragged_image_crop(
     crop: CanvasImageCrop,
     handle: u8,
-    dx_permille: i32,
-    dy_permille: i32,
+    horizontal_permille: i32,
+    vertical_permille: i32,
 ) -> Option<CanvasImageCrop> {
     if !canvas_image_crop_ok(crop) || handle > 7 {
         return None;
@@ -704,16 +707,16 @@ pub fn dragged_image_crop(
     // West handles (NW, SW, W) move the left edge, east
     // handles (NE, E, SE) the right; north/south alike.
     if matches!(handle, 0 | 6 | 7) {
-        next.left = shift(crop.left, dx_permille).min(crop.right - min);
+        next.left = shift(crop.left, horizontal_permille).min(crop.right - min);
     }
     if matches!(handle, 2..=4) {
-        next.right = shift(crop.right, dx_permille).max(crop.left + min);
+        next.right = shift(crop.right, horizontal_permille).max(crop.left + min);
     }
     if matches!(handle, 0..=2) {
-        next.top = shift(crop.top, dy_permille).min(crop.bottom - min);
+        next.top = shift(crop.top, vertical_permille).min(crop.bottom - min);
     }
     if matches!(handle, 4..=6) {
-        next.bottom = shift(crop.bottom, dy_permille).max(crop.top + min);
+        next.bottom = shift(crop.bottom, vertical_permille).max(crop.top + min);
     }
     (next != crop && canvas_image_crop_ok(next)).then_some(next)
 }
@@ -1353,9 +1356,7 @@ pub fn shape_outline_polylines(
             vec![vec![[apex_x, y0], [x1, y1], [x0, y1], [apex_x, y0]]]
         }
         CanvasShapeKind::Ellipse => {
-            #[expect(clippy::cast_precision_loss)]
             let (cx, cy) = (f64::from(x0 + x1) / 2.0, f64::from(y0 + y1) / 2.0);
-            #[expect(clippy::cast_precision_loss)]
             let (rx, ry) = (f64::from(x1 - x0) / 2.0, f64::from(y1 - y0) / 2.0);
             let mut points: Vec<CanvasPoint> = (0..48)
                 .map(|step| {
@@ -1381,7 +1382,7 @@ pub fn shape_outline_polylines(
             }
             // Head barbs: a quarter of the shaft, capped so
             // a board-wide arrow keeps a readable head.
-            let head = (length / 4.0).min(700.0).max(80.0);
+            let head = (length / 4.0).clamp(80.0, 700.0);
             let angle = dy.atan2(dx);
             let barb = |offset: f64| {
                 #[expect(clippy::cast_possible_truncation)]
@@ -1993,7 +1994,6 @@ pub fn canvas_base64_encode(bytes: &[u8]) -> String {
             u32::from(*chunk.get(2).unwrap_or(&0)),
         ];
         let n = (b[0] << 16) | (b[1] << 8) | b[2];
-        #[expect(clippy::cast_possible_truncation)]
         let pick = |shift: u32| BASE64_ALPHABET[((n >> shift) & 0x3F) as usize] as char;
         out.push(pick(18));
         out.push(pick(12));
@@ -3322,6 +3322,7 @@ impl CanvasBoard {
     /// converges). Unlimited: a bigger board is more
     /// chunks, never a refused or oversized frame.
     #[must_use]
+    #[expect(clippy::too_many_lines)]
     pub fn snapshot_ops(&self, conversation_id: Uuid, author: &str) -> Vec<CanvasOp> {
         #[expect(clippy::type_complexity)]
         let mut chunks: Vec<(
@@ -3701,6 +3702,7 @@ impl CanvasBoard {
     /// The claimed author must match the sender for every
     /// op kind: nobody draws, erases or clears as someone
     /// else.
+    #[expect(clippy::too_many_lines)]
     pub fn apply(&mut self, sender: &str, op: &CanvasOp) -> CanvasOutcome {
         if op.author() != sender {
             return CanvasOutcome::NotAuthor;
@@ -4083,7 +4085,6 @@ impl CanvasBoard {
         CanvasOutcome::SegmentApplied
     }
 
-    #[expect(clippy::too_many_arguments)]
     fn apply_stroke_transform(
         &mut self,
         stroke_id: Uuid,
@@ -4281,7 +4282,7 @@ impl CanvasBoard {
         }
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, clippy::too_many_lines)]
     fn merge_snapshot(
         &mut self,
         epoch: u64,
@@ -4640,11 +4641,11 @@ impl CanvasBoard {
                 key: entry.key.clone(),
                 z_millis: entry.z_millis,
             };
-            match self.z_orders.get(&entry.item_id) {
-                Some(existing) if existing.order_key() >= incoming.order_key() => {}
-                _ => {
-                    self.z_orders.insert(entry.item_id, incoming);
-                }
+            if !matches!(
+                self.z_orders.get(&entry.item_id),
+                Some(existing) if existing.order_key() >= incoming.order_key()
+            ) {
+                self.z_orders.insert(entry.item_id, incoming);
             }
         }
         for entry in rotations {
@@ -4665,13 +4666,11 @@ impl CanvasBoard {
             };
             if self.item_author(entry.item_id).is_some() {
                 self.set_item_rotation(entry.item_id, &incoming);
-            } else {
-                match self.pending_rotations.get(&entry.item_id) {
-                    Some(existing) if existing.key() >= incoming.key() => {}
-                    _ => {
-                        self.pending_rotations.insert(entry.item_id, incoming);
-                    }
-                }
+            } else if !matches!(
+                self.pending_rotations.get(&entry.item_id),
+                Some(existing) if existing.key() >= incoming.key()
+            ) {
+                self.pending_rotations.insert(entry.item_id, incoming);
             }
         }
         for entry in image_crops {
@@ -4692,13 +4691,11 @@ impl CanvasBoard {
             };
             if self.images.contains_key(&entry.image_id) {
                 self.set_image_crop(entry.image_id, &incoming);
-            } else {
-                match self.pending_image_crops.get(&entry.image_id) {
-                    Some(existing) if existing.key() >= incoming.key() => {}
-                    _ => {
-                        self.pending_image_crops.insert(entry.image_id, incoming);
-                    }
-                }
+            } else if !matches!(
+                self.pending_image_crops.get(&entry.image_id),
+                Some(existing) if existing.key() >= incoming.key()
+            ) {
+                self.pending_image_crops.insert(entry.image_id, incoming);
             }
         }
         CanvasOutcome::SnapshotMerged
@@ -5274,7 +5271,6 @@ impl CanvasBook {
 /// Split a finished stroke's points into segment ops.
 /// Unlimited length: more points, more segments.
 #[must_use]
-#[expect(clippy::too_many_arguments)]
 pub fn segment_ops(
     conversation_id: Uuid,
     stroke_id: Uuid,
@@ -5305,7 +5301,6 @@ pub fn segment_ops(
 /// Build one move/resize op for a stroke (whole affine
 /// transform; author-only, last-writer-wins).
 #[must_use]
-#[expect(clippy::too_many_arguments)]
 pub fn stroke_transform_op(
     conversation_id: Uuid,
     stroke_id: Uuid,
@@ -5690,7 +5685,7 @@ mod tests {
             board.apply("alice", &segment("alice", stroke, 0, 0, vec![[0, 0]])),
             CanvasOutcome::Duplicate
         );
-        assert!(board.ordered_strokes().is_empty());
+        assert_eq!(board.ordered_strokes(), [] as [&CanvasStroke; 0]);
     }
 
     #[test]
@@ -5704,7 +5699,7 @@ mod tests {
             epoch: 1,
         };
         assert_eq!(board.apply("bob", &clear), CanvasOutcome::Cleared);
-        assert!(board.ordered_strokes().is_empty());
+        assert_eq!(board.ordered_strokes(), [] as [&CanvasStroke; 0]);
         // In-flight pre-clear stroke drops by epoch.
         assert_eq!(
             board.apply(
@@ -5918,7 +5913,7 @@ mod tests {
         assert_eq!(ops.len(), 1);
         assert_eq!(board.apply("alice", &ops[0]), CanvasOutcome::SnapshotMerged);
         assert_eq!(board.epoch, 5);
-        assert!(board.ordered_strokes().is_empty());
+        assert_eq!(board.ordered_strokes(), [] as [&CanvasStroke; 0]);
     }
 
     fn text_op(author: &str, id: Uuid, epoch: u64, piece: u32, text: &str) -> CanvasOp {
@@ -6193,7 +6188,7 @@ mod tests {
         };
         assert_eq!(board.apply("alice", &erase), CanvasOutcome::Erased);
         assert_eq!(board.apply("alice", &op), CanvasOutcome::Duplicate);
-        assert!(board.ordered_shapes().is_empty());
+        assert_eq!(board.ordered_shapes(), [] as [&CanvasShape; 0]);
     }
 
     #[test]
@@ -6251,7 +6246,7 @@ mod tests {
                 epoch: 1,
             },
         );
-        assert!(board.ordered_shapes().is_empty());
+        assert_eq!(board.ordered_shapes(), [] as [&CanvasShape; 0]);
         assert_eq!(board.apply("alice", &old), CanvasOutcome::StaleEpoch);
         let fresh = shape_op(
             Uuid::nil(),
@@ -6291,8 +6286,7 @@ mod tests {
         // frames) and converge in any order.
         let mut alice = CanvasBoard::default();
         for index in 0..600u64 {
-            #[expect(clippy::cast_possible_truncation)]
-            let x = (index % 90) as i32 * 100;
+            let x = i32::try_from(index % 90).unwrap_or(0) * 100;
             let op = shape_op(
                 Uuid::nil(),
                 Uuid::new_v4(),
@@ -6345,6 +6339,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn shape_move_resize_lww_pending_and_author_only() {
         let id = Uuid::new_v4();
         let place = shape_op(
@@ -6631,7 +6626,7 @@ mod tests {
             1,
         );
         assert_eq!(board.apply("alice", &wrong[0]), CanvasOutcome::Invalid);
-        assert!(board.ordered_images().is_empty());
+        assert_eq!(board.ordered_images(), [] as [&CanvasImage; 0]);
         // Inconsistent totals / bad digest / degenerate box.
         for mutate in [
             |op: &mut CanvasOp| {
@@ -6719,7 +6714,7 @@ mod tests {
         };
         assert_eq!(board.apply("alice", &erase), CanvasOutcome::Erased);
         assert_eq!(board.apply("alice", &place[0]), CanvasOutcome::Duplicate);
-        assert!(board.ordered_images().is_empty());
+        assert_eq!(board.ordered_images(), [] as [&CanvasImage; 0]);
         // Clear drops images; pre-clear pieces are stale.
         board2.apply(
             "bob",
@@ -6729,7 +6724,7 @@ mod tests {
                 epoch: 1,
             },
         );
-        assert!(board2.ordered_images().is_empty());
+        assert_eq!(board2.ordered_images(), [] as [&CanvasImage; 0]);
         assert_eq!(board2.apply("alice", &place[0]), CanvasOutcome::StaleEpoch);
         // Hit test: inside is 0, outside measures to the box.
         assert_eq!(
@@ -6743,6 +6738,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn image_crop_lww_pending_snapshot_and_forged_rules() {
         let bytes = fake_png(500);
         let id = Uuid::new_v4();
@@ -7228,6 +7224,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn stroke_transform_pending_converges_and_snapshot_carries() {
         let id = Uuid::new_v4();
         let segments = segment_ops(
@@ -7235,7 +7232,7 @@ mod tests {
             id,
             "alice",
             0,
-            0x112233,
+            0x11_2233,
             100,
             &[[1000, 1000], [3000, 1000]],
             100,
@@ -7368,7 +7365,8 @@ mod tests {
 
     #[test]
     fn z_key_between_properties_and_old_frames_parse() {
-        let cases: Vec<(Option<Vec<i64>>, Option<Vec<i64>>)> = vec![
+        type ZKeyCase = (Option<Vec<i64>>, Option<Vec<i64>>);
+        let cases: Vec<ZKeyCase> = vec![
             (None, None),
             (Some(vec![2, 400]), None),
             (None, Some(vec![0, 100])),
@@ -7679,7 +7677,7 @@ mod tests {
         let square = aspect_image_crop(tight, 4000, 3000, 1, 1).expect("square");
         assert!(square.left >= tight.left && square.right <= tight.right);
         assert!(square.top >= tight.top && square.bottom <= tight.bottom);
-        assert_eq!((square.left + square.right) / 2, 500);
+        assert_eq!(u32::midpoint(square.left, square.right), 500);
         // Every preset yields a valid window on a
         // portrait source; zero inputs refuse.
         for (rw, rh) in CANVAS_IMAGE_CROP_ASPECT_PRESETS {

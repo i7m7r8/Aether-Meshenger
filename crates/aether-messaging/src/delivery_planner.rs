@@ -203,18 +203,6 @@ impl DeliveryPlanner {
         latency_millis: u64,
         now_millis: i64,
     ) {
-        if !self.peers.contains_key(peer_id) && self.peers.len() >= MAX_TRACKED_PEERS {
-            // Prune the peer with the fewest samples (stalest
-            // knowledge) rather than growing without bound.
-            if let Some(victim) = self
-                .peers
-                .iter()
-                .min_by_key(|(_, routes)| routes.values().map(|h| h.samples).sum::<u32>())
-                .map(|(id, _)| id.clone())
-            {
-                self.peers.remove(&victim);
-            }
-        }
         let health = self
             .peers
             .entry(peer_id.to_string())

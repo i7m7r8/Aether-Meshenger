@@ -598,7 +598,7 @@ impl StoryBook {
         now_millis: u64,
     ) -> Result<StoryFrame> {
         validate_media(&media)?;
-        let caption = validate_caption(caption)?;
+        let caption = trim_caption(caption);
         let story = Story {
             id: Uuid::now_v7(),
             author: local_peer_id.to_string(),
@@ -680,10 +680,7 @@ impl StoryBook {
                     if media.as_ref().is_some_and(|m| validate_media(m).is_err()) {
                         return StoryOutcome::Ignored;
                     }
-                    match validate_caption(text) {
-                        Ok(caption) => caption,
-                        Err(_) => return StoryOutcome::Ignored,
-                    }
+                    trim_caption(text)
                 } else {
                     match validate_text(text) {
                         Ok(text) => text,
@@ -895,8 +892,8 @@ impl StoryBook {
     }
 }
 
-fn validate_caption(text: &str) -> Result<String> {
-    Ok(text.trim().to_string())
+fn trim_caption(text: &str) -> String {
+    text.trim().to_string()
 }
 
 fn validate_text(text: &str) -> Result<String> {
@@ -1172,7 +1169,7 @@ mod tests {
         );
         assert!(validate_media(&media).is_ok());
         assert_eq!(media.chunk_count(), size.div_ceil(STORY_CHUNK_BYTES as u64));
-        assert!(media.data_b64.is_empty());
+        assert_eq!(media.data_b64, "");
         let mut book = StoryBook::new();
         let frame = book.post_own_media("me", "", media, 1_000).unwrap();
         let custom = frame.to_custom_frame().unwrap();
@@ -1222,7 +1219,7 @@ mod tests {
             book.apply_remote("bob", "me", &post, 1_200),
             StoryOutcome::Ignored
         );
-        assert!(book.stories_of("bob", 1_200).is_empty());
+        assert_eq!(book.stories_of("bob", 1_200), Vec::new());
     }
 
     #[test]

@@ -316,7 +316,7 @@ impl LocationTrail {
                 || point.accuracy_meters <= 0.0
                 || point.accuracy_meters > MAX_LOCATION_ACCURACY_METERS
                 || (point.source == LocationSource::Manual
-                    && point.accuracy_meters != MAX_LOCATION_ACCURACY_METERS)
+                    && point.accuracy_meters.to_bits() != MAX_LOCATION_ACCURACY_METERS.to_bits())
                 || (point.source != LocationSource::Manual
                     && point.accuracy_meters >= MAX_LOCATION_ACCURACY_METERS)
                 || point.elevation_m.is_some_and(|e| !valid_elevation_m(e))
@@ -538,6 +538,7 @@ fn gpx_timestamp(at_millis: u64) -> Option<String> {
 /// Returns [`GpxExportError`] for an empty trail, a trim
 /// that removes everything, invalid options/points, or a
 /// writer failure.
+#[expect(clippy::too_many_lines)]
 pub fn write_gpx<W: std::io::Write>(
     trail: &LocationTrail,
     options: GpxExportOptions,
@@ -604,9 +605,9 @@ pub fn write_gpx<W: std::io::Write>(
         // stayed), so they are dropped; with timestamps the
         // user explicitly asked for the time series.
         if !options.include_timestamps
-            && export_points
-                .last()
-                .is_some_and(|(lat, lon, _, _)| *lat == snapped_lat && *lon == snapped_lon)
+            && export_points.last().is_some_and(|(lat, lon, _, _)| {
+                lat.to_bits() == snapped_lat.to_bits() && lon.to_bits() == snapped_lon.to_bits()
+            })
         {
             omitted += 1;
             continue;
@@ -1019,6 +1020,7 @@ fn sanitise_gpx_name(raw: &str) -> Option<String> {
 /// Returns [`GpxImportError`] for a non-GPX document, an
 /// entity declaration, no usable points, or a read
 /// failure.
+#[expect(clippy::too_many_lines)]
 pub fn read_gpx<R: std::io::BufRead>(
     reader: &mut R,
     imported_at_millis: u64,
@@ -1028,6 +1030,15 @@ pub fn read_gpx<R: std::io::BufRead>(
     const MAX_TAG_BYTES: usize = 8_192;
     /// Text buffer cap for `<time>`/`<name>`/`<ele>`.
     const MAX_TEXT_BYTES: usize = 4_096;
+
+    // Streaming tokenizer: text / tag / comment / CDATA.
+    #[derive(PartialEq)]
+    enum Mode {
+        Text,
+        Tag,
+        Comment,
+        Cdata,
+    }
 
     let mut track_points: Vec<RawGpxPoint> = Vec::new();
     let mut route_points: Vec<RawGpxPoint> = Vec::new();
@@ -1041,14 +1052,6 @@ pub fn read_gpx<R: std::io::BufRead>(
     let mut track_name: Option<String> = None;
     let mut metadata_name: Option<String> = None;
 
-    // Streaming tokenizer: text / tag / comment / CDATA.
-    #[derive(PartialEq)]
-    enum Mode {
-        Text,
-        Tag,
-        Comment,
-        Cdata,
-    }
     let mut mode = Mode::Text;
     let mut tag: Vec<u8> = Vec::new();
     let mut text: Vec<u8> = Vec::new();
@@ -1056,7 +1059,7 @@ pub fn read_gpx<R: std::io::BufRead>(
 
     let process_text = |raw: &[u8],
                         current: &mut Option<(GpxPointKind, RawGpxPoint)>,
-                        text_element: &Option<&'static str>,
+                        text_element: Option<&'static str>,
                         track_name: &mut Option<String>,
                         metadata_name: &mut Option<String>,
                         in_track: bool| {
@@ -1064,7 +1067,7 @@ pub fn read_gpx<R: std::io::BufRead>(
             return;
         };
         let value = String::from_utf8_lossy(raw);
-        match *element {
+        match element {
             "time" => {
                 if let Some((_, point)) = current {
                     point.at_millis = parse_rfc3339_millis(&value);
@@ -1106,7 +1109,7 @@ pub fn read_gpx<R: std::io::BufRead>(
                         process_text(
                             &text,
                             &mut current,
-                            &text_element,
+                            text_element,
                             &mut track_name,
                             &mut metadata_name,
                             in_track,
@@ -2284,7 +2287,7 @@ mod tests {
             write_gpx(&empty, GpxExportOptions::default(), &mut bytes),
             Err(GpxExportError::Empty)
         ));
-        assert!(bytes.is_empty());
+        assert_eq!(bytes, Vec::<u8>::new());
         // A short trail trimmed from both ends: honest
         // refusal, not an empty "success" file.
         let mut short = LocationTrail::new();
@@ -2294,7 +2297,7 @@ mod tests {
             write_gpx(&short, GpxExportOptions::default(), &mut bytes),
             Err(GpxExportError::TrimmedAway)
         ));
-        assert!(bytes.is_empty());
+        assert_eq!(bytes, Vec::<u8>::new());
         // Bad options refuse too; no trim exports the short
         // trail fine (city snap dedupes without times).
         let bad = GpxExportOptions {

@@ -1,7 +1,7 @@
 //! DHT seed keeper: one schedule over every BEP 44 record
 //! this device must keep alive on the public mainline DHT.
 //! Owner directive (2026-12-19, latest): public DHT mailbox
-//! + expiry auto-seed helper preserved; only peer-custody
+//! plus expiry auto-seed helper preserved; only peer-custody
 //! offline delivery removed. Restored over the online-only
 //! tombstone. Families: generic mailbox (message + SOS,
 //! re-seeded by `dht_storage_check::ensure_seeded`), story
@@ -74,11 +74,12 @@ pub fn next_keeper_wake_millis(
             // A wait already in the past is due now, never
             // a wake time the scheduler sleeps through.
             StorageAction::Wait { until_millis } => consider(until_millis.max(now_millis)),
-            StorageAction::CheckNow { .. } | StorageAction::ReseedNow => consider(now_millis),
             // Expired is work due (retire + mark failed),
             // not idle: sleeping past it leaves the deposit
             // neither seeded nor honestly failed.
-            StorageAction::Expired => consider(now_millis),
+            StorageAction::CheckNow { .. } | StorageAction::ReseedNow | StorageAction::Expired => {
+                consider(now_millis);
+            }
         }
     }
     for &(next_attempt, expires) in story_deadlines {
@@ -145,7 +146,7 @@ mod tests {
             .push(StorageHealth::new(entry.message_id, Some(0)));
         assert_eq!(
             next_keeper_wake_millis(
-                &[entry],
+                std::slice::from_ref(&entry),
                 &book,
                 &[(NOW + 60_000, NOW + 86_400_000)],
                 true,

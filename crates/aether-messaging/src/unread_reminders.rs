@@ -229,7 +229,7 @@ mod tests {
         let due = book.due(5_000);
         let keys: Vec<&str> = due.iter().map(|e| e.key.as_str()).collect();
         assert_eq!(keys, ["direct:b", "direct:a"]);
-        assert!(book.due(999).is_empty());
+        assert_eq!(book.due(999), [] as [&UnreadReminder; 0]);
     }
 
     #[test]
