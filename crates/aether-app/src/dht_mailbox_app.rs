@@ -44,6 +44,15 @@
 //!   membership, accepted-contact anchor); only an applied
 //!   statement earns the ack, an unanchored/refused copy
 //!   retries until expiry.
+//! - Leave deposits ride the same mailbox (`LeaveFrame`
+//!   kind): leaving queues a pending deposit per remaining
+//!   member/admin (and own linked devices), the poll drains
+//!   it onto the DHT, and the keeper seeds it until the
+//!   tombstone ack or the bounded deposit expiry — so an
+//!   offline member drops the leaver and the deterministic
+//!   rotator rotates the key on their next online. Fetch
+//!   goes through the exact live leave gates; only an
+//!   applied (or already-gone) leave earns the ack.
 //! - Maintenance: ack tombstones retire the deposit
 //!   (delivered); expired unacked entries mark the message
 //!   failed — honestly, never as delivered. Ack/expire
@@ -74,6 +83,10 @@ use aether_messaging::dht_storage_check::{
     ensure_seeded, summarise,
 };
 use aether_messaging::envelope::{CustomFrame, Envelope};
+use aether_messaging::group_leave::{
+    LEAVE_MAILBOX_KIND, leave_deposit_expires_millis, leave_frame_created_millis,
+    leave_mailbox_payload, parse_leave_mailbox_payload,
+};
 use aether_messaging::key_rotation::{
     KEY_ROTATION_MAILBOX_KIND, key_rotation_deposit_ttl_millis, key_rotation_mailbox_payload,
     parse_key_rotation_mailbox_payload,
@@ -92,9 +105,9 @@ use uuid::Uuid;
 use crate::{
     AppState, FILE_CHUNK_BYTES, FileHeader, Message, app_weak, bump_unread, dht_storage_health_app,
     ensure_conversation, ensure_download_placeholder, finalize_partial_inner,
-    inbound_envelope_allowed, is_blocked, key_rotation_app, now_millis, peer_may_use_mailbox,
-    refresh_messages_from_event_loop, rendezvous_app, sos_app, touch_conversation,
-    unarchive_on_message, view_once_app,
+    inbound_envelope_allowed, is_blocked, key_rotation_app, leave_app, now_millis,
+    peer_may_use_mailbox, refresh_messages_from_event_loop, rendezvous_app, sos_app,
+    touch_conversation, unarchive_on_message, view_once_app,
 };
 
 /// Encrypted-store keys. All sender books go through
@@ -105,6 +118,7 @@ const APP_STATE_INBOX: &str = "dht_mailbox_inbox";
 const APP_STATE_SEED_ENTRIES: &str = "dht_mailbox_seed_entries";
 const APP_STATE_STORAGE_HEALTH: &str = "dht_storage_health";
 const APP_STATE_PENDING_ROTATION_DEPOSITS: &str = "dht_mailbox_pending_rotation_deposits";
+const APP_STATE_PENDING_LEAVE_DEPOSITS: &str = "dht_mailbox_pending_leave_deposits";
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(8);
 
 static LAST_POLL_MILLIS: AtomicU64 = AtomicU64::new(0);
@@ -499,9 +513,14 @@ fn media_deposit_source(state: &AppState, message: &Message) -> MediaDeposit {
             blake3_hex: media.blake3_hex.clone(),
             view_once: view_once_app::suppress_thumbnail(state, &record.id),
             expires_at_millis: record.expires_at_millis,
+            caption: crate::media_caption(
+                &record.body,
+                media.file_name.as_deref().unwrap_or("file"),
+            ),
             reply_to: record.reply_to.clone(),
             forwarded_from: record.forwarded_from.clone(),
             sent_millis: record.sent_millis,
+            album: crate::media_album_app::lookup(state, &record.id),
         },
     };
     if source.header.validate().is_err() || !verify_media_source(&source) {
@@ -560,6 +579,7 @@ pub(crate) async fn poll(state: &Arc<AppState>) {
             return;
         };
         drain_pending_rotation_deposits(&state, &dht).await;
+        drain_pending_leave_deposits(&state, &dht).await;
         maintain_outbox(&state, &dht).await;
         keeper_tick(&state, &dht).await;
         fetch_incoming(&state, &dht).await;
@@ -1020,6 +1040,27 @@ fn ingest(
                 _ => IngestOutcome::Refused,
             }
         }
+        MailboxPayloadKind::LeaveFrame => {
+            // Leave deposit: exact live leave gates
+            // (envelope sender == leaver, current
+            // membership, owner guard). Applied — or the
+            // leaver already gone via the live copy —
+            // earns the ack; refused (unknown group,
+            // owner guard, stale/future frame) retries on
+            // later polls until deposit expiry.
+            let Some(frame) = parse_leave_mailbox_payload(payload) else {
+                warn!("dht mailbox leave payload from {peer} is malformed or non-leave");
+                return IngestOutcome::Refused;
+            };
+            match leave_app::handle_deposit_frame(state, peer, &frame) {
+                leave_app::LeaveIngest::Applied | leave_app::LeaveIngest::AlreadyGone => {
+                    info!("dht mailbox leave from {peer} applied");
+                    IngestOutcome::Landed
+                }
+                leave_app::LeaveIngest::Retry => IngestOutcome::Retry,
+                _ => IngestOutcome::Refused,
+            }
+        }
     }
 }
 
@@ -1134,9 +1175,11 @@ fn ingest_media_spool(
         blake3_hex: header.blake3_hex.clone(),
         view_once: header.view_once,
         expires_at_millis: header.expires_at_millis,
+        caption: header.caption.clone(),
         reply_to: header.reply_to.clone(),
         forwarded_from: header.forwarded_from.clone(),
         sent_millis: header.sent_millis,
+        album: header.album.clone(),
     };
     // In-progress row first (id == transfer/message id),
     // exactly as the live header path, so finalize updates
@@ -1579,6 +1622,156 @@ async fn drain_pending_rotation_deposits(state: &Arc<AppState>, dht: &aether_p2p
     save_pending_rotation_deposits(state, &remaining);
 }
 
+/// Deterministic deposit id for a leave frame to one
+/// recipient: identical re-deposits dedupe against the
+/// pending queue and the outbox instead of burning
+/// another manifest slot.
+fn leave_deposit_id(frame: &CustomFrame, recipient: &str) -> Uuid {
+    let mut material = b"aether leave dht deposit v1".to_vec();
+    material.extend_from_slice(frame.kind.as_bytes());
+    material.push(0);
+    material.extend_from_slice(frame.payload_json.as_bytes());
+    material.push(0);
+    material.extend_from_slice(recipient.as_bytes());
+    let hex = aether_crypto::blake3_hex(&material);
+    let mut bytes = [0u8; 16];
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap_or(0);
+    }
+    Uuid::from_bytes(bytes)
+}
+
+/// One leave deposit waiting for the mailbox poll to
+/// publish it. Persisted encrypted, like the rotation
+/// queue: leaving runs on `&AppState` while publishing is
+/// async on the poll's `Arc`, and the queue must survive
+/// a restart between leaving and deposit — the leaver may
+/// close the app right after leaving.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct PendingLeaveDeposit {
+    message_id: Uuid,
+    recipient: String,
+    payload: Vec<u8>,
+    expires_millis: u64,
+}
+
+/// Anti-DoS bound on pending leave deposits. Expired
+/// entries prune first; a full queue refuses new deposits
+/// and the live leave copy still went out.
+const MAX_PENDING_LEAVE_DEPOSITS: usize = 4096;
+
+fn load_pending_leave_deposits(state: &AppState) -> Vec<PendingLeaveDeposit> {
+    state
+        .store
+        .get_app_state::<Vec<PendingLeaveDeposit>>(APP_STATE_PENDING_LEAVE_DEPOSITS)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+fn save_pending_leave_deposits(state: &AppState, pending: &[PendingLeaveDeposit]) {
+    if let Err(e) = state
+        .store
+        .put_app_state(APP_STATE_PENDING_LEAVE_DEPOSITS, &pending)
+    {
+        warn!("dht mailbox pending leave deposits persist failed: {e}");
+    }
+}
+
+/// Queue a leave copy for DHT mailbox deposit to
+/// `recipient`, kept seeded by the storage keeper until
+/// the tombstone ack or the bounded deposit expiry.
+/// Returns `true` only when the deposit will actually be
+/// attempted by the poll (DHT on, established session to
+/// seal under, frame live). The pending entry is stored
+/// either way (deduplicated), so enabling DHT /
+/// establishing the session before expiry still deposits
+/// it.
+pub(crate) fn queue_leave_deposit(state: &AppState, frame: &CustomFrame, recipient: &str) -> bool {
+    let now = now_millis();
+    if recipient == state.local_peer_id || is_blocked(state, recipient) {
+        return false;
+    }
+    let Some(expires_millis) = leave_frame_created_millis(frame)
+        .and_then(|created| leave_deposit_expires_millis(created, now))
+    else {
+        return false;
+    };
+    let Some(payload) = leave_mailbox_payload(frame) else {
+        return false;
+    };
+    let message_id = leave_deposit_id(frame, recipient);
+    if !load_outbox(state).contains(message_id) {
+        let mut pending = load_pending_leave_deposits(state);
+        pending.retain(|entry| entry.expires_millis > now);
+        if !pending.iter().any(|entry| entry.message_id == message_id) {
+            if pending.len() >= MAX_PENDING_LEAVE_DEPOSITS {
+                warn!("dht mailbox pending leave deposits full; {message_id} not queued");
+                return false;
+            }
+            pending.push(PendingLeaveDeposit {
+                message_id,
+                recipient: recipient.to_string(),
+                payload,
+                expires_millis,
+            });
+            save_pending_leave_deposits(state, &pending);
+        }
+    }
+    state.dht_enabled() && state.session.has_session(recipient)
+}
+
+/// Publish pending leave deposits onto the DHT. Runs
+/// inside the mailbox poll before maintenance, so a
+/// deposit queued since the last tick is seeded (and
+/// keeper-owned) within one poll interval. Entries stay
+/// pending while slots are full or no session exists yet;
+/// expired/blocked/already-registered entries drop.
+async fn drain_pending_leave_deposits(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) {
+    let now = now_millis();
+    let mut pending = load_pending_leave_deposits(state);
+    if pending.is_empty() {
+        return;
+    }
+    let mut remaining: Vec<PendingLeaveDeposit> = Vec::new();
+    for entry in pending.drain(..) {
+        if entry.expires_millis <= now
+            || is_blocked(state, &entry.recipient)
+            || load_outbox(state).contains(entry.message_id)
+        {
+            continue;
+        }
+        if !state.session.has_session(&entry.recipient) {
+            remaining.push(entry);
+            continue;
+        }
+        let Some(slot) = load_outbox(state).free_slot(&entry.recipient) else {
+            remaining.push(entry);
+            continue;
+        };
+        let registered = publish_and_register_deposit(
+            state,
+            dht,
+            DepositPublish {
+                message_id: entry.message_id,
+                recipient: &entry.recipient,
+                payload: entry.payload.clone(),
+                kind: LEAVE_MAILBOX_KIND,
+                label: "leave",
+                slot,
+                last_seq: 0,
+                ttl_millis: entry.expires_millis.saturating_sub(now),
+                superseded_ids: &[],
+            },
+        )
+        .await;
+        if !registered {
+            remaining.push(entry);
+        }
+    }
+    save_pending_leave_deposits(state, &remaining);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1619,6 +1812,32 @@ mod tests {
             expires_millis: 2_000,
         };
         let back: PendingRotationDeposit =
+            serde_json::from_slice(&serde_json::to_vec(&pending).unwrap()).unwrap();
+        assert_eq!(back.message_id, pending.message_id);
+        assert_eq!(back.payload, pending.payload);
+    }
+
+    #[test]
+    fn leave_deposit_id_is_deterministic_per_recipient() {
+        let frame = CustomFrame {
+            kind: "group_leave".into(),
+            payload_json: "{\"group_id\":\"x\"}".into(),
+        };
+        assert_eq!(
+            leave_deposit_id(&frame, "alice"),
+            leave_deposit_id(&frame, "alice")
+        );
+        assert_ne!(
+            leave_deposit_id(&frame, "alice"),
+            leave_deposit_id(&frame, "bob")
+        );
+        let pending = PendingLeaveDeposit {
+            message_id: leave_deposit_id(&frame, "alice"),
+            recipient: "alice".into(),
+            payload: b"payload".to_vec(),
+            expires_millis: 2_000,
+        };
+        let back: PendingLeaveDeposit =
             serde_json::from_slice(&serde_json::to_vec(&pending).unwrap()).unwrap();
         assert_eq!(back.message_id, pending.message_id);
         assert_eq!(back.payload, pending.payload);

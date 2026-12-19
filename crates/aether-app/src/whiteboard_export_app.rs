@@ -37,6 +37,7 @@ use std::fmt::Write as _;
 
 use aether_messaging::whiteboard::{
     CANVAS_COORD_MAX, CanvasBoard, CanvasImage, CanvasItemKind, canvas_base64_encode,
+    canvas_text_centre, rotated_point_unclamped, unrotated_point,
 };
 
 /// Side of the exported PNG, pixels. The board is square in
@@ -91,12 +92,34 @@ pub fn render_svg(board: &CanvasBoard) -> String {
                     image.start[1].min(image.end[1]),
                     image.start[1].max(image.end[1]),
                 );
+                let transform = if image.rotation_millidegrees == 0 {
+                    String::new()
+                } else {
+                    let centre = image.centre();
+                    format!(
+                        " transform=\"rotate({} {} {})\"",
+                        f64::from(image.rotation_millidegrees) / 1000.0,
+                        centre[0],
+                        centre[1]
+                    )
+                };
+                // Crop window as a nested SVG viewBox in
+                // permille of the source: the embedded
+                // bytes stay whole (metadata-stripped as
+                // always), only the window shows.
+                let crop = image.crop;
                 let _ = writeln!(
                     out,
-                    "<image x=\"{x0}\" y=\"{y0}\" width=\"{}\" height=\"{}\" \
-                 preserveAspectRatio=\"none\" href=\"data:{};base64,{}\"/>",
+                    "<svg x=\"{x0}\" y=\"{y0}\" width=\"{}\" height=\"{}\" \
+                 viewBox=\"{} {} {} {}\" preserveAspectRatio=\"none\"{transform}>\
+                 <image width=\"1000\" height=\"1000\" preserveAspectRatio=\"none\" \
+                 href=\"data:{};base64,{}\"/></svg>",
                     x1 - x0,
                     y1 - y0,
+                    crop.left,
+                    crop.top,
+                    crop.width_permille(),
+                    crop.height_permille(),
                     image.format.mime(),
                     canvas_base64_encode(&bytes)
                 );
@@ -115,7 +138,7 @@ pub fn render_svg(board: &CanvasBoard) -> String {
                  stroke-width=\"{}\" stroke-linecap=\"round\" \
                  stroke-linejoin=\"round\"/>",
                     stroke.color & 0xFF_FFFF,
-                    stroke.width
+                    stroke.effective_width()
                 );
             }
             CanvasItemKind::Shape => 'item: {
@@ -151,9 +174,20 @@ pub fn render_svg(board: &CanvasBoard) -> String {
                 // Multi-line labels: one tspan per line, baseline
                 // offset by the font size so the top-left matches
                 // the on-screen label position.
+                let transform = if text.rotation_millidegrees == 0 {
+                    String::new()
+                } else {
+                    let centre = canvas_text_centre(text);
+                    format!(
+                        " transform=\"rotate({} {} {})\"",
+                        f64::from(text.rotation_millidegrees) / 1000.0,
+                        centre[0],
+                        centre[1]
+                    )
+                };
                 let _ = write!(
                     out,
-                    "<text x=\"{}\" y=\"{}\" font-size=\"{}\" fill=\"#{:06x}\">",
+                    "<text x=\"{}\" y=\"{}\" font-size=\"{}\" fill=\"#{:06x}\"{transform}>",
                     text.position[0],
                     text.position[1].saturating_add(i32::try_from(text.size).unwrap_or(0)),
                     text.size,
@@ -247,7 +281,7 @@ pub fn render_png(board: &CanvasBoard, dimension: u32) -> Option<Vec<u8>> {
                 ];
                 // Width is normalised units; radius in export pixels,
                 // never below half a pixel so hairlines still show.
-                let radius = (f64::from(stroke.width) * scale / 2.0).max(0.5);
+                let radius = (f64::from(stroke.effective_width()) * scale / 2.0).max(0.5);
                 let points = stroke.points();
                 if points.len() == 1 {
                     stamp(&mut rgb, side, to_px(points[0], scale), radius, color);
@@ -339,17 +373,44 @@ fn composite_image(rgb: &mut [u8], side: usize, scale: f64, image: &CanvasImage)
     let orientation = aether_media::exif_orientation(&bytes).unwrap_or(1);
     let (pixels, src_w, src_h) =
         aether_media::apply_orientation_rgba(rgba.as_raw(), src_w, src_h, orientation);
-    let (x0, x1) = (
-        f64::from(image.start[0].min(image.end[0])) * scale,
-        f64::from(image.start[0].max(image.end[0])) * scale,
+    let (box_x0, box_x1) = (
+        f64::from(image.start[0].min(image.end[0])),
+        f64::from(image.start[0].max(image.end[0])),
     );
-    let (y0, y1) = (
-        f64::from(image.start[1].min(image.end[1])) * scale,
-        f64::from(image.start[1].max(image.end[1])) * scale,
+    let (box_y0, box_y1) = (
+        f64::from(image.start[1].min(image.end[1])),
+        f64::from(image.start[1].max(image.end[1])),
     );
-    if x1 <= x0 || y1 <= y0 {
+    if box_x1 <= box_x0 || box_y1 <= box_y0 {
         return;
     }
+    // Destination bounds are the rotated corners; each
+    // destination pixel is un-rotated back into the box
+    // before sampling, so the PNG matches the board.
+    let centre = image.centre();
+    let corners = [
+        [
+            image.start[0].min(image.end[0]),
+            image.start[1].min(image.end[1]),
+        ],
+        [
+            image.start[0].max(image.end[0]),
+            image.start[1].min(image.end[1]),
+        ],
+        [
+            image.start[0].min(image.end[0]),
+            image.start[1].max(image.end[1]),
+        ],
+        [
+            image.start[0].max(image.end[0]),
+            image.start[1].max(image.end[1]),
+        ],
+    ]
+    .map(|corner| rotated_point_unclamped(corner, centre, image.rotation_millidegrees));
+    let x0 = f64::from(corners.iter().map(|c| c[0]).min().unwrap_or(0)) * scale;
+    let x1 = f64::from(corners.iter().map(|c| c[0]).max().unwrap_or(0)) * scale;
+    let y0 = f64::from(corners.iter().map(|c| c[1]).min().unwrap_or(0)) * scale;
+    let y1 = f64::from(corners.iter().map(|c| c[1]).max().unwrap_or(0)) * scale;
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let dest_x0 = (x0.floor().max(0.0) as usize).min(side - 1);
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -394,19 +455,35 @@ fn composite_image(rgb: &mut [u8], side: usize, scale: f64, image: &CanvasImage)
         out
     };
     for dest_y in dest_y0..=dest_y1 {
-        #[expect(clippy::cast_precision_loss)]
-        let v = (dest_y as f64 + 0.5 - y0) / (y1 - y0);
-        if !(0.0..=1.0).contains(&v) {
-            continue;
-        }
         for dest_x in dest_x0..=dest_x1 {
-            #[expect(clippy::cast_precision_loss)]
-            let u = (dest_x as f64 + 0.5 - x0) / (x1 - x0);
-            if !(0.0..=1.0).contains(&u) {
+            // Board coordinates of this pixel centre,
+            // un-rotated into the image box frame.
+            #[expect(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+            let board_point = [
+                ((dest_x as f64 + 0.5) / scale).round() as i32,
+                ((dest_y as f64 + 0.5) / scale).round() as i32,
+            ];
+            let unrotated = if image.rotation_millidegrees == 0 {
+                board_point
+            } else {
+                unrotated_point(board_point, centre, image.rotation_millidegrees)
+            };
+            let u = (f64::from(unrotated[0]) - box_x0) / (box_x1 - box_x0);
+            let v = (f64::from(unrotated[1]) - box_y0) / (box_y1 - box_y0);
+            if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
                 continue;
             }
+            // Map box uv through the crop window into
+            // source uv, so the PNG shows the same window
+            // as the board.
+            let crop = image.crop;
+            let src_u = (f64::from(crop.left) + u * f64::from(crop.width_permille())) / 1000.0;
+            let src_v = (f64::from(crop.top) + v * f64::from(crop.height_permille())) / 1000.0;
             #[expect(clippy::cast_precision_loss)]
-            let rgba = sample(u * f64::from(src_w) - 0.5, v * f64::from(src_h) - 0.5);
+            let rgba = sample(
+                src_u * f64::from(src_w) - 0.5,
+                src_v * f64::from(src_h) - 0.5,
+            );
             let alpha = rgba[3] / 255.0;
             if alpha <= 0.0 {
                 continue;
