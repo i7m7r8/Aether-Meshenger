@@ -78,9 +78,9 @@ persisted.
 
 ## Honest limits
 
-- 1:1 only. Group-call leg failures still surface via
-  the roster/capacity lines; per-leg diagnostics are a
-  follow-up slice.
+- 1:1 only here. Group-call leg failures have their own
+  per-leg book, panel and report — see
+  `group-leg-diagnostics.md`.
 - A waiting caller's held candidates are not counted
   (the live call's record is preserved); counting starts
   when that call is answered/promoted and rings.

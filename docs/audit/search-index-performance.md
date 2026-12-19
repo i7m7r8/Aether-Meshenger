@@ -127,16 +127,108 @@ The substring half of the limit below is now closed:
   index keys, legacy-store build on open + second-open
   no-op, rekey same-session + reopen.
 
+## Deletion-variant typo index (follow-up, 2026-12-19)
+
+The unfiltered smart-search half of the limit below is now
+closed for the common case:
+
+- **New `typo_index` table**, vocabulary-level:
+  `keyed_blake3(deletion_variant):blake3(word)` →
+  `blake3(word)`, one entry per distinct deletion variant
+  of every distinct body token that can typo-match
+  (4–6 chars: one-deletion variants; 7–24 chars:
+  two-deletion variants). Keyed like the trigram index —
+  short variants are dictionary-reversible under a plain
+  hash and a word's variant set would reconstruct it; the
+  word-hash suffix is the same plain `blake3(word)` the
+  word index already exposes. Vocabulary-level is the
+  storage decision that matters: a word repeated in a
+  thousand messages carries its variants once, where a
+  per-message posting design would pay 29 entries for
+  every 7-char token in every message. Removal is
+  conditional — a word's variants drop only when its last
+  word-index posting goes (range seek + one item per
+  distinct token on delete/edit), so shared vocabulary
+  keeps its nomination and deleted vocabulary does not
+  linger as hashes.
+- **Candidate nomination is a superset of every match
+  kind**, so ranking the candidates returns identical
+  results to scanning: exact via the word posting;
+  prefix/substring (3+ char term) via trigram
+  intersection (the body contains the term, hence all
+  its trigrams); typo (5+ char term) via the
+  deletion-variant theorem — strings within `k` edits
+  share a string obtainable by deleting at most `k`
+  chars from each, so the term variants' entries name
+  every word that could typo-match, and those words'
+  postings nominate the messages; phrase via the longest
+  phrase token's word posting. Only nominated records
+  are decrypted. Rarity weights are computed over the
+  whole filtered universe from index document
+  frequencies and the message/conversation count, not
+  over the candidate subset, so scores and order match
+  the scan exactly (asserted query-by-query in
+  `indexed_store_search_matches_scan_exactly`, including
+  a typo with no shared trigram, a two-edit typo, a
+  Bengali typo, phrase-with-punctuation, exclusion,
+  conversation filter and limit).
+- **Scan fallback stays, honestly**: sender/kind/date
+  filters (no index carries them and rarity is defined
+  over the filtered universe) and terms longer than 22
+  chars (they could typo-match a token past the 24-char
+  indexed bound; variant count is quadratic in token
+  length, so pasted hashes/base64 runs must not blow up
+  the index — the bound limits the index, never the
+  search). Filter disagreement (options vs `in:`/`from:`/
+  `kind:`) now returns empty without decrypting.
+- **In-memory ranking** (documents, and the scan
+  fallback) no longer runs Levenshtein per message per
+  token: term matching is computed once per distinct
+  vocabulary token (`TermMatcher`), the DP is banded
+  with the length check before allocation (the old code
+  collected both strings into `Vec<char>` for every
+  token of every message before rejecting on length),
+  phrase needles and normalised fields are built only
+  for phrase queries, and the frequency bonus counts
+  only the query term instead of building a per-message
+  count map over every token.
+- **Maintenance**: put/edit/delete and both
+  backup-import paths maintain the index in the same
+  transaction as the message write; replace-import
+  clears it with the other index tables. Backup export
+  excludes it (derived). Migration and rekey mirror the
+  trigram index: `typo_index_v1` header marker, one-time
+  build on open for legacy stores, rebuild under the new
+  subkey in the rekey transaction.
+- **Tests**: indexed-vs-scan equivalence (ids, scores,
+  breakdowns, matched terms) across 13 queries × 5
+  option sets; edit/delete/shared-vocabulary tracking;
+  legacy-store build on open + second-open no-op + rekey
+  same-session and after reopen; plain-hash variant
+  prefix absent from index keys; banded DP vs naive DP
+  exhaustive over {a,b,c} strings to length 5; deletion
+  variants always meet within the typo budget over
+  2,000 mutated terms. The banded DP and variant theorem
+  were also verified standalone with `rustc` (exhaustive
+  364-string DP comparison; variant intersection over
+  111,213 within-budget term/token pairs), since
+  integrated cargo was lock-starved by parallel agents.
+
 ## Honest limits
 
 - ~~Substring and unfiltered smart search are still O(store)
   decrypt scans~~ — substring search with a 3+ character
-  needle now goes through the trigram index above. Still
-  O(store) decrypt scans: 1–2 character substring needles,
-  and unfiltered smart search (prefix/typo/phrase ranking
-  cannot narrow through the trigram index without changing
-  results — a typo match may share no trigram with the
-  term; a conversation filter still narrows it).
+  needle goes through the trigram index above, and smart
+  search nominates candidates through the word, trigram
+  and typo indexes. Still O(store) decrypt scans: 1–2
+  character substring needles, and smart search with
+  sender/kind/date filters or a term longer than 22
+  chars (conversation filter still narrows those). A
+  typo term built on a common suffix (e.g. `-tion` words)
+  can nominate many candidate words and messages; the
+  index over-approximates there and ranking verifies, so
+  worst-case smart search is still scan-class, just with
+  the constant moved to candidate decryption.
 - The trigram index multiplies index size: up to one entry
   per distinct 3-char window per message (deduplicated per
   message), each key 64 hex chars + message id. Long
@@ -148,8 +240,11 @@ The substring half of the limit below is now closed:
   migration scan); large histories pay it once.
 - Compile/test not locally proven: `cargo test -p aether-store
   --lib search` sat 240 s on the shared build-directory lock
-  (parallel agents) with no compiler output. Touched store
-  files are `rustfmt --edition 2024` clean. Integrated
+  (parallel agents) with no compiler output; the typo-index
+  follow-up's `cargo check -p aether-store` likewise timed
+  out on the lock (standalone `rustc` proof for the DP and
+  variant theorem is recorded above). Touched store files
+  are `rustfmt --edition 2024` clean. Integrated
   fmt/clippy `-D warnings`/workspace test + manual CI is the
   verdict.
 - Device proof owed: type in chat-list search over a large

@@ -81,3 +81,50 @@ fresh tombstones are overwritten.
   offline → recipient online sees SOS banner; cancel and
   ack via mailbox; keeper re-seed after record expiry;
   BN status lines; health line counts.
+
+## Location-update deposit + supersede (2026-12-19 ~17:16 +06)
+
+- `fan_out` deposits alert/cancel/location-update frames
+  for members unreached live (origin and relay updates
+  both ride it; expiry = `alert_expires_millis` for
+  updates). Receiver poll ingests `SosFrame` through the
+  same SOS handler; an update outrunning its alert is
+  held pending by the core book and applied on alert
+  landing, sequence-ordered so a stale copy never rolls
+  the point back.
+- Supersede (the gap this slice closed): updates issue
+  ~1/min but a pair has only `MANIFEST_SLOTS` (4) slots —
+  depositing every update filled them with stale points
+  and blocked alert/message deposits. Now
+  `sos_mailbox::sos_location_update_identity` +
+  `deposit_sos_one` keep at most one update deposit per
+  (alert, recipient): newer sequence retires older
+  deposits (outbox/seed/health) and reuses a slot with
+  the superseded `last_seq`; an older sequence arriving
+  after a newer deposit is dropped, never seeded.
+- Capability `sos_location_update_dht_mailbox`
+  advertised. Status/doc wording no longer claims
+  online-only for SOS.
+- Collision note: the online-only slice tombstoned all
+  DHT files again at 11:12 UTC mid-slice; restore landed
+  ~11:16 UTC and this slice re-applied on top. Restore
+  bundle + idempotent patcher:
+  `~/workspace/aether-sos-location-dht/`
+  (`sos_mailbox.rs`, `apply_sos_location_deposit.py` —
+  anchor/idempotence verified on scratch copies).
+  Integrator: include `sos_mailbox.rs`,
+  `dht_mailbox_app.rs`, `sos_app.rs`, messaging `lib.rs`,
+  `capabilities.rs`, this doc in the push so any fresh
+  tombstone is overwritten.
+- Verification: rustfmt edition-2024 clean on touched
+  files; core tests added (identity, location kind
+  round-trip). Compile/test NOT locally proven —
+  `cargo test -p aether-messaging --lib sos_mailbox`
+  blocked 230 s on package-cache/build-directory locks
+  (parallel agents), no compiler output. Integrated
+  fmt/clippy `-D warnings`/workspace test + manual CI is
+  the verdict. Two-phone proof owed: recipient offline,
+  sender moves (updates #1..#3), sender offline,
+  recipient online sees newest point only; slots stay
+  free for a following message deposit; relay deposit;
+  BN status.

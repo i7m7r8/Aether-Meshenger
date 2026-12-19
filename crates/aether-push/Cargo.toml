@@ -7,6 +7,9 @@ license.workspace = true
 description = "Push notifications and delta updates for aether: UnifiedPush, FCM sender-side, local notifications, ringtone, GitHub-Releases delta update client"
 
 [dependencies]
+# SecretString for serde-carried secret fields (wiped on drop,
+# redacted Debug, wire-transparent).
+aether-crypto = { path = "../aether-crypto" }
 zeroize = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

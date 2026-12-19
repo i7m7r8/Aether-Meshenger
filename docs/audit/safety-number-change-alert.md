@@ -66,13 +66,16 @@ Surfacing:
 
 ## Honest limits
 
-- A peer who reinstalls with a **new endpoint id** is a new
-  contact here, not a changed one: nothing links the two
-  identities, so no alert can fire. Username re-resolution to a
-  new endpoint has the same shape (the claim is squattable by
-  design; the contact stays unverified). Linking old→new
-  identity needs a signed key-rotation statement from the old
-  key, which does not exist yet.
+- A peer who reinstalls with a **new endpoint id** and no
+  signed key-rotation statement is a new contact here, not a
+  changed one: nothing links the two identities, so no alert
+  can fire. With a statement signed by the old key, the
+  successor links to the old contact and this alert fires
+  with signed-rotation wording (see
+  `key-rotation-statement.md`). Username re-resolution to a
+  new endpoint without a statement has the same shape (the
+  claim is squattable by design; the contact stays
+  unverified).
 - Group members' identity changes surface in their direct chat
   banner; the group header verified count already drops because
   verified is reset, but there is no group-specific banner.

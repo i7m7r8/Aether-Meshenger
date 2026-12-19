@@ -36,6 +36,17 @@ for the coordinator/owner to apply there.
 | Android APK | yes via RUSTFLAGS (lib build + apk2) | **javac warnings** in 13 Java glue files (no `-Werror`); aapt2/apksigner/linker warnings pass; `cargo install cargo-ndk/cargo-apk2` inherits RUSTFLAGS (deps are cap-lints=allow, so safe but slow/fragile) |
 | Release | n/a | Python tools run without `-W error`; shell steps not shellchecked; `gh` warnings pass |
 
+## Update 2026-12-19: rustdoc links
+
+Intra-doc links were a ninth hole of the same class: only rustdoc
+resolves them and no job ran `cargo doc`. Audit found 25
+broken/private links in public docs, all fixed in tree, and the
+test job gained
+`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --lib --no-deps`
+(`--lib` avoids the `aether` bin/lib output-filename collision).
+See `rustdoc-intra-doc-links.md`. Workflow push still needs the
+signed-in browser.
+
 ## Gaps, in priority order
 
 1. **Doctests escape both clippy and test.** Several crates carry

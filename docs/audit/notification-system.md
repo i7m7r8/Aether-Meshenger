@@ -82,6 +82,43 @@ actions, ringtone, Android permission/channels, desktop
     notification, and Settings push status says so with the
     Settings path (EN/BN) instead of promising a full screen.
 
+12. **Android 14 call-notification permission audit.** The
+    full-screen surface above existed, but its permission
+    repair path did not: Settings text sent the user to
+    "Apps → AetherMesh → Notifications", which never reaches
+    the Android 14+ full-screen grant (Special app access →
+    Manage full screen intents), and a permanently denied
+    `POST_NOTIFICATIONS` shows no runtime dialog to re-ask
+    with. Settings now shows the exact repair button for the
+    grant that is actually missing — notification settings
+    (`ACTION_APP_NOTIFICATION_SETTINGS`) or the per-app
+    full-screen page (`ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT`,
+    API 34+, OEM fallback to notification settings) — EN/BN,
+    only while needed. Two status lies fixed with it:
+    `areNotificationsEnabled` checked the deleted legacy
+    channels alongside the active v2 ones (a silenced legacy
+    channel reported notifications off while the active
+    channel alerted), and an Incoming-calls channel lowered
+    below high importance reported healthy while a ringing
+    call could neither peek nor take over the screen — now
+    its own warning + repair button. The same audit found
+    `CallService` always claiming the microphone|camera
+    foreground-service types: Android 14+ verifies the
+    runtime permission behind every claimed type, so an
+    audio call on a phone where CAMERA was never granted
+    threw `SecurityException` in the service. The type now
+    matches the call (microphone only for audio), a refused
+    camera claim retries microphone-only, and a fully
+    refused promotion stops the service instead of crashing
+    the process. Group calls never started the service at
+    all (backgrounded group call = mic/camera cut, no
+    ongoing notification); hosting and joining now start
+    it, and the no-member-reached path stops it.
+    `MODIFY_AUDIO_SETTINGS` was in the manifest but missing
+    from the Cargo mirror and the Rust permission lists;
+    `USE_BIOMETRIC` was missing from the Rust lists — all
+    three now agree.
+
 ## Already sound (verified, unchanged)
 
 - Generic body only, never message content; `VISIBILITY_PRIVATE`.
@@ -124,4 +161,11 @@ actions, ringtone, Android permission/channels, desktop
   same, PIN-locked ring (action-less, unlock-first, no answer
   around the pad), caller hangup / expiry taking the full screen
   down, Android 14+ with the full-screen grant withheld
-  (heads-up only + Settings warning), BN labels at 360px.
+  (heads-up only + Settings warning + repair button opening
+  the grant page, grant then taking effect), permanently
+  denied POST_NOTIFICATIONS (repair button, re-grant),
+  Incoming-calls channel lowered below Urgent (warning +
+  repair), audio call with CAMERA never granted (service
+  promotes microphone-only, no crash), group call
+  backgrounded (ongoing notification, audio continues),
+  BN labels at 360px.

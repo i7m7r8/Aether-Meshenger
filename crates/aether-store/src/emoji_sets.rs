@@ -17,7 +17,7 @@
 //!   whitespace);
 //! * deleting the active set falls the picker back to the
 //!   built-in set;
-//! * the active set id lives on [`SettingsRecord`] so it survives
+//! * the active set id lives on [`SettingsRecord`](crate::records::SettingsRecord) so it survives
 //!   restarts and rekeys with the rest of settings.
 //!
 //! Image-based custom emoji (sticker-like reaction images) are

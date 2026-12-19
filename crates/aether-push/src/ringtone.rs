@@ -83,12 +83,12 @@ impl RingtoneController {
     /// bound; now one continuous ring never exceeds the cap
     /// however many offers arrive during it.
     pub fn start_ringing(&self, caller_name: &str) -> bool {
-        if let Ok(mut guard) = self.ringing.lock() {
-            if let Some((caller, _since)) = guard.as_mut() {
-                caller.clear();
-                caller.push_str(caller_name);
-                return true;
-            }
+        if let Ok(mut guard) = self.ringing.lock()
+            && let Some((caller, _since)) = guard.as_mut()
+        {
+            caller.clear();
+            caller.push_str(caller_name);
+            return true;
         }
         let ringing = self.player.start(caller_name);
         if let Ok(mut guard) = self.ringing.lock() {

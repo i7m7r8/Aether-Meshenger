@@ -94,6 +94,14 @@ jobs:
       # doctest compile warning/failure cannot pass green
       # (RUSTFLAGS=-D warnings already applies to doctest builds).
       - run: cargo test --workspace --doc
+      # Rustdoc intra-doc links are checked by neither clippy nor
+      # test: broken/private links in public docs passed green.
+      # --lib only: the desktop bin and the app lib are both named
+      # `aether`, so documenting bins too emits an output-filename
+      # collision warning (cargo#6313) unrelated to link quality;
+      # the bin is a doc-free shim over aether::run_app.
+      # See docs/audit/rustdoc-intra-doc-links.md.
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --lib --no-deps
 
   android-check:
     name: Android cross-check (arm64, no Gradle / Kotlin)

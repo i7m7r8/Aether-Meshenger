@@ -26,7 +26,7 @@
 //! the word, trigram and deletion-variant typo indexes (a
 //! typo-tolerant match may share no trigram with the term,
 //! but within the edit budget it always shares a deletion
-//! variant — see [`typo_query_variants`]), decrypting only
+//! variant — see `typo_query_variants`), decrypting only
 //! nominated records and ranking them with rarity weights
 //! computed over the whole filtered universe, so indexed and
 //! scanned searches return identical results. Queries the
@@ -607,8 +607,19 @@ fn score_candidate(
     now_millis: u64,
 ) -> Option<(ScoreBreakdown, Vec<String>)> {
     let candidate = tokenized.candidate;
-    let title_set = tokenized.title_set();
-    let body_set = tokenized.body_set();
+    // Distinct-token sets are only needed for exclusions
+    // and term matching; a phrase-only query skips them.
+    let need_sets = !parsed.terms.is_empty() || !parsed.excluded_terms.is_empty();
+    let title_set = if need_sets {
+        tokenized.title_set()
+    } else {
+        HashSet::new()
+    };
+    let body_set = if need_sets {
+        tokenized.body_set()
+    } else {
+        HashSet::new()
+    };
 
     // Exclusions are exact-token and absolute.
     if parsed
@@ -716,11 +727,15 @@ fn rank_candidates(
     // Distinct vocabulary across all candidates: term
     // matching (including the typo DP) runs once per distinct
     // token, however many messages repeat it.
-    let vocabulary: HashSet<&str> = tokenized
-        .iter()
-        .flat_map(|entry| entry.title_tokens.iter().chain(entry.body_tokens.iter()))
-        .map(String::as_str)
-        .collect();
+    let vocabulary: HashSet<&str> = if parsed.terms.is_empty() {
+        HashSet::new()
+    } else {
+        tokenized
+            .iter()
+            .flat_map(|entry| entry.title_tokens.iter().chain(entry.body_tokens.iter()))
+            .map(String::as_str)
+            .collect()
+    };
     let matchers: Vec<TermMatcher<'_>> = parsed
         .terms
         .iter()
@@ -1379,5 +1394,253 @@ mod tests {
         assert_eq!(results[0].message.id, "m1");
         assert!(results[0].snippet.text.contains("quarterly"));
         assert_ne!(results[0].snippet.highlights.len(), 0);
+    }
+
+    #[test]
+    fn banded_edit_distance_matches_naive_dp() {
+        fn naive(a: &[char], b: &[char]) -> usize {
+            let mut previous: Vec<usize> = (0..=b.len()).collect();
+            let mut current = vec![0_usize; b.len() + 1];
+            for (i, ca) in a.iter().enumerate() {
+                current[0] = i + 1;
+                for (j, cb) in b.iter().enumerate() {
+                    current[j + 1] = (previous[j] + usize::from(ca != cb))
+                        .min(previous[j + 1] + 1)
+                        .min(current[j] + 1);
+                }
+                std::mem::swap(&mut previous, &mut current);
+            }
+            previous[b.len()]
+        }
+        // Every string over {a,b,c} up to length 5, every pair,
+        // every budget the search uses.
+        let mut strings: Vec<String> = vec![String::new()];
+        for len in 1..=5 {
+            for mut code in 0..3_usize.pow(len) {
+                let mut text = String::new();
+                for _ in 0..len {
+                    text.push(['a', 'b', 'c'][code % 3]);
+                    code /= 3;
+                }
+                strings.push(text);
+            }
+        }
+        for term in &strings {
+            let term_chars: Vec<char> = term.chars().collect();
+            for token in &strings {
+                let token_chars: Vec<char> = token.chars().collect();
+                let distance = naive(&term_chars, &token_chars);
+                for max in 0..=2 {
+                    assert_eq!(
+                        within_edit_distance(&term_chars, token, max),
+                        distance <= max,
+                        "term={term} token={token} max={max} distance={distance}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn deletion_variants_always_meet_within_the_typo_budget() {
+        // Deterministic pseudo-random terms, mutated by
+        // exactly their typo budget of random edits: the
+        // indexed token variants and the query variants must
+        // always share a string, or the typo index could
+        // miss a match the scan would find.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let alphabet: Vec<char> = "abcdefghij".chars().collect();
+        for _ in 0..2000 {
+            let term_len = 5 + usize::try_from(next() % 18).unwrap();
+            let term: String = (0..term_len)
+                .map(|_| alphabet[usize::try_from(next() % 10).unwrap()])
+                .collect();
+            let mut token: Vec<char> = term.chars().collect();
+            for _ in 0..typo_max_edits(term_len) {
+                match next() % 3 {
+                    0 if !token.is_empty() => {
+                        let at =
+                            usize::try_from(next() % u64::try_from(token.len()).unwrap()).unwrap();
+                        token[at] = alphabet[usize::try_from(next() % 10).unwrap()];
+                    }
+                    1 if !token.is_empty() => {
+                        let at =
+                            usize::try_from(next() % u64::try_from(token.len()).unwrap()).unwrap();
+                        token.remove(at);
+                    }
+                    _ => {
+                        let at = usize::try_from(next() % u64::try_from(token.len() + 1).unwrap())
+                            .unwrap();
+                        token.insert(at, alphabet[usize::try_from(next() % 10).unwrap()]);
+                    }
+                }
+            }
+            if !(4..=TYPO_INDEX_MAX_TOKEN_CHARS).contains(&token.len()) {
+                continue;
+            }
+            let token: String = token.into_iter().collect();
+            let indexed: HashSet<String> = typo_index_variants(&token).into_iter().collect();
+            assert!(
+                typo_query_variants(&term)
+                    .iter()
+                    .any(|variant| indexed.contains(variant)),
+                "term={term} token={token} share no deletion variant"
+            );
+        }
+        // Out-of-range tokens carry no variants: too short to
+        // typo-match, or too long to index (long terms fall
+        // back to the scan instead).
+        assert!(typo_index_variants("abc").is_empty());
+        assert!(typo_index_variants(&"a".repeat(TYPO_INDEX_MAX_TOKEN_CHARS + 1)).is_empty());
+        assert!(!typo_index_variants("abcd").is_empty());
+    }
+
+    #[test]
+    fn indexed_store_search_matches_scan_exactly() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            dir.path().join("smart-indexed.redb"),
+            zeroize::Zeroizing::new([11_u8; 32]),
+        )
+        .unwrap();
+        let mut records = corpus();
+        records.push(message("m5", "fresh lemon juice today", NOW - 5000));
+        records.push(message("m6", "quarterly, report! final draft", NOW - 6000));
+        records.push(message("m7", "আমি কাল স্কুলে যাব", NOW - 7000));
+        records.push(message("m8", "ab cd reporting season", NOW - 8000));
+        records.push(message(
+            "m9",
+            "token abcdefghijklmnopqrstuvwxyz end",
+            NOW - 9000,
+        ));
+        let mut other_conv = message("m10", "report from elsewhere lemon", NOW - 10_000);
+        other_conv.conversation_id = "conv-2".to_string();
+        other_conv.sender_id = "peer-b".to_string();
+        records.push(other_conv);
+        // Enough filler that rarity weights differ between
+        // the whole universe and any candidate subset: if
+        // the indexed path scored rarity over candidates
+        // only, these comparisons would catch it.
+        for i in 0..40 {
+            records.push(message(
+                &format!("f{i}"),
+                "unrelated filler words here",
+                NOW - 20_000 - i,
+            ));
+        }
+        for record in &records {
+            store.put_message(record).unwrap();
+        }
+        let all = store.list_messages().unwrap();
+        let queries = [
+            "report",
+            "quart",
+            "eport",
+            "repprt",
+            // Typo with no shared trigram: lemon/lexon.
+            "lexon",
+            // Two-edit typo on a 9-char term.
+            "quxrtxrly",
+            "\"quarterly report\"",
+            "report -draft",
+            "স্কুলা",
+            "ab",
+            "report lemon",
+            "zebra",
+            // Term past the typo-index bound: scan fallback,
+            // still typo-matches the 26-char token.
+            "abcdefghijklmnopqrstuvwxzz",
+        ];
+        let option_sets = [
+            SmartSearchOptions::default(),
+            SmartSearchOptions {
+                conversation_id: Some("conv-2".to_string()),
+                ..SmartSearchOptions::default()
+            },
+            SmartSearchOptions {
+                limit: 2,
+                ..SmartSearchOptions::default()
+            },
+            // Sender/date filters take the scan fallback;
+            // results must still agree.
+            SmartSearchOptions {
+                sender_id: Some("peer-b".to_string()),
+                ..SmartSearchOptions::default()
+            },
+            SmartSearchOptions {
+                since_millis: Some(NOW - 6500),
+                ..SmartSearchOptions::default()
+            },
+        ];
+        for query in queries {
+            for options in &option_sets {
+                let indexed: Vec<(String, i64, ScoreBreakdown, Vec<String>)> = store
+                    .smart_search_messages(query, options, NOW)
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| (r.message.id, r.score, r.breakdown, r.matched_terms))
+                    .collect();
+                let scanned: Vec<(String, i64, ScoreBreakdown, Vec<String>)> =
+                    rank_messages(query, &all, options, NOW)
+                        .into_iter()
+                        .map(|r| (r.message.id.clone(), r.score, r.breakdown, r.matched_terms))
+                        .collect();
+                assert_eq!(indexed, scanned, "query={query} options={options:?}");
+            }
+        }
+        // The typo-only hits really are found, not just
+        // equally empty on both paths.
+        let hits = store
+            .smart_search_messages("lexon", &SmartSearchOptions::default(), NOW)
+            .unwrap();
+        assert_eq!(
+            hits.iter()
+                .map(|r| r.message.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["m5", "m10"]
+        );
+    }
+
+    #[test]
+    fn typo_index_tracks_edits_deletes_and_shared_vocabulary() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            dir.path().join("smart-typo-edit.redb"),
+            zeroize::Zeroizing::new([12_u8; 32]),
+        )
+        .unwrap();
+        let typo_hits = |query: &str| {
+            store
+                .smart_search_messages(query, &SmartSearchOptions::default(), NOW)
+                .unwrap()
+                .len()
+        };
+        store
+            .put_message(&message("m1", "fresh lemon juice", NOW))
+            .unwrap();
+        assert_eq!(typo_hits("lexon"), 1);
+        // Editing moves the vocabulary: lemon stops
+        // typo-matching, orange starts.
+        store
+            .put_message(&message("m1", "fresh orange juice", NOW))
+            .unwrap();
+        assert_eq!(typo_hits("lexon"), 0);
+        assert_eq!(typo_hits("orxnge"), 1);
+        // A second message shares the word: deleting the
+        // first must not drop the shared typo entries.
+        store
+            .put_message(&message("m2", "orange slices", NOW))
+            .unwrap();
+        assert!(store.delete_message("m1").unwrap());
+        assert_eq!(typo_hits("orxnge"), 1);
+        // Deleting the last holder removes them.
+        assert!(store.delete_message("m2").unwrap());
+        assert_eq!(typo_hits("orxnge"), 0);
     }
 }

@@ -89,3 +89,23 @@ app spool-offset finalize test (300 kB, sent-time preserved,
 hash-mismatch refused with no download). Integrated
 fmt/clippy `-D warnings`/workspace test + manual CI is the
 verdict; parallel slices were editing the same tree.
+
+## Reimplemented 2026-12-19 (later same day)
+
+Tombstoned by the online-only slice, then reimplemented per
+latest owner direction: core `media_mailbox.rs`, `MediaBytes`
+kind, keeper verified-file re-seed, app spool fetch +
+finalize, ack only after ingest. Restore bundle:
+`~/workspace/aether-media-mailbox-bundle/`.
+
+## Reconstruction audit fixes (2026-12-19)
+
+Parallel restore landed the slice above; audit against this
+spec then fixed: dedupe-record now only after successful
+ingest for every kind (refused deposits retry until expiry,
+never dedupe-acked away); a media-kind queued message whose
+record/media link is gone deposits nothing instead of an
+envelope-only pointer; spool finalize creates the live
+download placeholder row (id == transfer/message id) before
+`finalize_partial_inner` at the header offset, with the real
+chunk count. Two-phone proof still owed (see limits).

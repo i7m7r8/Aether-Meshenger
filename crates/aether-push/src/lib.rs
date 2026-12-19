@@ -11,7 +11,7 @@
 //! push credential or to decide who gets woken. Push therefore has
 //! two halves, both implemented here:
 //!
-//! - **Receiving (this device):** a [`UnifiedPush`] registration with
+//! - **Receiving (this device):** a `UnifiedPush` registration with
 //!   a distributor the user already runs (ntfy, `NextPush`, …). The
 //!   distributor gives this device a capability URL — the push
 //!   endpoint — which is published to contacts (in the v2 invite
@@ -28,7 +28,7 @@
 //! # FCM, honestly
 //!
 //! Google push (FCM) is implemented as far as pure Rust allows —
-//! see [`fcm`] for the full gap analysis. The short version: the
+//! see `fcm` for the full gap analysis. The short version: the
 //! *token* can only be minted by the Firebase Messaging SDK (a
 //! Java AAR), which the cargo-apk2 build cannot package, and the
 //! *sender side* needs the recipient's Firebase project
@@ -114,12 +114,12 @@ pub enum PushError {
         body: String,
     },
     /// An FCM operation needs the Firebase Messaging SDK, which
-    /// this build cannot package (see [`fcm::FCM_GAP`]).
+    /// this build cannot package (see [`FCM_GAP`]).
     #[error("FCM needs the Firebase Messaging SDK: {0}")]
     FcmSdkRequired(String),
     /// An FCM send needs a service-account credential for the
     /// recipient's Firebase project, and none was supplied (see
-    /// [`fcm::FCM_GAP`]).
+    /// [`FCM_GAP`]).
     #[error("FCM send needs the recipient project credential: {0}")]
     FcmCredentialsMissing(String),
     /// A stored push credential could not be parsed.

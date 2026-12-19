@@ -94,11 +94,41 @@ push.
 - **Scroll containers** expose no scroll actions; TalkBack
   swipe reaches materialised rows only, two-finger scroll is
   not wired to Flickable/ListView.
-- **Text fields**: set-text works; cursor/selection actions,
-  hint text and input-type (password via marker only) are not
-  exposed. Double-tap on a field does not focus the Slint
-  input yet — typing still needs a touch tap first. This is
-  the biggest remaining operability gap.
+- **Text fields** (focus/cursor slice, 2026-12-19):
+  double-tap and `ACTION_FOCUS` dispatch a real pointer
+  press/release at the field centre, so Slint takes focus and
+  raises the IME as a touch tap does, then the cursor is
+  placed at the tracked selection (end of text on first
+  focus). `ACTION_SET_SELECTION` and movement-granularity
+  actions (character/word/line/paragraph/page, extend
+  selection) drive Slint's
+  `accessible-action-set-selection-offsets`, converting
+  Android UTF-16 offsets to Slint UTF-8 byte offsets;
+  character steps are UAX #29 graphemes
+  (`unicode-segmentation` 1.14, already in the lockfile), so
+  Bengali conjuncts and ZWJ emoji move as one. Java mirrors
+  the move optimistically and sends
+  `TYPE_VIEW_TEXT_SELECTION_CHANGED` so TalkBack speaks the
+  moved-over text immediately; Rust is authoritative and the
+  next snapshot confirms. Hint text
+  (`accessible-placeholder-text`), input type and the
+  focused/selection state are exposed on the node.
+  `ElementHandle` has no cursor getter, so selection is
+  bridge-tracked from applied actions; IME typing is followed
+  when the cursor sat at the old end of text, other external
+  edits clamp. A sighted tap elsewhere can leave the reported
+  focused flag stale until the next bridge focus. Password
+  fields: focus and set-text work, but value never enters
+  the snapshot, so selection/granularity are not offered.
+  No clear-focus action (Slint exposes no public clear-focus;
+  not faked). The same slice fixed the Java action constants,
+  which were sequential numbers instead of the Rust bit flags
+  — scroll-backward/expand/set-text gating was wrong.
+  Device proof owed: double-tap composer/search/unlock field
+  raises keyboard with cursor at end, character/word
+  granularity speaks Bengali + emoji correctly, extend
+  selection, hint announcement, password field focus without
+  echo.
 - **Long-press actions** (message options, chat-row menu) have
   no TalkBack custom-action mapping yet.
 - **Focus survival**: virtual focus is by snapshot id; a

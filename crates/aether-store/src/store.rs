@@ -115,27 +115,34 @@ const TRIGRAM_INDEX: TableDefinition<&str, &[u8]> = TableDefinition::new("trigra
 /// before the index existed: open builds it once and sets it
 /// (see `Store::migrate_trigram_index_v1`).
 const TRIGRAM_INDEX_V1_KEY: &str = "trigram_index_v1";
-/// Index: `keyed_blake3(deletion_variant):message_id` ->
-/// `message_id\0conversation_id`, one entry per distinct
-/// deletion variant of every distinct body token that can
-/// typo-match (see `smart_search::typo_index_variants`).
-/// This is what lets smart search nominate typo matches
-/// without decrypting the whole store: a term within its
-/// edit budget of a token always shares a deletion variant
-/// with it, so the union of the term variants' posting
-/// lists is a superset of the typo matches, and ranking
-/// verifies each candidate with the real edit distance.
-/// Keyed like the trigram index, and for the same reason:
-/// short variants (a 4-char token deletes to 3 chars) are
+/// Index: `keyed_blake3(deletion_variant):blake3(word)` ->
+/// `blake3(word)`, one entry per distinct deletion variant
+/// of every distinct body token that can typo-match (see
+/// `smart_search::typo_index_variants`). This is what lets
+/// smart search nominate typo matches without decrypting
+/// the whole store: a term within its edit budget of a
+/// token always shares a deletion variant with it, so the
+/// union of the term variants' entries names every word
+/// that could typo-match, and those words' word-index
+/// postings nominate the messages; ranking verifies each
+/// candidate with the real edit distance.
+///
+/// Vocabulary-level, not per-message: entries are keyed by
+/// word, so a word repeated in a thousand messages carries
+/// its variants once (a per-message posting design would
+/// multiply index size several-fold — a 7-char token has
+/// 29 variants). Removal is conditional for the same
+/// reason: a word's variants are dropped only when its
+/// last word-index posting goes, so deleted vocabulary
+/// does not linger as hashes. Keyed like the trigram
+/// index, and for the same reason: short variants (a
+/// 4-char token deletes to 3 chars) are
 /// dictionary-reversible under a plain hash, and the
-/// variant set of a word would reconstruct it. Keying
-/// means [`Store::rekey`] rebuilds it under the new
-/// subkey, which it does in the rekey transaction. The
-/// cost is write/storage amplification, stated honestly:
-/// a distinct 5-char token carries 6 entries, a 7-char
-/// token 29, a 10-char token 56, a 24-char token 301
-/// (the indexed length bound), each key 64 hex chars +
-/// message id, per message containing the token.
+/// variant set of a word would reconstruct it. The word
+/// hash suffix/value is the same plain `blake3(word)` the
+/// word index already exposes. Keying means
+/// [`Store::rekey`] rebuilds it under the new subkey,
+/// which it does in the rekey transaction.
 const TYPO_INDEX: TableDefinition<&str, &[u8]> = TableDefinition::new("typo_index");
 /// Marker key in [`STORE_HEADER`] recording that
 /// `typo_index` has been built. Absent on stores written
@@ -396,24 +403,32 @@ impl IndexSubkeys {
     }
 }
 
-/// Index keys for the deletion variants of the distinct
-/// tokens in a message body. Variants are deduplicated
-/// across tokens (two tokens can delete to the same
-/// string) so each key is written once per message.
-fn typo_index_keys(message: &MessageRecord, subkey: &[u8; 32]) -> Vec<String> {
-    let mut variants: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for token in tokenize(&message.body) {
-        variants.extend(crate::smart_search::typo_index_variants(&token));
-    }
-    variants
+/// Typo-index entries for one token: `(key, word_hash)`
+/// per distinct deletion variant, empty when the token
+/// can never typo-match.
+fn typo_token_entries(token: &str, subkey: &[u8; 32]) -> Vec<(String, String)> {
+    let word_hash = aether_crypto::hash::blake3_hex(token.as_bytes());
+    crate::smart_search::typo_index_variants(token)
         .into_iter()
         .map(|variant| {
-            format!(
-                "{}:{}",
-                aether_crypto::hash::blake3_keyed_hex(subkey, variant.as_bytes()),
-                message.id
+            (
+                format!(
+                    "{}:{word_hash}",
+                    aether_crypto::hash::blake3_keyed_hex(subkey, variant.as_bytes())
+                ),
+                word_hash.clone(),
             )
         })
+        .collect()
+}
+
+/// Typo-index entries for every distinct token in a
+/// message body. Idempotent across messages holding the
+/// same token: same key, same value.
+fn typo_index_entries(message: &MessageRecord, subkey: &[u8; 32]) -> Vec<(String, String)> {
+    tokenize(&message.body)
+        .iter()
+        .flat_map(|token| typo_token_entries(token, subkey))
         .collect()
 }
 
@@ -487,7 +502,7 @@ impl Store {
     ///
     /// Returns an error if the operation fails.
     pub fn open(path: impl AsRef<Path>, key: Zeroizing<[u8; 32]>) -> Result<Self> {
-        let store = Self::open_unverified(path, key)?;
+        let store = Self::open_unverified(path, key.clone())?;
         store.verify_or_seal_header(&key)?;
         store.migrate_pending_reaction_keys()?;
         store.migrate_word_index_v2()?;
@@ -850,9 +865,9 @@ impl Store {
     /// whole migration back instead of leaving a half-rekeyed
     /// store. The in-memory key is swapped only after the commit
     /// succeeds. Index tables hold only plaintext ids, so they need
-    /// no re-encryption — except the trigram index, whose hashes
-    /// are keyed by a store-key subkey: it is rebuilt under the
-    /// new subkey in the same transaction.
+    /// no re-encryption — except the trigram and typo indexes,
+    /// whose hashes are keyed by store-key subkeys: they are
+    /// rebuilt under the new subkeys in the same transaction.
     ///
     /// # Errors
     ///
@@ -893,16 +908,17 @@ impl Store {
                 .collect();
             plaintext.push((table, entries));
         }
-        // The trigram index is keyed by a store-key subkey, so
-        // it must be rebuilt under the new key's subkey or
-        // substring search would silently find nothing after
-        // the rekey. It is rebuilt inside the write
+        // The trigram and typo indexes are keyed by store-key
+        // subkeys, so they must be rebuilt under the new
+        // key's subkeys or substring and typo search would
+        // silently find nothing after the rekey. They are
+        // rebuilt inside the write
         // transaction from the plaintext already held for the
         // re-encryption: a message record that does not parse
         // (which already breaks every list/search path) fails
         // the transaction, leaving the store untouched under
         // the old key.
-        let trigram_subkey = trigram_index_subkey(&new_key);
+        let subkeys = IndexSubkeys::derive(&new_key);
         let txn = self.db.begin_write()?;
         {
             for (table, entries) in &plaintext {
@@ -916,15 +932,20 @@ impl Store {
                 }
             }
             {
-                let mut t = txn.open_table(TRIGRAM_INDEX)?;
-                t.retain(|_, _| false)?;
+                let mut trigram = txn.open_table(TRIGRAM_INDEX)?;
+                trigram.retain(|_, _| false)?;
+                let mut typo = txn.open_table(TYPO_INDEX)?;
+                typo.retain(|_, _| false)?;
                 for (table, entries) in &plaintext {
                     if table.name() == MESSAGES.name() {
                         for (_, json) in entries {
                             let message: MessageRecord = serde_json::from_slice(json)?;
                             let value = word_index_value(&message);
-                            for key in trigram_index_keys(&message, &trigram_subkey) {
-                                t.insert(key.as_str(), value.as_bytes())?;
+                            for key in trigram_index_keys(&message, &subkeys.trigram) {
+                                trigram.insert(key.as_str(), value.as_bytes())?;
+                            }
+                            for (key, word_hash) in typo_index_entries(&message, &subkeys.typo) {
+                                typo.insert(key.as_str(), word_hash.as_bytes())?;
                             }
                         }
                     }
@@ -933,9 +954,10 @@ impl Store {
             {
                 let mut t = txn.open_table(STORE_HEADER)?;
                 t.insert(HEADER_KEY, header.encode().as_slice())?;
-                // The index just rebuilt above is current, even
-                // if this store predated it.
+                // The indexes just rebuilt above are current,
+                // even if this store predated them.
                 t.insert(TRIGRAM_INDEX_V1_KEY, b"1".as_slice())?;
+                t.insert(TYPO_INDEX_V1_KEY, b"1".as_slice())?;
             }
         }
         txn.commit()?;
@@ -990,7 +1012,7 @@ impl Store {
     /// to call `get_message` per id — a fresh read transaction
     /// and key lock per message on every history page and every
     /// search.
-    fn get_messages_by_ids(&self, ids: &[String]) -> Result<Vec<MessageRecord>> {
+    pub(crate) fn get_messages_by_ids(&self, ids: &[String]) -> Result<Vec<MessageRecord>> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -1023,46 +1045,229 @@ impl Store {
     }
 
     /// `(message_id, conversation_id)` pairs present under
-    /// every hash in `hashes` in `table` (the word index for
-    /// whole words, the trigram index for substring
-    /// candidates) — no message record is decrypted. Posting
-    /// lists are intersected smallest-first with early exit,
-    /// so a query mixing a common term with a rare one costs
-    /// the rare term's list, not the common one's.
+    /// *every* hash in `hashes` in `table` (intersection),
+    /// read in one transaction. No message record is
+    /// decrypted.
     fn matching_index_entries(
         &self,
         table: TableDefinition<&str, &[u8]>,
         hashes: &[String],
     ) -> Result<Vec<(String, String)>> {
-        let mut postings: Vec<std::collections::HashMap<String, String>> =
-            Vec::with_capacity(hashes.len());
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let txn = self.db.begin_read()?;
+        let t = txn.open_table(table)?;
+        let mut common: Option<std::collections::HashSet<(String, String)>> = None;
         for hash in hashes {
             let prefix = format!("{hash}:");
-            let entries: std::collections::HashMap<String, String> = self
-                .index_values_with_prefix(table, &prefix)?
-                .iter()
-                .map(|value| parse_word_index_value(value))
-                .collect();
-            if entries.is_empty() {
-                return Ok(Vec::new());
+            let mut entries: std::collections::HashSet<(String, String)> =
+                std::collections::HashSet::new();
+            for item in t.range(prefix.as_str()..)? {
+                let (k, v) = item?;
+                if !k.value().starts_with(&prefix) {
+                    break;
+                }
+                entries.insert(parse_word_index_value(v.value()));
             }
-            postings.push(entries);
+            common = Some(match common {
+                None => entries,
+                Some(prev) => prev.intersection(&entries).cloned().collect(),
+            });
+            if common
+                .as_ref()
+                .is_some_and(std::collections::HashSet::is_empty)
+            {
+                break;
+            }
         }
-        postings.sort_by_key(std::collections::HashMap::len);
-        let Some((smallest, rest)) = postings.split_first() else {
-            return Ok(Vec::new());
+        Ok(common.unwrap_or_default().into_iter().collect())
+    }
+
+    /// Distinct values present under *any* hash in
+    /// `hashes` in `table`, read in one transaction — the
+    /// union lookup (a term's deletion variants nominate
+    /// words jointly, and those words nominate messages
+    /// jointly, unlike the intersection above). No message
+    /// record is decrypted.
+    fn union_index_values(
+        &self,
+        table: TableDefinition<&str, &[u8]>,
+        hashes: &[String],
+    ) -> Result<Vec<Vec<u8>>> {
+        let txn = self.db.begin_read()?;
+        let t = txn.open_table(table)?;
+        let mut values: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+        for hash in hashes {
+            let prefix = format!("{hash}:");
+            for item in t.range(prefix.as_str()..)? {
+                let (k, v) = item?;
+                if !k.value().starts_with(&prefix) {
+                    break;
+                }
+                values.insert(v.value().to_vec());
+            }
+        }
+        Ok(values.into_iter().collect())
+    }
+
+    /// Candidate message ids and rarity weights for a smart
+    /// search, from the word/trigram/typo indexes alone —
+    /// no message record is decrypted. The caller
+    /// (`Store::smart_search_messages`) has already decided
+    /// the query is indexable: no sender/kind/date filters
+    /// and no term too long for the typo index.
+    ///
+    /// Nomination is a superset of everything ranking can
+    /// match, by match kind:
+    ///
+    /// - exact token: the term's word-index posting list;
+    /// - prefix/substring (term of 3+ chars): the body
+    ///   contains the term contiguously, so it contains
+    ///   every trigram of the term — trigram intersection;
+    /// - typo (term of 5+ chars): a token within the edit
+    ///   budget shares a deletion variant with the term —
+    ///   typo-index union over the term's variants names
+    ///   the candidate words, whose postings nominate;
+    /// - phrase: the longest phrase token's word posting
+    ///   list (a phrase match holds that token exactly).
+    ///
+    /// Rarity weights are computed over the whole filtered
+    /// universe, not the candidates: document frequency is
+    /// the term's exact posting count (one entry per
+    /// message holding the token), the denominator is the
+    /// message count (or the conversation's index count),
+    /// so indexed scores equal scan scores exactly.
+    ///
+    /// Returns `None` when a legacy word-index value (bare
+    /// message id, no conversation) makes the conversation
+    /// filter unanswerable from the index; the caller then
+    /// scans. The open-time v2 rebuild rewrites those
+    /// values, so this is a belt-and-braces path.
+    pub(crate) fn smart_search_index_candidates(
+        &self,
+        parsed: &crate::smart_search::ParsedQuery,
+        conversation: Option<&str>,
+    ) -> Result<Option<(Vec<String>, std::collections::HashMap<String, i64>)>> {
+        let subkeys = {
+            let guard = self.lock_key();
+            IndexSubkeys::derive(&guard)
         };
-        Ok(smallest
-            .iter()
-            .filter(|(id, _)| rest.iter().all(|posting| posting.contains_key(*id)))
-            .map(|(id, conversation)| (id.clone(), conversation.clone()))
-            .collect())
+        // Denominator: every message passing the filters
+        // (only the conversation filter can be present).
+        let document_count = match conversation {
+            Some(conversation_id) => {
+                let prefix = format!("{conversation_id}:");
+                let txn = self.db.begin_read()?;
+                let t = txn.open_table(MSG_BY_CONV)?;
+                let mut count = 0usize;
+                for item in t.range(prefix.as_str()..)? {
+                    let (k, _) = item?;
+                    if !k.value().starts_with(&prefix) {
+                        break;
+                    }
+                    count += 1;
+                }
+                count
+            }
+            None => {
+                let txn = self.db.begin_read()?;
+                let t = txn.open_table(MESSAGES)?;
+                t.iter()?.count()
+            }
+        };
+        let mut candidate_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // Nominate entries, applying the conversation
+        // filter from the index value. `false` return means
+        // a legacy value blocked the filter: fall back.
+        let mut nominate = |entries: Vec<(String, String)>,
+                            candidate_ids: &mut std::collections::HashSet<String>|
+         -> bool {
+            for (id, entry_conversation) in entries {
+                match conversation {
+                    Some(wanted) if entry_conversation.is_empty() => return false,
+                    Some(wanted) if entry_conversation != wanted => {}
+                    _ => {
+                        candidate_ids.insert(id);
+                    }
+                }
+            }
+            true
+        };
+        let mut rarity = std::collections::HashMap::new();
+        for term in &parsed.terms {
+            let exact = self.matching_word_index_entries(std::slice::from_ref(term))?;
+            let document_frequency = match conversation {
+                Some(wanted) => {
+                    if exact.iter().any(|(_, entry)| entry.is_empty()) {
+                        return Ok(None);
+                    }
+                    exact.iter().filter(|(_, entry)| entry == wanted).count()
+                }
+                None => exact.len(),
+            };
+            rarity.insert(
+                term.clone(),
+                crate::smart_search::rarity_weight(document_frequency, document_count),
+            );
+            if !nominate(exact, &mut candidate_ids) {
+                return Ok(None);
+            }
+            let term_chars = term.chars().count();
+            if term_chars >= 3 {
+                // Exact/prefix/substring: body contains the
+                // term, hence all its trigrams.
+                let hashes = trigram_hashes(term, &subkeys.trigram);
+                let entries = self.matching_index_entries(TRIGRAM_INDEX, &hashes)?;
+                if !nominate(entries, &mut candidate_ids) {
+                    return Ok(None);
+                }
+            }
+            if crate::smart_search::typo_max_edits(term_chars) > 0 {
+                let hashes: Vec<String> = crate::smart_search::typo_query_variants(term)
+                    .iter()
+                    .map(|variant| {
+                        aether_crypto::hash::blake3_keyed_hex(&subkeys.typo, variant.as_bytes())
+                    })
+                    .collect();
+                // Variants name candidate words; the words'
+                // postings nominate the messages.
+                let word_hashes: Vec<String> = self
+                    .union_index_values(TYPO_INDEX, &hashes)?
+                    .iter()
+                    .map(|value| String::from_utf8_lossy(value).into_owned())
+                    .collect();
+                let entries: Vec<(String, String)> = self
+                    .union_index_values(WORD_INDEX, &word_hashes)?
+                    .iter()
+                    .map(|value| parse_word_index_value(value))
+                    .collect();
+                if !nominate(entries, &mut candidate_ids) {
+                    return Ok(None);
+                }
+            }
+        }
+        for phrase in &parsed.phrases {
+            // A phrase match holds every phrase token
+            // exactly; nominate from the longest token's
+            // posting list, the likeliest to be smallest.
+            let Some(token) = phrase.iter().max_by_key(|token| token.chars().count()) else {
+                continue;
+            };
+            let entries = self.matching_word_index_entries(std::slice::from_ref(token))?;
+            if !nominate(entries, &mut candidate_ids) {
+                return Ok(None);
+            }
+        }
+        let mut candidate_ids: Vec<String> = candidate_ids.into_iter().collect();
+        candidate_ids.sort();
+        Ok(Some((candidate_ids, rarity)))
     }
 
     fn insert_message_indexes(
         txn: &WriteTransaction,
         message: &MessageRecord,
-        trigram_subkey: &[u8; 32],
+        subkeys: &IndexSubkeys,
     ) -> Result<()> {
         // Each index table is opened once for the whole message:
         // opening per word made storing a long message reopen
@@ -1081,8 +1286,14 @@ impl Store {
             }
             {
                 let mut t = txn.open_table(TRIGRAM_INDEX)?;
-                for key in trigram_index_keys(message, trigram_subkey) {
+                for key in trigram_index_keys(message, &subkeys.trigram) {
                     t.insert(key.as_str(), value.as_bytes())?;
+                }
+            }
+            {
+                let mut t = txn.open_table(TYPO_INDEX)?;
+                for (key, word_hash) in typo_index_entries(message, &subkeys.typo) {
+                    t.insert(key.as_str(), word_hash.as_bytes())?;
                 }
             }
         }
@@ -1097,7 +1308,7 @@ impl Store {
     fn remove_message_indexes(
         txn: &WriteTransaction,
         message: &MessageRecord,
-        trigram_subkey: &[u8; 32],
+        subkeys: &IndexSubkeys,
     ) -> Result<()> {
         {
             let mut t = txn.open_table(MSG_BY_CONV)?;
@@ -1111,8 +1322,33 @@ impl Store {
         }
         {
             let mut t = txn.open_table(TRIGRAM_INDEX)?;
-            for key in trigram_index_keys(message, trigram_subkey) {
+            for key in trigram_index_keys(message, &subkeys.trigram) {
                 t.remove(key.as_str())?;
+            }
+        }
+        {
+            // Typo entries are vocabulary-level, shared by
+            // every message holding the token: drop a
+            // token's variants only when this removal took
+            // its last word-index posting, so other
+            // messages keep their typo nomination and
+            // deleted vocabulary does not linger as hashes.
+            // The posting check is a range seek plus one
+            // item per distinct token.
+            let word_index = txn.open_table(WORD_INDEX)?;
+            let mut typo = txn.open_table(TYPO_INDEX)?;
+            for token in tokenize(&message.body) {
+                let word_hash = aether_crypto::hash::blake3_hex(token.as_bytes());
+                let prefix = format!("{word_hash}:");
+                let still_posted = match word_index.range(prefix.as_str()..)?.next() {
+                    Some(item) => item?.0.value().starts_with(&prefix),
+                    None => false,
+                };
+                if !still_posted {
+                    for (key, _) in typo_token_entries(&token, &subkeys.typo) {
+                        typo.remove(key.as_str())?;
+                    }
+                }
             }
         }
         if let Some(media_id) = &message.media_id {
@@ -1303,17 +1539,17 @@ impl Store {
         aad.push(b':');
         aad.extend_from_slice(message.id.as_bytes());
         let ciphertext = encrypt(&guard, &json, &aad)?;
-        let trigram_subkey = trigram_index_subkey(&guard);
+        let subkeys = IndexSubkeys::derive(&guard);
         let txn = self.db.begin_write()?;
         {
             if let Some(old) = &old {
-                Self::remove_message_indexes(&txn, old, &trigram_subkey)?;
+                Self::remove_message_indexes(&txn, old, &subkeys)?;
             }
             {
                 let mut t = txn.open_table(MESSAGES)?;
                 t.insert(message.id.as_str(), ciphertext.as_slice())?;
             }
-            Self::insert_message_indexes(&txn, message, &trigram_subkey)?;
+            Self::insert_message_indexes(&txn, message, &subkeys)?;
         }
         txn.commit()?;
         Ok(())
@@ -1328,8 +1564,8 @@ impl Store {
         self.get(MESSAGES, id)
     }
 
-    /// Delete a message by id, removing its search-word, trigram
-    /// and media
+    /// Delete a message by id, removing its search-word, trigram,
+    /// typo and media
     /// index entries in the same write transaction. Returns `true`
     /// when a message was deleted, `false` when there was nothing
     /// with that id. Used by the disappearing-message sweep (and
@@ -1345,10 +1581,10 @@ impl Store {
         let Some(old) = old else {
             return Ok(false);
         };
-        let trigram_subkey = trigram_index_subkey(&guard);
+        let subkeys = IndexSubkeys::derive(&guard);
         let txn = self.db.begin_write()?;
         {
-            Self::remove_message_indexes(&txn, &old, &trigram_subkey)?;
+            Self::remove_message_indexes(&txn, &old, &subkeys)?;
             let mut t = txn.open_table(MESSAGES)?;
             t.remove(id)?;
         }
@@ -1942,6 +2178,51 @@ impl Store {
         Ok(())
     }
 
+    /// One-time `typo_index` build: stores written before
+    /// the index existed have no marker (and an empty table,
+    /// created by `init_tables`), so typo nomination would
+    /// find nothing through it. When the marker is absent,
+    /// clear the table and build it from the decrypted
+    /// messages under the current store key's subkey,
+    /// setting the marker in the same transaction — a crash
+    /// mid-build leaves no marker, so the next open simply
+    /// builds again. With the marker present this is one
+    /// header-table read. Messages stored after this build
+    /// maintain the index incrementally
+    /// (`insert_message_indexes` / `remove_message_indexes`).
+    fn migrate_typo_index_v1(&self) -> Result<()> {
+        {
+            let txn = self.db.begin_read()?;
+            let t = txn.open_table(STORE_HEADER)?;
+            if t.get(TYPO_INDEX_V1_KEY)?.is_some() {
+                return Ok(());
+            }
+        }
+        // Derive before `list_messages`, which takes the key
+        // lock itself.
+        let typo_subkey = {
+            let guard = self.lock_key();
+            typo_index_subkey(&guard)
+        };
+        let messages = self.list_messages()?;
+        let txn = self.db.begin_write()?;
+        {
+            let mut t = txn.open_table(TYPO_INDEX)?;
+            t.retain(|_, _| false)?;
+            for message in &messages {
+                for (key, word_hash) in typo_index_entries(message, &typo_subkey) {
+                    t.insert(key.as_str(), word_hash.as_bytes())?;
+                }
+            }
+        }
+        {
+            let mut t = txn.open_table(STORE_HEADER)?;
+            t.insert(TYPO_INDEX_V1_KEY, b"1".as_slice())?;
+        }
+        txn.commit()?;
+        Ok(())
+    }
+
     /// Store (or supersede) one member's pending reaction
     /// delivery. A legacy row for the same member is removed, so
     /// the delivery lives under exactly one key.
@@ -2450,10 +2731,16 @@ impl Store {
         let txn = self.db.begin_write()?;
         {
             if replace {
-                for table in VALUE_TABLES
-                    .iter()
-                    .chain([MSG_BY_CONV, WORD_INDEX, TRIGRAM_INDEX, MEDIA_BY_CONV].iter())
-                {
+                for table in VALUE_TABLES.iter().chain(
+                    [
+                        MSG_BY_CONV,
+                        WORD_INDEX,
+                        TRIGRAM_INDEX,
+                        TYPO_INDEX,
+                        MEDIA_BY_CONV,
+                    ]
+                    .iter(),
+                ) {
                     let mut t = txn.open_table(*table)?;
                     let keys: Vec<String> = t
                         .iter()?
@@ -2480,10 +2767,10 @@ impl Store {
                 }
             }
             if let Some(rows) = tables.get(MESSAGES.name()) {
-                let trigram_subkey = trigram_index_subkey(&guard);
+                let subkeys = IndexSubkeys::derive(&guard);
                 for (_, value) in rows {
                     let message: MessageRecord = serde_json::from_value(value.clone())?;
-                    Self::insert_message_indexes(&txn, &message, &trigram_subkey)?;
+                    Self::insert_message_indexes(&txn, &message, &subkeys)?;
                 }
             }
         }
@@ -2556,17 +2843,23 @@ impl Store {
         let guard = self.lock_key();
         let txn = self.db.begin_write().map_err(crate::StoreError::from)?;
         if replace {
-            for table in VALUE_TABLES
-                .iter()
-                .chain([MSG_BY_CONV, WORD_INDEX, TRIGRAM_INDEX, MEDIA_BY_CONV].iter())
-            {
+            for table in VALUE_TABLES.iter().chain(
+                [
+                    MSG_BY_CONV,
+                    WORD_INDEX,
+                    TRIGRAM_INDEX,
+                    TYPO_INDEX,
+                    MEDIA_BY_CONV,
+                ]
+                .iter(),
+            ) {
                 let mut t = txn.open_table(*table).map_err(crate::StoreError::from)?;
                 t.retain(|_, _| false).map_err(crate::StoreError::from)?;
             }
         }
         let mut writer = BackupRowWriter {
             txn: &txn,
-            trigram_subkey: trigram_index_subkey(&guard),
+            subkeys: IndexSubkeys::derive(&guard),
             store_key: Zeroizing::new(*guard),
             written: 0,
         };
@@ -2616,7 +2909,7 @@ pub struct BackupRowWriter<'a> {
     txn: &'a WriteTransaction,
     store_key: Zeroizing<[u8; 32]>,
     /// Derived once for the whole restore, not per message row.
-    trigram_subkey: Zeroizing<[u8; 32]>,
+    subkeys: IndexSubkeys,
     written: usize,
 }
 
@@ -2649,7 +2942,7 @@ impl BackupRowWriter<'_> {
             t.insert(key, ciphertext.as_slice())?;
         }
         if let Some(message) = &message {
-            Store::insert_message_indexes(self.txn, message, &self.trigram_subkey)?;
+            Store::insert_message_indexes(self.txn, message, &self.subkeys)?;
         }
         self.written += 1;
         Ok(())
@@ -3345,6 +3638,72 @@ mod tests {
             store.search_messages_paged("zebra", 0, 10).unwrap().len(),
             1
         );
+    }
+
+    #[test]
+    fn typo_index_builds_on_open_for_legacy_store_and_survives_rekey() {
+        let (_dir, path) = temp_db("search-typo-legacy");
+        let typo_hits = |store: &Store| {
+            store
+                .smart_search_messages(
+                    "lexon",
+                    &crate::smart_search::SmartSearchOptions::default(),
+                    1_800_000_000_000,
+                )
+                .unwrap()
+                .len()
+        };
+        {
+            let store = Store::open(&path, zeroize::Zeroizing::new([13u8; 32])).unwrap();
+            store
+                .put_message(&message("m1", "conv-a", "fresh lemon juice", 1))
+                .unwrap();
+            assert_eq!(typo_hits(&store), 1);
+            // The index keys are keyed hashes: the plain
+            // BLAKE3 of a known deletion variant ("lemn",
+            // lemon minus o) must not appear as a key
+            // prefix, or the file alone would
+            // dictionary-reverse the vocabulary.
+            let plain = format!("{}:", aether_crypto::hash::blake3_hex(b"lemn"));
+            assert!(
+                store
+                    .index_keys_with_prefix(TYPO_INDEX, &plain)
+                    .unwrap()
+                    .is_empty()
+            );
+            // Simulate a store written before the typo
+            // index: empty table, no marker.
+            let txn = store.db.begin_write().unwrap();
+            {
+                let mut t = txn.open_table(TYPO_INDEX).unwrap();
+                t.retain(|_, _| false).unwrap();
+            }
+            {
+                let mut t = txn.open_table(STORE_HEADER).unwrap();
+                t.remove(TYPO_INDEX_V1_KEY).unwrap();
+            }
+            txn.commit().unwrap();
+            // Without the index the typo path finds nothing
+            // (lexon shares no trigram with lemon; this is
+            // the state the open-time build repairs).
+            assert_eq!(typo_hits(&store), 0);
+        }
+        // Reopen builds the index once; a second reopen is a
+        // no-op that keeps answering.
+        for _ in 0..2 {
+            let store = Store::open(&path, zeroize::Zeroizing::new([13u8; 32])).unwrap();
+            assert_eq!(typo_hits(&store), 1);
+        }
+        // Rekey rebuilds the index under the new subkey:
+        // typo search keeps working in the same session and
+        // after reopening with the new key.
+        {
+            let store = Store::open(&path, zeroize::Zeroizing::new([13u8; 32])).unwrap();
+            store.rekey(zeroize::Zeroizing::new([14u8; 32])).unwrap();
+            assert_eq!(typo_hits(&store), 1);
+        }
+        let store = Store::open(&path, zeroize::Zeroizing::new([14u8; 32])).unwrap();
+        assert_eq!(typo_hits(&store), 1);
     }
 
     #[test]
