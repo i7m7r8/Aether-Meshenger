@@ -37,8 +37,10 @@
 //! list — the UI must not claim otherwise.
 
 use std::collections::BTreeSet;
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 use aether_crypto::Identity;
 use aether_crypto::hash::blake3_hex;
@@ -144,7 +146,7 @@ impl SignedDeviceList {
 }
 
 /// Wire frames, ratchet-encrypted via [`CustomFrame`].
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LinkedDeviceFrame {
     /// New device → primary: "I saw the code, link me."
@@ -246,6 +248,33 @@ pub enum LinkedDeviceFrame {
         /// The synced entry.
         entry: crate::contact::ContactEntry,
     },
+}
+
+// Sync frames carry plaintext bodies: Debug shows variant + byte
+// length only, Drop zeroizes body/new_body.
+impl fmt::Debug for LinkedDeviceFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (name, bytes) = match self {
+            Self::LinkRequest { .. } => ("LinkRequest", 0),
+            Self::DeviceList { .. } => ("DeviceList", 0),
+            Self::SyncSent { body, .. } => ("SyncSent", body.len()),
+            Self::SyncEdit { new_body, .. } => ("SyncEdit", new_body.len()),
+            Self::SyncDelete { .. } => ("SyncDelete", 0),
+            Self::SyncDeleteForMe { .. } => ("SyncDeleteForMe", 0),
+            Self::SyncRead { .. } => ("SyncRead", 0),
+            Self::SyncContact { .. } => ("SyncContact", 0),
+        };
+        write!(f, "LinkedDeviceFrame::{name}([{bytes} bytes redacted])")
+    }
+}
+impl Drop for LinkedDeviceFrame {
+    fn drop(&mut self) {
+        match self {
+            Self::SyncSent { body, .. } => body.zeroize(),
+            Self::SyncEdit { new_body, .. } => new_body.zeroize(),
+            _ => {}
+        }
+    }
 }
 
 impl LinkedDeviceFrame {

@@ -28,8 +28,11 @@
 //! header. `AAD = b"aether envelope v2"`.
 
 use aether_crypto::aead::{decrypt, encrypt};
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::types::{Message, Receipt, TypingIndicator};
 use crate::{MessagingError, Result};
@@ -67,7 +70,7 @@ pub struct ReactionFrame {
 /// `new_body`, `edited_millis` is recorded, and the original
 /// `sent_millis` is kept. Only the original sender's edit is
 /// honoured; an edit from anyone else is rejected on receipt.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EditFrame {
     /// Id of the message being edited.
     pub message_id: Uuid,
@@ -75,6 +78,24 @@ pub struct EditFrame {
     pub new_body: String,
     /// Unix millis when the edit was made.
     pub edited_millis: u64,
+}
+
+impl fmt::Debug for EditFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EditFrame")
+            .field("message_id", &self.message_id)
+            .field(
+                "new_body",
+                &format_args!("[{} bytes redacted]", self.new_body.len()),
+            )
+            .field("edited_millis", &self.edited_millis)
+            .finish()
+    }
+}
+impl Drop for EditFrame {
+    fn drop(&mut self) {
+        self.new_body.zeroize();
+    }
 }
 
 /// A delete-for-everyone of a message the sender already sent,
@@ -118,13 +139,30 @@ pub struct PinStateFrame {
 /// growing the envelope: the envelope encrypts and routes it, the
 /// receiving feature parses `payload_json` by `kind`. The
 /// envelope never interprets the payload.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CustomFrame {
     /// Frame type, e.g. `"live_location"`. Receivers dispatch on
     /// this; unknown kinds are ignored, never an error.
     pub kind: String,
     /// JSON payload for `kind`.
     pub payload_json: String,
+}
+
+impl fmt::Debug for CustomFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CustomFrame")
+            .field("kind", &self.kind)
+            .field(
+                "payload_json",
+                &format_args!("[{} bytes redacted]", self.payload_json.len()),
+            )
+            .finish()
+    }
+}
+impl Drop for CustomFrame {
+    fn drop(&mut self) {
+        self.payload_json.zeroize();
+    }
 }
 
 /// Creation of a poll, carried in [`Envelope::poll_create`].
@@ -488,7 +526,7 @@ impl Envelope {
 ///
 /// Returns an error if the operation fails.
 pub fn encrypt_envelope(session_key: &[u8; 32], envelope: &Envelope) -> Result<Vec<u8>> {
-    let json = serde_json::to_vec(envelope)?;
+    let json = Zeroizing::new(serde_json::to_vec(envelope)?);
     let ciphertext =
         encrypt(session_key, &json, ENVELOPE_AAD_PREFIX).map_err(MessagingError::Crypto)?;
     let mut out = Vec::with_capacity(SEALED_ENVELOPE_MAGIC.len() + ciphertext.len());
@@ -510,7 +548,9 @@ pub fn decrypt_envelope(session_key: &[u8; 32], ciphertext: &[u8]) -> Result<Env
             "envelope is not sealed-sender v2 (plaintext header rejected)".into(),
         ));
     };
-    let json = decrypt(session_key, body, ENVELOPE_AAD_PREFIX).map_err(MessagingError::Crypto)?;
+    let json = Zeroizing::new(
+        decrypt(session_key, body, ENVELOPE_AAD_PREFIX).map_err(MessagingError::Crypto)?,
+    );
     let envelope: Envelope = serde_json::from_slice(&json)?;
     Ok(envelope)
 }

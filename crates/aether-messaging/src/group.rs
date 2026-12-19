@@ -337,6 +337,35 @@ impl GroupSession {
         }
         self.rotate_key();
     }
+
+    /// Replace a member with their key-rotation successor and
+    /// rotate the key once: the predecessor endpoint cannot
+    /// read later messages, and the successor cannot read
+    /// earlier ones under the old epoch. Returns `false`
+    /// (no rotation) when the predecessor is not a member.
+    /// When both are already members the predecessor is
+    /// simply removed, still with one rotation.
+    pub fn replace_member(&mut self, old_peer_id: &str, new_peer_id: &str) -> bool {
+        if old_peer_id == new_peer_id || !self.members.iter().any(|m| m == old_peer_id) {
+            return false;
+        }
+        let successor_present = self.members.iter().any(|m| m == new_peer_id);
+        let mut replaced = false;
+        let mut members = Vec::with_capacity(self.members.len());
+        for member in std::mem::take(&mut self.members) {
+            if member == old_peer_id {
+                if !successor_present && !replaced {
+                    members.push(new_peer_id.to_string());
+                    replaced = true;
+                }
+            } else if !members.contains(&member) {
+                members.push(member);
+            }
+        }
+        self.members = members;
+        self.rotate_key();
+        true
+    }
 }
 
 /// One batch of a batched group-key distribution (see
@@ -449,6 +478,27 @@ mod tests {
         assert_ne!(group.group_key, old_key);
         assert!(group.members.contains(&"carol".to_string()));
         assert_eq!(group.epoch, 1);
+    }
+
+    #[test]
+    fn replace_member_rotates_once_and_dedupes() {
+        let mut group = GroupSession::new(
+            Uuid::now_v7(),
+            vec!["alice".into(), "old".into(), "bob".into()],
+        );
+        let old_key = group.group_key.clone();
+        assert!(group.replace_member("old", "new"));
+        assert_eq!(group.members, vec!["alice", "new", "bob"]);
+        assert_eq!(group.epoch, 1);
+        assert_ne!(group.group_key, old_key);
+        // Predecessor gone: replay is a no-op, no rotation.
+        assert!(!group.replace_member("old", "new"));
+        assert_eq!(group.epoch, 1);
+        // Both present: predecessor removed, successor kept once.
+        let mut both = GroupSession::new(Uuid::now_v7(), vec!["old".into(), "new".into()]);
+        assert!(both.replace_member("old", "new"));
+        assert_eq!(both.members, vec!["new"]);
+        assert_eq!(both.epoch, 1);
     }
 
     #[test]

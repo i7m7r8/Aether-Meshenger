@@ -15,6 +15,7 @@
 use aether_store::Store;
 use aether_store::records::ScheduledMessageRecord;
 use uuid::Uuid;
+use zeroize::Zeroize;
 
 use crate::{MessagingError, Result, now_millis};
 
@@ -247,6 +248,7 @@ pub fn edit_scheduled_text(store: &Store, id: &str, body: &str) -> Result<bool> 
             "scheduled text must not be empty".to_string(),
         ));
     }
+    record.body.zeroize();
     record.body = body.to_string();
     store.put_scheduled_message(&record)?;
     Ok(true)

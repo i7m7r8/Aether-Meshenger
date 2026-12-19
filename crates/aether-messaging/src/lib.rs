@@ -6,15 +6,12 @@
 //! A message is a JSON envelope, encrypted with the Double Ratchet
 //! session for its conversation (see `aether-crypto`), then sent as a
 //! single P2P frame (see `aether-p2p`). There is no message server
-//! and no peer-custody offline delivery (owner directive,
-//! 2026-12-19): no carrier holds a deposit for a later peer.
-//! The public DHT mailbox IS preserved (owner directive,
-//! 2026-12-19 latest): an unreachable recipient's sealed
-//! envelope is deposited as BEP 44 records on the public
-//! mainline DHT (`dht_mailbox`), kept seeded by the expiry
-//! auto-seed helper (`dht_storage_check`) while the sender
-//! is online, fetched when the recipient next comes online,
-//! and marked failed — never delivered — at mailbox expiry.
+//! and no offline delivery (owner directive, 2026-12-19): a
+//! message moves only while the recipient is reachable now —
+//! direct, LAN, or a live peer relay — with a short in-session
+//! online retry, then it is marked failed for manual resend.
+//! Nothing is published to a DHT mailbox, deposited with a
+//! carrier, or held for a peer who returns later.
 //!
 //! Feature scope in v1:
 //! - Text, replies, reactions, images/video, voice notes, files,
@@ -34,6 +31,7 @@
 
 pub mod call_history;
 pub mod capabilities;
+pub mod channel_history;
 pub mod channels;
 pub mod channels_v2;
 pub mod contact;
@@ -108,32 +106,6 @@ pub use cover::{
     COVER_DECOY_KIND, CoverGates, CoverLevel, CoverScheduler, decoy_payload_json, is_cover_decoy,
 };
 pub use delete::{DeleteScope, delete_for_everyone, delete_for_me};
-pub use dht_mailbox::{
-    DEFAULT_MAILBOX_TTL_MILLIS, MAILBOX_EPOCH_MILLIS, MAILBOX_POLL_INTERVAL_MILLIS,
-    MAILBOX_REPUBLISH_INTERVAL_MILLIS, MANIFEST_SLOTS, MAX_MAILBOX_PAYLOAD_BYTES,
-    MAX_MAILBOX_TTL_MILLIS, MailboxError, MailboxInboxBook, MailboxManifest, MailboxOutboxBook,
-    MailboxOutboxEntry, MailboxPayloadKind, MailboxPublishReceipt, ManifestSlotState,
-    SealedPayload, ack_manifest_slot, fetch_payload, mailbox_epoch, publish_payload,
-    read_manifest_slot, seal_payload,
-};
-pub use dht_mailbox::{
-    DEFAULT_MAILBOX_TTL_MILLIS, MAILBOX_EPOCH_MILLIS, MAILBOX_POLL_INTERVAL_MILLIS,
-    MAILBOX_REPUBLISH_INTERVAL_MILLIS, MANIFEST_SLOTS, MAX_MAILBOX_TTL_MILLIS, MailboxError,
-    MailboxInboxBook, MailboxManifest, MailboxOutboxBook, MailboxOutboxEntry, MailboxPayloadKind,
-    MailboxPublishReceipt, MailboxRecordReceipt, MailboxRecordRole, MailboxSegmentManifest,
-    MailboxStreamingDeposit, ManifestSlotState, SEGMENT_CHUNKS, SEGMENT_PLAINTEXT_BYTES,
-    SEGMENT_SEALED_BYTES, SealedPayload, SealedSegment, ack_manifest_slot, fetch_payload,
-    fetch_payload_to_writer, mailbox_epoch, publish_payload, publish_payload_streaming,
-    read_manifest_slot, seal_payload,
-};
-pub use dht_storage_check::{
-    SeedEntry, StorageAction, StorageCheckEnv, StorageHealth, StorageHealthBook,
-    StorageHealthSummary, assess as assess_storage, ensure_seeded, health_summary, summarise,
-};
-pub use dht_storage_check::{
-    SeedEntry, StorageAction, StorageCheckEnv, StorageHealth, StorageHealthBook,
-    StorageHealthSummary, assess as assess_storage, ensure_seeded, health_summary, summarise,
-};
 pub use disappearing::{
     DISAPPEARING_TIMER_FRAME_KIND, DISAPPEARING_TIMER_PRESETS_SECS, DisappearingTimerFrame,
     assign_expiry, expired_message_ids, expiry_for, is_expired, set_timer, sweep_expired,
@@ -157,10 +129,11 @@ pub use folders::{
 };
 pub use group::GroupSession;
 pub use key_rotation::{
-    AppliedKeyRotation, DEFAULT_ROTATION_TTL_MILLIS, KEY_ROTATION_REQUEST_PREFIX,
-    KEY_ROTATION_STATEMENT_PREFIX, KEY_ROTATION_VERSION, KeyRotationBook, KeyRotationDecision,
-    KeyRotationRequest, KeyRotationStatement, MAX_ROTATION_TEXT_LEN, MAX_ROTATION_TTL_MILLIS,
-    ROTATION_FUTURE_SKEW_MILLIS, VerifiedKeyRotation,
+    AppliedKeyRotation, DEFAULT_ROTATION_TTL_MILLIS, KEY_ROTATION_GOSSIP_KIND,
+    KEY_ROTATION_REQUEST_PREFIX, KEY_ROTATION_STATEMENT_PREFIX, KEY_ROTATION_VERSION,
+    KeyRotationBook, KeyRotationDecision, KeyRotationGossipBook, KeyRotationGossipFrame,
+    KeyRotationRequest, KeyRotationStatement, MAX_ROTATION_GOSSIP_HOPS, MAX_ROTATION_TEXT_LEN,
+    MAX_ROTATION_TTL_MILLIS, ROTATION_FUTURE_SKEW_MILLIS, VerifiedKeyRotation,
 };
 pub use location::{
     LIVE_LOCATION_DURATIONS_SECS, LIVE_LOCATION_FRAME_KIND, LiveLocationShare, LiveLocationTracker,

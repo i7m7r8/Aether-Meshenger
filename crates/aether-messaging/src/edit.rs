@@ -26,6 +26,7 @@
 use aether_store::Store;
 use aether_store::records::MessageRecord;
 use uuid::Uuid;
+use zeroize::Zeroize;
 
 use crate::envelope::EditFrame;
 use crate::{MessagingError, Result, now_millis};
@@ -162,6 +163,7 @@ pub fn edit_message_at(
         ));
     }
     let edited_millis = now_millis;
+    record.body.zeroize();
     record.body = new_body.to_string();
     record.edited_millis = Some(edited_millis);
     store.put_message(&record)?;

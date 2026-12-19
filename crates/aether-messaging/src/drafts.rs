@@ -56,7 +56,7 @@ pub fn load_draft(store: &Store, conversation_id: Uuid) -> Result<Option<DraftRe
 pub fn load_draft_text(store: &Store, conversation_id: Uuid) -> Result<Option<String>> {
     Ok(load_draft(store, conversation_id)?
         .filter(|draft| !draft.body.is_empty())
-        .map(|draft| draft.body))
+        .map(|draft| draft.body.clone()))
 }
 
 /// Delete the draft for a conversation (after sending, or when

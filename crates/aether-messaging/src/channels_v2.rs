@@ -16,8 +16,10 @@
 //! Serverless honesty (must stay in UI copy):
 //! - "Public" = a signed DHT record (pkarr, like peer records) +
 //!   anyone with the link may *request* to join; there is no server
-//!   directory, no global search index, no guaranteed history for
-//!   late joiners (history = whatever an admin peer replays).
+//!   directory, no global search index; late-joiner history
+//!   syncs from an admin peer (`channel_history` text pages +
+//!   media DHT backfill), so it needs an admin online at some
+//!   point — there is no server archive to guarantee it.
 //! - No fixed subscriber limit (Jami-style): every post fans
 //!   out per subscriber over 1:1 ratchets, so reach adapts to
 //!   members' devices and networks instead of a hard cap.
@@ -28,6 +30,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+use aether_crypto::SecretString;
 
 use crate::envelope::CustomFrame;
 use crate::{MessagingError, Result};
@@ -84,7 +88,7 @@ pub struct ChannelMeta {
     /// Whether subscribers may comment.
     pub comments_enabled: bool,
     /// Rotating join secret in the link; rotate to revoke old links.
-    pub join_secret: String,
+    pub join_secret: SecretString,
     /// Unix millis of creation.
     pub created_millis: u64,
 }
@@ -160,7 +164,7 @@ impl ChannelState {
             "{}{}?s={}",
             CHANNEL_LINK_PREFIX,
             self.meta().channel_id,
-            self.meta().join_secret
+            self.meta().join_secret.expose_secret()
         )
     }
 
@@ -344,7 +348,7 @@ impl ChannelState {
     }
 
     /// Revoke all outstanding links (admin only).
-    pub fn rotate_join_secret(&mut self, caller: &str, new_secret: String) -> bool {
+    pub fn rotate_join_secret(&mut self, caller: &str, new_secret: SecretString) -> bool {
         if !self.is_admin(caller) || new_secret.is_empty() {
             return false;
         }
@@ -543,7 +547,7 @@ pub struct ChannelFrame {
     pub peer_id: String,
     /// Link secret (invite + join request only).
     #[serde(default)]
-    pub join_secret: Option<String>,
+    pub join_secret: Option<SecretString>,
     /// Post id (view only).
     #[serde(default)]
     pub post_id: Option<String>,
@@ -573,7 +577,7 @@ impl ChannelFrame {
             action: ChannelAction::JoinRequest,
             channel_id,
             peer_id,
-            join_secret: Some(secret),
+            join_secret: Some(SecretString::new(secret)),
             post_id: None,
             approved: None,
             created_millis: crate::now_millis(),

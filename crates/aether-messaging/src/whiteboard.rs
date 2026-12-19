@@ -97,6 +97,14 @@ pub const IMAGE_BYTES_PER_PIECE: usize = 24_576;
 /// frame (one full piece). A transport chunk size, not a
 /// feature limit: a board of any size is more chunks.
 pub const SNAPSHOT_IMAGE_CHARS_PER_CHUNK: usize = 32_768;
+/// Z-order entries carried by one snapshot chunk frame.
+pub const SNAPSHOT_Z_ORDERS_PER_CHUNK: usize = 256;
+/// Longest fractional z-key accepted on the wire. An
+/// anti-DoS frame bound, not a layer cap: bring-to-front /
+/// send-to-back renormalise to a two-element key, so any
+/// item can always be re-layered however deep its key grew
+/// from repeated one-step moves between the same pair.
+pub const CANVAS_Z_KEY_MAX_LEN: usize = 128;
 /// Smallest/largest text size, normalised units (100 = 1%
 /// of board width). The top is the board itself — a
 /// physical bound, not a feature cap.
@@ -1036,6 +1044,162 @@ fn base64_decoded_len(data: &str) -> usize {
     bytes.len() / 4 * 3 - padding
 }
 
+/// Which kind of board item an id names, for the unified
+/// z-order paint list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CanvasItemKind {
+    /// Freehand stroke.
+    Stroke,
+    /// Text label.
+    Text,
+    /// Geometric shape.
+    Shape,
+    /// Inserted image.
+    Image,
+}
+
+/// One item's explicit layer: a fractional z-key chosen
+/// between its neighbours at reorder time. Last-writer-wins
+/// per item by `z_millis`, tie-broken by the key itself, so
+/// concurrent reorders of the same item converge in any
+/// delivery order; concurrent reorders of different items
+/// both apply and the deterministic sort (key, placed time,
+/// id) gives every member the identical paint order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanvasZOrder {
+    /// Author peer id (must equal the item author).
+    pub author: String,
+    /// Fractional layer key, lexicographic.
+    pub key: Vec<i64>,
+    /// Unix millis the reorder was made (LWW key).
+    pub z_millis: u64,
+}
+
+impl CanvasZOrder {
+    fn order_key(&self) -> (u64, &[i64]) {
+        (self.z_millis, &self.key)
+    }
+}
+
+/// One z-order entry in a snapshot chunk.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanvasZOrderEntry {
+    /// Item the layer belongs to.
+    pub item_id: Uuid,
+    /// Author peer id (must equal the item author).
+    pub author: String,
+    /// Fractional layer key, lexicographic.
+    pub key: Vec<i64>,
+    /// Unix millis the reorder was made (LWW key).
+    pub z_millis: u64,
+}
+
+/// One live item in unified paint order (back to front).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CanvasItemRef {
+    /// Item id.
+    pub id: Uuid,
+    /// Which kind of item.
+    pub kind: CanvasItemKind,
+    /// Author peer id.
+    pub author: String,
+    /// Unix millis the item was placed.
+    pub started_millis: u64,
+    /// Effective fractional layer key: the explicit reorder
+    /// key when the author set one, else the legacy layer
+    /// (images behind strokes/shapes behind texts, then
+    /// placed time) so pre-z-order boards render unchanged.
+    pub z_key: Vec<i64>,
+}
+
+/// A one-tap layer move for the selected item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CanvasZDirection {
+    /// Above every other item.
+    Front,
+    /// Below every other item.
+    Back,
+    /// One step towards the front.
+    Forward,
+    /// One step towards the back.
+    Backward,
+}
+
+/// Whether a fractional z-key is well-formed: non-empty
+/// and within the anti-DoS frame bound.
+#[must_use]
+pub fn canvas_z_key_ok(key: &[i64]) -> bool {
+    !key.is_empty() && key.len() <= CANVAS_Z_KEY_MAX_LEN
+}
+
+/// A fractional key strictly between `before` and `after`
+/// (either may be open-ended), lexicographically. Repeated
+/// one-step moves between the same pair extend the key by
+/// one element; front/back renormalise short again, so the
+/// length bound never blocks re-layering. Equal neighbours
+/// (same legacy layer + placed millis) cannot have a key
+/// strictly between them — the result lands just after
+/// both, still one step forward, and the (key, placed
+/// time, id) sort stays deterministic on every member.
+#[must_use]
+pub fn canvas_z_key_between(before: Option<&[i64]>, after: Option<&[i64]>) -> Vec<i64> {
+    match (before, after) {
+        (None, None) => vec![1, 0],
+        (Some(last), None) => {
+            let mut key = last.to_vec();
+            if key.len() < 2 {
+                key.push(0);
+            }
+            let tail = key.len() - 1;
+            key[tail] = key[tail].saturating_add(1);
+            key
+        }
+        (None, Some(first)) => {
+            let mut key = first.to_vec();
+            if key.len() < 2 {
+                key.push(0);
+            }
+            let tail = key.len() - 1;
+            if key[tail] > i64::MIN {
+                key[tail] -= 1;
+            } else {
+                key[0] = key[0].saturating_sub(1);
+                key[tail] = 0;
+            }
+            key
+        }
+        (Some(a), Some(b)) => {
+            if a >= b {
+                let mut key = a.to_vec();
+                key.push(0);
+                return key;
+            }
+            let mut index = 0;
+            while index < a.len().min(b.len()) && a[index] == b[index] {
+                index += 1;
+            }
+            if index == a.len() {
+                // `a` is a prefix of `b`: extend below b's
+                // next element (still above `a` itself).
+                let mut key = a.to_vec();
+                key.push(b[index].saturating_sub(1));
+                key
+            } else if b[index] - a[index] > 1 {
+                let mut key = a[..index].to_vec();
+                key.push(a[index] + (b[index] - a[index]) / 2);
+                key
+            } else {
+                // Adjacent at the differing element: any
+                // extension of `a` stays below `b`.
+                let mut key = a.to_vec();
+                key.push(0);
+                key
+            }
+        }
+    }
+}
+
 /// One whiteboard operation on the wire.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -1202,6 +1366,24 @@ pub enum CanvasOp {
         /// Unix millis the transform was made.
         transform_millis: u64,
     },
+    /// Re-layer one item (author only): set its fractional
+    /// z-key. One frame carries the whole layer; older
+    /// builds drop the unknown op and keep legacy order.
+    ZOrder {
+        /// Conversation the board belongs to.
+        conversation_id: Uuid,
+        /// Item to re-layer (any kind).
+        item_id: Uuid,
+        /// Author peer id (must equal the frame sender and
+        /// the item author).
+        author: String,
+        /// Epoch the item lives in.
+        epoch: u64,
+        /// New fractional layer key, lexicographic.
+        key: Vec<i64>,
+        /// Unix millis the reorder was made (LWW key).
+        z_millis: u64,
+    },
     /// Erase one stroke, text label, shape or image
     /// (author only).
     Erase {
@@ -1265,6 +1447,10 @@ pub enum CanvasOp {
         images: Vec<CanvasImage>,
         /// Erased item ids in this chunk (tombstones).
         tombstones: Vec<Uuid>,
+        /// Explicit z-order layers in this chunk.
+        /// Defaulted so older builds' chunks still parse.
+        #[serde(default)]
+        z_orders: Vec<CanvasZOrderEntry>,
     },
     /// Legacy whole-board snapshot in one frame, kept so
     /// older builds' answers still merge. New code answers
@@ -1291,6 +1477,10 @@ pub enum CanvasOp {
         images: Vec<CanvasImage>,
         /// Erased item ids (tombstones).
         tombstones: Vec<Uuid>,
+        /// Explicit z-order layers. Defaulted so older
+        /// builds' snapshots still parse.
+        #[serde(default)]
+        z_orders: Vec<CanvasZOrderEntry>,
     },
 }
 
@@ -1318,6 +1508,9 @@ impl CanvasOp {
                 conversation_id, ..
             }
             | Self::ImageTransform {
+                conversation_id, ..
+            }
+            | Self::ZOrder {
                 conversation_id, ..
             }
             | Self::Erase {
@@ -1350,6 +1543,7 @@ impl CanvasOp {
             | Self::ShapeTransform { author, .. }
             | Self::ImagePiece { author, .. }
             | Self::ImageTransform { author, .. }
+            | Self::ZOrder { author, .. }
             | Self::Erase { author, .. }
             | Self::Clear { author, .. }
             | Self::SyncRequest { author, .. }
@@ -1410,6 +1604,9 @@ pub enum CanvasOutcome {
     /// An image move/resize was applied (or held pending
     /// its image).
     ImageTransformed,
+    /// An item was re-layered (or the layer is held until
+    /// its item arrives).
+    ZOrdered,
     /// The stroke was erased (tombstone recorded).
     Erased,
     /// The board cleared to a newer epoch.
@@ -1470,6 +1667,15 @@ pub struct CanvasBoard {
     /// cleared with the epoch and on erase.
     #[serde(default)]
     pub pending_image_transforms: HashMap<Uuid, CanvasImageTransform>,
+    /// Explicit z-order layers by item id. An entry whose
+    /// item has not arrived yet is held here and applies
+    /// when it lands — but only when its author matches
+    /// the item author, so a planted foreign layer never
+    /// moves someone else's item. Defaulted for boards
+    /// saved before z-order; cleared with the epoch and
+    /// on erase.
+    #[serde(default)]
+    pub z_orders: HashMap<Uuid, CanvasZOrder>,
 }
 
 impl CanvasBoard {
@@ -1485,6 +1691,7 @@ impl CanvasBoard {
         self.pending_transforms.clear();
         self.pending_shape_transforms.clear();
         self.pending_image_transforms.clear();
+        self.z_orders.clear();
     }
 
     /// Live strokes in render order (start time, then id

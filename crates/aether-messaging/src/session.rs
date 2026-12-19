@@ -147,10 +147,12 @@ fn local_keys_from_identity(
             "trailing bytes after identity".into(),
         ));
     }
-    let ed25519_secret: [u8; 32] = ed25519_field.as_slice()
+    let ed25519_secret: [u8; 32] = ed25519_field
+        .as_slice()
         .try_into()
         .map_err(|_| crate::MessagingError::Invalid("Ed25519 secret must be 32 bytes".into()))?;
-    let x25519_secret: [u8; 32] = x25519_field.as_slice()
+    let x25519_secret: [u8; 32] = x25519_field
+        .as_slice()
         .try_into()
         .map_err(|_| crate::MessagingError::Invalid("X25519 secret must be 32 bytes".into()))?;
     let signing =
@@ -659,12 +661,12 @@ impl MessagingSession {
     ///
     /// Returns an error if the operation fails.
     pub fn encrypt_envelope_for_peer(&self, peer_id: &str, envelope: &Envelope) -> Result<Vec<u8>> {
-        let plaintext = serde_json::to_vec(envelope)?;
+        let plaintext = zeroize::Zeroizing::new(serde_json::to_vec(envelope)?);
         self.encrypt_for_peer(peer_id, &plaintext)
     }
 
     /// Decrypt ratchet bytes received from a peer.
-    fn decrypt_for_peer(&self, peer_id: &str, bytes: &[u8]) -> Result<Vec<u8>> {
+    fn decrypt_for_peer(&self, peer_id: &str, bytes: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>> {
         let message = RatchetMessage::from_bytes(bytes).map_err(crate::MessagingError::Crypto)?;
         let mut ratchets = self.ratchets.lock().map_err(|e| lock_error(&e))?;
         let Some(ratchet) = ratchets.get_mut(peer_id) else {
@@ -674,6 +676,7 @@ impl MessagingSession {
         };
         ratchet
             .decrypt(&message, RATCHET_MESSAGE_AAD)
+            .map(zeroize::Zeroizing::new)
             .map_err(crate::MessagingError::Crypto)
     }
 
@@ -806,7 +809,7 @@ impl MessagingSession {
         group_id: Uuid,
         epoch: u32,
         ciphertext: &[u8],
-    ) -> Result<Vec<u8>> {
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
         let groups = self.groups.lock().map_err(|e| lock_error(&e))?;
         let Some(group) = groups.get(&group_id) else {
             return Err(crate::MessagingError::Invalid(format!(
@@ -819,7 +822,9 @@ impl MessagingSession {
                 group.epoch
             )));
         }
-        group.decrypt_message(ciphertext, group_id.as_bytes())
+        group
+            .decrypt_message(ciphertext, group_id.as_bytes())
+            .map(zeroize::Zeroizing::new)
     }
 
     /// Ratchet-encrypt the current group key for one member, so it
@@ -909,7 +914,11 @@ impl MessagingSession {
     /// # Errors
     ///
     /// Returns an error when no session exists or decryption fails.
-    pub fn decrypt_bytes_for_peer(&self, peer_id: &str, bytes: &[u8]) -> Result<Vec<u8>> {
+    pub fn decrypt_bytes_for_peer(
+        &self,
+        peer_id: &str,
+        bytes: &[u8],
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
         self.decrypt_for_peer(peer_id, bytes)
     }
 
@@ -1016,14 +1025,14 @@ impl MessagingSession {
         &self,
         epoch: u32,
         ciphertext: &[u8],
-    ) -> Result<(Uuid, Vec<u8>)> {
+    ) -> Result<(Uuid, zeroize::Zeroizing<Vec<u8>>)> {
         let groups = self.groups.lock().map_err(|e| lock_error(&e))?;
         for group in groups.values() {
             if group.epoch != epoch {
                 continue;
             }
             if let Ok(plaintext) = group.decrypt_message(ciphertext, group.group_id.as_bytes()) {
-                return Ok((group.group_id, plaintext));
+                return Ok((group.group_id, zeroize::Zeroizing::new(plaintext)));
             }
         }
         Err(crate::MessagingError::Invalid(
@@ -1066,6 +1075,32 @@ impl MessagingSession {
         };
         group.remove_member(member_id);
         Ok(group.epoch)
+    }
+
+    /// Replace a group member with their key-rotation
+    /// successor, rotating the group key once. Returns the
+    /// new epoch, or `None` when the group session is not
+    /// held here or the predecessor is not a member (records
+    /// may still need rewriting by the caller).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error only on lock poisoning.
+    pub fn replace_group_member(
+        &self,
+        group_id: Uuid,
+        old_member_id: &str,
+        new_member_id: &str,
+    ) -> Result<Option<u32>> {
+        let mut groups = self.groups.lock().map_err(|e| lock_error(&e))?;
+        let Some(group) = groups.get_mut(&group_id) else {
+            return Ok(None);
+        };
+        if group.replace_member(old_member_id, new_member_id) {
+            Ok(Some(group.epoch))
+        } else {
+            Ok(None)
+        }
     }
 
     /// The remote peer of a conversation (the member that is not us).
@@ -2549,7 +2584,8 @@ mod tests {
         assert_eq!(
             session_b
                 .decrypt_group_message(group.id, epoch, &ciphertext)
-                .unwrap(),
+                .unwrap()
+                .as_slice(),
             b"hello group"
         );
         // Removing Bob rotates the key: messages sent after the

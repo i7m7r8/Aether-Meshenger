@@ -35,6 +35,9 @@ use std::collections::BTreeMap;
 use rand::{TryRng, rngs::SysRng};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use zeroize::Zeroize;
+
+use aether_crypto::SecretString;
 
 use crate::envelope::CustomFrame;
 use crate::{MessagingError, Result};
@@ -164,7 +167,7 @@ pub struct EphemeralRoomInvite {
     /// Unix millis after which the QR is dead.
     pub expires_millis: u64,
     /// One-time token, hex. Burned by the issuer on redeem.
-    pub token: String,
+    pub token: SecretString,
     /// The dialable invite inside (endpoint + fingerprint).
     pub inner_invite: String,
 }
@@ -318,11 +321,12 @@ impl EphemeralRoomBook {
             return Err(EphemeralRoomError::BadInnerInvite);
         }
         self.prune(now_millis);
-        let mut token = [0_u8; TOKEN_BYTES];
+        let mut token_bytes = [0_u8; TOKEN_BYTES];
         SysRng
-            .try_fill_bytes(&mut token)
+            .try_fill_bytes(&mut token_bytes)
             .expect("OS random source unavailable");
-        let token = hex_encode(&token);
+        let token = hex_encode(&token_bytes);
+        token_bytes.zeroize();
         let room_id = Uuid::new_v4();
         let pseudonym = room_pseudonym(room_id);
         let expires_millis = now_millis.saturating_add(ttl_millis);
@@ -342,7 +346,7 @@ impl EphemeralRoomBook {
             room_id,
             pseudonym,
             expires_millis,
-            token,
+            token: SecretString::new(token),
             inner_invite: inner_invite.to_string(),
         })
     }
@@ -465,7 +469,7 @@ pub struct EphemeralRoomRedeemFrame {
     /// Room being redeemed.
     pub room_id: Uuid,
     /// The one-time token from the QR.
-    pub token: String,
+    pub token: SecretString,
 }
 
 impl std::fmt::Debug for EphemeralRoomRedeemFrame {
@@ -665,7 +669,7 @@ mod tests {
     fn book_never_stores_the_clear_token() {
         let (book, invite) = issued();
         let stored = serde_json::to_string(&book).expect("serialise book");
-        assert!(!stored.contains(&invite.token));
+        assert!(!stored.contains(invite.token.expose_secret()));
         assert!(stored.contains(&token_hash(&invite.token)));
     }
 

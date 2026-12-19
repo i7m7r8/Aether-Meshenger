@@ -50,6 +50,7 @@ use aether_crypto::sig::{HybridSignature, HybridSigningKeypair, HybridVerifyingK
 use aether_crypto::{Identity, PublicIdentity};
 use serde::{Deserialize, Serialize};
 
+use crate::envelope::CustomFrame;
 use crate::whiteboard::{canvas_base64_decode, canvas_base64_encode};
 use crate::{MessagingError, Result};
 
@@ -593,6 +594,190 @@ impl KeyRotationBook {
     }
 }
 
+/// Ratchet custom-frame kind carrying a rotation statement
+/// to fellow group/channel members.
+pub const KEY_ROTATION_GOSSIP_KIND: &str = "key_rotation_gossip";
+/// Anti-DoS hop bound for statement gossip. Members forward
+/// once per group (see [`KeyRotationGossipBook`]), so a
+/// legitimate statement reaches a group in one hop from any
+/// member who applied it; the bound only stops a member
+/// re-injecting copies around a ring forever. It is not a
+/// group-size limit.
+pub const MAX_ROTATION_GOSSIP_HOPS: u32 = 16;
+/// Anti-DoS bound on retained gossip dedupe entries. Entries
+/// expire with their statement; eviction only means a replay
+/// may be re-sent once, never that a statement is refused.
+pub const MAX_ROTATION_GOSSIP_SEEN: usize = 4096;
+
+/// One gossip copy of a rotation statement, scoped to the
+/// group/channel whose membership it rewrites. Rides the
+/// ratchet custom-frame channel (sealed per recipient): the
+/// old↔new identity link is exactly what a passive observer
+/// must not learn, so it never travels in plaintext. The
+/// statement inside is self-authenticating; the forwarder is
+/// not trusted, and receivers still anchor the old identity
+/// to a contact they accepted before linking anything.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyRotationGossipFrame {
+    /// Group/channel conversation the statement is relevant
+    /// to (named `conversation_id` so the inbound gate's
+    /// participant check applies unchanged).
+    pub conversation_id: String,
+    /// Shareable statement text (`aether-rotation1:…`).
+    pub statement_text: String,
+    /// Forwarding hops so far (0 = first sender).
+    pub hop: u32,
+}
+
+impl KeyRotationGossipFrame {
+    /// Validate shape: a parseable conversation id, a
+    /// statement-shaped text within the size bound, and a
+    /// hop count inside the anti-DoS bound. Signature and
+    /// anchor checks are the receiver's, on the statement.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for any malformed field.
+    pub fn validate(&self) -> Result<()> {
+        if uuid::Uuid::parse_str(&self.conversation_id).is_err() {
+            return Err(invalid("gossip conversation id is not a uuid"));
+        }
+        if !KeyRotationStatement::is_statement_text(&self.statement_text)
+            || self.statement_text.len() > MAX_ROTATION_TEXT_LEN
+        {
+            return Err(invalid("gossip payload is not a rotation statement"));
+        }
+        if self.hop > MAX_ROTATION_GOSSIP_HOPS {
+            return Err(invalid("gossip hop count out of range"));
+        }
+        Ok(())
+    }
+
+    /// Encode as a ratchet custom frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when validation or serialisation fails.
+    pub fn to_custom_frame(&self) -> Result<CustomFrame> {
+        self.validate()?;
+        Ok(CustomFrame {
+            kind: KEY_ROTATION_GOSSIP_KIND.to_string(),
+            payload_json: serde_json::to_string(self)?,
+        })
+    }
+
+    /// Decode a custom frame; `Ok(None)` for other kinds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a malformed gossip payload.
+    pub fn from_custom_frame(frame: &CustomFrame) -> Result<Option<Self>> {
+        if frame.kind != KEY_ROTATION_GOSSIP_KIND {
+            return Ok(None);
+        }
+        let parsed: Self = serde_json::from_str(&frame.payload_json)?;
+        parsed.validate()?;
+        Ok(Some(parsed))
+    }
+}
+
+/// Gossip dedupe book: which `(statement, group, recipient)`
+/// copies this device already queued, and which
+/// `(statement, group)` copies it already forwarded, each
+/// retained until the statement expires. Persisted by the
+/// app in the encrypted store, so a restart does not
+/// re-gossip the same statement to the whole group.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyRotationGossipBook {
+    seen: BTreeMap<String, u64>,
+}
+
+impl KeyRotationGossipBook {
+    /// Empty book.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn prune(&mut self, now_millis: u64) {
+        self.seen.retain(|_, expires| *expires > now_millis);
+        while self.seen.len() > MAX_ROTATION_GOSSIP_SEEN {
+            // Evict the entry expiring soonest: it is the
+            // least useful replay guard left.
+            let victim = self
+                .seen
+                .iter()
+                .min_by_key(|(_, expires)| *expires)
+                .map(|(key, _)| key.clone());
+            match victim {
+                Some(key) => {
+                    self.seen.remove(&key);
+                }
+                None => break,
+            }
+        }
+    }
+
+    fn mark(&mut self, key: String, expires_millis: u64, now_millis: u64) -> bool {
+        self.prune(now_millis);
+        if self.seen.contains_key(&key) {
+            return false;
+        }
+        self.seen.insert(key, expires_millis);
+        self.prune(now_millis);
+        true
+    }
+
+    /// Record that a copy for `recipient` in `group_id` was
+    /// queued; `true` when this is the first time (send it),
+    /// `false` for a duplicate (skip). Callers mark only
+    /// copies they actually queued, so a member with no
+    /// known address yet is retried on the next gossip round
+    /// instead of being marked sent forever.
+    pub fn mark_sent(
+        &mut self,
+        statement_id: &str,
+        group_id: &str,
+        recipient: &str,
+        expires_millis: u64,
+        now_millis: u64,
+    ) -> bool {
+        self.mark(
+            format!("sent:{statement_id}:{group_id}:{recipient}"),
+            expires_millis,
+            now_millis,
+        )
+    }
+
+    /// Record that this device already forwarded the
+    /// statement for `group_id`; `true` on first forward.
+    pub fn mark_forwarded(
+        &mut self,
+        statement_id: &str,
+        group_id: &str,
+        expires_millis: u64,
+        now_millis: u64,
+    ) -> bool {
+        self.mark(
+            format!("fwd:{statement_id}:{group_id}"),
+            expires_millis,
+            now_millis,
+        )
+    }
+
+    /// Retained dedupe entries (diagnostics/tests).
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.seen.len()
+    }
+
+    /// Whether no dedupe entries are retained.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.seen.is_empty()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -797,5 +982,72 @@ mod tests {
         assert!(KeyRotationStatement::decode_text("aether-rotation1:not!base64").is_err());
         let huge = format!("aether-rotation1:{}", "A".repeat(MAX_ROTATION_TEXT_LEN));
         assert!(KeyRotationStatement::decode_text(&huge).is_err());
+    }
+
+    #[test]
+    fn gossip_frame_round_trip_and_shape_refusals() {
+        let old = Identity::generate();
+        let new = Identity::generate();
+        let text = statement(&old, &new, 1, 1_000).encode_text().unwrap();
+        let group = uuid::Uuid::now_v7().to_string();
+        let frame = KeyRotationGossipFrame {
+            conversation_id: group.clone(),
+            statement_text: text.clone(),
+            hop: 0,
+        };
+        let custom = frame.to_custom_frame().unwrap();
+        assert_eq!(custom.kind, KEY_ROTATION_GOSSIP_KIND);
+        assert_eq!(
+            KeyRotationGossipFrame::from_custom_frame(&custom)
+                .unwrap()
+                .unwrap(),
+            frame
+        );
+        // Other kinds are not ours; malformed shapes refuse.
+        let other = CustomFrame {
+            kind: "capabilities".to_string(),
+            payload_json: "{}".to_string(),
+        };
+        assert!(
+            KeyRotationGossipFrame::from_custom_frame(&other)
+                .unwrap()
+                .is_none()
+        );
+        for bad in [
+            KeyRotationGossipFrame {
+                conversation_id: "not-a-uuid".to_string(),
+                statement_text: text.clone(),
+                hop: 0,
+            },
+            KeyRotationGossipFrame {
+                conversation_id: group.clone(),
+                statement_text: "hello".to_string(),
+                hop: 0,
+            },
+            KeyRotationGossipFrame {
+                conversation_id: group,
+                statement_text: text,
+                hop: MAX_ROTATION_GOSSIP_HOPS + 1,
+            },
+        ] {
+            assert!(bad.to_custom_frame().is_err());
+        }
+    }
+
+    #[test]
+    fn gossip_book_dedupes_per_recipient_and_expires() {
+        let mut book = KeyRotationGossipBook::new();
+        assert!(book.mark_sent("stmt", "group", "alice", 10_000, 1_000));
+        assert!(!book.mark_sent("stmt", "group", "alice", 10_000, 2_000));
+        // A different recipient / group is a different copy.
+        assert!(book.mark_sent("stmt", "group", "bob", 10_000, 2_000));
+        assert!(book.mark_sent("stmt", "other", "alice", 10_000, 2_000));
+        assert!(book.mark_forwarded("stmt", "group", 10_000, 2_000));
+        assert!(!book.mark_forwarded("stmt", "group", 10_000, 3_000));
+        assert_eq!(book.len(), 4);
+        // Past the statement expiry the guards prune, so a
+        // fresh statement reusing ids is not suppressed.
+        assert!(book.mark_sent("stmt", "group", "alice", 30_000, 20_000));
+        assert_eq!(book.len(), 1);
     }
 }

@@ -1,7 +1,10 @@
 //! Message, conversation, group and receipt types (wire + stored).
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use zeroize::Zeroize;
 
 /// A message id (UUID v7, time-ordered).
 pub type MessageId = Uuid;
@@ -10,7 +13,7 @@ pub type MessageId = Uuid;
 pub type ConversationId = Uuid;
 
 /// Kind of a message.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MessageKind {
     /// Plain text.
@@ -80,6 +83,41 @@ pub enum MessageKind {
     /// Never constructed locally.
     #[serde(other)]
     Unknown,
+}
+
+// Plaintext in RAM: `Debug` shows only byte length, `Drop`
+// zeroizes text/caption/file-name buffers. The store encrypts at
+// rest and the wire is ratchet-encrypted; this closes the freed-
+// heap copy and any accidental `{:?}` log of a message.
+impl fmt::Debug for MessageKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (name, bytes) = match self {
+            Self::Text { text } => ("Text", text.len()),
+            Self::Image { caption, .. } => ("Image", caption.as_ref().map_or(0, String::len)),
+            Self::Video { caption, .. } => ("Video", caption.as_ref().map_or(0, String::len)),
+            Self::Voice { .. } => ("Voice", 0),
+            Self::VideoNote { .. } => ("VideoNote", 0),
+            Self::File { file_name, .. } => ("File", file_name.len()),
+            Self::Gif { .. } => ("Gif", 0),
+            Self::Sticker { .. } => ("Sticker", 0),
+            Self::Unknown => ("Unknown", 0),
+        };
+        write!(f, "MessageKind::{name}([{bytes} bytes redacted])")
+    }
+}
+impl Drop for MessageKind {
+    fn drop(&mut self) {
+        match self {
+            Self::Text { text } => text.zeroize(),
+            Self::Image { caption, .. } | Self::Video { caption, .. } => {
+                if let Some(caption) = caption {
+                    caption.zeroize();
+                }
+            }
+            Self::File { file_name, .. } => file_name.zeroize(),
+            _ => {}
+        }
+    }
 }
 
 /// Placeholder body stored for a [`MessageKind::Unknown`]
