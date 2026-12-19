@@ -69,7 +69,7 @@ export component NodePill inherits Rectangle {
     in property <string> label;
     callback clicked();
     accessible-role: button;
-    accessible-label: label;
+    accessible-label: label + ". " + S.constellation-open;
     accessible-action-default => { root.clicked(); }
     height: 36px; border-radius: 18px;
     background: state == "ready" ? Theme.cobalt-soft

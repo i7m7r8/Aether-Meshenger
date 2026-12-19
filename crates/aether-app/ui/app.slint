@@ -115,6 +115,9 @@ struct ChatItem {
     // remaining-time text from Rust (empty when unmuted).
     muted: bool,
     mute-label: string,
+    // Unread-chat reminder timer: localised remaining
+    // label from Rust (empty when no live timer).
+    reminder-label: string,
 }
 
 // One per-message search result (Signal "Messages" section
@@ -373,6 +376,15 @@ struct CanvasItem {
     img-width: float,
     img-height: float,
     label: string,
+    // Clockwise degrees about the item centre (text/image;
+    // stroke/shape rotation is baked into `commands`).
+    rotation: float,
+    // Image crop window in source pixels (Slint
+    // source-clip); 0 size = no image to clip.
+    clip-x: int,
+    clip-y: int,
+    clip-width: int,
+    clip-height: int,
 }
 
 // One dictionary-helper gloss row (Rust fills from the
@@ -580,6 +592,16 @@ struct AssetItem {
     // `send-gif` by file name.
     pack-id: string,
     media-id: string,
+}
+
+// One sticker/GIF picker grid row (Rust chunks the flat
+// picker items; last row may be short). The grid is a
+// virtualised ListView of these rows, like the emoji sheet,
+// so an installed pack with many stickers scrolls instead
+// of pushing the composer off screen, and TalkBack cells
+// declare true grid row/column info.
+struct AssetRowItem {
+    cells: [AssetItem],
 }
 
 // One installed sticker pack, for the sticker picker: the
@@ -857,6 +879,16 @@ export component AppWindow inherits Window {
     in-out property <string> call-peer-initial: "";
     in-out property <bool> call-video-swapped: false;
     in-out property <string> message-input: "";
+    // Immediate media caption preview sheet (Rust
+    // `media_caption_app`): a picked file is staged, never
+    // sent, until Send here. Caption starts as the composer
+    // text and is editable in the sheet.
+    in-out property <bool> media-caption-visible: false;
+    in-out property <bool> media-caption-has-preview: false;
+    in-out property <bool> media-caption-is-video: false;
+    in-out property <string> media-caption-label: "";
+    in-out property <string> media-caption-text: "";
+    in-out property <image> media-caption-preview;
     // Signal composer state: true only when the draft holds
     // non-whitespace (Rust keeps it in step on every edit and
     // programmatic load). Whitespace-only keeps the mic/camera
@@ -1068,7 +1100,10 @@ export component AppWindow inherits Window {
     in-out property <string> update-current-version: "";
     in-out property <string> update-state-code: "idle";
     in-out property <string> update-status: "";
-    in-out property <string> update-changelog: "";
+    in-out property <string> update-changelog-en: "";
+    in-out property <string> update-changelog-bn: "";
+    in-out property <string> current-changelog-en: "";
+    in-out property <string> current-changelog-bn: "";
     in-out property <string> contacts-status: "";
     // True after S.show-safety-number displayed a number, until
     // the user confirms the out-of-band comparison.
@@ -1216,6 +1251,23 @@ export component AppWindow inherits Window {
     in-out property <bool> story-composer-visible: false;
     in-out property <string> story-draft: "";
     in-out property <int> story-color-index: 0;
+    // Story draft autosaved (encrypted store + own-device
+    // sync); drives the saved indicator + discard row.
+    in-out property <bool> story-draft-saved: false;
+    // Staged story-media draft preview (descriptor +
+    // metadata-free thumbnail sync; bytes stay on the
+    // picking device, so on-device gates Post).
+    in-out property <bool> story-draft-media-visible: false;
+    in-out property <bool> story-draft-media-is-video: false;
+    in-out property <bool> story-draft-media-on-device: false;
+    in-out property <bool> story-draft-media-has-preview: false;
+    in-out property <string> story-draft-media-label: "";
+    in-out property <image> story-draft-media-preview;
+    in-out property <bool> story-trim-visible: false;
+    in-out property <int> story-trim-duration-ms: 0;
+    in-out property <int> story-trim-start-ms: 0;
+    in-out property <int> story-trim-end-ms: 0;
+    in-out property <string> story-trim-label: "";
     in-out property <string> story-error: "";
     in-out property <string> story-privacy: "contacts";
     in-out property <bool> story-view-receipts: true;
@@ -1225,6 +1277,19 @@ export component AppWindow inherits Window {
     // from Rust (`calls_app::refresh_calls`).
     in-out property <[CallHistoryItem]> call-history: [];
     in-out property <string> call-filter: "all";
+    in-out property <string> call-search-query: "";
+    in-out property <int> call-history-total: 0;
+    in-out property <int> call-history-visible: 0;
+    in-out property <string> call-export-status: "";
+    in-out property <string> chat-export-status: "";
+    // Opt-in media bundle for chat export (default off):
+    // on = ZIP with transcript + generic-named media.
+    in-out property <bool> chat-export-include-media: false;
+    // Opt-in passphrase encryption for chat export
+    // (default off). Fields clear at submit in Rust.
+    in-out property <bool> chat-export-encrypt: false;
+    in-out property <string> chat-export-passphrase: "";
+    in-out property <string> chat-export-confirm-passphrase: "";
     in-out property <int> missed-calls: 0;
     // --- Signal gestures / sheets / shared-element (Slint-only) ---
     // Message sheet target reuses `more-actions-for` (msg id);
@@ -1275,7 +1340,9 @@ export component AppWindow inherits Window {
     property <string> sheet-chat-id: "";
     property <bool> sheet-chat-muted: false;
     property <string> sheet-chat-mute-label: "";
+    property <string> sheet-chat-reminder-label: "";
     property <bool> sheet-chat-archived: false;
+    property <int> sheet-chat-unread: 0;
     property <string> sheet-chat-initial: "";
     property <int> sheet-chat-avatar-index: 0;
     // Shared-element avatar flight: row avatar (52px) morphs to
@@ -1310,6 +1377,8 @@ export component AppWindow inherits Window {
     // filled by Rust from the encrypted profile book.
     in-out property <[ProfileItem]> notif-profiles: [];
     in-out property <string> notif-profile-name-input: "";
+    // Opt-in profile sync to own linked devices (default off).
+    in-out property <bool> notif-profile-sync: false;
     in-out property <string> profile-editor-id: "";
     in-out property <string> profile-editor-name: "";
     in-out property <bool> profile-editor-schedule-enabled: false;
@@ -1500,8 +1569,14 @@ export component AppWindow inherits Window {
     // not in scope here (Slint rejects the reference).
     in-out property <[ContactItem]> contacts: [];
     in-out property <[PendingContactItem]> pending-contacts: [];
-    in-out property <[AssetItem]> sticker-names: [];
-    in-out property <[AssetItem]> gif-names: [];
+    // Sticker picker grid: rows of 4 cells plus the true
+    // total cell count (last row may be short) for TalkBack
+    // collection info, mirroring `emoji-sheet-rows`.
+    in-out property <[AssetRowItem]> sticker-rows: [];
+    in-out property <int> sticker-total: 0;
+    // GIF picker grid: rows of 3 cells plus true total.
+    in-out property <[AssetRowItem]> gif-rows: [];
+    in-out property <int> gif-total: 0;
     // Installed sticker packs (bundled + user-installed), shown
     // in the sticker picker with Import / Uninstall.
     in-out property <[StickerPackItem]> sticker-packs: [];
@@ -1548,12 +1623,23 @@ export component AppWindow inherits Window {
     in-out property <int> emoji-sheet-category: 2;
     in-out property <int> emoji-sheet-skin-tone: 0;
     in-out property <[EmojiRowItem]> emoji-sheet-rows: [];
+    // Total cells in the sheet grid (rows x 8, last row may
+    // be short): the TalkBack collection count each cell
+    // declares, so row/column info folds against the true
+    // total, not the materialised rows.
+    in-out property <int> emoji-sheet-total: 0;
     in-out property <bool> emoji-sheet-empty: false;
     in-out property <string> emoji-sheet-count: "";
     in-out property <[LanPeerItem]> lan-peers: [];
     in-out property <string> lan-status: S.lan-discovery-starting;
     in-out property <string> group-name-input: "";
     in-out property <string> group-editing-id: "";
+    // Editing-card leave state, filled from Rust: channel vs
+    // group wording, owner guard note, two-tap arming.
+    in-out property <bool> group-editing-is-channel: false;
+    in-out property <bool> group-editing-is-owner: false;
+    in-out property <int> group-editing-member-count: 0;
+    in-out property <string> leave-armed-id: "";
     in-out property <[GroupMemberItem]> group-members: [];
     in-out property <[GroupItem]> groups: [];
     // Channel settings (Groups page, editing a channel): filled
@@ -1627,6 +1713,9 @@ export component AppWindow inherits Window {
     callback set-reply(string);
     callback clear-reply();
     callback pick-media();
+    callback send-media-caption(string);
+    callback cancel-media-caption();
+    callback replace-media-caption();
     callback cancel-video-transcode();
     callback set-view-once-next(bool);
     callback pick-voice();
@@ -1651,6 +1740,8 @@ export component AppWindow inherits Window {
     // the chat, call-back dials (peer-id, group-id, video).
     callback open-calls();
     callback set-call-filter(string);
+    callback call-search-changed(string);
+    callback export-call-history(bool);
     callback clear-call-history();
     callback delete-call-record(string);
     callback history-open-chat(string, string);
@@ -1719,7 +1810,7 @@ export component AppWindow inherits Window {
     callback haptic-feedback(string);
     callback search-chats();
     // Sender contact picker: Rust fills the filtered list.
-    callback search-sender-picker-query(string);
+    callback search-sender-picker-query-changed(string);
     // Saved/recent searches: Enter commits a recent, save
     // pins the current spec, row tap applies by id.
     callback search-commit();
@@ -1746,6 +1837,12 @@ export component AppWindow inherits Window {
     // Resize selected label: -1 smaller, +1 bigger.
     callback canvas-label-resize(int);
     callback canvas-z-order(int);
+    callback canvas-rotate(int);
+    // Crop selected image: 1 tighter, -1 looser, 0 reset.
+    callback canvas-crop(int);
+    // Freeform crop handle: handle 0..7 clockwise from
+    // top-left, phase 0 down / 1 move / 2 up / 3 cancel.
+    callback canvas-crop-drag(int, int, float, float, float, float);
     // Shapes tool: phase 0 down / 1 move / 2 up / 3 cancel,
     // kind chip, filled, colour/width chips, board px.
     callback canvas-shape-drag(int, int, bool, int, int, float, float, float, float);
@@ -1811,6 +1908,12 @@ export component AppWindow inherits Window {
     callback open-story-composer();
     callback post-story(string, int);
     callback pick-story-media(string);
+    callback story-draft-changed(string, int);
+    callback story-draft-flush(string, int);
+    callback discard-story-draft();
+    callback remove-story-draft-media();
+    callback story-trim-drag(float);
+    callback story-trim-step(string);
     callback play-story-video();
     callback open-media-viewer(string);
     callback play-media-video();
@@ -1871,6 +1974,8 @@ export component AppWindow inherits Window {
     callback close-poll(string);
     // Delay minutes + scheduled-row id being edited ("" = new).
     callback schedule-message(string, string);
+    // Delay minutes; composer text is the caption.
+    callback schedule-media(string);
     callback cancel-scheduled(string);
     // Load a scheduled row into the composer for editing.
     callback edit-scheduled(string);
@@ -1883,6 +1988,16 @@ export component AppWindow inherits Window {
     callback reorder-folder(string, int);
     callback set-folder-rule(string, string);
     callback archive-chat(string);
+    callback mark-chat-read(string);
+    callback mark-chat-unread(string);
+    // Explicit transcript export: conversation id, share?,
+    // include-media-bundle? (opt-in ZIP).
+    callback export-chat(string, bool, bool, bool, string, string);
+    callback decrypt-chat-export(string);
+    // Unread-chat reminder timer (chat sheet): conversation
+    // id + preset code ("15m"|"1h"|"3h"|"1d"), and cancel.
+    callback remind-chat(string, string);
+    callback cancel-chat-reminder(string);
     // Mute durations (chat sheet): conversation id + preset
     // code ("1h"|"8h"|"1d"|"1w"|"always"), and unmute.
     callback mute-chat(string, string);
@@ -1900,6 +2015,8 @@ export component AppWindow inherits Window {
     callback notif-profile-save-schedule(string, string, string, bool);
     callback notif-profile-allow-calls(string, bool);
     callback notif-profile-toggle-allowed(string, string);
+    // Opt-in sync toggle (default off, per device).
+    callback notif-profile-sync-changed(bool);
     callback rename-folder(string, string);
     callback delete-folder(string);
     callback search-peer(string);
@@ -1930,6 +2047,8 @@ export component AppWindow inherits Window {
     callback transfer-ownership(string, string);
     callback convert-to-channel(string);
     callback convert-to-group(string);
+    // Leave the edited group/channel (owner guard in Rust).
+    callback leave-group(string);
     // Channel settings: (channel id, value/peer). Owner-only
     // toggles and admin actions are re-checked in Rust/core;
     // hiding a button is never the enforcement.
@@ -2213,10 +2332,10 @@ export component AppWindow inherits Window {
                                 height: 36px; background: search-sender-label != "" ? col-accent : col-btn; border-radius: 18px;
                                 accessible-role: tab; accessible-label: search-sender-label != "" ? search-sender-label : S.search-filter-contact;
                                 accessible-item-selected: search-sender-label != "";
-                                accessible-action-default => { show-search-sender-picker = !show-search-sender-picker; if show-search-sender-picker { root.search-sender-picker-query(search-sender-picker-query); } }
+                                accessible-action-default => { show-search-sender-picker = !show-search-sender-picker; if show-search-sender-picker { root.search-sender-picker-query-changed(search-sender-picker-query); } }
                                 HorizontalLayout { padding-left: 12px; padding-right: 12px;
                                     Text { text: search-sender-label != "" ? search-sender-label : S.search-filter-contact; font-size: 12px * Theme.font-scale; font-weight: 600; color: search-sender-label != "" ? col-on-accent : col-on-chip; vertical-alignment: center; overflow: elide; } }
-                                TouchArea { clicked => { show-search-sender-picker = !show-search-sender-picker; if show-search-sender-picker { root.search-sender-picker-query(search-sender-picker-query); } } }
+                                TouchArea { clicked => { show-search-sender-picker = !show-search-sender-picker; if show-search-sender-picker { root.search-sender-picker-query-changed(search-sender-picker-query); } } }
                             }
                             Text { text: S.search-filter-date; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-muted; vertical-alignment: center; }
                             for chip in [{ code: "", label: S.search-filter-any-date }, { code: "today", label: S.search-filter-today }, { code: "week", label: S.search-filter-week }, { code: "month", label: S.search-filter-month }, { code: "year", label: S.search-filter-year }]: Rectangle {
@@ -2264,7 +2383,7 @@ export component AppWindow inherits Window {
                                 text <=> search-sender-picker-query;
                                 font-size: 15px * Theme.font-scale; color: col-text; vertical-alignment: center;
                                 selection-background-color: col-accent; selection-foreground-color: col-on-accent;
-                                edited => { root.search-sender-picker-query(search-sender-picker-query); }
+                                edited => { root.search-sender-picker-query-changed(search-sender-picker-query); }
                             }
                         }
                         if search-sender-contacts.length == 0: Text { text: S.search-filter-no-contacts; font-size: 13px * Theme.font-scale; color: col-muted; horizontal-alignment: center; }
@@ -2749,7 +2868,7 @@ export component AppWindow inherits Window {
                     // instantiated, however many chats exist.
                     ListView {
                         vertical-stretch: 1;
-                    for chat in chats: Rectangle {
+                    for chat[chat-idx] in chats: Rectangle {
                         height: 72px;
                         clip: true;
                         background: col-bg;
@@ -2817,6 +2936,7 @@ export component AppWindow inherits Window {
                                         }
                                         if chat.verified: Icon { name: "shield"; size: 15px; tint: col-accent-text; }
                                         if chat.muted: Icon { name: "bell-off"; size: 15px; tint: col-muted; }
+                                        if chat.reminder-label != "": Icon { name: "clock"; size: 15px; tint: col-accent-text; }
                                         Text {
                                             text: chat.time;
                                             font-size: 12px * Theme.font-scale;
@@ -2847,6 +2967,7 @@ export component AppWindow inherits Window {
                             accessible-role: button;
                             accessible-label: chat.name
                                 + (chat.muted ? ", " + chat.mute-label : "")
+                                + (chat.reminder-label != "" ? ", " + chat.reminder-label : "")
                                 + (chat.unread > 0 ? ", " + chat.unread + " " + S.a11y-unread : "")
                                 + (chat.last-message != "" ? ", " + chat.last-message : "");
                             accessible-action-default => { self.tapped(); }
@@ -2856,6 +2977,12 @@ export component AppWindow inherits Window {
                             // expand invokes the same handler
                             // as the 450ms touch long-press.
                             accessible-id: "aether-long-press:" + S.a11y-chat-actions;
+                            // True position in the full chat
+                            // list (the ListView materialises
+                            // only visible rows): TalkBack
+                            // collection-item info.
+                            accessible-item-index: chat-idx;
+                            accessible-item-count: chats.length;
                             accessible-expandable: true;
                             accessible-action-expand => { self.long-pressed(); }
                             tapped => {
@@ -2895,6 +3022,8 @@ export component AppWindow inherits Window {
                                 sheet-chat-id = chat.id;
                                 sheet-chat-muted = chat.muted;
                                 sheet-chat-mute-label = chat.mute-label;
+                                sheet-chat-reminder-label = chat.reminder-label;
+                                sheet-chat-unread = chat.unread;
                             }
                             swipe-ended(offset) => {
                                 if (offset > 96px) {
@@ -2907,6 +3036,8 @@ export component AppWindow inherits Window {
                                     sheet-chat-id = chat.id;
                                     sheet-chat-muted = chat.muted;
                                     sheet-chat-mute-label = chat.mute-label;
+                                sheet-chat-reminder-label = chat.reminder-label;
+                                sheet-chat-unread = chat.unread;
                                 }
                             }
                         }
@@ -2926,7 +3057,7 @@ export component AppWindow inherits Window {
                     }
                     if search-results.length > 0: ListView {
                         vertical-stretch: 1;
-                        for result in search-results: Rectangle {
+                        for result[result-idx] in search-results: Rectangle {
                             height: 72px;
                             clip: true;
                             background: col-bg;
@@ -2993,6 +3124,11 @@ export component AppWindow inherits Window {
                                 accessible-role: button;
                                 accessible-label: result.chat-name + ", " + result.sender + ": "
                                     + result.snippet-before + result.snippet-match + result.snippet-after;
+                                // True position in the full
+                                // result set: TalkBack
+                                // collection-item info.
+                                accessible-item-index: result-idx;
+                                accessible-item-count: search-results.length;
                                 accessible-action-default => { current-chat = result.chat-name; current-page = "chats"; chats-error = ""; root.open-search-result(result.chat-name, result.message-id); }
                                 clicked => { current-chat = result.chat-name; current-page = "chats"; chats-error = ""; root.open-search-result(result.chat-name, result.message-id); }
                             }
@@ -3217,7 +3353,7 @@ export component AppWindow inherits Window {
                         Rectangle {
                             width: 44px; height: 48px; background: transparent;
                             accessible-role: button;
-                            accessible-label: S.audio-call;
+                            accessible-label: current-chat-kind == "group" ? S.group-call + " · " + S.audio-call : S.audio-call;
                             accessible-enabled: current-chat != "";
                             accessible-action-default => { if current-chat != "" { call-peer = current-chat; call-state-code = "ringing"; call-state = S.call-ringing; call-video-swapped = false; current-page = "call"; if current-chat-kind == "group" { root.start-group-call(false); } else { root.start-audio-call(current-chat); } } }
                             Icon { name: "phone"; size: 22px; tint: current-chat == "" ? col-muted : col-text; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
@@ -3229,7 +3365,7 @@ export component AppWindow inherits Window {
                         Rectangle {
                             width: 44px; height: 48px; background: transparent;
                             accessible-role: button;
-                            accessible-label: S.video-call;
+                            accessible-label: current-chat-kind == "group" ? S.group-call + " · " + S.video-call : S.video-call;
                             accessible-enabled: current-chat != "";
                             accessible-action-default => { if current-chat != "" { call-peer = current-chat; call-state-code = "ringing"; call-state = S.call-ringing; call-video-swapped = false; current-page = "call"; if current-chat-kind == "group" { root.start-group-call(true); } else { root.start-call(current-chat); } } }
                             Icon { name: "video"; size: 23px; tint: current-chat == "" ? col-muted : col-text; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
@@ -4045,7 +4181,7 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                     if msg.kind != "voice" && msg.kind != "video" && msg.kind != "file": Text {
-                                        text: msg.text;
+                                        text: msg.deleted ? S.deleted-msg : msg.text;
                                         font-size: 16px * Theme.font-scale;
                                         // A deleted message shows
                                         // its placeholder in muted
@@ -4440,42 +4576,80 @@ export component AppWindow inherits Window {
                                 }
                             }
                         }
-                        for item in sticker-names: Rectangle {
-                            height: 44px;
-                            background: col-raised;
-                            border-radius: 8px;
-                            HorizontalLayout {
-                                spacing: 8px;
-                                height: parent.height;
-                                padding-left: 6px;
-                                if item.has-image: Image { accessible-role: none; source: item.image; width: 32px; height: 32px; image-fit: contain; }
-                                Text { text: item.label; font-size: 13px * Theme.font-scale; color: col-text; vertical-alignment: center; }
+                        // Sticker grid (4 columns): a bounded,
+                        // virtualised ListView, so many pack
+                        // stickers scroll inside the picker
+                        // instead of overflowing the composer.
+                        // Each cell declares its flat index +
+                        // true total with the `aether-grid:4`
+                        // marker the TalkBack bridge folds
+                        // into row/column collection info
+                        // (talkback-bridge). 4 must match
+                        // STICKER_GRID_COLUMNS in lib.rs.
+                        ListView {
+                            height: Math.min(264px, sticker-rows.length * 88px);
+                            for row[row-idx] in sticker-rows: HorizontalLayout {
+                                height: 88px; spacing: 4px;
+                                for item[cell-idx] in row.cells: Rectangle {
+                                    horizontal-stretch: 1; min-width: 0px;
+                                    background: col-raised;
+                                    border-radius: 8px;
+                                    VerticalLayout {
+                                        padding: 6px; spacing: 2px; alignment: center;
+                                        if item.has-image: HorizontalLayout { alignment: center; Image { accessible-role: none; source: item.image; width: 52px; height: 52px; image-fit: contain; } }
+                                        if !item.has-image: HorizontalLayout { alignment: center; Icon { name: "sticker"; size: 40px; tint: col-muted; } }
+                                        Text { text: item.label; font-size: 11px * Theme.font-scale; color: col-text; horizontal-alignment: center; overflow: elide; }
+                                    }
+                                    TouchArea {
+                                        accessible-role: button;
+                                        accessible-label: item.label;
+                                        accessible-id: "aether-grid:4";
+                                        accessible-item-index: row-idx * 4 + cell-idx;
+                                        accessible-item-count: sticker-total;
+                                        accessible-action-default => { show-sticker-picker = false; root.notify-sticker-picker(false); if item.pack-id != "" { root.send-pack-sticker(item.pack-id, item.media-id); } else { root.send-sticker(item.name); } } clicked => { show-sticker-picker = false; root.notify-sticker-picker(false); if item.pack-id != "" { root.send-pack-sticker(item.pack-id, item.media-id); } else { root.send-sticker(item.name); } } }
+                                }
+                                if row.cells.length < 4: Rectangle { horizontal-stretch: 1; min-width: 0px; }
+                                if row.cells.length < 3: Rectangle { horizontal-stretch: 1; min-width: 0px; }
+                                if row.cells.length < 2: Rectangle { horizontal-stretch: 1; min-width: 0px; }
                             }
-                            TouchArea {
-                                accessible-role: button;
-                                accessible-label: item.label;
-                                accessible-action-default => { show-sticker-picker = false; root.notify-sticker-picker(false); if item.pack-id != "" { root.send-pack-sticker(item.pack-id, item.media-id); } else { root.send-sticker(item.name); } } clicked => { show-sticker-picker = false; root.notify-sticker-picker(false); if item.pack-id != "" { root.send-pack-sticker(item.pack-id, item.media-id); } else { root.send-sticker(item.name); } } }
                         }
                     }
                     if show-gif-picker: VerticalLayout {
                         spacing: 4px;
                         Rectangle { height: 1px; background: col-hairline; }
                         Text { text: S.gifs-hint; font-size: 12px * Theme.font-scale; color: col-text2; }
-                        for item in gif-names: Rectangle {
-                            height: 44px;
-                            background: col-raised;
-                            border-radius: 8px;
-                            HorizontalLayout {
-                                spacing: 8px;
-                                height: parent.height;
-                                padding-left: 6px;
-                                if item.has-image: Image { accessible-role: none; source: item.image; width: 32px; height: 32px; image-fit: contain; }
-                                Text { text: item.label; font-size: 13px * Theme.font-scale; color: col-text; vertical-alignment: center; }
+                        // GIF grid (3 columns, wider cells):
+                        // same bounded virtualised ListView +
+                        // TalkBack grid declaration as the
+                        // sticker grid above. 3 must match
+                        // GIF_GRID_COLUMNS in lib.rs. The
+                        // accessible label is the visible
+                        // label, not the file name.
+                        ListView {
+                            height: Math.min(192px, gif-rows.length * 96px);
+                            for row[row-idx] in gif-rows: HorizontalLayout {
+                                height: 96px; spacing: 4px;
+                                for item[cell-idx] in row.cells: Rectangle {
+                                    horizontal-stretch: 1; min-width: 0px;
+                                    background: col-raised;
+                                    border-radius: 8px;
+                                    VerticalLayout {
+                                        padding: 6px; spacing: 2px; alignment: center;
+                                        if item.has-image: HorizontalLayout { alignment: center; Image { accessible-role: none; source: item.image; width: 72px; height: 56px; image-fit: contain; } }
+                                        if !item.has-image: Text { text: S.gif-label; font-size: 14px * Theme.font-scale; font-weight: 700; color: col-muted; horizontal-alignment: center; }
+                                        Text { text: item.label; font-size: 11px * Theme.font-scale; color: col-text; horizontal-alignment: center; overflow: elide; }
+                                    }
+                                    TouchArea {
+                                        accessible-role: button;
+                                        accessible-label: item.label;
+                                        accessible-id: "aether-grid:3";
+                                        accessible-item-index: row-idx * 3 + cell-idx;
+                                        accessible-item-count: gif-total;
+                                        accessible-action-default => { show-gif-picker = false; root.send-gif(item.name); } clicked => { show-gif-picker = false; root.send-gif(item.name); } }
+                                }
+                                if row.cells.length < 3: Rectangle { horizontal-stretch: 1; min-width: 0px; }
+                                if row.cells.length < 2: Rectangle { horizontal-stretch: 1; min-width: 0px; }
                             }
-                            TouchArea {
-                                accessible-role: button;
-                                accessible-label: item.name;
-                                accessible-action-default => { show-gif-picker = false; root.send-gif(item.name); } clicked => { show-gif-picker = false; root.send-gif(item.name); } }
                         }
                     }
                     if show-schedule-panel: VerticalLayout {
@@ -4522,6 +4696,15 @@ export component AppWindow inherits Window {
                                     // keeps the typed time visible.
                                     accessible-action-default => { root.schedule-message(schedule-delay-minutes, scheduled-edit-id); } clicked => { root.schedule-message(schedule-delay-minutes, scheduled-edit-id); } }
                             }
+                        }
+                        Text { text: S.schedule-media-note; font-size: 11px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        Rectangle {
+                            height: 44px; background: col-raised; border-radius: 22px;
+                            HorizontalLayout { height: parent.height; alignment: center; spacing: 6px; cross-axis-alignment: center; Icon { name: "file"; size: 17px; tint: col-text2; } Text { text: S.schedule-media; font-size: 12px * Theme.font-scale; color: col-text; vertical-alignment: center; } }
+                            TouchArea {
+                                accessible-role: button;
+                                accessible-label: S.schedule-media;
+                                accessible-action-default => { root.schedule-media(schedule-delay-minutes); } clicked => { root.schedule-media(schedule-delay-minutes); } }
                         }
                         Text { text: scheduled-count > 0 ? S.scheduled-in-chat + " " + scheduled-count : S.schedule-none; font-size: 12px * Theme.font-scale; color: col-text2; }
                         for item in scheduled-items: Rectangle {
@@ -5154,6 +5337,14 @@ export component AppWindow inherits Window {
                         color: col-accent-text;
                         wrap: word-wrap;
                     }
+                    if chat-export-status != "": Text {
+                        text: chat-export-status;
+                        accessible-role: text;
+                        accessible-live-region: polite;
+                        font-size: 12px * Theme.font-scale;
+                        color: col-accent-text;
+                        wrap: word-wrap;
+                    }
                     if chats-error != "": Text {
                         text: chats-error;
                         accessible-role: text;
@@ -5195,7 +5386,7 @@ export component AppWindow inherits Window {
                             min-width: 0px;
                             vertical-alignment: center;
                         }
-                        if call-history.length > 0 || call-filter == "missed": Rectangle {
+                        if call-history-total > 0: Rectangle {
                             height: 36px; background: col-raised; border-radius: 18px;
                             HorizontalLayout {
                                 padding-left: 12px; padding-right: 12px;
@@ -5245,6 +5436,100 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
+                    if call-history-total > 0: VerticalLayout {
+                        padding-left: 16px; padding-right: 16px;
+                        spacing: 8px;
+                        Rectangle {
+                            height: 44px;
+                            background: col-raised;
+                            border-width: 1px;
+                            border-color: call-search-field.has-focus ? col-accent : col-border;
+                            border-radius: 22px;
+                            Icon { name: "search"; size: 18px; tint: col-muted; x: 14px; y: (parent.height - self.height) / 2; }
+                            Text { text: S.call-search-hint; x: 40px; width: parent.width - 84px; font-size: 13px * Theme.font-scale; color: col-muted; visible: call-search-query == ""; height: parent.height; vertical-alignment: center; overflow: elide; }
+                            call-search-field := TextInput {
+                                accessible-label: S.call-search-hint;
+                                x: 40px;
+                                width: parent.width - 84px;
+                                height: parent.height;
+                                min-width: 0px;
+                                text <=> call-search-query;
+                                font-size: 14px * Theme.font-scale;
+                                color: col-text;
+                                vertical-alignment: center;
+                                selection-background-color: col-accent;
+                                selection-foreground-color: col-on-accent;
+                                edited => { root.call-search-changed(call-search-query); }
+                            }
+                            if call-search-query != "": Rectangle {
+                                x: parent.width - 44px; width: 44px; height: parent.height;
+                                Icon { name: "close"; size: 18px; tint: col-muted; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+                                TouchArea {
+                                    accessible-role: button;
+                                    accessible-label: S.clear-search;
+                                    accessible-action-default => { call-search-query = ""; root.call-search-changed(""); }
+                                    clicked => { call-search-query = ""; root.call-search-changed(""); }
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            cross-axis-alignment: center;
+                            Text {
+                                text: call-history-visible + " / " + call-history-total;
+                                accessible-role: text;
+                                accessible-live-region: polite;
+                                font-size: 12px * Theme.font-scale;
+                                color: col-muted;
+                                vertical-alignment: center;
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            Rectangle {
+                                height: 40px; background: col-raised; border-radius: 20px;
+                                HorizontalLayout {
+                                    padding-left: 12px; padding-right: 12px; spacing: 6px;
+                                    cross-axis-alignment: center;
+                                    Icon { name: "file"; size: 16px; tint: col-accent-text; }
+                                    Text { text: S.export-calls-csv; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; vertical-alignment: center; }
+                                }
+                                TouchArea {
+                                    accessible-role: button;
+                                    accessible-label: S.export-calls-csv;
+                                    accessible-action-default => { root.export-call-history(false); }
+                                    clicked => { root.export-call-history(false); }
+                                }
+                            }
+                            Rectangle {
+                                height: 40px; background: col-raised; border-radius: 20px;
+                                HorizontalLayout {
+                                    padding-left: 12px; padding-right: 12px; spacing: 6px;
+                                    cross-axis-alignment: center;
+                                    Icon { name: "file"; size: 16px; tint: col-accent-text; }
+                                    Text { text: S.share-calls-csv; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; vertical-alignment: center; }
+                                }
+                                TouchArea {
+                                    accessible-role: button;
+                                    accessible-label: S.share-calls-csv;
+                                    accessible-action-default => { root.export-call-history(true); }
+                                    clicked => { root.export-call-history(true); }
+                                }
+                            }
+                        }
+                        Text {
+                            text: S.call-export-note;
+                            font-size: 11px * Theme.font-scale;
+                            color: col-muted;
+                            wrap: word-wrap;
+                        }
+                        if call-export-status != "": Text {
+                            text: call-export-status;
+                            accessible-role: text;
+                            accessible-live-region: polite;
+                            font-size: 12px * Theme.font-scale;
+                            color: col-text2;
+                            wrap: word-wrap;
+                        }
+                    }
                     if call-history.length == 0: VerticalLayout {
                         vertical-stretch: 1;
                         alignment: center;
@@ -5257,14 +5542,14 @@ export component AppWindow inherits Window {
                             }
                         }
                         Text {
-                            text: call-filter == "missed" ? S.no-missed-calls : S.no-calls;
+                            text: call-search-query != "" ? S.no-calls-match : call-filter == "missed" ? S.no-missed-calls : S.no-calls;
                             font-size: 16px * Theme.font-scale;
                             font-weight: 700;
                             color: col-text;
                             horizontal-alignment: center;
                         }
-                        if call-filter != "missed": Text {
-                            text: S.no-calls-hint;
+                        if call-search-query != "" || call-filter != "missed": Text {
+                            text: call-search-query != "" ? S.no-calls-match-hint : S.no-calls-hint;
                             font-size: 13px * Theme.font-scale;
                             color: col-text2;
                             wrap: word-wrap;
@@ -5349,7 +5634,7 @@ export component AppWindow inherits Window {
                                         }
                                         TouchArea {
                                             accessible-role: button;
-                                            accessible-label: entry.video ? S.video-call : S.audio-call;
+                                            accessible-label: S.call-back + " " + entry.name + " (" + (entry.video ? S.video-call : S.audio-call) + ")";
                                             accessible-action-default => { call-peer = entry.name;
                                                 call-state-code = "ringing";
                                                 call-state = S.call-ringing;
@@ -5962,6 +6247,7 @@ export component AppWindow inherits Window {
                         spacing: 8px;
                         Text { text: S.nearby-lan-heading; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-text2; }
                         Rectangle { height: 1px; background: col-hairline; }
+                        Text { text: S.local-network-rationale; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         Text { text: lan-status; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         Rectangle {
                             height: 48px; background: col-btn; border-radius: 8px;
@@ -6219,7 +6505,7 @@ export component AppWindow inherits Window {
                                     Text { text: S.transfer; font-size: 13px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; }
                                     TouchArea {
                                         accessible-role: button;
-                                        accessible-label: S.transfer;
+                                        accessible-label: S.channel-transfer-owner;
                                         accessible-action-default => { root.transfer-ownership(group-editing-id, group-selected-member); } clicked => { root.transfer-ownership(group-editing-id, group-selected-member); } }
                                 }
                             }
@@ -6240,6 +6526,33 @@ export component AppWindow inherits Window {
                                         accessible-role: button;
                                         accessible-label: S.convert-to-group;
                                         accessible-action-default => { root.convert-to-group(group-editing-id); } clicked => { root.convert-to-group(group-editing-id); } }
+                                }
+                            }
+                        }
+                        if group-editing-id != "": VerticalLayout {
+                            spacing: 8px;
+                            if group-editing-is-owner && group-editing-member-count > 1: Text {
+                                text: group-editing-is-channel ? S.leave-owner-channel-note : S.leave-owner-group-note;
+                                font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap;
+                            }
+                            Rectangle {
+                                height: 48px; background: col-btn; border-radius: 8px;
+                                Text {
+                                    text: (group-editing-is-channel ? S.channel-leave : S.group-leave) + (leave-armed-id == group-editing-id ? " — " + S.delete-confirm-tap : "");
+                                    font-size: 14px * Theme.font-scale; font-weight: 600; color: col-danger;
+                                    horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap;
+                                }
+                                TouchArea {
+                                    accessible-role: button;
+                                    accessible-label: (group-editing-is-channel ? S.channel-leave : S.group-leave) + (leave-armed-id == group-editing-id ? " — " + S.delete-confirm-tap : "");
+                                    accessible-action-default => {
+                                        if (leave-armed-id == group-editing-id) { leave-armed-id = ""; root.leave-group(group-editing-id); }
+                                        else { leave-armed-id = group-editing-id; }
+                                    }
+                                    clicked => {
+                                        if (leave-armed-id == group-editing-id) { leave-armed-id = ""; root.leave-group(group-editing-id); }
+                                        else { leave-armed-id = group-editing-id; }
+                                    }
                                 }
                             }
                         }
@@ -6386,7 +6699,7 @@ export component AppWindow inherits Window {
                                     }
                                 }
                             }
-                            Text { text: S.channel-subscribers; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; }
+                            Text { text: S.channel-subscribers + " · " + S.channel-admins; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; }
                             for person in channel-people: VerticalLayout {
                                 spacing: 4px;
                                 HorizontalLayout {
@@ -8058,6 +8371,23 @@ export component AppWindow inherits Window {
                         // --- Notification profiles (Signal) ---
                         Text { text: S.notif-profiles; font-size: 15px * Theme.font-scale; font-weight: 600; color: col-text; }
                         Text { text: S.notif-profiles-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        HorizontalLayout {
+                            spacing: 8px; cross-axis-alignment: center;
+                            VerticalLayout {
+                                horizontal-stretch: 1; min-width: 0px; spacing: 1px;
+                                Text { text: S.notif-profile-sync; font-size: 14px * Theme.font-scale; color: col-text; wrap: word-wrap; }
+                                Text { text: S.notif-profile-sync-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                            }
+                            Rectangle {
+                                width: 52px; height: 32px; background: notif-profile-sync ? col-accent : col-btn; border-radius: 16px;
+                                accessible-role: switch;
+                                accessible-label: S.notif-profile-sync;
+                                accessible-checked: notif-profile-sync;
+                                accessible-action-default => { notif-profile-sync = !notif-profile-sync; root.notif-profile-sync-changed(notif-profile-sync); }
+                                Rectangle { x: notif-profile-sync ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
+                                TouchArea { y: -8px; height: 48px; clicked => { notif-profile-sync = !notif-profile-sync; root.notif-profile-sync-changed(notif-profile-sync); } }
+                            }
+                        }
                         for profile in notif-profiles: Rectangle {
                             background: col-raised; border-radius: 12px;
                             VerticalLayout {
@@ -9252,6 +9582,7 @@ export component AppWindow inherits Window {
                                 accessible-id: "aether-password";
                             }
                         }
+                        Text { text: S.backup-passphrase-note; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-amber; wrap: word-wrap; }
                         Text { text: S.backup-note-v2; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         if backup-last-info != "": Text { text: backup-last-info; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         HorizontalLayout {
@@ -9405,6 +9736,7 @@ export component AppWindow inherits Window {
                         spacing: 8px;
                         Text { text: S.about-heading; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-text2; }
                         Rectangle { height: 1px; background: col-hairline; }
+                        Text { text: S.e2e + " · " + S.no-server; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; wrap: word-wrap; }
                         Text { text: S.about-note; font-size: 12px * Theme.font-scale; color: col-muted; wrap: word-wrap; }
                     }
                     // --- Updates (Signal style card) ---
@@ -9430,15 +9762,15 @@ export component AppWindow inherits Window {
                                     color: update-state-code == "failed" ? col-danger : col-text2;
                                     wrap: word-wrap;
                                 }
-                                if update-state-code == "checking": Rectangle {
+                                if update-state-code == "checking" || update-state-code == "downloading": Rectangle {
                                     height: 4px; background: col-raised; border-radius: 2px;
                                     Rectangle {
                                         width: parent.width * 0.4; height: 4px;
                                         background: col-accent; border-radius: 2px;
                                     }
                                 }
-                                if update-changelog != "": Text { text: S.whats-new; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-text2; }
-                                if update-changelog != "": Text { text: update-changelog; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                                if update-changelog-en != "" || update-changelog-bn != "": Text { text: S.whats-new; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-text2; }
+                                if update-changelog-en != "" || update-changelog-bn != "": Text { text: language == "bn" && update-changelog-bn != "" ? update-changelog-bn : update-changelog-en; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                                 if update-state-code == "available": Rectangle {
                                     height: 48px; background: col-accent; border-radius: 8px;
                                     Text { text: S.download-update; font-size: 14px * Theme.font-scale; font-weight: 600; color: white; horizontal-alignment: center; vertical-alignment: center; }
@@ -9455,7 +9787,7 @@ export component AppWindow inherits Window {
                                         accessible-label: S.install-update;
                                         accessible-action-default => { root.install-update(); } clicked => { root.install-update(); } }
                                 }
-                                if update-state-code != "checking" && update-state-code != "available" && update-state-code != "ready": Rectangle {
+                                if update-state-code != "checking" && update-state-code != "downloading" && update-state-code != "available" && update-state-code != "ready": Rectangle {
                                     height: 48px; background: col-btn; border-radius: 8px;
                                     Text { text: S.check-for-updates; font-size: 14px * Theme.font-scale; font-weight: 600; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; }
                                     TouchArea {
@@ -9464,6 +9796,9 @@ export component AppWindow inherits Window {
                                         accessible-action-default => { root.check-for-updates(); } clicked => { root.check-for-updates(); } }
                                 }
                                 Text { text: S.update-note; font-size: 12px * Theme.font-scale; color: col-muted; wrap: word-wrap; }
+                                if current-changelog-en != "" || current-changelog-bn != "": Rectangle { height: 1px; background: col-hairline; }
+                                if current-changelog-en != "" || current-changelog-bn != "": Text { text: S.whats-new-current; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-text2; }
+                                if current-changelog-en != "" || current-changelog-bn != "": Text { text: language == "bn" && current-changelog-bn != "" ? current-changelog-bn : current-changelog-en; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                             }
                         }
                     }
@@ -10244,10 +10579,10 @@ export component AppWindow inherits Window {
                         TouchArea {
                             accessible-role: button;
                             accessible-label: S.close;
-                            accessible-action-default => { story-composer-visible = false; } clicked => { story-composer-visible = false; } }
+                            accessible-action-default => { root.story-draft-flush(story-draft, story-color-index); story-composer-visible = false; } clicked => { root.story-draft-flush(story-draft, story-color-index); story-composer-visible = false; } }
                     }
                 }
-                Rectangle {
+                if !story-draft-media-visible: Rectangle {
                     height: 240px;
                     background: Theme.avatar-colors[Math.mod(story-color-index, 8)];
                     border-radius: 16px;
@@ -10259,6 +10594,105 @@ export component AppWindow inherits Window {
                         horizontal-alignment: center; vertical-alignment: center;
                     }
                 }
+                if story-draft-media-visible: Rectangle {
+                    height: 320px;
+                    background: #101418;
+                    border-radius: 16px;
+                    clip: true;
+                    if story-draft-media-has-preview: Image {
+                        width: parent.width; height: parent.height;
+                        source: story-draft-media-preview;
+                        image-fit: cover;
+                        accessible-role: image;
+                        accessible-label: story-draft-media-label;
+                    }
+                    if !story-draft-media-has-preview: Text {
+                        x: 24px; width: parent.width - 48px; height: parent.height;
+                        text: S.story-media-no-preview;
+                        font-size: 16px * Theme.font-scale; font-weight: 600; color: white;
+                        wrap: word-wrap;
+                        horizontal-alignment: center; vertical-alignment: center;
+                    }
+                    if story-draft != "": Rectangle {
+                        x: 0px; y: parent.height - self.height;
+                        width: parent.width;
+                        background: #00000099;
+                        Text {
+                            x: 16px; width: parent.width - 32px;
+                            text: story-draft;
+                            font-size: 17px * Theme.font-scale; font-weight: 600; color: white;
+                            wrap: word-wrap;
+                            horizontal-alignment: center;
+                        }
+                    }
+                }
+                if story-draft-media-visible: HorizontalLayout {
+                    spacing: 8px;
+                    cross-axis-alignment: center;
+                    Text { text: story-draft-media-label; accessible-role: text; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text2; wrap: word-wrap; horizontal-stretch: 1; }
+                    Rectangle {
+                        width: 150px; height: 44px; background: col-raised; border-radius: 22px;
+                        Text { text: S.story-media-remove; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-danger; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                        TouchArea {
+                            accessible-role: button;
+                            accessible-label: S.story-media-remove;
+                            accessible-action-default => { root.remove-story-draft-media(); } clicked => { root.remove-story-draft-media(); } }
+                    }
+                }
+                if story-trim-visible: VerticalLayout {
+                    spacing: 6px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text { text: S.story-trim; accessible-role: text; font-size: 14px * Theme.font-scale; font-weight: 700; color: col-text; horizontal-stretch: 1; }
+                        Text { text: story-trim-label; accessible-role: text; accessible-live-region: polite; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text2; }
+                    }
+                    trim-bar := Rectangle {
+                        height: 44px;
+                        background: col-raised;
+                        border-radius: 10px;
+                        Rectangle {
+                            x: story-trim-duration-ms > 0 ? parent.width * story-trim-start-ms / story-trim-duration-ms : 0px;
+                            width: story-trim-duration-ms > 0 ? parent.width * (story-trim-end-ms - story-trim-start-ms) / story-trim-duration-ms : parent.width;
+                            height: parent.height;
+                            background: col-accent;
+                            border-radius: 10px;
+                            opacity: 0.85;
+                        }
+                        Rectangle {
+                            x: (story-trim-duration-ms > 0 ? parent.width * story-trim-start-ms / story-trim-duration-ms : 0px) - 3px;
+                            width: 6px; height: parent.height; background: white; border-radius: 3px;
+                        }
+                        Rectangle {
+                            x: (story-trim-duration-ms > 0 ? parent.width * story-trim-end-ms / story-trim-duration-ms : parent.width) - 3px;
+                            width: 6px; height: parent.height; background: white; border-radius: 3px;
+                        }
+                        TouchArea {
+                            accessible-role: slider;
+                            accessible-label: S.story-trim + " " + story-trim-label;
+                            clicked => { root.story-trim-drag(self.mouse-x / trim-bar.width); }
+                            moved => { if (self.pressed) { root.story-trim-drag(self.mouse-x / trim-bar.width); } }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        for action[idx] in ["start-back", "start-forward", "end-back", "end-forward", "reset"]: Rectangle {
+                            height: 44px; background: col-raised; border-radius: 22px; horizontal-stretch: 1;
+                            Text {
+                                text: idx == 0 ? "|◀" : idx == 1 ? "▶|" : idx == 2 ? "◀|" : idx == 3 ? "|▶" : "↺";
+                                font-size: 14px * Theme.font-scale; font-weight: 700; color: col-text;
+                                horizontal-alignment: center; vertical-alignment: center;
+                            }
+                            TouchArea {
+                                accessible-role: button;
+                                accessible-label: idx == 0 ? S.story-trim-start-back : idx == 1 ? S.story-trim-start-forward : idx == 2 ? S.story-trim-end-back : idx == 3 ? S.story-trim-end-forward : S.story-trim-reset;
+                                accessible-action-default => { root.story-trim-step(action); }
+                                clicked => { root.story-trim-step(action); }
+                            }
+                        }
+                    }
+                    Text { text: S.story-trim-note; accessible-role: text; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                }
+                if story-draft-media-visible: Text { text: story-draft-media-on-device ? S.story-media-preview-note : S.story-media-other-device; accessible-role: text; accessible-live-region: polite; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                 Rectangle {
                     height: 96px;
                     background: col-surface;
@@ -10266,12 +10700,13 @@ export component AppWindow inherits Window {
                     border-color: story-field.has-focus ? col-accent : col-border;
                     border-radius: 12px;
                     story-field := TextInput {
-                        accessible-label: S.story-hint;
+                        accessible-label: story-draft-media-visible ? S.story-caption-hint : S.story-hint;
                         x: 12px; y: 10px;
                         width: parent.width - 24px;
                         height: parent.height - 20px;
                         min-width: 0px;
                         text <=> story-draft;
+                        edited => { root.story-draft-changed(story-draft, story-color-index); }
                         font-size: 16px * Theme.font-scale;
                         color: col-text;
                         wrap: word-wrap;
@@ -10280,13 +10715,13 @@ export component AppWindow inherits Window {
                     }
                     Text {
                         x: 12px; y: 10px;
-                        text: S.story-hint;
+                        text: story-draft-media-visible ? S.story-caption-hint : S.story-hint;
                         font-size: 16px * Theme.font-scale; color: col-muted;
                         visible: story-draft == "";
                     }
                 }
-                Text { text: S.story-background; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text2; }
-                HorizontalLayout {
+                if !story-draft-media-visible: Text { text: S.story-background; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text2; }
+                if !story-draft-media-visible: HorizontalLayout {
                     spacing: 8px;
                     for swatch[idx] in Theme.avatar-colors: Rectangle {
                         width: 36px; height: 36px; border-radius: 18px;
@@ -10297,16 +10732,29 @@ export component AppWindow inherits Window {
                             accessible-role: button;
                             accessible-label: S.story-background + " " + (idx + 1);
                             accessible-checked: story-color-index == idx;
-                            accessible-action-default => { story-color-index = idx; } clicked => { story-color-index = idx; } }
+                            accessible-action-default => { story-color-index = idx; root.story-draft-changed(story-draft, idx); } clicked => { story-color-index = idx; root.story-draft-changed(story-draft, idx); } }
+                    }
+                }
+                if story-draft-saved: HorizontalLayout {
+                    spacing: 8px;
+                    cross-axis-alignment: center;
+                    Text { text: S.story-draft-saved; accessible-role: text; accessible-live-region: polite; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; horizontal-stretch: 1; }
+                    Rectangle {
+                        width: 96px; height: 44px; background: col-raised; border-radius: 22px;
+                        Text { text: S.story-draft-discard; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-danger; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                        TouchArea {
+                            accessible-role: button;
+                            accessible-label: S.story-draft-discard;
+                            accessible-action-default => { root.discard-story-draft(); } clicked => { root.discard-story-draft(); } }
                     }
                 }
                 if story-error != "": Text { text: story-error; accessible-role: text; accessible-live-region: polite; font-size: 13px * Theme.font-scale; color: col-danger; wrap: word-wrap; }
                 Rectangle {
                     height: 52px; background: col-raised; border-radius: 26px;
-                    Text { text: S.story-add-photo-video; font-size: 15px * Theme.font-scale; font-weight: 600; color: col-text; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                    Text { text: story-draft-media-visible ? S.story-media-replace : S.story-add-photo-video; font-size: 15px * Theme.font-scale; font-weight: 600; color: col-text; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
                     TouchArea {
                         accessible-role: button;
-                        accessible-label: S.story-add-photo-video;
+                        accessible-label: story-draft-media-visible ? S.story-media-replace : S.story-add-photo-video;
                         accessible-action-default => { root.pick-story-media(story-draft); } clicked => { root.pick-story-media(story-draft); } }
                 }
                 Text { text: S.story-media-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
@@ -10320,6 +10768,142 @@ export component AppWindow inherits Window {
                 }
                 Text { text: S.story-expires-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                 Rectangle { height: 160px; }
+            }
+        }
+    }
+    // ---- Media caption preview sheet ----
+    // Full-screen sheet over the chat: staged photo/video
+    // preview (or honest placeholder), editable caption
+    // prefilled from the composer, Replace / Cancel / Send.
+    // Nothing has been sent while this is open.
+    if media-caption-visible: Rectangle {
+        width: root.width; height: root.height;
+        background: col-scrim;
+        TouchArea { }
+        Rectangle {
+            width: min(root.width - 24px, 560px);
+            height: min(root.height - 48px, 720px);
+            x: (root.width - self.width) / 2;
+            y: (root.height - self.height) / 2;
+            background: col-surface;
+            border-radius: 20px;
+            border-width: 1px;
+            border-color: col-border;
+            drop-shadow-blur: 24px;
+            drop-shadow-color: col-scrim;
+            VerticalLayout {
+                padding: 16px;
+                spacing: 12px;
+                Text {
+                    text: S.media-caption-title;
+                    accessible-role: text;
+                    font-size: 18px * Theme.font-scale; font-weight: 700; color: col-text;
+                }
+                Rectangle {
+                    height: 320px;
+                    background: #101418;
+                    border-radius: 14px;
+                    clip: true;
+                    if media-caption-has-preview: Image {
+                        width: parent.width; height: parent.height;
+                        source: media-caption-preview;
+                        image-fit: contain;
+                        accessible-role: image;
+                        accessible-label: media-caption-label;
+                    }
+                    if !media-caption-has-preview: Text {
+                        x: 24px; width: parent.width - 48px; height: parent.height;
+                        text: S.media-caption-no-preview;
+                        font-size: 15px * Theme.font-scale; font-weight: 600; color: white;
+                        wrap: word-wrap;
+                        horizontal-alignment: center; vertical-alignment: center;
+                    }
+                    if media-caption-text != "": Rectangle {
+                        x: 0px; y: parent.height - self.height;
+                        width: parent.width;
+                        background: #00000099;
+                        Text {
+                            x: 16px; width: parent.width - 32px;
+                            text: media-caption-text;
+                            font-size: 16px * Theme.font-scale; font-weight: 600; color: white;
+                            wrap: word-wrap;
+                            horizontal-alignment: center;
+                        }
+                    }
+                }
+                Text {
+                    text: media-caption-label;
+                    accessible-role: text; accessible-live-region: polite;
+                    font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text2;
+                    wrap: word-wrap;
+                }
+                Rectangle {
+                    height: 88px;
+                    background: col-surface;
+                    border-width: 1px;
+                    border-color: media-caption-field.has-focus ? col-accent : col-border;
+                    border-radius: 12px;
+                    media-caption-field := TextInput {
+                        accessible-label: S.story-caption-hint;
+                        x: 12px; y: 10px;
+                        width: parent.width - 24px;
+                        height: parent.height - 20px;
+                        min-width: 0px;
+                        text <=> media-caption-text;
+                        font-size: 16px * Theme.font-scale;
+                        color: col-text;
+                        wrap: word-wrap;
+                        selection-background-color: col-accent;
+                        selection-foreground-color: col-on-accent;
+                    }
+                    Text {
+                        x: 12px; y: 10px;
+                        text: S.story-caption-hint;
+                        font-size: 16px * Theme.font-scale; color: col-muted;
+                        visible: media-caption-text == "";
+                    }
+                }
+                Text {
+                    text: S.media-caption-note;
+                    accessible-role: text;
+                    font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Rectangle {
+                        height: 52px; horizontal-stretch: 1;
+                        background: col-raised; border-radius: 26px;
+                        Text { text: S.media-caption-replace; font-size: 14px * Theme.font-scale; font-weight: 600; color: col-text; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                        TouchArea {
+                            accessible-role: button;
+                            accessible-label: S.media-caption-replace;
+                            accessible-action-default => { root.replace-media-caption(); }
+                            clicked => { root.replace-media-caption(); }
+                        }
+                    }
+                    Rectangle {
+                        height: 52px; horizontal-stretch: 1;
+                        background: col-raised; border-radius: 26px;
+                        Text { text: S.cancel; font-size: 14px * Theme.font-scale; font-weight: 600; color: col-danger; horizontal-alignment: center; vertical-alignment: center; }
+                        TouchArea {
+                            accessible-role: button;
+                            accessible-label: S.cancel;
+                            accessible-action-default => { root.cancel-media-caption(); }
+                            clicked => { root.cancel-media-caption(); }
+                        }
+                    }
+                    Rectangle {
+                        height: 52px; horizontal-stretch: 1;
+                        background: col-accent; border-radius: 26px;
+                        Text { text: S.send; font-size: 15px * Theme.font-scale; font-weight: 700; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                        TouchArea {
+                            accessible-role: button;
+                            accessible-label: S.send;
+                            accessible-action-default => { root.send-media-caption(media-caption-text); }
+                            clicked => { root.send-media-caption(media-caption-text); }
+                        }
+                    }
+                }
             }
         }
     }
@@ -10713,12 +11297,17 @@ export component AppWindow inherits Window {
                         border-color: item.selected ? #2C6BED : col-hairline;
                         border-radius: 8px;
                         clip: true;
+                        transform-rotation: item.rotation * 1deg;
                         accessible-role: image;
                         accessible-label: S.whiteboard-image + (item.label != "" ? ". " + item.label : "");
                         if item.has-image: Image {
                             width: parent.width; height: parent.height;
                             source: item.image;
                             image-fit: fill;
+                            source-clip-x: item.clip-x;
+                            source-clip-y: item.clip-y;
+                            source-clip-width: item.clip-width;
+                            source-clip-height: item.clip-height;
                             accessible-role: none;
                         }
                         if item.label != "": Text {
@@ -10752,10 +11341,14 @@ export component AppWindow inherits Window {
                     if item.kind == 1: Rectangle {
                         x: item.x * parent.width / 10000;
                         y: item.y * parent.height / 10000;
-                        width: parent.width - self.x;
-                        height: item.size * parent.width / 10000 * 3 / 2;
+                        // Approximate label box (img-width/height
+                        // carry it for text) so rotation pivots
+                        // on the same centre the core computes.
+                        width: item.img-width * parent.width / 10000;
+                        height: item.img-height * parent.height / 10000;
                         background: item.selected ? #2C6BED33 : transparent;
                         border-radius: 6px;
+                        transform-rotation: item.rotation * 1deg;
                         Text {
                             width: parent.width;
                             text: item.text;
@@ -10812,6 +11405,58 @@ export component AppWindow inherits Window {
                             }
                             if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
                                 root.canvas-stroke-end(canvas-color-index, canvas-width-index);
+                            }
+                        }
+                    }
+                }
+                // Freeform crop handles over the selected
+                // image (move tool only), above the board
+                // TouchArea so a handle grab never starts a
+                // move. Positions rotate with the image
+                // (screen-space, like transform-rotation);
+                // Rust un-rotates the pointer and previews
+                // the window until pointer-up sends one op.
+                for item in canvas-items: Rectangle {
+                    width: parent.width; height: parent.height;
+                    if item.kind == 2 && item.selected && canvas-tool == 2: Rectangle {
+                        width: parent.width; height: parent.height;
+                        for handle[index] in [
+                            { fx: 0.0, fy: 0.0 }, { fx: 0.5, fy: 0.0 },
+                            { fx: 1.0, fy: 0.0 }, { fx: 1.0, fy: 0.5 },
+                            { fx: 1.0, fy: 1.0 }, { fx: 0.5, fy: 1.0 },
+                            { fx: 0.0, fy: 1.0 }, { fx: 0.0, fy: 0.5 },
+                        ]: Rectangle {
+                            property <length> box-w: item.img-width * parent.width / 10000;
+                            property <length> box-h: item.img-height * parent.height / 10000;
+                            property <length> centre-x: item.x * parent.width / 10000 + box-w / 2;
+                            property <length> centre-y: item.y * parent.height / 10000 + box-h / 2;
+                            property <length> off-x: (handle.fx - 0.5) * box-w;
+                            property <length> off-y: (handle.fy - 0.5) * box-h;
+                            x: centre-x + off-x * cos(item.rotation * 1deg) - off-y * sin(item.rotation * 1deg) - 14px;
+                            y: centre-y + off-x * sin(item.rotation * 1deg) + off-y * cos(item.rotation * 1deg) - 14px;
+                            width: 28px; height: 28px;
+                            Rectangle {
+                                x: 7px; y: 7px; width: 14px; height: 14px;
+                                border-radius: 4px; background: white;
+                                border-width: 3px; border-color: #2C6BED;
+                            }
+                            TouchArea {
+                                accessible-role: button;
+                                accessible-label: S.whiteboard-crop-handle + " " + (index + 1);
+                                pointer-event(event) => {
+                                    if (event.kind == PointerEventKind.down) {
+                                        root.canvas-crop-drag(index, 0, (parent.x + self.mouse-x) / 1px, (parent.y + self.mouse-y) / 1px, canvas-board.width / 1px, canvas-board.height / 1px);
+                                    }
+                                    if (event.kind == PointerEventKind.move) {
+                                        root.canvas-crop-drag(index, 1, (parent.x + self.mouse-x) / 1px, (parent.y + self.mouse-y) / 1px, canvas-board.width / 1px, canvas-board.height / 1px);
+                                    }
+                                    if (event.kind == PointerEventKind.up) {
+                                        root.canvas-crop-drag(index, 2, (parent.x + self.mouse-x) / 1px, (parent.y + self.mouse-y) / 1px, canvas-board.width / 1px, canvas-board.height / 1px);
+                                    }
+                                    if (event.kind == PointerEventKind.cancel) {
+                                        root.canvas-crop-drag(index, 3, (parent.x + self.mouse-x) / 1px, (parent.y + self.mouse-y) / 1px, canvas-board.width / 1px, canvas-board.height / 1px);
+                                    }
+                                }
                             }
                         }
                     }
@@ -10875,6 +11520,33 @@ export component AppWindow inherits Window {
                     TouchArea {
                         accessible-role: button; accessible-label: layer.label;
                         accessible-action-default => { root.canvas-z-order(layer.dir); } clicked => { root.canvas-z-order(layer.dir); } }
+                }
+            }
+            if canvas-tool == 2: HorizontalLayout {
+                spacing: 6px;
+                for rotate in [
+                    { label: S.whiteboard-rotate-left, dir: -1 },
+                    { label: S.whiteboard-rotate-right, dir: 1 },
+                ]: Rectangle {
+                    horizontal-stretch: 1; height: 44px; border-radius: 22px; background: col-raised;
+                    Text { text: rotate.label; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                    TouchArea {
+                        accessible-role: button; accessible-label: rotate.label;
+                        accessible-action-default => { root.canvas-rotate(rotate.dir); } clicked => { root.canvas-rotate(rotate.dir); } }
+                }
+            }
+            if canvas-tool == 2: HorizontalLayout {
+                spacing: 6px;
+                for crop in [
+                    { label: S.whiteboard-crop-in, dir: 1 },
+                    { label: S.whiteboard-crop-out, dir: -1 },
+                    { label: S.whiteboard-crop-reset, dir: 0 },
+                ]: Rectangle {
+                    horizontal-stretch: 1; height: 44px; border-radius: 22px; background: col-raised;
+                    Text { text: crop.label; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                    TouchArea {
+                        accessible-role: button; accessible-label: crop.label;
+                        accessible-action-default => { root.canvas-crop(crop.dir); } clicked => { root.canvas-crop(crop.dir); } }
                 }
             }
             if canvas-tool == 3: HorizontalLayout {
@@ -11042,7 +11714,7 @@ export component AppWindow inherits Window {
                 Text { text: emoji; font-size: 20px * Theme.font-scale; horizontal-alignment: center; vertical-alignment: center; }
                 TouchArea {
                     accessible-role: button;
-                    accessible-label: emoji;
+                    accessible-label: S.react + " " + emoji;
                     accessible-action-default => { root.react-to-message(more-actions-for, emoji); more-actions-for = ""; } clicked => { root.react-to-message(more-actions-for, emoji); more-actions-for = ""; } }
             }
             // Signal "+": the full emoji sheet for any other
@@ -11201,9 +11873,9 @@ export component AppWindow inherits Window {
             }
             ListView {
                 vertical-stretch: 1;
-                for row in emoji-sheet-rows: HorizontalLayout {
+                for row[row-idx] in emoji-sheet-rows: HorizontalLayout {
                     height: 48px; alignment: center; spacing: 0px;
-                    for cell in row.cells: Rectangle {
+                    for cell[cell-idx] in row.cells: Rectangle {
                         width: Math.min(52px, (root.width - 32px) / 8);
                         height: 48px; border-radius: 12px; background: transparent;
                         Text {
@@ -11214,6 +11886,15 @@ export component AppWindow inherits Window {
                         TouchArea {
                             accessible-role: button;
                             accessible-label: cell.label;
+                            // True grid position for TalkBack:
+                            // flat index + total, with the
+                            // column-count marker the bridge
+                            // folds into row/column info
+                            // (talkback-bridge). 8 must match
+                            // COLUMNS in emoji_sheet_app.rs.
+                            accessible-id: "aether-grid:8";
+                            accessible-item-index: row-idx * 8 + cell-idx;
+                            accessible-item-count: emoji-sheet-total;
                             accessible-action-default => {
                                 root.emoji-sheet-used(cell.emoji);
                                 if (emoji-sheet-reaction) {
@@ -11413,7 +12094,7 @@ export component AppWindow inherits Window {
     // Chat actions (long-press / swipe-left): header + Archive.
     if sheet-chat-name != "": BottomSheet {
         width: root.width; height: root.height;
-        sheet-height: folders.length > 0 ? 380px : 300px;
+        sheet-height: Math.min(root.height * 0.92, (folders.length > 0 ? 620px : 540px) + (root.chat-export-encrypt ? 230px : 60px));
         closed => { sheet-chat-name = ""; }
         HorizontalLayout {
             padding-left: 20px; spacing: 12px;
@@ -11423,7 +12104,100 @@ export component AppWindow inherits Window {
             Text { text: sheet-chat-name; font-size: 17px * Theme.font-scale; font-weight: 600; color: col-text; vertical-alignment: center; overflow: elide; }
         }
         ActionRow { icon: "archive"; label: sheet-chat-archived ? S.unarchive : S.archive; clicked => { root.archive-chat(sheet-chat-name); sheet-chat-name = ""; } }
+        if sheet-chat-unread > 0: ActionRow { icon: "check"; label: S.mark-read; clicked => { root.mark-chat-read(sheet-chat-id); sheet-chat-name = ""; } }
+        if sheet-chat-unread == 0: ActionRow { icon: "chat"; label: S.mark-unread; clicked => { root.mark-chat-unread(sheet-chat-id); sheet-chat-name = ""; } }
+        // Unread reminder timer: preset chips, or the live
+        // timer with a cancel row. Setting one marks the
+        // chat unread; reading it cancels the timer.
+        if sheet-chat-reminder-label != "": ActionRow { icon: "clock"; label: S.remind-cancel + " · " + sheet-chat-reminder-label; clicked => { root.cancel-chat-reminder(sheet-chat-id); sheet-chat-name = ""; } }
+        if sheet-chat-reminder-label == "": Text { text: S.remind-title; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-muted; x: 20px; width: root.width - 40px; }
+        if sheet-chat-reminder-label == "": Flickable {
+            height: 40px;
+            HorizontalLayout {
+                spacing: 6px; padding-left: 16px; padding-right: 16px;
+                for preset in [{ code: "15m", label: S.remind-15m }, { code: "1h", label: S.remind-1h }, { code: "3h", label: S.remind-3h }, { code: "1d", label: S.remind-1d }]: Rectangle {
+                    height: 36px; background: col-raised; border-radius: 18px;
+                    accessible-role: button; accessible-label: S.remind-title + " " + preset.label;
+                    accessible-action-default => { root.remind-chat(sheet-chat-id, preset.code); sheet-chat-name = ""; }
+                    HorizontalLayout { padding-left: 12px; padding-right: 12px; spacing: 6px;
+                        Icon { name: "clock"; size: 14px; tint: col-muted; }
+                        Text { text: preset.label; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-text; vertical-alignment: center; } }
+                    TouchArea { clicked => { root.remind-chat(sheet-chat-id, preset.code); sheet-chat-name = ""; } }
+                }
+            }
+        }
         ActionRow { icon: "send"; label: S.delivery-route; clicked => { root.open-route-explain(sheet-chat-id); sheet-chat-name = ""; } }
+        // Opt-in media bundle toggle (default off): the
+        // export becomes a ZIP with the transcript plus
+        // generic-named, metadata-stripped media.
+        Rectangle {
+            height: 44px; background: col-raised; border-radius: 12px;
+            x: 16px; width: root.width - 32px;
+            accessible-role: checkbox;
+            accessible-label: S.export-include-media;
+            accessible-checked: root.chat-export-include-media;
+            accessible-action-default => { root.chat-export-include-media = !root.chat-export-include-media; }
+            HorizontalLayout {
+                padding-left: 12px; padding-right: 12px; spacing: 8px;
+                Icon { name: root.chat-export-include-media ? "check" : "camera"; size: 18px; tint: col-text; }
+                Text { text: S.export-include-media; font-size: 14px * Theme.font-scale; color: col-text; vertical-alignment: center; }
+            }
+            TouchArea { clicked => { root.chat-export-include-media = !root.chat-export-include-media; } }
+        }
+        // Opt-in passphrase encryption toggle (default
+        // off): the export becomes a sealed .aetherenc
+        // container only this passphrase opens.
+        Rectangle {
+            height: 44px; background: col-raised; border-radius: 12px;
+            x: 16px; width: root.width - 32px;
+            accessible-role: checkbox;
+            accessible-label: S.export-encrypt-passphrase;
+            accessible-checked: root.chat-export-encrypt;
+            accessible-action-default => { root.chat-export-encrypt = !root.chat-export-encrypt; }
+            HorizontalLayout {
+                padding-left: 12px; padding-right: 12px; spacing: 8px;
+                Icon { name: root.chat-export-encrypt ? "check" : "lock"; size: 18px; tint: col-text; }
+                Text { text: S.export-encrypt-passphrase; font-size: 14px * Theme.font-scale; color: col-text; vertical-alignment: center; }
+            }
+            TouchArea { clicked => { root.chat-export-encrypt = !root.chat-export-encrypt; } }
+        }
+        if root.chat-export-encrypt: Text { text: S.export-passphrase-label; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-text; x: 20px; width: root.width - 40px; }
+        if root.chat-export-encrypt: Rectangle {
+            height: 48px; background: col-raised; border-radius: 12px;
+            x: 16px; width: root.width - 32px;
+            TextInput {
+                x: 12px; width: parent.width - 24px; height: parent.height; min-width: 0px;
+                text <=> root.chat-export-passphrase;
+                accessible-label: S.export-passphrase-label;
+                font-size: 13px * Theme.font-scale; color: col-text;
+                vertical-alignment: center;
+                selection-background-color: col-accent;
+                selection-foreground-color: col-on-accent;
+                input-type: password;
+                accessible-id: "aether-password";
+            }
+        }
+        if root.chat-export-encrypt: Text { text: S.export-confirm-passphrase-label; font-size: 12px * Theme.font-scale; font-weight: 600; color: col-text; x: 20px; width: root.width - 40px; }
+        if root.chat-export-encrypt: Rectangle {
+            height: 48px; background: col-raised; border-radius: 12px;
+            x: 16px; width: root.width - 32px;
+            TextInput {
+                x: 12px; width: parent.width - 24px; height: parent.height; min-width: 0px;
+                text <=> root.chat-export-confirm-passphrase;
+                accessible-label: S.export-confirm-passphrase-label;
+                font-size: 13px * Theme.font-scale; color: col-text;
+                vertical-alignment: center;
+                selection-background-color: col-accent;
+                selection-foreground-color: col-on-accent;
+                input-type: password;
+                accessible-id: "aether-password";
+            }
+        }
+        if root.chat-export-encrypt: Text { text: S.chat-export-encrypt-note; font-size: 11px * Theme.font-scale; font-weight: 600; color: col-amber; wrap: word-wrap; x: 20px; width: root.width - 40px; }
+        ActionRow { icon: "download"; label: S.export-chat; clicked => { root.export-chat(sheet-chat-id, false, root.chat-export-include-media, root.chat-export-encrypt, root.chat-export-passphrase, root.chat-export-confirm-passphrase); sheet-chat-name = ""; } }
+        ActionRow { icon: "share"; label: S.share-chat-export; clicked => { root.export-chat(sheet-chat-id, true, root.chat-export-include-media, root.chat-export-encrypt, root.chat-export-passphrase, root.chat-export-confirm-passphrase); sheet-chat-name = ""; } }
+        if root.chat-export-encrypt: ActionRow { icon: "lock"; label: S.decrypt-chat-export; clicked => { root.decrypt-chat-export(root.chat-export-passphrase); sheet-chat-name = ""; } }
+        Text { text: S.chat-export-note; font-size: 11px * Theme.font-scale; color: col-muted; wrap: word-wrap; x: 20px; width: root.width - 40px; }
         // Mute durations (Signal): 1h / 8h / 1d / 1w / Always,
         // or Unmute with the remaining time when already muted.
         if sheet-chat-muted: ActionRow { icon: "bell"; label: S.unmute + (sheet-chat-mute-label != "" ? " · " + sheet-chat-mute-label : ""); clicked => { root.unmute-chat(sheet-chat-id); sheet-chat-name = ""; } }
