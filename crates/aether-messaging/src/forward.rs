@@ -20,12 +20,12 @@
 //! message, so a forwarded sticker carries `pack_id: None`. The
 //! media bytes themselves are unaffected.
 
-use aether_store::records::{MediaRecord, MessageRecord};
 use aether_store::Store;
+use aether_store::records::{MediaRecord, MessageRecord};
 use uuid::Uuid;
 
 use crate::types::{DeliveryStatus, ForwardInfo, Message, MessageKind};
-use crate::{now_millis, MessagingError, Result};
+use crate::{MessagingError, Result, now_millis};
 
 /// Stored kind string for a [`MessageKind`].
 #[must_use]

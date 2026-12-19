@@ -26,23 +26,23 @@
 //! VP8 (video), built from `MediaStreamTrack` as the 0.21 API
 //! requires.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, Mutex};
-use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
-use webrtc::media_stream::track_local::TrackLocal;
-use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
+use tokio::sync::{Mutex, mpsc};
 use webrtc::media_stream::MediaStreamTrack;
+use webrtc::media_stream::track_local::TrackLocal;
+use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
+use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 use webrtc::peer_connection::{
-    crypto, MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
+    MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
     RTCConfigurationBuilder, RTCIceCandidateInit, RTCIceConnectionState, RTCIceServer,
     RTCIceTransportPolicy, RTCPeerConnectionIceEvent, RTCPeerConnectionState,
-    RTCSessionDescription, SettingEngineBuilder,
+    RTCSessionDescription, SettingEngineBuilder, crypto,
 };
 use webrtc::runtime::TokioRuntime;
 
@@ -192,8 +192,51 @@ pub enum CallSignaling {
     ScreenShare(bool),
 }
 
-/// One remote-track payload: (track kind, RTP payload bytes).
-pub type RemoteTrackPayload = (String, Vec<u8>);
+/// One remote-track payload: track kind, RTP payload
+/// bytes, and the RTP header facts the audio jitter
+/// buffer needs to reorder, detect loss, and conceal —
+/// sequence number and timestamp. They used to be
+/// dropped here, which made loss/reordering invisible
+/// to the pipeline: every packet played on arrival, in
+/// arrival order, holes and all. `None` for payloads
+/// injected without a header (tests); the pipeline
+/// assigns those a synthetic sequence in arrival order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteTrackPayload {
+    /// `"audio"` or `"video"`.
+    pub kind: String,
+    /// RTP payload bytes.
+    pub payload: Vec<u8>,
+    /// RTP sequence number, when the packet had one.
+    pub sequence: Option<u16>,
+    /// RTP timestamp, when the packet had one.
+    pub timestamp: Option<u32>,
+}
+
+impl RemoteTrackPayload {
+    /// Payload without RTP header facts (tests / local
+    /// injection).
+    #[must_use]
+    pub fn new(kind: &str, payload: Vec<u8>) -> Self {
+        Self {
+            kind: kind.to_string(),
+            payload,
+            sequence: None,
+            timestamp: None,
+        }
+    }
+
+    /// Payload with its RTP sequence number and timestamp.
+    #[must_use]
+    pub fn with_rtp(kind: &str, payload: Vec<u8>, sequence: u16, timestamp: u32) -> Self {
+        Self {
+            kind: kind.to_string(),
+            payload,
+            sequence: Some(sequence),
+            timestamp: Some(timestamp),
+        }
+    }
+}
 /// Sender half of a remote-track channel.
 pub type RemoteTrackSender = mpsc::Sender<RemoteTrackPayload>;
 /// Receiver half of a remote-track channel.
@@ -244,7 +287,20 @@ impl RemoteTrackSink {
     /// Send one remote-track payload. Silently drops the payload
     /// when no receiver is listening any more.
     pub async fn send(&self, kind: &str, payload: Vec<u8>) {
-        let _ = self.sender.send((kind.to_string(), payload)).await;
+        let _ = self
+            .sender
+            .send(RemoteTrackPayload::new(kind, payload))
+            .await;
+    }
+
+    /// Send one payload with its RTP header facts.
+    pub async fn send_rtp(&self, kind: &str, payload: Vec<u8>, sequence: u16, timestamp: u32) {
+        let _ = self
+            .sender
+            .send(RemoteTrackPayload::with_rtp(
+                kind, payload, sequence, timestamp,
+            ))
+            .await;
     }
 
     /// Receive the next remote-track payload, or `None` when the
@@ -397,7 +453,13 @@ impl PeerConnectionEventHandler for CallEventHandler {
             };
             while let Some(event) = track.poll().await {
                 if let TrackRemoteEvent::OnRtpPacket(packet) = event {
-                    sink.send(kind, packet.payload.to_vec()).await;
+                    sink.send_rtp(
+                        kind,
+                        packet.payload.to_vec(),
+                        packet.header.sequence_number,
+                        packet.header.timestamp,
+                    )
+                    .await;
                 }
             }
         };
@@ -610,6 +672,171 @@ pub async fn create_offer(pc: &Arc<dyn PeerConnection>) -> Result<SdpOffer> {
     Ok(SdpOffer { sdp_type, sdp })
 }
 
+/// Create an ICE-restart offer (new ufrag, candidates
+/// re-gathered on the current network) and set it as the
+/// local description. Used when the network path changes
+/// mid-call (Wi-Fi↔cellular, roam, offline→online — see
+/// `adaptive::NetworkChangeDetector`); the caller sends the
+/// returned offer over the same authenticated signalling
+/// channel as the original offer, and the peer answers it
+/// like any renegotiation.
+///
+/// # Errors
+///
+/// Returns an error if the offer cannot be created or set.
+pub async fn create_ice_restart_offer(pc: &Arc<dyn PeerConnection>) -> Result<SdpOffer> {
+    let offer = pc
+        .create_offer(Some(rtc::peer_connection::configuration::RTCOfferOptions {
+            ice_restart: true,
+        }))
+        .await
+        .map_err(|e| MediaError::WebRtc(e.to_string()))?;
+    let sdp_type = offer.sdp_type.to_string();
+    let sdp = offer.sdp.clone();
+    pc.set_local_description(offer)
+        .await
+        .map_err(|e| MediaError::WebRtc(e.to_string()))?;
+    Ok(SdpOffer { sdp_type, sdp })
+}
+
+/// Collect one cumulative-counter snapshot from the peer
+/// connection's stats for the adaptive controller: outbound
+/// RTP bytes/packets summed over streams, remote-inbound
+/// (RTCP RR) packets lost / jitter / round-trip, and the
+/// nominated candidate pair's available-bitrate estimate and
+/// current RTT when the transport reports them (0/absent
+/// without congestion feedback — the controller's throughput
+/// estimator covers that case). Missing stats stay `None`,
+/// never invented.
+pub async fn collect_counter_snapshot(
+    pc: &Arc<dyn PeerConnection>,
+    taken_at_ms: u64,
+) -> crate::adaptive::CounterSnapshot {
+    use rtc::statistics::StatsSelector;
+    use rtc::statistics::report::RTCStatsReportEntry;
+    let report = pc
+        .get_stats(std::time::Instant::now(), StatsSelector::None)
+        .await;
+    let mut snapshot = crate::adaptive::CounterSnapshot {
+        taken_at_ms,
+        ..crate::adaptive::CounterSnapshot::default()
+    };
+    let seconds_to_ms = |seconds: f64| -> Option<u32> {
+        if seconds.is_finite() && seconds > 0.0 {
+            // Bounded before the cast: stats seconds are small,
+            // and anything absurd clamps instead of wrapping.
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let millis = (seconds * 1000.0).round().clamp(0.0, f64::from(u32::MAX)) as u32;
+            Some(millis)
+        } else {
+            None
+        }
+    };
+    for entry in report.iter() {
+        match entry {
+            RTCStatsReportEntry::OutboundRtp(outbound) => {
+                snapshot.bytes_sent = snapshot
+                    .bytes_sent
+                    .saturating_add(outbound.sent_rtp_stream_stats.bytes_sent);
+                snapshot.packets_sent = snapshot
+                    .packets_sent
+                    .saturating_add(outbound.sent_rtp_stream_stats.packets_sent);
+            }
+            RTCStatsReportEntry::RemoteInboundRtp(remote) => {
+                let lost = remote.received_rtp_stream_stats.packets_lost;
+                if lost > 0 {
+                    snapshot.packets_lost =
+                        snapshot.packets_lost.saturating_add(lost.unsigned_abs());
+                }
+                if snapshot.jitter_ms.is_none() {
+                    snapshot.jitter_ms = seconds_to_ms(remote.received_rtp_stream_stats.jitter);
+                }
+                if snapshot.round_trip_ms.is_none() {
+                    snapshot.round_trip_ms = seconds_to_ms(remote.round_trip_time);
+                }
+            }
+            RTCStatsReportEntry::IceCandidatePair(pair) => {
+                if pair.available_outgoing_bitrate.is_finite()
+                    && pair.available_outgoing_bitrate > 0.0
+                {
+                    snapshot.available_outgoing_bps = Some(pair.available_outgoing_bitrate as u64);
+                }
+                if snapshot.round_trip_ms.is_none() {
+                    snapshot.round_trip_ms = seconds_to_ms(pair.current_round_trip_time);
+                }
+            }
+            _ => {}
+        }
+    }
+    snapshot
+}
+
+/// Run adaptive call quality for one call until `stop` is
+/// set: every 2 s, collect stats, feed the controller with
+/// the app's current context (network kind, metered, battery
+/// — the platform facts only the app can read) plus the
+/// device's local address identity, and apply the decision
+/// to the pipeline (Opus/VP8 bitrate ladder, rung scaling and
+/// pacing). A detected network change resets the link
+/// estimate and, when `restart_tx` is given, sends an
+/// ICE-restart offer there for the app to forward over
+/// authenticated signalling. Without `restart_tx` the
+/// quality still adapts; only the path recovery is skipped.
+pub async fn run_adaptive_loop<F>(
+    pc: Arc<dyn PeerConnection>,
+    pipeline: Arc<crate::pipeline::MediaPipeline>,
+    starting_rung: usize,
+    context: F,
+    restart_tx: Option<mpsc::Sender<SdpOffer>>,
+    stop: Arc<AtomicBool>,
+) where
+    F: Fn() -> (crate::adaptive::CallContext, Option<String>) + Send,
+{
+    use crate::adaptive::{
+        AdaptiveController, AdaptivePolicy, NetworkChangeAction, NetworkChangeDetector, StatsSample,
+    };
+    let mut controller =
+        AdaptiveController::with_starting_rung(AdaptivePolicy::default(), starting_rung);
+    let mut detector = NetworkChangeDetector::default();
+    let mut previous: Option<crate::adaptive::CounterSnapshot> = None;
+    let started = std::time::Instant::now();
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    while !stop.load(Ordering::Acquire) && !pipeline.is_stopped() {
+        tick.tick().await;
+        if stop.load(Ordering::Acquire) || pipeline.is_stopped() {
+            break;
+        }
+        let now_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let (call_context, local_addr) = context();
+        if detector.observe(call_context.network, local_addr.as_deref(), now_ms)
+            == NetworkChangeAction::IceRestart
+        {
+            controller.on_network_change();
+            previous = None;
+            if let Some(tx) = &restart_tx {
+                if let Ok(offer) = create_ice_restart_offer(&pc).await {
+                    let _ = tx.send(offer).await;
+                }
+            }
+        }
+        let snapshot = collect_counter_snapshot(&pc, now_ms).await;
+        let sample = match &previous {
+            Some(previous) => StatsSample::from_counters_with_estimate(previous, &snapshot),
+            None => StatsSample {
+                taken_at_ms: now_ms,
+                available_outgoing_bps: snapshot.available_outgoing_bps,
+                round_trip_ms: snapshot.round_trip_ms,
+                jitter_ms: snapshot.jitter_ms,
+                packet_loss_permille: None,
+            },
+        };
+        previous = Some(snapshot);
+        let decision = controller.update(&sample, &call_context);
+        pipeline.apply_adaptation(decision, sample.packet_loss_permille);
+    }
+}
+
 /// Set a remote SDP offer on a peer connection.
 ///
 /// # Errors
@@ -681,7 +908,7 @@ pub async fn handle_ice_candidate(
 mod tests {
     use super::*;
     use crate::call::{CallSession, MediaKind};
-    use tokio::time::{timeout, Duration, Instant};
+    use tokio::time::{Duration, Instant, timeout};
     use webrtc::media_stream::Track;
 
     /// Two peer connections wired to signalling channels.
@@ -809,8 +1036,8 @@ mod tests {
         sink: &mut RemoteTrackSink,
     ) -> Vec<i16> {
         use bytes::Bytes;
-        use rtc::rtp::header::Header as RtpHeader;
         use rtc::rtp::Packet as RtpPacket;
+        use rtc::rtp::header::Header as RtpHeader;
         let mut opus = crate::audio::OpusAudio::new().unwrap();
         let pcm: Vec<i16> = (0..960)
             .flat_map(|n| {
@@ -846,7 +1073,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut sequence_number: u16 = 1;
         let mut timestamp: u32 = 0;
-        let (kind, payload) = loop {
+        let received = loop {
             let rtp = RtpPacket {
                 header: RtpHeader {
                     version: 2,
@@ -879,10 +1106,11 @@ mod tests {
                 () = tokio::time::sleep(Duration::from_millis(250).min(remaining)) => {}
             }
         };
-        assert_eq!(kind, "audio");
-        assert_eq!(payload, packet, "Opus payload changed in transit");
+        assert_eq!(received.kind, "audio");
+        assert_eq!(received.payload, packet, "Opus payload changed in transit");
+        assert!(received.sequence.is_some(), "RTP sequence must survive");
         let mut decoder = crate::audio::OpusAudio::new().unwrap();
-        decoder.decode_frame(&payload).unwrap()
+        decoder.decode_frame(&received.payload).unwrap()
     }
 
     /// Full offer/answer exchange between two in-process peers,
@@ -1419,7 +1647,7 @@ mod tests {
     #[allow(clippy::large_futures)]
     #[allow(clippy::too_many_lines)]
     async fn run_full_audio_chain(with_video: bool) {
-        use crate::pipeline::{mic_loop, remote_media_loop, MediaPipeline};
+        use crate::pipeline::{MediaPipeline, mic_loop, remote_media_loop};
         let network = Arc::new(webrtc::runtime::MockUDPNetwork::new());
         let mut initiator = make_mock_peer(&network).await;
         let mut responder = make_mock_peer(&network).await;
@@ -1612,7 +1840,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::large_futures)]
     async fn mock_44khz_mic_sends_audio() {
-        use crate::pipeline::{mic_loop, remote_media_loop, MediaPipeline};
+        use crate::pipeline::{MediaPipeline, mic_loop, remote_media_loop};
         let network = Arc::new(webrtc::runtime::MockUDPNetwork::new());
         let mut initiator = make_mock_peer(&network).await;
         let mut responder = make_mock_peer(&network).await;
@@ -1747,7 +1975,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::large_futures)]
     async fn mock_mute_freezes_send_but_keeps_draining_mic() {
-        use crate::pipeline::{mic_loop, MediaPipeline};
+        use crate::pipeline::{MediaPipeline, mic_loop};
         let network = Arc::new(webrtc::runtime::MockUDPNetwork::new());
         let mut initiator = make_mock_peer(&network).await;
         let mut responder = make_mock_peer(&network).await;
@@ -1977,10 +2205,35 @@ mod tests {
         assert!(set_remote_offer(&pc, &bad_offer).await.is_err());
         assert!(create_answer(&pc, &bad_offer).await.is_err());
         assert!(handle_ice_candidate(&pc, "not json").await.is_err());
-        assert!(handle_ice_candidate(&pc, "{\"candidate\": 1}")
-            .await
-            .is_err());
+        assert!(
+            handle_ice_candidate(&pc, "{\"candidate\": 1}")
+                .await
+                .is_err()
+        );
         pc.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::large_futures)]
+    async fn ice_restart_offer_has_new_ufrag_and_snapshot_collects() {
+        let (initiator, responder, _initiator_rx, _responder_rx) = make_pair().await;
+        let _audio = add_audio_track(&initiator).await.unwrap();
+        let offer = create_offer(&initiator).await.unwrap();
+        let ufrag = |sdp: &str| {
+            sdp.lines()
+                .find_map(|line| line.strip_prefix("a=ice-ufrag:"))
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        };
+        assert!(!ufrag(&offer.sdp).is_empty());
+        let restart = create_ice_restart_offer(&initiator).await.unwrap();
+        assert_ne!(ufrag(&restart.sdp), ufrag(&offer.sdp));
+        // Snapshot on a fresh connection: honest zeros, no panic.
+        let snapshot = collect_counter_snapshot(&initiator, 42).await;
+        assert_eq!(snapshot.taken_at_ms, 42);
+        initiator.close().await.unwrap();
+        responder.close().await.unwrap();
     }
 
     #[tokio::test]
@@ -2111,15 +2364,30 @@ mod tests {
         let sink = RemoteTrackSink::new();
         let sender = sink.sender();
         sender
-            .send(("audio".to_string(), vec![1, 2, 3]))
+            .send(crate::webrtc::RemoteTrackPayload::new(
+                "audio",
+                vec![1, 2, 3],
+            ))
             .await
             .unwrap();
         sink.send("video", vec![4, 5]).await;
         assert_eq!(
             sink.recv().await,
-            Some(("audio".to_string(), vec![1, 2, 3]))
+            Some(crate::webrtc::RemoteTrackPayload::new(
+                "audio",
+                vec![1, 2, 3]
+            ))
         );
-        assert_eq!(sink.recv().await, Some(("video".to_string(), vec![4, 5])));
+        assert_eq!(
+            sink.recv().await,
+            Some(crate::webrtc::RemoteTrackPayload::new("video", vec![4, 5]))
+        );
+        // RTP header facts survive the sink: the jitter
+        // buffer's loss/reorder detection depends on them.
+        sink.send_rtp("audio", vec![9], 65_535, 960).await;
+        let payload = sink.recv().await.unwrap();
+        assert_eq!(payload.sequence, Some(65_535));
+        assert_eq!(payload.timestamp, Some(960));
     }
 
     #[test]

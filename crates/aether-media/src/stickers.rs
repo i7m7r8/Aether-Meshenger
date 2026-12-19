@@ -586,9 +586,11 @@ mod tests {
         // path: it stays installed and keeps sending.
         assert!(store.uninstall_user_pack(BUNDLED_PACK_ID).is_err());
         assert!(store.is_installed(BUNDLED_PACK_ID));
-        assert!(store
-            .send_sticker(BUNDLED_PACK_ID, BUNDLED_STICKERS[0].1)
-            .is_ok());
+        assert!(
+            store
+                .send_sticker(BUNDLED_PACK_ID, BUNDLED_STICKERS[0].1)
+                .is_ok()
+        );
         assert_eq!(store.list_packs().len(), 1);
     }
 
@@ -631,9 +633,11 @@ mod tests {
         assert_eq!(store.file_name_for(first.1), Some(first.0));
         // Unknown pack, and a sticker from another pack, fail.
         assert!(store.send_sticker("no-such-pack", first.1).is_err());
-        assert!(store
-            .send_sticker(BUNDLED_PACK_ID, "not-a-sticker")
-            .is_err());
+        assert!(
+            store
+                .send_sticker(BUNDLED_PACK_ID, "not-a-sticker")
+                .is_err()
+        );
         // After uninstall, sending fails too.
         assert!(store.uninstall_pack(BUNDLED_PACK_ID));
         assert!(store.send_sticker(BUNDLED_PACK_ID, first.1).is_err());

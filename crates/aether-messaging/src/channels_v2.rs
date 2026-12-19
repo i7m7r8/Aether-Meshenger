@@ -149,7 +149,7 @@ impl ChannelState {
     }
     #[must_use]
     pub fn can_comment(&self, peer: &str) -> bool {
-        self.meta().comments_enabled
+        self.meta.as_ref().is_some_and(|m| m.comments_enabled)
             && self.subscribers.contains(peer)
             && !self.banned.contains(peer)
     }
@@ -333,12 +333,13 @@ impl ChannelState {
 
     /// Owner/admin approves a pending join (accept is enough).
     pub fn approve_join(&mut self, caller: &str, peer: &str) -> bool {
-        if !self.is_admin(caller) || !self.pending_join.remove(peer) {
+        if !self.is_admin(caller) || !self.pending_join.contains(peer) {
             return false;
         }
         if self.subscribers.len() >= MAX_CHANNEL_SUBSCRIBERS {
-            return false;
+            return false; // request stays pending, never silently lost
         }
+        self.pending_join.remove(peer);
         self.invited.remove(peer);
         self.subscribers.insert(peer.to_string());
         true
@@ -367,6 +368,98 @@ impl ChannelState {
         true
     }
 
+    /// Local role of `peer` in this channel, if any.
+    #[must_use]
+    pub fn role_of(&self, peer: &str) -> Option<ChannelRole> {
+        if self.meta.as_ref().is_some_and(|m| m.owner_id == peer) {
+            Some(ChannelRole::Owner)
+        } else if self.admins.contains(peer) {
+            Some(ChannelRole::Admin)
+        } else if self.subscribers.contains(peer) {
+            Some(ChannelRole::Subscriber)
+        } else {
+            None
+        }
+    }
+    /// Subscriber count (admins + owner included), cap-honest.
+    #[must_use]
+    pub fn subscriber_count(&self) -> usize {
+        self.subscribers.len()
+    }
+    /// Pending join requests awaiting an admin decision.
+    #[must_use]
+    pub fn pending_count(&self) -> usize {
+        self.pending_join.len()
+    }
+
+    /// Owner promotes a subscriber to admin (can post/invite).
+    pub fn promote_admin(&mut self, caller: &str, peer: &str) -> bool {
+        caller == self.meta().owner_id
+            && self.subscribers.contains(peer)
+            && !self.banned.contains(peer)
+            && self.admins.insert(peer.to_string())
+    }
+    /// Owner demotes an admin back to subscriber (owner exempt).
+    pub fn demote_admin(&mut self, caller: &str, peer: &str) -> bool {
+        caller == self.meta().owner_id && peer != self.meta().owner_id && self.admins.remove(peer)
+    }
+    /// Owner transfers ownership; new owner must be a subscriber
+    /// and becomes admin, old owner stays admin. Caller then
+    /// re-signs the public descriptor under the new owner key.
+    pub fn transfer_ownership(&mut self, caller: &str, peer: &str) -> bool {
+        if caller != self.meta().owner_id
+            || !self.subscribers.contains(peer)
+            || self.banned.contains(peer)
+        {
+            return false;
+        }
+        self.admins.insert(peer.to_string());
+        if let Some(m) = &mut self.meta {
+            m.owner_id = peer.to_string();
+        }
+        true
+    }
+    /// Admin removes a subscriber (not owner, not fellow admin
+    /// unless caller is owner). Caller rotates the group key.
+    pub fn remove_subscriber(&mut self, caller: &str, peer: &str) -> bool {
+        if !self.is_admin(caller) || peer == self.meta().owner_id {
+            return false;
+        }
+        if self.admins.contains(peer) && caller != self.meta().owner_id {
+            return false;
+        }
+        self.admins.remove(peer);
+        self.pending_join.remove(peer);
+        self.invited.remove(peer);
+        self.subscribers.remove(peer)
+    }
+    /// Owner sets join policy (open vs approval).
+    pub fn set_join_policy(&mut self, caller: &str, policy: JoinPolicy) -> bool {
+        if caller != self.meta().owner_id {
+            return false;
+        }
+        if let Some(m) = &mut self.meta {
+            m.join_policy = policy;
+        }
+        true
+    }
+    /// Owner edits title/description (non-empty title, bounded).
+    pub fn set_title_description(&mut self, caller: &str, title: &str, description: &str) -> bool {
+        let title = title.trim();
+        if caller != self.meta().owner_id
+            || title.is_empty()
+            || title.chars().count() > 128
+            || description.chars().count() > 1024
+        {
+            return false;
+        }
+        if let Some(m) = &mut self.meta {
+            m.title = title.to_string();
+            m.description = description.trim().to_string();
+        }
+        true
+    }
+
     /// Record a signed view receipt; returns deduped view count.
     pub fn record_view(&mut self, post_id: &str, viewer: &str) -> usize {
         if !self.subscribers.contains(viewer) {
@@ -391,6 +484,18 @@ impl ChannelState {
             self_reported: true,
         }
     }
+}
+
+/// Role of a peer inside a channel.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelRole {
+    /// Creator/current owner: posts, manages admins/settings.
+    Owner,
+    /// Admin: posts, invites, approves, bans.
+    Admin,
+    /// Subscriber: reads, comments if enabled, never posts.
+    Subscriber,
 }
 
 /// A post's view count with its honesty flag.
@@ -590,12 +695,14 @@ impl ChannelState {
 #[must_use]
 pub fn signing_bytes(meta: &ChannelMeta) -> Vec<u8> {
     format!(
-        "aether-channel-v1|{}|{}|{}|{:?}|{:?}|{}",
+        "aether-channel-v2|{}|{}|{}|{}|{:?}|{:?}|{}|{}",
         meta.channel_id,
         meta.owner_id,
         meta.title,
+        meta.description,
         meta.visibility,
         meta.join_policy,
+        meta.comments_enabled,
         meta.created_millis
     )
     .into_bytes()
@@ -704,9 +811,10 @@ mod tests {
         assert_eq!(parsed, join);
         assert_eq!(s.apply_remote_frame("alice", &parsed), "joined");
         // Forged sender and wrong channel change nothing.
-        assert!(s
-            .apply_remote_frame("mallory", &parsed)
-            .starts_with("ignored"));
+        assert!(
+            s.apply_remote_frame("mallory", &parsed)
+                .starts_with("ignored")
+        );
         let wrong = ChannelFrame {
             channel_id: "other".into(),
             ..parsed.clone()
@@ -734,5 +842,27 @@ mod tests {
         assert_eq!(s.apply_remote_frame("alice", &leave), "left");
         let json = serde_json::to_string(&s).unwrap();
         assert_eq!(serde_json::from_str::<ChannelState>(&json).unwrap(), s);
+    }
+    #[test]
+    fn admin_lifecycle_and_ownership_transfer() {
+        let mut s = state(ChannelVisibility::Public, JoinPolicy::Open);
+        s.request_join("alice", "s3cret");
+        s.request_join("bob", "s3cret");
+        assert_eq!(s.role_of("owner"), Some(ChannelRole::Owner));
+        assert_eq!(s.role_of("alice"), Some(ChannelRole::Subscriber));
+        assert_eq!(s.subscriber_count(), 3);
+        assert!(!s.promote_admin("alice", "bob")); // owner only
+        assert!(s.promote_admin("owner", "alice"));
+        assert!(s.can_post("alice"));
+        assert!(!s.remove_subscriber("alice", "owner"));
+        assert!(s.remove_subscriber("alice", "bob"));
+        assert!(!s.demote_admin("owner", "owner"));
+        assert!(s.transfer_ownership("owner", "alice"));
+        assert_eq!(s.role_of("alice"), Some(ChannelRole::Owner));
+        assert_eq!(s.role_of("owner"), Some(ChannelRole::Admin));
+        assert!(s.set_join_policy("alice", JoinPolicy::Approval));
+        assert!(s.set_title_description("alice", " News BD ", "desc"));
+        assert_eq!(s.meta.as_ref().unwrap().title, "News BD");
+        assert!(!s.set_title_description("alice", "  ", "x"));
     }
 }

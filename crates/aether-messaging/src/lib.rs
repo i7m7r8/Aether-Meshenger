@@ -25,6 +25,7 @@
 //! are implemented in `edit`, `delete`, `pins` and `disappearing` (Telegram
 //! round, 2026-12-02).
 
+pub mod call_history;
 pub mod channels;
 pub mod channels_v2;
 pub mod contact;
@@ -38,76 +39,117 @@ pub mod forward;
 pub mod group;
 pub mod location;
 pub mod media;
-pub mod mesh_vpn;
+pub mod mesh_sync;
+// Mesh VPN lives in `aether_media::vpn` (AEAD-sealed core);
+// the unauthenticated encapsulation duplicate that used to be
+// `mesh_vpn` here was deleted — do not re-add a second core.
 pub mod mute;
 pub mod pins;
 pub mod polls;
+pub mod prekey_dht;
+pub mod prekeys;
+pub mod presence;
 pub mod queue;
 pub mod roles;
 pub mod saved;
 pub mod schedule;
 pub mod seen;
 pub mod session;
+pub mod store_forward;
+pub mod stories;
 pub mod transfer;
 pub mod types;
 pub mod typing;
 
 pub use aether_crypto::noise::{
-    EstablishedSession, InitiatorSessionHandshake, SessionHandshakeMessage1,
-    SessionHandshakeMessage2, SESSION_PROLOGUE,
+    EstablishedSession, InitiatorSessionHandshake, SESSION_PROLOGUE, SessionHandshakeMessage1,
+    SessionHandshakeMessage2,
 };
 pub use aether_p2p::HandshakeFrame;
+pub use call_history::{
+    CallEndReason, CallHistoryBook, CallOutcome, CallRecord, HistoryDirection, HistoryMedia,
+    MAX_CALL_HISTORY_RECORDS, derive_outcome,
+};
 pub use contact::{
-    ContactAction, ContactBook, ContactEntry, ContactFrame, ContactOutcome, ContactState,
     CONTACT_ACCEPT_KIND, CONTACT_BLOCK_KIND, CONTACT_DECLINE_KIND, CONTACT_REQUEST_KIND,
+    ContactAction, ContactBook, ContactEntry, ContactFrame, ContactOutcome, ContactState,
 };
-pub use delete::{delete_for_everyone, delete_for_me, DeleteScope};
+pub use delete::{DeleteScope, delete_for_everyone, delete_for_me};
 pub use disappearing::{
-    assign_expiry, expired_message_ids, expiry_for, is_expired, set_timer, sweep_expired,
-    timer_for, DISAPPEARING_TIMER_PRESETS_SECS, MAX_DISAPPEARING_TIMER_SECS,
+    DISAPPEARING_TIMER_PRESETS_SECS, MAX_DISAPPEARING_TIMER_SECS, assign_expiry,
+    expired_message_ids, expiry_for, is_expired, set_timer, sweep_expired, timer_for,
 };
-pub use edit::{can_edit, within_edit_window, EDIT_WINDOW_MILLIS};
-pub use envelope::{decrypt_envelope, encrypt_envelope, envelope_aad, Envelope, ReactionFrame};
+pub use edit::{EDIT_WINDOW_MILLIS, can_edit, within_edit_window};
+pub use envelope::{Envelope, ReactionFrame, decrypt_envelope, encrypt_envelope, envelope_aad};
 pub use folders::{
-    archive_conversation, delete_folder, list_archived, list_folders, move_conversation,
-    rename_folder, validate_folder_name, FolderSummary, FOLDER_NAME_MAX_LEN,
+    FOLDER_NAME_MAX_LEN, FolderSummary, archive_conversation, delete_folder, list_archived,
+    list_folders, move_conversation, rename_folder, validate_folder_name,
 };
 pub use group::GroupSession;
 pub use location::{
-    LiveLocationShare, LiveLocationTracker, LIVE_LOCATION_DURATIONS_SECS, LIVE_LOCATION_FRAME_KIND,
+    LIVE_LOCATION_DURATIONS_SECS, LIVE_LOCATION_FRAME_KIND, LiveLocationShare, LiveLocationTracker,
     MAX_LOCATION_ACCURACY_METERS,
 };
 pub use media::{
-    decrypt_media_frame, derive_group_media_key, derive_media_key, encrypt_media_frame,
-    media_frame_aad, MediaFrame, MediaKind, MediaReceiver, REPLAY_WINDOW,
+    MediaFrame, MediaKind, MediaReceiver, REPLAY_WINDOW, decrypt_media_frame,
+    derive_group_media_key, derive_media_key, encrypt_media_frame, media_frame_aad,
 };
 pub use mute::{MuteBook, MuteDuration, MuteState};
 pub use polls::{
-    apply_remote_close, apply_remote_poll_create, apply_remote_vote, cast_vote, close_poll,
-    create_poll, percentages, tally, total_ballots, voter_choices, PollOutcome, MAX_POLL_OPTIONS,
-    MAX_POLL_OPTION_CHARS, MAX_POLL_QUESTION_CHARS, MIN_POLL_OPTIONS,
+    MAX_POLL_OPTION_CHARS, MAX_POLL_OPTIONS, MAX_POLL_QUESTION_CHARS, MIN_POLL_OPTIONS,
+    PollOutcome, apply_remote_close, apply_remote_poll_create, apply_remote_vote, cast_vote,
+    close_poll, create_poll, percentages, tally, total_ballots, voter_choices,
+};
+pub use prekey_dht::{
+    AdvertisementLookup, PREKEY_ADVERTISEMENT_VERSION, PrekeyAdvertisement, PrekeyDhtError,
+    RENDEZVOUS_REANNOUNCE_MILLIS, announce_rendezvous, announce_secret_rendezvous,
+    is_lan_candidate, lookup_prekey_advertisement, lookup_rendezvous, lookup_secret_rendezvous,
+    prekey_record_salt, publish_prekey_advertisement, rendezvous_reannounce_delay_millis,
+    secret_prekey_record_salt, select_advertisement,
+};
+pub use prekeys::{
+    INFOHASH_LEN, MAX_ONE_TIME_PREKEYS, OneTimePrekey, PrekeyBundle, PrekeyEncapsulation,
+    PrekeyError, PrekeyStore, RENDEZVOUS_EPOCH_MILLIS, RendezvousPurpose, SignedPrekey,
+    announce_infohashes, encapsulate_to_bundle, lookup_infohashes, rendezvous_epoch,
+    rendezvous_infohash, secret_announce_infohashes, secret_lookup_infohashes,
+    secret_rendezvous_infohash,
+};
+pub use presence::{
+    PRESENCE_HEARTBEAT_MILLIS, PRESENCE_KIND, PRESENCE_TTL_MILLIS, PresenceFrame,
+    PresenceHeartbeat, PresencePrivacy, PresenceState, PresenceStatus, PresenceTracker,
 };
 pub use queue::OfflineQueue;
 pub use saved::{
-    ensure_saved_conversation, get_saved_conversation, list_saved, send_to_saved,
-    SAVED_MESSAGES_TITLE,
+    SAVED_MESSAGES_TITLE, ensure_saved_conversation, get_saved_conversation, list_saved,
+    send_to_saved,
 };
 pub use seen::{
-    can_see_read_times, may_send_seen, ReadReceiptPrivacy, SeenBook, SeenEventFrame, SeenState,
-    SeenStatus, SEEN_EVENT_KIND,
+    ReadReceiptPrivacy, SEEN_EVENT_KIND, SeenBook, SeenEventFrame, SeenState, SeenStatus,
+    can_see_read_times, may_send_seen,
 };
 pub use session::{HandledFrame, MessagingSession};
+pub use store_forward::{
+    AcceptOutcome, CustodyPolicy, CustodyReceipt, CustodyStore, DEFAULT_TTL_MILLIS, DeliveryTag,
+    EnvelopeId, MAX_HOPS, MAX_SEALED_PAYLOAD_BYTES, MAX_TTL_MILLIS, OpenedEnvelope, RestoreReport,
+    SealedEnvelope, StoreForwardError, delivery_tag, delivery_tag_epoch, delivery_tags_for,
+};
+pub use stories::{
+    MAX_STORIES_PER_AUTHOR, MAX_STORY_MEDIA_TOTAL_BYTES, MAX_STORY_PHOTO_BYTES,
+    MAX_STORY_TEXT_CHARS, MAX_STORY_VIDEO_BYTES, STORY_COLOR_COUNT, STORY_KIND,
+    STORY_MAX_FUTURE_SKEW_MILLIS, STORY_TTL_MILLIS, Story, StoryAction, StoryBook, StoryFrame,
+    StoryMedia, StoryMediaKind, StoryOutcome, StoryPrivacy, StoryRing,
+};
 pub use transfer::{
-    chunk_media, reassemble_media, Chunk, DownloadState, FileTransfer, Reassembler, ResumeState,
-    TransferProgress, CHUNK_SIZE, MAX_CHUNKS, MAX_FILE_BYTES,
+    CHUNK_SIZE, Chunk, DownloadState, FileTransfer, MAX_CHUNKS, MAX_FILE_BYTES, Reassembler,
+    ResumeState, TransferProgress, chunk_media, reassemble_media,
 };
 pub use types::{
     Conversation, ConversationKind, DeliveryStatus, Group, Message, MessageKind, Receipt,
     TypingIndicator,
 };
 pub use typing::{
-    ActiveTyping, TypingAction, TypingFrame, TypingThrottle, TypingTracker, TYPING_ACTION_KIND,
-    TYPING_TTL_MILLIS,
+    ActiveTyping, TYPING_ACTION_KIND, TYPING_TTL_MILLIS, TypingAction, TypingFrame, TypingThrottle,
+    TypingTracker,
 };
 
 /// Errors returned by this crate.

@@ -17,10 +17,9 @@
 use ml_kem::kem::{Ciphertext, Decapsulate, Encapsulate, Kem, Key, KeyExport};
 use ml_kem::ml_kem_768::{DecapsulationKey, EncapsulationKey};
 use ml_kem::{MlKem768, Seed};
-use rand::rngs::OsRng;
 use x25519_dalek::{PublicKey as X25519PublicKey, SharedSecret, StaticSecret};
 
-use crate::{blake3_hex, CryptoError, Result};
+use crate::{CryptoError, Result, blake3_hex};
 
 /// ML-KEM-768 encapsulation (public) key length in bytes.
 pub const MLKEM_PUBLIC_KEY_LEN: usize = 1184;
@@ -98,7 +97,7 @@ impl HybridKemKeypair {
     #[must_use]
     pub fn generate() -> Self {
         let (mlkem_secret, _encapsulation_key) = MlKem768::generate_keypair();
-        let x25519_secret = StaticSecret::random_from_rng(OsRng);
+        let x25519_secret = StaticSecret::random();
         let x25519_public = X25519PublicKey::from(&x25519_secret);
         Self {
             mlkem_secret,
@@ -180,7 +179,7 @@ impl HybridKemKeypair {
     pub fn encapsulate(public: &HybridKemPublicKey) -> Result<([u8; 32], Vec<u8>)> {
         let encapsulation_key = public.encapsulation_key()?;
         let (mlkem_ct, mlkem_ss) = encapsulation_key.encapsulate();
-        let ephemeral = x25519_dalek::EphemeralSecret::random_from_rng(OsRng);
+        let ephemeral = x25519_dalek::EphemeralSecret::random();
         let ephemeral_public = X25519PublicKey::from(&ephemeral);
         let peer_pk = X25519PublicKey::from(public.x25519);
         let x_ss = ephemeral.diffie_hellman(&peer_pk);

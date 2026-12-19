@@ -1040,9 +1040,11 @@ mod tests {
             .add_peer("bob", SECRET, VpnPeerPolicy::default())
             .unwrap();
         // Carol forced onto bob's vip: rejected.
-        assert!(alice
-            .add_peer_with_vip("carol", bob_vip, SECRET, VpnPeerPolicy::default())
-            .is_err());
+        assert!(
+            alice
+                .add_peer_with_vip("carol", bob_vip, SECRET, VpnPeerPolicy::default())
+                .is_err()
+        );
         // Negotiated override on a free mesh address works.
         let override_vip = Ipv4Addr::new(100, 100, 0, 7);
         alice
@@ -1050,12 +1052,16 @@ mod tests {
             .unwrap();
         assert_eq!(alice.peer_vip("carol"), Some(override_vip));
         // Short secret / self rejected.
-        assert!(alice
-            .add_peer("dave", b"short", VpnPeerPolicy::default())
-            .is_err());
-        assert!(alice
-            .add_peer("alice", SECRET, VpnPeerPolicy::default())
-            .is_err());
+        assert!(
+            alice
+                .add_peer("dave", b"short", VpnPeerPolicy::default())
+                .is_err()
+        );
+        assert!(
+            alice
+                .add_peer("alice", SECRET, VpnPeerPolicy::default())
+                .is_err()
+        );
     }
 
     #[test]

@@ -30,7 +30,7 @@ use nokhwa::pixel_format::{FormatDecoder, RgbAFormat};
 #[cfg(not(target_os = "android"))]
 use nokhwa::utils::{ApiBackend, CameraFormat, CameraIndex, RequestedFormat, RequestedFormatType};
 #[cfg(not(target_os = "android"))]
-use nokhwa::{query, Camera};
+use nokhwa::{Camera, query};
 
 use crate::video::VideoFrame;
 

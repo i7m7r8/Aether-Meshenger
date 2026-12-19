@@ -43,9 +43,9 @@
 //! has no access to the conversation's ratchet root.
 
 use crate::capture::{CaptureError, VideoCapture};
+use crate::video::VideoFrame;
 #[cfg(target_os = "android")]
 use crate::video::rgba_to_i420;
-use crate::video::VideoFrame;
 use crate::{MediaError, Result};
 
 /// Side of the square a video note records at, in pixels.
@@ -1077,24 +1077,28 @@ mod tests {
         bad[0] = b'X';
         assert!(VideoNote::from_bytes(&bad).is_err());
         assert!(VideoNote::from_frames(Vec::new(), 480, 30).is_err());
-        assert!(VideoNote::from_frames(
-            vec![VideoNoteFrame {
-                data: vec![1u8; 4],
-                keyframe: false
-            }],
-            480,
-            30
-        )
-        .is_err());
-        assert!(VideoNote::from_frames(
-            vec![VideoNoteFrame {
-                data: vec![1u8; 4],
-                keyframe: true
-            }],
-            481,
-            30
-        )
-        .is_err());
+        assert!(
+            VideoNote::from_frames(
+                vec![VideoNoteFrame {
+                    data: vec![1u8; 4],
+                    keyframe: false
+                }],
+                480,
+                30
+            )
+            .is_err()
+        );
+        assert!(
+            VideoNote::from_frames(
+                vec![VideoNoteFrame {
+                    data: vec![1u8; 4],
+                    keyframe: true
+                }],
+                481,
+                30
+            )
+            .is_err()
+        );
         // Truncated frame body.
         let mut truncated = bytes.clone();
         truncated.truncate(truncated.len() - 3);

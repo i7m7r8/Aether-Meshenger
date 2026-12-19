@@ -21,10 +21,9 @@ use aether_store::GroupRecord;
 use uuid::Uuid;
 
 use crate::{
-    now_millis,
-    roles::{is_admin, is_owner, GroupShape, GroupShapeMut},
+    MessagingError, Result, now_millis,
+    roles::{GroupShape, GroupShapeMut, is_admin, is_owner},
     types::{ConversationKind, Group},
-    MessagingError, Result,
 };
 
 /// Create a channel: a [`Group`] with `is_channel == true`, the
@@ -195,7 +194,7 @@ impl ChannelShapeMut for GroupRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::roles::{can_post, promote, role_of, Role};
+    use crate::roles::{Role, can_post, promote, role_of};
 
     fn channel() -> Group {
         create_channel("announcements", "owner", vec!["alice".into(), "bob".into()]).unwrap()

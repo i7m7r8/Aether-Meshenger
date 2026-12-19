@@ -29,12 +29,12 @@
 //!   unpinned, so no trace of its content lingers in the
 //!   reactions or the pinned bar.
 
-use aether_store::records::MessageRecord;
 use aether_store::Store;
+use aether_store::records::MessageRecord;
 use uuid::Uuid;
 
 use crate::envelope::DeleteFrame;
-use crate::{now_millis, MessagingError, Result};
+use crate::{MessagingError, Result, now_millis};
 
 /// Stored kind string of a tombstoned message.
 pub const DELETED_KIND: &str = "deleted";
@@ -503,7 +503,7 @@ mod tests {
 
     #[test]
     fn delete_frame_round_trips_through_encrypt_decrypt() {
-        use crate::envelope::{decrypt_envelope, encrypt_envelope, Envelope};
+        use crate::envelope::{Envelope, decrypt_envelope, encrypt_envelope};
         let key = [9u8; 32];
         let conversation_id = Uuid::now_v7();
         let message_id = Uuid::now_v7();
@@ -519,7 +519,7 @@ mod tests {
 
     #[test]
     fn group_fan_out_builds_one_encrypted_envelope_per_member() {
-        use crate::envelope::{decrypt_envelope, encrypt_envelope, Envelope};
+        use crate::envelope::{Envelope, decrypt_envelope, encrypt_envelope};
         // Group fan-out (see `fan_out_envelope` in the app):
         // the same DeleteFrame is wrapped in one envelope per
         // member and encrypted under that member's 1:1 ratchet

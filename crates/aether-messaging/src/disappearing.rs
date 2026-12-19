@@ -18,9 +18,9 @@
 //!
 //! [`MessageRecord::expires_at_millis`]: aether_store::records::MessageRecord::expires_at_millis
 
-use aether_store::{records::MessageRecord, Store};
+use aether_store::{Store, records::MessageRecord};
 
-use crate::{types::Message, MessagingError, Result};
+use crate::{MessagingError, Result, types::Message};
 
 /// Disappearing-timer presets offered by the timer picker, in
 /// seconds: 5 seconds, 1 minute, 1 hour, 1 day, 1 week.

@@ -1,0 +1,401 @@
+//! Group-call media mixing core: remote-audio mixing and
+//! per-leg video tiles for the mesh group call.
+//!
+//! The mesh has no SFU, so every phone receives one Opus
+//! stream per remote participant and must mix them locally
+//! before the speaker, and decode one VP8 stream per remote
+//! participant into that participant's tile. This module is
+//! the deterministic part of that:
+//!
+//! - [`AudioMixer`]: one bounded frame queue per peer
+//!   (48 kHz stereo, 20 ms frames — the pipeline's Opus
+//!   format). [`AudioMixer::mix_frame`] pops at most one
+//!   frame per peer, sums with headroom gain and soft
+//!   clipping, and returns one frame for the speaker. A peer
+//!   that runs ahead drops its oldest frames (counted, never
+//!   unbounded latency); a peer that falls behind simply
+//!   contributes silence for that tick — mixing never waits
+//!   on the slowest leg.
+//! - [`rms_level`]: the level measure fed to the group
+//!   core's active-speaker tracking, for remote peers and
+//!   the local microphone alike.
+//! - [`TileStore`]: the latest decoded frame per remote
+//!   peer, with a generation counter per tile so the UI
+//!   repaints only tiles that actually changed.
+//!
+//! Per-peer volume is applied here (ramped, soft-clipped
+//! — see `audio_quality::apply_gain_ramp`), so one loud
+//! participant can be turned down without touching the
+//! others. Jitter buffering and loss concealment happen
+//! before the mixer, per leg (`audio_quality::JitterBuffer`
+//! in the pipeline's leg loops); this queue is only the
+//! 20 ms tick alignment. Honest limits: plain sum mixing,
+//! no echo cancellation between legs (the mic-path
+//! residual suppressor covers the local speaker→mic path).
+//! Caps stay the group core's (video 4 / audio 8 total);
+//! mixing more legs than that is not claimed.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use crate::audio_quality::{apply_gain_ramp, clamp_gain};
+use crate::pipeline::OPUS_FRAME_SAMPLES_STEREO;
+use crate::video::VideoFrame;
+
+/// Frames buffered per peer before the oldest is dropped:
+/// 5 × 20 ms = 100 ms of jitter headroom. More would trade
+/// lip-sync and responsiveness for smoothness; a mesh leg
+/// that is consistently later than that is a bad leg, and
+/// dropping keeps it from dragging everyone else late.
+pub const MIXER_QUEUE_FRAMES: usize = 5;
+
+/// RMS level of interleaved PCM, normalised to 0.0..=1.0
+/// against full-scale i16. Empty input is silence (0.0),
+/// never NaN.
+#[must_use]
+pub fn rms_level(pcm: &[i16]) -> f32 {
+    if pcm.is_empty() {
+        return 0.0;
+    }
+    let sum: f64 = pcm
+        .iter()
+        .map(|&sample| {
+            let normalised = f64::from(sample) / f64::from(i16::MAX);
+            normalised * normalised
+        })
+        .sum();
+    #[allow(clippy::cast_possible_truncation)] // RMS of normalised samples is in 0..=1
+    let level = (sum / pcm.len() as f64).sqrt() as f32;
+    level.clamp(0.0, 1.0)
+}
+
+/// Soft-clip one summed sample: linear near zero, smoothly
+/// saturating toward full scale. Hard clipping a sum of
+/// voices sounds harsh; this keeps two loud speakers
+/// intelligible instead of square-waved.
+fn soft_clip(sum: i32) -> i16 {
+    let x = f64::from(sum) / f64::from(i16::MAX);
+    let y = x / (1.0 + x.abs());
+    #[allow(clippy::cast_possible_truncation)] // |y| < 1, scaled to i16 range
+    let sample = (y * f64::from(i16::MAX)) as i32;
+    i16::try_from(sample.clamp(i32::from(i16::MIN), i32::from(i16::MAX))).unwrap_or(0)
+}
+
+struct PeerQueue {
+    frames: VecDeque<Vec<i16>>,
+    level: f32,
+    dropped: u64,
+    /// Per-peer volume: target gain and the gain the
+    /// last mixed frame ended at (for click-free ramps).
+    gain: f32,
+    previous_gain: f32,
+    /// Whether any frame has been mixed yet; a volume
+    /// set before the first frame applies immediately
+    /// instead of ramping from unity.
+    started: bool,
+}
+
+impl Default for PeerQueue {
+    fn default() -> Self {
+        Self {
+            frames: VecDeque::new(),
+            level: 0.0,
+            dropped: 0,
+            gain: 1.0,
+            previous_gain: 1.0,
+            started: false,
+        }
+    }
+}
+
+/// Remote-audio mixer: one bounded queue per peer, mixed
+/// 20 ms at a time. Not internally synchronised — the
+/// pipeline holds it behind a mutex; push and mix are both
+/// O(frame) and never block.
+#[derive(Default)]
+pub struct AudioMixer {
+    peers: BTreeMap<String, PeerQueue>,
+    mixed_frames: u64,
+}
+
+impl AudioMixer {
+    /// Empty mixer.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Queue one decoded 48 kHz stereo frame from `peer_id`.
+    /// Frames of the wrong length are normalised (truncated /
+    /// silence-padded) to one Opus frame, matching the mic
+    /// path, so a misbehaving decoder cannot desync the mix.
+    /// When the peer's queue is full the oldest frame drops
+    /// (counted in [`Self::dropped_frames`]).
+    pub fn push(&mut self, peer_id: &str, mut pcm: Vec<i16>) {
+        pcm.resize(OPUS_FRAME_SAMPLES_STEREO, 0);
+        let level = rms_level(&pcm);
+        let queue = self.peers.entry(peer_id.to_string()).or_default();
+        queue.level = level;
+        if queue.frames.len() >= MIXER_QUEUE_FRAMES {
+            queue.frames.pop_front();
+            queue.dropped = queue.dropped.saturating_add(1);
+        }
+        queue.frames.push_back(pcm);
+    }
+
+    /// Mix one 20 ms frame from every peer that has one
+    /// queued. `None` when nobody has audio — the caller
+    /// plays nothing rather than silence, so the speaker
+    /// stream idles instead of being fed zeros.
+    pub fn mix_frame(&mut self) -> Option<Vec<i16>> {
+        let active: Vec<Vec<i16>> = self
+            .peers
+            .values_mut()
+            .filter_map(|queue| {
+                let mut frame = queue.frames.pop_front()?;
+                // Per-peer volume, ramped from the last
+                // frame's ending gain: no clicks, and a
+                // muted peer (gain 0) contributes silence
+                // without leaving the mix.
+                apply_gain_ramp(&mut frame, queue.previous_gain, queue.gain);
+                queue.previous_gain = queue.gain;
+                queue.started = true;
+                Some(frame)
+            })
+            .collect();
+        if active.is_empty() {
+            return None;
+        }
+        self.mixed_frames = self.mixed_frames.saturating_add(1);
+        if active.len() == 1 {
+            // One talker: pass through (per-peer volume
+            // already applied above; at unity gain that is
+            // untouched) so a 2-person group sounds exactly
+            // like the 1:1 path.
+            return active.into_iter().next();
+        }
+        // Headroom: scale by 1/sqrt(n) so uncorrelated voices
+        // keep roughly constant loudness, then soft-clip the
+        // peaks the scaling cannot prevent.
+        #[allow(clippy::cast_precision_loss)] // n <= 7 remote legs
+        let gain = 1.0 / (active.len() as f64).sqrt();
+        let mut mixed = vec![0i16; OPUS_FRAME_SAMPLES_STEREO];
+        for (index, out) in mixed.iter_mut().enumerate() {
+            let sum: i32 = active
+                .iter()
+                .map(|frame| i32::from(frame.get(index).copied().unwrap_or(0)))
+                .sum();
+            #[allow(clippy::cast_possible_truncation)] // gain <= 1, soft_clip clamps
+            let scaled = (f64::from(sum) * gain) as i32;
+            *out = soft_clip(scaled);
+        }
+        Some(mixed)
+    }
+
+    /// Set one peer's volume gain (0.0 mute …
+    /// `MAX_PEER_GAIN` boost, clamped). Works before the
+    /// peer's first frame arrives — the queue is created
+    /// so the setting is not lost.
+    pub fn set_peer_volume(&mut self, peer_id: &str, gain: f32) {
+        let queue = self.peers.entry(peer_id.to_string()).or_default();
+        queue.gain = clamp_gain(gain);
+        if !queue.started {
+            queue.previous_gain = queue.gain;
+        }
+    }
+
+    /// One peer's current volume gain (1.0 if never set).
+    #[must_use]
+    pub fn peer_volume(&self, peer_id: &str) -> f32 {
+        self.peers.get(peer_id).map_or(1.0, |queue| queue.gain)
+    }
+
+    /// Latest RMS level per peer (0.0..=1.0), for the group
+    /// core's active-speaker tracking.
+    #[must_use]
+    pub fn levels(&self) -> Vec<(String, f32)> {
+        self.peers
+            .iter()
+            .map(|(peer_id, queue)| (peer_id.clone(), queue.level))
+            .collect()
+    }
+
+    /// Forget a peer (leg left / failed): queued audio and
+    /// level are dropped so a departed voice cannot linger
+    /// in the mix.
+    pub fn remove_peer(&mut self, peer_id: &str) {
+        self.peers.remove(peer_id);
+    }
+
+    /// Peers with a queue (audio seen at least once).
+    #[must_use]
+    pub fn peer_count(&self) -> usize {
+        self.peers.len()
+    }
+
+    /// Frames mixed so far (ticks that produced audio).
+    #[must_use]
+    pub fn mixed_frames(&self) -> u64 {
+        self.mixed_frames
+    }
+
+    /// Oldest-frame drops across all peers (jitter overflow).
+    #[must_use]
+    pub fn dropped_frames(&self) -> u64 {
+        self.peers.values().map(|queue| queue.dropped).sum()
+    }
+}
+
+/// Latest decoded video frame per remote peer, with a
+/// per-tile generation counter. The UI asks for tiles in
+/// the group core's tile order (active speaker first) and
+/// repaints a tile only when its generation moved.
+#[derive(Default)]
+pub struct TileStore {
+    tiles: BTreeMap<String, (VideoFrame, u64)>,
+}
+
+impl TileStore {
+    /// Empty store.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Store `peer_id`'s newest decoded frame; returns the
+    /// tile's new generation.
+    pub fn set(&mut self, peer_id: &str, frame: VideoFrame) -> u64 {
+        let entry = self
+            .tiles
+            .entry(peer_id.to_string())
+            .or_insert_with(|| (frame.clone(), 0));
+        entry.0 = frame;
+        entry.1 = entry.1.saturating_add(1);
+        entry.1
+    }
+
+    /// One peer's latest frame + generation, if any decoded.
+    #[must_use]
+    pub fn get(&self, peer_id: &str) -> Option<(&VideoFrame, u64)> {
+        self.tiles.get(peer_id).map(|(frame, seq)| (frame, *seq))
+    }
+
+    /// Peers with a decoded tile, sorted.
+    #[must_use]
+    pub fn peers(&self) -> Vec<String> {
+        self.tiles.keys().cloned().collect()
+    }
+
+    /// Drop a peer's tile (leg left): the UI must not keep
+    /// showing a departed participant's last frame as live.
+    pub fn remove_peer(&mut self, peer_id: &str) {
+        self.tiles.remove(peer_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(value: i16) -> Vec<i16> {
+        vec![value; OPUS_FRAME_SAMPLES_STEREO]
+    }
+
+    #[test]
+    fn single_peer_passes_through_untouched() {
+        let mut mixer = AudioMixer::new();
+        mixer.push("a", frame(12_000));
+        assert_eq!(mixer.mix_frame(), Some(frame(12_000)));
+        assert_eq!(mixer.mix_frame(), None);
+        assert_eq!(mixer.mixed_frames(), 1);
+    }
+
+    #[test]
+    fn two_peers_sum_with_headroom_and_never_clip_hard() {
+        let mut mixer = AudioMixer::new();
+        mixer.push("a", frame(30_000));
+        mixer.push("b", frame(30_000));
+        let mixed = mixer.mix_frame().unwrap();
+        // Louder than one voice, below full scale, no wrap.
+        assert!(mixed.iter().all(|&s| s > 20_000 && s < i16::MAX));
+        // Opposite phases cancel.
+        mixer.push("a", frame(10_000));
+        mixer.push("b", frame(-10_000));
+        assert!(mixer.mix_frame().unwrap().iter().all(|&s| s == 0));
+    }
+
+    #[test]
+    fn queue_is_bounded_and_drops_are_counted() {
+        let mut mixer = AudioMixer::new();
+        for i in 0..(MIXER_QUEUE_FRAMES + 3) {
+            #[allow(clippy::cast_possible_truncation)]
+            mixer.push("a", frame(i as i16));
+        }
+        assert_eq!(mixer.dropped_frames(), 3);
+        // Oldest surviving frame is the 4th pushed (value 3).
+        assert_eq!(mixer.mix_frame().unwrap()[0], 3);
+    }
+
+    #[test]
+    fn per_peer_volume_mutes_and_boosts_independently() {
+        let mut mixer = AudioMixer::new();
+        mixer.set_peer_volume("loud", 0.0);
+        assert_eq!(mixer.peer_volume("loud"), 0.0);
+        assert_eq!(mixer.peer_volume("never-set"), 1.0);
+        mixer.push("loud", frame(20_000));
+        mixer.push("quiet", frame(1_000));
+        let mixed = mixer.mix_frame().unwrap();
+        // Loud peer muted: only the quiet voice remains
+        // (headroom-scaled), nowhere near the loud level.
+        assert!(mixed.iter().all(|s| s.abs() < 2_000), "{mixed:?}");
+        // Boost is clamped, never wrapping.
+        mixer.set_peer_volume("quiet", 99.0);
+        assert_eq!(
+            mixer.peer_volume("quiet"),
+            crate::audio_quality::MAX_PEER_GAIN
+        );
+        mixer.push("quiet", frame(30_000));
+        let boosted = mixer.mix_frame().unwrap();
+        assert!(boosted.iter().all(|s| *s >= 30_000 && *s <= i16::MAX));
+        assert!(*boosted.last().unwrap() > 30_000);
+    }
+
+    #[test]
+    fn levels_and_removal() {
+        let mut mixer = AudioMixer::new();
+        mixer.push("loud", frame(16_384));
+        mixer.push("quiet", frame(0));
+        let levels = mixer.levels();
+        assert!(levels.iter().any(|(p, l)| p == "loud" && *l > 0.4));
+        assert!(levels.iter().any(|(p, l)| p == "quiet" && *l == 0.0));
+        mixer.remove_peer("loud");
+        assert_eq!(mixer.peer_count(), 1);
+        // Wrong-length frames are normalised, not rejected.
+        mixer.push("quiet", vec![100; 10]);
+        assert_eq!(mixer.mix_frame().unwrap().len(), OPUS_FRAME_SAMPLES_STEREO);
+    }
+
+    #[test]
+    fn rms_level_bounds() {
+        assert_eq!(rms_level(&[]), 0.0);
+        assert_eq!(rms_level(&frame(0)), 0.0);
+        assert!(rms_level(&frame(i16::MAX)) > 0.99);
+    }
+
+    #[test]
+    fn tile_store_generations_and_removal() {
+        let mut tiles = TileStore::new();
+        let frame = VideoFrame {
+            width: 2,
+            height: 2,
+            format: "RGBA".to_string(),
+            data: vec![0; 16],
+        };
+        assert_eq!(tiles.set("a", frame.clone()), 1);
+        assert_eq!(tiles.set("a", frame.clone()), 2);
+        assert_eq!(tiles.set("b", frame), 1);
+        assert_eq!(tiles.peers(), vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(tiles.get("a").unwrap().1, 2);
+        tiles.remove_peer("a");
+        assert!(tiles.get("a").is_none());
+    }
+}

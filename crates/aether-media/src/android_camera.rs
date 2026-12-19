@@ -43,7 +43,7 @@
 //! every failure is reported as `CaptureError::Unavailable` with
 //! the NDK status instead of a fake frame.
 
-use std::ffi::{c_int, c_void, CStr, CString};
+use std::ffi::{CStr, CString, c_int, c_void};
 use std::ptr;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};

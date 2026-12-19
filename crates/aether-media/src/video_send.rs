@@ -126,7 +126,7 @@ pub fn platform_video_caps() -> VideoCaps {
     }
     #[cfg(target_os = "android")]
     {
-        use crate::android_vp8::{max_supported_resolution, vp8_encoder_supported, Vp8Decoder};
+        use crate::android_vp8::{Vp8Decoder, max_supported_resolution, vp8_encoder_supported};
         let encoder_supported = vp8_encoder_supported();
         VideoCaps {
             encoder_supported,
@@ -409,7 +409,7 @@ mod tests {
         // on the device, so no fixed size is asserted here).
         #[cfg(target_os = "android")]
         {
-            use crate::android_vp8::{max_supported_resolution, vp8_encoder_supported, Vp8Decoder};
+            use crate::android_vp8::{Vp8Decoder, max_supported_resolution, vp8_encoder_supported};
             let caps = platform_video_caps();
             assert_eq!(caps.encoder_supported, vp8_encoder_supported());
             assert_eq!(caps.decoder_supported, Vp8Decoder::new().is_ok());
@@ -520,10 +520,12 @@ mod tests {
         // Unknown maximum: the safe middle, named as such.
         let resolved = resolve_video_tier(VideoQuality::P4k60, (0, 0), true).unwrap();
         assert_eq!(resolved.tier.label, "1080p");
-        assert!(resolved
-            .notice
-            .as_deref()
-            .is_some_and(|notice| notice.contains("did not report a maximum video size")));
+        assert!(
+            resolved
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("did not report a maximum video size"))
+        );
     }
 
     #[test]
@@ -532,10 +534,12 @@ mod tests {
         assert_eq!(resolved.tier.label, "device maximum");
         assert_eq!((resolved.tier.width, resolved.tier.height), (640, 480));
         assert_eq!(resolved.tier.fps, 15);
-        assert!(resolved
-            .notice
-            .as_deref()
-            .is_some_and(|notice| notice.contains("640×480")));
+        assert!(
+            resolved
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("640×480"))
+        );
         // Odd maxima are rounded down to even dimensions: VP8
         // needs even sizes, and rounding up would exceed the cap.
         let resolved = resolve_video_tier(VideoQuality::P1080, (641, 479), true).unwrap();

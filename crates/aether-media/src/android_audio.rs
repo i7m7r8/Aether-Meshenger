@@ -59,7 +59,7 @@ use ndk::audio::{
     AudioDirection, AudioFormat, AudioPerformanceMode, AudioStream, AudioStreamBuilder,
 };
 
-use crate::audio::{MicSource, SpeakerSink, AUDIO_FRAME_MILLIS, OPUS_SAMPLE_RATE};
+use crate::audio::{AUDIO_FRAME_MILLIS, MicSource, OPUS_SAMPLE_RATE, SpeakerSink};
 use crate::{MediaError, Result};
 
 /// Timeout for one `capture_frame` call: matches the cpal

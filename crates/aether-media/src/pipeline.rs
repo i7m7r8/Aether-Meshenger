@@ -56,31 +56,36 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use rtc::rtp::header::Header as RtpHeader;
 use rtc::rtp::Packet as RtpPacket;
-use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
-use webrtc::media_stream::track_local::TrackLocal;
+use rtc::rtp::header::Header as RtpHeader;
 use webrtc::media_stream::Track;
+use webrtc::media_stream::track_local::TrackLocal;
+use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
 
+use crate::adaptive::AdaptationDecision;
 #[cfg(target_os = "android")]
 use crate::android_vp8::{
-    parse_vp8_keyframe_dimensions, Vp8Decoder, Vp8Encoder, Vp8FrameAssembler, VP8_CLOCK_RATE,
-    VP8_PAYLOAD_TYPE, VP8_RTP_MTU,
+    VP8_CLOCK_RATE, VP8_PAYLOAD_TYPE, VP8_RTP_MTU, Vp8Decoder, Vp8Encoder, Vp8FrameAssembler,
+    parse_vp8_keyframe_dimensions,
 };
 use crate::audio::{
-    create_mic, create_speaker, MicSource, OpusAudio, SpeakerSink, OPUS_SAMPLE_RATE,
+    MicSource, OPUS_SAMPLE_RATE, OpusAudio, SpeakerSink, create_mic, create_speaker,
+};
+use crate::audio_quality::{
+    EchoSuppressor, JitterBuffer, JitterStats, Playout, apply_gain_ramp, clamp_gain,
 };
 use crate::capture::{
-    create_camera, create_screen_capture, CaptureError, ScreenCapture, ScreenCaptureAdapter,
-    VideoCapture,
+    CaptureError, ScreenCapture, ScreenCaptureAdapter, VideoCapture, create_camera,
+    create_screen_capture,
 };
+use crate::group_mix::{AudioMixer, TileStore, rms_level};
 #[cfg(target_os = "android")]
 use crate::video::rgba_to_i420;
 use crate::video::{VideoConfig, VideoFrame};
 #[cfg(not(target_os = "android"))]
 use crate::vp8::{
-    Vp8DecodeError, Vp8Decoder, Vp8Encoder, Vp8FrameAssembler, VP8_CLOCK_RATE, VP8_PAYLOAD_TYPE,
-    VP8_RTP_MTU,
+    VP8_CLOCK_RATE, VP8_PAYLOAD_TYPE, VP8_RTP_MTU, Vp8DecodeError, Vp8Decoder, Vp8Encoder,
+    Vp8FrameAssembler,
 };
 use crate::webrtc::RemoteTrackSink;
 
@@ -176,6 +181,44 @@ pub struct PipelineStats {
     pub has_mic: bool,
     /// Whether a speaker was opened.
     pub has_speaker: bool,
+    /// Extra mesh legs attached for a group call (0 in 1:1).
+    pub group_legs: u64,
+    /// Audio frames produced by the group mixer.
+    pub group_mixed_frames: u64,
+    /// RTP packets fanned out to extra group legs.
+    pub group_fanout_packets: u64,
+    /// Adaptive ladder rung in effect (`None` until the first
+    /// adaptation decision is applied).
+    pub adaptive_rung: Option<usize>,
+    /// Adaptive Opus target bitrate in bits per second
+    /// (0 until adaptation runs).
+    pub adaptive_audio_bps: u64,
+    /// Adaptive VP8 target bitrate in bits per second
+    /// (0 until adaptation runs / audio-only rung).
+    pub adaptive_video_bps: u64,
+    /// Lost remote audio frames concealed (Opus FEC/PLC)
+    /// instead of leaving a hole in speech.
+    pub remote_audio_concealed: u64,
+    /// Measured remote-audio inter-arrival jitter, ms
+    /// (primary leg; 0 until packets arrive).
+    pub audio_jitter_ms: f32,
+    /// Adaptive jitter-buffer target delay, ms (primary
+    /// leg; grows under jitter, shrinks when calm).
+    pub audio_target_delay_ms: u32,
+    /// Mic frames where residual echo suppression
+    /// engaged (gain below unity).
+    pub echo_suppressed_frames: u64,
+}
+
+/// The adaptation decision currently applied to this
+/// pipeline, with the loss figure that accompanied it (the
+/// mic loop feeds it to Opus FEC).
+#[derive(Clone, Copy, Debug)]
+pub struct AppliedAdaptation {
+    /// The ladder decision.
+    pub decision: AdaptationDecision,
+    /// Measured packet loss in permille, when known.
+    pub loss_permille: Option<u16>,
 }
 
 /// One call's media pipeline. Cheap to share (`Arc`); `stop`
@@ -233,6 +276,60 @@ pub struct MediaPipeline {
     /// [`remote_video_decode_loop`]); aborted together with
     /// `remote_task` by [`Self::stop`].
     remote_video_task: Mutex<Option<tokio::task::AbortHandle>>,
+    /// Group-call fan-out: extra audio tracks (one per extra
+    /// mesh leg) the mic loop writes every encoded packet to,
+    /// each with its own SSRC. Empty in a 1:1 call.
+    fanout_audio: Arc<Mutex<Vec<(Arc<TrackLocalStaticRTP>, u32)>>>,
+    /// Group-call fan-out: extra video tracks with per-track
+    /// RTP sequence state; the video sender encodes once and
+    /// writes the same VP8 fragments to every track.
+    fanout_video: Arc<Mutex<Vec<FanoutVideoTrack>>>,
+    /// Remote-audio mixer for group legs (see `group_mix`).
+    mixer: Arc<Mutex<AudioMixer>>,
+    /// True once a group leg is attached: the primary leg's
+    /// remote audio also routes through the mixer, so every
+    /// voice reaches the speaker through one 20 ms tick
+    /// instead of interleaved direct writes.
+    group_mixing: Arc<AtomicBool>,
+    /// Peer id the primary leg's audio/level/tile are filed
+    /// under once group mixing starts.
+    primary_peer: Mutex<String>,
+    /// Latest decoded frame per remote group peer.
+    tiles: Arc<Mutex<TileStore>>,
+    /// Local microphone RMS level (active-speaker input).
+    local_level: Mutex<f32>,
+    /// Speaker handle shared with the mixer task.
+    speaker: Mutex<Option<Arc<dyn SpeakerSink>>>,
+    /// Abort handles for per-leg remote tasks, by peer.
+    leg_tasks: Mutex<std::collections::BTreeMap<String, Vec<tokio::task::AbortHandle>>>,
+    /// Whether the mixer tick task is running.
+    mixer_task_started: AtomicBool,
+    group_fanout_packets: AtomicU64,
+    /// Latest adaptive-quality decision; the mic and video
+    /// loops read it every frame and reconfigure their
+    /// encoders when it changes.
+    adaptation: Mutex<Option<AppliedAdaptation>>,
+    /// Per-peer volume gains by peer id (0.0 mute …
+    /// 2.0 boost). The 1:1 path reads the primary peer's
+    /// gain; group legs read theirs through the mixer,
+    /// which `set_peer_volume` keeps in sync.
+    peer_volumes: Mutex<std::collections::BTreeMap<String, f32>>,
+    /// Residual echo suppressor on the mic path, fed
+    /// every far-end frame handed to the speaker.
+    echo: Arc<Mutex<EchoSuppressor>>,
+    /// Concealed lost frames across all legs.
+    remote_audio_concealed: AtomicU64,
+    /// Latest primary-leg jitter-buffer counters.
+    jitter_stats: Mutex<JitterStats>,
+}
+
+/// One extra video track in the group fan-out, with its own
+/// RTP sequence counter (SSRCs and sequences are per-track;
+/// timestamps and payloads are shared with the primary).
+struct FanoutVideoTrack {
+    track: Arc<TrackLocalStaticRTP>,
+    ssrc: u32,
+    sequence: u16,
 }
 
 impl MediaPipeline {
@@ -279,6 +376,22 @@ impl MediaPipeline {
             screen_error: Mutex::new(None),
             remote_task: Mutex::new(None),
             remote_video_task: Mutex::new(None),
+            fanout_audio: Arc::new(Mutex::new(Vec::new())),
+            fanout_video: Arc::new(Mutex::new(Vec::new())),
+            mixer: Arc::new(Mutex::new(AudioMixer::new())),
+            group_mixing: Arc::new(AtomicBool::new(false)),
+            primary_peer: Mutex::new(String::new()),
+            tiles: Arc::new(Mutex::new(TileStore::new())),
+            local_level: Mutex::new(0.0),
+            speaker: Mutex::new(None),
+            leg_tasks: Mutex::new(std::collections::BTreeMap::new()),
+            mixer_task_started: AtomicBool::new(false),
+            group_fanout_packets: AtomicU64::new(0),
+            adaptation: Mutex::new(None),
+            peer_volumes: Mutex::new(std::collections::BTreeMap::new()),
+            echo: Arc::new(Mutex::new(EchoSuppressor::new())),
+            remote_audio_concealed: AtomicU64::new(0),
+            jitter_stats: Mutex::new(JitterStats::default()),
         });
         let speaker: Option<Arc<dyn SpeakerSink>> = match create_speaker() {
             Ok(speaker) => {
@@ -290,6 +403,9 @@ impl MediaPipeline {
                 None
             }
         };
+        if let Ok(mut guard) = pipeline.speaker.lock() {
+            guard.clone_from(&speaker);
+        }
         // Remote-video decode task: VP8 decode runs there, never
         // in the remote-audio loop — a slow video decode must not
         // stall the 20 ms audio frames that loop is draining (a
@@ -390,6 +506,22 @@ impl MediaPipeline {
             screen_error: Mutex::new(None),
             remote_task: Mutex::new(None),
             remote_video_task: Mutex::new(None),
+            fanout_audio: Arc::new(Mutex::new(Vec::new())),
+            fanout_video: Arc::new(Mutex::new(Vec::new())),
+            mixer: Arc::new(Mutex::new(AudioMixer::new())),
+            group_mixing: Arc::new(AtomicBool::new(false)),
+            primary_peer: Mutex::new(String::new()),
+            tiles: Arc::new(Mutex::new(TileStore::new())),
+            local_level: Mutex::new(0.0),
+            speaker: Mutex::new(None),
+            leg_tasks: Mutex::new(std::collections::BTreeMap::new()),
+            mixer_task_started: AtomicBool::new(false),
+            group_fanout_packets: AtomicU64::new(0),
+            adaptation: Mutex::new(None),
+            peer_volumes: Mutex::new(std::collections::BTreeMap::new()),
+            echo: Arc::new(Mutex::new(EchoSuppressor::new())),
+            remote_audio_concealed: AtomicU64::new(0),
+            jitter_stats: Mutex::new(JitterStats::default()),
         })
     }
 
@@ -407,6 +539,15 @@ impl MediaPipeline {
                 handle.abort();
             }
         }
+        if let Ok(mut guard) = self.leg_tasks.lock() {
+            for handles in guard.values() {
+                for handle in handles {
+                    handle.abort();
+                }
+            }
+            guard.clear();
+        }
+        self.group_mixing.store(false, Ordering::Release);
     }
 
     /// Whether `stop` has been called.
@@ -456,6 +597,27 @@ impl MediaPipeline {
         self.screen_sharing.load(Ordering::Acquire)
     }
 
+    /// Apply an adaptive-quality decision: the mic loop
+    /// retargets Opus (bitrate + FEC from `loss_permille`),
+    /// the video loop rescales/paces to the rung and
+    /// retargets the VP8 encoder (audio-only rung stops video
+    /// sending; local preview keeps running). Cheap and
+    /// idempotent — call it on every controller update.
+    pub fn apply_adaptation(&self, decision: AdaptationDecision, loss_permille: Option<u16>) {
+        if let Ok(mut guard) = self.adaptation.lock() {
+            *guard = Some(AppliedAdaptation {
+                decision,
+                loss_permille,
+            });
+        }
+    }
+
+    /// The adaptation decision currently in effect, if any.
+    #[must_use]
+    pub fn current_adaptation(&self) -> Option<AppliedAdaptation> {
+        self.adaptation.lock().ok().and_then(|guard| *guard)
+    }
+
     /// The latest local camera/screen frame, if any.
     #[must_use]
     pub fn local_preview(&self) -> Option<VideoFrame> {
@@ -476,6 +638,190 @@ impl MediaPipeline {
     #[must_use]
     pub fn remote_video_seq(&self) -> u64 {
         self.remote_video_seq.load(Ordering::Acquire)
+    }
+
+    /// Name the primary leg's peer, so once group mixing
+    /// starts its audio level and video tile are filed under
+    /// the real peer id (active-speaker + tile order need it).
+    pub fn set_primary_peer(&self, peer_id: &str) {
+        if let Ok(mut guard) = self.primary_peer.lock() {
+            peer_id.clone_into(&mut guard);
+        }
+        // A volume set before the peer was named must
+        // reach the mixer under the real peer id.
+        let gain = self.peer_volume(peer_id);
+        if let Ok(mut mixer) = self.mixer.lock() {
+            mixer.set_peer_volume(peer_id, gain);
+        }
+    }
+
+    /// Set one peer's call volume: 0.0 mute, 1.0 unity,
+    /// up to 2.0 boost (clamped). Applies to the 1:1
+    /// primary leg and to that peer's group-mix leg,
+    /// ramped per frame so it never clicks. Safe to call
+    /// before the leg exists — the setting is kept.
+    pub fn set_peer_volume(&self, peer_id: &str, gain: f32) {
+        let gain = clamp_gain(gain);
+        if let Ok(mut guard) = self.peer_volumes.lock() {
+            guard.insert(peer_id.to_string(), gain);
+        }
+        if let Ok(mut mixer) = self.mixer.lock() {
+            mixer.set_peer_volume(peer_id, gain);
+        }
+    }
+
+    /// One peer's call volume gain (1.0 if never set).
+    #[must_use]
+    pub fn peer_volume(&self, peer_id: &str) -> f32 {
+        self.peer_volumes
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(peer_id).copied())
+            .unwrap_or(1.0)
+    }
+
+    /// Add one extra mesh leg's audio track to the capture
+    /// fan-out: every Opus packet the mic encodes is written
+    /// to this track too (its own SSRC, shared sequence /
+    /// timestamp). Encode happens once — fan-out is packet
+    /// copies, not re-encodes.
+    pub async fn add_fanout_audio_track(&self, track: Arc<TrackLocalStaticRTP>) {
+        let ssrc = track.ssrcs().await.into_iter().next().unwrap_or(0);
+        if let Ok(mut guard) = self.fanout_audio.lock() {
+            guard.push((track, ssrc));
+        }
+    }
+
+    /// Add one extra mesh leg's video track to the capture
+    /// fan-out: the VP8 encoder runs once per captured frame
+    /// and the same fragments are written to every track
+    /// (per-track SSRC + sequence).
+    pub async fn add_fanout_video_track(&self, track: Arc<TrackLocalStaticRTP>) {
+        let ssrc = track.ssrcs().await.into_iter().next().unwrap_or(0);
+        if let Ok(mut guard) = self.fanout_video.lock() {
+            guard.push(FanoutVideoTrack {
+                track,
+                ssrc,
+                sequence: 0,
+            });
+        }
+    }
+
+    /// Attach one extra mesh leg's remote media: its Opus
+    /// stream is decoded into the group mixer, its VP8
+    /// stream decoded into its tile. The first attach also
+    /// switches the primary leg's remote audio into the
+    /// mixer and starts the 20 ms mixer tick, so all voices
+    /// reach the speaker mixed, never interleaved.
+    pub fn attach_remote_leg(
+        self: &Arc<Self>,
+        runtime: &tokio::runtime::Handle,
+        peer_id: &str,
+        sink: RemoteTrackSink,
+    ) {
+        self.group_mixing.store(true, Ordering::Release);
+        if !self.mixer_task_started.swap(true, Ordering::AcqRel) {
+            let pipeline = Arc::clone(self);
+            runtime.spawn(async move {
+                mixer_loop(pipeline).await;
+            });
+        }
+        let (video_frame_tx, video_frame_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
+        let pipeline = Arc::clone(self);
+        let peer = peer_id.to_string();
+        let decode = runtime.spawn(async move {
+            leg_video_decode_loop(pipeline, peer, video_frame_rx).await;
+        });
+        let pipeline = Arc::clone(self);
+        let peer = peer_id.to_string();
+        let media = runtime.spawn(async move {
+            leg_media_loop(pipeline, peer, sink, video_frame_tx).await;
+        });
+        if let Ok(mut guard) = self.leg_tasks.lock() {
+            guard.insert(
+                peer_id.to_string(),
+                vec![decode.abort_handle(), media.abort_handle()],
+            );
+        }
+    }
+
+    /// Detach a leg (left / failed): stop its tasks, drop
+    /// its queued audio, level and tile, so a departed
+    /// participant neither lingers in the mix nor stays on
+    /// screen as a frozen "live" tile.
+    pub fn detach_remote_leg(&self, peer_id: &str) {
+        if let Ok(mut guard) = self.leg_tasks.lock() {
+            if let Some(handles) = guard.remove(peer_id) {
+                for handle in handles {
+                    handle.abort();
+                }
+            }
+        }
+        if let Ok(mut mixer) = self.mixer.lock() {
+            mixer.remove_peer(peer_id);
+        }
+        if let Ok(mut tiles) = self.tiles.lock() {
+            tiles.remove_peer(peer_id);
+        }
+    }
+
+    /// Whether group mixing is live (a leg was attached).
+    #[must_use]
+    pub fn group_mixing(&self) -> bool {
+        self.group_mixing.load(Ordering::Acquire)
+    }
+
+    /// Latest remote RMS level per peer, for active-speaker
+    /// tracking in the group core.
+    #[must_use]
+    pub fn audio_levels(&self) -> Vec<(String, f32)> {
+        self.mixer
+            .lock()
+            .map_or_else(|_| Vec::new(), |guard| guard.levels())
+    }
+
+    /// Latest local microphone RMS level (0.0 while muted:
+    /// the mic loop only measures frames it sends).
+    #[must_use]
+    pub fn local_audio_level(&self) -> f32 {
+        self.local_level.lock().map_or(0.0, |guard| *guard)
+    }
+
+    /// Peers with a decoded video tile, sorted.
+    #[must_use]
+    pub fn remote_tile_peers(&self) -> Vec<String> {
+        self.tiles
+            .lock()
+            .map_or_else(|_| Vec::new(), |guard| guard.peers())
+    }
+
+    /// Generation counter of one peer's tile (0 = no tile).
+    #[must_use]
+    pub fn remote_tile_seq(&self, peer_id: &str) -> u64 {
+        self.tiles
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(peer_id).map(|(_, seq)| seq))
+            .unwrap_or(0)
+    }
+
+    /// One peer's tile as a downscaled PNG for the UI grid.
+    /// `None` until that leg's video has actually decoded.
+    #[must_use]
+    pub fn remote_tile_png_scaled(&self, peer_id: &str, max_width: u32) -> Option<Vec<u8>> {
+        let frame = self
+            .tiles
+            .lock()
+            .ok()?
+            .get(peer_id)
+            .map(|(frame, _)| frame.clone())?;
+        let rgba = if frame.format == "RGBA" {
+            frame
+        } else {
+            crate::video::i420_to_rgba_frame(&frame)?
+        };
+        let scaled = crate::video::scale_rgba_to_fit(&rgba, max_width, u32::MAX);
+        frame_to_png(&scaled)
     }
 
     /// The latest local frame as a PNG (RGBA8), for the UI's
@@ -548,6 +894,29 @@ impl MediaPipeline {
             remote_video_decode_dropped: self.remote_video_decode_dropped.load(Ordering::Acquire),
             has_mic: self.has_mic.load(Ordering::Acquire),
             has_speaker: self.has_speaker.load(Ordering::Acquire),
+            group_legs: self.leg_tasks.lock().map_or(0, |guard| guard.len() as u64),
+            group_mixed_frames: self.mixer.lock().map_or(0, |guard| guard.mixed_frames()),
+            group_fanout_packets: self.group_fanout_packets.load(Ordering::Acquire),
+            adaptive_rung: self.current_adaptation().map(|a| a.decision.rung_index),
+            adaptive_audio_bps: self
+                .current_adaptation()
+                .map_or(0, |a| a.decision.target_audio_bitrate_bps),
+            adaptive_video_bps: self
+                .current_adaptation()
+                .map_or(0, |a| a.decision.target_video_bitrate_bps),
+            remote_audio_concealed: self.remote_audio_concealed.load(Ordering::Acquire),
+            audio_jitter_ms: self
+                .jitter_stats
+                .lock()
+                .map_or(0.0, |guard| guard.jitter_ms),
+            audio_target_delay_ms: self
+                .jitter_stats
+                .lock()
+                .map_or(0, |guard| guard.target_delay_ms),
+            echo_suppressed_frames: self
+                .echo
+                .lock()
+                .map_or(0, |guard| guard.suppressed_frames()),
         }
     }
 
@@ -615,6 +984,12 @@ impl MediaPipeline {
             parts.push(format!(
                 "Heard {} frames, played {}",
                 stats.remote_audio_frames, stats.remote_audio_played
+            ));
+        }
+        if stats.remote_audio_concealed > 0 {
+            parts.push(format!(
+                "concealed {} lost frames · jitter {:.0} ms · buffer {} ms",
+                stats.remote_audio_concealed, stats.audio_jitter_ms, stats.audio_target_delay_ms
             ));
         }
         parts.join(" · ")
@@ -710,7 +1085,22 @@ pub(crate) fn mic_loop(
     let in_channels = mic.input_channels();
     let mut sequence: u16 = 0;
     let mut timestamp: u32 = 0;
+    // Last adaptive (audio bps, loss %) applied to the Opus
+    // encoder, so reconfiguration happens on change only.
+    let mut applied_audio: Option<(u64, u8)> = None;
     while !pipeline.is_stopped() {
+        if let Some(adaptation) = pipeline.current_adaptation() {
+            let loss_percent = adaptation.loss_permille.map_or(0, |permille| {
+                u8::try_from((permille / 10).min(100)).unwrap_or(100)
+            });
+            let target = (adaptation.decision.target_audio_bitrate_bps, loss_percent);
+            if applied_audio != Some(target) {
+                applied_audio = Some(target);
+                let bps = u32::try_from(target.0).unwrap_or(32_000);
+                let _ = opus.set_bitrate_bps(bps);
+                let _ = opus.set_expected_loss_percent(target.1);
+            }
+        }
         let Ok(frame) = mic.capture_frame() else {
             // A failing microphone must be counted, not spun on
             // silently: repeated capture errors with zero sent
@@ -739,7 +1129,19 @@ pub(crate) fn mic_loop(
         // frames), and `encode_pcm` rejects those — without this
         // a device that always resamples short loses every
         // outbound frame with no error anywhere.
-        let pcm = opus_frame_20ms(pcm);
+        let mut pcm = opus_frame_20ms(pcm);
+        // Residual echo suppression: attenuate the share
+        // of the mic signal explained by the far end we
+        // just played (loudspeaker → mic). Platform AEC
+        // (Android call mode) is primary; this is the
+        // safety net where there is none, and it leaves
+        // uncorrelated near-end speech alone.
+        if let Ok(mut echo) = pipeline.echo.lock() {
+            echo.process(&mut pcm);
+        }
+        if let Ok(mut level) = pipeline.local_level.lock() {
+            *level = rms_level(&pcm);
+        }
         let Ok(packet) = opus.encode_pcm(&pcm) else {
             pipeline.mic_encode_errors.fetch_add(1, Ordering::Release);
             continue;
@@ -763,14 +1165,110 @@ pub(crate) fn mic_loop(
         };
         sequence = sequence.wrapping_add(1);
         timestamp = timestamp.wrapping_add(OPUS_RTP_TIMESTAMP_STEP);
+        let payload = rtp.payload.clone();
         let sent = runtime.block_on(audio_track.write_rtp(rtp)).is_ok();
         if sent {
             pipeline.sent_audio_packets.fetch_add(1, Ordering::Release);
-        } else {
+        }
+        // Group fan-out: the same encoded packet to every
+        // extra leg's track (own SSRC). A leg whose track is
+        // not bound yet just misses this frame.
+        let fanout: Vec<(Arc<TrackLocalStaticRTP>, u32)> = pipeline
+            .fanout_audio
+            .lock()
+            .map_or_else(|_| Vec::new(), |guard| guard.clone());
+        for (track, leg_ssrc) in fanout {
+            let leg_rtp = RtpPacket {
+                header: RtpHeader {
+                    version: 2,
+                    padding: false,
+                    extension: false,
+                    marker: false,
+                    payload_type: OPUS_PAYLOAD_TYPE,
+                    sequence_number: sequence.wrapping_sub(1),
+                    timestamp: timestamp.wrapping_sub(OPUS_RTP_TIMESTAMP_STEP),
+                    ssrc: leg_ssrc,
+                    csrc: Vec::new(),
+                    extension_profile: 0,
+                    extensions: Vec::new(),
+                    extensions_padding: 0,
+                },
+                payload: payload.clone(),
+            };
+            if runtime.block_on(track.write_rtp(leg_rtp)).is_ok() {
+                pipeline
+                    .group_fanout_packets
+                    .fetch_add(1, Ordering::Release);
+            }
+        }
+        if !sent {
             // The track is not bound yet (no remote description)
             // or the call just ended: wait a frame and retry.
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+    }
+}
+
+/// One playout tick for a remote audio stream: ask the
+/// jitter buffer what is due, decode it (or conceal the
+/// loss — Opus FEC from the next packet first, PLC as
+/// fallback), and return 48 kHz stereo PCM. `None` when
+/// nothing is due. Counters are updated here so the 1:1
+/// and group-leg loops cannot drift apart in what they
+/// report. `record_stats` is true for the primary leg,
+/// whose jitter counters the call screen shows.
+fn playout_pcm(
+    pipeline: &MediaPipeline,
+    buffer: &mut JitterBuffer,
+    opus: &mut OpusAudio,
+    now_ms: u64,
+    record_stats: bool,
+) -> Option<Vec<i16>> {
+    let playout = buffer.pop_due(now_ms);
+    if record_stats {
+        if let Ok(mut guard) = pipeline.jitter_stats.lock() {
+            *guard = buffer.stats();
+        }
+    }
+    match playout {
+        Playout::Frame { payload, .. } => match opus.decode_frame(&payload) {
+            Ok(pcm) => {
+                pipeline.remote_audio_frames.fetch_add(1, Ordering::Release);
+                Some(opus_frame_20ms(pcm))
+            }
+            Err(_) => {
+                pipeline
+                    .remote_audio_decode_errors
+                    .fetch_add(1, Ordering::Release);
+                None
+            }
+        },
+        Playout::Conceal { next_payload, .. } => {
+            // FEC uses real transmitted data about the
+            // lost frame; PLC extrapolates. Either beats
+            // a 20 ms hole. The next packet is not
+            // consumed by FEC decoding and still plays
+            // normally on its own tick.
+            let concealed = next_payload
+                .as_deref()
+                .and_then(|next| opus.decode_fec(next).ok())
+                .or_else(|| opus.decode_plc().ok());
+            match concealed {
+                Some(pcm) => {
+                    pipeline
+                        .remote_audio_concealed
+                        .fetch_add(1, Ordering::Release);
+                    Some(opus_frame_20ms(pcm))
+                }
+                None => {
+                    pipeline
+                        .remote_audio_decode_errors
+                        .fetch_add(1, Ordering::Release);
+                    None
+                }
+            }
+        }
+        Playout::Wait | Playout::Idle => None,
     }
 }
 
@@ -802,62 +1300,106 @@ pub(crate) async fn remote_media_loop(
         pipeline.set_error("Opus decoder could not be created".to_string());
         return;
     };
-    #[cfg(not(target_os = "android"))]
-    let mut assembler = Vp8FrameAssembler::new();
-    #[cfg(target_os = "android")]
     let mut assembler = Vp8FrameAssembler::new();
     let (speaker_rate, speaker_channels) = speaker.as_ref().map_or((OPUS_SAMPLE_RATE, 2), |s| {
         (s.output_sample_rate(), s.output_channels())
     });
+    // Adaptive jitter buffer: packets are reordered,
+    // loss is concealed, and playout delay follows the
+    // measured jitter instead of arrival whims. The
+    // 20 ms tick below is the playout clock.
+    let mut jitter = JitterBuffer::new();
+    let mut synthetic_sequence: u16 = 0;
+    let started = std::time::Instant::now();
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(20));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut previous_gain: Option<f32> = None;
     while !pipeline.is_stopped() {
-        let Some((kind, payload)) = sink.recv().await else {
-            return;
-        };
-        if kind == "video" {
-            pipeline.remote_video_frames.fetch_add(1, Ordering::Release);
-            pipeline
-                .remote_video_bytes
-                .fetch_add(payload.len() as u64, Ordering::Release);
-            // Reassembly is cheap (one depacketise per packet)
-            // and stays here, in packet order; the completed
-            // frame goes to the decode task. A full decode queue
-            // drops the frame and counts it — video may drop
-            // frames, audio never waits on video.
-            if let Some(frame) = assembler.feed(&payload) {
-                match video_frame_tx.try_send(frame) {
-                    Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
-                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+        tokio::select! {
+            received = sink.recv() => {
+                let Some(received) = received else {
+                    return;
+                };
+                if received.kind == "video" {
+                    pipeline.remote_video_frames.fetch_add(1, Ordering::Release);
+                    pipeline
+                        .remote_video_bytes
+                        .fetch_add(received.payload.len() as u64, Ordering::Release);
+                    // Reassembly is cheap (one depacketise per packet)
+                    // and stays here, in packet order; the completed
+                    // frame goes to the decode task. A full decode queue
+                    // drops the frame and counts it — video may drop
+                    // frames, audio never waits on video.
+                    if let Some(frame) = assembler.feed(&received.payload) {
+                        match video_frame_tx.try_send(frame) {
+                            Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
+                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                pipeline
+                                    .remote_video_decode_dropped
+                                    .fetch_add(1, Ordering::Release);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if received.kind != "audio" {
+                    continue;
+                }
+                let sequence = received.sequence.unwrap_or(synthetic_sequence);
+                synthetic_sequence = sequence.wrapping_add(1);
+                #[allow(clippy::cast_possible_truncation)]
+                let arrival_ms = started.elapsed().as_millis() as u64;
+                jitter.push(sequence, received.payload, arrival_ms);
+            }
+            _ = tick.tick() => {
+                #[allow(clippy::cast_possible_truncation)]
+                let now_ms = started.elapsed().as_millis() as u64;
+                let Some(mut pcm) = playout_pcm(&pipeline, &mut jitter, &mut opus, now_ms, true)
+                else {
+                    continue;
+                };
+                if pipeline.group_mixing.load(Ordering::Acquire) {
+                    // Group call: primary voice joins the mix; the
+                    // mixer tick owns the speaker and applies the
+                    // per-peer volume.
+                    let peer = pipeline
+                        .primary_peer
+                        .lock()
+                        .map_or_else(|_| String::new(), |guard| guard.clone());
+                    let peer = if peer.is_empty() { "primary" } else { &peer };
+                    if let Ok(mut mixer) = pipeline.mixer.lock() {
+                        mixer.set_peer_volume(peer, pipeline.peer_volume(peer));
+                        mixer.push(peer, pcm);
+                    }
+                    continue;
+                }
+                // 1:1: per-peer volume for the primary peer,
+                // ramped so a slider change never clicks.
+                let peer = pipeline
+                    .primary_peer
+                    .lock()
+                    .map_or_else(|_| String::new(), |guard| guard.clone());
+                let gain = pipeline.peer_volume(&peer);
+                apply_gain_ramp(&mut pcm, previous_gain.unwrap_or(gain), gain);
+                previous_gain = Some(gain);
+                let Some(speaker) = speaker.as_ref() else {
+                    continue;
+                };
+                if let Ok(mut echo) = pipeline.echo.lock() {
+                    echo.push_reference(&pcm);
+                }
+                let pcm = resample_from_48k_stereo(&pcm, speaker_rate, speaker_channels);
+                match speaker.play_pcm(&pcm) {
+                    Ok(()) => {
+                        pipeline.remote_audio_played.fetch_add(1, Ordering::Release);
+                    }
+                    Err(error) => {
                         pipeline
-                            .remote_video_decode_dropped
+                            .speaker_playback_errors
                             .fetch_add(1, Ordering::Release);
+                        pipeline.set_error(format!("speaker playback failed: {error}"));
                     }
                 }
-            }
-            continue;
-        }
-        if kind != "audio" {
-            continue;
-        }
-        let Ok(pcm) = opus.decode_frame(&payload) else {
-            pipeline
-                .remote_audio_decode_errors
-                .fetch_add(1, Ordering::Release);
-            continue;
-        };
-        pipeline.remote_audio_frames.fetch_add(1, Ordering::Release);
-        let Some(speaker) = speaker.as_ref() else {
-            continue;
-        };
-        let pcm = resample_from_48k_stereo(&pcm, speaker_rate, speaker_channels);
-        match speaker.play_pcm(&pcm) {
-            Ok(()) => {
-                pipeline.remote_audio_played.fetch_add(1, Ordering::Release);
-            }
-            Err(error) => {
-                pipeline
-                    .speaker_playback_errors
-                    .fetch_add(1, Ordering::Release);
-                pipeline.set_error(format!("speaker playback failed: {error}"));
             }
         }
     }
@@ -895,6 +1437,17 @@ async fn remote_video_decode_loop(
                 pipeline
                     .remote_video_decoded
                     .fetch_add(1, Ordering::Release);
+                if pipeline.group_mixing.load(Ordering::Acquire) {
+                    let peer = pipeline
+                        .primary_peer
+                        .lock()
+                        .map_or_else(|_| String::new(), |guard| guard.clone());
+                    if !peer.is_empty() {
+                        if let Ok(mut tiles) = pipeline.tiles.lock() {
+                            tiles.set(&peer, decoded.clone());
+                        }
+                    }
+                }
                 if let Ok(mut guard) = pipeline.remote_video.lock() {
                     *guard = Some(decoded);
                 }
@@ -917,7 +1470,25 @@ async fn remote_video_decode_loop(
             }
         }
         #[cfg(target_os = "android")]
-        handle_remote_video_frame_android(&pipeline, &mut vp8_decoder, &frame);
+        if let Some(decoded) =
+            decode_remote_video_frame_android(&pipeline, &mut vp8_decoder, &frame)
+        {
+            if pipeline.group_mixing.load(Ordering::Acquire) {
+                let peer = pipeline
+                    .primary_peer
+                    .lock()
+                    .map_or_else(|_| String::new(), |guard| guard.clone());
+                if !peer.is_empty() {
+                    if let Ok(mut tiles) = pipeline.tiles.lock() {
+                        tiles.set(&peer, decoded.clone());
+                    }
+                }
+            }
+            if let Ok(mut guard) = pipeline.remote_video.lock() {
+                *guard = Some(decoded);
+            }
+            pipeline.remote_video_seq.fetch_add(1, Ordering::Release);
+        }
     }
 }
 
@@ -937,11 +1508,11 @@ async fn remote_video_decode_loop(
 /// (unknown colour format) are counted as errors, so a black
 /// remote video shows up in the counters instead of vanishing.
 #[cfg(target_os = "android")]
-fn handle_remote_video_frame_android(
+fn decode_remote_video_frame_android(
     pipeline: &MediaPipeline,
     decoder: &mut Option<Vp8Decoder>,
     frame: &[u8],
-) {
+) -> Option<VideoFrame> {
     // Whether the decoder has seen a keyframe yet, read before
     // decoding (the decode below may configure it).
     let had_keyframe = decoder.as_ref().is_some_and(|codec| codec.is_configured());
@@ -951,15 +1522,12 @@ fn handle_remote_video_frame_android(
             pipeline
                 .remote_video_decoded
                 .fetch_add(1, Ordering::Release);
-            if let Ok(mut guard) = pipeline.remote_video.lock() {
-                *guard = Some(VideoFrame {
-                    width: decoded.width,
-                    height: decoded.height,
-                    format: "RGBA".to_string(),
-                    data: decoded.rgba,
-                });
-            }
-            pipeline.remote_video_seq.fetch_add(1, Ordering::Release);
+            return Some(VideoFrame {
+                width: decoded.width,
+                height: decoded.height,
+                format: "RGBA".to_string(),
+                data: decoded.rgba,
+            });
         }
         Some(Ok(None)) => {
             // No output yet: an interframe before any keyframe
@@ -988,6 +1556,220 @@ fn handle_remote_video_frame_android(
         pipeline
             .remote_video_errors
             .fetch_add(dropped, Ordering::Release);
+    }
+    None
+}
+
+/// Write one VP8 fragment to every group fan-out video
+/// track (per-track SSRC + sequence, shared timestamp and
+/// marker). The encoder ran once; this is packet copies.
+fn fanout_video_fragment(
+    pipeline: &MediaPipeline,
+    fragment: &Bytes,
+    marker: bool,
+    timestamp: u32,
+    runtime: &tokio::runtime::Handle,
+) {
+    let Ok(mut guard) = pipeline.fanout_video.lock() else {
+        return;
+    };
+    for leg in guard.iter_mut() {
+        let packet = RtpPacket {
+            header: RtpHeader {
+                version: 2,
+                padding: false,
+                extension: false,
+                marker,
+                payload_type: VP8_PAYLOAD_TYPE,
+                sequence_number: leg.sequence,
+                timestamp,
+                ssrc: leg.ssrc,
+                csrc: Vec::new(),
+                extension_profile: 0,
+                extensions: Vec::new(),
+                extensions_padding: 0,
+            },
+            payload: fragment.clone(),
+        };
+        leg.sequence = leg.sequence.wrapping_add(1);
+        if runtime.block_on(leg.track.write_rtp(packet)).is_ok() {
+            pipeline
+                .group_fanout_packets
+                .fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
+/// Group mixer tick: every 20 ms, mix one frame from all
+/// legs and play it. Runs only while group mixing is live;
+/// silence ticks play nothing.
+async fn mixer_loop(pipeline: Arc<MediaPipeline>) {
+    let (speaker_rate, speaker_channels) = pipeline
+        .speaker
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .map_or((OPUS_SAMPLE_RATE, 2), |speaker| {
+            (speaker.output_sample_rate(), speaker.output_channels())
+        });
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(20));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    while !pipeline.is_stopped() {
+        tick.tick().await;
+        if !pipeline.group_mixing.load(Ordering::Acquire) {
+            continue;
+        }
+        let mixed = pipeline
+            .mixer
+            .lock()
+            .ok()
+            .and_then(|mut mixer| mixer.mix_frame());
+        let Some(pcm) = mixed else { continue };
+        let speaker = pipeline.speaker.lock().ok().and_then(|guard| guard.clone());
+        let Some(speaker) = speaker else { continue };
+        if let Ok(mut echo) = pipeline.echo.lock() {
+            echo.push_reference(&pcm);
+        }
+        let pcm = resample_from_48k_stereo(&pcm, speaker_rate, speaker_channels);
+        match speaker.play_pcm(&pcm) {
+            Ok(()) => {
+                pipeline.remote_audio_played.fetch_add(1, Ordering::Release);
+            }
+            Err(error) => {
+                pipeline
+                    .speaker_playback_errors
+                    .fetch_add(1, Ordering::Release);
+                pipeline.set_error(format!("speaker playback failed: {error}"));
+            }
+        }
+    }
+}
+
+/// One extra group leg's remote media: Opus decode into the
+/// mixer, VP8 reassembly to the leg's decode task. Mirrors
+/// `remote_media_loop` minus the speaker — the mixer tick
+/// owns playback for every leg including the primary.
+async fn leg_media_loop(
+    pipeline: Arc<MediaPipeline>,
+    peer_id: String,
+    sink: RemoteTrackSink,
+    video_frame_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+) {
+    let Ok(mut opus) = OpusAudio::new() else {
+        pipeline.set_error("Opus decoder could not be created for a group leg".to_string());
+        return;
+    };
+    let mut assembler = Vp8FrameAssembler::new();
+    // Every leg gets its own adaptive jitter buffer and
+    // concealment: one leg's jitter must not delay or
+    // hole another leg's voice in the mix.
+    let mut jitter = JitterBuffer::new();
+    let mut synthetic_sequence: u16 = 0;
+    let started = std::time::Instant::now();
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(20));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    while !pipeline.is_stopped() {
+        tokio::select! {
+            received = sink.recv() => {
+                let Some(received) = received else {
+                    return;
+                };
+                if received.kind == "video" {
+                    pipeline.remote_video_frames.fetch_add(1, Ordering::Release);
+                    pipeline
+                        .remote_video_bytes
+                        .fetch_add(received.payload.len() as u64, Ordering::Release);
+                    if let Some(frame) = assembler.feed(&received.payload) {
+                        match video_frame_tx.try_send(frame) {
+                            Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
+                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                pipeline
+                                    .remote_video_decode_dropped
+                                    .fetch_add(1, Ordering::Release);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if received.kind != "audio" {
+                    continue;
+                }
+                let sequence = received.sequence.unwrap_or(synthetic_sequence);
+                synthetic_sequence = sequence.wrapping_add(1);
+                #[allow(clippy::cast_possible_truncation)]
+                let arrival_ms = started.elapsed().as_millis() as u64;
+                jitter.push(sequence, received.payload, arrival_ms);
+            }
+            _ = tick.tick() => {
+                #[allow(clippy::cast_possible_truncation)]
+                let now_ms = started.elapsed().as_millis() as u64;
+                let Some(pcm) = playout_pcm(&pipeline, &mut jitter, &mut opus, now_ms, false)
+                else {
+                    continue;
+                };
+                if let Ok(mut mixer) = pipeline.mixer.lock() {
+                    mixer.set_peer_volume(&peer_id, pipeline.peer_volume(&peer_id));
+                    mixer.push(&peer_id, pcm);
+                }
+            }
+        }
+    }
+}
+
+/// One extra group leg's VP8 decode task: decoded frames go
+/// to that peer's tile (and nowhere else — tiles never
+/// overwrite each other).
+async fn leg_video_decode_loop(
+    pipeline: Arc<MediaPipeline>,
+    peer_id: String,
+    mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+) {
+    #[cfg(not(target_os = "android"))]
+    let mut vp8_decoder = Vp8Decoder::new();
+    #[cfg(target_os = "android")]
+    let mut vp8_decoder = match Vp8Decoder::new() {
+        Ok(decoder) => Some(decoder),
+        Err(error) => {
+            pipeline.set_error(format!("VP8 decoder unavailable for a group leg: {error}"));
+            None
+        }
+    };
+    while !pipeline.is_stopped() {
+        let Some(frame) = rx.recv().await else {
+            return;
+        };
+        #[cfg(not(target_os = "android"))]
+        match vp8_decoder.decode(&frame) {
+            Ok(Some(decoded)) => {
+                pipeline
+                    .remote_video_decoded
+                    .fetch_add(1, Ordering::Release);
+                if let Ok(mut tiles) = pipeline.tiles.lock() {
+                    tiles.set(&peer_id, decoded);
+                }
+            }
+            Ok(None) => {
+                pipeline
+                    .remote_video_decoded
+                    .fetch_add(1, Ordering::Release);
+            }
+            Err(Vp8DecodeError::NeedKeyframe) => {
+                pipeline
+                    .remote_video_needs_keyframe
+                    .fetch_add(1, Ordering::Release);
+            }
+            Err(_) => {
+                pipeline.remote_video_errors.fetch_add(1, Ordering::Release);
+            }
+        }
+        #[cfg(target_os = "android")]
+        if let Some(decoded) =
+            decode_remote_video_frame_android(&pipeline, &mut vp8_decoder, &frame)
+        {
+            if let Ok(mut tiles) = pipeline.tiles.lock() {
+                tiles.set(&peer_id, decoded);
+            }
+        }
     }
 }
 
@@ -1060,6 +1842,24 @@ impl VideoTrackSender {
                 }
             }
         }
+        // Adaptive retarget: a material bitrate change (>25%)
+        // reconfigures the encoder; small wobble does not
+        // (desktop rebuild / Android parameter churn).
+        let desired_bps = if video.max_bitrate_kbps == 0 {
+            2_000_000
+        } else {
+            video.max_bitrate_kbps.saturating_mul(1000)
+        };
+        if let Some(encoder) = self.encoder.as_mut() {
+            let current = encoder.bitrate_bps();
+            let material =
+                current == 0 || desired_bps.abs_diff(current) * 4 > current.max(desired_bps);
+            if material && desired_bps != current {
+                if let Err(error) = encoder.set_bitrate_bps(desired_bps) {
+                    pipeline.set_error(format!("VP8 bitrate change failed: {error}"));
+                }
+            }
+        }
         let Some(encoder) = self.encoder.as_mut() else {
             return;
         };
@@ -1095,12 +1895,19 @@ impl VideoTrackSender {
                     extensions: Vec::new(),
                     extensions_padding: 0,
                 },
-                payload: fragment,
+                payload: fragment.clone(),
             };
             self.sequence = self.sequence.wrapping_add(1);
             if runtime.block_on(self.track.write_rtp(packet)).is_ok() {
                 pipeline.sent_video_packets.fetch_add(1, Ordering::Release);
             }
+            fanout_video_fragment(
+                pipeline,
+                &fragment,
+                index + 1 == count,
+                self.timestamp,
+                runtime,
+            );
         }
         self.timestamp = self.timestamp.wrapping_add(VP8_CLOCK_RATE / fps.max(1));
         pipeline.sent_video_frames.fetch_add(1, Ordering::Release);
@@ -1199,6 +2006,24 @@ impl VideoTrackSender {
                 }
             }
         }
+        // Adaptive retarget: a material bitrate change (>25%)
+        // reconfigures the encoder; small wobble does not
+        // (desktop rebuild / Android parameter churn).
+        let desired_bps = if video.max_bitrate_kbps == 0 {
+            2_000_000
+        } else {
+            video.max_bitrate_kbps.saturating_mul(1000)
+        };
+        if let Some(encoder) = self.encoder.as_mut() {
+            let current = encoder.bitrate_bps();
+            let material =
+                current == 0 || desired_bps.abs_diff(current) * 4 > current.max(desired_bps);
+            if material && desired_bps != current {
+                if let Err(error) = encoder.set_bitrate_bps(desired_bps) {
+                    pipeline.set_error(format!("VP8 bitrate change failed: {error}"));
+                }
+            }
+        }
         let Some(encoder) = self.encoder.as_mut() else {
             return;
         };
@@ -1246,12 +2071,19 @@ impl VideoTrackSender {
                         extensions: Vec::new(),
                         extensions_padding: 0,
                     },
-                    payload: fragment,
+                    payload: fragment.clone(),
                 };
                 self.sequence = self.sequence.wrapping_add(1);
                 if runtime.block_on(self.track.write_rtp(packet)).is_ok() {
                     pipeline.sent_video_packets.fetch_add(1, Ordering::Release);
                 }
+                fanout_video_fragment(
+                    pipeline,
+                    &fragment,
+                    index + 1 == count,
+                    self.timestamp,
+                    runtime,
+                );
             }
             pipeline.sent_video_frames.fetch_add(1, Ordering::Release);
         }
@@ -1304,6 +2136,10 @@ fn video_loop(
     // system screen-capture dialog (on Android there is no
     // callback for that — the activity just finishes).
     let mut screen_opened_at: Option<std::time::Instant> = None;
+    // Adaptive pacing: when the last frame was sent, so a
+    // lower rung's fps actually reduces the send rate instead
+    // of only relabelling it.
+    let mut last_video_sent: Option<std::time::Instant> = None;
     let mut screen_frames: u64 = 0;
     let mut screen_timeout_reported = false;
     while !pipeline.is_stopped() {
@@ -1425,20 +2261,49 @@ fn video_loop(
                     screen_frames = screen_frames.saturating_add(1);
                 }
                 if let Some(sender) = video_sender.as_mut() {
-                    // Screen frames arrive at display size:
-                    // scale them down to the call's tier before
-                    // encoding, so a 4K display does not ask
-                    // the software encoder for 4K (see
-                    // `scale_rgba_to_fit`). Camera frames are
-                    // already at the negotiated capture size.
-                    let scaled =
-                        if source_is_screen && (frame.width > width || frame.height > height) {
-                            Some(crate::video::scale_rgba_to_fit(&frame, width, height))
+                    // Adaptive ladder: rung box + fps + bitrate
+                    // override the static tier; audio-only rung
+                    // sends no video (preview below still runs).
+                    let adaptation = pipeline.current_adaptation();
+                    let audio_only = adaptation.is_some_and(|a| a.decision.rung_index == 0);
+                    let (box_width, box_height, send_fps) = match adaptation {
+                        Some(a) if a.decision.rung_index > 0 => (
+                            a.decision.rung.width.min(width).max(2),
+                            a.decision.rung.height.min(height).max(2),
+                            a.decision.fps.clamp(1, fps.max(1)),
+                        ),
+                        _ => (width, height, fps),
+                    };
+                    let pace_ok = last_video_sent.is_none_or(|last| {
+                        last.elapsed()
+                            >= std::time::Duration::from_millis(u64::from(1000 / send_fps.max(1)))
+                    });
+                    if !audio_only && pace_ok {
+                        last_video_sent = Some(std::time::Instant::now());
+                        // Scale down to the rung/tier box before
+                        // encoding (screen frames arrive at
+                        // display size; camera frames at capture
+                        // size, which a downgrade must shrink).
+                        // Even dimensions: VP8 encoders need them.
+                        let even_w = box_width & !1;
+                        let even_h = box_height & !1;
+                        let scaled = if frame.format == "RGBA"
+                            && (frame.width > even_w || frame.height > even_h)
+                        {
+                            Some(crate::video::scale_rgba_to_fit(&frame, even_w, even_h))
                         } else {
                             None
                         };
-                    let to_send = scaled.as_ref().unwrap_or(&frame);
-                    sender.send(&pipeline, to_send, &config.video, fps, runtime);
+                        let to_send = scaled.as_ref().unwrap_or(&frame);
+                        let mut send_config = config.video;
+                        if let Some(a) = adaptation {
+                            send_config.max_bitrate_kbps =
+                                u32::try_from(a.decision.target_video_bitrate_bps / 1000)
+                                    .unwrap_or(0)
+                                    .max(1);
+                        }
+                        sender.send(&pipeline, to_send, &send_config, send_fps, runtime);
+                    }
                 }
                 if let Ok(mut preview) = pipeline.local_preview.lock() {
                     *preview = Some(frame);
@@ -1553,13 +2418,9 @@ fn resample_pcm(
                 let in_channel = out_channel.min(in_channels - 1);
                 sample_at(pcm, in_channels, index, in_channel, next, frac)
             };
-            out.push(i16::try_from(sample).unwrap_or({
-                if sample < 0 {
-                    i16::MIN
-                } else {
-                    i16::MAX
-                }
-            }));
+            out.push(
+                i16::try_from(sample).unwrap_or({ if sample < 0 { i16::MIN } else { i16::MAX } }),
+            );
         }
     }
     out
@@ -1729,11 +2590,14 @@ mod tests {
         });
         let mut opus = OpusAudio::new().unwrap();
         let packet = opus.encode_pcm(&vec![0i16; 960 * 2]).unwrap();
-        sender.send(("audio".to_string(), packet)).await.unwrap();
+        sender
+            .send(crate::webrtc::RemoteTrackPayload::new("audio", packet))
+            .await
+            .unwrap();
         // One undecodable payload (invalid Opus TOC byte):
         // counted as a decode error, never as a frame.
         sender
-            .send(("audio".to_string(), vec![0xFF]))
+            .send(crate::webrtc::RemoteTrackPayload::new("audio", vec![0xFF]))
             .await
             .unwrap();
         let start = std::time::Instant::now();
@@ -1767,7 +2631,10 @@ mod tests {
         });
         let mut opus = OpusAudio::new().unwrap();
         let packet = opus.encode_pcm(&vec![0i16; 960 * 2]).unwrap();
-        sender.send(("audio".to_string(), packet)).await.unwrap();
+        sender
+            .send(crate::webrtc::RemoteTrackPayload::new("audio", packet))
+            .await
+            .unwrap();
         let start = std::time::Instant::now();
         while start.elapsed() < std::time::Duration::from_secs(5) {
             if pipeline.stats().remote_audio_played >= 1 {
@@ -1782,6 +2649,75 @@ mod tests {
         let recorded = recorded.lock().expect("test speaker lock");
         assert_eq!(recorded.len(), 960 * 2);
         assert!(recorded.iter().all(|&s| s.abs() < 1000));
+        pipeline.stop();
+        handle.abort();
+    }
+
+    /// Loss concealment + per-peer volume through the real
+    /// remote loop: a dropped sequence number is concealed
+    /// (FEC/PLC), not a hole, and a muted peer volume
+    /// silences playback without stopping the stream.
+    #[tokio::test]
+    async fn pipeline_conceals_loss_and_applies_peer_volume() {
+        let speaker = Arc::new(FakeSpeaker::new());
+        let recorded = speaker.recorded();
+        let pipeline = MediaPipeline::new_for_test();
+        pipeline.set_primary_peer("peer-a");
+        pipeline.set_peer_volume("peer-a", 0.0);
+        assert_eq!(pipeline.peer_volume("peer-a"), 0.0);
+        let sink = RemoteTrackSink::new();
+        let sender = sink.sender();
+        let (video_frame_tx, video_frame_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
+        drop(video_frame_rx);
+        let loop_pipeline = Arc::clone(&pipeline);
+        let speaker_for_loop = Arc::clone(&speaker) as Arc<dyn SpeakerSink>;
+        let handle = tokio::spawn(async move {
+            remote_media_loop(loop_pipeline, sink, Some(speaker_for_loop), video_frame_tx).await;
+        });
+        let mut opus = OpusAudio::new().unwrap();
+        opus.set_expected_loss_percent(20).unwrap();
+        let tone: Vec<i16> = (0i16..960)
+            .flat_map(|n| {
+                let phase = f32::from(n) * 440.0 * 2.0 * std::f32::consts::PI / 48_000.0;
+                #[allow(clippy::cast_possible_truncation)]
+                let sample = (phase.sin() * 12_000.0) as i16;
+                [sample, sample]
+            })
+            .collect();
+        // Sequences 0,1,3,4,5 — 2 is lost on the wire.
+        for sequence in [0u16, 1, 3, 4, 5] {
+            let packet = opus.encode_pcm(&tone).unwrap();
+            sender
+                .send(crate::webrtc::RemoteTrackPayload::with_rtp(
+                    "audio",
+                    packet,
+                    sequence,
+                    u32::from(sequence) * 960,
+                ))
+                .await
+                .unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(5) {
+            let stats = pipeline.stats();
+            if stats.remote_audio_concealed >= 1 && stats.remote_audio_played >= 6 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let stats = pipeline.stats();
+        assert_eq!(stats.remote_audio_frames, 5, "stats: {stats:?}");
+        assert!(stats.remote_audio_concealed >= 1, "stats: {stats:?}");
+        assert!(stats.remote_audio_played >= 6, "stats: {stats:?}");
+        // Volume 0: the loud tone played as silence.
+        let recorded = recorded.lock().expect("test speaker lock");
+        assert!(!recorded.is_empty());
+        assert!(
+            recorded.iter().all(|s| s.abs() < 100),
+            "muted peer volume must silence playback"
+        );
+        drop(recorded);
         pipeline.stop();
         handle.abort();
     }
@@ -1813,7 +2749,10 @@ mod tests {
         // is silent.
         let mut opus = OpusAudio::new().unwrap();
         let packet = opus.encode_pcm(&vec![0i16; 960 * 2]).unwrap();
-        sender.send(("audio".to_string(), packet)).await.unwrap();
+        sender
+            .send(crate::webrtc::RemoteTrackPayload::new("audio", packet))
+            .await
+            .unwrap();
         let start = std::time::Instant::now();
         while start.elapsed() < std::time::Duration::from_secs(5) {
             if pipeline.stats().remote_audio_frames >= 1 {
@@ -1854,7 +2793,10 @@ mod tests {
         let mut payloader = rtc::rtp::codec::vp8::Vp8Payloader::default();
         let mut source = TestPatternSource::new(320, 240);
         sender
-            .send(("audio".to_string(), audio_packet.clone()))
+            .send(crate::webrtc::RemoteTrackPayload::new(
+                "audio",
+                audio_packet.clone(),
+            ))
             .await
             .unwrap();
         for _ in 0..2 {
@@ -1865,18 +2807,27 @@ mod tests {
                 .unwrap();
             for fragment in fragments {
                 sender
-                    .send(("video".to_string(), fragment.to_vec()))
+                    .send(crate::webrtc::RemoteTrackPayload::new(
+                        "video",
+                        fragment.to_vec(),
+                    ))
                     .await
                     .unwrap();
             }
             sender
-                .send(("audio".to_string(), audio_packet.clone()))
+                .send(crate::webrtc::RemoteTrackPayload::new(
+                    "audio",
+                    audio_packet.clone(),
+                ))
                 .await
                 .unwrap();
         }
         for _ in 0..3 {
             sender
-                .send(("audio".to_string(), audio_packet.clone()))
+                .send(crate::webrtc::RemoteTrackPayload::new(
+                    "audio",
+                    audio_packet.clone(),
+                ))
                 .await
                 .unwrap();
         }
@@ -1940,9 +2891,15 @@ mod tests {
         // One real Opus packet (20 ms silence) + one video payload.
         let mut opus = OpusAudio::new().unwrap();
         let packet = opus.encode_pcm(&vec![0i16; 960 * 2]).unwrap();
-        sender.send(("audio".to_string(), packet)).await.unwrap();
         sender
-            .send(("video".to_string(), vec![0u8; 128]))
+            .send(crate::webrtc::RemoteTrackPayload::new("audio", packet))
+            .await
+            .unwrap();
+        sender
+            .send(crate::webrtc::RemoteTrackPayload::new(
+                "video",
+                vec![0u8; 128],
+            ))
             .await
             .unwrap();
         let start = std::time::Instant::now();
@@ -1993,7 +2950,10 @@ mod tests {
                 .unwrap();
             for fragment in fragments {
                 sender
-                    .send(("video".to_string(), fragment.to_vec()))
+                    .send(crate::webrtc::RemoteTrackPayload::new(
+                        "video",
+                        fragment.to_vec(),
+                    ))
                     .await
                     .unwrap();
             }
@@ -2058,7 +3018,10 @@ mod tests {
                 .unwrap();
             for fragment in fragments {
                 sender
-                    .send(("video".to_string(), fragment.to_vec()))
+                    .send(crate::webrtc::RemoteTrackPayload::new(
+                        "video",
+                        fragment.to_vec(),
+                    ))
                     .await
                     .unwrap();
             }
@@ -2142,7 +3105,10 @@ mod tests {
                 .unwrap()
             {
                 sender
-                    .send(("video".to_string(), fragment.to_vec()))
+                    .send(crate::webrtc::RemoteTrackPayload::new(
+                        "video",
+                        fragment.to_vec(),
+                    ))
                     .await
                     .unwrap();
             }
@@ -2177,7 +3143,10 @@ mod tests {
                 .unwrap()
             {
                 sender
-                    .send(("video".to_string(), fragment.to_vec()))
+                    .send(crate::webrtc::RemoteTrackPayload::new(
+                        "video",
+                        fragment.to_vec(),
+                    ))
                     .await
                     .unwrap();
             }
@@ -2247,7 +3216,10 @@ mod tests {
                 .unwrap();
             for fragment in fragments {
                 sender
-                    .send(("video".to_string(), fragment.to_vec()))
+                    .send(crate::webrtc::RemoteTrackPayload::new(
+                        "video",
+                        fragment.to_vec(),
+                    ))
                     .await
                     .unwrap();
             }
@@ -2415,5 +3387,28 @@ mod tests {
         );
         pipeline.stop();
         pc.close().await.unwrap();
+    }
+    #[test]
+    fn applied_adaptation_is_visible_in_stats() {
+        use crate::adaptive::{AdaptiveController, AdaptivePolicy, CallContext, StatsSample};
+        let pipeline = MediaPipeline::new_for_test();
+        assert_eq!(pipeline.stats().adaptive_rung, None);
+        let mut controller = AdaptiveController::new(AdaptivePolicy::default());
+        let sample = StatsSample {
+            taken_at_ms: 0,
+            available_outgoing_bps: Some(500_000),
+            ..StatsSample::default()
+        };
+        let decision = controller.update(&sample, &CallContext::default());
+        pipeline.apply_adaptation(decision, Some(80));
+        let stats = pipeline.stats();
+        assert_eq!(stats.adaptive_rung, Some(decision.rung_index));
+        assert_eq!(stats.adaptive_audio_bps, decision.target_audio_bitrate_bps);
+        assert_eq!(stats.adaptive_video_bps, decision.target_video_bitrate_bps);
+        assert_eq!(
+            pipeline.current_adaptation().unwrap().loss_permille,
+            Some(80)
+        );
+        pipeline.stop();
     }
 }

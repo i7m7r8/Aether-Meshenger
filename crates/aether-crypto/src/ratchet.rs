@@ -6,8 +6,10 @@
 //!   triggers a root-key ratchet.
 //! - A symmetric ratchet over HKDF-SHA-256: each chain step derives a
 //!   fresh message key and the next chain key.
-//! - Headers are encrypted: each chain has a header key derived from
-//!   the root key before the chain was created, and the 40-byte header
+//! - Headers are encrypted: each chain has a direction-separated
+//!   header key (initiator->responder and responder->initiator keys
+//!   differ, audit H1) derived from the root key before the chain was
+//!   created, and the 40-byte header
 //!   is ChaCha20-Poly1305 encrypted under it. Message bodies are
 //!   ChaCha20-Poly1305 AEAD, AAD-bound to the encrypted header.
 //! - Out-of-order delivery: a bounded skipped-message store (1000 keys,
@@ -31,7 +33,6 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -144,12 +145,53 @@ impl RatchetMessage {
     }
 }
 
-/// Header key for a chain created from `root_key`: the header key is
-/// derived from the root key *before* the chain was created, so the
-/// peer can decrypt the first headers of a new chain before it learns
-/// the new DH public key (which is inside the encrypted header).
-fn header_key(root_key: &[u8; 32]) -> [u8; 32] {
-    derive_key(root_key, b"", b"aether header v1")
+/// Direction a header travels. Header keys are separated by
+/// direction (audit H1): the initiator->responder header key differs
+/// from the responder->initiator one, so a reflected message's header
+/// cannot authenticate under the sender's own receiving keys. The v2
+/// labels intentionally break wire compatibility with the shared v1
+/// header key; both peers must run v2.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeaderDirection {
+    InitiatorToResponder,
+    ResponderToInitiator,
+}
+
+impl HeaderDirection {
+    fn initial_info(self) -> &'static [u8] {
+        match self {
+            Self::InitiatorToResponder => b"aether header initial initiator->responder v2",
+            Self::ResponderToInitiator => b"aether header initial responder->initiator v2",
+        }
+    }
+
+    fn info(self) -> &'static [u8] {
+        match self {
+            Self::InitiatorToResponder => b"aether header initiator->responder v2",
+            Self::ResponderToInitiator => b"aether header responder->initiator v2",
+        }
+    }
+}
+
+/// Header key for a chain created from `root_key` in `direction`:
+/// the header key is derived from the root key *before* the chain was
+/// created, so the peer can decrypt the first headers of a new chain
+/// before it learns the new DH public key (which is inside the
+/// encrypted header). The sender's sending direction is the peer's
+/// receiving direction, so both sides derive the same key for a
+/// chain while the opposite direction's key stays distinct.
+fn header_key(root_key: &[u8; 32], direction: HeaderDirection) -> [u8; 32] {
+    derive_key(root_key, b"", direction.info())
+}
+
+/// Header key for the *initial* chain in `direction`, derived from
+/// the handshake shared secret under a distinct label. This matters
+/// for rotation hygiene (audit H1): the first rotated chain's header
+/// key is `header_key(root_before_rotation, direction)`, so if the
+/// initial chain also used that derivation the first rotation would
+/// reuse the initial header key unchanged.
+fn initial_header_key(shared_secret: &[u8; 32], direction: HeaderDirection) -> [u8; 32] {
+    derive_key(shared_secret, b"", direction.initial_info())
 }
 
 /// One symmetric-ratchet step: derive the message key for this step and
@@ -162,7 +204,11 @@ fn step_chain_keys(chain_key: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
 }
 
 /// Double Ratchet state for one peer session.
-#[derive(Clone)]
+///
+/// Deliberately not `Clone` (audit M4): duplicating live ratchet
+/// state would fork the chains and reuse message keys. The only
+/// copy ever made is the private trial copy inside
+/// [`Ratchet::decrypt`], which is committed or discarded atomically.
 pub struct Ratchet {
     root_key: [u8; 32],
     sending_chain_key: Option<[u8; 32]>,
@@ -208,13 +254,23 @@ impl Ratchet {
                 derive_key(&root_key, b"", b"aether chain initiator->responder v1"),
             )
         };
-        let header = header_key(&root_key);
+        let (sending_direction, receiving_direction) = if initiator {
+            (
+                HeaderDirection::InitiatorToResponder,
+                HeaderDirection::ResponderToInitiator,
+            )
+        } else {
+            (
+                HeaderDirection::ResponderToInitiator,
+                HeaderDirection::InitiatorToResponder,
+            )
+        };
         Self {
             root_key,
             sending_chain_key: Some(sending),
             receiving_chain_key: Some(receiving),
-            sending_header_key: Some(header),
-            receiving_header_key: Some(header),
+            sending_header_key: Some(initial_header_key(shared_secret, sending_direction)),
+            receiving_header_key: Some(initial_header_key(shared_secret, receiving_direction)),
             previous_receiving_header_key: None,
             send_number: 0,
             recv_number: 0,
@@ -245,6 +301,51 @@ impl Ratchet {
             b"aether chain responder->initiator v1"
         } else {
             b"aether chain initiator->responder v1"
+        }
+    }
+
+    /// Direction our sent headers travel (the peer's receiving
+    /// direction).
+    fn sending_direction(&self) -> HeaderDirection {
+        if self.initiator {
+            HeaderDirection::InitiatorToResponder
+        } else {
+            HeaderDirection::ResponderToInitiator
+        }
+    }
+
+    /// Direction headers we receive travel (the peer's sending
+    /// direction).
+    fn receiving_direction(&self) -> HeaderDirection {
+        if self.initiator {
+            HeaderDirection::ResponderToInitiator
+        } else {
+            HeaderDirection::InitiatorToResponder
+        }
+    }
+
+    /// Private trial copy for [`Ratchet::decrypt`] (audit C3/M4).
+    /// This is the only way ratchet state is ever duplicated, and the
+    /// copy is either committed wholesale on AEAD success or dropped;
+    /// it must never escape as a second live session.
+    fn clone_state(&self) -> Self {
+        Self {
+            root_key: self.root_key,
+            sending_chain_key: self.sending_chain_key,
+            receiving_chain_key: self.receiving_chain_key,
+            sending_header_key: self.sending_header_key,
+            receiving_header_key: self.receiving_header_key,
+            previous_receiving_header_key: self.previous_receiving_header_key,
+            send_number: self.send_number,
+            recv_number: self.recv_number,
+            previous_chain_length: self.previous_chain_length,
+            dh_secret: self.dh_secret.clone(),
+            dh_public: self.dh_public,
+            remote_public: self.remote_public,
+            previous_remote_public: self.previous_remote_public,
+            skipped_keys: self.skipped_keys.clone(),
+            skipped_order: self.skipped_order.clone(),
+            initiator: self.initiator,
         }
     }
 
@@ -317,8 +418,8 @@ impl Ratchet {
         // The header key for the new chain comes from the root key
         // before this rotation, so the peer can decrypt the first
         // headers of the new chain (see `header_key`).
-        let new_header_key = header_key(&self.root_key);
-        self.dh_secret = StaticSecret::random_from_rng(OsRng);
+        let new_header_key = header_key(&self.root_key, self.sending_direction());
+        self.dh_secret = StaticSecret::random();
         self.dh_public = *PublicKey::from(&self.dh_secret).as_bytes();
         let dh_shared = self.dh_secret.diffie_hellman(&remote_pk);
         self.root_key = derive_key(
@@ -338,7 +439,7 @@ impl Ratchet {
     fn step_receiving_chain(&mut self, remote_public: [u8; 32]) {
         let remote_pk = PublicKey::from(remote_public);
         let dh_shared = self.dh_secret.diffie_hellman(&remote_pk);
-        let new_header_key = header_key(&self.root_key);
+        let new_header_key = header_key(&self.root_key, self.receiving_direction());
         self.root_key = derive_key(
             &[self.root_key.as_slice(), dh_shared.as_bytes()].concat(),
             b"",
@@ -503,7 +604,7 @@ impl Ratchet {
         for key in [
             self.receiving_header_key,
             self.previous_receiving_header_key,
-            Some(header_key(&self.root_key)),
+            Some(header_key(&self.root_key, self.receiving_direction())),
         ]
         .into_iter()
         .flatten()
@@ -575,7 +676,7 @@ impl Ratchet {
         // on a trial copy and commit only on AEAD success, so a
         // corrupted, tampered or reflected message can never advance
         // or destroy the live session state.
-        let mut trial = self.clone();
+        let mut trial = self.clone_state();
         let plaintext = trial.decrypt_inner(message, associated_data)?;
         *self = trial;
         Ok(plaintext)
@@ -588,10 +689,12 @@ impl Ratchet {
         associated_data: &[u8],
     ) -> Result<Vec<u8>> {
         let header = self.decrypt_header(message, associated_data)?;
-        // Reflection: a header naming our own DH public key is our own
-        // message bounced back at us (header keys are currently shared
-        // between directions, audit H1). An honest peer never sends
-        // our keypair, so reject instead of treating it as a rotation.
+        // Reflection defence in depth: direction-separated header
+        // keys (audit H1) already stop our own header authenticating
+        // here, but if one ever does (for example a future key-schedule
+        // change), a header naming our own DH public key is our own
+        // message bounced back at us. An honest peer never sends our
+        // keypair, so reject instead of treating it as a rotation.
         if header.dh_public == self.dh_public {
             return Err(CryptoError::VerificationFailed(
                 "ratchet header names our own DH public key (reflected message)".into(),
@@ -684,8 +787,8 @@ mod tests {
     fn pair() -> (Ratchet, Ratchet) {
         // Two static DH keys, exchanged out of band, plus a shared secret
         // from the hybrid KEM handshake.
-        let a_secret = StaticSecret::random_from_rng(OsRng);
-        let b_secret = StaticSecret::random_from_rng(OsRng);
+        let a_secret = StaticSecret::random();
+        let b_secret = StaticSecret::random();
         let a_pub = *PublicKey::from(&a_secret).as_bytes();
         let b_pub = *PublicKey::from(&b_secret).as_bytes();
         let shared = [7u8; 32];
@@ -809,8 +912,8 @@ mod tests {
         // device has its own DH keypair; the sender holds the matching
         // initiator side for each.
         let make_session = |shared: &[u8; 32]| {
-            let a_secret = StaticSecret::random_from_rng(OsRng);
-            let b_secret = StaticSecret::random_from_rng(OsRng);
+            let a_secret = StaticSecret::random();
+            let b_secret = StaticSecret::random();
             let a_pub = *PublicKey::from(&a_secret).as_bytes();
             let b_pub = *PublicKey::from(&b_secret).as_bytes();
             (
@@ -951,5 +1054,34 @@ mod tests {
         bad.ciphertext[last] ^= 1;
         assert!(b.decrypt(&bad, b"").is_err());
         assert_eq!(b.decrypt(&m0, b"").unwrap(), b"zero");
+    }
+
+    /// Audit H1: header keys are direction-separated. Each side's
+    /// sending key equals the peer's receiving key, the two
+    /// directions differ, and that stays true across a rotation.
+    #[test]
+    fn ratchet_header_keys_are_direction_separated() {
+        let (mut a, mut b) = pair();
+        assert_ne!(a.sending_header_key, a.receiving_header_key);
+        assert_ne!(b.sending_header_key, b.receiving_header_key);
+        assert_eq!(a.sending_header_key, b.receiving_header_key);
+        assert_eq!(b.sending_header_key, a.receiving_header_key);
+        let alice_initial_sending = a.sending_header_key;
+        // Rotate Alice: her new sending header key must match the
+        // receiving key Bob derives when he steps his chain, and
+        // still differ from Alice's receiving key.
+        a.rotate();
+        let msg = a.encrypt(b"rotated", b"").unwrap();
+        assert_eq!(b.decrypt(&msg, b"").unwrap(), b"rotated");
+        assert_eq!(a.sending_header_key, b.receiving_header_key);
+        assert_ne!(a.sending_header_key, a.receiving_header_key);
+        // First rotation must not reuse the initial header key (H1).
+        assert_ne!(a.sending_header_key, alice_initial_sending);
+        // And the reverse rotation.
+        b.rotate();
+        let reply = b.encrypt(b"bob rotated", b"").unwrap();
+        assert_eq!(a.decrypt(&reply, b"").unwrap(), b"bob rotated");
+        assert_eq!(b.sending_header_key, a.receiving_header_key);
+        assert_ne!(b.sending_header_key, b.receiving_header_key);
     }
 }

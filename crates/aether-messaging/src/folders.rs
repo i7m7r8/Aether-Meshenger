@@ -11,7 +11,7 @@
 //! it again when a new message arrives (that wiring lives in the
 //! session layer, not here).
 
-use aether_store::{records::ConversationRecord, Store};
+use aether_store::{Store, records::ConversationRecord};
 
 use crate::{MessagingError, Result};
 

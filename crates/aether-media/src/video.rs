@@ -607,7 +607,9 @@ mod tests {
         // lands on 254 (1192 * 219 >> 10), not 255.
         assert_eq!(
             white,
-            vec![254, 254, 254, 255, 254, 254, 254, 255, 254, 254, 254, 255, 254, 254, 254, 255]
+            vec![
+                254, 254, 254, 255, 254, 254, 254, 255, 254, 254, 254, 255, 254, 254, 254, 255
+            ]
         );
         // Strides larger than the width are honoured (padding
         // bytes are skipped, not read as pixels).
@@ -654,7 +656,9 @@ mod tests {
         assert_eq!(rgba.height, 2);
         assert_eq!(
             rgba.data,
-            vec![254, 254, 254, 255, 254, 254, 254, 255, 254, 254, 254, 255, 254, 254, 254, 255]
+            vec![
+                254, 254, 254, 255, 254, 254, 254, 255, 254, 254, 254, 255, 254, 254, 254, 255
+            ]
         );
         // Non-I420 frames and truncated data are rejected.
         let rgba_frame = VideoFrame {
@@ -723,7 +727,9 @@ mod tests {
         .unwrap();
         assert_eq!(
             rgba,
-            vec![254, 254, 254, 255, 254, 254, 254, 255, 254, 254, 254, 255, 254, 254, 254, 255]
+            vec![
+                254, 254, 254, 255, 254, 254, 254, 255, 254, 254, 254, 255, 254, 254, 254, 255
+            ]
         );
         // Odd dimensions round the chroma planes up (3x3 -> 2x2
         // chroma, 4 bytes each).

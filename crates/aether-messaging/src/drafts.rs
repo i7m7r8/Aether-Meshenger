@@ -7,11 +7,11 @@
 //! The UI saves on every composer change (debounced) and restores
 //! on opening the conversation.
 
-use aether_store::records::DraftRecord;
 use aether_store::Store;
+use aether_store::records::DraftRecord;
 use uuid::Uuid;
 
-use crate::{now_millis, MessagingError, Result};
+use crate::{MessagingError, Result, now_millis};
 
 /// Save (or replace) the draft for a conversation. Returns the
 /// stored record.

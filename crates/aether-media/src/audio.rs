@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Sample, SampleFormat, Stream, StreamConfig, SupportedStreamConfigRange};
-use opus::{Application, Channels, Decoder, Encoder};
+use opus::{Application, Bitrate, Channels, Decoder, Encoder};
 
 use crate::{MediaError, Result};
 
@@ -61,6 +61,46 @@ impl OpusAudio {
         })
     }
 
+    /// Set the encoder target bitrate (adaptive call quality
+    /// drives this from the ladder: 12–48 kbit/s for voice).
+    /// Clamped to Opus's sane voice range so a bad decision
+    /// can never make audio unintelligible or absurd.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the encoder rejects the value.
+    pub fn set_bitrate_bps(&mut self, bps: u32) -> std::result::Result<(), opus::Error> {
+        let clamped = i32::try_from(bps.clamp(6_000, 128_000)).unwrap_or(32_000);
+        self.encoder.set_bitrate(Bitrate::Bits(clamped))
+    }
+
+    /// Current encoder target bitrate, when it is a fixed
+    /// value (`None` for Opus auto/max).
+    pub fn bitrate_bps(&mut self) -> Option<u32> {
+        match self.encoder.get_bitrate() {
+            Ok(Bitrate::Bits(bits)) => u32::try_from(bits).ok(),
+            _ => None,
+        }
+    }
+
+    /// Tell the encoder the expected packet-loss percentage
+    /// (0–100): above zero, in-band FEC is enabled so the
+    /// peer can reconstruct a lost frame from the next one —
+    /// the loss response that costs a little bitrate instead
+    /// of a gap in speech.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the encoder rejects the value.
+    pub fn set_expected_loss_percent(
+        &mut self,
+        percent: u8,
+    ) -> std::result::Result<(), opus::Error> {
+        let percent = i32::from(percent.min(100));
+        self.encoder.set_packet_loss_perc(percent)?;
+        self.encoder.set_inband_fec(percent > 0)
+    }
+
     /// Encode PCM samples (interleaved i16) into an Opus packet.
     /// `pcm` must be a multiple of the channel count.
     ///
@@ -88,6 +128,59 @@ impl OpusAudio {
         let mut out = vec![0i16; MAX_FRAME_SAMPLES];
         // `decode` returns samples per channel.
         let decoded_per_channel = self.decoder.decode(packet, &mut out, false)?;
+        out.truncate(decoded_per_channel * channel_count);
+        Ok(out)
+    }
+
+    /// Conceal one lost 20 ms frame with Opus packet-loss
+    /// concealment: the decoder extrapolates from its
+    /// history instead of leaving a 20 ms hole (or worse,
+    /// a click) in speech. The jitter buffer asks for
+    /// this when a packet misses its playout deadline
+    /// and no FEC data is available.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the decoder rejects the
+    /// concealment request.
+    pub fn decode_plc(&mut self) -> std::result::Result<Vec<i16>, opus::Error> {
+        let channel_count = match self.channels {
+            Channels::Mono => 1,
+            Channels::Stereo => 2,
+        };
+        let mut out = vec![0i16; MAX_FRAME_SAMPLES];
+        // Empty input is libopus's PLC request; the output
+        // length fixes the concealed duration at 20 ms.
+        let frame_samples = 960 * channel_count;
+        let decoded_per_channel = self.decoder.decode(&[], &mut out[..frame_samples], false)?;
+        out.truncate(decoded_per_channel * channel_count);
+        Ok(out)
+    }
+
+    /// Reconstruct one lost 20 ms frame from the *next*
+    /// packet's in-band FEC data (the encoder embeds it
+    /// whenever expected loss is above zero — see
+    /// [`Self::set_expected_loss_percent`]). Better than
+    /// PLC when available because it uses real transmitted
+    /// data about the lost frame. The next packet itself
+    /// must still be decoded normally afterwards; FEC
+    /// decoding does not consume it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the packet carries no usable
+    /// FEC data or the decoder rejects it — the caller
+    /// then falls back to [`Self::decode_plc`].
+    pub fn decode_fec(&mut self, next_packet: &[u8]) -> std::result::Result<Vec<i16>, opus::Error> {
+        let channel_count = match self.channels {
+            Channels::Mono => 1,
+            Channels::Stereo => 2,
+        };
+        let mut out = vec![0i16; MAX_FRAME_SAMPLES];
+        let frame_samples = 960 * channel_count;
+        let decoded_per_channel =
+            self.decoder
+                .decode(next_packet, &mut out[..frame_samples], true)?;
         out.truncate(decoded_per_channel * channel_count);
         Ok(out)
     }
@@ -762,6 +855,38 @@ mod tests {
     }
 
     #[test]
+    fn opus_plc_and_fec_conceal_a_lost_frame() {
+        // Sender with FEC on (loss expected), receiver
+        // loses frame 2 of a loud tone: FEC from frame 3
+        // must reconstruct real audio, and PLC must
+        // produce a full frame — neither may return
+        // silence-sized output or error.
+        let mut sender = OpusAudio::new().unwrap();
+        sender.set_expected_loss_percent(20).unwrap();
+        let tone: Vec<i16> = (0i16..960)
+            .flat_map(|n| {
+                let phase = f32::from(n) * 440.0 * 2.0 * std::f32::consts::PI / 48_000.0;
+                #[allow(clippy::cast_possible_truncation)]
+                let sample = (phase.sin() * 12_000.0) as i16;
+                [sample, sample]
+            })
+            .collect();
+        let packets: Vec<Vec<u8>> = (0..5).map(|_| sender.encode_pcm(&tone).unwrap()).collect();
+        let mut receiver = OpusAudio::new().unwrap();
+        for packet in &packets[..2] {
+            assert_eq!(receiver.decode_frame(packet).unwrap().len(), 960 * 2);
+        }
+        // Frame 2 lost; frame 3 carries its FEC.
+        let fec = receiver.decode_fec(&packets[3]).unwrap();
+        assert_eq!(fec.len(), 960 * 2);
+        assert!(rms(&fec) > 500.0, "FEC RMS {}", rms(&fec));
+        // Frame 3 itself still decodes normally after FEC.
+        assert_eq!(receiver.decode_frame(&packets[3]).unwrap().len(), 960 * 2);
+        let plc = receiver.decode_plc().unwrap();
+        assert_eq!(plc.len(), 960 * 2);
+    }
+
+    #[test]
     fn list_audio_devices_never_fails() {
         // May be empty on a headless machine; it must not panic.
         let inputs = list_input_devices();
@@ -785,5 +910,17 @@ mod tests {
                 assert_ne!(err.to_string(), "");
             }
         }
+    }
+    #[test]
+    fn opus_bitrate_and_loss_settings_apply() {
+        let mut audio = OpusAudio::new().unwrap();
+        audio.set_bitrate_bps(12_000).unwrap();
+        assert_eq!(audio.bitrate_bps(), Some(12_000));
+        audio.set_expected_loss_percent(15).unwrap();
+        // Clamped, never absurd.
+        audio.set_bitrate_bps(10_000_000).unwrap();
+        assert_eq!(audio.bitrate_bps(), Some(128_000));
+        let packet = audio.encode_pcm(&vec![0i16; 960 * 2]).unwrap();
+        assert!(!packet.is_empty());
     }
 }

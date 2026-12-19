@@ -54,7 +54,6 @@
 //! `snow` implementation and it has not been audited. Do not present this
 //! as a formally verified Noise implementation.
 
-use rand::rngs::OsRng;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::aead::{decrypt, derive_key, encrypt};
@@ -175,9 +174,32 @@ fn handshake_hash(
 /// (see `Ratchet::new_initiator` / `Ratchet::new_responder`).
 #[must_use]
 pub fn derive_ratchet_root_key(handshake_hash: &[u8; 32], kem_secret: &[u8; 32]) -> [u8; 32] {
+    derive_ratchet_root_key_with_prekey(handshake_hash, kem_secret, None)
+}
+
+/// Derive the ratchet root key mixing in a signed/one-time prekey
+/// secret (Signal-style forward secrecy): `HKDF-SHA-256(ikm =
+/// handshake_hash || kem_secret || prekey_secret, info = "aether
+/// ratchet root from handshake+prekey v2")`. With `None` this is
+/// exactly the v1 derivation, so pre-prekey peers still interop;
+/// with `Some`, a peer that strips or substitutes the prekey
+/// encapsulation derives a different root and cannot read the
+/// session — never a silently weaker same root.
+#[must_use]
+pub fn derive_ratchet_root_key_with_prekey(
+    handshake_hash: &[u8; 32],
+    kem_secret: &[u8; 32],
+    prekey_secret: Option<&[u8; 32]>,
+) -> [u8; 32] {
     let mut ikm = handshake_hash.to_vec();
     ikm.extend_from_slice(kem_secret);
-    derive_key(&ikm, b"", b"aether ratchet root from handshake v1")
+    match prekey_secret {
+        Some(secret) => {
+            ikm.extend_from_slice(secret);
+            derive_key(&ikm, b"", b"aether ratchet root from handshake+prekey v2")
+        }
+        None => derive_key(&ikm, b"", b"aether ratchet root from handshake v1"),
+    }
 }
 
 /// First handshake message: ephemeral public + encrypted initiator static.
@@ -411,7 +433,7 @@ pub fn initiator_start_with_kem(
     hybrid_secret: &[u8; 32],
 ) -> Result<(HandshakeMessage1, InitiatorHandshake)> {
     let static_public = *PublicKey::from(&static_secret).as_bytes();
-    let ephemeral_secret = StaticSecret::random_from_rng(OsRng);
+    let ephemeral_secret = StaticSecret::random();
     let ephemeral_public = *PublicKey::from(&ephemeral_secret).as_bytes();
     let responder_pk = PublicKey::from(responder_static_public);
 
@@ -549,6 +571,35 @@ impl InitiatorHandshake {
     }
 }
 
+impl InitiatorHandshake {
+    /// [`Self::finish_session`] mixing a prekey secret into the
+    /// ratchet root (see [`derive_ratchet_root_key_with_prekey`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the operation fails.
+    pub fn finish_session_with_prekey(
+        self,
+        msg2: &HandshakeMessage2,
+        kem_secret: &[u8; 32],
+        handshake_hash: [u8; 32],
+        prekey_secret: Option<&[u8; 32]>,
+    ) -> Result<EstablishedSession> {
+        let (session_keys, peer_static_public, ephemeral_secret, responder_ephemeral) =
+            self.finish_inner(msg2)?;
+        let root_key =
+            derive_ratchet_root_key_with_prekey(&handshake_hash, kem_secret, prekey_secret);
+        let ratchet = Ratchet::new_initiator(&root_key, ephemeral_secret, responder_ephemeral);
+        Ok(EstablishedSession {
+            ratchet,
+            session_keys,
+            peer_static_public,
+            handshake_hash,
+            kem_secret: *kem_secret,
+        })
+    }
+}
+
 /// Initiator-side state for a full session handshake, between
 /// message 1 and message 2.
 pub struct InitiatorSessionHandshake {
@@ -575,6 +626,25 @@ impl InitiatorSessionHandshake {
         msg2: &SessionHandshakeMessage2,
         responder_sig_pub: &HybridVerifyingKey,
     ) -> Result<EstablishedSession> {
+        self.finish_with_prekey(msg2, responder_sig_pub, None)
+    }
+
+    /// [`Self::finish`] mixing the prekey secret encapsulated to
+    /// the responder's signed/one-time prekeys into the ratchet
+    /// root. Both sides must pass the same secret (initiator from
+    /// encapsulation, responder from decapsulation) or the roots
+    /// differ and no message decrypts.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the signature or the Noise handshake
+    /// fails, or the responder static key does not match.
+    pub fn finish_with_prekey(
+        self,
+        msg2: &SessionHandshakeMessage2,
+        responder_sig_pub: &HybridVerifyingKey,
+        prekey_secret: Option<&[u8; 32]>,
+    ) -> Result<EstablishedSession> {
         let signed = msg2_signed_bytes(&self.prologue, &self.msg1, &msg2.noise);
         let signature = HybridSignature::from_bytes(&msg2.signature).map_err(|e| {
             CryptoError::VerificationFailed(format!("bad responder signature encoding: {e}"))
@@ -588,9 +658,12 @@ impl InitiatorSessionHandshake {
             &msg2.to_bytes(),
             &self.kem_secret,
         );
-        let established = self
-            .inner
-            .finish_session(&msg2.noise, &self.kem_secret, hash)?;
+        let established = self.inner.finish_session_with_prekey(
+            &msg2.noise,
+            &self.kem_secret,
+            hash,
+            prekey_secret,
+        )?;
         if established.peer_static_public != self.responder_kem_public.x25519 {
             return Err(CryptoError::VerificationFailed(
                 "responder static key does not match their KEM public key".into(),
@@ -682,7 +755,7 @@ fn responder_respond_inner(
     ck = mix(&ck, ss.as_bytes());
 
     // e, ee, se, then encrypt s
-    let ephemeral_secret = StaticSecret::random_from_rng(OsRng);
+    let ephemeral_secret = StaticSecret::random();
     let ephemeral_public = *PublicKey::from(&ephemeral_secret).as_bytes();
     let ee = ephemeral_secret.diffie_hellman(&initiator_ephemeral);
     ck = mix(&ck, ee.as_bytes());
@@ -770,6 +843,35 @@ pub fn responder_accept_session(
     initiator_sig_pub: &HybridVerifyingKey,
     prologue: &[u8],
 ) -> Result<(SessionHandshakeMessage2, EstablishedSession)> {
+    responder_accept_session_with_prekey(
+        msg1,
+        own_kem,
+        signing,
+        initiator_kem_public,
+        initiator_sig_pub,
+        prologue,
+        None,
+    )
+}
+
+/// [`responder_accept_session`] mixing the decapsulated prekey
+/// secret into the ratchet root; see
+/// [`InitiatorSessionHandshake::finish_with_prekey`].
+///
+/// # Errors
+///
+/// Returns an error if the signature, decapsulation, or Noise
+/// handshake fails, or the initiator static key does not match.
+#[allow(clippy::too_many_arguments)]
+pub fn responder_accept_session_with_prekey(
+    msg1: &SessionHandshakeMessage1,
+    own_kem: &HybridKemKeypair,
+    signing: &HybridSigningKeypair,
+    initiator_kem_public: &HybridKemPublicKey,
+    initiator_sig_pub: &HybridVerifyingKey,
+    prologue: &[u8],
+    prekey_secret: Option<&[u8; 32]>,
+) -> Result<(SessionHandshakeMessage2, EstablishedSession)> {
     let signed = msg1_signed_bytes(prologue, &msg1.kem_ciphertext, &msg1.noise);
     let signature = HybridSignature::from_bytes(&msg1.signature).map_err(|e| {
         CryptoError::VerificationFailed(format!("bad initiator signature encoding: {e}"))
@@ -793,7 +895,7 @@ pub fn responder_accept_session(
         signature: signature2,
     };
     let hash = handshake_hash(prologue, &msg1.to_bytes(), &msg2.to_bytes(), &kem_secret);
-    let root_key = derive_ratchet_root_key(&hash, &kem_secret);
+    let root_key = derive_ratchet_root_key_with_prekey(&hash, &kem_secret, prekey_secret);
     let ratchet = Ratchet::new_responder(&root_key, ephemeral_secret, msg1.noise.ephemeral_public);
     Ok((
         msg2,
@@ -858,8 +960,8 @@ mod tests {
 
     #[test]
     fn noise_ik_round_trip() {
-        let initiator_secret = StaticSecret::random_from_rng(OsRng);
-        let responder_secret = StaticSecret::random_from_rng(OsRng);
+        let initiator_secret = StaticSecret::random();
+        let responder_secret = StaticSecret::random();
         let initiator_pub = *PublicKey::from(&initiator_secret).as_bytes();
         let responder_pub = *PublicKey::from(&responder_secret).as_bytes();
         let prologue = b"aether noise ik v1";
@@ -875,8 +977,8 @@ mod tests {
 
     #[test]
     fn noise_ik_rejects_tampered_message2() {
-        let initiator_secret = StaticSecret::random_from_rng(OsRng);
-        let responder_secret = StaticSecret::random_from_rng(OsRng);
+        let initiator_secret = StaticSecret::random();
+        let responder_secret = StaticSecret::random();
         let responder_pub = *PublicKey::from(&responder_secret).as_bytes();
         let prologue = b"aether noise ik v1";
         let (msg1, state) = initiator_start(initiator_secret, responder_pub, prologue).unwrap();
@@ -889,8 +991,8 @@ mod tests {
 
     #[test]
     fn noise_kem_same_secret_succeeds() {
-        let initiator_secret = StaticSecret::random_from_rng(OsRng);
-        let responder_secret = StaticSecret::random_from_rng(OsRng);
+        let initiator_secret = StaticSecret::random();
+        let responder_secret = StaticSecret::random();
         let initiator_pub = *PublicKey::from(&initiator_secret).as_bytes();
         let responder_pub = *PublicKey::from(&responder_secret).as_bytes();
         let prologue = b"aether noise ik v1";
@@ -909,8 +1011,8 @@ mod tests {
 
     #[test]
     fn noise_kem_mismatched_secret_fails() {
-        let initiator_secret = StaticSecret::random_from_rng(OsRng);
-        let responder_secret = StaticSecret::random_from_rng(OsRng);
+        let initiator_secret = StaticSecret::random();
+        let responder_secret = StaticSecret::random();
         let responder_pub = *PublicKey::from(&responder_secret).as_bytes();
         let prologue = b"aether noise ik v1";
 
@@ -928,7 +1030,7 @@ mod tests {
         // fails on the initiator side.
         let (msg2, _, _) =
             responder_respond_with_kem(&responder_secret, &msg1, prologue, &[1u8; 32]).unwrap();
-        let initiator_secret2 = StaticSecret::random_from_rng(OsRng);
+        let initiator_secret2 = StaticSecret::random();
         let (_, state_b) =
             initiator_start_with_kem(initiator_secret2, responder_pub, prologue, &[9u8; 32])
                 .unwrap();
@@ -938,8 +1040,8 @@ mod tests {
     #[test]
     fn noise_kem_different_secrets_give_different_keys() {
         let run_handshake = |hybrid_secret: &[u8; 32]| {
-            let initiator_secret = StaticSecret::random_from_rng(OsRng);
-            let responder_secret = StaticSecret::random_from_rng(OsRng);
+            let initiator_secret = StaticSecret::random();
+            let responder_secret = StaticSecret::random();
             let responder_pub = *PublicKey::from(&responder_secret).as_bytes();
             let prologue = b"aether noise ik v1";
             let (msg1, state) =
@@ -1100,28 +1202,32 @@ mod tests {
             prologue,
         )
         .unwrap();
-        assert!(responder_accept_session(
-            &msg1,
-            &responder.kem,
-            &responder.signing,
-            &initiator.kem.public_key(),
-            &third.signing.verifying_key(),
-            prologue,
-        )
-        .is_err());
+        assert!(
+            responder_accept_session(
+                &msg1,
+                &responder.kem,
+                &responder.signing,
+                &initiator.kem.public_key(),
+                &third.signing.verifying_key(),
+                prologue,
+            )
+            .is_err()
+        );
         // A tampered signature on message 1 is rejected.
         let mut bad_msg1 = msg1.clone();
         let last = bad_msg1.signature.len() - 1;
         bad_msg1.signature[last] ^= 1;
-        assert!(responder_accept_session(
-            &bad_msg1,
-            &responder.kem,
-            &responder.signing,
-            &initiator.kem.public_key(),
-            &initiator.signing.verifying_key(),
-            prologue,
-        )
-        .is_err());
+        assert!(
+            responder_accept_session(
+                &bad_msg1,
+                &responder.kem,
+                &responder.signing,
+                &initiator.kem.public_key(),
+                &initiator.signing.verifying_key(),
+                prologue,
+            )
+            .is_err()
+        );
         // A tampered signature on message 2 is rejected by the initiator.
         let (msg1, state) = initiator_begin_session(
             &initiator.kem,
@@ -1141,9 +1247,11 @@ mod tests {
         .unwrap();
         let last = msg2.signature.len() - 1;
         msg2.signature[last] ^= 1;
-        assert!(state
-            .finish(&msg2, &responder.signing.verifying_key())
-            .is_err());
+        assert!(
+            state
+                .finish(&msg2, &responder.signing.verifying_key())
+                .is_err()
+        );
     }
 
     #[test]
@@ -1163,15 +1271,17 @@ mod tests {
         // decapsulation, which the responder checks via the Noise
         // handshake. Either way the handshake must not complete.
         msg1.kem_ciphertext[10] ^= 1;
-        assert!(responder_accept_session(
-            &msg1,
-            &responder.kem,
-            &responder.signing,
-            &initiator.kem.public_key(),
-            &initiator.signing.verifying_key(),
-            SESSION_PROLOGUE,
-        )
-        .is_err());
+        assert!(
+            responder_accept_session(
+                &msg1,
+                &responder.kem,
+                &responder.signing,
+                &initiator.kem.public_key(),
+                &initiator.signing.verifying_key(),
+                SESSION_PROLOGUE,
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1234,15 +1344,17 @@ mod tests {
             SESSION_PROLOGUE,
         )
         .unwrap();
-        assert!(responder_accept_session(
-            &msg1,
-            &responder.kem,
-            &responder.signing,
-            &initiator.kem.public_key(),
-            &initiator.signing.verifying_key(),
-            SESSION_PROLOGUE,
-        )
-        .is_err());
+        assert!(
+            responder_accept_session(
+                &msg1,
+                &responder.kem,
+                &responder.signing,
+                &initiator.kem.public_key(),
+                &initiator.signing.verifying_key(),
+                SESSION_PROLOGUE,
+            )
+            .is_err()
+        );
         // The intended recipient accepts the same message 1.
         let (msg2, _) = responder_accept_session(
             &msg1,

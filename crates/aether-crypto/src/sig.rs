@@ -22,7 +22,7 @@ use ml_dsa::{
     Generate, Keypair, MlDsa65, Signature as MlDsaSignature, SigningKey as MlDsaSigningKey,
     VerifyingKey as MlDsaVerifyingKey,
 };
-use rand::rngs::OsRng;
+use rand::{rand_core::UnwrapErr, rngs::SysRng};
 
 use crate::{CryptoError, Result};
 
@@ -131,7 +131,7 @@ impl HybridSigningKeypair {
     /// Generate a fresh keypair.
     pub fn generate() -> Self {
         Self {
-            ed25519: SigningKey::generate(&mut OsRng),
+            ed25519: SigningKey::generate(&mut UnwrapErr(SysRng)),
             mldsa: MlDsaSigningKey::<MlDsa65>::generate(),
         }
     }
@@ -294,10 +294,12 @@ mod tests {
         let sig = restored.sign(b"restored keypair signs");
         assert!(HybridSigningKeypair::verify(&pk, b"restored keypair signs", &sig).is_ok());
         // Pre-C4 expanded secret+public encoding is rejected.
-        assert!(HybridSigningKeypair::from_secret_bytes(
-            kp.ed25519_secret_bytes(),
-            vec![0u8; 4032 + 1952]
-        )
-        .is_err());
+        assert!(
+            HybridSigningKeypair::from_secret_bytes(
+                kp.ed25519_secret_bytes(),
+                vec![0u8; 4032 + 1952]
+            )
+            .is_err()
+        );
     }
 }

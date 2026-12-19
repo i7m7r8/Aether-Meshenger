@@ -43,8 +43,8 @@
 //!   match is by construction, and the roundtrip tests below
 //!   prove the bytes are real VP8.)
 
-use crate::video::{VideoConfig, VideoFrame};
 use crate::MediaError;
+use crate::video::{VideoConfig, VideoFrame};
 
 /// RTP payload type the peer connection negotiates for VP8
 /// (`register_default_codecs`, verified by the offer-SDP test in
@@ -179,6 +179,37 @@ impl Vp8Encoder {
     /// or when the source changes).
     pub fn request_keyframe(&mut self) {
         self.inner.request_keyframe();
+    }
+
+    /// Current target bitrate in bits per second.
+    #[must_use]
+    pub fn bitrate_bps(&self) -> u32 {
+        self.bitrate_bps
+    }
+
+    /// Change the target bitrate (adaptive ladder). The pure
+    /// Rust encoder has no live rate-control knob, so it is
+    /// rebuilt at the same size/fps and the next frame is a
+    /// keyframe; callers should only call this on a material
+    /// change, not per sample.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a zero bitrate or a rebuild
+    /// failure (the old encoder is kept then).
+    pub fn set_bitrate_bps(&mut self, bitrate_bps: u32) -> Result<(), MediaError> {
+        if bitrate_bps == 0 {
+            return Err(MediaError::Media(
+                "VP8 bitrate must be non-zero".to_string(),
+            ));
+        }
+        if bitrate_bps == self.bitrate_bps {
+            return Ok(());
+        }
+        self.inner = Self::build(self.width, self.height, self.fps, bitrate_bps)?;
+        self.bitrate_bps = bitrate_bps;
+        self.inner.request_keyframe();
+        Ok(())
     }
 
     /// Encode one captured frame. I420 frames encode directly;

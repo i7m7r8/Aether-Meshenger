@@ -24,12 +24,12 @@
 //!   keeps the original `sent_millis`, id, sender and reactions.
 //!   The UI shows "edited" whenever `edited_millis` is set.
 
-use aether_store::records::MessageRecord;
 use aether_store::Store;
+use aether_store::records::MessageRecord;
 use uuid::Uuid;
 
 use crate::envelope::EditFrame;
-use crate::{now_millis, MessagingError, Result};
+use crate::{MessagingError, Result, now_millis};
 
 /// How long after sending a message may still be edited: 24h.
 pub const EDIT_WINDOW_MILLIS: u64 = 24 * 60 * 60 * 1_000;
@@ -432,7 +432,7 @@ mod tests {
 
     #[test]
     fn edit_frame_round_trips_through_encrypt_decrypt() {
-        use crate::envelope::{decrypt_envelope, encrypt_envelope, Envelope};
+        use crate::envelope::{Envelope, decrypt_envelope, encrypt_envelope};
         let key = [9u8; 32];
         let conversation_id = Uuid::now_v7();
         let message_id = Uuid::now_v7();

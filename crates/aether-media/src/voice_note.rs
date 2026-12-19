@@ -58,7 +58,7 @@ use std::time::{Duration, Instant};
 
 use opus::Channels;
 
-use crate::audio::{create_mic, create_speaker, MicSource, OpusAudio, SpeakerSink};
+use crate::audio::{MicSource, OpusAudio, SpeakerSink, create_mic, create_speaker};
 use crate::pipeline::{opus_frame_20ms, resample_from_48k_stereo, resample_to_48k_stereo};
 use crate::{MediaError, Result};
 

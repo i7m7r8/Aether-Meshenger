@@ -42,7 +42,7 @@ use std::fs;
 use std::path::Path;
 
 use argon2::{Algorithm, Argon2, Params, Version};
-use rand::RngCore;
+use rand::{TryRng, rngs::SysRng};
 
 use crate::aead::{decrypt, encrypt};
 use crate::{CryptoError, Identity, Result};
@@ -331,12 +331,16 @@ impl IdentityStore {
         scope: KeychainScope<'_>,
     ) -> Result<Identity> {
         let mut salt = [0u8; SALT_LEN];
-        rand::rngs::OsRng.fill_bytes(&mut salt);
+        SysRng
+            .try_fill_bytes(&mut salt)
+            .map_err(|e| CryptoError::Other(format!("OS random source unavailable: {e}")))?;
         let key = match keychain_status(scope) {
             Keychain::Key(key) => key,
             Keychain::Empty => {
                 let mut key = [0u8; 32];
-                rand::rngs::OsRng.fill_bytes(&mut key);
+                SysRng.try_fill_bytes(&mut key).map_err(|e| {
+                    CryptoError::Other(format!("OS random source unavailable: {e}"))
+                })?;
                 if keychain_store_key(&key, scope) {
                     key
                 } else {
@@ -404,7 +408,9 @@ mod tests {
     /// could have used.
     fn unique_suffix() -> String {
         let mut bytes = [0u8; 8];
-        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        SysRng
+            .try_fill_bytes(&mut bytes)
+            .expect("OS random source unavailable");
         format!("{}-{}", std::process::id(), hex_encode(&bytes))
     }
 

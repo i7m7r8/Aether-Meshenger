@@ -741,9 +741,11 @@ mod tests {
         assert_eq!(share.lat, 23.8110);
         assert_eq!(share.accuracy_meters, 8.0);
         // An update after expiry fails and changes nothing.
-        assert!(share
-            .update_location(23.0, 90.0, 5.0, now + 900_000)
-            .is_err());
+        assert!(
+            share
+                .update_location(23.0, 90.0, 5.0, now + 900_000)
+                .is_err()
+        );
         assert_eq!(share.lat, 23.8110);
     }
 
@@ -765,29 +767,25 @@ mod tests {
         assert!(
             LiveLocationShare::start_share(conv, "p".into(), 0.0, 0.0, -5.0, 900, now).is_err()
         );
-        assert!(LiveLocationShare::start_share(
-            conv,
-            "p".into(),
-            0.0,
-            0.0,
-            MAX_LOCATION_ACCURACY_METERS + 1.0,
-            900,
-            now
-        )
-        .is_err());
-        // Only the picker durations are accepted.
-        assert!(LiveLocationShare::start_share(conv, "p".into(), 0.0, 0.0, 10.0, 60, now).is_err());
-        for duration in LIVE_LOCATION_DURATIONS_SECS {
-            assert!(LiveLocationShare::start_share(
+        assert!(
+            LiveLocationShare::start_share(
                 conv,
                 "p".into(),
                 0.0,
                 0.0,
-                10.0,
-                *duration,
+                MAX_LOCATION_ACCURACY_METERS + 1.0,
+                900,
                 now
             )
-            .is_ok());
+            .is_err()
+        );
+        // Only the picker durations are accepted.
+        assert!(LiveLocationShare::start_share(conv, "p".into(), 0.0, 0.0, 10.0, 60, now).is_err());
+        for duration in LIVE_LOCATION_DURATIONS_SECS {
+            assert!(
+                LiveLocationShare::start_share(conv, "p".into(), 0.0, 0.0, 10.0, *duration, now)
+                    .is_ok()
+            );
         }
         // Edge coordinates are valid.
         assert!(
@@ -927,29 +925,33 @@ mod tests {
         assert_eq!(share.source_accuracy_text(), "Manual (pasted)");
         // A manual position can never carry a measured-looking
         // accuracy through the sourced constructor.
-        assert!(LiveLocationShare::start_share_with_source(
-            Uuid::now_v7(),
-            "p".into(),
-            0.0,
-            0.0,
-            5.0,
-            900,
-            1_000_000,
-            LocationSource::Manual,
-        )
-        .is_err());
+        assert!(
+            LiveLocationShare::start_share_with_source(
+                Uuid::now_v7(),
+                "p".into(),
+                0.0,
+                0.0,
+                5.0,
+                900,
+                1_000_000,
+                LocationSource::Manual,
+            )
+            .is_err()
+        );
         // And a GPS share can never carry unknown accuracy.
-        assert!(LiveLocationShare::start_share_with_source(
-            Uuid::now_v7(),
-            "p".into(),
-            0.0,
-            0.0,
-            MAX_LOCATION_ACCURACY_METERS,
-            900,
-            1_000_000,
-            LocationSource::Gps,
-        )
-        .is_err());
+        assert!(
+            LiveLocationShare::start_share_with_source(
+                Uuid::now_v7(),
+                "p".into(),
+                0.0,
+                0.0,
+                MAX_LOCATION_ACCURACY_METERS,
+                900,
+                1_000_000,
+                LocationSource::Gps,
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -607,6 +607,9 @@ pub struct Vp8Encoder {
     /// Input colour format the encoder actually chose (planar
     /// or semi-planar; see `create_configured_encoder`).
     color_format: i32,
+    /// Current target bitrate (adaptive ladder updates it via
+    /// `AMediaCodec_setParameters`).
+    bitrate_bps: u32,
 }
 
 #[cfg(target_os = "android")]
@@ -651,6 +654,7 @@ impl Vp8Encoder {
             width,
             height,
             color_format,
+            bitrate_bps,
         })
     }
 
@@ -677,6 +681,49 @@ impl Vp8Encoder {
             let _ = ffi::AMediaCodec_setParameters(self.codec.ptr, params);
             ffi::AMediaFormat_delete(params);
         }
+    }
+
+    /// Current target bitrate in bits per second.
+    #[must_use]
+    pub fn bitrate_bps(&self) -> u32 {
+        self.bitrate_bps
+    }
+
+    /// Change the target bitrate live (adaptive ladder) via
+    /// `AMediaCodec_setParameters` `video-bitrate` — no codec
+    /// restart, no keyframe storm. A codec that ignores the
+    /// parameter keeps its configured rate; the stored value
+    /// is still updated so a later recreate uses the new rate.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Vp8Error::InvalidInput`] for a zero bitrate.
+    pub fn set_bitrate_bps(&mut self, bitrate_bps: u32) -> Result<(), Vp8Error> {
+        if bitrate_bps == 0 {
+            return Err(Vp8Error::InvalidInput(
+                "encoder bitrate must be non-zero".to_string(),
+            ));
+        }
+        if bitrate_bps == self.bitrate_bps {
+            return Ok(());
+        }
+        self.bitrate_bps = bitrate_bps;
+        // Safety: as in `request_keyframe` — live codec,
+        // parameter format deleted right after the call.
+        unsafe {
+            let params = ffi::AMediaFormat_new();
+            if params.is_null() {
+                return Ok(());
+            }
+            format_set_i32(
+                params,
+                c"video-bitrate",
+                i32::try_from(bitrate_bps).unwrap_or(i32::MAX),
+            );
+            let _ = ffi::AMediaCodec_setParameters(self.codec.ptr, params);
+            ffi::AMediaFormat_delete(params);
+        }
+        Ok(())
     }
 
     /// Encode one I420 frame: tightly-packed Y, U and V planes
@@ -1278,6 +1325,24 @@ impl Vp8Encoder {
     /// is no encoder to ask.
     pub fn request_keyframe(&mut self) {}
 
+    /// Current target bitrate. Host stub: no encoder exists.
+    #[must_use]
+    pub fn bitrate_bps(&self) -> u32 {
+        0
+    }
+
+    /// Change the target bitrate. Host stub: honestly
+    /// unsupported, like every other encoder operation here.
+    ///
+    /// # Errors
+    ///
+    /// Always returns [`Vp8Error::Unsupported`] on this platform.
+    pub fn set_bitrate_bps(&mut self, _bitrate_bps: u32) -> Result<(), Vp8Error> {
+        Err(Vp8Error::Unsupported(
+            "the Android MediaCodec VP8 encoder is not available on this platform".to_string(),
+        ))
+    }
+
     /// Encode one I420 frame: tightly-packed Y, U and V planes
     /// for a `width` x `height` frame (the size from
     /// [`Self::new`]).
@@ -1499,7 +1564,9 @@ mod tests {
         let rgba = yuv_buffer_to_rgba(&white, 2, 2, COLOR_FORMAT_YUV420_PLANAR, 2, 2).unwrap();
         assert_eq!(
             rgba,
-            vec![254, 254, 254, 255, 254, 254, 254, 255, 254, 254, 254, 255, 254, 254, 254, 255]
+            vec![
+                254, 254, 254, 255, 254, 254, 254, 255, 254, 254, 254, 255, 254, 254, 254, 255
+            ]
         );
         // Strides wider than the width are honoured (padding
         // bytes skipped, not read as pixels).

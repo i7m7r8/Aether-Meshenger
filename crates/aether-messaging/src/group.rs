@@ -41,10 +41,10 @@ use aether_crypto::{
     aead::{decrypt, encrypt},
     ratchet::{Ratchet, RatchetMessage},
 };
-use rand::{rngs::OsRng, RngCore};
+use rand::{TryRng, rngs::SysRng};
 use uuid::Uuid;
 
-use crate::{now_millis, MessagingError, Result};
+use crate::{MessagingError, Result, now_millis};
 
 /// How many members one key-distribution batch covers. A batch is
 /// one unit of work for the caller: encrypt the group key for each
@@ -144,7 +144,9 @@ impl GroupSession {
     #[must_use]
     pub fn new(group_id: Uuid, members: Vec<String>) -> Self {
         let mut group_key = [0u8; 32];
-        OsRng.fill_bytes(&mut group_key);
+        SysRng
+            .try_fill_bytes(&mut group_key)
+            .expect("OS random source unavailable");
         Self {
             group_id,
             epoch: 0,
@@ -156,7 +158,9 @@ impl GroupSession {
     /// Rotate to a fresh random group key and bump the epoch.
     pub fn rotate_key(&mut self) {
         let mut key = [0u8; 32];
-        OsRng.fill_bytes(&mut key);
+        SysRng
+            .try_fill_bytes(&mut key)
+            .expect("OS random source unavailable");
         self.group_key = key;
         self.epoch += 1;
     }
@@ -373,8 +377,8 @@ mod tests {
     use x25519_dalek::{PublicKey, StaticSecret};
 
     fn ratchet_pair() -> (Ratchet, Ratchet) {
-        let a_secret = StaticSecret::random_from_rng(OsRng);
-        let b_secret = StaticSecret::random_from_rng(OsRng);
+        let a_secret = StaticSecret::random_from_rng(SysRng);
+        let b_secret = StaticSecret::random_from_rng(SysRng);
         let a_pub = *PublicKey::from(&a_secret).as_bytes();
         let b_pub = *PublicKey::from(&b_secret).as_bytes();
         let shared = [7u8; 32];

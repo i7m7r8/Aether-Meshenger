@@ -51,6 +51,11 @@
 //!   fingerprint binding. The plain `CallSignaling` JSON frame
 //!   is unauthenticated and must not be routed from the network
 //!   any more (security audit C1).
+//! - Call audio quality (`audio_quality.rs`): adaptive
+//!   jitter buffer (reorder/loss detection from RTP
+//!   sequence numbers, target delay follows measured
+//!   jitter), Opus FEC/PLC concealment, per-peer volume,
+//!   residual echo suppression on the mic path.
 //! - Group calls (`group_call.rs`): honest full mesh, capped
 //!   at 4 participants for video / 8 for audio, active-speaker
 //!   tiles. Never "unlimited" — there is no SFU/server.
@@ -58,15 +63,20 @@
 //!   AEAD-sealed datagrams, anti-spoof + replay rejection.
 //!   Platform TUN/VpnService glue lives in the app.
 
+pub mod adaptive;
 #[allow(unsafe_code)] // Android MediaCodec JNI/FFI; audited boundary
 pub mod android_vp8;
 pub mod audio;
+pub mod audio_quality;
 pub mod auth_signaling;
 pub mod call;
 pub mod capture;
 pub mod gifs;
 pub mod group_call;
+pub mod group_mix;
 pub mod pipeline;
+pub mod player;
+pub mod rotation;
 pub mod stickers;
 pub mod video;
 pub mod video_note;
@@ -83,82 +93,104 @@ pub mod android_audio;
 #[cfg(target_os = "android")]
 #[allow(unsafe_code)] // Camera2/JNI FFI boundary
 pub mod android_camera;
+#[cfg(target_os = "android")]
+#[allow(unsafe_code)] // MediaExtractor/MediaCodec FFI boundary
+pub mod android_player;
 
 /// Re-exported so callers can hold a peer connection in shared state.
 pub use ::webrtc::peer_connection::PeerConnection;
+pub use adaptive::{
+    AUDIO_ONLY_RUNG, AdaptationDecision, AdaptationReason, AdaptiveController, AdaptivePolicy,
+    BatteryInput, CallContent, CallContext, CounterSnapshot, MAX_AUDIO_BITRATE_BPS,
+    MIN_AUDIO_BITRATE_BPS, NetworkChangeAction, NetworkChangeDetector, NetworkKind, QUALITY_LADDER,
+    QualityCeiling, QualityRung, StatsSample, estimate_available_bps, loss_permille,
+    quality_ceiling,
+};
 #[cfg(target_os = "android")]
 pub use android_camera::AndroidCamera;
 #[cfg(target_os = "android")]
 pub use android_vp8::{
-    max_supported_resolution, parse_vp8_keyframe_dimensions, vp8_encoder_supported, DecodedFrame,
-    EncodedFrame, Vp8Decoder, Vp8Encoder, Vp8Error, Vp8FrameAssembler, VP8_CLOCK_RATE,
-    VP8_PAYLOAD_TYPE, VP8_RTP_MTU,
+    DecodedFrame, EncodedFrame, VP8_CLOCK_RATE, VP8_PAYLOAD_TYPE, VP8_RTP_MTU, Vp8Decoder,
+    Vp8Encoder, Vp8Error, Vp8FrameAssembler, max_supported_resolution,
+    parse_vp8_keyframe_dimensions, vp8_encoder_supported,
 };
 pub use audio::{
-    create_mic, create_speaker, list_input_devices, list_output_devices, AudioDevice, AudioInput,
-    AudioOutput, MicSource, OpusAudio, SpeakerSink, AUDIO_FRAME_MILLIS, OPUS_SAMPLE_RATE,
+    AUDIO_FRAME_MILLIS, AudioDevice, AudioInput, AudioOutput, MicSource, OPUS_SAMPLE_RATE,
+    OpusAudio, SpeakerSink, create_mic, create_speaker, list_input_devices, list_output_devices,
+};
+pub use audio_quality::{
+    EchoSuppressor, FRAME_MILLIS, JitterBuffer, JitterStats, MAX_CONCEAL_FRAMES, MAX_PEER_GAIN,
+    Playout, PushOutcome, apply_gain_ramp, clamp_gain,
 };
 pub use auth_signaling::{
-    offer_binding_hash, sdp_dtls_fingerprint, AuthenticatedSignaling, SignalingKey,
-    SignalingReceiver, SignalingSender, SignalingSigner, SignalingVerifier, VerifiedSignaling,
-    MAX_CLOCK_SKEW_MILLIS, MAX_ICE_BYTES, MAX_SDP_BYTES, MAX_SIGNALING_LIFETIME_MILLIS,
-    SIGNALING_VERSION,
+    AuthenticatedSignaling, MAX_CLOCK_SKEW_MILLIS, MAX_ICE_BYTES, MAX_SDP_BYTES,
+    MAX_SIGNALING_LIFETIME_MILLIS, SIGNALING_VERSION, SignalingKey, SignalingReceiver,
+    SignalingSender, SignalingSigner, SignalingVerifier, VerifiedSignaling, offer_binding_hash,
+    sdp_dtls_fingerprint,
 };
 pub use call::{CallDirection, CallId, CallSession, CallState, MediaKind, RING_TIMEOUT_MILLIS};
 pub use capture::{
-    create_camera, create_camera_back, create_screen_capture, list_cameras, list_screens,
     CaptureError, ChannelScreenCapture, ScreenCapture, ScreenCaptureAdapter, VideoCapture,
+    create_camera, create_camera_back, create_screen_capture, list_cameras, list_screens,
 };
 #[cfg(not(target_os = "android"))]
 pub use capture::{NokhwaCamera, XcapScreen};
 pub use gifs::{
-    bouncing_dot_gif, bundled_gifs, encode_gif89a, gif_dimensions, search_gifs, GifAnimation,
-    GifCollection, GifEntry, GifFrame, SavedGif, GIF_KIND, SAVED_GIFS_FILE,
+    GIF_KIND, GifAnimation, GifCollection, GifEntry, GifFrame, SAVED_GIFS_FILE, SavedGif,
+    bouncing_dot_gif, bundled_gifs, encode_gif89a, gif_dimensions, search_gifs,
 };
 pub use group_call::{
-    GroupCallEvent, GroupCallKind, GroupCallSession, GroupCallSignal, LegState, Participant,
-    AUDIO_STREAM_BITRATE_BPS, MAX_GROUP_AUDIO_PARTICIPANTS, MAX_GROUP_VIDEO_PARTICIPANTS,
+    AUDIO_STREAM_BITRATE_BPS, GroupCallEvent, GroupCallKind, GroupCallSession, GroupCallSignal,
+    LegState, MAX_GROUP_AUDIO_PARTICIPANTS, MAX_GROUP_VIDEO_PARTICIPANTS, Participant,
     SPEAKER_HOLD_MILLIS, SPEAKING_LEVEL_THRESHOLD, VIDEO_STREAM_BITRATE_BPS,
 };
-pub use pipeline::{MediaPipeline, PipelineConfig, PipelineStats, ScreenCaptureFactory};
+pub use group_mix::{AudioMixer, MIXER_QUEUE_FRAMES, TileStore, rms_level};
+pub use pipeline::{
+    AppliedAdaptation, MediaPipeline, PipelineConfig, PipelineStats, ScreenCaptureFactory,
+};
+pub use player::{CONTROLS_HIDE_AFTER_MILLIS, PlayerState, VideoPlayer};
+pub use rotation::{
+    apply_orientation_rgba, exif_orientation, mp4_rotation_degrees, rotate_rgba_degrees,
+};
 pub use stickers::{
-    bundled_pack, bundled_pack_manifest, install_pack, install_pack_json, parse_pack_manifest,
-    StickerEntry, StickerPackManifest, StickerPackStore, StickerSend, BUNDLED_PACK_ID,
-    BUNDLED_PACK_NAME, BUNDLED_STICKERS, STICKER_KIND,
+    BUNDLED_PACK_ID, BUNDLED_PACK_NAME, BUNDLED_STICKERS, STICKER_KIND, StickerEntry,
+    StickerPackManifest, StickerPackStore, StickerSend, bundled_pack, bundled_pack_manifest,
+    install_pack, install_pack_json, parse_pack_manifest,
 };
 pub use video::{
-    i420_to_rgba_frame, yuv420_to_rgba, TestPatternSource, VideoConfig, VideoFrame, VideoQuality,
-    YuvPlane,
+    TestPatternSource, VideoConfig, VideoFrame, VideoQuality, YuvPlane, i420_to_rgba_frame,
+    yuv420_to_rgba,
 };
 pub use video_note::{
-    square_crop, VideoNote, VideoNoteFrame, VideoNotePlayer, VideoNotePlayerState,
-    VideoNoteRecorder, VIDEO_NOTE_BITRATE_BPS, VIDEO_NOTE_FPS, VIDEO_NOTE_KIND, VIDEO_NOTE_MAGIC,
-    VIDEO_NOTE_MAX_FRAMES, VIDEO_NOTE_MAX_SECONDS, VIDEO_NOTE_MIME, VIDEO_NOTE_SIZE,
+    VIDEO_NOTE_BITRATE_BPS, VIDEO_NOTE_FPS, VIDEO_NOTE_KIND, VIDEO_NOTE_MAGIC,
+    VIDEO_NOTE_MAX_FRAMES, VIDEO_NOTE_MAX_SECONDS, VIDEO_NOTE_MIME, VIDEO_NOTE_SIZE, VideoNote,
+    VideoNoteFrame, VideoNotePlayer, VideoNotePlayerState, VideoNoteRecorder, square_crop,
 };
 pub use video_send::{
-    active_video_source, platform_video_caps, resolve_video_tier, tier_for_quality,
-    video_config_for_tier, ResolvedTier, VideoCaps, VideoContent, VideoTier,
+    ResolvedTier, VideoCaps, VideoContent, VideoTier, active_video_source, platform_video_caps,
+    resolve_video_tier, tier_for_quality, video_config_for_tier,
 };
 pub use voice_note::{
-    open_voice_speaker, waveform_peaks, VoiceNote, VoiceNotePlayer, VoiceNoteRecorder,
     MAX_VOICE_NOTE_FRAMES, MAX_VOICE_NOTE_SECONDS, VOICE_FRAME_MILLIS, VOICE_NOTE_KIND,
-    VOICE_NOTE_MAGIC, VOICE_NOTE_MIME, WAVEFORM_BUCKETS_PER_SECOND, WAVEFORM_BUCKET_SAMPLES,
+    VOICE_NOTE_MAGIC, VOICE_NOTE_MIME, VoiceNote, VoiceNotePlayer, VoiceNoteRecorder,
+    WAVEFORM_BUCKET_SAMPLES, WAVEFORM_BUCKETS_PER_SECOND, open_voice_speaker, waveform_peaks,
 };
 #[cfg(not(target_os = "android"))]
 pub use vp8::{
-    rgba_to_i420, EncodedVp8Frame, Vp8DecodeError, Vp8Decoder, Vp8Encoder, Vp8FrameAssembler,
-    VP8_CLOCK_RATE, VP8_PAYLOAD_TYPE, VP8_RTP_MTU,
+    EncodedVp8Frame, VP8_CLOCK_RATE, VP8_PAYLOAD_TYPE, VP8_RTP_MTU, Vp8DecodeError, Vp8Decoder,
+    Vp8Encoder, Vp8FrameAssembler, rgba_to_i420,
 };
 pub use vpn::{
-    build_ipv4_packet, is_mesh_ip, parse_ipv4, virtual_ip_for_peer, Ipv4Info, MeshVpn, VpnDrop,
-    VpnOutbound, VpnPeerPolicy, VpnStats, FLAG_EXIT, MAX_DATAGRAMS_PER_KEY, VPN_HEADER_LEN,
-    VPN_MAGIC, VPN_MTU, VPN_VERSION,
+    FLAG_EXIT, Ipv4Info, MAX_DATAGRAMS_PER_KEY, MeshVpn, VPN_HEADER_LEN, VPN_MAGIC, VPN_MTU,
+    VPN_VERSION, VpnDrop, VpnOutbound, VpnPeerPolicy, VpnStats, build_ipv4_packet, is_mesh_ip,
+    parse_ipv4, virtual_ip_for_peer,
 };
 pub use webrtc::{
-    add_audio_track, add_video_track, create_answer, create_offer, create_peer_connection,
-    create_peer_connection_configured, create_peer_connection_with_sink, handle_answer,
-    handle_ice_candidate, set_remote_offer, CallEventHandler, CallSignaling, IceConfig,
-    RemoteTrackSink, SdpOffer, TurnConfig, OPT_IN_STUN_URL,
+    CallEventHandler, CallSignaling, IceConfig, OPT_IN_STUN_URL, RemoteTrackPayload,
+    RemoteTrackSink, SdpOffer, TurnConfig, add_audio_track, add_video_track,
+    collect_counter_snapshot, create_answer, create_ice_restart_offer, create_offer,
+    create_peer_connection, create_peer_connection_configured, create_peer_connection_with_sink,
+    handle_answer, handle_ice_candidate, run_adaptive_loop, set_remote_offer,
 };
 
 /// Errors returned by this crate.

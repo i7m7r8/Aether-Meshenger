@@ -793,9 +793,11 @@ mod tests {
         assert_eq!(call.video_subscriptions(2_000, 2).len(), 2);
         // Camera-off peers are not subscribed.
         call.set_media_flags("c", false, false).unwrap();
-        assert!(!call
-            .video_subscriptions(2_000, 3)
-            .contains(&"c".to_string()));
+        assert!(
+            !call
+                .video_subscriptions(2_000, 3)
+                .contains(&"c".to_string())
+        );
     }
 
     #[test]
@@ -834,8 +836,8 @@ mod tests {
         let id = Uuid::now_v7();
         let mut call = GroupCallSession::new(id, GroupCallKind::Audio, "me", 0).unwrap();
         // Mismatched invite rejected.
-        assert!(call
-            .apply_signal(
+        assert!(
+            call.apply_signal(
                 "a",
                 &GroupCallSignal::Invite {
                     call_id: Uuid::now_v7(),
@@ -843,7 +845,8 @@ mod tests {
                 },
                 0
             )
-            .is_err());
+            .is_err()
+        );
         let event = call
             .apply_signal("a", &GroupCallSignal::Join, 0)
             .unwrap()
@@ -851,9 +854,10 @@ mod tests {
         assert!(matches!(event, GroupCallEvent::PeerJoined { .. }));
         // Duplicate join rejected; stranger leave rejected.
         assert!(call.apply_signal("a", &GroupCallSignal::Join, 0).is_err());
-        assert!(call
-            .apply_signal("stranger", &GroupCallSignal::Leave, 0)
-            .is_err());
+        assert!(
+            call.apply_signal("stranger", &GroupCallSignal::Leave, 0)
+                .is_err()
+        );
         call.apply_signal("a", &GroupCallSignal::Leave, 0).unwrap();
         assert_eq!(call.participant_count(), 1);
     }

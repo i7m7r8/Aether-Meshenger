@@ -9,12 +9,12 @@
 //! ids the receiver does not know are dropped, so a peer cannot
 //! pin phantom messages into a conversation).
 
-use aether_store::records::{ConversationRecord, MessageRecord};
 use aether_store::Store;
+use aether_store::records::{ConversationRecord, MessageRecord};
 use uuid::Uuid;
 
 use crate::envelope::PinStateFrame;
-use crate::{now_millis, MessagingError, Result};
+use crate::{MessagingError, Result, now_millis};
 
 /// Load a conversation record, or an error naming it.
 fn conversation(store: &Store, conversation_id: Uuid) -> Result<ConversationRecord> {
@@ -310,21 +310,23 @@ mod tests {
         assert_eq!(applied, [] as [String; 0]);
         assert_eq!(pinned_ids(&store, conv).unwrap(), [] as [String; 0]);
         // Unknown conversation is an error, not a silent drop.
-        assert!(apply_remote_pin_state(
-            &store,
-            &PinStateFrame {
-                conversation_id: Uuid::now_v7(),
-                pinned_message_ids: vec![m1.to_string()],
-                updated_millis: 7,
-            },
-        )
-        .is_err());
+        assert!(
+            apply_remote_pin_state(
+                &store,
+                &PinStateFrame {
+                    conversation_id: Uuid::now_v7(),
+                    pinned_message_ids: vec![m1.to_string()],
+                    updated_millis: 7,
+                },
+            )
+            .is_err()
+        );
         cleanup(&path);
     }
 
     #[test]
     fn pin_state_frame_round_trips_through_encrypt_decrypt() {
-        use crate::envelope::{decrypt_envelope, encrypt_envelope, Envelope};
+        use crate::envelope::{Envelope, decrypt_envelope, encrypt_envelope};
         let key = [9u8; 32];
         let conversation_id = Uuid::now_v7();
         let frame = PinStateFrame {

@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::envelope::CustomFrame;
-use crate::{now_millis, MessagingError, Result};
+use crate::{MessagingError, Result, now_millis};
 
 /// `CustomFrame.kind` for a contact request.
 pub const CONTACT_REQUEST_KIND: &str = "contact_request";
@@ -253,6 +253,20 @@ impl ContactBook {
         self.state(peer_id) == Some(ContactState::Accepted)
     }
 
+    /// Peer ids of every accepted contact (story audience,
+    /// presence fan-out), sorted for stable ordering.
+    #[must_use]
+    pub fn accepted_peers(&self) -> Vec<String> {
+        let mut peers: Vec<String> = self
+            .entries
+            .values()
+            .filter(|e| e.state == ContactState::Accepted)
+            .map(|e| e.peer_id.clone())
+            .collect();
+        peers.sort();
+        peers
+    }
+
     /// Start (or retry, after a decline) a request to `peer_id`.
     /// Returns the frame to send. Idempotent while already
     /// pending or accepted: returns the existing request frame.
@@ -449,6 +463,12 @@ impl ContactBook {
                     };
                 };
                 match entry.state {
+                    ContactState::PendingOutgoing if frame.request_id != entry.request_id => {
+                        ContactOutcome::Ignored {
+                            peer_id,
+                            reason: "stale accept for a superseded request",
+                        }
+                    }
                     ContactState::PendingOutgoing => {
                         // Accept is enough: unlock now, adopt the
                         // agreed conversation id.
@@ -477,7 +497,14 @@ impl ContactBook {
                         reason: "decline for unknown peer",
                     };
                 };
-                if entry.state == ContactState::PendingOutgoing {
+                if entry.state == ContactState::PendingOutgoing
+                    && frame.request_id != entry.request_id
+                {
+                    ContactOutcome::Ignored {
+                        peer_id,
+                        reason: "stale decline for a superseded request",
+                    }
+                } else if entry.state == ContactState::PendingOutgoing {
                     entry.state = ContactState::Declined;
                     entry.updated_millis = now_millis();
                     ContactOutcome::Declined { peer_id }
@@ -525,8 +552,12 @@ impl ContactBook {
                 reason: "already accepted",
             },
             Some(ContactState::PendingIncoming) => {
-                // Duplicate request: refresh name/greeting only.
+                // Duplicate / re-sent request: adopt its ids so
+                // our accept echoes the request the peer is
+                // actually waiting on, refresh name/greeting.
                 if let Some(entry) = self.entries.get_mut(&peer_id) {
+                    entry.request_id = frame.request_id;
+                    entry.conversation_id = frame.conversation_id;
                     entry.display_name =
                         clean(frame.display_name.as_deref(), MAX_CONTACT_NAME_CHARS);
                     entry.greeting = clean(frame.greeting.as_deref(), MAX_CONTACT_GREETING_CHARS);
@@ -689,6 +720,39 @@ mod tests {
             ContactOutcome::Ignored { .. }
         ));
         assert!(!bob.can_message("mallory"));
+    }
+
+    #[test]
+    fn stale_accept_after_rerequest_does_not_unlock() {
+        let mut alice = ContactBook::new();
+        let mut bob = ContactBook::new();
+        let req1 = alice.request("alice", "bob", None, None).unwrap();
+        bob.apply_remote_frame("alice", &req1);
+        let decline = bob.decline("bob", "alice").unwrap();
+        alice.apply_remote_frame("bob", &decline);
+        let req2 = alice.request("alice", "bob", None, None).unwrap();
+        // A delayed accept for the declined first request must
+        // not unlock the fresh request.
+        let stale_accept = ContactFrame {
+            action: ContactAction::Accept,
+            request_id: req1.request_id,
+            peer_id: "bob".into(),
+            conversation_id: req1.conversation_id,
+            display_name: None,
+            greeting: None,
+            created_millis: 1,
+        };
+        assert!(matches!(
+            alice.apply_remote_frame("bob", &stale_accept),
+            ContactOutcome::Ignored { .. }
+        ));
+        assert!(!alice.can_message("bob"));
+        // The real accept for req2 unlocks (accept is enough).
+        bob.apply_remote_frame("alice", &req2);
+        let accept = bob.accept("bob", "alice").unwrap();
+        assert_eq!(accept.request_id, req2.request_id);
+        alice.apply_remote_frame("bob", &accept);
+        assert!(alice.can_message("bob"));
     }
 
     #[test]

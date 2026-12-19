@@ -1,9 +1,9 @@
 //! ChaCha20-Poly1305 AEAD and HKDF-SHA-256 key derivation.
 
-use chacha20poly1305::aead::{Aead, KeyInit, OsRng};
+use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use hkdf::Hkdf;
-use rand::RngCore;
+use rand::{TryRng, rngs::SysRng};
 use sha2::Sha256;
 
 use crate::CryptoError;
@@ -37,13 +37,15 @@ pub fn encrypt(
     plaintext: &[u8],
     associated_data: &[u8],
 ) -> Result<Vec<u8>, AeadError> {
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
+    let cipher = ChaCha20Poly1305::new(&Key::from(*key));
     let mut nonce_bytes = [0u8; 12];
-    OsRng.fill_bytes(&mut nonce_bytes);
-    let nonce = Nonce::from_slice(&nonce_bytes);
+    SysRng
+        .try_fill_bytes(&mut nonce_bytes)
+        .map_err(|e| CryptoError::Other(format!("OS random source unavailable: {e}")))?;
+    let nonce = Nonce::from(nonce_bytes);
     let mut ciphertext = cipher
         .encrypt(
-            nonce,
+            &nonce,
             chacha20poly1305::aead::Payload {
                 msg: plaintext,
                 aad: associated_data,
@@ -70,12 +72,13 @@ pub fn decrypt(
             "ciphertext too short for nonce + tag".to_string(),
         ));
     }
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
+    let cipher = ChaCha20Poly1305::new(&Key::from(*key));
     let (nonce_bytes, body) = ciphertext.split_at(12);
-    let nonce = Nonce::from_slice(nonce_bytes);
+    let nonce = Nonce::try_from(nonce_bytes)
+        .map_err(|_| CryptoError::InvalidInput("ciphertext nonce must be 12 bytes".to_string()))?;
     cipher
         .decrypt(
-            nonce,
+            &nonce,
             chacha20poly1305::aead::Payload {
                 msg: body,
                 aad: associated_data,

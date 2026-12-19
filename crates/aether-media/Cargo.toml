@@ -23,13 +23,13 @@ zeroize = { workspace = true }
 # `MessageKind` constructors (see INTEGRATION-media.md).
 aether-store = { path = "../aether-store" }
 tokio = { workspace = true }
-webrtc = "0.21"
-rtc = "0.21"
+webrtc = "0.21.4"
+rtc = "0.21.4"
 opus = "0.4"
 async-trait = "0.1"
 uuid = { workspace = true }
 nokhwa = { version = "0.10", features = ["input-native", "camera-sync-impl"] }
-xcap = "0.9"
+xcap = "0.10"
 cpal = "0.18"
 # RTP packet payloads (`pipeline.rs`).
 bytes = "1"
@@ -44,7 +44,7 @@ png = "0.18"
 # clocks, so ICE + Opus round-trips are proven without touching
 # a real socket. Dev-only: `cargo build` / the release APK never
 # see this feature, and `cargo test` is the only consumer.
-webrtc = { version = "0.21", features = ["runtime-mock"] }
+webrtc = { version = "0.21.4", features = ["runtime-mock"] }
 
 # Desktop-only VP8 codec (pure Rust, no system library): the
 # `vp8-encoder` / `vp8-decoder` crates are MSRV 1.80, `forbid(unsafe_code)`

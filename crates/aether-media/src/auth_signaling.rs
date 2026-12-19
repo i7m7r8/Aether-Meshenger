@@ -963,20 +963,26 @@ mod tests {
         // Second offer with a fresh sequence (renegotiation /
         // ring-again attack) is rejected by state, and the
         // sender refuses to even seal one.
-        assert!(alice_tx
-            .seal(CallSignaling::Offer(sdp("offer", "AA")), NOW)
-            .is_err());
+        assert!(
+            alice_tx
+                .seal(CallSignaling::Offer(sdp("offer", "AA")), NOW)
+                .is_err()
+        );
         // Expired frame.
         let ice = alice_tx
             .seal(CallSignaling::IceCandidate("{}".into()), NOW)
             .unwrap();
-        assert!(bob_rx
-            .verify(&ice, NOW + MAX_SIGNALING_LIFETIME_MILLIS + 1)
-            .is_err());
+        assert!(
+            bob_rx
+                .verify(&ice, NOW + MAX_SIGNALING_LIFETIME_MILLIS + 1)
+                .is_err()
+        );
         // Future-dated beyond skew.
-        assert!(bob_rx
-            .verify(&ice, NOW - MAX_CLOCK_SKEW_MILLIS - 1)
-            .is_err());
+        assert!(
+            bob_rx
+                .verify(&ice, NOW - MAX_CLOCK_SKEW_MILLIS - 1)
+                .is_err()
+        );
         // Still valid in-window (failed checks burn nothing).
         bob_rx.verify(&ice, NOW).unwrap();
     }
@@ -1016,9 +1022,11 @@ mod tests {
 
         // Bob's sender refuses ICE before he has noted the offer.
         let mut bob_tx = SignalingSender::new(SECRET, call_id, "bob", "alice").unwrap();
-        assert!(bob_tx
-            .seal(CallSignaling::IceCandidate("{}".into()), NOW)
-            .is_err());
+        assert!(
+            bob_tx
+                .seal(CallSignaling::IceCandidate("{}".into()), NOW)
+                .is_err()
+        );
         bob_tx.note_remote_offer(&verified).unwrap();
 
         // Alice never noted her local offer -> answer rejected.
@@ -1055,9 +1063,11 @@ mod tests {
         let unsigned = alice_tx
             .seal(CallSignaling::Offer(sdp("offer", "AA")), NOW)
             .unwrap();
-        assert!(bob_rx
-            .verify_signed(&unsigned, NOW, &TestVerifier, true)
-            .is_err());
+        assert!(
+            bob_rx
+                .verify_signed(&unsigned, NOW, &TestVerifier, true)
+                .is_err()
+        );
 
         let (_call_id2, mut alice_tx2, mut bob_rx2) = pair();
         let signed = alice_tx2
@@ -1074,9 +1084,11 @@ mod tests {
             .seal_signed(CallSignaling::Offer(sdp("offer", "AA")), NOW, &TestSigner)
             .unwrap();
         forged.signature = Some("00".repeat(32));
-        assert!(bob_rx3
-            .verify_signed(&forged, NOW, &TestVerifier, true)
-            .is_err());
+        assert!(
+            bob_rx3
+                .verify_signed(&forged, NOW, &TestVerifier, true)
+                .is_err()
+        );
     }
 
     #[test]
@@ -1088,9 +1100,11 @@ mod tests {
         };
         assert!(alice_tx.seal(CallSignaling::Offer(bare), NOW).is_err());
         // Answer payload carrying offer-typed SDP.
-        assert!(alice_tx
-            .seal(CallSignaling::Answer(sdp("offer", "AA")), NOW)
-            .is_err());
+        assert!(
+            alice_tx
+                .seal(CallSignaling::Answer(sdp("offer", "AA")), NOW)
+                .is_err()
+        );
         assert_eq!(
             sdp_dtls_fingerprint(&sdp("offer", "aB").sdp).unwrap(),
             "ab".repeat(32)

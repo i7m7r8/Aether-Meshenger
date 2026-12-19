@@ -48,14 +48,14 @@ pub mod persist;
 pub mod ratchet;
 pub mod sig;
 
-pub use aead::{decrypt, derive_key, encrypt, AeadError};
+pub use aead::{AeadError, decrypt, derive_key, encrypt};
 pub use hash::{blake3_hex, fingerprint_hex, safety_number};
 pub use identity::{Identity, PublicIdentity};
 pub use kem::{HybridKemKeypair, HybridKemPublicKey};
 pub use noise::{
-    derive_ratchet_root_key, initiator_begin_session, responder_accept_session, EstablishedSession,
-    HandshakeMessage1, HandshakeMessage2, InitiatorSessionHandshake, SessionHandshakeMessage1,
-    SessionHandshakeMessage2, SessionKeys, SESSION_PROLOGUE,
+    EstablishedSession, HandshakeMessage1, HandshakeMessage2, InitiatorSessionHandshake,
+    SESSION_PROLOGUE, SessionHandshakeMessage1, SessionHandshakeMessage2, SessionKeys,
+    derive_ratchet_root_key, initiator_begin_session, responder_accept_session,
 };
 pub use persist::IdentityStore;
 pub use ratchet::{MultiDeviceRatchet, Ratchet, RatchetMessage};
