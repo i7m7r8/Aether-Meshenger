@@ -1,7 +1,9 @@
 # aether Android packaging
 
 This directory holds everything needed to package the real aether Slint
-app as an Android APK — no Gradle, no Kotlin, no Java. The packager is
+app as an Android APK — no Gradle, no Kotlin; the small Java glue
+under `java/org/aether/` is compiled to DEX by the packager itself.
+The packager is
 [cargo-apk2](https://crates.io/crates/cargo-apk2), which builds the Rust
 cdylib with the NDK toolchain and assembles the APK with `aapt2`.
 
@@ -9,7 +11,7 @@ cdylib with the NDK toolchain and assembles the APK with `aapt2`.
 
 ```text
 crates/aether-app/android/
-├── AndroidManifest.xml        # authoritative manifest (org.aether, 0.1.0)
+├── AndroidManifest.xml        # authoritative manifest (com.aethermesh.p2p.qzkxvm, 2.0.0/100)
 ├── README.md                  # this file
 ├── make_icon.py               # regenerates res/ from assets/stickers/rocket.png
 ├── java/org/aether/           # Java sources cargo-apk2 compiles into DEX
@@ -92,17 +94,18 @@ cargo ndk --platform 26 -t aarch64-linux-android build --lib
 cargo apk2 build --target aarch64-linux-android
 ```
 
-The APK lands under `target/<triple>/debug/apk/` (cargo-apk2 prints
-the exact path); install it with `adb install <apk>` and watch logs
-with `adb logcat | grep aether`.
+The APK lands under `target/<profile>/apk/` named after `apk_name`
+in `[package.metadata.android]` (`AetherMesh.apk`; cargo-apk2 prints
+the exact path — CI finds the one signed APK there instead of
+hard-coding a name); install it with `adb install <apk>` and watch
+logs with `adb logcat | grep aether`.
 
-armv7 (`armv7-linux-androideabi`, ABI `armeabi-v7a`) is built in CI
-alongside aarch64: `build_targets` in `[package.metadata.android]`
-lists both, the `android-apk-armv7` job builds and signs a second
-release APK (artifact `aether-android-apk-armv7`, same keystore),
-and `android-check` cross-checks the non-UI crates for both
-targets. The armv7 APK itself is only proven by CI — it has not
-run on a 32-bit device. Locally: `rustup target add
+CI builds arm64-v8a only (`android-apk` job, artifact
+`AetherMesh-rust-arm64-apk`, signed release APK). `build_targets` in
+`[package.metadata.android]` also lists armv7
+(`armv7-linux-androideabi`), but CI passes `--target
+aarch64-linux-android`, which restricts cargo-apk2 to that one
+target; no armv7 APK is built or proven. Locally: `rustup target add
 armv7-linux-androideabi`, then `cargo ndk --platform 26 -t
 armv7-linux-androideabi build --lib` (needs the NDK; see above).
 
@@ -363,14 +366,15 @@ runtime grants first (`call_permissions_granted`).
   `ndk` 0.9 / `ndk-sys` 0.6 APIs (scratch crate in `/tmp`, not in
   the repo), the Java compiles only in CI, and the whole flow is
   only proven by a real APK build / device run.
-- **Debug manifest.** `AndroidManifest.xml` sets
-  `android:debuggable="true"` for the CI debug APK. A release APK
-  must use a copy with that attribute removed or set to false, plus a
-  release keystore — release signing is not configured.
-- **Single ABI in CI.** Both ABIs are built in CI: the
-  `android-apk` job (aarch64, artifact `aether-android-apk`) and
-  the `android-apk-armv7` job (armv7, artifact
-  `aether-android-apk-armv7`). x86_64 (emulator) is still not built.
+- **Release manifest + signing.** `AndroidManifest.xml` sets
+  `android:debuggable="false"` and CI builds only the signed release
+  APK, signed with the committed Kotlin-era debug keystore
+  (`debug.keystore.base64`, cert SHA-256 pinned in the workflow) so
+  it installs over the Kotlin app. Rotating to a private release key
+  is a deliberate one-time reinstall decision, not yet taken.
+- **Single ABI in CI.** Only arm64-v8a is built in CI (the
+  `android-apk` job, artifact `AetherMesh-rust-arm64-apk`).
+  armv7/x86_64 are not built.
 - **Live location GPS fix.** The fix itself is real
   (`LocationManager` via `GpsFixHelper.java`, Rust JNI call
   shapes type-checked against the jni 0.22.4 source in a scratch

@@ -61,9 +61,9 @@ import org.json.JSONObject;
  * or GONE — an invisible host view's virtual hierarchy is skipped
  * by accessibility services; a transparent background is enough.
  */
-// Deprecated obtain()/addAction(int)/setChecked forms are the
-// minSdk-26-compatible spellings; their replacements need API 30+.
-@SuppressWarnings("deprecation")
+// Deprecated obtain()/setChecked(boolean) forms survive only
+// inside the narrowly-suppressed pre-API-30/36 fallback helpers
+// at the bottom of this file; modern spellings run elsewhere.
 public final class TalkBackBridgeView extends View {
     // Action bits shared with talkback_bridge_app.rs. Keep in
     // sync: these are bit flags in the node's actions mask and
@@ -301,9 +301,9 @@ public final class TalkBackBridgeView extends View {
     }
 
     private void announce(String text, boolean assertive) {
-        AccessibilityEvent event = AccessibilityEvent.obtain(
+        AccessibilityEvent event = newEvent(
                 assertive
-                        ? AccessibilityEvent.TYPE_ANNOUNCEMENT
+                        ? announcementEventType()
                         : AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED);
         event.getText().add(text);
         event.setContentDescription(text);
@@ -328,8 +328,7 @@ public final class TalkBackBridgeView extends View {
             @Override
             public AccessibilityNodeInfo createAccessibilityNodeInfo(int virtualViewId) {
                 if (virtualViewId == View.NO_ID) {
-                    AccessibilityNodeInfo info =
-                            AccessibilityNodeInfo.obtain(TalkBackBridgeView.this);
+                    AccessibilityNodeInfo info = newNodeInfo(TalkBackBridgeView.this);
                     onInitializeAccessibilityNodeInfo(info);
                     // Only top-level nodes are host children;
                     // container children hang under their
@@ -345,7 +344,7 @@ public final class TalkBackBridgeView extends View {
                 if (node == null) {
                     return null;
                 }
-                AccessibilityNodeInfo info = AccessibilityNodeInfo.obtain(
+                AccessibilityNodeInfo info = newNodeInfo(
                         TalkBackBridgeView.this, virtualViewId);
                 info.setPackageName(getContext().getPackageName());
                 info.setClassName(node.className);
@@ -358,7 +357,7 @@ public final class TalkBackBridgeView extends View {
                 info.setLongClickable(
                         (node.actions & ACTION_LONG_PRESS) != 0);
                 info.setCheckable(node.checkable);
-                info.setChecked(node.checked);
+                setCheckedState(info, node.checked);
                 info.setSelected(node.selected);
                 info.setPassword(node.password);
                 info.setEditable(node.editable);
@@ -392,18 +391,13 @@ public final class TalkBackBridgeView extends View {
                     // Row/column counts are -1 when the UI did
                     // not declare them (unknown), never the
                     // visible row count of a virtualised list.
-                    info.setCollectionInfo(
-                            AccessibilityNodeInfo.CollectionInfo.obtain(
-                                    node.rowCount, node.columnCount,
-                                    node.hierarchical,
-                                    AccessibilityNodeInfo.CollectionInfo
-                                            .SELECTION_MODE_NONE));
+                    info.setCollectionInfo(newCollectionInfo(
+                            node.rowCount, node.columnCount,
+                            node.hierarchical));
                 }
                 if (node.rowIndex >= 0 && node.columnIndex >= 0) {
-                    info.setCollectionItemInfo(
-                            AccessibilityNodeInfo.CollectionItemInfo.obtain(
-                                    node.rowIndex, 1, node.columnIndex, 1,
-                                    false, node.selected));
+                    info.setCollectionItemInfo(newCollectionItemInfo(
+                            node.rowIndex, node.columnIndex, node.selected));
                 }
                 for (Node child : nodes) {
                     if (child.parent == node.id) {
@@ -419,12 +413,11 @@ public final class TalkBackBridgeView extends View {
                 info.setVisibleToUser(true);
                 info.setAccessibilityFocused(node.id == accessibilityFocusedId);
                 if (node.hasRange) {
-                    info.setRangeInfo(AccessibilityNodeInfo.RangeInfo.obtain(
-                            AccessibilityNodeInfo.RangeInfo.RANGE_TYPE_FLOAT,
+                    info.setRangeInfo(newRangeInfo(
                             node.rangeMin, node.rangeMax, node.rangeCurrent));
                 }
                 if ((node.actions & ACTION_DEFAULT) != 0) {
-                    info.addAction(AccessibilityNodeInfo.ACTION_CLICK);
+                    info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK);
                 }
                 if ((node.actions & ACTION_LONG_PRESS) != 0) {
                     // Standard long-click (double-tap-and-hold)
@@ -434,7 +427,7 @@ public final class TalkBackBridgeView extends View {
                     // non-empty label whenever the bit is set;
                     // the guard keeps a malformed snapshot from
                     // adding an unlabelled menu entry.
-                    info.addAction(AccessibilityNodeInfo.ACTION_LONG_CLICK);
+                    info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_LONG_CLICK);
                     if (!node.longPressLabel.isEmpty()) {
                         info.addAction(
                                 new AccessibilityNodeInfo.AccessibilityAction(
@@ -443,13 +436,13 @@ public final class TalkBackBridgeView extends View {
                     }
                 }
                 if ((node.actions & ACTION_INCREMENT) != 0) {
-                    info.addAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD);
+                    info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD);
                 }
                 if ((node.actions & ACTION_DECREMENT) != 0) {
-                    info.addAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD);
+                    info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD);
                 }
                 if ((node.actions & ACTION_SCROLL_FORWARD) != 0) {
-                    info.addAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD);
+                    info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD);
                     // Directional spelling (API 29+) for services
                     // that prefer it.
                     if (Build.VERSION.SDK_INT >= 29) {
@@ -461,7 +454,7 @@ public final class TalkBackBridgeView extends View {
                     }
                 }
                 if ((node.actions & ACTION_SCROLL_BACKWARD) != 0) {
-                    info.addAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD);
+                    info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD);
                     if (Build.VERSION.SDK_INT >= 29) {
                         info.addAction(node.scrollHorizontal
                                 ? AccessibilityNodeInfo.AccessibilityAction
@@ -471,35 +464,32 @@ public final class TalkBackBridgeView extends View {
                     }
                 }
                 if ((node.actions & ACTION_EXPAND) != 0) {
-                    info.addAction(AccessibilityNodeInfo.ACTION_EXPAND);
+                    info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_EXPAND);
                 }
                 if ((node.actions & ACTION_SET_VALUE) != 0) {
-                    info.addAction(AccessibilityNodeInfo.ACTION_SET_TEXT);
+                    info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_TEXT);
                 }
                 if ((node.actions & ACTION_FOCUS) != 0) {
                     // Double-tap (click, added above via the
                     // clickable flag) and the explicit focus
                     // action both land the cursor in the field
                     // and raise the keyboard.
-                    info.addAction(AccessibilityNodeInfo.ACTION_FOCUS);
+                    info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_FOCUS);
                 }
                 if ((node.actions & ACTION_SET_SELECTION) != 0) {
-                    info.addAction(AccessibilityNodeInfo.ACTION_SET_SELECTION);
+                    info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SET_SELECTION);
                 }
                 if ((node.actions & ACTION_MOVE_GRANULARITY) != 0) {
-                    info.addAction(
-                            AccessibilityNodeInfo.ACTION_NEXT_AT_MOVEMENT_GRANULARITY);
-                    info.addAction(
-                            AccessibilityNodeInfo.ACTION_PREVIOUS_AT_MOVEMENT_GRANULARITY);
+                    info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_NEXT_AT_MOVEMENT_GRANULARITY);
+                    info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_PREVIOUS_AT_MOVEMENT_GRANULARITY);
                 }
                 if (node.focusable) {
-                    info.addAction(
-                            AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS);
-                    info.addAction(AccessibilityNodeInfo
+                    info.addAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_ACCESSIBILITY_FOCUS);
+                    info.addAction(AccessibilityNodeInfo.AccessibilityAction
                             .ACTION_CLEAR_ACCESSIBILITY_FOCUS);
                 }
                 Rect parentBounds = new Rect(node.bounds);
-                info.setBoundsInParent(parentBounds);
+                setBoundsInParentCompat(info, parentBounds);
                 int[] location = new int[2];
                 getLocationOnScreen(location);
                 Rect screenBounds = new Rect(parentBounds);
@@ -706,7 +696,7 @@ public final class TalkBackBridgeView extends View {
         int from = node.selEnd;
         node.selStart = Math.max(0, Math.min(start, node.value.length()));
         node.selEnd = Math.max(0, Math.min(end, node.value.length()));
-        AccessibilityEvent event = AccessibilityEvent.obtain(
+        AccessibilityEvent event = newEvent(
                 AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED);
         event.setPackageName(getContext().getPackageName());
         event.setClassName(node.className);
@@ -888,12 +878,101 @@ public final class TalkBackBridgeView extends View {
     }
 
     private void sendEventForVirtual(Node node, int eventType) {
-        AccessibilityEvent event = AccessibilityEvent.obtain(eventType);
+        AccessibilityEvent event = newEvent(eventType);
         event.setPackageName(getContext().getPackageName());
         event.setClassName(node.className);
         event.setContentDescription(node.label);
         event.setSource(this, node.id);
         sendAccessibilityEventUnchecked(event);
+    }
+
+
+    // --- Deprecated-API fallbacks (minSdk 26) -------------------
+    // Constructors replaced obtain() in API 30; the pooled forms
+    // below run only on API 26-29, where they are the only
+    // spelling. Suppression is scoped to these helpers so any
+    // new deprecated call elsewhere still warns.
+
+    @SuppressWarnings("deprecation")
+    private static AccessibilityEvent newEvent(int eventType) {
+        return Build.VERSION.SDK_INT >= 30
+                ? new AccessibilityEvent(eventType)
+                : AccessibilityEvent.obtain(eventType);
+    }
+
+    // TYPE_ANNOUNCEMENT has no direct replacement for an
+    // assertive live-region announcement from a virtual view;
+    // keep the constant, scoped here.
+    @SuppressWarnings("deprecation")
+    private static int announcementEventType() {
+        return AccessibilityEvent.TYPE_ANNOUNCEMENT;
+    }
+
+    @SuppressWarnings("deprecation")
+    private static AccessibilityNodeInfo newNodeInfo(View host) {
+        return Build.VERSION.SDK_INT >= 30
+                ? new AccessibilityNodeInfo(host)
+                : AccessibilityNodeInfo.obtain(host);
+    }
+
+    @SuppressWarnings("deprecation")
+    private static AccessibilityNodeInfo newNodeInfo(View host, int virtualId) {
+        return Build.VERSION.SDK_INT >= 30
+                ? new AccessibilityNodeInfo(host, virtualId)
+                : AccessibilityNodeInfo.obtain(host, virtualId);
+    }
+
+    @SuppressWarnings("deprecation")
+    private static AccessibilityNodeInfo.CollectionInfo newCollectionInfo(
+            int rowCount, int columnCount, boolean hierarchical) {
+        int selectionMode =
+                AccessibilityNodeInfo.CollectionInfo.SELECTION_MODE_NONE;
+        return Build.VERSION.SDK_INT >= 30
+                ? new AccessibilityNodeInfo.CollectionInfo(
+                        rowCount, columnCount, hierarchical, selectionMode)
+                : AccessibilityNodeInfo.CollectionInfo.obtain(
+                        rowCount, columnCount, hierarchical, selectionMode);
+    }
+
+    @SuppressWarnings("deprecation")
+    private static AccessibilityNodeInfo.CollectionItemInfo newCollectionItemInfo(
+            int rowIndex, int columnIndex, boolean selected) {
+        return Build.VERSION.SDK_INT >= 30
+                ? new AccessibilityNodeInfo.CollectionItemInfo(
+                        rowIndex, 1, columnIndex, 1, false, selected)
+                : AccessibilityNodeInfo.CollectionItemInfo.obtain(
+                        rowIndex, 1, columnIndex, 1, false, selected);
+    }
+
+    @SuppressWarnings("deprecation")
+    private static AccessibilityNodeInfo.RangeInfo newRangeInfo(
+            float min, float max, float current) {
+        int type = AccessibilityNodeInfo.RangeInfo.RANGE_TYPE_FLOAT;
+        return Build.VERSION.SDK_INT >= 30
+                ? new AccessibilityNodeInfo.RangeInfo(type, min, max, current)
+                : AccessibilityNodeInfo.RangeInfo.obtain(type, min, max, current);
+    }
+
+    // setChecked(int) with CHECKED_STATE_* arrived in API 36;
+    // the boolean form is the only spelling below that.
+    @SuppressWarnings("deprecation")
+    private static void setCheckedState(AccessibilityNodeInfo info, boolean checked) {
+        if (Build.VERSION.SDK_INT >= 36) {
+            info.setChecked(checked
+                    ? AccessibilityNodeInfo.CHECKED_STATE_TRUE
+                    : AccessibilityNodeInfo.CHECKED_STATE_FALSE);
+        } else {
+            info.setChecked(checked);
+        }
+    }
+
+    // No replacement: parent-relative bounds are what services
+    // use to order virtual children geometrically; screen bounds
+    // are set alongside at the call site.
+    @SuppressWarnings("deprecation")
+    private static void setBoundsInParentCompat(
+            AccessibilityNodeInfo info, Rect bounds) {
+        info.setBoundsInParent(bounds);
     }
 
     /**
