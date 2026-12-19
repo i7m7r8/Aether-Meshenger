@@ -174,9 +174,6 @@ struct Patch {
     end: u64,
     tier: u8,
     kind: PatchKind,
-    /// Strings blanked so far (`BlankStrings` only); the
-    /// caller reads it after the copy for the removed count.
-    blanked: usize,
 }
 
 enum PatchKind {
@@ -418,7 +415,6 @@ fn copy_with_patches<R: Read + Seek, W: Write>(
                     PatchKind::BlankStrings => {
                         let state = states[index].get_or_insert_with(BlankStringsState::default);
                         state.apply(&mut buffer[lo..hi]);
-                        patch.blanked = state.blanked;
                     }
                     PatchKind::ZlibSpaces => {
                         let range_len = patch.end - patch.start;
@@ -467,7 +463,6 @@ fn region_diff_patches(start: u64, original: &[u8], mutated: &[u8], tier: u8) ->
             end: start + i as u64,
             tier,
             kind: PatchKind::Bytes(mutated[run_start..i].to_vec()),
-            blanked: 0,
         });
     }
     patches
@@ -519,10 +514,9 @@ struct HeaderMatcher {
 }
 
 impl HeaderMatcher {
-    fn begin(&mut self, start: u64, line_start: bool) {
+    fn begin(&mut self, line_start: bool) {
         *self = Self {
             stage: 1,
-            start,
             line_start,
             ..Self::default()
         };
@@ -662,7 +656,7 @@ impl PdfScanner {
             let candidate = pos == 0 || matches!(self.prev_byte, Some(b'\n' | b'\r'));
             if candidate && self.matcher.stage == 0 {
                 self.matcher
-                    .begin(pos, pos == 0 || self.prev_byte == Some(b'\n'));
+                    .begin(pos == 0 || self.prev_byte == Some(b'\n'));
             }
             if self.matcher.stage != 0
                 && let Some((obj, generation, body_start, line_start, overflow)) =
@@ -936,7 +930,6 @@ fn strip_pdf_streaming<R: Read + Seek, W: Write>(
                 end: close,
                 tier: TIER_DICT,
                 kind: PatchKind::BlankStrings,
-                blanked: 0,
             });
         }
     }
@@ -958,7 +951,6 @@ fn strip_pdf_streaming<R: Read + Seek, W: Write>(
                 end,
                 tier: TIER_DICT,
                 kind: PatchKind::BlankStrings,
-                blanked: 0,
             });
         }
     }
@@ -992,7 +984,6 @@ fn strip_pdf_streaming<R: Read + Seek, W: Write>(
                     end: data_end,
                     tier: TIER_STREAM,
                     kind: PatchKind::ZlibSpaces,
-                    blanked: 0,
                 });
             } else if range_len >= XMP_MINIMAL.len() as u64 {
                 patches.push(Patch {
@@ -1000,14 +991,12 @@ fn strip_pdf_streaming<R: Read + Seek, W: Write>(
                     end: data_start + XMP_MINIMAL.len() as u64,
                     tier: TIER_STREAM,
                     kind: PatchKind::Bytes(XMP_MINIMAL.to_vec()),
-                    blanked: 0,
                 });
                 patches.push(Patch {
                     start: data_start + XMP_MINIMAL.len() as u64,
                     end: data_end,
                     tier: TIER_STREAM,
                     kind: PatchKind::Fill(b' '),
-                    blanked: 0,
                 });
             } else {
                 patches.push(Patch {
@@ -1015,7 +1004,6 @@ fn strip_pdf_streaming<R: Read + Seek, W: Write>(
                     end: data_end,
                     tier: TIER_STREAM,
                     kind: PatchKind::Fill(b' '),
-                    blanked: 0,
                 });
             }
             removed += 1;
@@ -1191,7 +1179,6 @@ fn strip_pdf_streaming<R: Read + Seek, W: Write>(
                 } else {
                     PatchKind::Fill(b' ')
                 },
-                blanked: 0,
             });
         }
     }
@@ -1207,7 +1194,6 @@ fn strip_pdf_streaming<R: Read + Seek, W: Write>(
                     end: packet_end,
                     tier: TIER_ORPHAN_XMP,
                     kind: PatchKind::Fill(b' '),
-                    blanked: 0,
                 });
                 removed += 1;
             }
@@ -1492,7 +1478,6 @@ fn strip_ole_streaming<R: Read + Seek, W: Write>(
                     } else {
                         PatchKind::Fill(0)
                     },
-                    blanked: 0,
                 });
                 logical_start += run;
             }
@@ -2431,7 +2416,8 @@ mod tests {
         ];
         for case in cases {
             let mut expected = case.to_vec();
-            let expected_count = blank_pdf_strings(&mut expected, 0, expected.len());
+            let expected_len = expected.len();
+            let expected_count = blank_pdf_strings(&mut expected, 0, expected_len);
             // Feed byte by byte: chunk boundaries everywhere.
             let mut state = BlankStringsState::default();
             let mut got = Vec::new();

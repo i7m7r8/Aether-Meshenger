@@ -387,6 +387,13 @@ struct FanoutAudioTrack {
 struct RelayState {
     local_id: String,
     neighbors: std::collections::BTreeSet<String>,
+    /// Signed-roster remote peer ids allowed as media
+    /// sources. Empty = app has not supplied a roster
+    /// (legacy/test arming); the app always supplies one,
+    /// so an invented/left source id is refused before it
+    /// can allocate decoder/replay/sequence state or be
+    /// forwarded around the tree.
+    roster: std::collections::BTreeSet<String>,
     sequences: std::collections::BTreeMap<(String, String, String), u16>,
     /// SFrame E2E context for this group call, when the
     /// host-distributed call secret has arrived. `None`
@@ -829,6 +836,26 @@ impl MediaPipeline {
         self.group_mixing.store(true, Ordering::Release);
     }
 
+    /// Set the signed-roster remote peer ids allowed as
+    /// media sources (see `RelayState::roster`). Sequence
+    /// counters for sources no longer on the roster are
+    /// pruned with it.
+    pub fn set_relay_roster(&self, roster: &[String]) {
+        if let Ok(mut relay) = self.relay.lock() {
+            relay.roster = roster
+                .iter()
+                .filter(|peer| peer.as_str() != relay.local_id)
+                .cloned()
+                .collect();
+            let allowed = relay.roster.clone();
+            if !allowed.is_empty() {
+                relay
+                    .sequences
+                    .retain(|(_, source, _), _| allowed.contains(source));
+            }
+        }
+    }
+
     /// Whether relay-tree mode is armed.
     #[must_use]
     pub fn relay_enabled(&self) -> bool {
@@ -949,6 +976,13 @@ impl MediaPipeline {
         let Ok(mut relay) = self.relay.lock() else {
             return None;
         };
+        if !relay.local_id.is_empty()
+            && !relay.roster.is_empty()
+            && !relay.roster.contains(source)
+        {
+            self.sframe_dropped_packets.fetch_add(1, Ordering::Release);
+            return None;
+        }
         match relay.sframe.as_mut() {
             None => Some(std::borrow::Cow::Borrowed(codec)),
             Some(context) => match context.open(source, kind, codec) {
@@ -1003,7 +1037,10 @@ impl MediaPipeline {
         let source = source.to_string();
         let targets: Vec<String> = match self.relay.lock() {
             Ok(relay) => {
-                if relay.local_id.is_empty() || source == relay.local_id {
+                if relay.local_id.is_empty()
+                    || source == relay.local_id
+                    || (!relay.roster.is_empty() && !relay.roster.contains(&source))
+                {
                     return 0;
                 }
                 relay
@@ -1998,10 +2035,11 @@ pub(crate) async fn remote_media_loop(
                 if is_own_stream(&pipeline, &source) {
                     continue;
                 }
-                forward_relay_if_enabled(&pipeline, &leg_peer, &received, tagged.as_ref()).await;
-                // SFrame: forwarding above copied the sealed
-                // bytes; decoding here requires opening them
-                // as `source`. Armed + invalid = drop.
+                // Verify before forwarding: opening here
+                // authenticates SFrame + authorship and marks
+                // replay, so garbage/forged/replayed packets
+                // die on this leg instead of being amplified
+                // around the tree for every receiver to drop.
                 let kind_byte = if received.kind == "video" {
                     SFRAME_KIND_VIDEO
                 } else {
@@ -2011,6 +2049,7 @@ pub(crate) async fn remote_media_loop(
                 else {
                     continue;
                 };
+                forward_relay_if_enabled(&pipeline, &leg_peer, &received, tagged.as_ref()).await;
                 if received.kind == "video" {
                     route_remote_video(
                         &pipeline,
@@ -2365,7 +2404,7 @@ async fn leg_media_loop(
                 if is_own_stream(&pipeline, &source) {
                     continue;
                 }
-                forward_relay_if_enabled(&pipeline, &peer_id, &received, tagged.as_ref()).await;
+                // Verify before forwarding (see primary loop).
                 let kind_byte = if received.kind == "video" {
                     SFRAME_KIND_VIDEO
                 } else {
@@ -2375,6 +2414,7 @@ async fn leg_media_loop(
                 else {
                     continue;
                 };
+                forward_relay_if_enabled(&pipeline, &peer_id, &received, tagged.as_ref()).await;
                 if received.kind == "video" {
                     route_remote_video(
                         &pipeline,
