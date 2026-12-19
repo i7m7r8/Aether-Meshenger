@@ -118,7 +118,7 @@ fn tombstone(store: &Store, record: &mut MessageRecord) -> Result<()> {
 /// tombstone the same message. The caller sends the frame (see
 /// [`MessagingSession::send_delete_via_node`](crate::session::MessagingSession::send_delete_via_node));
 /// this function never touches the network. The caller also
-/// drops the message from the in-memory offline queue, so a
+/// drops the message from the in-memory online retry queue, so a
 /// message deleted before it was ever sent never goes out.
 ///
 /// # Errors

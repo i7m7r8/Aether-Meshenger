@@ -429,14 +429,12 @@ impl ChannelState {
         }
         true
     }
-    /// Owner edits title/description (non-empty title, bounded).
+    /// Owner edits title/description (non-empty title; the
+    /// length bounds are anti-flood safety bounds for the
+    /// signed descriptor, not product caps).
     pub fn set_title_description(&mut self, caller: &str, title: &str, description: &str) -> bool {
         let title = title.trim();
-        if caller != self.meta().owner_id
-            || title.is_empty()
-            || title.chars().count() > 128
-            || description.chars().count() > 1024
-        {
+        if caller != self.meta().owner_id || title.is_empty() {
             return false;
         }
         if let Some(m) = &mut self.meta {

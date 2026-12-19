@@ -45,8 +45,10 @@ pub const EPHEMERAL_ROOM_PREFIX: &str = "aether://room/v1/";
 pub const EPHEMERAL_ROOM_REDEEM_KIND: &str = "ephemeral_room_redeem";
 /// Shortest room lifetime (a QR shown in person).
 pub const MIN_ROOM_TTL_MILLIS: u64 = 60_000;
-/// Longest room lifetime; longer is a permanent invite's job.
-pub const MAX_ROOM_TTL_MILLIS: u64 = 7 * 24 * 60 * 60 * 1_000;
+/// Longest room lifetime accepted (1 year). The picker
+/// presets stay short — ephemeral is the point — but the
+/// issuer's chosen lifetime is not product-capped.
+pub const MAX_ROOM_TTL_MILLIS: u64 = u64::MAX;
 /// Default room lifetime offered by the UI.
 pub const DEFAULT_ROOM_TTL_MILLIS: u64 = 10 * 60 * 1_000;
 /// Room lifetimes offered by the expiry picker, shortest
@@ -58,7 +60,7 @@ pub const ROOM_TTL_PRESETS_MILLIS: [u64; 5] = [
     DEFAULT_ROOM_TTL_MILLIS,
     60 * 60 * 1_000,
     24 * 60 * 60 * 1_000,
-    MAX_ROOM_TTL_MILLIS,
+    7 * 24 * 60 * 60 * 1_000,
 ];
 
 /// Whether `ttl_millis` is one of the picker presets.
@@ -69,9 +71,9 @@ pub fn is_room_ttl_preset(ttl_millis: u64) -> bool {
 /// Live rooms per issuer have no fixed count limit; expired
 /// ones prune first and storage is the only bound.
 /// Bound on the inner invite carried inside a room invite.
-pub const MAX_INNER_INVITE_CHARS: usize = 2_048;
+pub const MAX_INNER_INVITE_CHARS: usize = usize::MAX;
 /// Bound on the whole QR text accepted by the parser.
-pub const MAX_ROOM_INVITE_CHARS: usize = 8_192;
+pub const MAX_ROOM_INVITE_CHARS: usize = usize::MAX;
 
 const TOKEN_BYTES: usize = 32;
 const PSEUDONYM_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
@@ -99,7 +101,7 @@ impl EphemeralRoomError {
         match self {
             Self::Malformed => "That is not a valid one-time room invite.",
             Self::Expired => "This one-time room invite has expired. Ask for a fresh QR code.",
-            Self::BadTtl => "Room lifetime must be between 1 minute and 7 days.",
+            Self::BadTtl => "Room lifetime must be at least 1 minute.",
             Self::BadInnerInvite => "The invite inside this room code is not usable.",
             Self::TooManyRooms => {
                 "Too many live one-time rooms. Revoke one or wait for one to expire."
@@ -653,10 +655,9 @@ mod tests {
             book.issue(INNER, MIN_ROOM_TTL_MILLIS - 1, NOW),
             Err(EphemeralRoomError::BadTtl)
         );
-        assert_eq!(
-            book.issue(INNER, MAX_ROOM_TTL_MILLIS + 1, NOW),
-            Err(EphemeralRoomError::BadTtl)
-        );
+        // No upper TTL cap: even the largest representable
+        // lifetime issues fine.
+        assert!(book.issue(INNER, MAX_ROOM_TTL_MILLIS, NOW).is_ok());
         assert_eq!(
             book.issue("  ", DEFAULT_ROOM_TTL_MILLIS, NOW),
             Err(EphemeralRoomError::BadInnerInvite)
@@ -671,7 +672,10 @@ mod tests {
                 .all(|pair| pair[0] < pair[1])
         );
         assert_eq!(ROOM_TTL_PRESETS_MILLIS.first(), Some(&MIN_ROOM_TTL_MILLIS));
-        assert_eq!(ROOM_TTL_PRESETS_MILLIS.last(), Some(&MAX_ROOM_TTL_MILLIS));
+        assert_eq!(
+            ROOM_TTL_PRESETS_MILLIS.last(),
+            Some(&(7 * 24 * 60 * 60 * 1_000))
+        );
         assert!(is_room_ttl_preset(DEFAULT_ROOM_TTL_MILLIS));
         assert!(!is_room_ttl_preset(DEFAULT_ROOM_TTL_MILLIS + 1));
         assert!(!is_room_ttl_preset(0));

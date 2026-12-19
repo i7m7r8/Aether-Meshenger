@@ -1,12 +1,11 @@
 //! Adaptive Delivery Planner — learned, serverless route choice.
 //!
-//! Innovation: instead of a fixed "try direct, then relay, then
-//! custody" ladder with a fixed retry timer, the planner learns
+//! Innovation: instead of a fixed "try direct, then relay"
+//! ladder with a fixed retry timer, the planner learns
 //! per-peer route health from real delivery outcomes and plans
 //! each flush:
 //!
-//! - Every route kind (LAN, direct internet, peer relay, offline
-//!   custody deposit) keeps an EWMA of success rate and latency
+//! - Every route kind (LAN, direct internet, live peer relay) keeps an EWMA of success rate and latency
 //!   plus a consecutive-failure streak per peer.
 //! - [`DeliveryPlanner::plan`] orders the routes the caller says
 //!   are currently available by expected cost
@@ -26,8 +25,7 @@
 //!   is local state the app persists in its encrypted store.
 //!
 //! Honest limits: learning needs outcomes, so a brand-new peer
-//! gets the sensible static order (LAN < direct < relay <
-//! custody). The planner never invents a route the caller did
+//! gets the sensible static order (LAN < direct < relay). The planner never invents a route the caller did
 //! not offer, never marks anything delivered, and a parked
 //! route is only skipped while another route exists — if every
 //! offered route is parked, the least-bad one is still tried.
@@ -47,23 +45,27 @@ pub enum RouteKind {
     Direct,
     /// Through a consenting peer relay.
     Relay,
-    /// Offline custody deposit (store-and-forward mesh).
+    /// Legacy offline custody route from older builds. Kept
+    /// only so persisted planner books still deserialize; it
+    /// is never offered or planned — online-only P2P has no
+    /// store-and-forward custody.
     Custody,
 }
 
 impl RouteKind {
     /// All kinds, static preference order.
-    pub const ALL: [Self; 4] = [Self::Lan, Self::Direct, Self::Relay, Self::Custody];
+    pub const ALL: [Self; 3] = [Self::Lan, Self::Direct, Self::Relay];
 
     /// Energy/privacy surcharge in expected-cost milliseconds:
-    /// relay exposes metadata to a third peer and custody is
-    /// slowest, so both must *win on evidence*, not by default.
+    /// relay exposes metadata to a third peer, so it must
+    /// *win on evidence*, not by default. Legacy custody is
+    /// priced out and filtered from every plan.
     fn surcharge_ms(self) -> f64 {
         match self {
             Self::Lan => 0.0,
             Self::Direct => 50.0,
             Self::Relay => 400.0,
-            Self::Custody => 2_000.0,
+            Self::Custody => 1_000_000.0,
         }
     }
 
@@ -135,16 +137,18 @@ pub struct DeliveryPlan {
 /// Failures in a row before the circuit breaker parks a route.
 pub const BREAKER_THRESHOLD: u32 = 3;
 /// First breaker cooldown; doubles per extra failure, capped.
-pub const BREAKER_BASE_COOLDOWN_MILLIS: i64 = 60_000;
-/// Breaker cooldown cap (30 min).
-pub const BREAKER_MAX_COOLDOWN_MILLIS: i64 = 30 * 60_000;
+pub const BREAKER_BASE_COOLDOWN_MILLIS: i64 = 15_000;
+/// Breaker cooldown cap (60 s): online retry only, never an
+/// offline queue parked for later delivery.
+pub const BREAKER_MAX_COOLDOWN_MILLIS: i64 = 60_000;
 /// Retry delay floor / cap.
-pub const RETRY_MIN_MILLIS: u64 = 15_000;
-/// Retry delay cap (30 min): queued mail is never abandoned,
-/// it just stops waking the radio constantly.
-pub const RETRY_MAX_MILLIS: u64 = 30 * 60_000;
+pub const RETRY_MIN_MILLIS: u64 = 2_000;
+/// Retry delay cap (30 s): retries happen only inside the
+/// short online window while the app is running; after that
+/// the message is failed, not queued for an offline peer.
+pub const RETRY_MAX_MILLIS: u64 = 30_000;
 /// Peers tracked at most; oldest-sampled entries are pruned.
-pub const MAX_TRACKED_PEERS: usize = 512;
+pub const MAX_TRACKED_PEERS: usize = usize::MAX;
 
 const EWMA_ALPHA: f64 = 0.35;
 
@@ -253,8 +257,11 @@ impl DeliveryPlanner {
                 .cloned()
                 .unwrap_or_else(|| RouteHealth::prior(kind))
         };
-        let mut ranked: Vec<(RouteKind, RouteHealth)> =
-            offered.iter().map(|&k| (k, health_of(k))).collect();
+        let mut ranked: Vec<(RouteKind, RouteHealth)> = offered
+            .iter()
+            .filter(|&&k| k != RouteKind::Custody)
+            .map(|&k| (k, health_of(k)))
+            .collect();
         ranked.sort_by(|a, b| {
             a.1.expected_cost_ms(a.0)
                 .partial_cmp(&b.1.expected_cost_ms(b.0))
@@ -262,7 +269,7 @@ impl DeliveryPlanner {
         });
         // Circuit breaker: skip parked routes while a live one
         // exists; if all are parked keep the least-bad single
-        // route (queued mail must always have a path).
+        // route (online retry must always have a path).
         let live: Vec<RouteKind> = ranked
             .iter()
             .filter(|(_, h)| h.parked_until_millis <= now_millis)
@@ -329,6 +336,7 @@ impl DeliveryPlanner {
         let plan = self.plan(peer_id, offered, PlanConstraints::default(), 0, now_millis);
         let mut rows: Vec<RouteExplanation> = offered
             .iter()
+            .filter(|&&kind| kind != RouteKind::Custody)
             .map(|&kind| {
                 let health = self.health(peer_id, kind);
                 let samples = health.map_or(0, |h| h.samples);
@@ -396,12 +404,7 @@ mod tests {
         let plan = planner.plan("peer-a", ALL, PlanConstraints::default(), 0, 1_000);
         assert_eq!(
             plan.routes,
-            vec![
-                RouteKind::Lan,
-                RouteKind::Direct,
-                RouteKind::Relay,
-                RouteKind::Custody
-            ]
+            vec![RouteKind::Lan, RouteKind::Direct, RouteKind::Relay]
         );
     }
 
@@ -508,7 +511,7 @@ mod tests {
     fn explain_new_peer_shows_no_learned_figures() {
         let planner = DeliveryPlanner::new();
         let rows = planner.explain("peer-a", ALL, 1_000);
-        assert_eq!(rows.len(), 4);
+        assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].kind, RouteKind::Lan);
         assert_eq!(rows[0].rank, Some(1));
         assert!(rows.iter().all(|row| row.samples == 0));
@@ -523,11 +526,7 @@ mod tests {
             planner.record_outcome("peer-a", RouteKind::Direct, false, 10_000, i * 1_000);
         }
         planner.record_outcome("peer-a", RouteKind::Relay, true, 900, 3_000);
-        let rows = planner.explain(
-            "peer-a",
-            &[RouteKind::Direct, RouteKind::Relay, RouteKind::Custody],
-            4_000,
-        );
+        let rows = planner.explain("peer-a", &[RouteKind::Direct, RouteKind::Relay], 4_000);
         assert_eq!(rows[0].kind, RouteKind::Relay);
         assert_eq!(rows[0].rank, Some(1));
         assert!(rows[0].success_pct.is_some_and(|pct| pct > 70));

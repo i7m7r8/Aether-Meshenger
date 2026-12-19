@@ -79,6 +79,7 @@ use crate::capture::{
     create_screen_capture,
 };
 use crate::group_mix::{AudioMixer, TileStore, rms_level};
+use crate::relay_tree::{tag_payload, untag_payload};
 #[cfg(target_os = "android")]
 use crate::video::rgba_to_i420;
 use crate::video::{VideoConfig, VideoFrame};
@@ -87,7 +88,7 @@ use crate::vp8::{
     VP8_CLOCK_RATE, VP8_PAYLOAD_TYPE, VP8_RTP_MTU, Vp8DecodeError, Vp8Decoder, Vp8Encoder,
     Vp8FrameAssembler,
 };
-use crate::webrtc::RemoteTrackSink;
+use crate::webrtc::{RemoteTrackPayload, RemoteTrackSink};
 
 /// RTP payload type for Opus in the default codec set.
 pub const OPUS_PAYLOAD_TYPE: u8 = 111;
@@ -187,6 +188,9 @@ pub struct PipelineStats {
     pub group_mixed_frames: u64,
     /// RTP packets fanned out to extra group legs.
     pub group_fanout_packets: u64,
+    /// RTP packets forwarded along relay-tree edges for
+    /// other participants (packet copy, no re-encode).
+    pub relay_forwarded_packets: u64,
     /// Adaptive ladder rung in effect (`None` until the first
     /// adaptation decision is applied).
     pub adaptive_rung: Option<usize>,
@@ -279,7 +283,18 @@ pub struct MediaPipeline {
     /// Group-call fan-out: extra audio tracks (one per extra
     /// mesh leg) the mic loop writes every encoded packet to,
     /// each with its own SSRC. Empty in a 1:1 call.
-    fanout_audio: FanoutAudioTracks,
+    fanout_audio: Arc<Mutex<Vec<FanoutAudioTrack>>>,
+    /// Primary leg's audio track + SSRC, kept so relay
+    /// forwarding can write other participants' streams
+    /// onto it (the mic loop owns its own clone).
+    primary_audio_track: Mutex<Option<(Arc<TrackLocalStaticRTP>, u32)>>,
+    /// Primary leg's video track + SSRC, same purpose.
+    primary_video_track: Mutex<Option<(Arc<TrackLocalStaticRTP>, u32)>>,
+    /// Relay-tree state: local id + tree neighbours.
+    /// Empty local id = relay mode off (1:1 / mesh).
+    relay: Mutex<RelayState>,
+    /// Packets forwarded for other participants.
+    relay_forwarded_packets: AtomicU64,
     /// Group-call fan-out: extra video tracks with per-track
     /// RTP sequence state; the video sender encodes once and
     /// writes the same VP8 fragments to every track.
@@ -332,9 +347,27 @@ pub struct MediaPipeline {
     jitter_stats: Mutex<JitterStats>,
 }
 
-/// Group-call fan-out audio tracks: one RTP track and SSRC
-/// per extra mesh leg (see `MediaPipeline::fanout_audio`).
-type FanoutAudioTracks = Arc<Mutex<Vec<(Arc<TrackLocalStaticRTP>, u32)>>>;
+/// One extra leg's audio track in the capture fan-out /
+/// relay registry, keyed by the leg's peer id so relay
+/// forwarding can address exactly one neighbour.
+struct FanoutAudioTrack {
+    peer_id: String,
+    track: Arc<TrackLocalStaticRTP>,
+    ssrc: u32,
+}
+
+/// Relay-tree forwarding state (see `relay_tree`): who we
+/// are, who our tree neighbours are, and the per
+/// (target neighbour, source, kind) RTP sequence counters
+/// forwarding rewrites — interleaved sources on one track
+/// must each keep a contiguous sequence for the next
+/// hop's jitter buffer / assembler.
+#[derive(Default)]
+struct RelayState {
+    local_id: String,
+    neighbors: std::collections::BTreeSet<String>,
+    sequences: std::collections::BTreeMap<(String, String, String), u16>,
+}
 
 /// One extra video track in the group fan-out, with its own
 /// RTP sequence counter (SSRCs and sequences are per-track;
@@ -402,6 +435,10 @@ impl MediaPipeline {
             remote_task: Mutex::new(None),
             remote_video_task: Mutex::new(None),
             fanout_audio: Arc::new(Mutex::new(Vec::new())),
+            primary_audio_track: Mutex::new(None),
+            primary_video_track: Mutex::new(None),
+            relay: Mutex::new(RelayState::default()),
+            relay_forwarded_packets: AtomicU64::new(0),
             fanout_video: Arc::new(Mutex::new(Vec::new())),
             mixer: Arc::new(Mutex::new(AudioMixer::new())),
             group_mixing: Arc::new(AtomicBool::new(false)),
@@ -436,6 +473,18 @@ impl MediaPipeline {
         config: PipelineConfig,
     ) -> Arc<Self> {
         let pipeline = Arc::new(Self::new_idle());
+        {
+            let ssrc = audio_track.ssrcs().await.into_iter().next().unwrap_or(0);
+            if let Ok(mut guard) = pipeline.primary_audio_track.lock() {
+                *guard = Some((Arc::clone(&audio_track), ssrc));
+            }
+            if let Some(video_track) = &config.video_track {
+                let ssrc = video_track.ssrcs().await.into_iter().next().unwrap_or(0);
+                if let Ok(mut guard) = pipeline.primary_video_track.lock() {
+                    *guard = Some((Arc::clone(video_track), ssrc));
+                }
+            }
+        }
         let speaker: Option<Arc<dyn SpeakerSink>> = match create_speaker() {
             Ok(speaker) => {
                 pipeline.has_speaker.store(true, Ordering::Release);
@@ -651,6 +700,14 @@ impl MediaPipeline {
         }
     }
 
+    /// Peer id of the primary leg (empty until named).
+    #[must_use]
+    pub fn primary_peer_id(&self) -> String {
+        self.primary_peer
+            .lock()
+            .map_or_else(|_| String::new(), |guard| guard.clone())
+    }
+
     /// Set one peer's call volume: 0.0 mute, 1.0 unity,
     /// up to 2.0 boost (clamped). Applies to the 1:1
     /// primary leg and to that peer's group-mix leg,
@@ -696,11 +753,188 @@ impl MediaPipeline {
     /// to this track too (its own SSRC, shared sequence /
     /// timestamp). Encode happens once — fan-out is packet
     /// copies, not re-encodes.
-    pub async fn add_fanout_audio_track(&self, track: Arc<TrackLocalStaticRTP>) {
+    pub async fn add_fanout_audio_track(&self, peer_id: &str, track: Arc<TrackLocalStaticRTP>) {
         let ssrc = track.ssrcs().await.into_iter().next().unwrap_or(0);
         if let Ok(mut guard) = self.fanout_audio.lock() {
-            guard.push((track, ssrc));
+            guard.retain(|leg| leg.peer_id != peer_id);
+            guard.push(FanoutAudioTrack {
+                peer_id: peer_id.to_string(),
+                track,
+                ssrc,
+            });
         }
+    }
+
+    /// Arm relay-tree mode: local capture is source-tagged
+    /// and remote streams are forwarded to every tree
+    /// neighbour except the one they arrived from. Called
+    /// by the app whenever the tree changes (join / leave
+    /// repair); neighbours are the only legs held, however
+    /// large the roster grows.
+    pub fn set_relay_neighbors(&self, local_id: &str, neighbors: &[String]) {
+        if let Ok(mut relay) = self.relay.lock() {
+            relay.local_id = local_id.to_string();
+            relay.neighbors = neighbors
+                .iter()
+                .filter(|n| n.as_str() != local_id)
+                .cloned()
+                .collect();
+            // Sequence counters for departed neighbours /
+            // sources are dropped so the map stays bounded
+            // by live degree x live sources.
+            let live = relay.neighbors.clone();
+            relay
+                .sequences
+                .retain(|(target, _, _), _| live.contains(target));
+        }
+        self.group_mixing.store(true, Ordering::Release);
+    }
+
+    /// Whether relay-tree mode is armed.
+    #[must_use]
+    pub fn relay_enabled(&self) -> bool {
+        self.relay
+            .lock()
+            .is_ok_and(|relay| !relay.local_id.is_empty())
+    }
+
+    /// Tag a locally captured payload with our own id in
+    /// relay mode; unchanged bytes otherwise (1:1 calls
+    /// stay plain Opus / VP8 on the wire).
+    #[must_use]
+    pub fn tag_local_payload(&self, payload: &Bytes) -> Bytes {
+        let local_id = self
+            .relay
+            .lock()
+            .map_or_else(|_| String::new(), |relay| relay.local_id.clone());
+        if local_id.is_empty() {
+            return payload.clone();
+        }
+        tag_payload(&local_id, payload).map_or_else(|| payload.clone(), Bytes::from)
+    }
+
+    /// Drop one neighbour leg's fan-out tracks (tree
+    /// repair / leave): capture and forwarding stop
+    /// writing to it immediately.
+    pub fn remove_fanout_leg(&self, peer_id: &str) {
+        if let Ok(mut guard) = self.fanout_audio.lock() {
+            guard.retain(|leg| leg.peer_id != peer_id);
+        }
+        if let Ok(mut guard) = self.fanout_video.lock() {
+            guard.retain(|leg| leg.peer_id != peer_id);
+        }
+    }
+
+    /// Forward one received relay packet to every tree
+    /// neighbour except the leg it arrived on (and except
+    /// its source). `tagged_payload` keeps its source tag
+    /// across the hop; the RTP sequence is rewritten per
+    /// (target, source, kind) so each source stays
+    /// contiguous on the shared track, timestamp and
+    /// marker are preserved. Packet copy only — no
+    /// decode, no re-encode, exactly an SFU's job spread
+    /// over the participants. Returns packets written.
+    pub async fn forward_relay_packet(
+        &self,
+        from_neighbor: &str,
+        kind: &str,
+        tagged_payload: &[u8],
+        timestamp: u32,
+        marker: bool,
+    ) -> u64 {
+        let Some((source, _)) = untag_payload(tagged_payload) else {
+            return 0;
+        };
+        let source = source.to_string();
+        let targets: Vec<String> = match self.relay.lock() {
+            Ok(relay) => {
+                if relay.local_id.is_empty() || source == relay.local_id {
+                    return 0;
+                }
+                relay
+                    .neighbors
+                    .iter()
+                    .filter(|n| n.as_str() != from_neighbor && n.as_str() != source)
+                    .cloned()
+                    .collect()
+            }
+            Err(_) => return 0,
+        };
+        let primary_peer = self
+            .primary_peer
+            .lock()
+            .map_or_else(|_| String::new(), |guard| guard.clone());
+        let mut written = 0_u64;
+        for target in targets {
+            let leg = if target == primary_peer {
+                if kind == "video" {
+                    self.primary_video_track
+                        .lock()
+                        .ok()
+                        .and_then(|guard| guard.clone())
+                } else {
+                    self.primary_audio_track
+                        .lock()
+                        .ok()
+                        .and_then(|guard| guard.clone())
+                }
+            } else if kind == "video" {
+                self.fanout_video.lock().ok().and_then(|guard| {
+                    guard
+                        .iter()
+                        .find(|leg| leg.peer_id == target)
+                        .map(|leg| (Arc::clone(&leg.track), leg.ssrc))
+                })
+            } else {
+                self.fanout_audio.lock().ok().and_then(|guard| {
+                    guard
+                        .iter()
+                        .find(|leg| leg.peer_id == target)
+                        .map(|leg| (Arc::clone(&leg.track), leg.ssrc))
+                })
+            };
+            let Some((track, ssrc)) = leg else {
+                continue;
+            };
+            let sequence = match self.relay.lock() {
+                Ok(mut relay) => {
+                    let entry = relay
+                        .sequences
+                        .entry((target.clone(), source.clone(), kind.to_string()))
+                        .or_insert(0);
+                    let sequence = *entry;
+                    *entry = entry.wrapping_add(1);
+                    sequence
+                }
+                Err(_) => continue,
+            };
+            let packet = RtpPacket {
+                header: RtpHeader {
+                    version: 2,
+                    padding: false,
+                    extension: false,
+                    marker,
+                    payload_type: if kind == "video" {
+                        VP8_PAYLOAD_TYPE
+                    } else {
+                        OPUS_PAYLOAD_TYPE
+                    },
+                    sequence_number: sequence,
+                    timestamp,
+                    ssrc,
+                    csrc: Vec::new(),
+                    extension_profile: 0,
+                    extensions: Vec::new(),
+                    extensions_padding: 0,
+                },
+                payload: Bytes::copy_from_slice(tagged_payload),
+            };
+            if track.write_rtp(packet).await.is_ok() {
+                written += 1;
+                self.relay_forwarded_packets.fetch_add(1, Ordering::Release);
+            }
+        }
+        written
     }
 
     /// Add one extra mesh leg's video track to the capture
@@ -710,6 +944,7 @@ impl MediaPipeline {
     pub async fn add_fanout_video_track(&self, peer_id: &str, track: Arc<TrackLocalStaticRTP>) {
         let ssrc = track.ssrcs().await.into_iter().next().unwrap_or(0);
         if let Ok(mut guard) = self.fanout_video.lock() {
+            guard.retain(|leg| leg.peer_id != peer_id);
             guard.push(FanoutVideoTrack {
                 peer_id: peer_id.to_string(),
                 track,
@@ -817,6 +1052,7 @@ impl MediaPipeline {
     /// participant neither lingers in the mix nor stays on
     /// screen as a frozen "live" tile.
     pub fn detach_remote_leg(&self, peer_id: &str) {
+        self.remove_fanout_leg(peer_id);
         if let Ok(mut guard) = self.leg_tasks.lock()
             && let Some(handles) = guard.remove(peer_id)
         {
@@ -964,6 +1200,7 @@ impl MediaPipeline {
             group_legs: self.leg_tasks.lock().map_or(0, |guard| guard.len() as u64),
             group_mixed_frames: self.mixer.lock().map_or(0, |guard| guard.mixed_frames()),
             group_fanout_packets: self.group_fanout_packets.load(Ordering::Acquire),
+            relay_forwarded_packets: self.relay_forwarded_packets.load(Ordering::Acquire),
             adaptive_rung: self.current_adaptation().map(|a| a.decision.rung_index),
             adaptive_audio_bps: self
                 .current_adaptation()
@@ -1213,6 +1450,10 @@ pub(crate) fn mic_loop(
             pipeline.mic_encode_errors.fetch_add(1, Ordering::Release);
             continue;
         };
+        // Relay-tree mode: prefix our source tag so every
+        // hop (and the final receiver) knows whose voice
+        // this is on a shared leg track.
+        let packet = pipeline.tag_local_payload(&Bytes::from(packet));
         let rtp = RtpPacket {
             header: RtpHeader {
                 version: 2,
@@ -1228,7 +1469,7 @@ pub(crate) fn mic_loop(
                 extensions: Vec::new(),
                 extensions_padding: 0,
             },
-            payload: Bytes::from(packet),
+            payload: packet,
         };
         sequence = sequence.wrapping_add(1);
         timestamp = timestamp.wrapping_add(OPUS_RTP_TIMESTAMP_STEP);
@@ -1262,10 +1503,15 @@ fn send_fanout_audio(
     sequence_number: u16,
     timestamp: u32,
 ) {
-    let fanout: Vec<(Arc<TrackLocalStaticRTP>, u32)> = pipeline
-        .fanout_audio
-        .lock()
-        .map_or_else(|_| Vec::new(), |guard| guard.clone());
+    let fanout: Vec<(Arc<TrackLocalStaticRTP>, u32)> = pipeline.fanout_audio.lock().map_or_else(
+        |_| Vec::new(),
+        |guard| {
+            guard
+                .iter()
+                .map(|leg| (Arc::clone(&leg.track), leg.ssrc))
+                .collect()
+        },
+    );
     for (track, leg_ssrc) in fanout {
         let leg_rtp = RtpPacket {
             header: RtpHeader {
@@ -1366,6 +1612,181 @@ fn playout_pcm(
 // the point, not a needless copy.
 // `pub(crate)`: the end-to-end audio tests in `webrtc.rs` drive
 // this loop directly with a fake speaker.
+/// Per-source receive state on a relay leg: one leg
+/// carries many participants' streams, each source keeps
+/// its own jitter buffer / Opus decoder / VP8 assembler
+/// so interleaved streams never corrupt each other.
+struct SourceAudio {
+    jitter: JitterBuffer,
+    opus: OpusAudio,
+    synthetic_sequence: u16,
+}
+
+/// Split one received payload into `(source, codec
+/// payload, tagged bytes for forwarding)`. Tagged
+/// payloads name their originator; untagged payloads are
+/// the leg peer's own stream (pre-relay packets / 1:1)
+/// and are tagged with the leg peer for forwarding.
+fn relay_source<'a>(leg_peer: &str, payload: &'a [u8]) -> (String, &'a [u8], Option<Vec<u8>>) {
+    match untag_payload(payload) {
+        Some((source, codec)) => (source.to_string(), codec, Some(payload.to_vec())),
+        None => (
+            leg_peer.to_string(),
+            payload,
+            tag_payload(leg_peer, payload),
+        ),
+    }
+}
+
+/// Per-source tile decode channels, spawned on demand for
+/// forwarded participants.
+type TileTxMap = std::collections::BTreeMap<String, tokio::sync::mpsc::Sender<Vec<u8>>>;
+
+/// Whether `source` is our own stream coming back around
+/// the relay tree (a loop: never decode or re-forward it).
+fn is_own_stream(pipeline: &MediaPipeline, source: &str) -> bool {
+    let local_id = pipeline
+        .relay
+        .lock()
+        .map_or_else(|_| String::new(), |relay| relay.local_id.clone());
+    !local_id.is_empty() && source == local_id
+}
+
+/// Forward one received packet along the relay tree when
+/// relay mode is on and the packet could be source-tagged.
+async fn forward_relay_if_enabled(
+    pipeline: &MediaPipeline,
+    leg_peer: &str,
+    received: &RemoteTrackPayload,
+    tagged: Option<&Vec<u8>>,
+) {
+    if pipeline.relay_enabled()
+        && let Some(tagged) = tagged
+    {
+        pipeline
+            .forward_relay_packet(
+                leg_peer,
+                &received.kind,
+                tagged,
+                received.timestamp.unwrap_or(0),
+                received.marker,
+            )
+            .await;
+    }
+}
+
+/// Reassemble one remote video payload and route a complete
+/// frame: the leg peer's own frames go to `video_frame_tx`,
+/// a forwarded participant's frames go to their own tile
+/// decode task, spawned on demand.
+fn route_remote_video(
+    pipeline: &Arc<MediaPipeline>,
+    leg_peer: &str,
+    source: &str,
+    codec: &[u8],
+    assemblers: &mut std::collections::BTreeMap<String, Vp8FrameAssembler>,
+    tile_txs: &mut TileTxMap,
+    video_frame_tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+) {
+    pipeline.remote_video_frames.fetch_add(1, Ordering::Release);
+    pipeline
+        .remote_video_bytes
+        .fetch_add(codec.len() as u64, Ordering::Release);
+    let assembler = assemblers.entry(source.to_string()).or_default();
+    let Some(frame) = assembler.feed(codec) else {
+        return;
+    };
+    if source == leg_peer {
+        match video_frame_tx.try_send(frame) {
+            Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                pipeline
+                    .remote_video_decode_dropped
+                    .fetch_add(1, Ordering::Release);
+            }
+        }
+    } else {
+        // Forwarded participant: decode into their own
+        // tile, spawned on demand.
+        let tx = tile_txs.entry(source.to_string()).or_insert_with(|| {
+            let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
+            let pipeline = Arc::clone(pipeline);
+            let peer = source.to_string();
+            tokio::spawn(async move {
+                leg_video_decode_loop(pipeline, peer, rx).await;
+            });
+            tx
+        });
+        if tx.try_send(frame).is_err() {
+            pipeline
+                .remote_video_decode_dropped
+                .fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
+/// Queue one remote audio payload into its source's jitter
+/// buffer, creating the per-source Opus decoder on first
+/// use. `error_message` is surfaced if that decoder cannot
+/// be created (the packet is then dropped).
+fn queue_remote_audio(
+    pipeline: &MediaPipeline,
+    sources: &mut std::collections::BTreeMap<String, SourceAudio>,
+    source: &str,
+    codec: &[u8],
+    sequence: Option<u16>,
+    started: std::time::Instant,
+    error_message: &str,
+) {
+    if !sources.contains_key(source) {
+        if let Ok(opus) = OpusAudio::new() {
+            sources.insert(
+                source.to_string(),
+                SourceAudio {
+                    jitter: JitterBuffer::new(),
+                    opus,
+                    synthetic_sequence: 0,
+                },
+            );
+        } else {
+            pipeline.set_error(error_message.to_string());
+            return;
+        }
+    }
+    let state = sources.get_mut(source).expect("source just inserted");
+    let sequence = sequence.unwrap_or(state.synthetic_sequence);
+    state.synthetic_sequence = sequence.wrapping_add(1);
+    #[allow(clippy::cast_possible_truncation)]
+    let arrival_ms = started.elapsed().as_millis() as u64;
+    state.jitter.push(sequence, codec.to_vec(), arrival_ms);
+}
+
+/// Play one mixed/decoded PCM frame on the speaker: echo
+/// reference first, then resample to the device rate.
+fn play_pcm_to_speaker(
+    pipeline: &MediaPipeline,
+    speaker: &Arc<dyn SpeakerSink>,
+    speaker_rate: u32,
+    speaker_channels: u16,
+    pcm: &[i16],
+) {
+    if let Ok(mut echo) = pipeline.echo.lock() {
+        echo.push_reference(pcm);
+    }
+    let pcm = resample_from_48k_stereo(pcm, speaker_rate, speaker_channels);
+    match speaker.play_pcm(&pcm) {
+        Ok(()) => {
+            pipeline.remote_audio_played.fetch_add(1, Ordering::Release);
+        }
+        Err(error) => {
+            pipeline
+                .speaker_playback_errors
+                .fetch_add(1, Ordering::Release);
+            pipeline.set_error(format!("speaker playback failed: {error}"));
+        }
+    }
+}
+
 #[allow(clippy::needless_pass_by_value)]
 pub(crate) async fn remote_media_loop(
     pipeline: Arc<MediaPipeline>,
@@ -1373,20 +1794,18 @@ pub(crate) async fn remote_media_loop(
     speaker: Option<Arc<dyn SpeakerSink>>,
     video_frame_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
 ) {
-    let Ok(mut opus) = OpusAudio::new() else {
-        pipeline.set_error("Opus decoder could not be created".to_string());
-        return;
-    };
-    let mut assembler = Vp8FrameAssembler::new();
     let (speaker_rate, speaker_channels) = speaker.as_ref().map_or((OPUS_SAMPLE_RATE, 2), |s| {
         (s.output_sample_rate(), s.output_channels())
     });
-    // Adaptive jitter buffer: packets are reordered,
-    // loss is concealed, and playout delay follows the
-    // measured jitter instead of arrival whims. The
-    // 20 ms tick below is the playout clock.
-    let mut jitter = JitterBuffer::new();
-    let mut synthetic_sequence: u16 = 0;
+    // Per-source state: in relay-tree mode this leg carries
+    // many participants' streams; in 1:1 there is exactly
+    // one source (the leg peer, untagged).
+    let mut sources: std::collections::BTreeMap<String, SourceAudio> =
+        std::collections::BTreeMap::new();
+    let mut assemblers: std::collections::BTreeMap<String, Vp8FrameAssembler> =
+        std::collections::BTreeMap::new();
+    let mut tile_txs: std::collections::BTreeMap<String, tokio::sync::mpsc::Sender<Vec<u8>>> =
+        std::collections::BTreeMap::new();
     let started = std::time::Instant::now();
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(20));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1397,85 +1816,79 @@ pub(crate) async fn remote_media_loop(
                 let Some(received) = received else {
                     return;
                 };
+                if received.kind != "audio" && received.kind != "video" {
+                    continue;
+                }
+                let primary_peer = pipeline
+                    .primary_peer
+                    .lock()
+                    .map_or_else(|_| String::new(), |guard| guard.clone());
+                let leg_peer = if primary_peer.is_empty() {
+                    "primary".to_string()
+                } else {
+                    primary_peer.clone()
+                };
+                let (source, codec, tagged) = relay_source(&leg_peer, &received.payload);
+                if is_own_stream(&pipeline, &source) {
+                    continue;
+                }
+                forward_relay_if_enabled(&pipeline, &leg_peer, &received, tagged.as_ref()).await;
                 if received.kind == "video" {
-                    pipeline.remote_video_frames.fetch_add(1, Ordering::Release);
-                    pipeline
-                        .remote_video_bytes
-                        .fetch_add(received.payload.len() as u64, Ordering::Release);
-                    // Reassembly is cheap (one depacketise per packet)
-                    // and stays here, in packet order; the completed
-                    // frame goes to the decode task. A full decode queue
-                    // drops the frame and counts it — video may drop
-                    // frames, audio never waits on video.
-                    if let Some(frame) = assembler.feed(&received.payload) {
-                        match video_frame_tx.try_send(frame) {
-                            Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
-                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                                pipeline
-                                    .remote_video_decode_dropped
-                                    .fetch_add(1, Ordering::Release);
-                            }
-                        }
-                    }
+                    route_remote_video(
+                        &pipeline,
+                        &leg_peer,
+                        &source,
+                        codec,
+                        &mut assemblers,
+                        &mut tile_txs,
+                        &video_frame_tx,
+                    );
                     continue;
                 }
-                if received.kind != "audio" {
-                    continue;
-                }
-                let sequence = received.sequence.unwrap_or(synthetic_sequence);
-                synthetic_sequence = sequence.wrapping_add(1);
-                #[allow(clippy::cast_possible_truncation)]
-                let arrival_ms = started.elapsed().as_millis() as u64;
-                jitter.push(sequence, received.payload, arrival_ms);
+                queue_remote_audio(
+                    &pipeline,
+                    &mut sources,
+                    &source,
+                    codec,
+                    received.sequence,
+                    started,
+                    "Opus decoder could not be created",
+                );
             }
             _ = tick.tick() => {
                 #[allow(clippy::cast_possible_truncation)]
                 let now_ms = started.elapsed().as_millis() as u64;
-                let Some(mut pcm) = playout_pcm(&pipeline, &mut jitter, &mut opus, now_ms, true)
-                else {
-                    continue;
-                };
-                if pipeline.group_mixing.load(Ordering::Acquire) {
-                    // Group call: primary voice joins the mix; the
-                    // mixer tick owns the speaker and applies the
-                    // per-peer volume.
-                    let peer = pipeline
-                        .primary_peer
-                        .lock()
-                        .map_or_else(|_| String::new(), |guard| guard.clone());
-                    let peer = if peer.is_empty() { "primary" } else { &peer };
-                    if let Ok(mut mixer) = pipeline.mixer.lock() {
-                        mixer.set_peer_volume(peer, pipeline.peer_volume(peer));
-                        mixer.push(peer, pcm);
-                    }
-                    continue;
-                }
-                // 1:1: per-peer volume for the primary peer,
-                // ramped so a slider change never clicks.
-                let peer = pipeline
+                let primary_peer = pipeline
                     .primary_peer
                     .lock()
                     .map_or_else(|_| String::new(), |guard| guard.clone());
-                let gain = pipeline.peer_volume(&peer);
-                apply_gain_ramp(&mut pcm, previous_gain.unwrap_or(gain), gain);
-                previous_gain = Some(gain);
-                let Some(speaker) = speaker.as_ref() else {
-                    continue;
-                };
-                if let Ok(mut echo) = pipeline.echo.lock() {
-                    echo.push_reference(&pcm);
-                }
-                let pcm = resample_from_48k_stereo(&pcm, speaker_rate, speaker_channels);
-                match speaker.play_pcm(&pcm) {
-                    Ok(()) => {
-                        pipeline.remote_audio_played.fetch_add(1, Ordering::Release);
+                let only_source = sources.len() == 1;
+                for (source, state) in &mut sources {
+                    let record_stats =
+                        source == &primary_peer || (primary_peer.is_empty() && only_source);
+                    let Some(mut pcm) = playout_pcm(
+                        &pipeline,
+                        &mut state.jitter,
+                        &mut state.opus,
+                        now_ms,
+                        record_stats,
+                    ) else {
+                        continue;
+                    };
+                    if pipeline.group_mixing.load(Ordering::Acquire) {
+                        if let Ok(mut mixer) = pipeline.mixer.lock() {
+                            mixer.set_peer_volume(source, pipeline.peer_volume(source));
+                            mixer.push(source, pcm);
+                        }
+                        continue;
                     }
-                    Err(error) => {
-                        pipeline
-                            .speaker_playback_errors
-                            .fetch_add(1, Ordering::Release);
-                        pipeline.set_error(format!("speaker playback failed: {error}"));
-                    }
+                    let gain = pipeline.peer_volume(source);
+                    apply_gain_ramp(&mut pcm, previous_gain.unwrap_or(gain), gain);
+                    previous_gain = Some(gain);
+                    let Some(speaker) = speaker.as_ref() else {
+                        continue;
+                    };
+                    play_pcm_to_speaker(&pipeline, speaker, speaker_rate, speaker_channels, &pcm);
                 }
             }
         }
@@ -1749,16 +2162,15 @@ async fn leg_media_loop(
     sink: RemoteTrackSink,
     video_frame_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
 ) {
-    let Ok(mut opus) = OpusAudio::new() else {
-        pipeline.set_error("Opus decoder could not be created for a group leg".to_string());
-        return;
-    };
-    let mut assembler = Vp8FrameAssembler::new();
-    // Every leg gets its own adaptive jitter buffer and
-    // concealment: one leg's jitter must not delay or
-    // hole another leg's voice in the mix.
-    let mut jitter = JitterBuffer::new();
-    let mut synthetic_sequence: u16 = 0;
+    // Per-source state: this leg carries its peer's own
+    // stream plus every stream the peer forwards for the
+    // subtree behind it.
+    let mut sources: std::collections::BTreeMap<String, SourceAudio> =
+        std::collections::BTreeMap::new();
+    let mut assemblers: std::collections::BTreeMap<String, Vp8FrameAssembler> =
+        std::collections::BTreeMap::new();
+    let mut tile_txs: std::collections::BTreeMap<String, tokio::sync::mpsc::Sender<Vec<u8>>> =
+        std::collections::BTreeMap::new();
     let started = std::time::Instant::now();
     let mut tick = tokio::time::interval(std::time::Duration::from_millis(20));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1768,42 +2180,53 @@ async fn leg_media_loop(
                 let Some(received) = received else {
                     return;
                 };
+                if received.kind != "audio" && received.kind != "video" {
+                    continue;
+                }
+                let (source, codec, tagged) = relay_source(&peer_id, &received.payload);
+                if is_own_stream(&pipeline, &source) {
+                    continue;
+                }
+                forward_relay_if_enabled(&pipeline, &peer_id, &received, tagged.as_ref()).await;
                 if received.kind == "video" {
-                    pipeline.remote_video_frames.fetch_add(1, Ordering::Release);
-                    pipeline
-                        .remote_video_bytes
-                        .fetch_add(received.payload.len() as u64, Ordering::Release);
-                    if let Some(frame) = assembler.feed(&received.payload) {
-                        match video_frame_tx.try_send(frame) {
-                            Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
-                            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                                pipeline
-                                    .remote_video_decode_dropped
-                                    .fetch_add(1, Ordering::Release);
-                            }
-                        }
-                    }
+                    route_remote_video(
+                        &pipeline,
+                        &peer_id,
+                        &source,
+                        codec,
+                        &mut assemblers,
+                        &mut tile_txs,
+                        &video_frame_tx,
+                    );
                     continue;
                 }
-                if received.kind != "audio" {
-                    continue;
-                }
-                let sequence = received.sequence.unwrap_or(synthetic_sequence);
-                synthetic_sequence = sequence.wrapping_add(1);
-                #[allow(clippy::cast_possible_truncation)]
-                let arrival_ms = started.elapsed().as_millis() as u64;
-                jitter.push(sequence, received.payload, arrival_ms);
+                queue_remote_audio(
+                    &pipeline,
+                    &mut sources,
+                    &source,
+                    codec,
+                    received.sequence,
+                    started,
+                    "Opus decoder could not be created for a group leg",
+                );
             }
             _ = tick.tick() => {
                 #[allow(clippy::cast_possible_truncation)]
                 let now_ms = started.elapsed().as_millis() as u64;
-                let Some(pcm) = playout_pcm(&pipeline, &mut jitter, &mut opus, now_ms, false)
-                else {
-                    continue;
-                };
-                if let Ok(mut mixer) = pipeline.mixer.lock() {
-                    mixer.set_peer_volume(&peer_id, pipeline.peer_volume(&peer_id));
-                    mixer.push(&peer_id, pcm);
+                for (source, state) in &mut sources {
+                    let Some(pcm) = playout_pcm(
+                        &pipeline,
+                        &mut state.jitter,
+                        &mut state.opus,
+                        now_ms,
+                        false,
+                    ) else {
+                        continue;
+                    };
+                    if let Ok(mut mixer) = pipeline.mixer.lock() {
+                        mixer.set_peer_volume(source, pipeline.peer_volume(source));
+                        mixer.push(source, pcm);
+                    }
                 }
             }
         }
@@ -1976,6 +2399,7 @@ impl VideoTrackSender {
         let count = fragments.len();
         let primary_sheds = pipeline.primary_sheds_frame(vp8_frame.keyframe);
         for (index, fragment) in fragments.into_iter().enumerate() {
+            let fragment = pipeline.tag_local_payload(&fragment);
             if !primary_sheds {
                 let packet = RtpPacket {
                     header: RtpHeader {
@@ -2157,6 +2581,7 @@ impl VideoTrackSender {
             let count = fragments.len();
             let primary_sheds = pipeline.primary_sheds_frame(encoded_frame.is_keyframe);
             for (index, fragment) in fragments.into_iter().enumerate() {
+                let fragment = pipeline.tag_local_payload(&fragment);
                 if !primary_sheds {
                     let packet = RtpPacket {
                         header: RtpHeader {

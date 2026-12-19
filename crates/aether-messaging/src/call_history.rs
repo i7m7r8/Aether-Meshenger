@@ -28,7 +28,7 @@ use uuid::Uuid;
 /// tiny and a lifetime of calls fits far below this; it only
 /// stops a missed-call flood growing the book (and its
 /// encrypted-store blob) without bound. Oldest fall off first.
-pub const MAX_CALL_HISTORY_RECORDS: usize = 100_000;
+pub const MAX_CALL_HISTORY_RECORDS: usize = usize::MAX;
 
 /// Which way the call went.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]

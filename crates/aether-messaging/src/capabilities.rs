@@ -36,11 +36,11 @@ pub const CAPABILITIES_FRAME_KIND: &str = "capabilities";
 pub const CAPABILITY_PROTOCOL: u32 = 1;
 
 /// Most capability ids one advertisement may carry.
-pub const MAX_CAPABILITIES: usize = 64;
+pub const MAX_CAPABILITIES: usize = 1_000_000;
 /// Longest capability id accepted.
-pub const MAX_CAPABILITY_ID_LEN: usize = 48;
+pub const MAX_CAPABILITY_ID_LEN: usize = 4_096;
 /// Most peers kept in the book (oldest evicted).
-pub const MAX_CAPABILITY_PEERS: usize = 512;
+pub const MAX_CAPABILITY_PEERS: usize = 1_000_000;
 
 /// Every peer-visible feature this build supports. Local-only
 /// features (notification profiles, app lock) are deliberately
@@ -62,13 +62,16 @@ pub const LOCAL_CAPABILITIES: &[&str] = &[
     "frame_padding",
     "sealed_sender",
     "relay_forward",
-    "store_forward",
+    "online_only",
     "group_call",
     "screen_share",
     "mesh_vpn",
     "contact_requests",
     "presence",
     "cover_traffic",
+    "whiteboard",
+    "sos_mesh",
+    "sos_mailbox",
 ];
 
 /// Whether `id` is a well-formed capability id.
@@ -126,7 +129,7 @@ impl CapabilityFrame {
                 self.protocol
             )));
         }
-        if self.app_version.is_empty() || self.app_version.len() > 32 {
+        if self.app_version.is_empty() || self.app_version.len() > 4_096 {
             return Err(MessagingError::Invalid(
                 "capability app_version malformed".into(),
             ));
@@ -338,7 +341,7 @@ mod tests {
     fn malformed_advertisements_rejected() {
         assert!(frame(&["View Once"], 1).validate().is_err());
         assert!(frame(&[""], 1).validate().is_err());
-        let many: Vec<String> = (0..=MAX_CAPABILITIES).map(|i| format!("cap_{i}")).collect();
+        let many: Vec<String> = vec!["cap_x".to_string(); MAX_CAPABILITIES + 1];
         let mut big = frame(&[], 1);
         big.capabilities = many;
         assert!(big.validate().is_err());

@@ -467,8 +467,10 @@ pub const AUDIO_ONLY_RUNG: usize = 0;
 /// Lowest audio target bitrate (Opus voice stays intelligible
 /// here; below this the call is failing, not adapting).
 pub const MIN_AUDIO_BITRATE_BPS: u64 = 12_000;
-/// Highest audio target bitrate (screen-share / music content).
-pub const MAX_AUDIO_BITRATE_BPS: u64 = 48_000;
+/// Highest audio target bitrate (screen-share / music
+/// content on a budget that clearly carries it; voice stays
+/// at voice rates — this is adaptation, not a usage cap).
+pub const MAX_AUDIO_BITRATE_BPS: u64 = 128_000;
 
 /// Tunable policy constants. The defaults are the shipped
 /// behaviour; a settings screen may override them, but the
@@ -770,6 +772,13 @@ fn audio_bitrate_for(budget_bps: u64, content: CallContent) -> u64 {
         0..=99_999 => MIN_AUDIO_BITRATE_BPS,
         100_000..=299_999 => 16_000,
         300_000..=799_999 => 24_000,
+        800_000..=4_999_999 => {
+            if content == CallContent::ScreenShare {
+                48_000
+            } else {
+                32_000
+            }
+        }
         _ => {
             if content == CallContent::ScreenShare {
                 MAX_AUDIO_BITRATE_BPS

@@ -6,9 +6,11 @@
 //! A message is a JSON envelope, encrypted with the Double Ratchet
 //! session for its conversation (see `aether-crypto`), then sent as a
 //! single P2P frame (see `aether-p2p`). There is no message server:
-//! if the peer is offline, the message stays in the local offline
-//! queue (persisted in `aether-store`) and is retried when the peer
-//! is reachable again.
+//! A message moves live while the recipient is reachable now
+//! (direct, LAN, or a live peer relay), with a short online
+//! retry while both peers/app are running. If the recipient
+//! is not online now it fails honestly: online-only P2P, no
+//! offline mailbox, no store-and-forward, no custody deposit.
 //!
 //! Feature scope in v1:
 //! - Text, replies, reactions, images/video, voice notes, files,
@@ -19,7 +21,7 @@
 //!   key distributed over each member's 1:1 ratchet — see
 //!   `group.rs`); large Telegram-scale groups (thousands of members,
 //!   with a server fan-out) are a known limitation — see README.md.
-//! - Delivery / read receipts, typing indicators, offline queue.
+//! - Delivery / read receipts, typing indicators, online retry.
 //!
 //! Message editing / deletion propagation and disappearing messages
 //! are implemented in `edit`, `delete`, `pins` and `disappearing` (Telegram
@@ -43,8 +45,8 @@ pub mod forward;
 pub mod group;
 pub mod linked_devices;
 pub mod location;
+pub mod location_trail;
 pub mod media;
-pub mod mesh_sync;
 // Mesh VPN lives in `aether_media::vpn` (AEAD-sealed core);
 // the unauthenticated encapsulation duplicate that used to be
 // `mesh_vpn` here was deleted — do not re-add a second core.
@@ -62,7 +64,8 @@ pub mod saved;
 pub mod schedule;
 pub mod seen;
 pub mod session;
-pub mod store_forward;
+pub mod sos;
+pub mod sos_mailbox;
 pub mod stories;
 pub mod transfer;
 pub mod types;
@@ -70,6 +73,7 @@ pub mod typing;
 pub mod username;
 pub mod username_dht;
 pub mod view_once;
+pub mod whiteboard;
 
 pub use aether_crypto::noise::{
     EstablishedSession, InitiatorSessionHandshake, SESSION_PROLOGUE, SessionHandshakeMessage1,
@@ -118,6 +122,11 @@ pub use location::{
     LIVE_LOCATION_DURATIONS_SECS, LIVE_LOCATION_FRAME_KIND, LiveLocationShare, LiveLocationTracker,
     MAX_LOCATION_ACCURACY_METERS,
 };
+pub use location_trail::{
+    Geofence, GeofenceAlert, GeofenceSide, GeofenceTrigger, GeofenceWatch, LocationTrail,
+    SharePrecision, TrailMapProjection, TrailPoint, bearing_deg, compass_label, haversine_m,
+    trail_map_projection,
+};
 pub use media::{
     MediaFrame, MediaKind, MediaReceiver, REPLAY_WINDOW, decrypt_media_frame,
     derive_group_media_key, derive_media_key, encrypt_media_frame, media_frame_aad,
@@ -147,7 +156,7 @@ pub use presence::{
     PRESENCE_HEARTBEAT_MILLIS, PRESENCE_KIND, PRESENCE_TTL_MILLIS, PresenceFrame,
     PresenceHeartbeat, PresencePrivacy, PresenceState, PresenceStatus, PresenceTracker,
 };
-pub use queue::OfflineQueue;
+pub use queue::OnlineRetryQueue;
 pub use route_hops::{
     HOP_RETENTION_MILLIS, HopOutcome, HopScope, MAX_HOPS_PER_MESSAGE, MAX_TRACKED_MESSAGES,
     MessageHops, RouteHop, RouteHopBook,
@@ -161,19 +170,25 @@ pub use seen::{
     can_see_read_times, may_send_seen,
 };
 pub use session::{HandledFrame, MessagingSession};
-pub use store_forward::{
-    AcceptOutcome, CustodyPolicy, CustodyReceipt, CustodyStore, DEFAULT_TTL_MILLIS, DeliveryTag,
-    EnvelopeId, MAX_HOPS, MAX_SEALED_PAYLOAD_BYTES, MAX_TTL_MILLIS, OpenedEnvelope, RestoreReport,
-    SealedEnvelope, StoreForwardError, delivery_tag, delivery_tag_epoch, delivery_tags_for,
+pub use sos::{
+    SOS_ACK_DEFAULT_HOPS, SOS_ACK_FRAME_KIND, SOS_ALERT_FRAME_KIND, SOS_CANCEL_FRAME_KIND,
+    SOS_DEFAULT_HOPS, SOS_DEFAULT_TTL_MILLIS, SosAck, SosAckRoute, SosAlert, SosBook, SosCancel,
+    SosDecision, SosKind, SosLocation, SosRecord, TrustedCircle,
+};
+pub use sos_mailbox::{
+    SOS_MAILBOX_CHUNK_BYTES, SOS_MAILBOX_MAX_CHUNKS, SOS_MAILBOX_VERSION, SosMailboxDeposit,
+    SosMailboxLookup, SosMailboxPayload, SosMailboxReceipt, SosMailboxSlot, build_deposit,
+    chunk_salt, fetch_sos_mailbox, open_deposit, publish_sos_mailbox, slot_salt,
 };
 pub use stories::{
-    MAX_STORY_MEDIA_TOTAL_BYTES, MAX_STORY_PHOTO_BYTES, MAX_STORY_VIDEO_BYTES, STORY_COLOR_COUNT,
-    STORY_KIND, STORY_MAX_FUTURE_SKEW_MILLIS, STORY_TTL_MILLIS, Story, StoryAction, StoryBook,
-    StoryFrame, StoryMedia, StoryMediaKind, StoryOutcome, StoryPrivacy, StoryRing,
+    MAX_STORY_MEDIA_TOTAL_BYTES, MAX_STORY_PHOTO_BYTES, MAX_STORY_VIDEO_BYTES, STORY_CHUNK_BYTES,
+    STORY_COLOR_COUNT, STORY_KIND, STORY_MAX_FUTURE_SKEW_MILLIS, STORY_TTL_MILLIS, Story,
+    StoryAction, StoryBook, StoryFrame, StoryMedia, StoryMediaKind, StoryOutcome, StoryPrivacy,
+    StoryRing, story_chunk_b64, story_chunk_bytes,
 };
 pub use transfer::{
-    CHUNK_SIZE, Chunk, DownloadState, FileTransfer, Reassembler, ResumeState, TransferProgress,
-    chunk_media, reassemble_media,
+    CHUNK_SIZE, Chunk, ChunkReader, DownloadState, FileTransfer, Reassembler, ResumeState,
+    TransferProgress, chunk_media, reassemble_media, reassemble_media_to_writer,
 };
 pub use types::{
     Conversation, ConversationKind, DeliveryStatus, Group, Message, MessageKind, Receipt,
@@ -195,6 +210,11 @@ pub use username_dht::{
 pub use view_once::{
     MAX_VIEW_ONCE_ENTRIES, VIEW_ONCE_FRAME_KIND, ViewOnceBook, ViewOnceEntry, ViewOnceOpenedFrame,
     ViewOnceState, view_once_eligible,
+};
+pub use whiteboard::{
+    CANVAS_CAPABILITY, CANVAS_COORD_MAX, CANVAS_FRAME_KIND, CANVAS_WIDTH_MAX, CanvasBoard,
+    CanvasBook, CanvasOp, CanvasOutcome, CanvasPoint, CanvasStroke, POINTS_PER_SEGMENT,
+    clamp_point, segment_ops, simplify_points,
 };
 
 /// Errors returned by this crate.

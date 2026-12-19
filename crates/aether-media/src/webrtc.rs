@@ -232,6 +232,10 @@ pub struct RemoteTrackPayload {
     pub sequence: Option<u16>,
     /// RTP timestamp, when the packet had one.
     pub timestamp: Option<u32>,
+    /// RTP marker bit (last packet of a video frame);
+    /// relay forwarding must preserve it or the next
+    /// hop's assembler never sees frame boundaries.
+    pub marker: bool,
 }
 
 impl RemoteTrackPayload {
@@ -244,6 +248,7 @@ impl RemoteTrackPayload {
             payload,
             sequence: None,
             timestamp: None,
+            marker: false,
         }
     }
 
@@ -255,6 +260,25 @@ impl RemoteTrackPayload {
             payload,
             sequence: Some(sequence),
             timestamp: Some(timestamp),
+            marker: false,
+        }
+    }
+
+    /// Payload with sequence, timestamp and marker bit.
+    #[must_use]
+    pub fn with_rtp_marker(
+        kind: &str,
+        payload: Vec<u8>,
+        sequence: u16,
+        timestamp: u32,
+        marker: bool,
+    ) -> Self {
+        Self {
+            kind: kind.to_string(),
+            payload,
+            sequence: Some(sequence),
+            timestamp: Some(timestamp),
+            marker,
         }
     }
 }
@@ -320,6 +344,23 @@ impl RemoteTrackSink {
             .sender
             .send(RemoteTrackPayload::with_rtp(
                 kind, payload, sequence, timestamp,
+            ))
+            .await;
+    }
+
+    /// Send one payload with sequence, timestamp, marker.
+    pub async fn send_rtp_marker(
+        &self,
+        kind: &str,
+        payload: Vec<u8>,
+        sequence: u16,
+        timestamp: u32,
+        marker: bool,
+    ) {
+        let _ = self
+            .sender
+            .send(RemoteTrackPayload::with_rtp_marker(
+                kind, payload, sequence, timestamp, marker,
             ))
             .await;
     }
@@ -491,11 +532,12 @@ impl PeerConnectionEventHandler for CallEventHandler {
             };
             while let Some(event) = track.poll().await {
                 if let TrackRemoteEvent::OnRtpPacket(packet) = event {
-                    sink.send_rtp(
+                    sink.send_rtp_marker(
                         kind,
                         packet.payload.to_vec(),
                         packet.header.sequence_number,
                         packet.header.timestamp,
+                        packet.header.marker,
                     )
                     .await;
                 }

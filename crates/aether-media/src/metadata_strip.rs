@@ -18,7 +18,9 @@
 //!
 //! Formats handled, by magic bytes (never by file name, which
 //! a sender can lie about): JPEG, PNG, WebP, GIF, MP4/MOV,
-//! HEIC/AVIF, MP3 (ID3v1/v2), FLAC. Anything else passes
+//! HEIC/AVIF, MP3 (ID3v1/v2), FLAC, and documents (PDF,
+//! OOXML/ODF, legacy OLE Office — see `document_strip`).
+//! Anything else passes
 //! through unchanged and is reported as such — the caller
 //! must not claim it was stripped. A recognised format whose
 //! container structure is malformed is an error, never a
@@ -85,6 +87,8 @@ pub fn strip_media_metadata(bytes: &[u8]) -> Result<StripOutcome<'_>, String> {
         strip_mp3(bytes)
     } else if bytes.starts_with(b"fLaC") {
         strip_flac(bytes)
+    } else if let Some(document) = crate::document_strip::strip_document_metadata(bytes) {
+        document
     } else {
         Ok(StripOutcome {
             bytes: Cow::Borrowed(bytes),
@@ -95,7 +99,7 @@ pub fn strip_media_metadata(bytes: &[u8]) -> Result<StripOutcome<'_>, String> {
 }
 
 /// Minimal little-endian TIFF with a single Orientation tag.
-fn orientation_tiff(orientation: u8) -> [u8; 26] {
+pub(crate) fn orientation_tiff(orientation: u8) -> [u8; 26] {
     let mut tiff = [0u8; 26];
     tiff[..2].copy_from_slice(b"II");
     tiff[2..4].copy_from_slice(&42u16.to_le_bytes());
@@ -187,7 +191,7 @@ fn strip_jpeg(bytes: &[u8]) -> Result<StripOutcome<'_>, String> {
 }
 
 /// PNG CRC-32 (IEEE, as used by every PNG chunk).
-fn png_crc32(data: &[u8]) -> u32 {
+pub(crate) fn png_crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &byte in data {
         crc ^= u32::from(byte);
@@ -597,38 +601,42 @@ fn be_int(buf: &[u8], at: usize, width: usize) -> Result<u64, String> {
     Ok(slice.iter().fold(0u64, |acc, b| (acc << 8) | u64::from(*b)))
 }
 
-/// Item IDs of metadata items (`Exif`, XMP `mime`) declared
-/// in an `iinf` box body (`start..end`, full-box header
-/// already skipped by the caller offset).
-fn heif_metadata_items(buf: &[u8], start: usize, end: usize) -> Result<Vec<u32>, String> {
-    // iinf is a full box: version/flags, then entry_count
-    // (u16 in version 0, u32 later), then infe boxes.
+/// `iinf` header: `(entry_count, offset of first `infe`)`.
+/// `iinf` is a full box: version/flags, then `entry_count`
+/// (u16 in version 0, u32 later), then `infe` boxes.
+fn iinf_entry_count(buf: &[u8], start: usize, end: usize) -> Result<(usize, usize), String> {
     if start + 6 > end {
         return Err("malformed heif: truncated iinf".to_string());
     }
-    let version = buf[start];
-    let (count, mut at) = if version == 0 {
-        (
+    if buf[start] == 0 {
+        Ok((
             usize::from(u16::from_be_bytes(
                 buf[start + 4..start + 6]
                     .try_into()
                     .map_err(|_| "malformed heif".to_string())?,
             )),
             start + 6,
-        )
+        ))
     } else {
         if start + 8 > end {
             return Err("malformed heif: truncated iinf".to_string());
         }
-        (
+        Ok((
             u32::from_be_bytes(
                 buf[start + 4..start + 8]
                     .try_into()
                     .map_err(|_| "malformed heif".to_string())?,
             ) as usize,
             start + 8,
-        )
-    };
+        ))
+    }
+}
+
+/// Item IDs of metadata items (`Exif`, XMP `mime`) declared
+/// in an `iinf` box body (`start..end`, full-box header
+/// already skipped by the caller offset).
+fn heif_metadata_items(buf: &[u8], start: usize, end: usize) -> Result<Vec<u32>, String> {
+    let (count, mut at) = iinf_entry_count(buf, start, end)?;
     let mut items = Vec::new();
     for _ in 0..count {
         let boxes = mp4_boxes(buf, at, end)?;
@@ -686,8 +694,7 @@ fn heif_metadata_items(buf: &[u8], start: usize, end: usize) -> Result<Vec<u32>,
                 let name_end = buf[cursor..box_end]
                     .iter()
                     .position(|b| *b == 0)
-                    .map(|p| cursor + p + 1)
-                    .unwrap_or(box_end);
+                    .map_or(box_end, |p| cursor + p + 1);
                 let content_type = &buf[name_end.min(box_end)..box_end];
                 content_type
                     .windows(7)
@@ -714,22 +721,22 @@ fn heif_metadata_items(buf: &[u8], start: usize, end: usize) -> Result<Vec<u32>,
     Ok(items)
 }
 
-/// Zero the data extents of `item_ids` located through an
-/// `iloc` box body. `idat` is the payload range of the
-/// `idat` box (construction method 1), if present. Returns
-/// how many items actually had non-zero bytes zeroed. A
-/// metadata item with no locatable extent is an error:
-/// sending it unstripped would leak exactly what the
-/// setting exists to remove.
-fn heif_zero_item_data(
-    out: &mut [u8],
-    start: usize,
-    end: usize,
-    item_ids: &[u32],
-    idat: Option<(usize, usize)>,
-) -> Result<usize, String> {
-    // iloc is a full box: version/flags, then two packed
-    // size bytes, then item_count (u16, or u32 in version 2).
+/// Parsed `iloc` header: field widths, item count, and the
+/// offset of the first item entry.
+struct IlocHeader {
+    version: u8,
+    offset_size: usize,
+    length_size: usize,
+    base_offset_size: usize,
+    index_size: usize,
+    count: usize,
+    at: usize,
+}
+
+/// Parse an `iloc` box body header (`start..end`). `iloc`
+/// is a full box: version/flags, then two packed size
+/// bytes, then `item_count` (u16, or u32 in version 2).
+fn iloc_header(out: &[u8], start: usize, end: usize) -> Result<IlocHeader, String> {
     if start + 6 > end {
         return Err("malformed heif: truncated iloc".to_string());
     }
@@ -749,7 +756,7 @@ fn heif_zero_item_data(
     {
         return Err("malformed heif: bad iloc field sizes".to_string());
     }
-    let (count, mut at) = if version == 2 {
+    let (count, at) = if version == 2 {
         if start + 10 > end {
             return Err("malformed heif: truncated iloc".to_string());
         }
@@ -771,6 +778,78 @@ fn heif_zero_item_data(
             start + 8,
         )
     };
+    Ok(IlocHeader {
+        version,
+        offset_size,
+        length_size,
+        base_offset_size,
+        index_size,
+        count,
+        at,
+    })
+}
+
+/// Resolve one `iloc` extent to a `(from, to)` byte range
+/// in the file: construction 0 is file-offset based,
+/// construction 1 is relative to the `idat` payload.
+fn heif_extent_range(
+    construction: u64,
+    base_offset: u64,
+    extent_offset: u64,
+    extent_length: u64,
+    idat: Option<(usize, usize)>,
+    file_len: usize,
+) -> Result<(usize, usize), String> {
+    let len = usize::try_from(extent_length)
+        .map_err(|_| "malformed heif: extent too large".to_string())?;
+    let offset = usize::try_from(base_offset + extent_offset)
+        .map_err(|_| "malformed heif: extent too large".to_string())?;
+    let from = match construction {
+        0 => offset,
+        1 => {
+            let Some((idat_start, idat_end)) = idat else {
+                return Err("malformed heif: metadata item in missing idat".to_string());
+            };
+            let from = idat_start + offset;
+            if from > idat_end {
+                return Err("malformed heif: extent overruns idat".to_string());
+            }
+            from
+        }
+        _ => {
+            return Err("unsupported heif: metadata item construction method".to_string());
+        }
+    };
+    let to = from
+        .checked_add(len)
+        .filter(|to| *to <= file_len)
+        .ok_or_else(|| "malformed heif: extent overruns file".to_string())?;
+    Ok((from, to))
+}
+
+/// Zero the data extents of `item_ids` located through an
+/// `iloc` box body. `idat` is the payload range of the
+/// `idat` box (construction method 1), if present. Returns
+/// how many items actually had non-zero bytes zeroed. A
+/// metadata item with no locatable extent is an error:
+/// sending it unstripped would leak exactly what the
+/// setting exists to remove.
+fn heif_zero_item_data(
+    out: &mut [u8],
+    start: usize,
+    end: usize,
+    item_ids: &[u32],
+    idat: Option<(usize, usize)>,
+) -> Result<usize, String> {
+    let IlocHeader {
+        version,
+        offset_size,
+        length_size,
+        base_offset_size,
+        index_size,
+        count,
+        mut at,
+    } = iloc_header(out, start, end)?;
     let mut found: Vec<u32> = Vec::new();
     let mut zeroed = 0usize;
     for _ in 0..count {
@@ -817,37 +896,14 @@ fn heif_zero_item_data(
                 // that would destroy the image.
                 return Err("malformed heif: metadata extent has no length".to_string());
             }
-            let (from, len) = match construction {
-                0 => (
-                    usize::try_from(base_offset + extent_offset)
-                        .map_err(|_| "malformed heif: extent too large".to_string())?,
-                    usize::try_from(extent_length)
-                        .map_err(|_| "malformed heif: extent too large".to_string())?,
-                ),
-                1 => {
-                    let Some((idat_start, idat_end)) = idat else {
-                        return Err("malformed heif: metadata item in missing idat".to_string());
-                    };
-                    let from = idat_start
-                        + usize::try_from(base_offset + extent_offset)
-                            .map_err(|_| "malformed heif: extent too large".to_string())?;
-                    if from > idat_end {
-                        return Err("malformed heif: extent overruns idat".to_string());
-                    }
-                    (
-                        from,
-                        usize::try_from(extent_length)
-                            .map_err(|_| "malformed heif: extent too large".to_string())?,
-                    )
-                }
-                _ => {
-                    return Err("unsupported heif: metadata item construction method".to_string());
-                }
-            };
-            let to = from
-                .checked_add(len)
-                .filter(|to| *to <= out.len())
-                .ok_or_else(|| "malformed heif: extent overruns file".to_string())?;
+            let (from, to) = heif_extent_range(
+                construction,
+                base_offset,
+                extent_offset,
+                extent_length,
+                idat,
+                out.len(),
+            )?;
             if out[from..to].iter().any(|b| *b != 0) {
                 out[from..to].fill(0);
                 item_zeroed = true;
@@ -874,7 +930,7 @@ fn heif_zero_item_data(
 /// is preserved — it describes the image — but the `Exif`
 /// and XMP item data it points at is zeroed, and top-level
 /// `uuid`/`udta` boxes are neutralised like MP4's.
-fn strip_heif(bytes: &[u8], format: &'static str) -> Result<StripOutcome<'_>, String> {
+fn strip_heif<'a>(bytes: &'a [u8], format: &'static str) -> Result<StripOutcome<'a>, String> {
     let mut out = bytes.to_vec();
     let mut removed = 0usize;
     for (at, header, size, kind) in mp4_boxes(bytes, 0, bytes.len())? {

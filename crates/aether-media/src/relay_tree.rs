@@ -80,15 +80,18 @@ impl RelayCapacity {
             return 0;
         }
         match self.uplink_bps {
-            None => DEFAULT_RELAY_FANOUT,
             Some(uplink) if stream_bps > 0 => {
                 let affordable = usize::try_from(uplink / stream_bps).unwrap_or(usize::MAX);
                 affordable.clamp(MIN_RELAY_FANOUT, MAX_RELAY_FANOUT)
             }
-            Some(_) => DEFAULT_RELAY_FANOUT,
+            None | Some(_) => DEFAULT_RELAY_FANOUT,
         }
     }
 }
+
+/// Edge diff between two relay trees: `(added, removed)`,
+/// each edge a `(parent, child)` pair.
+pub type RelayEdgeDiff = (Vec<(String, String)>, Vec<(String, String)>);
 
 /// A computed relay tree over a roster.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -167,8 +170,7 @@ impl RelayTree {
                     children
                         .iter()
                         .min_by_key(|(_, kids)| kids.len())
-                        .map(|(id, _)| id.clone())
-                        .unwrap_or_else(|| root.to_string())
+                        .map_or_else(|| root.to_string(), |(id, _)| id.clone())
                 }
             };
             if let Some(entry) = queue.iter_mut().find(|(id, _)| *id == parent_id) {
@@ -293,7 +295,7 @@ impl RelayTree {
     /// and closes legs for `removed`; untouched edges keep
     /// flowing.
     #[must_use]
-    pub fn repair_diff(&self, next: &RelayTree) -> (Vec<(String, String)>, Vec<(String, String)>) {
+    pub fn repair_diff(&self, next: &RelayTree) -> RelayEdgeDiff {
         let edges = |tree: &RelayTree| -> BTreeSet<(String, String)> {
             tree.parent
                 .iter()
@@ -316,6 +318,56 @@ impl RelayTree {
         let copies = u64::try_from(self.degree(peer_id)).unwrap_or(0);
         copies.saturating_mul(stream_bps)
     }
+}
+
+/// Magic prefix of a source-tagged relay payload. One leg
+/// carries many participants' streams (its own plus every
+/// stream it forwards), so each RTP payload on a tree leg
+/// is prefixed with the *originating* participant's id:
+/// `AER1 || u8 source_len || source || codec payload`.
+/// The receiver strips the tag before decode and keeps it
+/// on when forwarding, so a stream keeps its identity
+/// across every hop without extra tracks or renegotiation
+/// per source. Untagged payloads (the first packets before
+/// relay mode is armed, or a 1:1 call) are the leg peer's
+/// own stream.
+pub const RELAY_TAG_MAGIC: &[u8; 4] = b"AER1";
+
+/// Prefix `payload` with its originating participant.
+/// `None` when the source id cannot be tagged (empty or
+/// longer than 255 bytes) — the caller must not send the
+/// packet untagged in relay mode, or the receiver would
+/// attribute it to the leg peer.
+#[must_use]
+pub fn tag_payload(source: &str, payload: &[u8]) -> Option<Vec<u8>> {
+    let source = source.as_bytes();
+    if source.is_empty() || source.len() > u8::MAX as usize {
+        return None;
+    }
+    let mut out = Vec::with_capacity(5 + source.len() + payload.len());
+    out.extend_from_slice(RELAY_TAG_MAGIC);
+    #[allow(clippy::cast_possible_truncation)]
+    out.push(source.len() as u8);
+    out.extend_from_slice(source);
+    out.extend_from_slice(payload);
+    Some(out)
+}
+
+/// Split a source-tagged payload into `(source, codec
+/// payload)`. `None` for untagged / malformed payloads —
+/// the caller treats those as the leg peer's own stream
+/// only when relay mode is not yet armed.
+#[must_use]
+pub fn untag_payload(payload: &[u8]) -> Option<(&str, &[u8])> {
+    if payload.len() < 5 || &payload[..4] != RELAY_TAG_MAGIC {
+        return None;
+    }
+    let source_len = payload[4] as usize;
+    if source_len == 0 || payload.len() < 5 + source_len {
+        return None;
+    }
+    let source = std::str::from_utf8(&payload[5..5 + source_len]).ok()?;
+    Some((source, &payload[5 + source_len..]))
 }
 
 #[cfg(test)]
@@ -436,6 +488,22 @@ mod tests {
         );
         // Untouched edges are not churned wholesale.
         assert!(added.len() < 99);
+    }
+
+    #[test]
+    fn source_tag_round_trip_and_rejects() {
+        let tagged = tag_payload("peer0042", &[1, 2, 3]).unwrap();
+        let (source, payload) = untag_payload(&tagged).unwrap();
+        assert_eq!(source, "peer0042");
+        assert_eq!(payload, &[1, 2, 3]);
+        // Untagged codec payload is not a tag.
+        assert!(untag_payload(&[1, 2, 3]).is_none());
+        // Truncated / zero-length source rejected.
+        assert!(untag_payload(b"AER1\x05ab").is_none());
+        assert!(untag_payload(b"AER1\x00xyz").is_none());
+        // Untaggable sources refuse instead of sending bare.
+        assert!(tag_payload("", &[1]).is_none());
+        assert!(tag_payload(&"x".repeat(256), &[1]).is_none());
     }
 
     #[test]

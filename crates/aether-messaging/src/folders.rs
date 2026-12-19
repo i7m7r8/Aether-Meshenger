@@ -39,9 +39,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{MessagingError, Result};
 
-/// Maximum folder name length, in characters. Long enough for
-/// "Family & close friends", short enough for a folder tab.
-pub const FOLDER_NAME_MAX_LEN: usize = 32;
+/// Folder name length has no fixed limit (Jami-style);
+/// kept as `usize::MAX` for API compatibility.
+pub const FOLDER_NAME_MAX_LEN: usize = usize::MAX;
 
 /// Custom folders have no fixed count limit (Jami-style);
 /// the tab strip scrolls, storage is the only bound.

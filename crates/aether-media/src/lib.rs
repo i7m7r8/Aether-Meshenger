@@ -77,11 +77,13 @@ pub mod audio_quality;
 pub mod auth_signaling;
 pub mod call;
 pub mod capture;
+pub mod document_strip;
 pub mod gifs;
 pub mod group_call;
 pub mod group_mix;
 pub mod mesh_budget;
 pub mod metadata_strip;
+pub mod metadata_strip_stream;
 pub mod pipeline;
 pub mod player;
 pub mod relay_tree;
@@ -91,6 +93,7 @@ pub mod stickers;
 pub mod video;
 pub mod video_note;
 pub mod video_send;
+pub mod voice_chapters;
 pub mod voice_note;
 #[cfg(not(target_os = "android"))]
 pub mod vp8;
@@ -163,13 +166,18 @@ pub use mesh_budget::{
     WEAK_LEG_RTT_MS, allocate_mesh_budget,
 };
 pub use metadata_strip::{StripOutcome, strip_media_metadata};
+pub use metadata_strip_stream::{
+    STREAM_STRIP_BUFFER_BYTES, StreamStripOutcome, streaming_strip_format,
+    strip_media_metadata_streaming,
+};
 pub use pipeline::{
     AppliedAdaptation, MediaPipeline, PipelineConfig, PipelineStats, ScreenCaptureFactory,
     should_drop_frame,
 };
 pub use player::{CONTROLS_HIDE_AFTER_MILLIS, PlayerState, VideoPlayer};
 pub use relay_tree::{
-    DEFAULT_RELAY_FANOUT, MAX_RELAY_FANOUT, MIN_RELAY_FANOUT, RelayCapacity, RelayTree,
+    DEFAULT_RELAY_FANOUT, MAX_RELAY_FANOUT, MIN_RELAY_FANOUT, RELAY_TAG_MAGIC, RelayCapacity,
+    RelayEdgeDiff, RelayTree, tag_payload, untag_payload,
 };
 pub use rotation::{
     apply_orientation_rgba, exif_orientation, mp4_rotation_degrees, rotate_rgba_degrees,
@@ -194,6 +202,10 @@ pub use video_note::{
 pub use video_send::{
     ResolvedTier, VideoCaps, VideoContent, VideoTier, active_video_source, platform_video_caps,
     resolve_video_tier, tier_for_quality, video_config_for_tier,
+};
+pub use voice_chapters::{
+    CHAPTER_BUCKET_MILLIS, TranscriptionSegment, VoiceChapter, analyse_waveform,
+    chapter_time_label, display_bars, transcription_segments,
 };
 pub use voice_note::{
     MAX_VOICE_NOTE_FRAMES, MAX_VOICE_NOTE_SECONDS, VOICE_FRAME_MILLIS, VOICE_NOTE_KIND,
