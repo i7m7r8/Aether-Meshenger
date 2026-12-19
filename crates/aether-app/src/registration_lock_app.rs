@@ -15,7 +15,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use slint::SharedString;
+use slint::{ComponentHandle, SharedString};
 use tracing::warn;
 
 use crate::app_lock::{PinAttempt, wipe_pin_string};
@@ -174,6 +174,7 @@ fn wrong_pin_status(app: &AppWindow, state: &AppState, outcome: Option<PinAttemp
 }
 
 /// Wire the registration-lock card + reminder overlay.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
     refresh_ui(app, state);
 

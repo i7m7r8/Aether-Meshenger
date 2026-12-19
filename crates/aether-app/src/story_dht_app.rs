@@ -459,7 +459,7 @@ async fn publish_entry(
                 kept.last_seq = seq;
                 kept.last_published_millis = now;
                 kept.next_attempt_millis = 0;
-                kept.last_min_stored_at = Some(receipt.min_stored_at);
+                kept.last_min_stored_at = Some(receipt.min_stored_at as usize);
                 kept.chunk_count = Some(u64::from(manifest.chunk_count));
             }
             save_outbox(state, &book);
@@ -489,7 +489,7 @@ fn story_authors(state: &AppState) -> Vec<String> {
         .unwrap_or_default()
         .into_iter()
         .filter(|contact| !contact.blocked)
-        .map(|contact| contact.peer_id)
+        .map(|contact| contact.peer_id.clone())
         .collect();
     if let Ok(book) = state.contact_book.lock() {
         for peer in book.accepted_peers() {

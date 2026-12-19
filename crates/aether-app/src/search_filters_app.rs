@@ -166,6 +166,7 @@ pub fn matching_messages(
 /// derived from [`matching_messages`] so the chat rows and
 /// the snippet results can never disagree.
 #[must_use]
+#[expect(dead_code)] // kept for the wiring that consumes it; not yet called
 pub fn matching_conversation_ids(
     store: &Store,
     query: &str,
@@ -177,7 +178,7 @@ pub fn matching_conversation_ids(
 ) -> HashSet<String> {
     matching_messages(store, query, sender, date, kind, local_peer_id, now_millis)
         .into_iter()
-        .map(|message| message.conversation_id)
+        .map(|message| message.conversation_id.clone())
         .collect()
 }
 

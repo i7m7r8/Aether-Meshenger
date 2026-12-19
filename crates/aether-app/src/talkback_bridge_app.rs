@@ -231,6 +231,7 @@ pub fn grid_columns(accessible_id: Option<&str>) -> Option<usize> {
 /// `TalkBackBridgeView.update(String)`; field names are the wire
 /// format and must stay in sync with the Java side.
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[expect(clippy::struct_excessive_bools)] // measured facts, each bool independent
 pub struct BridgeNode {
     /// Virtual view id, unique within one snapshot.
     pub id: i32,
@@ -659,6 +660,8 @@ pub fn physical_bounds(
 /// collapsed to the first, so swipe does not stutter. Scroll
 /// and collection containers with visible children become
 /// non-focusable parent nodes; see the module docs.
+#[must_use]
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub fn collect_snapshot(component: &impl ComponentHandle) -> CollectedSnapshot {
     let window = component.window();
     let scale_factor = window.scale_factor();
@@ -679,7 +682,7 @@ pub fn collect_snapshot(component: &impl ComponentHandle) -> CollectedSnapshot {
     let mut live: Vec<LiveRegion> = Vec::new();
     let mut containers: Vec<ScrollContainer> = Vec::new();
 
-    component.root_element().visit_descendants(|element| {
+    component.root_element().visit_descendants::<()>(|element| {
         // Scroll and collection containers are collected
         // whether or not they are accessible stops: a bare
         // `Flickable`, and the `Flickable` inside every
@@ -1015,6 +1018,7 @@ pub fn collect_snapshot(component: &impl ComponentHandle) -> CollectedSnapshot {
     // inconsistent declaration — dimensions and positions
     // stay unknown rather than folding by a guessed width),
     // `None` when no cell is marked (one-dimensional).
+    #[expect(clippy::option_option)] // None = not a grid, Some(None) = unknown width
     let mut grid: Vec<Option<Option<usize>>> = vec![None; containers.len()];
     for (node_index, parent) in parent_container.iter().enumerate() {
         let Some(parent) = *parent else { continue };
@@ -1776,7 +1780,7 @@ fn set_selection(
 /// tree). Starts the 300 ms snapshot timer; the timer does
 /// nothing while no accessibility service is enabled, so the
 /// bridge costs nothing for sighted users.
-pub fn install(component: &impl ComponentHandle) {
+pub fn install(component: &(impl ComponentHandle + 'static)) {
     #[cfg(target_os = "android")]
     android_bridge::install(component);
     #[cfg(not(target_os = "android"))]
@@ -1801,7 +1805,7 @@ mod android_bridge {
     /// fresh without walking the tree every frame.
     const POLL_INTERVAL: Duration = Duration::from_millis(300);
 
-    pub fn install(component: &impl ComponentHandle) {
+    pub fn install(component: &(impl ComponentHandle + 'static)) {
         register_native();
         if !call_java_bool(true) {
             eprintln!("aether: TalkBack bridge view install failed; continuing without it");
@@ -2009,7 +2013,7 @@ mod android_bridge {
     }
 
     /// Register `TalkBackBridgeView.nativeAction` (same
-    /// RegisterNatives pattern as the push natives; name-based
+    /// `RegisterNatives` pattern as the push natives; name-based
     /// JNI lookup is not reliable for a library loaded by
     /// NativeActivity). Once per process.
     fn register_native() {
@@ -2079,7 +2083,7 @@ mod android_bridge {
                 selection_start,
                 selection_end,
                 granularity,
-                extend_selection != 0,
+                extend_selection,
             );
             Ok(())
         })

@@ -24,6 +24,7 @@ pub(crate) const FRESH_MILLIS: u64 = 15 * 60 * 1_000;
 
 /// One recorded encounter sighting of a potential helper.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(clippy::struct_excessive_bools)] // measured facts, each bool independent
 pub(crate) struct HelperSighting {
     pub peer_id: String,
     /// Legacy carry flag from older builds; always ignored

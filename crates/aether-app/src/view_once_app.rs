@@ -22,7 +22,7 @@ use aether_messaging::envelope::CustomFrame;
 use aether_messaging::view_once::{
     ViewOnceBook, ViewOnceEntry, ViewOnceOpenedFrame, ViewOnceState, view_once_eligible,
 };
-use slint::Weak;
+use slint::{ComponentHandle, Weak};
 use tracing::warn;
 use uuid::Uuid;
 use zeroize::Zeroize;
@@ -127,6 +127,7 @@ pub fn register_incoming(
 /// Bubble hint for a view-once message ("View once" /
 /// "Opened"), or `None` for ordinary messages. Reuses the
 /// expiry-hint line so no Slint struct change is needed.
+#[expect(dead_code)] // kept for the wiring that consumes it; not yet called
 pub fn hint_for(state: &AppState, message_id: &str) -> Option<String> {
     with_book(state, |book| {
         book.entry(message_id).map(|entry| match entry.state {
@@ -207,6 +208,7 @@ pub fn remove_under_data_dir(state: &AppState, path: &str) {
 
 /// Whether a path is inside the app data directory.
 #[must_use]
+#[expect(dead_code)] // kept for the wiring that consumes it; not yet called
 pub fn under_data_dir(state: &AppState, path: &Path) -> bool {
     path.starts_with(&state.data_dir)
 }
@@ -215,7 +217,7 @@ fn send_receipt(state: &AppState, receipt: &ViewOnceOpenedFrame) {
     let Ok(Some(message)) = state.store.get_message(&receipt.message_id.to_string()) else {
         return;
     };
-    let sender = message.sender_id;
+    let sender = message.sender_id.clone();
     let Ok(frame) = receipt.to_custom_frame() else {
         return;
     };

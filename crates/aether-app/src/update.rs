@@ -122,9 +122,9 @@ impl UpdateService {
         ) {
             return false;
         }
-        self.last_check.map_or(true, |last| {
+        self.last_check.is_none_or(|last| {
             now.duration_since(last)
-                .map_or(false, |elapsed| elapsed >= CHECK_INTERVAL)
+                .is_ok_and(|elapsed| elapsed >= CHECK_INTERVAL)
         })
     }
 

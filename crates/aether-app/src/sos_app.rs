@@ -58,6 +58,7 @@
 //! is not a replacement for calling emergency services; the
 //! UI note says that too.
 
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -67,13 +68,13 @@ use aether_messaging::sos::{
     SosBook, SosCancel, SosDecision, SosKind, SosLocation, SosLocationUpdate, SosUpdateDecision,
     TrustedCircle,
 };
-use slint::{SharedString, Weak};
+use slint::{ComponentHandle, SharedString, Weak};
 use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::{
-    AppState, AppWindow, NodeRequest, app_weak, display_name_for, is_blocked, now_millis,
-    run_in_background, show_error, tr,
+    AppState, AppWindow, NodeRequest, display_name_for, is_blocked, now_millis, run_in_background,
+    show_error, tr,
 };
 
 const CIRCLE_KEY: &str = "sos_circle";
@@ -309,7 +310,7 @@ pub(crate) fn refresh(app: &AppWindow, state: &AppState) {
                 .is_ok();
             let mut text = format!("SOS — {}: {}", who, kind_label(state, alert.kind));
             if !alert.note.trim().is_empty() {
-                text.push_str(&format!(" — {}", alert.note.trim()));
+                let _ = write!(text, " — {}", alert.note.trim());
             }
             // Location honesty: the point is the newest
             // signed update when one has applied, else the
@@ -322,12 +323,13 @@ pub(crate) fn refresh(app: &AppWindow, state: &AppState) {
             let age = alert_age_text(state, alert.issued_millis, now);
             if let Some((loc, fix_millis)) = record.current_location() {
                 let fix_age = alert_age_text(state, fix_millis, now);
-                text.push_str(&format!(
+                let _ = write!(
+                    text,
                     " ({:.5}, {:.5} ±{} m",
                     loc.lat(),
                     loc.lon(),
                     loc.accuracy_meters
-                ));
+                );
                 if loc.accuracy_meters >= SOS_COARSE_ACCURACY_METERS {
                     text.push_str(tr(
                         state,
@@ -338,12 +340,13 @@ pub(crate) fn refresh(app: &AppWindow, state: &AppState) {
                 if record.location_update_sequence > 0 {
                     text.push_str(tr(state, " · location updated", " · অবস্থান হালনাগাদ হয়েছে"));
                 }
-                text.push_str(&format!(" · {fix_age})"));
+                let _ = write!(text, " · {fix_age})");
             } else {
-                text.push_str(&format!(
+                let _ = write!(
+                    text,
                     " ({}{age})",
                     tr(state, "no location attached · ", "অবস্থান যোগ হয়নি · ",)
-                ));
+                );
             }
             if !verified {
                 text.push_str(tr(
@@ -370,11 +373,12 @@ pub(crate) fn refresh(app: &AppWindow, state: &AppState) {
             // the alert is live).
             match record.current_location() {
                 Some((_, fix_millis)) => {
-                    text.push_str(&format!(
+                    let _ = write!(
+                        text,
                         " · {} {}",
                         tr(state, "location", "অবস্থান"),
                         alert_age_text(state, fix_millis, now)
-                    ));
+                    );
                 }
                 None => {
                     text.push_str(tr(
@@ -877,6 +881,7 @@ fn handle_cancel(state: &Arc<AppState>, weak: &Weak<AppWindow>, peer: &str, canc
 }
 
 /// Wire the SOS panel (Contacts page) and banner actions.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
     let weak = app.as_weak();
     let state_clone = state.clone();

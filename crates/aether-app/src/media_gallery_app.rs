@@ -19,7 +19,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use slint::{
-    Image, Model as _, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel, Weak,
+    ComponentHandle, Image, Model as _, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString,
+    VecModel, Weak,
 };
 
 use crate::{

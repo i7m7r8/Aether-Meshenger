@@ -26,6 +26,7 @@
 //! one point and then sat stale until expiry — there was no
 //! trail to draw).
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -795,6 +796,7 @@ fn blend(pixels: &mut [u8], x: i32, y: i32, colour: Rgba) {
     if x < 0 || y < 0 || x >= MAP_WIDTH as i32 || y >= MAP_HEIGHT as i32 {
         return;
     }
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // clamped/bounded above
     let idx = ((y as u32 * MAP_WIDTH + x as u32) * 4) as usize;
     let alpha = u32::from(colour.3);
     for (channel, value) in [colour.0, colour.1, colour.2].into_iter().enumerate() {
@@ -822,11 +824,13 @@ fn ring(pixels: &mut [u8], cx: f64, cy: f64, radius: f64, colour: Rgba, dashed: 
     }
     // Step finely enough that the ring has no gaps even at
     // fence sizes spanning most of the map.
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // clamped/bounded above
     let steps = ((radius * std::f64::consts::TAU) as usize).clamp(24, 4_096);
     for step in 0..steps {
         if dashed && (step * 12 / steps) % 2 == 1 {
             continue;
         }
+        #[expect(clippy::cast_precision_loss)] // display geometry, precision loss immaterial
         let angle = step as f64 / steps as f64 * std::f64::consts::TAU;
         disc(
             pixels,
@@ -840,8 +844,10 @@ fn ring(pixels: &mut [u8], cx: f64, cy: f64, radius: f64, colour: Rgba, dashed: 
 
 fn thick_line(pixels: &mut [u8], from: (f64, f64), to: (f64, f64), radius: f64, colour: Rgba) {
     let distance = (to.0 - from.0).hypot(to.1 - from.1);
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // clamped/bounded above
     let steps = (distance.ceil() as usize).max(1);
     for step in 0..=steps {
+        #[expect(clippy::cast_precision_loss)] // display geometry, precision loss immaterial
         let t = step as f64 / steps as f64;
         disc(
             pixels,
@@ -959,6 +965,8 @@ fn render_rgba(
     for (row, line) in N_BITMAP.iter().enumerate() {
         for (col, cell) in line.chars().enumerate() {
             if cell == '#' {
+                #[expect(clippy::cast_precision_loss)]
+                // display geometry, precision loss immaterial
                 disc(
                     &mut pixels,
                     nx - 5.0 + col as f64 * 2.5,
@@ -1057,7 +1065,9 @@ pub(crate) fn elevation_profile_render(
         .samples
         .last()
         .map_or(0.0, |sample| sample.distance_m);
+    #[expect(clippy::cast_precision_loss)] // display geometry, precision loss immaterial
     let last_index = (profile.samples.len() - 1) as f64;
+    #[expect(clippy::cast_precision_loss)] // display geometry, precision loss immaterial
     let xy = |index: usize, distance_m: f64, elevation_m: f64| {
         // Distance is the honest x-axis; a stationary trail
         // (all samples at one spot) falls back to order.
@@ -1337,7 +1347,7 @@ pub(crate) fn gpx_import_status(import: &GpxImport, bn: bool) -> String {
             stats.segments
         );
         if stats.points_skipped > 0 {
-            text.push_str(&format!(" · {}টি অবৈধ পয়েন্ট বাদ", stats.points_skipped));
+            let _ = write!(text, " · {}টি অবৈধ পয়েন্ট বাদ", stats.points_skipped);
         }
         text.push_str(if stats.has_timestamps {
             " · ফাইলের সময়সহ"
@@ -1360,10 +1370,7 @@ pub(crate) fn gpx_import_status(import: &GpxImport, bn: bool) -> String {
             stats.segments
         );
         if stats.points_skipped > 0 {
-            text.push_str(&format!(
-                " · {} invalid point(s) skipped",
-                stats.points_skipped
-            ));
+            let _ = write!(text, " · {} invalid point(s) skipped", stats.points_skipped);
         }
         text.push_str(if stats.has_timestamps {
             " · with the file's times"
@@ -1501,6 +1508,7 @@ fn prune_trail_exports(state: &AppState, keep: &std::path::Path) {
 /// tap time. Refusals (empty/trimmed-away) write no file
 /// and say so; success reports points written/omitted and
 /// the privacy summary. Nothing is sent to the sharer.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn export_trail_gpx(
     state: &Arc<AppState>,
     weak: &slint::Weak<AppWindow>,
@@ -1681,6 +1689,7 @@ fn export_trail_gpx(
 /// survive restart) and arm on live shares in the tracker —
 /// nothing is ever sent to the sharer. Adding works before a
 /// share starts too: the saved fence waits for it.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
     let weak = app.as_weak();
     let state_clone = state.clone();

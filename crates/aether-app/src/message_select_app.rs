@@ -23,7 +23,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use slint::{SharedString, Weak};
+use slint::{ComponentHandle, SharedString, Weak};
 use uuid::Uuid;
 
 use crate::{
@@ -156,6 +156,7 @@ fn toast(weak: &Weak<AppWindow>, text: String) {
 }
 
 /// Wire the multi-select callbacks.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
     // Enter selection mode from the action sheet's Select
     // row, with that message already selected (Signal).

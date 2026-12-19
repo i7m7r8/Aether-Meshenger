@@ -643,7 +643,7 @@ impl RosterGossipBook {
                         call_id: invite.call_id,
                         host_id: invite.host_id.clone(),
                         first: prior.clone(),
-                        second: invite,
+                        second: invite.clone(),
                     };
                     // The proof must stand on its own before
                     // we act on it.

@@ -314,6 +314,35 @@ pub fn start_push(state: &Arc<AppState>) {
                         });
                     }
                 }
+                // Cold-process UnifiedPush events queued by
+                // PushReceiver (natives unregistered): the
+                // conversation-id field carries the token.
+                "push_endpoint" => forward_push_event(PushEvent::NewEndpoint {
+                    token: conversation_id.into(),
+                    endpoint: text,
+                    id: None,
+                }),
+                "push_message" => {
+                    use base64::Engine as _;
+                    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&text) {
+                        forward_push_event(PushEvent::Message {
+                            token: conversation_id.into(),
+                            bytes,
+                            id: None,
+                        });
+                    }
+                }
+                "push_failed" => forward_push_event(PushEvent::RegistrationFailed {
+                    token: conversation_id.into(),
+                    reason: (!text.is_empty()).then_some(text),
+                }),
+                "push_unregistered" => forward_push_event(PushEvent::Unregistered {
+                    token: conversation_id.into(),
+                }),
+                "push_temp" => forward_push_event(PushEvent::TempUnavailable {
+                    token: conversation_id.into(),
+                    use_distributor: (!text.is_empty()).then_some(text),
+                }),
                 _ => {}
             }
         }
@@ -432,7 +461,7 @@ async fn handle_push_event(state: &Arc<AppState>, event: PushEvent) {
     // checks the token against its own stored copy; this is the
     // Rust-side check against the manager's authoritative state.
     let current_token = state.push.registration_token();
-    let event_token: String = match &event {
+    let event_token: SecretString = match &event {
         PushEvent::NewEndpoint { token, .. }
         | PushEvent::Message { token, .. }
         | PushEvent::RegistrationFailed { token, .. }
@@ -698,7 +727,7 @@ pub fn notify_missed_call(
             .unwrap_or_default()
             .into_iter()
             .find(|record| record.kind == "direct" && record.members.iter().any(|m| m == peer_id))
-            .map(|record| record.id)
+            .filter_map(|record| record.id.parse::<Uuid>().ok())
     });
     let muted_or_profile = match (group_id, conversation_id) {
         (Some(group), _) => {
@@ -762,6 +791,7 @@ pub fn notify_missed_call(
 /// screen is already the surface, so no notification posts
 /// over it. Pure, so it is unit-tested.
 #[must_use]
+#[expect(clippy::fn_params_excessive_bools)] // notification gate facts
 pub fn incoming_call_notification_shown(
     notifications_enabled: bool,
     app_in_foreground: bool,
@@ -1498,8 +1528,8 @@ pub fn cancel_all_missed_call_notifications() -> bool {
     }
 }
 
-/// Show the ringing incoming-call notification (CallStyle
-/// + full-screen intent) through
+/// Show the ringing incoming-call notification (`CallStyle`,
+/// full-screen intent) through
 /// `PushNotifications.showIncomingCallNotification`.
 #[cfg(target_os = "android")]
 #[must_use]
@@ -1671,6 +1701,7 @@ pub fn stop_ringtone() {
 /// `android.rs`). Once per process; a failure only disables push
 /// events, never the app.
 #[cfg(target_os = "android")]
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub fn register_push_natives() {
     if PUSH_NATIVES_REGISTERED.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
@@ -2082,6 +2113,7 @@ fn repost_locked_missed_call_notice(
 /// Java side no longer cancels it — while the tap itself
 /// brings the app forward onto the PIN pad.
 #[cfg(target_os = "android")]
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn handle_notification_action(state: &Arc<AppState>, action: NotificationAction) {
     if crate::app_lock_app::notification_action_blocked(state) {
         match &action {

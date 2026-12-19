@@ -470,6 +470,7 @@ fn send_plan(album: &PendingAlbum) -> Vec<ItemPlan> {
 /// gate). On a mid-album failure the sheet stays open:
 /// sent items are marked, the remainder stays staged for
 /// retry, and nothing already sent goes again.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub(crate) fn send_caption_preview(
     weak: &Weak<AppWindow>,
     state: &Arc<AppState>,

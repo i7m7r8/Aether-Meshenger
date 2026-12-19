@@ -43,7 +43,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use slint::{Model, SharedString, Weak};
+use slint::{ComponentHandle, Model, SharedString, Weak};
 
 use crate::{
     AppState, AppWindow, NodeRequest, conversation_record, delivery_planner_app, is_bn, now_millis,

@@ -12,7 +12,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use slint::{SharedString, Weak};
+use slint::{ComponentHandle, SharedString, Weak};
 
 use aether_messaging::SeenStatus;
 

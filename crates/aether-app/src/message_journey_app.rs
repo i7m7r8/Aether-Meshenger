@@ -24,9 +24,10 @@
 //! - The route line is labelled as the route *right now*; it
 //!   is not claimed to be the path this message took.
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 
-use slint::{ModelRc, SharedString, VecModel, Weak};
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel, Weak};
 
 use aether_messaging::delivery_planner::RouteKind;
 use aether_messaging::route_hops::{HopOutcome, HopScope, MessageHops};
@@ -391,7 +392,7 @@ fn push_hop_steps(input: &JourneyInput, steps: &mut Vec<JourneyStep>) {
             });
         }
         if !hop.peer_name.is_empty() {
-            detail.push_str(&format!(" · {}", hop.peer_name));
+            let _ = write!(detail, " · {}", hop.peer_name);
         }
         steps.push(step(label, detail, state));
     }

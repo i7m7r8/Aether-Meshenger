@@ -414,7 +414,6 @@ impl SearchHistoryBook {
     /// Clear the automatic trail; saved searches are the
     /// user's deliberate keeps and survive.
     pub fn clear_recents(&mut self, now_millis: u64) -> bool {
-        let had = !self.recents.is_empty();
         self.recents.clear();
         self.recents_cleared_millis = self.recents_cleared_millis.max(now_millis);
         true

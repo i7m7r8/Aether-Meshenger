@@ -19,9 +19,12 @@
 //! strokes and points are unlimited, long strokes are simply
 //! more segment frames.
 
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 
-use slint::{ModelRc, SharedString, VecModel, Weak};
+use slint::{
+    ComponentHandle, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel, Weak,
+};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -123,7 +126,10 @@ struct CropDrag {
 /// are pruned to the open board's complete images on
 /// every paint; the digest is part of the key check so
 /// a replaced image can never show stale pixels.
-static IMAGE_CACHE: Mutex<Vec<(Uuid, String, slint::Image)>> = Mutex::new(Vec::new());
+// `slint::Image` is not `Send`; the pixel buffer is, and the
+// image is rebuilt from it on every paint.
+static IMAGE_CACHE: Mutex<Vec<(Uuid, String, SharedPixelBuffer<Rgba8Pixel>)>> =
+    Mutex::new(Vec::new());
 /// In-progress shape move: preview geometry only until
 /// pointer-up fans one transform op out (same rule as a
 /// label drag — no frame spam, killed app changes
@@ -227,6 +233,7 @@ fn rotation_degrees(millidegrees: i32) -> f32 {
 /// One unified model in CRDT z-order (back to front):
 /// Slint has no z-index, so declaration order is paint
 /// order and layers need a single list.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn paint(app: &AppWindow, state: &AppState, conversation_id: Uuid) {
     let book = load_book(state);
     let bn = is_bn(state);
@@ -249,10 +256,7 @@ fn paint(app: &AppWindow, state: &AppState, conversation_id: Uuid) {
             let shape_drag = SHAPE_MOVE_DRAG.lock().ok().and_then(|guard| *guard);
             let image_drag = IMAGE_MOVE_DRAG.lock().ok().and_then(|guard| *guard);
             let crop_drag = CROP_DRAG.lock().ok().and_then(|guard| *guard);
-            let stroke_drag = STROKE_MOVE_DRAG
-                .lock()
-                .ok()
-                .and_then(|guard| *guard.clone());
+            let stroke_drag = STROKE_MOVE_DRAG.lock().ok().and_then(|guard| guard.clone());
             let colour = |rgb: u32| {
                 slint::Color::from_rgb_u8(
                     u8::try_from((rgb >> 16) & 0xFF).unwrap_or(0),
@@ -393,7 +397,9 @@ fn paint(app: &AppWindow, state: &AppState, conversation_id: Uuid) {
                                 .iter()
                                 .find(|(id, digest, _)| *id == image.id && *digest == image.blake3)
                             {
-                                Some((_, _, decoded)) => Some(decoded.clone()),
+                                Some((_, _, decoded)) => {
+                                    Some(slint::Image::from_rgba8(decoded.clone()))
+                                }
                                 None => {
                                     let decoded = image.bytes().and_then(|bytes| {
                                         load_image_bytes(
@@ -406,12 +412,10 @@ fn paint(app: &AppWindow, state: &AppState, conversation_id: Uuid) {
                                             }),
                                         )
                                     });
-                                    if let Some(decoded) = &decoded {
-                                        cache.push((
-                                            image.id,
-                                            image.blake3.clone(),
-                                            decoded.clone(),
-                                        ));
+                                    if let Some(buffer) =
+                                        decoded.as_ref().and_then(|d| d.to_rgba8())
+                                    {
+                                        cache.push((image.id, image.blake3.clone(), buffer));
                                     }
                                     decoded
                                 }
@@ -1498,6 +1502,7 @@ fn crop_drag(
 /// selected stroke moves it, and the resize buttons
 /// scale it about its centre.
 #[expect(clippy::too_many_arguments)]
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn label_drag(
     app: &AppWindow,
     state: &Arc<AppState>,
@@ -2387,7 +2392,6 @@ fn insert_image(state: &Arc<AppState>, weak: &Weak<AppWindow>) {
             // bounded (anti-DoS safety, not a size cap: the
             // file itself may be any size).
             let (pixel_width, pixel_height) = {
-                use image::GenericImageView as _;
                 let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
                     .with_guessed_format()
                     .map_err(|e| e.to_string())?;
@@ -2466,6 +2470,7 @@ fn insert_image(state: &Arc<AppState>, weak: &Weak<AppWindow>) {
 }
 
 /// Wire the whiteboard callbacks.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
     let weak: Weak<AppWindow> = app.as_weak();
     let state_clone = state.clone();
@@ -2534,9 +2539,9 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
             let mut commands = String::new();
             for (index, [px, py]) in current.iter().enumerate() {
                 if index == 0 {
-                    commands.push_str(&format!("M {px} {py}"));
+                    let _ = write!(commands, "M {px} {py}");
                 } else {
-                    commands.push_str(&format!(" L {px} {py}"));
+                    let _ = write!(commands, " L {px} {py}");
                 }
             }
             commands

@@ -11,7 +11,7 @@
 //!   -> rgba_to_grayscale (BT.601 luma)
 //!   -> decode_grayscale (rqrr: full size, then half scale, then inverted)
 //!   -> invite text, validated by the caller with
-//!      KnownPeerCache::parse_invite_full before it is used
+//!      `KnownPeerCache::parse_invite_full` before it is used
 //! ```
 //!
 //! Nothing here opens a camera, asks for a permission, or touches

@@ -22,6 +22,7 @@
 //! allows, and expires on every device 24 hours after it was
 //! created whether or not anyone saw it.
 
+use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -30,16 +31,15 @@ use aether_messaging::stories::{
     STORY_CHUNK_BYTES, StoryAction, StoryBook, StoryFrame, StoryMedia, StoryMediaKind,
     StoryOutcome, StoryPrivacy, story_chunk_b64, story_chunk_bytes,
 };
-use image::GenericImageView;
-use slint::{ModelRc, SharedString, VecModel, Weak};
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel, Weak};
 use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::{
-    AppState, AppWindow, NodeRequest, StoryItem, app_weak, avatar_index, display_name_for,
-    format_file_size, format_time, load_image_bytes, local_file_from_picked, localise_ui,
-    now_millis, outgoing_file_name, presence_for, run_in_background, run_picker_blocking,
-    save_extra_settings, strip_media_metadata_enabled, strip_outgoing_media, tr,
+    AppState, AppWindow, NodeRequest, StoryItem, avatar_index, display_name_for, format_file_size,
+    format_time, load_image_bytes, local_file_from_picked, localise_ui, now_millis,
+    outgoing_file_name, presence_for, run_in_background, run_picker_blocking, save_extra_settings,
+    strip_media_metadata_enabled, strip_outgoing_media, tr,
 };
 
 /// App-state key in the encrypted store.
@@ -367,13 +367,17 @@ pub fn set_story_trim(state: &AppState, start_ms: u64, end_ms: u64) {
 /// the touched fraction of the duration.
 pub fn drag_story_trim(state: &AppState, fraction: f32) {
     let Some(media) = load_story_draft(&state.store)
-        .and_then(|row| row.media)
+        .and_then(|row| row.media.clone())
         .filter(|m| m.kind == "video" && m.duration_ms > 0)
     else {
         return;
     };
     let duration = media.duration_ms;
-    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
     let at = (f64::from(fraction.clamp(0.0, 1.0)) * duration as f64) as u64;
     let end = if media.trim_end_ms == 0 {
         duration
@@ -395,7 +399,7 @@ pub fn drag_story_trim(state: &AppState, fraction: f32) {
 /// (or reset), for TalkBack / precise adjustment.
 pub fn step_story_trim(state: &AppState, action: &str) {
     let Some(media) = load_story_draft(&state.store)
-        .and_then(|row| row.media)
+        .and_then(|row| row.media.clone())
         .filter(|m| m.kind == "video" && m.duration_ms > 0)
     else {
         return;
@@ -493,7 +497,7 @@ pub fn restore_story_draft(app: &AppWindow, state: &AppState) {
                     let mut label =
                         format!("{kind_label} · {}", format_file_size(media.size_bytes));
                     if media.width > 0 && media.height > 0 {
-                        label.push_str(&format!(" · {}×{}", media.width, media.height));
+                        let _ = write!(label, " · {}×{}", media.width, media.height);
                     }
                     app.set_story_draft_media_label(SharedString::from(label));
                     let trim_visible = media.kind == "video" && media.duration_ms > 0;
@@ -611,7 +615,7 @@ fn audience(state: &AppState) -> Vec<String> {
         .unwrap_or_default()
         .into_iter()
         .filter(|contact| !contact.blocked)
-        .map(|contact| contact.peer_id)
+        .map(|contact| contact.peer_id.clone())
         .collect();
     if let Ok(book) = state.contact_book.lock() {
         for entry in book.accepted_peers() {
@@ -791,6 +795,7 @@ pub fn post_media_story(state: &AppState, path: &Path, caption: &str) -> anyhow:
 }
 
 /// [`post_media_story`] keeping only the trim range.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub fn post_media_story_trim(
     state: &AppState,
     path: &Path,
@@ -1278,6 +1283,7 @@ pub(crate) fn play_video_path(app: &AppWindow, state: &Arc<AppState>, path: std:
 /// the first frame actually renders (chat media viewer: the
 /// honest moment to send a played receipt — a decode
 /// failure never fires it).
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub(crate) fn play_video_path_on_played(
     app: &AppWindow,
     state: &Arc<AppState>,
@@ -1306,7 +1312,6 @@ pub(crate) fn play_video_path_on_played(
         };
         #[cfg(target_os = "android")]
         {
-            use aether_media::SpeakerSink as _;
             use aether_media::android_player::{AndroidPlayer, PlayerEvent};
             let mut player = match AndroidPlayer::open(&path) {
                 Ok(player) => player,
@@ -1707,6 +1712,102 @@ pub fn handle_frame(
     true
 }
 
+/// Ingest one story frame fetched from the DHT mailbox
+/// (`story_dht_app`): same blocked/privacy/accepted gates
+/// as the live [`handle_frame`] path, with the fetched
+/// media spool attached as the story's local file. Returns
+/// the outcome when the frame landed (ack-worthy), `None`
+/// when refused/ignored (never acked).
+pub(crate) fn ingest_dht_frame(
+    state: &Arc<AppState>,
+    peer: &str,
+    frame: &StoryFrame,
+    media_path: Option<std::path::PathBuf>,
+) -> Option<StoryOutcome> {
+    if peer_is_blocked(state, peer)
+        || !story_privacy(state).may_see(peer_is_accepted_contact(state, peer))
+    {
+        if let Some(path) = &media_path {
+            let _ = std::fs::remove_file(path);
+        }
+        return None;
+    }
+    let mut frame = frame.clone();
+    if let StoryAction::Post {
+        media: Some(media), ..
+    } = &mut frame.action
+    {
+        if media.chunked {
+            // The spool is only trustworthy once its size and
+            // BLAKE3 match the descriptor, exactly as on the
+            // live chunked path; a mismatch is never shown
+            // and never acked.
+            let verified = media_path.as_ref().is_some_and(|path| {
+                std::fs::metadata(path).is_ok_and(|meta| meta.len() == media.size_bytes)
+                    && std::fs::File::open(path)
+                        .ok()
+                        .and_then(|file| aether_crypto::hash::blake3_hex_reader(file).ok())
+                        .is_some_and(|hash| hash == media.blake3_hex)
+            });
+            if !verified {
+                warn!("story dht media from {peer} failed verification; dropped");
+                if let Some(path) = &media_path {
+                    let _ = std::fs::remove_file(path);
+                }
+                return None;
+            }
+        }
+        media.local_path = media_path.map(|path| path.to_string_lossy().into_owned());
+    } else if let Some(path) = &media_path {
+        // A spool with no media descriptor to attach to is
+        // malformed; never leave it behind.
+        let _ = std::fs::remove_file(path);
+        return None;
+    }
+    let outcome = match &frame.action {
+        // A DHT delete also drops any in-flight live
+        // download for the story, as on the live path.
+        StoryAction::Delete => match handle_chunked(state, peer, &frame) {
+            Some(outcome) => outcome,
+            None => state
+                .story_book
+                .lock()
+                .map_or(StoryOutcome::Ignored, |mut book| {
+                    book.apply_remote(peer, &state.local_peer_id, &frame, now_millis())
+                }),
+        },
+        _ => state
+            .story_book
+            .lock()
+            .map_or(StoryOutcome::Ignored, |mut book| {
+                book.apply_remote(peer, &state.local_peer_id, &frame, now_millis())
+            }),
+    };
+    if outcome == StoryOutcome::Ignored {
+        if let StoryAction::Post {
+            media: Some(media), ..
+        } = &frame.action
+            && let Some(path) = &media.local_path
+        {
+            let _ = std::fs::remove_file(path);
+        }
+        return None;
+    }
+    save_book(state);
+    if let Some(weak) = crate::app_weak() {
+        let state = state.clone();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(app) = weak.upgrade() {
+                refresh_stories_row(&app, &state);
+                if app.get_story_viewer_visible() {
+                    show_current(&app, &state);
+                }
+            }
+        });
+    }
+    Some(outcome)
+}
+
 pub fn refresh_stories_row(app: &AppWindow, state: &AppState) {
     let now = now_millis();
     let (rings, own_count) = state.story_book.lock().map_or((Vec::new(), 0), |mut book| {
@@ -1774,7 +1875,7 @@ pub fn refresh_stories_row(app: &AppWindow, state: &AppState) {
                         .is_ok_and(|mtime| {
                             mtime
                                 .elapsed()
-                                .is_ok_and(|age| age > std::time::Duration::from_secs(3600))
+                                .is_ok_and(|age| age > std::time::Duration::from_hours(1))
                         });
                 if old_enough
                     && (is_partial || Uuid::parse_str(&stem).is_ok_and(|id| !live.contains(&id)))
@@ -1955,6 +2056,7 @@ pub fn show_current(app: &AppWindow, state: &AppState) {
         }
         Some(media) => {
             app.set_story_viewer_image(slint::Image::default());
+            #[expect(clippy::cast_precision_loss)] // display geometry, precision loss immaterial
             (
                 false,
                 true,

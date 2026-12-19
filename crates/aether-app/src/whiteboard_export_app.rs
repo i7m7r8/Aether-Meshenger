@@ -63,6 +63,7 @@ pub fn export_file_name(now_millis: u64, extension: &str) -> String {
 /// one round-capped path per live stroke, in render order.
 /// Coordinates/widths are the board's own normalised units.
 #[must_use]
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub fn render_svg(board: &CanvasBoard) -> String {
     let mut out = String::with_capacity(1024);
     let max = CANVAS_COORD_MAX;
@@ -350,6 +351,7 @@ pub fn render_png(board: &CanvasBoard, dimension: u32) -> Option<Vec<u8>> {
 /// export shows the drawing without them, never a
 /// partial picture. Decode allocation is bounded
 /// (anti-DoS safety).
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn composite_image(rgb: &mut [u8], side: usize, scale: f64, image: &CanvasImage) {
     let Some(bytes) = export_image_bytes(image) else {
         return;
@@ -420,9 +422,7 @@ fn composite_image(rgb: &mut [u8], side: usize, scale: f64, image: &CanvasImage)
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let dest_y1 = (y1.ceil().max(0.0) as usize).min(side - 1);
     let sample = |sx: f64, sy: f64| -> [f64; 4] {
-        #[expect(clippy::cast_precision_loss)]
         let max_x = f64::from(src_w - 1);
-        #[expect(clippy::cast_precision_loss)]
         let max_y = f64::from(src_h - 1);
         let sx = sx.clamp(0.0, max_x);
         let sy = sy.clamp(0.0, max_y);
@@ -479,7 +479,6 @@ fn composite_image(rgb: &mut [u8], side: usize, scale: f64, image: &CanvasImage)
             let crop = image.crop;
             let src_u = (f64::from(crop.left) + u * f64::from(crop.width_permille())) / 1000.0;
             let src_v = (f64::from(crop.top) + v * f64::from(crop.height_permille())) / 1000.0;
-            #[expect(clippy::cast_precision_loss)]
             let rgba = sample(
                 src_u * f64::from(src_w) - 0.5,
                 src_v * f64::from(src_h) - 0.5,

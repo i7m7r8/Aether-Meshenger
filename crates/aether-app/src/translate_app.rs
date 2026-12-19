@@ -25,9 +25,10 @@
 //! - Nothing is sent anywhere: no network, no server, the
 //!   tables below are compiled into the app.
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 
-use slint::{ModelRc, SharedString, VecModel, Weak};
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel, Weak};
 
 use crate::{
     AppState, AppWindow, TranslateChipItem, TranslateRowItem, copy_text_to_clipboard, is_bn,
@@ -1396,9 +1397,9 @@ pub(crate) fn copy_text(original: &str, result: &Gloss, bn: bool) -> String {
     let mut out = format!("{}\n{}\n", original.trim(), summary(result, bn));
     for row in &result.rows {
         if row.state == "unknown" {
-            out.push_str(&format!("{} → ?\n", row.word));
+            let _ = write!(out, "{} → ?\n", row.word);
         } else {
-            out.push_str(&format!("{} → {}\n", row.word, row.meaning));
+            let _ = write!(out, "{} → {}\n", row.word, row.meaning);
         }
     }
     out.trim_end().to_string()
@@ -1506,6 +1507,7 @@ pub(crate) fn compose_suggestions(draft: &str) -> Vec<ComposeSuggestion> {
 /// at a word boundary (just after a space, before the next
 /// word) keys off the preceding text instead, so phrase
 /// continuation still works mid-text.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub(crate) fn compose_suggestions_at(draft: &str, cursor: usize) -> Vec<ComposeSuggestion> {
     let mut cursor = cursor.min(draft.len());
     while !draft.is_char_boundary(cursor) {
@@ -1633,6 +1635,8 @@ pub(crate) fn compose_suggestions_at(draft: &str, cursor: usize) -> Vec<ComposeS
                 // is present, e.g. "kemon ac") or missing
                 // tail tokens: complete the whole phrase.
                 let insert = capitalised(&seq.join(" "), capitalise && matched == spans.len());
+                #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                // token count is tiny
                 push(
                     10 + table_rank + (seq.len() - matched) as i32,
                     ComposeSuggestion {
@@ -1791,7 +1795,7 @@ pub(crate) fn apply_compose_suggestion(
 }
 
 /// Re-rank chips for `draft` at the composer's cursor.
-/// `cursor`/`anchor` are the TextInput byte offsets; a
+/// `cursor`/`anchor` are the `TextInput` byte offsets; a
 /// negative cursor means "end of draft" (programmatic
 /// edits such as emoji insertion), and a non-empty
 /// selection (cursor != anchor) shows no chips, so a chip

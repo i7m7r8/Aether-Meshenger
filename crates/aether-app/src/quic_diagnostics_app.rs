@@ -24,6 +24,7 @@ fn human_bytes(bytes: u64) -> String {
         divisor *= 1024;
         unit += 1;
     }
+    #[expect(clippy::cast_precision_loss)] // display geometry, precision loss immaterial
     let value = bytes as f64 / divisor as f64;
     if unit == 0 {
         format!("{bytes} B")
@@ -41,6 +42,7 @@ fn human_bps(bps: u64) -> String {
         divisor *= 1000;
         unit += 1;
     }
+    #[expect(clippy::cast_precision_loss)] // display geometry, precision loss immaterial
     let value = bps as f64 / divisor as f64;
     if unit == 0 {
         format!("{bps} bps")

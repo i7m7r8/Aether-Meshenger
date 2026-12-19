@@ -43,6 +43,7 @@ use aether_messaging::username_dht::{
 use aether_p2p::{Node, RendezvousDht};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
+use zeroize::Zeroizing;
 
 use crate::{AppState, hex_decode, hex_encode, now_millis};
 
@@ -293,10 +294,8 @@ pub fn load_or_create_prekey_store(
 
 /// Persist a prekey-store snapshot into the encrypted store.
 pub fn persist_prekey_snapshot(store: &aether_store::Store, snapshot: &[u8]) {
-    if let Err(e) = store.put_app_state(
-        APP_STATE_PREKEY_STORE,
-        &zeroize::Zeroizing::new(hex_encode(snapshot)),
-    ) {
+    let hex = zeroize::Zeroizing::new(hex_encode(snapshot));
+    if let Err(e) = store.put_app_state(APP_STATE_PREKEY_STORE, &*hex) {
         warn!("could not persist prekey store: {e}");
     }
 }
@@ -764,7 +763,7 @@ pub async fn handle_frame(
 pub fn take_encapsulation(
     state: &AppState,
     peer_id: &str,
-) -> Option<([u8; 32], PrekeyEncapsulation)> {
+) -> Option<(Zeroizing<[u8; 32]>, PrekeyEncapsulation)> {
     let now = now_millis();
     let fetched = {
         let mut guard = state.rendezvous.lock().ok()?;
@@ -795,30 +794,30 @@ mod tests {
     fn announce_due_respects_battery_and_boundary() {
         let epoch_start = 1_800_000_000_000 - (1_800_000_000_000 % (6 * 60 * 60 * 1000));
         // First run always due.
-        assert!(announce_due(0, epoch_start, Duration::from_secs(900)));
+        assert!(announce_due(0, epoch_start, Duration::from_mins(15)));
         // Mid-epoch, 5 min after last, 15-min cadence: not due.
         assert!(!announce_due(
             epoch_start + 60_000,
             epoch_start + 6 * 60_000,
-            Duration::from_secs(900)
+            Duration::from_mins(15)
         ));
         // 16 min after last: due.
         assert!(announce_due(
             epoch_start + 60_000,
             epoch_start + 17 * 60_000,
-            Duration::from_secs(900)
+            Duration::from_mins(15)
         ));
         // Critical battery (30 min) stretches past 15 min…
         assert!(!announce_due(
             epoch_start + 60_000,
             epoch_start + 17 * 60_000,
-            Duration::from_secs(1800)
+            Duration::from_mins(30)
         ));
         // …but never past the 30-min invariant.
         assert!(announce_due(
             epoch_start + 60_000,
             epoch_start + 32 * 60_000,
-            Duration::from_secs(3600)
+            Duration::from_hours(1)
         ));
     }
 

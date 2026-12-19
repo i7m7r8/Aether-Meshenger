@@ -646,6 +646,7 @@ async fn dispatch_volunteer(
     false
 }
 
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 async fn handle_client_control(
     state: &std::sync::Arc<AppState>,
     node: &Node,

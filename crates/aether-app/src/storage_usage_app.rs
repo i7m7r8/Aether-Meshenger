@@ -44,7 +44,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use slint::{ModelRc, SharedString, VecModel};
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::{
     AppState, AppWindow, ExtraSettings, StorageCategoryItem, StorageChatItem, format_file_size,
@@ -255,7 +255,7 @@ fn clear_dir(dir: &Path, only_stale_partials: bool, now: SystemTime) -> CleanupR
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("partial"));
                 let stale = meta.modified().is_ok_and(|modified| {
                     now.duration_since(modified)
-                        .is_ok_and(|age| age >= Duration::from_secs(24 * 3600))
+                        .is_ok_and(|age| age >= Duration::from_hours(24))
                 });
                 if !is_partial || !stale {
                     report.kept += 1;
@@ -371,7 +371,7 @@ pub(crate) fn orphan_files(
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("partial"));
                 let old_enough = meta.modified().is_ok_and(|modified| {
                     now.duration_since(modified)
-                        .is_ok_and(|age| age >= Duration::from_secs(3600))
+                        .is_ok_and(|age| age >= Duration::from_hours(1))
                 });
                 if is_partial || !old_enough {
                     continue;
@@ -480,7 +480,7 @@ pub(crate) fn delete_chat_media(state: &AppState, conversation_id: &str) -> Clea
     }
     // A scheduled send or a sticker pack still needs its bytes.
     for scheduled in state.store.list_scheduled_messages().unwrap_or_default() {
-        if let Some(media_id) = scheduled.media_id {
+        if let Some(media_id) = scheduled.media_id.clone() {
             referenced_elsewhere.insert(media_id);
         }
     }
@@ -599,7 +599,7 @@ pub(crate) fn auto_delete_old_media(
     }
     let mut protected: HashSet<String> = pinned_media;
     for scheduled in state.store.list_scheduled_messages().unwrap_or_default() {
-        if let Some(media_id) = scheduled.media_id {
+        if let Some(media_id) = scheduled.media_id.clone() {
             protected.insert(media_id);
         }
     }
@@ -874,6 +874,7 @@ pub(crate) fn refresh(app: &AppWindow, state: &Arc<AppState>) {
 }
 
 /// Wire the Settings → Data & storage section.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
     let weak = app.as_weak();
     let state_clone = state.clone();
@@ -1056,7 +1057,7 @@ mod tests {
         write(&dir.path().join("media-shared/copy.jpg"), 30);
         write(&dir.path().join("incoming/live.partial"), 20);
         // "Now" a day later: the partial is stale and goes.
-        let later = SystemTime::now() + Duration::from_secs(25 * 3600);
+        let later = SystemTime::now() + Duration::from_hours(25);
         let report = clear_cache(dir.path(), later);
         assert_eq!(report.files, 3);
         assert_eq!(report.bytes, 90);
@@ -1082,7 +1083,7 @@ mod tests {
         let referenced: HashSet<PathBuf> = [normalised(&kept)].into_iter().collect();
         // Two hours later the hour-old rule passes for the
         // files written above; the partial still never counts.
-        let later = SystemTime::now() + Duration::from_secs(2 * 3600);
+        let later = SystemTime::now() + Duration::from_hours(2);
         let orphans = orphan_files(dir.path(), &referenced, later);
         let names: Vec<String> = orphans
             .iter()

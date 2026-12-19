@@ -18,7 +18,7 @@
 use std::sync::Arc;
 
 use aether_messaging::delivery_planner::{RouteExplanation, RouteKind};
-use slint::{ModelRc, SharedString, VecModel, Weak};
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel, Weak};
 
 use crate::{
     AppState, AppWindow, RouteRowItem, conversation_record, delivery_planner_app, display_name_for,

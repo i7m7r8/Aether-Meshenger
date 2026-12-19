@@ -309,6 +309,7 @@ struct Parser<'a> {
 }
 
 impl Parser<'_> {
+    #[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
     fn run(&mut self) -> Result<(), SvgImportError> {
         let bytes = self.text.as_bytes();
         let mut stack: Vec<Frame> = Vec::new();
@@ -1298,6 +1299,7 @@ impl<'a> Scanner<'a> {
     }
 }
 
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn parse_path_data(data: &str, tolerance: f64) -> Result<Vec<Vec<Pt>>, SvgImportError> {
     let mut scanner = Scanner::new(data);
     let mut subpaths: Vec<Vec<Pt>> = Vec::new();

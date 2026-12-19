@@ -51,7 +51,7 @@ use aether_messaging::notification_profiles::{
     SyncedNotificationProfile, format_hh_mm, parse_hh_mm,
 };
 use serde::{Deserialize, Serialize};
-use slint::{ModelRc, SharedString, VecModel, Weak};
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel, Weak};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -537,6 +537,7 @@ fn save_sync_state(state: &AppState, sync: &ProfileSyncState) {
 
 /// Whether the user turned profile sync on on this device.
 #[must_use]
+#[expect(dead_code)] // kept for the wiring that consumes it; not yet called
 pub(crate) fn sync_opted_in(state: &AppState) -> bool {
     load_sync_state(state).opt_in
 }
@@ -788,6 +789,7 @@ fn profile_snapshot(state: &AppState, id: &str) -> Option<NotificationProfile> {
 /// Register every mute/profile callback. Called once from
 /// `wire_ui`; every mutation persists immediately (never via
 /// the Settings Save button) and repaints the affected list.
+#[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
     let weak = app.as_weak();
     let state_clone = state.clone();
