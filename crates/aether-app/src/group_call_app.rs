@@ -210,6 +210,16 @@ pub struct PendingGroupInvite {
     pub call_kind: GroupCallKind,
     /// Full roster peer ids.
     pub members: Vec<String>,
+    /// Joining-device pin snapshot: per roster identity
+    /// (ours excluded), the devices our signed lists named
+    /// when the invite first arrived. A device linked
+    /// after that — after the call id / relay-tree seed was
+    /// disclosed, so its endpoint could have been ground
+    /// against the seed — may not join this call. Empty
+    /// only on invites constructed without a snapshot
+    /// (tests / legacy paths), which fall back to learned
+    /// bindings. A re-invite refresh never widens it.
+    pub pinned_devices: Vec<(String, Vec<String>)>,
     /// Unix millis when the invite first arrived. The
     /// invite auto-expires one ring timeout after this
     /// (see [`PendingGroupInvite::is_expired`]); a re-invite
@@ -281,6 +291,15 @@ pub struct EquivocationWarning {
 pub struct GroupCallManager {
     session: Option<GroupCallSession>,
     legs: HashMap<String, GroupLeg>,
+    /// Peer connections of legs tree repair removed,
+    /// awaiting close by `reconcile_legs`. `sync_legs_to_tree`
+    /// runs inside `apply_signal`, before the async
+    /// reconcile; dropping the `Arc` there never closed
+    /// the connection (audit: reparented-away legs leaked
+    /// and kept forwarding), so they queue here and
+    /// reconcile closes them *after* replacement legs are
+    /// created (make-before-break).
+    retired_leg_pcs: Vec<(String, Arc<dyn PeerConnection>)>,
     pending_invite: Option<PendingGroupInvite>,
     /// A group invite held while another call is live or
     /// ringing (call waiting, Signal style): it banners
@@ -299,9 +318,10 @@ pub struct GroupCallManager {
     roster_gossip: RosterGossipBook,
     /// Invite-fork / identity-binding book for the live
     /// call (see `group_fork_app`): the host seeds it with
-    /// every device rung per invitee identity; a joiner
-    /// records identity -> joined-device bindings from Join
-    /// signals. The roster itself stays identity-level, so
+    /// every device rung per invitee identity and a joiner
+    /// with the snapshot pinned at invite receipt — either
+    /// way the pinned joining-device set for this call.
+    /// The roster itself stays identity-level, so
     /// one identity can never occupy two slots however many
     /// of its devices ring or try to join.
     group_fork: Option<GroupForkBook>,
@@ -780,6 +800,10 @@ impl GroupCallManager {
         if let Some(existing) = &self.pending_invite {
             if existing.call_id == invite.call_id && existing.host_id == invite.host_id {
                 invite.received_millis = existing.received_millis;
+                // Pinning is from first receipt: a refresh
+                // (or a device linked since) never widens
+                // the eligible joining-device set.
+                invite.pinned_devices.clone_from(&existing.pinned_devices);
             } else {
                 return Err("another group invite already ringing".to_string());
             }
@@ -802,6 +826,7 @@ impl GroupCallManager {
         if let Some(existing) = &self.waiting_invite {
             if existing.call_id == invite.call_id && existing.host_id == invite.host_id {
                 invite.received_millis = existing.received_millis;
+                invite.pinned_devices.clone_from(&existing.pinned_devices);
             } else {
                 return Err("another group invite already waiting".to_string());
             }
@@ -947,9 +972,17 @@ impl GroupCallManager {
         self.legs.clear();
         self.sync_legs_to_tree();
         self.reset_budget_state();
-        // Participant-side binding book: Join signals bind
-        // each roster identity to the device that joined.
-        self.group_fork = Some(GroupForkBook::binding_only(invite.call_id));
+        // Participant-side pinned book: seeded with the
+        // device snapshot from invite receipt, so a Join
+        // binds an identity only to a device that was
+        // eligible before the tree seed was disclosed to
+        // its owner. No snapshot (legacy/test invite) falls
+        // back to learned bindings.
+        self.group_fork = Some(if invite.pinned_devices.is_empty() {
+            GroupForkBook::binding_only(invite.call_id)
+        } else {
+            GroupForkBook::new(invite.call_id, &invite.pinned_devices)
+        });
         // Fresh ephemeral authorship keypair for this call;
         // distributed hybrid-signed to the whole roster with
         // the Join fan-out. Pins collected while ringing stay.
@@ -1496,7 +1529,11 @@ impl GroupCallManager {
             .cloned()
             .collect();
         for peer in &removed {
-            self.legs.remove(peer);
+            if let Some(leg) = self.legs.remove(peer)
+                && let Some(pc) = leg.pc
+            {
+                self.retired_leg_pcs.push((peer.clone(), pc));
+            }
             self.leg_health.remove(peer);
             self.leg_counters.remove(peer);
             // Tree repair moved this leg away: it ended
@@ -1512,6 +1549,12 @@ impl GroupCallManager {
             }
         }
         (added, removed)
+    }
+
+    /// Drain peer connections tree repair retired, for
+    /// `reconcile_legs` to close after replacements exist.
+    pub fn take_retired_leg_pcs(&mut self) -> Vec<(String, Arc<dyn PeerConnection>)> {
+        std::mem::take(&mut self.retired_leg_pcs)
     }
 
     /// End the call: drop every leg and the session.
@@ -1551,6 +1594,7 @@ impl GroupCallManager {
         }
         self.session = None;
         self.legs.clear();
+        self.retired_leg_pcs.clear();
         if let Some(pending) = self.pending_invite.take() {
             self.pinned_authorship.remove(&pending.call_id);
             self.media_keys.remove(&pending.call_id);
@@ -1959,6 +2003,7 @@ mod tests {
                 call_kind: GroupCallKind::Audio,
                 members: members(&["host", "me", "alice"]),
                 received_millis: 1_000,
+                pinned_devices: Vec::new(),
             })
             .unwrap();
         // Host + early joiner announcements pin pre-accept;
@@ -1973,6 +2018,65 @@ mod tests {
         let config = manager.authorship_config().unwrap();
         assert_eq!(config.verifiers.len(), 2);
         assert!(config.require);
+    }
+
+    #[test]
+    fn joining_device_pinning_survives_refresh_and_accept() {
+        // Snapshot pinned at first receipt: alice's phone
+        // only. A re-invite refresh carrying a wider
+        // snapshot (device linked after the seed was
+        // disclosed) must not widen eligibility.
+        let call_id = Uuid::now_v7();
+        let mut manager = GroupCallManager::new();
+        let invite =
+            |pinned: Vec<(String, Vec<String>)>, received_millis: u64| PendingGroupInvite {
+                host_id: "host".into(),
+                group_id: None,
+                call_id,
+                call_kind: GroupCallKind::Audio,
+                members: members(&["host", "me", "alice"]),
+                received_millis,
+                pinned_devices: pinned,
+            };
+        manager
+            .note_invite(invite(
+                vec![
+                    ("host".into(), vec!["host".into()]),
+                    ("alice".into(), vec!["alice".into()]),
+                ],
+                1_000,
+            ))
+            .unwrap();
+        manager
+            .note_invite(invite(
+                vec![
+                    ("host".into(), vec!["host".into()]),
+                    (
+                        "alice".into(),
+                        vec!["alice".into(), "alice-ground-tablet".into()],
+                    ),
+                ],
+                2_000,
+            ))
+            .unwrap();
+        let pending = manager.pending_invite().unwrap();
+        assert_eq!(pending.received_millis, 1_000);
+        assert_eq!(
+            pending.pinned_devices[1].1,
+            vec!["alice".to_string()],
+            "refresh must not widen the pinned set"
+        );
+        manager.accept_invite("me", 3_000).unwrap();
+        // Ground / late-linked device refused; pinned wins.
+        assert_eq!(
+            manager.fork_on_join(call_id, "alice", "alice-ground-tablet", true),
+            JoinDecision::UnpinnedDevice
+        );
+        assert!(matches!(
+            manager.fork_on_join(call_id, "alice", "alice", true),
+            JoinDecision::Winner { .. }
+        ));
+        assert_eq!(manager.fork_winner("alice").as_deref(), Some("alice"));
     }
 
     #[test]
@@ -1999,6 +2103,7 @@ mod tests {
                 call_kind: GroupCallKind::Audio,
                 members: members(&["mallory", "me"]),
                 received_millis: 1_100,
+                pinned_devices: Vec::new(),
             })
             .unwrap();
         // The waiting host's key installs for its own call
@@ -2081,6 +2186,7 @@ mod tests {
                 call_kind: GroupCallKind::Audio,
                 members: members(&["me", "alice", "bob"]),
                 received_millis: 1_100,
+                pinned_devices: Vec::new(),
             })
             .unwrap();
         let (_invite, _events) = alice.accept_invite("alice", 1_200).unwrap();
@@ -2156,6 +2262,7 @@ mod tests {
             call_kind: GroupCallKind::Audio,
             members: members(&["host", "me"]),
             received_millis,
+            pinned_devices: Vec::new(),
         };
         let mut manager = GroupCallManager::new();
         manager.note_invite(invite(1_000)).unwrap();
@@ -2186,6 +2293,7 @@ mod tests {
             call_kind: GroupCallKind::Audio,
             members: members(&["host", "me"]),
             received_millis,
+            pinned_devices: Vec::new(),
         };
         let mut manager = GroupCallManager::new();
         manager.note_waiting_invite(invite(1_000)).unwrap();
@@ -2274,6 +2382,7 @@ mod tests {
             call_kind: GroupCallKind::Video,
             members: roster,
             received_millis: 1_000,
+            pinned_devices: Vec::new(),
         })
         .unwrap();
         leaf.accept_invite("peer198", 1_100).unwrap();
@@ -2309,6 +2418,7 @@ mod tests {
             call_kind: GroupCallKind::Video,
             members: roster,
             received_millis: 1_000,
+            pinned_devices: Vec::new(),
         };
         assert!(manager.note_invite(invite).is_ok());
         assert_eq!(manager.pending_invite().map(|i| i.members.len()), Some(41));
@@ -2336,6 +2446,7 @@ mod tests {
                 call_kind: GroupCallKind::Audio,
                 members: members(&["host", "me", "alice"]),
                 received_millis: 1_000,
+                pinned_devices: Vec::new(),
             })
             .unwrap();
         assert!(manager.invite_already_engaged("host", call_id));
@@ -2360,6 +2471,7 @@ mod tests {
                 call_kind: GroupCallKind::Video,
                 members: members(&["carol", "me"]),
                 received_millis: 1_200,
+                pinned_devices: Vec::new(),
             })
             .unwrap();
         assert!(manager.invite_already_engaged("carol", waiting_call));
@@ -2425,6 +2537,25 @@ fn identity_devices(state: &AppState, identity_id: &str) -> Vec<String> {
     crate::linked_devices_app::peer_device_ids(state, identity_id)
         .into_iter()
         .filter(|device| device != &state.local_peer_id && !crate::is_blocked(state, device))
+        .collect()
+}
+
+/// Joining-device pin snapshot for an incoming invite:
+/// per roster identity (ours excluded), the devices our
+/// signed lists name *now*, at first receipt. The call id
+/// (relay-tree seed) is disclosed by this very invite, so
+/// a device linked afterwards could have been ground
+/// against that seed; pinning the eligible set here — and
+/// never widening it on a re-invite refresh — keeps such
+/// an endpoint out of this call. Blocked devices are
+/// excluded by `identity_devices`, so they are unpinned
+/// by construction.
+fn pinned_device_snapshot(state: &AppState, members: &[String]) -> Vec<(String, Vec<String>)> {
+    let own = own_identity(state);
+    members
+        .iter()
+        .filter(|member| *member != &own)
+        .map(|member| (member.clone(), identity_devices(state, member)))
         .collect()
 }
 
@@ -3090,50 +3221,19 @@ async fn reconcile_legs(
     kind: GroupCallKind,
     joined_peer: Option<&str>,
 ) {
-    let (neighbors, existing) = state.group_call.lock().map_or_else(
-        |_| (Vec::new(), Vec::new()),
-        |manager| {
-            (
-                manager.tree_neighbors(),
-                manager
-                    .leg_peers()
-                    .into_iter()
-                    .filter(|peer| manager.leg_pc(peer).is_some())
-                    .collect::<Vec<_>>(),
-            )
-        },
-    );
-    // Close legs that repair moved away from us — except
-    // the primary pipeline leg, whose closure would kill
-    // capture for the whole call.
-    let primary_peer = state
-        .media_pipeline
+    let neighbors = state
+        .group_call
         .lock()
-        .ok()
-        .and_then(|guard| guard.clone())
-        .map_or_else(String::new, |pipeline| pipeline.primary_peer_id());
-    for peer in existing
-        .iter()
-        .filter(|peer| !neighbors.contains(peer) && peer.as_str() != primary_peer)
-    {
-        let pc = state
-            .group_call
-            .lock()
-            .ok()
-            .and_then(|manager| manager.leg_pc(peer));
-        if let Some(pipeline) = state
-            .media_pipeline
-            .lock()
-            .ok()
-            .and_then(|guard| guard.clone())
-        {
-            pipeline.detach_remote_leg(peer);
-        }
-        if let Some(pc) = pc {
-            let _ = pc.close().await;
-        }
-        info!("group leg to {peer} closed by relay-tree repair");
-    }
+        .map_or_else(|_| Vec::new(), |manager| manager.tree_neighbors());
+    // Make-before-break: replacement neighbour legs are
+    // created/re-offered first (below), and only then are
+    // the legs repair retired closed. Closing first left
+    // the subtree behind a reparented leg with no path
+    // for the whole ICE negotiation of its replacement.
+    // Retired connections queue in the manager because
+    // `sync_legs_to_tree` already removed their slots
+    // inside `apply_signal` — looking them up by peer
+    // here (the old code) found nothing and leaked them.
     // Create legs for neighbours that have none yet;
     // re-offer on existing legs whose offer cannot land.
     // The host creates legs (and offers) at invite time,
@@ -3174,6 +3274,52 @@ async fn reconcile_legs(
                 }
             }
         }
+    }
+    // Replacements exist: now close retired legs —
+    // except the primary pipeline leg, whose closure
+    // would kill capture for the whole call. If repair
+    // reparented the primary away, restore its slot so
+    // signalling keeps resolving; the tree simply has
+    // one extra edge until the call ends.
+    let primary_peer = state
+        .media_pipeline
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .map_or_else(String::new, |pipeline| pipeline.primary_peer_id());
+    let retired = state
+        .group_call
+        .lock()
+        .map_or_else(|_| Vec::new(), |mut manager| manager.take_retired_leg_pcs());
+    for (peer, pc) in retired {
+        if peer == primary_peer {
+            if let Ok(mut manager) = state.group_call.lock() {
+                manager.set_leg_pc(&peer, pc);
+            }
+            continue;
+        }
+        if neighbors.contains(&peer) {
+            // Repair moved this peer away and back before
+            // reconcile ran; its slot was recreated empty.
+            // Keep the live connection instead of closing
+            // and renegotiating from scratch.
+            if let Ok(mut manager) = state.group_call.lock()
+                && manager.leg_pc(&peer).is_none()
+            {
+                manager.set_leg_pc(&peer, pc);
+                continue;
+            }
+        }
+        if let Some(pipeline) = state
+            .media_pipeline
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+        {
+            pipeline.detach_remote_leg(&peer);
+        }
+        let _ = pc.close().await;
+        info!("group leg to {peer} closed by relay-tree repair");
     }
     arm_relay_tree(state);
 }
@@ -3265,10 +3411,14 @@ pub fn start_group_call(state: &Arc<AppState>, video: bool) -> Result<(), String
         local_identity.clone(),
         roster,
     );
-    // Invite forking: ring every known device of every
-    // invitee identity; first Join per identity wins its
-    // roster slot, siblings are cancelled (see
-    // `group_fork_app`).
+    // Invite forking + joining-device pinning: ring every
+    // known device of every invitee identity and pin that
+    // exact set as the only devices that may join — the
+    // seed below is taken before any invitee learns the
+    // call id / tree seed, so an endpoint ground against
+    // the seed and linked mid-invite is refused. First
+    // Join per identity wins its roster slot, siblings are
+    // cancelled (see `group_fork_app`).
     let fork_seed: Vec<(String, Vec<String>)> = invitees
         .iter()
         .map(|invitee| (invitee.clone(), identity_devices(state, invitee)))
@@ -3496,6 +3646,11 @@ pub fn accept_group_invite(state: &Arc<AppState>) -> Result<bool, String> {
         invite.members.len(),
     );
     crate::calls_app::note_group_answered(state, invite.call_id);
+    // Forked siblings stop ringing and record
+    // answered-elsewhere, never missed.
+    if let Some(snapshot) = crate::calls_app::group_snapshot(state, invite.call_id) {
+        crate::linked_devices_app::sync_call_answered_to_own_devices(state, &snapshot);
+    }
     // Foreground call service on join, same as hosting
     // above and 1:1 answering.
     #[cfg(target_os = "android")]
@@ -3858,6 +4013,10 @@ pub async fn handle_group_call_frame(
                     .group_call
                     .lock()
                     .is_ok_and(|manager| manager.waiting_invite().is_some());
+            // Pin eligible joining devices at first receipt
+            // (see `pinned_device_snapshot`); a refresh
+            // keeps the original snapshot in `note_*_invite`.
+            let pinned_devices = pinned_device_snapshot(state, &members);
             let mut decision =
                 crate::call_waiting_app::decide_group_invite(busy, waiting_occupied, same_waiting);
             // Flood guard, shared with 1:1 offers: a new
@@ -3901,6 +4060,7 @@ pub async fn handle_group_call_frame(
                     call_kind,
                     members,
                     received_millis: now_millis(),
+                    pinned_devices,
                 };
                 let noted = state.group_call.lock().map_or_else(
                     |_| Err("lock".to_string()),
@@ -3966,6 +4126,7 @@ pub async fn handle_group_call_frame(
                 call_kind,
                 members,
                 received_millis: now_millis(),
+                pinned_devices,
             };
             let noted = state
                 .group_call
@@ -4149,6 +4310,20 @@ pub async fn handle_group_call_frame(
                         JoinDecision::Duplicate => {
                             info!(
                                 "duplicate group join from {peer_id}: {sender_identity} already joined on another device"
+                            );
+                            let leave = GroupCallFrame::signal(call_id, GroupCallSignal::Leave);
+                            send_frame(state, peer_id, &leave).await;
+                            return true;
+                        }
+                        JoinDecision::UnpinnedDevice => {
+                            // Linked after the invite pinned
+                            // the eligible set (the tree seed
+                            // was already disclosed): never
+                            // applied, no epoch rotation, the
+                            // identity keeps ringing on its
+                            // pinned devices.
+                            info!(
+                                "group join from {peer_id} refused: device not pinned at invite time for {sender_identity}"
                             );
                             let leave = GroupCallFrame::signal(call_id, GroupCallSignal::Leave);
                             send_frame(state, peer_id, &leave).await;

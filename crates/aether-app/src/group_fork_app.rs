@@ -25,6 +25,20 @@
 //! Join arriving from a device binds its canonical identity
 //! to that device, so legs and signals addressed to the
 //! identity reach the device that actually joined.
+//!
+//! Joining-device pinning (anti-grind): the relay tree is
+//! seeded with the call id, which an invitee learns from
+//! the invite itself, so a device endpoint generated
+//! *after* that disclosure could be ground against the
+//! seed and linked mid-invite. The eligible device set is
+//! therefore pinned when the call is created (host: the
+//! devices rung) and when the invite is first received
+//! (participant: the devices its signed lists then named).
+//! A device outside the pinned set can never win the
+//! identity's slot in this call, however valid its signed
+//! list later becomes; it joins the *next* call like any
+//! other linked device. Pinning is per call and per
+//! identity, never a device-count cap.
 
 use uuid::Uuid;
 
@@ -40,6 +54,12 @@ pub enum JoinDecision {
     /// this device already declined): duplicate join, tell
     /// it to leave, never apply it to the session.
     Duplicate,
+    /// The identity is invited but this device was not in
+    /// the set pinned at invite time (linked after the
+    /// call id / tree seed was disclosed): tell it to
+    /// leave, never apply it to the session, and leave the
+    /// identity ringing on its pinned devices.
+    UnpinnedDevice,
     /// The identity is not on this call's roster at all.
     NotInvited,
 }
@@ -62,7 +82,12 @@ pub enum DeclineDecision {
 enum DeviceState {
     Ringing,
     Winner,
+    /// Declined, or cancelled because a sibling won.
     Settled,
+    /// Joined, then left: the same pinned device may win
+    /// the slot again on a host re-invite, unlike a
+    /// declined / cancelled device.
+    Left,
 }
 
 #[derive(Clone, Debug)]
@@ -79,20 +104,33 @@ struct IdentityFork {
 
 /// Fork / binding state for one group call. On the host it
 /// is seeded with every invitee identity and the devices
-/// rung for it; on a joiner it starts empty and records a
-/// binding per identity as Join signals arrive.
+/// rung for it; on a joiner it is seeded with the device
+/// snapshot pinned when the invite first arrived. Either
+/// seed is the call's pinned joining-device set. The
+/// unseeded [`GroupForkBook::binding_only`] form is only a
+/// fallback for a book created after the session already
+/// exists, where no snapshot survives to pin against.
 #[derive(Clone, Debug)]
 pub struct GroupForkBook {
     call_id: Uuid,
     identities: Vec<IdentityFork>,
+    /// Whether `identities` is a pinned eligible-device
+    /// set (seeded) rather than bindings learned from Join
+    /// signals. Pinned books refuse unpinned devices.
+    pinned: bool,
 }
 
 impl GroupForkBook {
-    /// Seed the host-side book: one entry per invitee
-    /// identity (duplicates collapse, first wins), devices
+    /// Seed a pinned book: one entry per invitee identity
+    /// (duplicates collapse, first wins), devices
     /// deduplicated per identity. An identity with no known
-    /// device still gets its own id as the sole leg, so the
-    /// old primary-only behaviour is the degenerate case.
+    /// device still gets its own id as the sole pinned leg,
+    /// so the old primary-only behaviour is the degenerate
+    /// case. The host seeds this with the devices rung at
+    /// call creation — before any invitee learns the call
+    /// id / tree seed — and a participant seeds it with the
+    /// snapshot taken when the invite first arrived. No
+    /// device outside this set may join this call.
     #[must_use]
     pub fn new(call_id: Uuid, invitees: &[(String, Vec<String>)]) -> Self {
         let mut identities: Vec<IdentityFork> = Vec::new();
@@ -123,17 +161,38 @@ impl GroupForkBook {
         Self {
             call_id,
             identities,
+            pinned: true,
         }
     }
 
-    /// Empty participant-side binding book for a call we
-    /// joined (we did not ring anyone).
+    /// Empty unpinned binding book: fallback for a call
+    /// whose pinned snapshot is unavailable (book recreated
+    /// mid-session). Bindings are learned from Join signals
+    /// as before; new calls always seed a pinned book.
     #[must_use]
     pub fn binding_only(call_id: Uuid) -> Self {
         Self {
             call_id,
             identities: Vec::new(),
+            pinned: false,
         }
+    }
+
+    /// Whether this book enforces joining-device pinning.
+    #[must_use]
+    pub fn is_pinned(&self) -> bool {
+        self.pinned
+    }
+
+    /// Whether `device_id` is in `identity_id`'s pinned
+    /// eligible set. Always `false` on an unpinned book
+    /// (nothing was pinned) and for unknown identities.
+    #[must_use]
+    pub fn is_pinned_device(&self, identity_id: &str, device_id: &str) -> bool {
+        self.pinned
+            && self
+                .fork(identity_id)
+                .is_some_and(|fork| fork.devices.iter().any(|leg| leg.device_id == device_id))
     }
 
     /// Call this book belongs to.
@@ -214,16 +273,21 @@ impl GroupForkBook {
 
     /// Claim `identity_id`'s roster slot for `device_id`.
     /// `invited` is whether the identity is on the signed
-    /// roster (the caller checks; a participant-side book
-    /// learns identities from Join signals, so an unseeded
-    /// roster identity is recorded on first join). A device
-    /// the host never rung (linked after the invite, learned
-    /// of the call another way) may still win its identity's
-    /// slot — the roster admits the identity, and dedupe is
-    /// per identity, not per rung device.
+    /// roster (the caller checks). On a pinned book the
+    /// device must also be in the identity's pinned set:
+    /// a device linked after the invite disclosed the call
+    /// id / tree seed — exactly the endpoint an invitee
+    /// could grind against that seed — is refused as
+    /// [`JoinDecision::UnpinnedDevice`] and the identity
+    /// keeps ringing on its pinned devices. Only an
+    /// unpinned fallback book learns a previously unknown
+    /// device from its Join.
     pub fn on_join(&mut self, identity_id: &str, device_id: &str, invited: bool) -> JoinDecision {
         if !invited {
             return JoinDecision::NotInvited;
+        }
+        if self.pinned && !self.is_pinned_device(identity_id, device_id) {
+            return JoinDecision::UnpinnedDevice;
         }
         if self.fork(identity_id).is_none() {
             self.identities.push(IdentityFork {
@@ -253,7 +317,7 @@ impl GroupForkBook {
             .iter_mut()
             .find(|leg| leg.device_id == device_id)
         {
-            Some(leg) if leg.state == DeviceState::Ringing => {
+            Some(leg) if leg.state == DeviceState::Ringing || leg.state == DeviceState::Left => {
                 leg.state = DeviceState::Winner;
             }
             Some(_) => return JoinDecision::Duplicate,
@@ -309,13 +373,16 @@ impl GroupForkBook {
     }
 
     /// Forget an identity's binding when it leaves, so a
-    /// later re-join from another of its devices can win the
-    /// slot afresh instead of reading as a duplicate.
+    /// later re-join can win the slot afresh instead of
+    /// reading as a duplicate. The device that left stays
+    /// eligible (it was pinned / already joined); declined
+    /// and cancelled siblings stay settled, and on a pinned
+    /// book an unpinned device stays refused.
     pub fn on_leave(&mut self, identity_id: &str) {
         if let Some(fork) = self.fork_mut(identity_id) {
             for leg in &mut fork.devices {
                 if leg.state == DeviceState::Winner {
-                    leg.state = DeviceState::Settled;
+                    leg.state = DeviceState::Left;
                 }
             }
         }
@@ -437,20 +504,70 @@ mod tests {
     }
 
     #[test]
-    fn unknown_device_of_invited_identity_can_win() {
+    fn device_linked_after_invite_is_unpinned_and_refused() {
         let mut book = book();
-        // Linked after the invite was sent: roster admits
-        // the identity, dedupe is per identity.
+        assert!(book.is_pinned());
+        assert!(book.is_pinned_device("bob", "bob"));
+        assert!(!book.is_pinned_device("bob", "bob-ground-tablet"));
+        // Linked after the invite disclosed the call id /
+        // tree seed: exactly the endpoint that could have
+        // been ground against that seed. Refused, and the
+        // identity keeps ringing on its pinned device.
+        assert_eq!(
+            book.on_join("bob", "bob-ground-tablet", true),
+            JoinDecision::UnpinnedDevice
+        );
+        assert_eq!(book.winner("bob"), None);
+        assert_eq!(book.ringing_devices("bob"), vec!["bob".to_string()]);
+        // The pinned device still wins afterwards.
         assert!(matches!(
-            book.on_join("bob", "bob-new-tablet", true),
+            book.on_join("bob", "bob", true),
             JoinDecision::Winner { .. }
         ));
-        assert_eq!(book.resolve("bob"), "bob-new-tablet");
+        assert_eq!(book.resolve("bob"), "bob");
+        // Even after the winner leaves, the unpinned device
+        // cannot take the slot; the pinned device re-joins.
+        book.on_leave("bob");
+        assert_eq!(
+            book.on_join("bob", "bob-ground-tablet", true),
+            JoinDecision::UnpinnedDevice
+        );
+        assert!(matches!(
+            book.on_join("bob", "bob", true),
+            JoinDecision::Winner { .. }
+        ));
+    }
+
+    #[test]
+    fn pinned_book_refuses_identity_missing_from_snapshot() {
+        // Participant snapshot taken at invite receipt: a
+        // roster identity the snapshot never named (or a
+        // device its signed list did not then contain) has
+        // no pinned leg to join on.
+        let mut book = GroupForkBook::new(
+            Uuid::nil(),
+            &[("alice".to_string(), vec!["alice".to_string()])],
+        );
+        assert_eq!(
+            book.on_join("bob", "bob", true),
+            JoinDecision::UnpinnedDevice
+        );
+        assert_eq!(
+            book.on_join("alice", "alice-new-phone", true),
+            JoinDecision::UnpinnedDevice
+        );
+        assert!(matches!(
+            book.on_join("alice", "alice", true),
+            JoinDecision::Winner { .. }
+        ));
     }
 
     #[test]
     fn participant_binding_book_learns_and_releases() {
+        // Unpinned fallback only (no snapshot survived):
+        // bindings are learned from Join signals.
         let mut book = GroupForkBook::binding_only(Uuid::nil());
+        assert!(!book.is_pinned());
         assert!(matches!(
             book.on_join("alice", "alice-tablet", true),
             JoinDecision::Winner { .. }

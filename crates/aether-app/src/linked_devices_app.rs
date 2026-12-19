@@ -10,7 +10,10 @@
 //!
 //! Frame dispatch (`LinkRequest` / `DeviceList` / `SyncSent`
 //! / `SyncEdit` / `SyncDelete` / `SyncDeleteForMe` /
-//! `SyncRead` / `SyncContact`), per-device
+//! `SyncRead` / `SyncContact` / `SyncSearchHistory` /
+//! `SyncCallAnswered` / `SyncOutgoingCall` / `SyncDraft` /
+//! `SyncPrivacySettings`),
+//! per-device
 //! fan-out to a peer's known
 //! devices and to own devices, and the secondary-side code
 //! entry (`join_as_secondary`) live here too. Reactions ride
@@ -215,6 +218,21 @@ pub fn approve_link(state: &AppState) -> Result<(), LinkRefusal> {
     save_book(state, &book);
     refresh_reaction_aliases(state);
     broadcast_device_list(state, &list);
+    // A newly linked device starts with our saved/recent
+    // searches; merge on its side makes this idempotent.
+    sync_search_history_to_own_devices(state);
+    // Same for outgoing call history: the new device's
+    // Calls tab starts with the calls dialled from here.
+    sync_outgoing_call_history_to_own_devices(state);
+    // Same for composer drafts (including clear
+    // tombstones): half-typed text is waiting on the new
+    // device, and cleared text stays cleared.
+    sync_all_drafts_to_own_devices(state);
+    // Same for identity-level privacy settings: the new
+    // device must not start with weaker defaults than the
+    // choices already made here. The stored stamp rides
+    // along, so this cannot overwrite a newer change.
+    sync_privacy_settings_to_own_devices(state, crate::privacy_settings_app::updated_millis(state));
     Ok(())
 }
 
@@ -466,6 +484,166 @@ pub fn sync_contact_to_own_devices(state: &AppState, peer_id: &str) {
     if let Some(entry) = entry {
         sync_frame_to_own_devices(state, &LinkedDeviceFrame::SyncContact { entry });
     }
+}
+
+/// Self-sync "I answered this incoming call" to own
+/// linked devices, so a forked ring stops everywhere and
+/// no sibling records the call as missed. Sent the moment
+/// the answer succeeds here (1:1 accept, waiting accept,
+/// group join); siblings apply it idempotently in any
+/// order against the caller-cancel.
+pub fn sync_call_answered_to_own_devices(
+    state: &AppState,
+    snapshot: &crate::calls_app::AnsweredSnapshot,
+) {
+    sync_frame_to_own_devices(
+        state,
+        &LinkedDeviceFrame::SyncCallAnswered {
+            call_id: snapshot.call_id.to_string(),
+            peer_id: snapshot.peer_id.clone(),
+            display_name: snapshot.display_name.clone(),
+            group_id: snapshot.group_id.map(|id| id.to_string()),
+            media: snapshot.media,
+            started_millis: snapshot.started_millis,
+            answered_millis: now_millis(),
+        },
+    );
+}
+
+/// Self-sync one finished outgoing call (dialled or
+/// group-hosted here) to own linked devices, so every
+/// device's Calls tab shows it with its real outcome and
+/// duration. Sent from `calls_app::finish`, exactly once
+/// per call; receivers apply idempotently, never echo.
+pub fn sync_outgoing_call_to_own_devices(
+    state: &AppState,
+    record: &aether_messaging::call_history::CallRecord,
+) {
+    sync_frame_to_own_devices(
+        state,
+        &LinkedDeviceFrame::SyncOutgoingCall {
+            record: record.clone(),
+        },
+    );
+}
+
+/// Resend the whole outgoing-call backlog to own linked
+/// devices (link approval: a newly linked device starts
+/// with our dialled history). One frame per record, no
+/// count cap; receivers dedupe by call id, so devices
+/// that already hold the rows are unaffected.
+pub fn sync_outgoing_call_history_to_own_devices(state: &AppState) {
+    if own_other_devices(state).is_empty() {
+        return;
+    }
+    for record in crate::calls_app::outgoing_records(state) {
+        sync_outgoing_call_to_own_devices(state, &record);
+    }
+}
+
+/// Self-sync the saved/recent search book to own linked
+/// devices as a ratchet-sealed snapshot; receivers merge
+/// per entry (LWW + tombstones), so this is safe to send
+/// after every local mutation and on link approval (a
+/// newly linked device starts with our searches).
+pub fn sync_search_history_to_own_devices(state: &AppState) {
+    if own_other_devices(state).is_empty() {
+        return;
+    }
+    let book = crate::search_history_app::load(&state.store);
+    let Ok(book_json) = serde_json::to_string(&book) else {
+        return;
+    };
+    sync_frame_to_own_devices(
+        state,
+        &LinkedDeviceFrame::SyncSearchHistory {
+            book_json,
+            updated_millis: now_millis(),
+        },
+    );
+}
+
+/// Build the sync frame for one stored draft row. Direct
+/// chats name the peer by canonical identity (each device
+/// may hold that conversation under a different local id);
+/// saved/group/channel drafts key on the shared
+/// conversation id. A row whose conversation is not known
+/// here yet (a group draft that synced ahead of the join)
+/// forwards as a group draft under its id.
+fn draft_frame(state: &AppState, draft: &aether_store::records::DraftRecord) -> LinkedDeviceFrame {
+    let conversation = state
+        .store
+        .get_conversation(&draft.conversation_id)
+        .ok()
+        .flatten();
+    let (kind, peer_id) = match &conversation {
+        Some(conversation) if conversation.is_saved_messages => ("saved".to_string(), None),
+        Some(conversation) if conversation.kind == "direct" => {
+            let own = own_identity_id(state);
+            let peer = conversation
+                .members
+                .iter()
+                .map(|member| state.session.canonical_identity(member))
+                .find(|canonical| *canonical != own);
+            ("direct".to_string(), peer)
+        }
+        Some(conversation) => (conversation.kind.clone(), None),
+        None => ("group".to_string(), None),
+    };
+    LinkedDeviceFrame::SyncDraft {
+        conversation_id: draft.conversation_id.clone(),
+        conversation_kind: kind,
+        peer_id,
+        body: draft.body.clone(),
+        updated_millis: draft.updated_millis,
+    }
+}
+
+/// Self-sync one conversation's draft state (text, or the
+/// empty clear tombstone after send/erase) to own linked
+/// devices. Receivers merge last-writer-wins and never
+/// echo, so this is safe after every debounced save.
+pub fn sync_draft_to_own_devices(state: &AppState, conversation_id: Uuid) {
+    if own_other_devices(state).is_empty() {
+        return;
+    }
+    if let Ok(Some(draft)) = state.store.get_draft(&conversation_id.to_string()) {
+        sync_frame_to_own_devices(state, &draft_frame(state, &draft));
+    }
+}
+
+/// Resend every draft row (text + clear tombstones) to own
+/// linked devices: link approval, so a newly linked device
+/// starts with the same half-typed text — and the same
+/// cleared state — as this one. One frame per row, no
+/// count cap; receivers merge idempotently.
+pub fn sync_all_drafts_to_own_devices(state: &AppState) {
+    if own_other_devices(state).is_empty() {
+        return;
+    }
+    if let Ok(drafts) = aether_messaging::drafts::list_drafts(&state.store) {
+        for draft in &drafts {
+            sync_frame_to_own_devices(state, &draft_frame(state, draft));
+        }
+    }
+}
+
+/// Self-sync the identity-level privacy settings snapshot
+/// to own linked devices (ratchet-sealed, own devices
+/// only on receipt). Sent on every local privacy change
+/// and on link approval; receivers merge last-writer-wins
+/// and never echo.
+pub fn sync_privacy_settings_to_own_devices(state: &AppState, updated_millis: u64) {
+    if own_other_devices(state).is_empty() {
+        return;
+    }
+    sync_frame_to_own_devices(
+        state,
+        &LinkedDeviceFrame::SyncPrivacySettings {
+            settings: crate::privacy_settings_app::snapshot(state),
+            updated_millis,
+        },
+    );
 }
 
 /// Send one self-sync frame to every own other device.
@@ -1080,6 +1258,297 @@ pub fn handle_frame(
                     );
                 }
                 refresh_ui(state, weak);
+            }
+        }
+        LinkedDeviceFrame::SyncSearchHistory {
+            book_json,
+            updated_millis: _,
+        } => {
+            // Own devices only: search terms are sensitive,
+            // and a peer planting searches on our devices
+            // would be a privacy/tamper hole.
+            if !own_other_devices(state).iter().any(|id| id == peer) {
+                warn!("sync-search-history from non-own device {peer}; dropped");
+                return true;
+            }
+            let Ok(remote) =
+                serde_json::from_str::<crate::search_history_app::SearchHistoryBook>(&book_json)
+            else {
+                warn!("sync-search-history malformed book; dropped");
+                return true;
+            };
+            let mut book = crate::search_history_app::load(&state.store);
+            if book.merge_synced(&remote) {
+                crate::search_history_app::persist(&state.store, &book);
+                // No echo: applying a snapshot never sends
+                // one back (merge is idempotent anyway).
+                refresh_ui(state, weak);
+            }
+        }
+        LinkedDeviceFrame::SyncCallAnswered {
+            call_id,
+            peer_id,
+            display_name,
+            group_id,
+            media,
+            started_millis,
+            answered_millis,
+        } => {
+            // Own devices only: a peer sending this could
+            // otherwise silence our ring and rewrite our
+            // call history.
+            if !own_other_devices(state).iter().any(|id| id == peer) {
+                warn!("sync-call-answered from non-own device {peer}; dropped");
+                return true;
+            }
+            let (Ok(call_id), group_id) = (
+                Uuid::parse_str(&call_id),
+                group_id.as_deref().map(Uuid::parse_str).transpose(),
+            ) else {
+                warn!("sync-call-answered with malformed ids; dropped");
+                return true;
+            };
+            let Ok(group_id) = group_id else {
+                warn!("sync-call-answered with malformed group id; dropped");
+                return true;
+            };
+            if peer_id.is_empty() || answered_millis == 0 {
+                warn!("sync-call-answered with empty peer/time; dropped");
+                return true;
+            }
+            // Cancel our ring for this call without telling
+            // the caller anything: they are already talking
+            // to our sibling, and a Hangup/Decline from here
+            // must never reach the winning call. Group
+            // invite slots clear by shared call id; a 1:1
+            // offer clears by canonical caller identity.
+            let mut was_ringing = false;
+            if let Ok(mut manager) = state.group_call.lock() {
+                if manager
+                    .pending_invite()
+                    .is_some_and(|invite| invite.call_id == call_id)
+                {
+                    manager.decline_invite();
+                    was_ringing = true;
+                } else if manager
+                    .waiting_invite()
+                    .is_some_and(|invite| invite.call_id == call_id)
+                {
+                    manager.decline_waiting_invite();
+                }
+            }
+            if !was_ringing {
+                let canonical = state.session.canonical_identity(&peer_id);
+                let pending_match = state.pending_call_offer.lock().is_ok_and(|guard| {
+                    guard.as_ref().is_some_and(|offer| {
+                        state.session.canonical_identity(&offer.peer_id) == canonical
+                    })
+                });
+                if pending_match {
+                    if let Ok(mut guard) = state.pending_call_offer.lock() {
+                        *guard = None;
+                    }
+                    was_ringing = true;
+                } else {
+                    let waiting_match = state.waiting_call_offer.lock().is_ok_and(|guard| {
+                        guard.as_ref().is_some_and(|offer| {
+                            state.session.canonical_identity(&offer.peer_id) == canonical
+                        })
+                    });
+                    if waiting_match && let Ok(mut guard) = state.waiting_call_offer.lock() {
+                        *guard = None;
+                    }
+                }
+                if was_ringing {
+                    crate::clear_early_ice(state, &peer_id);
+                }
+            }
+            if was_ringing {
+                state.push.ringtone().stop_ringing();
+            }
+            let event = aether_messaging::call_history::AnsweredElsewhereEvent {
+                call_id,
+                peer_id,
+                display_name,
+                group_id,
+                media,
+                started_millis,
+                answered_millis,
+            };
+            let changed = crate::calls_app::apply_answered_elsewhere(state, &event);
+            crate::push::sync_incoming_call_notification(state);
+            if changed || was_ringing {
+                info!("incoming call answered on another own device; ring/history settled");
+            }
+            // Call screen + Calls tab repaint: the ringing
+            // panel must clear and the row must read
+            // answered-elsewhere, not missed.
+            let weak = weak.clone();
+            let state = state.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = weak.upgrade() {
+                    crate::sync_call_ui(&app, &state);
+                    crate::calls_app::refresh_calls(&app, &state);
+                }
+            });
+        }
+        LinkedDeviceFrame::SyncOutgoingCall { record } => {
+            // Own devices only: a peer sending this could
+            // otherwise plant call history (who we called,
+            // when, for how long) on our devices.
+            if !own_other_devices(state).iter().any(|id| id == peer) {
+                warn!("sync-outgoing-call from non-own device {peer}; dropped");
+                return true;
+            }
+            // Validation + dedupe live in the core book
+            // (outgoing-only outcomes, plausible times,
+            // exact-id identity, never downgrade). No echo.
+            if crate::calls_app::apply_synced_outgoing(state, &record) {
+                info!("outgoing call history synced from own device {peer}");
+                let weak = weak.clone();
+                let state = state.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = weak.upgrade() {
+                        crate::calls_app::refresh_calls(&app, &state);
+                    }
+                });
+            }
+        }
+        LinkedDeviceFrame::SyncDraft {
+            conversation_id,
+            conversation_kind,
+            peer_id,
+            body,
+            updated_millis,
+        } => {
+            // Own devices only: a peer sending this could
+            // otherwise plant unsent text in our composer
+            // (or erase a draft we are writing).
+            if !own_other_devices(state).iter().any(|id| id == peer) {
+                warn!("sync-draft from non-own device {peer}; dropped");
+                return true;
+            }
+            let Ok(sender_conversation) = Uuid::parse_str(&conversation_id) else {
+                warn!("sync-draft with malformed conversation id; dropped");
+                return true;
+            };
+            if updated_millis == 0
+                || !matches!(
+                    conversation_kind.as_str(),
+                    "direct" | "group" | "channel" | "saved"
+                )
+            {
+                warn!("sync-draft with bad kind/time; dropped");
+                return true;
+            }
+            // Resolve to this device's conversation row:
+            // saved messages have one row per device under
+            // different ids, and a direct chat may too, so
+            // those map by identity; group/channel ids are
+            // shared and key the draft row directly, even
+            // before this device joins (the draft waits).
+            let resolved = if conversation_kind == "saved" {
+                match aether_messaging::saved::ensure_saved_conversation(
+                    &state.store,
+                    &state.local_peer_id,
+                ) {
+                    Ok(conversation) => Uuid::parse_str(&conversation.id).ok(),
+                    Err(_) => None,
+                }
+            } else if let Ok(Some(existing)) = state.store.get_conversation(&conversation_id) {
+                if existing.is_saved_messages {
+                    warn!("sync-draft kind mismatch for saved chat; dropped");
+                    return true;
+                }
+                Some(sender_conversation)
+            } else if conversation_kind == "direct" {
+                match peer_id.as_deref().filter(|peer| !peer.is_empty()) {
+                    Some(peer_id) => {
+                        let canonical = state.session.canonical_identity(peer_id);
+                        let local = state.store.list_conversations().ok().and_then(|rows| {
+                            rows.into_iter()
+                                .find(|row| {
+                                    row.kind == "direct"
+                                        && !row.is_saved_messages
+                                        && row.members.iter().any(|member| {
+                                            state.session.canonical_identity(member) == canonical
+                                        })
+                                })
+                                .and_then(|row| Uuid::parse_str(&row.id).ok())
+                        });
+                        if local.is_none() {
+                            // No local row yet: create it under
+                            // the sender's id so opening the
+                            // chat finds this draft.
+                            crate::ensure_conversation(state, &conversation_id, peer_id);
+                        }
+                        Some(local.unwrap_or(sender_conversation))
+                    }
+                    // Direct chat with our own identity (no
+                    // other side to name): key on the id.
+                    None => Some(sender_conversation),
+                }
+            } else {
+                Some(sender_conversation)
+            };
+            let Some(resolved) = resolved else {
+                warn!("sync-draft could not resolve conversation; dropped");
+                return true;
+            };
+            match aether_messaging::drafts::apply_synced_draft(
+                &state.store,
+                resolved,
+                &body,
+                updated_millis,
+            ) {
+                Ok(true) => {
+                    // No echo: applying a draft never sends
+                    // one back. If that chat is open here
+                    // (and the composer is not holding an
+                    // edit), the synced text replaces the
+                    // composer live — including clearing it
+                    // after a send on the sibling.
+                    let weak = weak.clone();
+                    let state = state.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(app) = weak.upgrade() {
+                            refresh(&app, &state);
+                            crate::refresh_chat_list_only(&app, &state);
+                            let is_current = state
+                                .current_conversation
+                                .lock()
+                                .ok()
+                                .and_then(|guard| *guard)
+                                == Some(resolved);
+                            let editing = state
+                                .editing_message_id
+                                .lock()
+                                .ok()
+                                .is_some_and(|guard| guard.is_some());
+                            if is_current && !editing {
+                                app.set_composer_sendable(!body.trim().is_empty());
+                                app.set_message_input(SharedString::from(body));
+                            }
+                        }
+                    });
+                }
+                Ok(false) => {}
+                Err(e) => warn!("could not apply synced draft: {e}"),
+            }
+        }
+        LinkedDeviceFrame::SyncPrivacySettings {
+            settings,
+            updated_millis,
+        } => {
+            // Own devices only: a peer sending this could
+            // otherwise weaken our privacy choices or turn
+            // always-relay off and expose our IP in calls.
+            if !own_other_devices(state).iter().any(|id| id == peer) {
+                warn!("sync-privacy-settings from non-own device {peer}; dropped");
+                return true;
+            }
+            if crate::privacy_settings_app::apply_synced(state, weak, &settings, updated_millis) {
+                info!("privacy settings synced from own device {peer}");
             }
         }
     }

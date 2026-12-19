@@ -32,6 +32,18 @@
 //!   previous epoch). A fetched envelope goes through the
 //!   exact session ingest the live path uses, then the
 //!   slot is tombstoned as the delivery ack.
+//! - Key-rotation gossip deposits ride the same mailbox
+//!   (`KeyRotationGossipFrame` kind): the gossip sender
+//!   durably queues a pending deposit per fellow member
+//!   (encrypted store, survives restart), the poll drains
+//!   it onto the DHT, and the keeper seeds it until the
+//!   tombstone ack or statement expiry — so an offline
+//!   member's seat rewrites on their next online even if
+//!   every live gossiper went offline. Fetch goes through
+//!   the exact live gossip gates (group relevance, sender
+//!   membership, accepted-contact anchor); only an applied
+//!   statement earns the ack, an unanchored/refused copy
+//!   retries until expiry.
 //! - Maintenance: ack tombstones retire the deposit
 //!   (delivered); expired unacked entries mark the message
 //!   failed — honestly, never as delivered. Ack/expire
@@ -62,6 +74,10 @@ use aether_messaging::dht_storage_check::{
     ensure_seeded, summarise,
 };
 use aether_messaging::envelope::{CustomFrame, Envelope};
+use aether_messaging::key_rotation::{
+    KEY_ROTATION_MAILBOX_KIND, key_rotation_deposit_ttl_millis, key_rotation_mailbox_payload,
+    parse_key_rotation_mailbox_payload,
+};
 use aether_messaging::media_mailbox::{
     MailboxMediaSource, MediaMailboxHeader, MediaMailboxReader, read_media_mailbox_header,
     verify_media_source,
@@ -76,7 +92,7 @@ use uuid::Uuid;
 use crate::{
     AppState, FILE_CHUNK_BYTES, FileHeader, Message, app_weak, bump_unread, dht_storage_health_app,
     ensure_conversation, ensure_download_placeholder, finalize_partial_inner,
-    inbound_envelope_allowed, is_blocked, now_millis, peer_may_use_mailbox,
+    inbound_envelope_allowed, is_blocked, key_rotation_app, now_millis, peer_may_use_mailbox,
     refresh_messages_from_event_loop, rendezvous_app, sos_app, touch_conversation,
     unarchive_on_message, view_once_app,
 };
@@ -88,6 +104,7 @@ const APP_STATE_OUTBOX: &str = "dht_mailbox_outbox";
 const APP_STATE_INBOX: &str = "dht_mailbox_inbox";
 const APP_STATE_SEED_ENTRIES: &str = "dht_mailbox_seed_entries";
 const APP_STATE_STORAGE_HEALTH: &str = "dht_storage_health";
+const APP_STATE_PENDING_ROTATION_DEPOSITS: &str = "dht_mailbox_pending_rotation_deposits";
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(8);
 
 static LAST_POLL_MILLIS: AtomicU64 = AtomicU64::new(0);
@@ -542,6 +559,7 @@ pub(crate) async fn poll(state: &Arc<AppState>) {
         let Some(dht) = rendezvous_app::dht_client(&state) else {
             return;
         };
+        drain_pending_rotation_deposits(&state, &dht).await;
         maintain_outbox(&state, &dht).await;
         keeper_tick(&state, &dht).await;
         fetch_incoming(&state, &dht).await;
@@ -981,6 +999,27 @@ fn ingest(
             );
             IngestOutcome::Refused
         }
+        MailboxPayloadKind::KeyRotationGossipFrame => {
+            // Key-rotation gossip deposit: exact live gossip
+            // gates (statement signatures, local group
+            // relevance, sender membership, accepted-contact
+            // anchor). Only an applied statement is Landed
+            // (earns the ack); unanchored/refused retries on
+            // later polls until statement expiry, so a
+            // predecessor accepted — or a group joined — in
+            // the meantime still links.
+            let Some(frame) = parse_key_rotation_mailbox_payload(payload) else {
+                warn!("dht mailbox key-rotation payload from {peer} is malformed or non-gossip");
+                return IngestOutcome::Refused;
+            };
+            match key_rotation_app::handle_frame_outcome(state, peer, &frame) {
+                key_rotation_app::GossipOutcome::Landed => {
+                    info!("dht mailbox key-rotation gossip from {peer} applied");
+                    IngestOutcome::Landed
+                }
+                _ => IngestOutcome::Refused,
+            }
+        }
     }
 }
 
@@ -1193,9 +1232,9 @@ async fn deposit_sos_one(
     let Some(ttl) = sos_deposit_ttl_millis(expires_millis, now) else {
         return;
     };
-    let Ok(secret) = state.session.session_handshake_hash(recipient) else {
+    if state.session.session_handshake_hash(recipient).is_err() {
         return;
-    };
+    }
     let book = load_outbox(state);
     if book.contains(message_id) {
         info!("dht mailbox SOS deposit {message_id} for {recipient} already in flight; deduped");
@@ -1242,24 +1281,77 @@ async fn deposit_sos_one(
         warn!("dht mailbox SOS slots full for {recipient}; deposit {message_id} not seeded");
         return;
     };
-    let epoch = mailbox_epoch(now);
     let Some(dht) = rendezvous_app::dht_client(state) else {
         return;
     };
-    // Streaming publish (chained, uncapped); stored-nowhere
-    // and transport failure both register with
-    // min_stored_at = 0 for instant keeper re-seed (an SOS
-    // must not silently vanish).
+    publish_and_register_deposit(
+        state,
+        &dht,
+        DepositPublish {
+            message_id,
+            recipient,
+            payload,
+            kind: SOS_MAILBOX_KIND,
+            label: "SOS",
+            slot,
+            last_seq,
+            ttl_millis: ttl,
+            superseded_ids: &superseded_ids,
+        },
+    )
+    .await;
+}
+
+/// One frame deposit to publish + register with the keeper.
+struct DepositPublish<'a> {
+    message_id: Uuid,
+    recipient: &'a str,
+    payload: Vec<u8>,
+    kind: MailboxPayloadKind,
+    label: &'a str,
+    slot: u8,
+    last_seq: i64,
+    ttl_millis: u64,
+    superseded_ids: &'a [Uuid],
+}
+
+/// Streaming-publish one deposit (chained, uncapped) and
+/// register it in outbox + seed + health in one encrypted
+/// persist. Stored-nowhere and transport failure both
+/// register with `min_stored_at = 0` for instant keeper
+/// re-seed: a deposit must not silently vanish. Returns
+/// `true` when registered (or already in flight).
+async fn publish_and_register_deposit(
+    state: &Arc<AppState>,
+    dht: &aether_p2p::RendezvousDht,
+    deposit: DepositPublish<'_>,
+) -> bool {
+    let DepositPublish {
+        message_id,
+        recipient,
+        payload,
+        kind,
+        label,
+        slot,
+        last_seq,
+        ttl_millis: ttl,
+        superseded_ids,
+    } = deposit;
+    let now = now_millis();
+    let Ok(secret) = state.session.session_handshake_hash(recipient) else {
+        return false;
+    };
+    let epoch = mailbox_epoch(now);
     let mut reader = std::io::Cursor::new(payload.as_slice());
     let (receipt, seq, published_millis, expires_millis) = match publish_payload_streaming(
-        &dht,
+        dht,
         MailboxStreamingDeposit {
             secret: &secret,
             from_peer: &state.local_peer_id,
             to_peer: recipient,
             slot,
             message_id,
-            kind: SOS_MAILBOX_KIND,
+            kind,
             now_millis: now,
             ttl_millis: ttl,
             last_seq,
@@ -1274,7 +1366,7 @@ async fn deposit_sos_one(
             (Some(receipt), seq, published, expires)
         }
         Err(e) => {
-            warn!("dht mailbox SOS publish for {recipient} failed: {e}; keeper will re-seed");
+            warn!("dht mailbox {label} publish for {recipient} failed: {e}; keeper will re-seed");
             (None, 0, 0, now.saturating_add(ttl))
         }
     };
@@ -1288,7 +1380,7 @@ async fn deposit_sos_one(
         last_published_millis: published_millis,
         expires_millis,
         payload,
-        kind: SOS_MAILBOX_KIND,
+        kind,
         media: None,
     };
     // Merge into freshly loaded books (parallel deposits /
@@ -1296,7 +1388,7 @@ async fn deposit_sos_one(
     // encrypted persist of outbox + seed + health.
     let mut book = load_outbox(state);
     if book.contains(message_id) {
-        return;
+        return true;
     }
     let mut seed_entries = load_seed_entries(state);
     let seed_entry = match &receipt {
@@ -1312,7 +1404,7 @@ async fn deposit_sos_one(
     };
     upsert_seed_entry(&mut seed_entries, seed_entry);
     let mut health = load_health(state);
-    for superseded_id in &superseded_ids {
+    for superseded_id in superseded_ids {
         retire_deposit(&mut book, &mut seed_entries, &mut health, *superseded_id);
     }
     let record = health.entry_mut(message_id);
@@ -1322,8 +1414,169 @@ async fn deposit_sos_one(
     book.upsert(entry);
     persist_sender_books(state, &book, &seed_entries, &health);
     info!(
-        "dht mailbox SOS deposit {message_id} for {recipient}: min stored_at {min_stored_at}, keeper seeding until ack/expiry"
+        "dht mailbox {label} deposit {message_id} for {recipient}: min stored_at {min_stored_at}, keeper seeding until ack/expiry"
     );
+    true
+}
+
+/// Deterministic deposit id for a key-rotation gossip
+/// frame to one recipient: identical re-deposits (replay
+/// gossip rounds, several members forwarding the same
+/// copy) dedupe against the pending queue and the outbox
+/// instead of burning another manifest slot.
+fn key_rotation_deposit_id(frame: &CustomFrame, recipient: &str) -> Uuid {
+    let mut material = b"aether key rotation dht deposit v1".to_vec();
+    material.extend_from_slice(frame.kind.as_bytes());
+    material.push(0);
+    material.extend_from_slice(frame.payload_json.as_bytes());
+    material.push(0);
+    material.extend_from_slice(recipient.as_bytes());
+    let hex = aether_crypto::blake3_hex(&material);
+    let mut bytes = [0u8; 16];
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap_or(0);
+    }
+    Uuid::from_bytes(bytes)
+}
+
+/// One key-rotation gossip deposit waiting for the mailbox
+/// poll to publish it. Persisted encrypted: the gossip
+/// sender runs on `&AppState` (UI/apply paths) while
+/// publishing is async on the poll's `Arc`, and the queue
+/// must survive a restart between gossip and deposit.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct PendingRotationDeposit {
+    message_id: Uuid,
+    recipient: String,
+    payload: Vec<u8>,
+    expires_millis: u64,
+}
+
+/// Anti-DoS bound on pending rotation deposits (same
+/// order as the gossip dedupe book). Expired entries
+/// prune first; a full queue refuses new deposits and
+/// the live gossip copy still went out.
+const MAX_PENDING_ROTATION_DEPOSITS: usize = 4096;
+
+fn load_pending_rotation_deposits(state: &AppState) -> Vec<PendingRotationDeposit> {
+    state
+        .store
+        .get_app_state::<Vec<PendingRotationDeposit>>(APP_STATE_PENDING_ROTATION_DEPOSITS)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+fn save_pending_rotation_deposits(state: &AppState, pending: &[PendingRotationDeposit]) {
+    if let Err(e) = state
+        .store
+        .put_app_state(APP_STATE_PENDING_ROTATION_DEPOSITS, &pending)
+    {
+        warn!("dht mailbox pending rotation deposits persist failed: {e}");
+    }
+}
+
+/// Queue a key-rotation gossip copy for DHT mailbox
+/// deposit to `recipient`, kept seeded by the storage
+/// keeper until the tombstone ack or statement expiry.
+/// Returns `true` only when the deposit will actually be
+/// attempted by the poll (DHT on, established session to
+/// seal under, statement live) — the gossip dedupe book
+/// marks sent on that, and retries otherwise. The
+/// pending entry is stored either way (deduplicated), so
+/// enabling DHT / establishing the session before expiry
+/// still deposits it.
+pub(crate) fn queue_key_rotation_deposit(
+    state: &AppState,
+    frame: &CustomFrame,
+    recipient: &str,
+    expires_millis: u64,
+) -> bool {
+    let now = now_millis();
+    if recipient == state.local_peer_id
+        || is_blocked(state, recipient)
+        || key_rotation_deposit_ttl_millis(expires_millis, now).is_none()
+    {
+        return false;
+    }
+    let Some(payload) = key_rotation_mailbox_payload(frame) else {
+        return false;
+    };
+    let message_id = key_rotation_deposit_id(frame, recipient);
+    if !load_outbox(state).contains(message_id) {
+        let mut pending = load_pending_rotation_deposits(state);
+        pending.retain(|entry| entry.expires_millis > now);
+        if !pending.iter().any(|entry| entry.message_id == message_id) {
+            if pending.len() >= MAX_PENDING_ROTATION_DEPOSITS {
+                warn!("dht mailbox pending rotation deposits full; {message_id} not queued");
+                return false;
+            }
+            pending.push(PendingRotationDeposit {
+                message_id,
+                recipient: recipient.to_string(),
+                payload,
+                expires_millis,
+            });
+            save_pending_rotation_deposits(state, &pending);
+        }
+    }
+    state.dht_enabled() && state.session.has_session(recipient)
+}
+
+/// Publish pending key-rotation deposits onto the DHT.
+/// Runs inside the mailbox poll before maintenance, so a
+/// deposit queued since the last tick is seeded (and
+/// keeper-owned) within one poll interval. Entries stay
+/// pending while slots are full or no session exists yet;
+/// expired/blocked/already-registered entries drop.
+async fn drain_pending_rotation_deposits(state: &Arc<AppState>, dht: &aether_p2p::RendezvousDht) {
+    let now = now_millis();
+    let mut pending = load_pending_rotation_deposits(state);
+    if pending.is_empty() {
+        return;
+    }
+    let mut remaining: Vec<PendingRotationDeposit> = Vec::new();
+    for entry in pending.drain(..) {
+        if entry.expires_millis <= now
+            || is_blocked(state, &entry.recipient)
+            || load_outbox(state).contains(entry.message_id)
+        {
+            continue;
+        }
+        let Some(ttl) = key_rotation_deposit_ttl_millis(entry.expires_millis, now) else {
+            continue;
+        };
+        if !state.session.has_session(&entry.recipient) {
+            remaining.push(entry);
+            continue;
+        }
+        let Some(slot) = load_outbox(state).free_slot(&entry.recipient) else {
+            // Slots full: retry next poll — a delivered
+            // deposit acking frees one.
+            remaining.push(entry);
+            continue;
+        };
+        let registered = publish_and_register_deposit(
+            state,
+            dht,
+            DepositPublish {
+                message_id: entry.message_id,
+                recipient: &entry.recipient,
+                payload: entry.payload.clone(),
+                kind: KEY_ROTATION_MAILBOX_KIND,
+                label: "key-rotation gossip",
+                slot,
+                last_seq: 0,
+                ttl_millis: ttl,
+                superseded_ids: &[],
+            },
+        )
+        .await;
+        if !registered {
+            remaining.push(entry);
+        }
+    }
+    save_pending_rotation_deposits(state, &remaining);
 }
 
 #[cfg(test)]
@@ -1343,6 +1596,32 @@ mod tests {
             kind: MailboxPayloadKind::Envelope,
             media: None,
         }
+    }
+
+    #[test]
+    fn key_rotation_deposit_id_is_deterministic_per_recipient() {
+        let frame = CustomFrame {
+            kind: "key_rotation_gossip".into(),
+            payload_json: "{\"conversation_id\":\"x\"}".into(),
+        };
+        assert_eq!(
+            key_rotation_deposit_id(&frame, "alice"),
+            key_rotation_deposit_id(&frame, "alice")
+        );
+        assert_ne!(
+            key_rotation_deposit_id(&frame, "alice"),
+            key_rotation_deposit_id(&frame, "bob")
+        );
+        let pending = PendingRotationDeposit {
+            message_id: key_rotation_deposit_id(&frame, "alice"),
+            recipient: "alice".into(),
+            payload: b"payload".to_vec(),
+            expires_millis: 2_000,
+        };
+        let back: PendingRotationDeposit =
+            serde_json::from_slice(&serde_json::to_vec(&pending).unwrap()).unwrap();
+        assert_eq!(back.message_id, pending.message_id);
+        assert_eq!(back.payload, pending.payload);
     }
 
     #[test]

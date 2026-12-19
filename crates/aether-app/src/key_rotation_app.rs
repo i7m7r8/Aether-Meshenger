@@ -42,7 +42,12 @@
 //!   sealed per recipient, never plaintext — to the fellow
 //!   members of every group/channel it rewrites, so seats
 //!   follow the successor even for members who never
-//!   handshake with it directly. Receivers require local
+//!   handshake with it directly. Each copy is also
+//!   deposited on the recipient's public DHT mailbox
+//!   (durable pending queue, keeper-seeded until ack or
+//!   statement expiry), so a member offline now still
+//!   receives it on their next online even if every live
+//!   gossiper has gone offline. Receivers require local
 //!   group relevance + sender membership, apply under the
 //!   same anchor rule, and forward once (persisted dedupe
 //!   book, hop bound); an unanchored copy still forwards
@@ -918,13 +923,20 @@ fn base_recipients(
 
 /// Gossip a verified statement to every fellow member of
 /// every group/channel it rewrites, sealed per recipient
-/// over the ratchet custom-frame channel. Excludes this
-/// device, both rotation endpoints and `exclude` (the peer
-/// it arrived from). Blocked recipients are skipped, as are
-/// peers known to run a build without gossip support
-/// (`Unknown` still gets a copy — old builds ignore unknown
-/// custom kinds). Linked devices of each member are
-/// included. Returns how many copies were queued.
+/// over the ratchet custom-frame channel, and deposit
+/// each copy on the recipient's public DHT mailbox so an
+/// offline member receives it on their next online even
+/// if this device goes offline first (keeper-seeded
+/// until ack/statement expiry; see
+/// `dht_mailbox_app::queue_key_rotation_deposit`).
+/// Excludes this device, both rotation endpoints and
+/// `exclude` (the peer it arrived from). Blocked
+/// recipients are skipped, as are peers known to run a
+/// build without gossip support (`Unknown` still gets a
+/// copy — old builds ignore unknown custom kinds; a peer
+/// known to lack the DHT-mailbox kind gets live only).
+/// Linked devices of each member are included. Returns
+/// how many copies were queued live or for deposit.
 pub fn gossip_to_group_members(
     state: &AppState,
     statement_text: &str,
@@ -973,9 +985,12 @@ pub fn gossip_to_group_members(
             if is_blocked(state, &recipient) {
                 continue;
             }
-            // Peek without marking: only a queued copy earns
-            // the dedupe entry, so address-less members are
-            // retried next round instead of marked sent.
+            // Peek without marking: only a copy that went
+            // somewhere earns the dedupe entry — queued
+            // live, or durably queued for DHT mailbox
+            // deposit with DHT on and a session to seal it
+            // under — so unreachable members are retried
+            // next round instead of marked sent.
             let mut probe = book.clone();
             if !probe.mark_sent(
                 &verified.statement_id,
@@ -986,7 +1001,17 @@ pub fn gossip_to_group_members(
             ) {
                 continue;
             }
-            if queue_gossip_copy(state, &group_id, &recipient, &custom) {
+            let live = queue_gossip_copy(state, &group_id, &recipient, &custom);
+            let deposited =
+                capabilities_app::gate(state, &recipient, "key_rotation_gossip_dht_mailbox")
+                    != CapabilityGate::Unsupported
+                    && crate::dht_mailbox_app::queue_key_rotation_deposit(
+                        state,
+                        &custom,
+                        &recipient,
+                        verified.expires_millis,
+                    );
+            if live || deposited {
                 book = probe;
                 book_changed = true;
                 queued += 1;
@@ -1002,8 +1027,31 @@ pub fn gossip_to_group_members(
     queued
 }
 
+/// What handling one gossip copy did, for DHT mailbox
+/// ack honesty: only [`Self::Landed`] earns the tombstone
+/// ack. A refused/unanchored deposit stays unacked and
+/// retries on later polls until statement expiry — the
+/// group may be joined, or the predecessor accepted, in
+/// the meantime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GossipOutcome {
+    /// Not a gossip frame.
+    NotGossip,
+    /// Statement applied (seat rewrite done).
+    Landed,
+    /// Gossip frame refused or unanchored here (forwarded
+    /// once when relevant): no ack, retry until expiry.
+    Refused,
+}
+
 /// Handle an incoming gossip copy; `true` when it was a
 /// gossip frame (valid or not — it must not fall through).
+pub fn handle_frame(state: &Arc<AppState>, peer: &str, custom: &CustomFrame) -> bool {
+    handle_frame_outcome(state, peer, custom) != GossipOutcome::NotGossip
+}
+
+/// [`handle_frame`] with the outcome the DHT mailbox
+/// ingest needs for ack honesty.
 ///
 /// Trust rules, unchanged from direct presentation: the
 /// statement verifies on its own signatures, the named
@@ -1014,16 +1062,20 @@ pub fn gossip_to_group_members(
 /// here. An unanchored statement links nothing locally but
 /// is still forwarded once — another member may anchor it —
 /// because local group relevance is already proven.
-pub fn handle_frame(state: &Arc<AppState>, peer: &str, custom: &CustomFrame) -> bool {
+pub(crate) fn handle_frame_outcome(
+    state: &Arc<AppState>,
+    peer: &str,
+    custom: &CustomFrame,
+) -> GossipOutcome {
     if custom.kind != KEY_ROTATION_GOSSIP_KIND {
-        return false;
+        return GossipOutcome::NotGossip;
     }
     let frame = match KeyRotationGossipFrame::from_custom_frame(custom) {
         Ok(Some(frame)) => frame,
-        Ok(None) => return true,
+        Ok(None) => return GossipOutcome::Refused,
         Err(e) => {
             warn!("bad key-rotation gossip frame from {peer}: {e}");
-            return true;
+            return GossipOutcome::Refused;
         }
     };
     let verified = match KeyRotationStatement::decode_text(&frame.statement_text)
@@ -1032,7 +1084,7 @@ pub fn handle_frame(state: &Arc<AppState>, peer: &str, custom: &CustomFrame) -> 
         Ok(verified) => verified,
         Err(e) => {
             warn!("key-rotation gossip from {peer} refused: {e}");
-            return true;
+            return GossipOutcome::Refused;
         }
     };
     // Relevance + sender membership, from local records
@@ -1048,7 +1100,7 @@ pub fn handle_frame(state: &Arc<AppState>, peer: &str, custom: &CustomFrame) -> 
             "key-rotation gossip from {peer} for unknown/irrelevant group {}; dropped",
             frame.conversation_id
         );
-        return true;
+        return GossipOutcome::Refused;
     };
     let sender_canonical = state.session.canonical_identity(peer);
     let sender_allowed = peer == verified.old_endpoint_id
@@ -1058,7 +1110,7 @@ pub fn handle_frame(state: &Arc<AppState>, peer: &str, custom: &CustomFrame) -> 
             .any(|member| member == peer || member == &sender_canonical);
     if !sender_allowed || is_blocked(state, peer) {
         warn!("key-rotation gossip from non-member {peer} dropped");
-        return true;
+        return GossipOutcome::Refused;
     }
     match apply_statement_text_inner(
         state,
@@ -1072,12 +1124,16 @@ pub fn handle_frame(state: &Arc<AppState>, peer: &str, custom: &CustomFrame) -> 
                 "key-rotation gossip linked {} -> {} ({} group(s) rewritten)",
                 linked.old_peer_id, linked.new_peer_id, linked.groups_rewritten
             );
+            GossipOutcome::Landed
         }
         Ok(None) => {
             // Unanchored here: forward once so a member who
             // accepted the predecessor can still link. The
             // dedupe book bounds this to one forward round
-            // per statement+group from this device.
+            // per statement+group from this device. Not
+            // Landed: a DHT deposit of this copy stays
+            // unacked, so it can still land here if the
+            // predecessor is accepted before expiry.
             let mut book = load_gossip_book(state);
             if book.mark_forwarded(
                 &verified.statement_id,
@@ -1095,8 +1151,55 @@ pub fn handle_frame(state: &Arc<AppState>, peer: &str, custom: &CustomFrame) -> 
                     frame.hop.saturating_add(1),
                 );
             }
+            GossipOutcome::Refused
         }
-        Err(e) => warn!("key-rotation gossip from {peer} refused: {e}"),
+        Err(e) => {
+            warn!("key-rotation gossip from {peer} refused: {e}");
+            GossipOutcome::Refused
+        }
     }
-    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aether_crypto::Identity;
+    use aether_messaging::key_rotation::DEFAULT_ROTATION_TTL_MILLIS;
+
+    #[test]
+    fn gossip_recipients_exclude_local_endpoints_and_sender() {
+        let old = Identity::generate();
+        let new = Identity::generate();
+        let old_peer = "aa".repeat(32);
+        let new_peer = "bb".repeat(32);
+        let local = "cc".repeat(32);
+        let request = KeyRotationRequest::create(&new, &new_peer, now_millis()).unwrap();
+        let verified = KeyRotationStatement::issue(
+            &old,
+            &old_peer,
+            &request,
+            1,
+            now_millis(),
+            DEFAULT_ROTATION_TTL_MILLIS,
+        )
+        .unwrap()
+        .verify(now_millis())
+        .unwrap();
+        let members = vec![
+            local.clone(),
+            old_peer,
+            new_peer,
+            "alice".to_string(),
+            "bob".to_string(),
+            "alice".to_string(),
+        ];
+        assert_eq!(
+            base_recipients(&members, &local, &verified, Some("bob")),
+            BTreeSet::from(["alice".to_string()])
+        );
+        assert_eq!(
+            base_recipients(&members, &local, &verified, None),
+            BTreeSet::from(["alice".to_string(), "bob".to_string()])
+        );
+    }
 }
