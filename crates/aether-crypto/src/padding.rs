@@ -64,7 +64,9 @@ pub fn unpad(padded: &[u8]) -> Result<Vec<u8>, AeadError> {
             .try_into()
             .map_err(|_| AeadError::VerificationFailed("invalid frame padding".into()))?,
     ) as usize;
-    if LEN_PREFIX + real_len > padded.len()
+    if LEN_PREFIX
+        .checked_add(real_len)
+        .is_none_or(|end| end > padded.len())
         || padded.len() != padded_len(real_len)
         || padded[LEN_PREFIX + real_len..].iter().any(|&b| b != 0)
     {

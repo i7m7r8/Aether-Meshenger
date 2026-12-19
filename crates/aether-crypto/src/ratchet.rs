@@ -903,7 +903,7 @@ mod tests {
     fn ratchet_ciphertext_hides_exact_size() {
         let (mut a, mut b) = pair();
         let short = a.encrypt(b"hi", b"").unwrap();
-        let longer = a.encrypt(&vec![b'x'; 200], b"").unwrap();
+        let longer = a.encrypt(&[b'x'; 200], b"").unwrap();
         assert_eq!(short.ciphertext.len(), longer.ciphertext.len());
         assert_eq!(b.decrypt(&short, b"").unwrap(), b"hi");
         assert_eq!(b.decrypt(&longer, b"").unwrap().len(), 200);

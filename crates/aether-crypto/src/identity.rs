@@ -37,7 +37,7 @@ fn read_field(bytes: &[u8], offset: &mut usize) -> Result<Vec<u8>> {
             .map_err(|_| CryptoError::InvalidInput("bad field length".to_string()))?,
     ) as usize;
     *offset += 4;
-    if bytes.len() < *offset + len {
+    if bytes.len() < offset.checked_add(len).unwrap_or(usize::MAX) {
         return Err(CryptoError::InvalidInput(
             "truncated identity: field extends past the end".to_string(),
         ));
