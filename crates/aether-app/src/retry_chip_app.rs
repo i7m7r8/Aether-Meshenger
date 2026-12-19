@@ -90,7 +90,12 @@ fn chip_label(peer_count: usize, gates: &[(i64, u32)], bn: bool) -> String {
         return String::new();
     }
     if gates.is_empty() {
-        return pick(bn, "Retrying when reachable", "পৌঁছানো গেলেই আবার চেষ্টা হবে").to_string();
+        return pick(
+            bn,
+            "Online retry — peer must be online now",
+            "অনলাইন retry — পিয়ারকে এখন অনলাইন থাকতে হবে",
+        )
+        .to_string();
     }
     let soonest = gates.iter().map(|gate| gate.0).min().unwrap_or(0);
     let wait = wait_label(soonest, bn);
@@ -296,7 +301,10 @@ mod tests {
 
     #[test]
     fn no_gate_never_invents_a_deadline() {
-        assert_eq!(chip_label(1, &[], false), "Retrying when reachable");
+        assert_eq!(
+            chip_label(1, &[], false),
+            "Online retry — peer must be online now"
+        );
         assert_eq!(chip_label(3, &[], true), "পৌঁছানো গেলেই আবার চেষ্টা হবে");
         assert_eq!(chip_label(0, &[(5_000, 2)], false), "");
     }

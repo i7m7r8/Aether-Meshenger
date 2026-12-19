@@ -50,7 +50,7 @@ pub mod ratchet;
 pub mod sig;
 
 pub use aead::{AeadError, decrypt, derive_key, encrypt};
-pub use hash::{blake3_hex, fingerprint_hex, safety_number};
+pub use hash::{blake3_hex, blake3_hex_reader, fingerprint_hex, safety_number};
 pub use identity::{Identity, PublicIdentity};
 pub use kem::{HybridKemKeypair, HybridKemPublicKey};
 pub use noise::{

@@ -5,7 +5,7 @@
 //! Innovation (core + UI): Signal/Telegram hide routing
 //! entirely; a stuck message just shows a clock. Here the
 //! learned per-peer route book is shown honestly — planned
-//! try-order (direct / peer relay / custody carrier), learned
+//! try-order (direct / live peer relay), learned
 //! success rate and latency from real outcomes only, routes
 //! the circuit breaker has parked and for how long, and the
 //! retry gate a queued peer is waiting out. A route with no
@@ -71,7 +71,11 @@ fn route_name(kind: RouteKind, bn: bool) -> &'static str {
         RouteKind::Lan => pick(bn, "Same Wi-Fi (LAN)", "একই Wi-Fi (LAN)"),
         RouteKind::Direct => pick(bn, "Direct P2P", "সরাসরি P2P"),
         RouteKind::Relay => pick(bn, "Peer relay", "পিয়ার রিলে"),
-        RouteKind::Custody => pick(bn, "Custody carrier", "কাস্টডি বাহক"),
+        RouteKind::Custody => pick(
+            bn,
+            "Legacy offline route (removed)",
+            "পুরনো অফলাইন রুট (সরানো হয়েছে)",
+        ),
     }
 }
 
@@ -94,8 +98,8 @@ fn route_what(kind: RouteKind, bn: bool) -> &'static str {
         ),
         RouteKind::Custody => pick(
             bn,
-            "sealed copy waits with a carrier until they come online; a carrier receipt is not delivery",
-            "সিল করা কপি বাহকের কাছে থাকে তারা অনলাইন না হওয়া পর্যন্ত; বাহকের রসিদ মানেই পৌঁছানো নয়",
+            "removed: Aether is online-only and never deposits mail for later delivery",
+            "সরানো হয়েছে: Aether শুধু অনলাইন, পরে পৌঁছানোর জন্য বার্তা জমা রাখে না",
         ),
     }
 }

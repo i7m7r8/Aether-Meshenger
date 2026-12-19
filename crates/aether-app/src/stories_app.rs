@@ -16,8 +16,8 @@ use std::sync::Arc;
 
 use aether_messaging::envelope::CustomFrame;
 use aether_messaging::stories::{
-    MAX_STORY_PHOTO_BYTES, MAX_STORY_VIDEO_BYTES, StoryAction, StoryBook, StoryFrame, StoryMedia,
-    StoryMediaKind, StoryOutcome, StoryPrivacy,
+    STORY_CHUNK_BYTES, StoryAction, StoryBook, StoryFrame, StoryMedia, StoryMediaKind,
+    StoryOutcome, StoryPrivacy, story_chunk_b64, story_chunk_bytes,
 };
 use image::GenericImageView;
 use slint::{ModelRc, SharedString, VecModel, Weak};
@@ -27,7 +27,8 @@ use uuid::Uuid;
 use crate::{
     AppState, AppWindow, NodeRequest, StoryItem, avatar_index, display_name_for, format_time,
     load_image_bytes, local_file_from_picked, localise_ui, now_millis, presence_for,
-    run_in_background, run_picker_blocking, save_extra_settings, strip_outgoing_media, tr,
+    run_in_background, run_picker_blocking, save_extra_settings, strip_media_metadata_enabled,
+    strip_outgoing_media, tr,
 };
 
 /// App-state key in the encrypted store.
@@ -137,28 +138,45 @@ fn audience(state: &AppState) -> Vec<String> {
 /// a story for an offline peer simply never arrives before
 /// it expires — there is no server holding it, and the UI
 /// never claims otherwise).
-fn send_custom(state: &AppState, peer_id: &str, frame: CustomFrame) {
-    let Some(addr) = state.peer_addr(peer_id) else {
-        warn!("story frame for {peer_id}: no known address yet");
-        return;
-    };
+fn custom_request(state: &AppState, peer_id: &str, frame: CustomFrame) -> Option<NodeRequest> {
+    let addr = state.peer_addr(peer_id)?;
     let conversation_id = state
         .contact_book
         .lock()
         .ok()
         .and_then(|book| book.get(peer_id).map(|entry| entry.conversation_id))
         .unwrap_or_else(Uuid::now_v7);
-    if state
-        .node_tx
-        .try_send(NodeRequest::SendCustom {
-            addr,
-            conversation_id,
-            frame,
-        })
-        .is_err()
-    {
+    Some(NodeRequest::SendCustom {
+        addr,
+        conversation_id,
+        frame,
+    })
+}
+
+fn send_custom(state: &AppState, peer_id: &str, frame: CustomFrame) {
+    let Some(request) = custom_request(state, peer_id, frame) else {
+        warn!("story frame for {peer_id}: no known address yet");
+        return;
+    };
+    if state.node_tx.try_send(request).is_err() {
         warn!("story frame for {peer_id}: node queue full");
     }
+}
+
+/// Blocking twin for chunked media fan-out: waits for node
+/// queue capacity instead of dropping chunks when the queue
+/// (64) fills faster than the node task drains it — a timed
+/// sleep pace still loses chunks on a slow link, and one
+/// lost chunk means the story never completes. Only call
+/// from a plain worker thread (the media picker path), never
+/// the UI thread or an async context (`blocking_send`
+/// panics there).
+fn send_custom_blocking(state: &AppState, peer_id: &str, frame: CustomFrame) -> bool {
+    let Some(request) = custom_request(state, peer_id, frame) else {
+        warn!("story chunk for {peer_id}: no known address yet");
+        return false;
+    };
+    state.node_tx.blocking_send(request).is_ok()
 }
 
 fn fan_out(state: &AppState, frame: &StoryFrame) -> usize {
@@ -218,17 +236,16 @@ fn story_media_type(path: &Path) -> Option<(StoryMediaKind, &'static str)> {
     }
 }
 
-/// Post a photo/video story from a picked file: read + hash
-/// it, store it in the encrypted book, fan the
-/// ratchet-encrypted frame out to the audience. Photo
-/// dimensions come from the real decoder; an undecodable
-/// photo is refused instead of posting a broken card.
+/// Post a photo/video story from a picked file: spool it to
+/// disk, store the descriptor in the encrypted book, fan the
+/// descriptor + 64 KiB chunks out to the audience. Size is
+/// unlimited; photo dimensions come from the real decoder
+/// and an undecodable photo is refused.
 ///
 /// # Errors
 ///
 /// Returns an error when stories are hidden, the file is not
-/// a photo/video, it is over the size cap, or a photo does
-/// not decode.
+/// a photo/video, it is empty, or a photo does not decode.
 pub fn post_media_story(state: &AppState, path: &Path, caption: &str) -> anyhow::Result<usize> {
     if story_privacy(state) == StoryPrivacy::Hidden {
         anyhow::bail!(tr(
@@ -244,41 +261,59 @@ pub fn post_media_story(state: &AppState, path: &Path, caption: &str) -> anyhow:
             "ছবি (jpg/png/webp/gif) বা ভিডিও (mp4/webm/mov) বেছে নিন।",
         ))
     })?;
-    let raw_bytes = std::fs::read(path)?;
-    // Privacy: a story goes to every contact — strip
-    // EXIF/GPS/tags first (same setting as sending).
-    let stripped = strip_outgoing_media(
-        state,
-        match kind {
-            StoryMediaKind::Photo => "image",
-            StoryMediaKind::Video => "video",
-        },
-        &raw_bytes,
-    )?;
-    let bytes: &[u8] = stripped.as_ref();
-    let cap = match kind {
-        StoryMediaKind::Photo => MAX_STORY_PHOTO_BYTES,
-        StoryMediaKind::Video => MAX_STORY_VIDEO_BYTES,
-    };
-    if bytes.len() > cap {
-        anyhow::bail!(
-            "{} ({} MiB)",
-            tr(
-                state,
-                "Story media is too large, max",
-                "স্টোরির মিডিয়া খুব বড়, সর্বোচ্চ",
-            ),
-            cap / (1024 * 1024)
-        );
-    }
-    let (width, height) = if kind == StoryMediaKind::Photo {
-        let decoded = image::load_from_memory(&bytes).map_err(|_| {
-            anyhow::anyhow!(tr(state, "That photo could not be read.", "ছবিটি পড়া যায়নি।",))
-        })?;
-        (decoded.width(), decoded.height())
+    // Spool the medium to disk and stream it as chunks:
+    // story media size is unlimited and never held whole in
+    // RAM. The one exception is metadata stripping (on by
+    // default), whose container rewrite is whole-buffer; the
+    // stripped copy is then spooled and streamed the same way.
+    let ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("bin")
+        .to_ascii_lowercase();
+    let dir = state.data_dir.join("story-media");
+    std::fs::create_dir_all(&dir)?;
+    let spool = dir.join(format!("{}.{ext}", Uuid::now_v7()));
+    let (width, height) = if strip_media_metadata_enabled(state) {
+        let raw_bytes = std::fs::read(path)?;
+        let stripped = strip_outgoing_media(
+            state,
+            match kind {
+                StoryMediaKind::Photo => "image",
+                StoryMediaKind::Video => "video",
+            },
+            &raw_bytes,
+        )?;
+        let dims = if kind == StoryMediaKind::Photo {
+            let decoded = image::load_from_memory(&stripped).map_err(|_| {
+                anyhow::anyhow!(tr(state, "That photo could not be read.", "ছবিটি পড়া যায়নি।",))
+            })?;
+            (decoded.width(), decoded.height())
+        } else {
+            (0, 0)
+        };
+        std::fs::write(&spool, &stripped)?;
+        dims
     } else {
-        (0, 0)
+        let dims = if kind == StoryMediaKind::Photo {
+            image::image_dimensions(path).map_err(|_| {
+                anyhow::anyhow!(tr(state, "That photo could not be read.", "ছবিটি পড়া যায়নি।",))
+            })?
+        } else {
+            (0, 0)
+        };
+        let mut source = std::fs::File::open(path)?;
+        let mut dest = std::fs::File::create(&spool)?;
+        std::io::copy(&mut source, &mut dest)?;
+        dims
     };
+    let size_bytes = std::fs::metadata(&spool)?.len();
+    if size_bytes == 0 {
+        let _ = std::fs::remove_file(&spool);
+        anyhow::bail!(tr(state, "That file is empty.", "ফাইলটি খালি।",));
+    }
+    let blake3_hex = aether_crypto::hash::blake3_hex_reader(std::fs::File::open(&spool)?)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -287,7 +322,11 @@ pub fn post_media_story(state: &AppState, path: &Path, caption: &str) -> anyhow:
         .take(128)
         .collect::<String>()
         .replace(['/', '\\'], "_");
-    let media = StoryMedia::from_bytes(kind, mime, &file_name, width, height, 0, &bytes);
+    let mut media = StoryMedia::chunked_descriptor(
+        kind, mime, &file_name, width, height, 0, size_bytes, blake3_hex,
+    );
+    media.local_path = Some(spool.to_string_lossy().into_owned());
+    let total_chunks = media.chunk_count();
     let frame = state
         .story_book
         .lock()
@@ -295,7 +334,59 @@ pub fn post_media_story(state: &AppState, path: &Path, caption: &str) -> anyhow:
         .post_own_media(&state.local_peer_id, caption, media, now_millis())
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     save_book(state);
-    Ok(fan_out(state, &frame))
+    // Descriptor first, then chunks per peer, re-reading the
+    // spool file for each audience member so RAM holds one
+    // 64 KiB chunk at a time.
+    let peers = audience(state);
+    for peer in &peers {
+        // Descriptor + chunks go through the blocking send:
+        // queue capacity paces the fan-out, nothing drops.
+        let Ok(custom) = frame.to_custom_frame() else {
+            break;
+        };
+        if !send_custom_blocking(state, peer, custom) {
+            continue;
+        }
+        use std::io::Read as _;
+        let Ok(mut file) = std::fs::File::open(&spool) else {
+            break;
+        };
+        let mut index: u64 = 0;
+        let mut buffer = vec![0u8; STORY_CHUNK_BYTES];
+        loop {
+            let mut filled = 0;
+            while filled < buffer.len() {
+                match file.read(&mut buffer[filled..]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(_) => break,
+                }
+            }
+            if filled == 0 {
+                break;
+            }
+            let chunk = StoryFrame {
+                peer_id: state.local_peer_id.clone(),
+                story_id: frame.story_id,
+                action: StoryAction::MediaChunk {
+                    index,
+                    total: total_chunks,
+                    data_b64: story_chunk_b64(&buffer[..filled]),
+                },
+            };
+            let Ok(custom) = chunk.to_custom_frame() else {
+                break;
+            };
+            if !send_custom_blocking(state, peer, custom) {
+                break;
+            }
+            index += 1;
+            if filled < buffer.len() {
+                break;
+            }
+        }
+    }
+    Ok(peers.len())
 }
 
 /// Pick a photo/video with the native picker (worker thread:
@@ -457,6 +548,12 @@ fn play_current_video(app: &AppWindow, state: &Arc<AppState>) {
         return;
     };
     if media.kind != StoryMediaKind::Video {
+        return;
+    }
+    // Chunked media already lives in a local file: play it
+    // in place, no whole-file read, no cache copy.
+    if let Some(local) = &media.local_path {
+        play_video_path(app, state, std::path::PathBuf::from(local));
         return;
     }
     let bytes = match media.decoded() {
@@ -673,6 +770,211 @@ fn clear_story_cache(state: &AppState) {
     }
 }
 
+/// In-flight chunked story media: descriptor held until
+/// every chunk spooled to disk and the hash verified; only
+/// then does the story enter the book (never a partial or
+/// substituted medium on screen).
+struct PendingStoryMedia {
+    frame: StoryFrame,
+    media: StoryMedia,
+    received: std::collections::HashSet<u64>,
+    spool: std::path::PathBuf,
+}
+
+static PENDING_STORY_MEDIA: std::sync::Mutex<
+    Option<std::collections::HashMap<(String, Uuid), PendingStoryMedia>>,
+> = std::sync::Mutex::new(None);
+
+fn pending_map() -> std::sync::MutexGuard<
+    'static,
+    Option<std::collections::HashMap<(String, Uuid), PendingStoryMedia>>,
+> {
+    PENDING_STORY_MEDIA
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Exact byte length chunk `index` of `media` must carry:
+/// full 64 KiB except the last chunk. `None` out of range.
+/// A short non-final chunk would leave sparse zeros and
+/// only fail the hash after the whole transfer — reject it
+/// on arrival instead.
+fn expected_chunk_len(media: &StoryMedia, index: u64) -> Option<u64> {
+    let total = media.chunk_count();
+    if index >= total {
+        return None;
+    }
+    if index + 1 < total {
+        Some(STORY_CHUNK_BYTES as u64)
+    } else {
+        Some(media.size_bytes - index * STORY_CHUNK_BYTES as u64)
+    }
+}
+
+/// Whether a chunked descriptor may open a download: the
+/// sender is the authenticated peer, the story is live (not
+/// expired, not implausibly future), and the descriptor is
+/// well-formed (allowlisted MIME for the kind, safe name,
+/// nonzero size, hex hash, no inline bytes). Size itself
+/// is unlimited.
+fn chunked_descriptor_ok(peer: &str, frame: &StoryFrame, media: &StoryMedia, now: u64) -> bool {
+    if frame.peer_id != peer {
+        return false;
+    }
+    let StoryAction::Post { created_millis, .. } = frame.action else {
+        return false;
+    };
+    if created_millis > now.saturating_add(aether_messaging::stories::STORY_MAX_FUTURE_SKEW_MILLIS)
+        || now >= created_millis.saturating_add(aether_messaging::stories::STORY_TTL_MILLIS)
+    {
+        return false;
+    }
+    let mimes: &[&str] = match media.kind {
+        StoryMediaKind::Photo => &["image/jpeg", "image/png", "image/webp", "image/gif"],
+        StoryMediaKind::Video => &["video/mp4", "video/webm", "video/quicktime"],
+    };
+    media.chunked
+        && mimes.contains(&media.mime_type.as_str())
+        && !media.file_name.is_empty()
+        && media.file_name.len() <= 128
+        && !media.file_name.contains(['/', '\\'])
+        && media.size_bytes > 0
+        && media.data_b64.is_empty()
+        && media.blake3_hex.len() == 64
+        && media.blake3_hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Chunked-descriptor / chunk / delete handling for
+/// `handle_frame`. Returns `Some(outcome)` when the frame
+/// was consumed here (story inserted on completion), `None`
+/// to fall through to the book.
+fn handle_chunked(state: &Arc<AppState>, peer: &str, frame: &StoryFrame) -> Option<StoryOutcome> {
+    match &frame.action {
+        StoryAction::Post {
+            media: Some(media), ..
+        } if media.chunked => {
+            if !chunked_descriptor_ok(peer, frame, media, now_millis()) {
+                return Some(StoryOutcome::Ignored);
+            }
+            let mut guard = pending_map();
+            let map = guard.get_or_insert_with(std::collections::HashMap::new);
+            // A replayed descriptor must not truncate the
+            // spool or reset progress mid-download.
+            if map.contains_key(&(peer.to_string(), frame.story_id)) {
+                return Some(StoryOutcome::Ignored);
+            }
+            let dir = state.data_dir.join("story-media");
+            let _ = std::fs::create_dir_all(&dir);
+            let spool = dir.join(format!("{}.partial", frame.story_id));
+            let _ = std::fs::File::create(&spool);
+            map.insert(
+                (peer.to_string(), frame.story_id),
+                PendingStoryMedia {
+                    frame: frame.clone(),
+                    media: media.clone(),
+                    received: std::collections::HashSet::new(),
+                    spool,
+                },
+            );
+            Some(StoryOutcome::Ignored)
+        }
+        StoryAction::MediaChunk {
+            index,
+            total,
+            data_b64,
+        } => {
+            let Ok(bytes) = story_chunk_bytes(data_b64) else {
+                return Some(StoryOutcome::Ignored);
+            };
+            let mut guard = pending_map();
+            let map = guard.get_or_insert_with(std::collections::HashMap::new);
+            let key = (peer.to_string(), frame.story_id);
+            let Some(pending) = map.get_mut(&key) else {
+                return Some(StoryOutcome::Ignored);
+            };
+            if *total != pending.media.chunk_count()
+                || expected_chunk_len(&pending.media, *index)
+                    != u64::try_from(bytes.len()).ok()
+            {
+                return Some(StoryOutcome::Ignored);
+            }
+            use std::io::{Seek, SeekFrom, Write as _};
+            // Only a chunk that actually landed on disk
+            // counts as received.
+            let wrote = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&pending.spool)
+                .and_then(|mut file| {
+                    file.seek(SeekFrom::Start(index * STORY_CHUNK_BYTES as u64))?;
+                    file.write_all(&bytes)
+                })
+                .is_ok();
+            if !wrote {
+                return Some(StoryOutcome::Ignored);
+            }
+            pending.received.insert(*index);
+            if (pending.received.len() as u64) < *total {
+                return Some(StoryOutcome::Ignored);
+            }
+            let pending = map.remove(&key)?;
+            drop(guard);
+            // Verify size + hash streaming from the spool.
+            let size_ok = std::fs::metadata(&pending.spool)
+                .is_ok_and(|meta| meta.len() == pending.media.size_bytes);
+            let hash_ok = std::fs::File::open(&pending.spool)
+                .ok()
+                .and_then(|file| aether_crypto::hash::blake3_hex_reader(file).ok())
+                .is_some_and(|hash| hash == pending.media.blake3_hex);
+            if !size_ok || !hash_ok {
+                warn!("chunked story media from {peer} failed verification; dropped");
+                let _ = std::fs::remove_file(&pending.spool);
+                return Some(StoryOutcome::Ignored);
+            }
+            let ext = Path::new(&pending.media.file_name)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .unwrap_or("bin")
+                .to_ascii_lowercase();
+            let dest = state
+                .data_dir
+                .join("story-media")
+                .join(format!("{}.{ext}", frame.story_id));
+            if std::fs::rename(&pending.spool, &dest).is_err() {
+                let _ = std::fs::remove_file(&pending.spool);
+                return Some(StoryOutcome::Ignored);
+            }
+            let mut media = pending.media;
+            media.local_path = Some(dest.to_string_lossy().into_owned());
+            let mut post = pending.frame;
+            if let StoryAction::Post { media: slot, .. } = &mut post.action {
+                *slot = Some(media);
+            }
+            let outcome = state
+                .story_book
+                .lock()
+                .map_or(StoryOutcome::Ignored, |mut book| {
+                    book.apply_remote(peer, &state.local_peer_id, &post, now_millis())
+                });
+            if outcome == StoryOutcome::Ignored {
+                let _ = std::fs::remove_file(&dest);
+            }
+            Some(outcome)
+        }
+        StoryAction::Delete => {
+            // Drop any in-flight download for this story too.
+            let mut guard = pending_map();
+            if let Some(map) = guard.as_mut()
+                && let Some(pending) = map.remove(&(peer.to_string(), frame.story_id))
+            {
+                let _ = std::fs::remove_file(&pending.spool);
+            }
+            drop(guard);
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Handle a story custom frame. Returns `true` when the kind
 /// was ours. Blocked and non-contact senders are dropped
 /// before the book sees the frame, and hidden privacy drops
@@ -696,12 +998,15 @@ pub fn handle_frame(
     {
         return true;
     }
-    let outcome = state
-        .story_book
-        .lock()
-        .map_or(StoryOutcome::Ignored, |mut book| {
-            book.apply_remote(peer, &state.local_peer_id, &frame, now_millis())
-        });
+    let outcome = match handle_chunked(state, peer, &frame) {
+        Some(outcome) => outcome,
+        None => state
+            .story_book
+            .lock()
+            .map_or(StoryOutcome::Ignored, |mut book| {
+                book.apply_remote(peer, &state.local_peer_id, &frame, now_millis())
+            }),
+    };
     if outcome != StoryOutcome::Ignored {
         save_book(state);
         let weak = weak.clone();
@@ -738,6 +1043,60 @@ pub fn refresh_stories_row(app: &AppWindow, state: &AppState) {
             book.own_stories(&state.local_peer_id, now).len(),
         )
     });
+    // Sweep spooled story-media files whose story expired
+    // or was deleted. A file survives while a live story
+    // references it (own posts spool under a fresh name, not
+    // the story id) or its download is still pending and
+    // unexpired; orphan partials (restart, vanished sender)
+    // go too.
+    {
+        let (live, live_paths) = state.story_book.lock().map_or_default(|book| {
+            (
+                book.live_story_ids(now),
+                book.live_story_media_paths(now),
+            )
+        });
+        let mut pending_spools = std::collections::HashSet::new();
+        {
+            let mut guard = pending_map();
+            if let Some(map) = guard.as_mut() {
+                map.retain(|_, pending| {
+                    let created = match pending.frame.action {
+                        StoryAction::Post { created_millis, .. } => created_millis,
+                        _ => 0,
+                    };
+                    let live_pending =
+                        now < created.saturating_add(aether_messaging::stories::STORY_TTL_MILLIS);
+                    if live_pending {
+                        pending_spools.insert(pending.spool.clone());
+                    } else {
+                        let _ = std::fs::remove_file(&pending.spool);
+                    }
+                    live_pending
+                });
+            }
+        }
+        let dir = state.data_dir.join("story-media");
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if live_paths.contains(&path) || pending_spools.contains(&path) {
+                    continue;
+                }
+                let stem = path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let is_partial = path.extension().is_some_and(|ext| ext == "partial");
+                if is_partial
+                    || Uuid::parse_str(&stem).is_ok_and(|id| !live.contains(&id))
+                {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+    }
     let enabled = story_privacy(state) != StoryPrivacy::Hidden;
     app.set_stories_enabled(enabled);
     app.set_my_story_count(i32::try_from(own_count).unwrap_or(0));

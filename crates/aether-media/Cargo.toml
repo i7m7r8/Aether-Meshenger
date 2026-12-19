@@ -33,6 +33,10 @@ cpal = "0.18"
 bytes = "1"
 # PNG encoding for the local camera preview (`MediaPipeline::local_preview_png`).
 png = "0.18"
+# Deflate for OOXML/ODF document metadata stripping
+# (`document_strip.rs` reads ZIP entries; pure-Rust backend,
+# already in the tree via aether-push).
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [dev-dependencies]
 # (BLAKE3 is a normal dependency now — see above; the

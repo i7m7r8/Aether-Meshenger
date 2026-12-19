@@ -6,6 +6,25 @@ pub fn blake3_hex(data: &[u8]) -> String {
     blake3::hash(data).to_hex().to_string()
 }
 
+/// BLAKE3 hash of everything readable from `reader`,
+/// hex-encoded, streamed in 64 KiB blocks so hashing a
+/// multi-gigabyte file never buffers it in RAM.
+///
+/// # Errors
+/// Returns the reader's I/O error unchanged.
+pub fn blake3_hex_reader(mut reader: impl std::io::Read) -> std::io::Result<String> {
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let read = reader.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
 /// Fingerprint of a public key: `BLAKE3(public_bytes)`, hex-encoded.
 ///
 /// A peer's identity is this fingerprint. Two peers compare safety numbers

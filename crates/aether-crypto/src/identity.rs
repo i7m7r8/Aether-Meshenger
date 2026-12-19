@@ -100,6 +100,21 @@ impl Identity {
         self.kem.decapsulate(ciphertext)
     }
 
+    /// Static X25519 DH with a peer's KEM public key (see
+    /// [`crate::kem::HybridKemKeypair::static_dh`] for the
+    /// honest limits: not post-quantum, no forward secrecy,
+    /// purpose-bound derivation required).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a low-order peer public key.
+    pub fn static_dh(
+        &self,
+        peer_public: &crate::kem::HybridKemPublicKey,
+    ) -> crate::Result<[u8; 32]> {
+        self.kem.static_dh(peer_public)
+    }
+
     /// Fingerprint of this identity's public keys.
     #[must_use]
     pub fn fingerprint(&self) -> String {

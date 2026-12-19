@@ -44,10 +44,26 @@ export global S {
     out property <string> constellation-you: bn ? "আপনি" : "You";
     out property <string> constellation-note: bn ? "প্রতিটি তারা কাছের নেটওয়ার্কে সত্যিই দেখা একটি পিয়ার। DHT পিয়ারদের আলাদা করে আঁকা হয় না — তাদের অবস্থান জানা নেই, ভুয়া অবস্থান দেখানো হয় না।" : "Each star is a peer really seen on your nearby network. DHT peers are not plotted individually — their position is unknown, and no fake position is shown.";
     out property <string> constellation-empty: bn ? "কাছে এখনো কোনো পিয়ার দেখা যায়নি। একই Wi-Fi-তে আরেকটি ফোনে Aether খুলুন।" : "No nearby peer seen yet. Open Aether on another phone on the same Wi-Fi.";
+    out property <string> mailbox-map: bn ? "অনলাইন রিলে মানচিত্র" : "Online relay map";
+    out property <string> mailbox-map-empty: bn ? "কাছে এখনো কোনো লাইভ রিলে স্বেচ্ছাসেবী দেখা যায়নি। অনলাইন পিয়ার রিলে হতে সম্মত হলে এখানে দেখা যাবে — সংখ্যার কোনো সীমা নেই। অফলাইন মেইলবক্স নেই।" : "No live relay volunteer seen nearby yet. Online peers who consented to relay appear here — there is no limit on how many. There is no offline mailbox.";
+    out property <string> mailbox-map-note: bn ? "প্রতিটি সারি সাম্প্রতিক লাইভ এনকাউন্টারের ভিত্তিতে। রিলে শুধু দুই পিয়ারই অনলাইন থাকলে সাহায্য করে; অফলাইন বার্তা জমা থাকে না। অবস্থান ভৌগোলিক নয় — কোনো লোকেশন সংগ্রহ করা হয় না।" : "Each row is a recent live encounter. A relay helps only while both peers are online; nothing is stored for later delivery. Positions are not geographic — no location is collected.";
     out property <string> constellation-open: bn ? "সংযোগ নক্ষত্রমণ্ডল খুলুন" : "Open connection constellation";
     out property <string> delivery-route: bn ? "ডেলিভারি রুট" : "Delivery route";
     out property <string> message-journey: bn ? "বার্তার যাত্রা" : "Message journey";
     out property <string> send-now: bn ? "এখনই পাঠান" : "Send now";
+    // Collaborative canvas / shared whiteboard
+    out property <string> whiteboard: bn ? "শেয়ার্ড হোয়াইটবোর্ড" : "Shared whiteboard";
+    out property <string> whiteboard-open: bn ? "শেয়ার্ড হোয়াইটবোর্ড খুলুন" : "Open shared whiteboard";
+    out property <string> whiteboard-note: bn ? "সবাই একই বোর্ডে আঁকতে পারেন — স্ট্রোক এন্ড-টু-এন্ড এনক্রিপ্টেড হয়ে সরাসরি সদস্যদের কাছে যায়, কোনো সার্ভার নেই। অফলাইন সদস্য পরের বার বোর্ড খুললেই সব পেয়ে যাবেন। স্ট্রোকের কোনো সীমা নেই।" : "Everyone draws on the same board — strokes go end-to-end encrypted straight to members, no server. A member who was offline catches up next time either side opens the board. No stroke limit.";
+    out property <string> whiteboard-undo: bn ? "আমার শেষ স্ট্রোক মুছুন" : "Undo my last stroke";
+    out property <string> whiteboard-clear: bn ? "সবার জন্য মুছুন" : "Clear for everyone";
+    out property <string> whiteboard-clear-confirm: bn ? "নিশ্চিত? আবার চাপুন" : "Sure? Tap again";
+    out property <string> whiteboard-color: bn ? "রং বাছুন" : "Choose colour";
+    out property <string> whiteboard-width: bn ? "কলমের মোটা-চিকন" : "Pen width";
+    out property <string> whiteboard-draw: bn ? "আঁকার জায়গা — আঙুল বা মাউস টেনে আঁকুন" : "Drawing area — drag to draw";
+    out property <string> translate-helper: bn ? "শব্দার্থ সহায়ক" : "Dictionary helper";
+    out property <string> translate-note: bn ? "এটি ডিভাইসের ভেতরের অভিধান দিয়ে শব্দে শব্দে অর্থ — পূর্ণ অনুবাদ নয়, ব্যাকরণ বা শব্দের ক্রম বদলায় না। অজানা শব্দ অনুমান করা হয় না। বার্তা এই ডিভাইস ছেড়ে কোথাও যায় না। বড় অভিধানের তথ্য: Wiktionary অবদানকারীগণ (CC BY-SA 4.0), kaikki.org হয়ে।" : "Word-by-word meanings from a dictionary on this device — not full translation; grammar and word order are not changed. Unknown words are never guessed. The message never leaves this device. Expanded dictionary data: Wiktionary contributors (CC BY-SA 4.0) via kaikki.org.";
+    out property <string> copy-gloss: bn ? "শব্দার্থ কপি করুন" : "Copy gloss";
 
     // Messages
     out property <string> message-hint: bn ? "বার্তা লিখুন…" : "Message…";
@@ -99,6 +115,23 @@ export global S {
     out property <string> ephemeral-room-revoke: bn ? "বাতিল করুন" : "Revoke";
     out property <string> ephemeral-rooms-revoke-all: bn ? "সব live রুম বাতিল করুন" : "Revoke all live rooms";
     out property <string> ephemeral-rooms-refresh: bn ? "তালিকা হালনাগাদ করুন" : "Refresh list";
+    // Emergency SOS + trusted circle
+    out property <string> sos-title: bn ? "জরুরি SOS" : "Emergency SOS";
+    out property <string> sos-note: bn ? "এক চাপে আপনার বিশ্বস্ত বৃত্তে সাইন-করা সতর্কবার্তা যাবে; তাঁরা তাঁদের বৃত্তে এগিয়ে পাঠাতে পারবেন, তাই সার্ভার ছাড়াই বার্তা মেশ হয়ে ছড়ায়। অবস্থান পেলে যোগ হয়। এটি জরুরি সেবায় কল করার বিকল্প নয়।" : "One tap sends a signed alert to your trusted circle; they can relay it to their circles, so it meshes outward with no server. Location is attached when a fix is available. This does not replace calling emergency services.";
+    out property <string> sos-kind-medical: bn ? "চিকিৎসা" : "Medical";
+    out property <string> sos-kind-fire: bn ? "আগুন" : "Fire";
+    out property <string> sos-kind-accident: bn ? "দুর্ঘটনা" : "Accident";
+    out property <string> sos-kind-disaster: bn ? "দুর্যোগ" : "Disaster";
+    out property <string> sos-kind-safety: bn ? "নিরাপত্তা" : "Safety";
+    out property <string> sos-kind-other: bn ? "অন্যান্য" : "Other";
+    out property <string> sos-note-hint: bn ? "কী হয়েছে লিখুন (ঐচ্ছিক)" : "What happened (optional)";
+    out property <string> sos-send: bn ? "SOS পাঠান" : "Send SOS";
+    out property <string> sos-cancel: bn ? "আমি নিরাপদ — SOS বাতিল" : "I'm safe — cancel SOS";
+    out property <string> sos-ack: bn ? "আমি সাড়া দিচ্ছি" : "I'm responding";
+    out property <string> sos-relay: bn ? "বৃত্তের SOS এগিয়ে পাঠান (মেশ রিলে)" : "Relay circle SOS onward (mesh relay)";
+    out property <string> sos-relay-note: bn ? "চালু থাকলে আপনার বৃত্তের কারো SOS আপনার বৃত্তে এগিয়ে যাবে। তাঁরা জানবেন সতর্কবার্তাটি আপনার হয়ে এসেছে।" : "When on, an SOS from your circle is forwarded to your circle. They will know it passed through you.";
+    out property <string> sos-circle-add: bn ? "বিশ্বস্ত বৃত্তে যোগ করুন" : "Add to trusted circle";
+    out property <string> sos-circle-remove: bn ? "বিশ্বস্ত বৃত্ত থেকে সরান" : "Remove from trusted circle";
     out property <string> your-profile: bn ? "আপনার প্রোফাইল — এই ডিভাইস" : "Your profile — this device";
 
     // Calls
@@ -186,6 +219,7 @@ export global S {
     out property <string> a11y-avatar: bn ? "অবতার" : "Avatar";
     out property <string> a11y-open-media: bn ? "মিডিয়া খুলুন" : "Open media";
     out property <string> a11y-play-voice: bn ? "ভয়েস বার্তা চালান" : "Play voice message";
+    out property <string> voice-chapter: bn ? "ভয়েস অধ্যায়" : "Voice chapter";
     out property <string> a11y-attach: bn ? "সংযুক্ত করুন" : "Attach";
     out property <string> a11y-emoji-picker: bn ? "ইমোজি বাছুন" : "Choose emoji";
     out property <string> a11y-voice-message: bn ? "ভয়েস বার্তা রেকর্ড করুন" : "Record voice message";
@@ -262,7 +296,7 @@ export global S {
     out property <string> minutes-from-now: bn ? "মিনিট পরে" : "minutes from now";
     out property <string> schedule: bn ? "সময় নির্ধারণ করুন" : "Schedule";
     out property <string> scheduled-in-chat: bn ? "এই চ্যাটে নির্ধারিত:" : "Scheduled in this chat:";
-    out property <string> schedule-note: bn ? "বার্তাটি এই ডিভাইস থেকে যাবে। সময়ে অ্যাপ/ডিভাইস বন্ধ থাকলে পরেরবার খুললেই পাঠানো হবে; পিয়ার অফলাইন থাকলে আবার চেষ্টা চলবে।" : "Sent from this device. If the app or device is off at the time, it sends on next launch; if the peer is offline it keeps retrying.";
+    out property <string> schedule-note: bn ? "বার্তাটি এই ডিভাইস থেকে সময়ে পাঠানোর চেষ্টা হবে। অ্যাপ/ডিভাইস বন্ধ থাকলে বা পিয়ার তখন অনলাইন না থাকলে বার্তা ব্যর্থ হবে — অফলাইন ডেলিভারি নেই।" : "Sent from this device at the chosen time. If the app/device is off or the peer is not online then, it fails — there is no offline delivery.";
     out property <string> schedule-none: bn ? "এই চ্যাটে কোনো নির্ধারিত বার্তা নেই।" : "No scheduled messages in this chat.";
     out property <string> schedule-preset-15m: bn ? "১৫ মিনিট" : "15 min";
     out property <string> schedule-preset-1h: bn ? "১ ঘণ্টা" : "1 hour";
@@ -272,6 +306,22 @@ export global S {
     out property <string> schedule-editing: bn ? "নির্ধারিত বার্তা সম্পাদনা হচ্ছে — Schedule চাপলে নতুন লেখা ও সময় সংরক্ষিত হবে।" : "Editing a scheduled message — tap Schedule to save the new text and time.";
     out property <string> live-location-note: bn ? "লাইভ লোকেশন — GPS ফিক্স ব্যবহার করুন, অথবা স্থানাঙ্ক পেস্ট করুন (দশমিক ডিগ্রি)। GPS ফিক্স আসল নির্ভুলতাসহ শেয়ার হয়; পেস্ট করা স্থানাঙ্ক ম্যানুয়াল হিসেবে শেয়ার হয়, কখনো GPS হিসেবে নয়। শেয়ারিং সম্মতি-নির্ভর এবং মেয়াদ শেষ হয়।" : "Live location — use your GPS fix, or paste coordinates (decimal degrees). A GPS fix is shared with its real accuracy; pasted coordinates are shared as manual, never as GPS. Sharing is consent-gated and expires.";
     out property <string> use-my-location-gps: bn ? "আমার লোকেশন ব্যবহার করুন (GPS)" : "Use my location (GPS)";
+    out property <string> location-precision-exact: bn ? "সঠিক" : "Exact";
+    out property <string> location-precision-area: bn ? "এলাকা ~৫০০মি" : "Area ~500m";
+    out property <string> location-precision-city: bn ? "শহর ~৫কিমি" : "City ~5km";
+    out property <string> location-precision-note: bn ? "নির্ভুলতা পাঠানোর আগেই এই ডিভাইসে কমানো হয় — সঠিক অবস্থান ডিভাইস ছাড়ে না। GPS শেয়ার প্রতি ৩০ সেকেন্ডে আপডেট হয়; ট্রেইল শুধু গ্রহণকারীর ডিভাইসে, মেমরিতে থাকে এবং শেয়ার শেষ হলেই মুছে যায়।" : "Precision is reduced on this device before sending — the exact position never leaves it. A GPS share updates every 30 seconds; the trail lives only in the receiver's memory and is deleted when the share ends.";
+    out property <string> trail-map: bn ? "ট্রেইল ম্যাপ" : "Trail map";
+    out property <string> trail-map-note: bn ? "স্কিম্যাটিক ট্রেইল — রাস্তার ম্যাপের টাইল ডাউনলোড হয় না, তাই এই লোকেশন কোনো ম্যাপ সার্ভারে যায় না।" : "Schematic trail — no street-map tiles are downloaded, so this location is never sent to a map server.";
+    out property <string> arrival-alert-here: bn ? "এই জায়গার জন্য অ্যালার্ট চালু করুন" : "Set alert for this place";
+    out property <string> geofence-editor-title: bn ? "পৌঁছানো/ছাড়ার অ্যালার্ট সম্পাদনা" : "Arrival / leaving alert";
+    out property <string> geofence-label-placeholder: bn ? "জায়গার নাম (বাসা, অফিস) — শুধু এই ডিভাইসে" : "Place name (Home, Office) — this device only";
+    out property <string> geofence-radius-label: bn ? "ব্যাসার্ধ" : "Radius";
+    out property <string> geofence-radius-custom-placeholder: bn ? "নিজের ব্যাসার্ধ (মিটার, কমপক্ষে ২৫)" : "Custom radius (metres, at least 25)";
+    out property <string> geofence-trigger-arrive: bn ? "পৌঁছালে" : "Arrive";
+    out property <string> geofence-trigger-leave: bn ? "ছাড়লে" : "Leave";
+    out property <string> geofence-trigger-both: bn ? "দুটোই" : "Both";
+    out property <string> arrival-alert-clear: bn ? "অ্যালার্ট মুছুন" : "Clear alerts";
+    out property <string> arrival-alert-note: bn ? "পৌঁছানোর অ্যালার্ট শুধু এই ডিভাইসে হিসাব হয় — শেয়ারকারী জানবেন না অ্যালার্ট আছে, কোথায় আছে তাও না। উপরের স্থানাঙ্কই জায়গাটি।" : "Arrival alerts are computed only on this device — the sharer is not told an alert exists or where it is. The coordinates above are the place.";
     out property <string> latitude: bn ? "অক্ষাংশ" : "Latitude";
     out property <string> longitude: bn ? "দ্রাঘিমাংশ" : "Longitude";
     out property <string> duration-15-min: bn ? "১৫ মিনিট" : "15 min";
@@ -377,7 +427,7 @@ export global S {
     out property <string> channel-link-copied: bn ? "যোগদানের লিংক ক্লিপবোর্ডে কপি হয়েছে।" : "Join link copied to clipboard.";
     out property <string> channel-link-copy-failed: bn ? "কপি হয়নি — লিংকটি নির্বাচন করে নিজে কপি করুন।" : "Copy didn't work — select the link and copy it manually.";
     out property <string> channel-link-revoked: bn ? "পুরনো লিংক বাতিল হয়েছে; নতুন লিংক তৈরি হয়েছে।" : "Old link revoked; a new link was created.";
-    out property <string> channel-approved-key-sent: bn ? "অনুমোদন হয়েছে; গ্রুপ কী পাঠানো হচ্ছে (অফলাইন থাকলে হ্যান্ডশেকের পর যাবে)।" : "Approved; the group key is being sent (it waits for their handshake if they are offline).";
+    out property <string> channel-approved-key-sent: bn ? "অনুমোদন হয়েছে; গ্রুপ কী এখন অনলাইন থাকলেই পাঠানো হবে।" : "Approved; the group key is sent only while they are online now.";
     out property <string> channel-rejected: bn ? "যোগদানের অনুরোধ প্রত্যাখ্যান করা হয়েছে।" : "Join request rejected.";
     out property <string> channel-settings-saved: bn ? "চ্যানেল সেটিংস সংরক্ষিত হয়েছে।" : "Channel settings saved.";
     out property <string> channel-settings-refused: bn ? "এই পরিবর্তনের অনুমতি নেই।" : "You are not allowed to make this change.";
@@ -413,6 +463,11 @@ export global S {
     out property <string> equivocation-copy-proof: bn ? "প্রমাণ কপি করুন" : "Copy proof";
     out property <string> equivocation-share-proof: bn ? "প্রমাণ শেয়ার করুন" : "Share proof";
     out property <string> equivocation-proof-note: bn ? "প্রমাণ শেয়ার/কপি করলে দুই তালিকার সব অংশগ্রহণকারীর peer id প্রকাশ পাবে — যাকে বিশ্বাস করেন তাকেই পাঠান।" : "Copying or sharing the proof reveals every participant peer id in both lists — send it only to someone you trust.";
+    out property <string> equivocation-import-title: bn ? "কলের তালিকার প্রমাণ যাচাই করুন" : "Verify a call-list proof";
+    out property <string> equivocation-import-note: bn ? "কেউ প্রমাণ পাঠালে তার লেখা বা JSON এখানে paste করুন। যাচাই এই ডিভাইসেই হয়, কিছুই পাঠানো হয় না। প্রমাণের key এই ডিভাইসে জানা হোস্ট key-র সঙ্গে মিললেই তা ওই হোস্টের বিরুদ্ধে প্রমাণ; হোস্ট অজানা হলে ফলাফল \"নিশ্চিত নয়\" দেখাবে।" : "If someone sent you a proof, paste its text or JSON here. Verification happens on this device; nothing is sent anywhere. It only counts as proof against the host when the bundled key matches the host key this device already knows; an unknown host reads as unconfirmed.";
+    out property <string> equivocation-import-hint: bn ? "প্রমাণের লেখা বা JSON paste করুন…" : "Paste proof text or JSON…";
+    out property <string> equivocation-import-verify: bn ? "প্রমাণ যাচাই করুন" : "Verify proof";
+    out property <string> equivocation-import-clear: bn ? "মুছুন" : "Clear";
     out property <string> got-it: bn ? "বুঝেছি" : "Got it";
     out property <string> dht-discovery: bn ? "DHT আবিষ্কার" : "DHT discovery";
     out property <string> dht-discovery-note: bn ? "DHT আবিষ্কার ডিফল্টভাবে চালু। চালু থাকলে এই ডিভাইস তার সরাসরি IP ঠিকানা পাবলিক স্বাক্ষরিত রেকর্ডে প্রকাশ করে যাতে অন্যরা এন্ডপয়েন্ট আইডি দিয়ে খুঁজে পায়, এবং পিয়ার নেটওয়ার্কে যোগ দিতে চারটি DHT বুটস্ট্র্যাপ নোডে (router.bittorrent.com:6881, dht.transmissionbt.com:6881, dht.libtorrent.org:25401, relay.pkarr.org:6881) যোগাযোগ করে। কোনো কেন্দ্রীয় সার্ভার নেই, অ্যাকাউন্ট নেই, বার্তা কোথাও সংরক্ষিত হয় না — কিন্তু আপনার এন্ডপয়েন্ট আইডি জানা যে কারো কাছে আপনার সরাসরি IP দৃশ্যমান। তখন সার্ভার ছাড়াই সারা বিশ্বে এন্ডপয়েন্ট আইডি দিয়ে ডায়াল করা যায়। শুধু ইনভাইট বা LAN দিয়ে খুঁজে পাওয়া যায় এমন রাখতে বন্ধ করুন। পুনরায় চালুর পর কার্যকর হয়।" : "DHT discovery is on by default. When on, this device publishes its direct IP address in a public signed record so others can find it by endpoint ID, and it contacts the four DHT bootstrap nodes (router.bittorrent.com:6881, dht.transmissionbt.com:6881, dht.libtorrent.org:25401, relay.pkarr.org:6881) to join the peer network. No central server, no account, no messages stored anywhere — but your direct IP is visible to anyone who knows your endpoint ID. Dialing by endpoint ID then works worldwide, with no server. Turn it off to stay findable only by invite or on your LAN. Takes effect after a restart.";
@@ -452,10 +507,10 @@ export global S {
     out property <string> peer-help-heading: bn ? "পিয়ার সাহায্য (সার্ভার ছাড়া)" : "PEER HELP (NO SERVER)";
     out property <string> peer-relay-volunteer: bn ? "অন্যদের জন্য রিলে হোন" : "Relay for others";
     out property <string> peer-relay-volunteer-note: bn ? "ডিফল্টভাবে বন্ধ। চালু থাকলে কঠোর NAT-এর পেছনে আটকে থাকা আপনার যোগাযোগরা এই ডিভাইস দিয়ে এনক্রিপ্ট করা ট্রাফিক পাঠাতে পারবে — গতি ও পরিমাণ ব্যাটারি ও নেটওয়ার্ক অনুযায়ী মানিয়ে নেয়, শুধু যোগাযোগদের জন্য। আপনি বিষয়বস্তু দেখতে পারবেন না, কিন্তু দুই পাশের এন্ডপয়েন্ট আইডি, আকার ও সময় দেখবেন। ব্যাটারি ও ডেটা খরচ হবে। সঙ্গে সঙ্গে বন্ধ করা যায়।" : "Off by default. When on, your contacts stuck behind strict NAT can route encrypted traffic through this device — with speed and volume adapting to battery and network, contacts only. You cannot see content, but you do see both endpoint IDs, sizes and timing. It costs battery and data. Revocable instantly.";
-    out property <string> custody-carry: bn ? "অফলাইন বার্তা বহন করুন" : "Carry offline messages";
-    out property <string> custody-carry-note: bn ? "ডিফল্টভাবে বন্ধ। চালু থাকলে কাছের পিয়ারদের সিল করা খাম এই ডিভাইসে জমা থাকবে এবং প্রাপক কাছে এলে পৌঁছে যাবে। খাম পড়া যায় না; জায়গা ও ব্যাটারি অনুযায়ী পরিমাণ মানিয়ে নেয়।" : "Off by default. When on, this device holds sealed envelopes for nearby peers and hands them over when the recipient comes near. Envelopes cannot be read; how much is held adapts to free space and battery.";
-    out property <string> use-peer-help: bn ? "আমার বার্তায় পিয়ার সাহায্য নিন" : "Use peer help for my messages";
-    out property <string> use-peer-help-note: bn ? "ডিফল্টভাবে বন্ধ। চালু থাকলে সরাসরি পাঠানো ব্যর্থ হলে সারিতে থাকা বার্তা সম্মত পিয়ার রিলে দিয়ে যাবে, অথবা সিল করে বাহকের কাছে জমা থাকবে। বার্তা প্রাপকের রসিদ না আসা পর্যন্ত সারিতেই দেখাবে — জমা মানেই পৌঁছানো নয়।" : "Off by default. When on, a queued message whose direct send fails goes through a consenting peer relay, or is sealed and deposited with a carrier. It still shows as queued until the recipient's own receipt arrives — deposited is not delivered.";
+    out property <string> custody-carry: bn ? "অফলাইন বহন সরানো হয়েছে" : "Offline carrying removed";
+    out property <string> custody-carry-note: bn ? "Aether শুধু অনলাইন P2P: অফলাইন মেইলবক্স বা পরে পৌঁছানোর জন্য জমা নেই।" : "Aether is online-only P2P: no offline mailbox and no deposit for later delivery.";
+    out property <string> use-peer-help: bn ? "আমার বার্তায় লাইভ পিয়ার রিলে ব্যবহার করুন" : "Use live peer relay for my messages";
+    out property <string> use-peer-help-note: bn ? "ডিফল্টভাবে বন্ধ। চালু থাকলে সরাসরি পাঠানো ব্যর্থ হলে বার্তা সম্মত লাইভ পিয়ার রিলে দিয়ে যাবে, শুধু প্রাপক তখন অনলাইন থাকলে। অফলাইন থাকলে সংক্ষিপ্ত অনলাইন retry-র পর বার্তা ব্যর্থ দেখাবে — পরে পৌঁছানোর জন্য জমা থাকবে না।" : "Off by default. When on, a message whose direct send fails goes through a consenting live peer relay, only while the recipient is online now. If they are offline, it shows failed after a short online retry — it is never deposited for later delivery.";
     out property <string> typing-indicators: bn ? "টাইপিং নির্দেশক" : "Typing indicators";
     out property <string> typing-indicators-note: bn ? "চালু থাকলে অন্যরা দেখতে পারবে আপনি লিখছেন কিনা, আর আপনিও তাদের লেখা দেখতে পারবেন। বন্ধ করলে কেউ কারো টাইপিং দেখতে পারবে না। সঙ্গে সঙ্গে কার্যকর হয়।" : "When on, others can see when you are typing, and you can see when they are typing. Turn it off and nobody sees typing either way. Takes effect immediately.";
     out property <string> presence-privacy: bn ? "অনলাইন অবস্থা কে দেখতে পারবে" : "Who can see my online status";
@@ -485,7 +540,7 @@ export global S {
     out property <string> keep-chats-archived: bn ? "চ্যাট আর্কাইভেই রাখুন" : "Keep chats archived";
     out property <string> keep-chats-archived-note: bn ? "চালু থাকলে আর্কাইভ করা চ্যাটে নতুন মেসেজ এলেও তা আর্কাইভেই থাকবে, মূল তালিকায় ফিরবে না — নিজে আন-আর্কাইভ করতে হবে (Signal-এর মতো)। বন্ধ থাকলে নতুন মেসেজ এলেই চ্যাট মূল তালিকায় ফিরে আসে। নোটিফিকেশন দুই ক্ষেত্রেই একই থাকে; নোটিফিকেশন বন্ধ করতে চ্যাট মিউট করুন।" : "When on, an archived chat stays archived when a new message arrives — it does not return to the main list until you un-archive it yourself (like Signal). When off, a new message brings the chat back to the main list. Notifications are the same either way; mute the chat to silence them.";
     out property <string> strip-media-metadata: bn ? "মিডিয়ার মেটাডেটা সরান" : "Strip media metadata";
-    out property <string> strip-media-metadata-note: bn ? "চালু থাকলে ছবি/ভিডিও/অডিও পাঠানো, ফরোয়ার্ড, স্টোরি, শেয়ার বা এক্সপোর্টের আগে EXIF GPS লোকেশন, তোলার সময়, ডিভাইসের নাম ও ট্যাগ সরিয়ে দেওয়া হয় — ছবির মান একই থাকে, শুধু ঘোরানোর তথ্য (orientation) থাকে যাতে ছবি পাশ ফিরে না যায়। ডিফল্ট চালু (Signal সবসময় সরায়)। বন্ধ করলে মূল ফাইল হুবহু যাবে, লোকেশনসহ। HEIC/AVIF ছবির EXIF/XMP-ও সরানো হয়। সৎ সীমা: ডকুমেন্ট ফাইলের ভেতরের মেটাডেটা এখনো সরানো হয় না।" : "When on, EXIF GPS location, capture time, device name and tags are removed from photos, videos and audio before sending, forwarding, posting a story, sharing or exporting — quality is unchanged, only the orientation is kept so photos do not turn sideways. On by default (Signal always strips). When off, the original file goes exactly as picked, location included. HEIC/AVIF EXIF/XMP is stripped too. Honest limit: metadata inside document files is not stripped yet.";
+    out property <string> strip-media-metadata-note: bn ? "চালু থাকলে ছবি/ভিডিও/অডিও পাঠানো, ফরোয়ার্ড, স্টোরি, শেয়ার বা এক্সপোর্টের আগে EXIF GPS লোকেশন, তোলার সময়, ডিভাইসের নাম ও ট্যাগ সরিয়ে দেওয়া হয় — ছবির মান একই থাকে, শুধু ঘোরানোর তথ্য (orientation) থাকে যাতে ছবি পাশ ফিরে না যায়। ডিফল্ট চালু (Signal সবসময় সরায়)। বন্ধ করলে মূল ফাইল হুবহু যাবে, লোকেশনসহ। HEIC/AVIF ছবির EXIF/XMP-ও সরানো হয়। PDF ও Office ডকুমেন্টের (docx/xlsx/pptx/odt, পুরনো doc/xls/ppt) লেখক, কোম্পানি, তৈরি/বদলের সময়, থাম্বনেইল ও প্রিন্টার তথ্যও সরানো হয়। এনক্রিপ্ট করা PDF/ডকুমেন্ট নিরাপদে পরিষ্কার করা যায় না বলে পাঠানো আটকে যাবে — তখন এই সেটিং বন্ধ করে পাঠাতে হবে।" : "When on, EXIF GPS location, capture time, device name and tags are removed from photos, videos and audio before sending, forwarding, posting a story, sharing or exporting — quality is unchanged, only the orientation is kept so photos do not turn sideways. On by default (Signal always strips). When off, the original file goes exactly as picked, location included. HEIC/AVIF EXIF/XMP is stripped too. PDF and Office documents (docx/xlsx/pptx/odt, legacy doc/xls/ppt) also lose author, company, creation/modification times, thumbnails and printer info. An encrypted PDF/document cannot be cleaned safely, so sending it is refused — turn this setting off to send it as-is.";
     out property <string> unarchive: bn ? "আন-আর্কাইভ" : "Unarchive";
     out property <string> incognito-keyboard-note: bn ? "চালু থাকলে অ্যাপ কীবোর্ডকে অনুরোধ করে এই অ্যাপে লেখা থেকে কিছু না শিখতে (Signal-এর ইনকগনিটো কীবোর্ড)। Gboard-এর মতো কীবোর্ড এটা মানে এবং ইনকগনিটো আইকন দেখায়; যেসব কীবোর্ড এই অনুরোধ উপেক্ষা করে, সেগুলো শিখতেই থাকবে — কোনো অ্যাপই তা জোর করে থামাতে পারে না।" : "When on, the app asks the keyboard not to learn from what you type here (Signal's incognito keyboard). Keyboards like Gboard honour this and show an incognito icon; a keyboard that ignores the request will keep learning — no app can force it to stop.";
     out property <string> app-lock-heading: bn ? "স্ক্রিন লক" : "Screen lock";
@@ -539,7 +594,7 @@ export global S {
     out property <string> username-current: bn ? "আপনার ব্যবহারকারীর নাম:" : "Your username:";
     out property <string> prekeys-heading: bn ? "প্রিকি" : "PREKEYS";
     out property <string> prekeys-title: bn ? "স্বাক্ষরিত ও একবারের প্রিকি" : "Signed & one-time prekeys";
-    out property <string> prekeys-note: bn ? "আপনি অফলাইন থাকলেও যোগাযোগরা যাতে এনক্রিপ্ট করা সেশন শুরু করতে পারে, সেজন্য প্রিকি থাকে। কোনো সার্ভার নেই: স্বাক্ষরিত প্রিকির বিজ্ঞাপন DHT-তে যায় (DHT চালু থাকলে), আর বান্ডল সরাসরি যোগাযোগের কাছ থেকে আসে। একবারের প্রিকি ব্যবহার হলেই মুছে যায়।" : "Prekeys let contacts start an encrypted session while you are offline. There is no server: the signed-prekey advertisement goes to the DHT (when DHT discovery is on), and bundles are fetched directly from the contact. A one-time prekey is deleted as soon as it is used.";
+    out property <string> prekeys-note: bn ? "প্রিকি অনলাইন থাকা যোগাযোগের সঙ্গে এনক্রিপ্ট করা সেশন শুরু করতে সাহায্য করে। কোনো সার্ভার বা অফলাইন মেইলবক্স নেই। একবারের প্রিকি ব্যবহার হলেই মুছে যায়।" : "Prekeys help start an encrypted session with a contact who is online now. There is no server and no offline mailbox. A one-time prekey is deleted as soon as it is used.";
     out property <string> linked-devices-heading: bn ? "লিংক করা ডিভাইস" : "LINKED DEVICES";
     out property <string> linked-devices-title: bn ? "আপনার ডিভাইসসমূহ" : "Your devices";
     out property <string> link-device: bn ? "ডিভাইস লিংক করুন" : "Link a device";
@@ -616,5 +671,6 @@ export global S {
     out property <string> gallery-no-files: bn ? "এই চ্যাটে এখনো কোনো ফাইল নেই।" : "No files in this chat yet.";
     out property <string> gallery-no-links: bn ? "এই চ্যাটে এখনো কোনো লিংক শেয়ার হয়নি।" : "No links shared in this chat yet.";
     out property <string> gallery-not-downloaded: bn ? "ডাউনলোড হয়নি" : "Not downloaded";
+    out property <string> gallery-show-more: bn ? "আরও দেখান" : "Show more";
     out property <string> gallery-copy-hint: bn ? "কপি করতে লিংকে ট্যাপ করুন" : "Tap a link to copy it";
 }

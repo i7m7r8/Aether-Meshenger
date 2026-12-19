@@ -141,6 +141,26 @@ impl HybridKemKeypair {
         self.x25519_secret.clone()
     }
 
+    /// Static X25519 DH with a peer's KEM public key: both sides
+    /// derive the same secret with no ciphertext to transmit.
+    /// Used only where a hybrid KEM ciphertext cannot fit (the
+    /// SOS DHT mailbox: a BEP 44 record is 1000 bytes, an ML-KEM
+    /// ciphertext alone is larger). This half is **not**
+    /// post-quantum and has no forward secrecy — callers must
+    /// derive a purpose-bound key from it and never use it as a
+    /// session key; authenticity still comes from signatures.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a low-order peer public key.
+    pub fn static_dh(&self, peer_public: &HybridKemPublicKey) -> Result<[u8; 32]> {
+        let shared = self
+            .x25519_secret
+            .diffie_hellman(&X25519PublicKey::from(peer_public.x25519));
+        check_contributory(&shared)?;
+        Ok(*shared.as_bytes())
+    }
+
     /// Restore a keypair from secret bytes produced by
     /// [`HybridKemKeypair::mlkem_secret_bytes`] (the 64-byte seed) and
     /// [`HybridKemKeypair::x25519_secret_bytes`]. Both public halves

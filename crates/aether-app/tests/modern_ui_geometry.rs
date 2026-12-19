@@ -16,7 +16,7 @@
 //! bubbles, verified pill, Add Contact, toggles, section
 //! accents); teal #00D09C (presence / verified / seen). "Content" is anything not near-white.
 
-use aether::{AppWindow, ChatItem, MessageItem, PollOptionItem};
+use aether::{AppWindow, ChatItem, MessageItem, PollOptionItem, VoiceChapterItem};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 #[derive(Default, Debug)]
@@ -143,6 +143,9 @@ fn message(id: &str, sender: &str, text: &str, is_mine: bool, status: &str) -> M
         expiry_hint: SharedString::from(""),
         download_progress: -1.0,
         voice_waveform: ModelRc::new(VecModel::from(Vec::<f32>::new())),
+        voice_chapters: ModelRc::new(VecModel::from(Vec::<VoiceChapterItem>::new())),
+        voice_chapter_note: SharedString::from(""),
+        voice_chapters_ready: true,
         poll_options: ModelRc::new(VecModel::from(Vec::<PollOptionItem>::new())),
         poll_closed: false,
         poll_can_close: false,
