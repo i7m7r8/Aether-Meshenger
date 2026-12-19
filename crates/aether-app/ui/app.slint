@@ -741,6 +741,11 @@ export component AppWindow inherits Window {
     in-out property <string> call-peer-initial: "";
     in-out property <bool> call-video-swapped: false;
     in-out property <string> message-input: "";
+    // Signal composer state: true only when the draft holds
+    // non-whitespace (Rust keeps it in step on every edit and
+    // programmatic load). Whitespace-only keeps the mic/camera
+    // row, exactly like Signal, instead of offering Send.
+    in-out property <bool> composer-sendable: false;
     in-out property <string> search-text: "";
     // --- Telegram round: folders, pins, schedule, search, location ---
     in-out property <string> folder-filter: "";
@@ -777,7 +782,7 @@ export component AppWindow inherits Window {
     in-out property <string> location-lon: "";
     // Sender-side share precision: 0 exact, 1 area ~500m,
     // 2 city ~5km. Snapped on-device before sending.
-    in-out property <int> location-precision: 0;
+    in-out property <int> location-precision: 1; // Area ~500m default; Exact is explicit opt-in
     // Geofence editor (receiver-local, never sent): place
     // label, radius chip in metres (custom text overrides
     // when non-empty), trigger 0 arrive / 1 leave / 2 both.
@@ -792,6 +797,12 @@ export component AppWindow inherits Window {
     // turning off deletes every saved trail). Rust owns it.
     in-out property <bool> trail-persistence-enabled: false;
     in-out property <[SavedTrailItem]> saved-trail-items: [];
+    // GPX export privacy choices. Defaults are the private
+    // ones: area ~500m (1), no timestamps, trim both ends
+    // 250 m. Exact/times/keep-ends are explicit opt-ins.
+    in-out property <int> gpx-precision: 1;
+    in-out property <bool> gpx-include-timestamps: false;
+    in-out property <int> gpx-trim-m: 250;
     // Poll creation panel: question + up to four options
     // (options 3 and 4 optional; polls are single-choice).
     in-out property <bool> show-poll-panel: false;
@@ -946,6 +957,10 @@ export component AppWindow inherits Window {
     // carried/waiting summary + nearby helper rows from Rust.
     in-out property <string> relay-summary: "";
     in-out property <string> dht-storage-health: "";
+    // Story DHT health line (queued/published/retry/re-seed
+    // state of story deposits) from Rust's encrypted outbox;
+    // measured counts only, never invented replication.
+    in-out property <string> story-dht-health: "";
     // DHT storage health line (replication / re-seed state)
     // from Rust's seed keeper; never invented counts.
     in-out property <[RelayHelperItem]> relay-helpers: [];
@@ -1022,6 +1037,12 @@ export component AppWindow inherits Window {
     // Message sheet target reuses `more-actions-for` (msg id);
     // `sheet-msg-mine` gates Edit/Delete rows in the sheet.
     property <bool> sheet-msg-mine: false;
+    // Tombstone: sheet offers only Delete for me (clear the
+    // placeholder locally), never edit/react/reply.
+    property <bool> sheet-msg-deleted: false;
+    // Two-tap delete confirm: "" | "me" | "all". First tap
+    // arms the row, second tap fires; closing disarms.
+    property <string> sheet-delete-armed: "";
     // Own queued message: sheet offers Send now (force retry).
     property <bool> sheet-msg-queued: false;
     // Message journey sheet (long-press -> Message journey):
@@ -1436,6 +1457,8 @@ export component AppWindow inherits Window {
     callback canvas-clear();
     // Image export: "save-png" / "share-png" / "save-svg".
     callback canvas-export(string);
+    // SVG import: pick a file, its strokes join the board.
+    callback canvas-import-svg();
     // Theme / language (Appearance in Settings): persist
     // immediately in Rust, never via the Save button.
     callback theme-changed(bool);
@@ -1509,6 +1532,7 @@ export component AppWindow inherits Window {
     callback edit-message(string);
     callback cancel-edit();
     callback delete-message(string);
+    callback delete-message-for-me(string);
     callback forward-message(string);
     callback cancel-forward();
     callback forward-to-chat(string, string);
@@ -1580,6 +1604,9 @@ export component AppWindow inherits Window {
     callback set-trail-persistence(bool);
     callback remove-saved-trail(string);
     callback clear-saved-trails();
+    // Export a trail as GPX: (share id, saved?, share?).
+    // Privacy choices ride the gpx-* properties above.
+    callback export-trail-gpx(string, bool, bool);
     callback pick-video-note();
     callback play-video-note(string);
     callback import-sticker-pack();
@@ -2885,7 +2912,7 @@ export component AppWindow inherits Window {
                             // Forward / Pin) so the list stays clean
                             // at 360px — no three-button strip per
                             // message any more.
-                            if msg.is-mine && !msg.deleted: Rectangle {
+                            if msg.is-mine: Rectangle {
                                 width: 32px;
                                 height: 40px;
                                 background: transparent;
@@ -2893,7 +2920,7 @@ export component AppWindow inherits Window {
                                 TouchArea {
                                     accessible-role: button;
                                     accessible-label: S.more-actions;
-                                    accessible-action-default => { sheet-msg-mine = msg.is-mine; sheet-msg-queued = msg.is-mine && msg.status == "queued"; more-actions-for = msg.id; } clicked => { sheet-msg-mine = msg.is-mine; sheet-msg-queued = msg.is-mine && msg.status == "queued"; more-actions-for = msg.id; } }
+                                    accessible-action-default => { sheet-msg-mine = msg.is-mine; sheet-msg-deleted = msg.deleted; sheet-delete-armed = ""; sheet-msg-queued = msg.is-mine && msg.status == "queued"; more-actions-for = msg.id; } clicked => { sheet-msg-mine = msg.is-mine; sheet-msg-deleted = msg.deleted; sheet-delete-armed = ""; sheet-msg-queued = msg.is-mine && msg.status == "queued"; more-actions-for = msg.id; } }
                             }
                             Rectangle {
                                 // Signal bubbles: own = accent blue
@@ -2919,9 +2946,11 @@ export component AppWindow inherits Window {
                                     threshold: 64px;
                                     threshold-crossed => { root.haptic-feedback("tick"); }
                                     long-pressed => {
-                                        if (!msg.deleted) {
+                                        {
                                             root.haptic-feedback("long-press");
                                             sheet-msg-mine = msg.is-mine;
+                                            sheet-msg-deleted = msg.deleted;
+                                            sheet-delete-armed = "";
                                             sheet-msg-queued = msg.is-mine && msg.status == "queued";
                                             more-actions-for = msg.id;
                                         }
@@ -3271,7 +3300,7 @@ export component AppWindow inherits Window {
                                     }
                                 }
                             }
-                            if !msg.is-mine && !msg.deleted: Rectangle {
+                            if !msg.is-mine: Rectangle {
                                 width: 32px;
                                 height: 40px;
                                 background: transparent;
@@ -3279,7 +3308,7 @@ export component AppWindow inherits Window {
                                 TouchArea {
                                     accessible-role: button;
                                     accessible-label: S.more-actions;
-                                    accessible-action-default => { sheet-msg-mine = msg.is-mine; sheet-msg-queued = msg.is-mine && msg.status == "queued"; more-actions-for = msg.id; } clicked => { sheet-msg-mine = msg.is-mine; sheet-msg-queued = msg.is-mine && msg.status == "queued"; more-actions-for = msg.id; } }
+                                    accessible-action-default => { sheet-msg-mine = msg.is-mine; sheet-msg-deleted = msg.deleted; sheet-delete-armed = ""; sheet-msg-queued = msg.is-mine && msg.status == "queued"; more-actions-for = msg.id; } clicked => { sheet-msg-mine = msg.is-mine; sheet-msg-deleted = msg.deleted; sheet-delete-armed = ""; sheet-msg-queued = msg.is-mine && msg.status == "queued"; more-actions-for = msg.id; } }
                             }
                         }
                         if msg.seen-label != "": HorizontalLayout {
@@ -3761,6 +3790,17 @@ export component AppWindow inherits Window {
                             }
                             if trail.has-map: Image { source: trail.map; width: parent.width; height: parent.width / 2; image-fit: contain; accessible-label: trail.map-note; }
                             if trail.has-map: Text { text: trail.map-note; font-size: 10px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                for action in [{share: false, label: S.gpx-save}, {share: true, label: S.gpx-share}]: Rectangle {
+                                    horizontal-stretch: 1; height: 44px; background: col-btn; border-radius: 22px; min-width: 0px;
+                                    Text { text: action.label; font-size: 11px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+                                    TouchArea {
+                                        accessible-role: button;
+                                        accessible-label: action.label + ": " + trail.label;
+                                        accessible-action-default => { root.export-trail-gpx(trail.id, true, action.share); } clicked => { root.export-trail-gpx(trail.id, true, action.share); } }
+                                }
+                            }
                         }
                         if saved-trail-items.length > 0: Rectangle {
                             height: 44px; background: col-btn; border-radius: 22px;
@@ -3769,6 +3809,63 @@ export component AppWindow inherits Window {
                                 accessible-role: button;
                                 accessible-label: S.saved-trails-clear;
                                 accessible-action-default => { root.clear-saved-trails(); } clicked => { root.clear-saved-trails(); } }
+                        }
+                        Rectangle { height: 1px; background: col-hairline; }
+                        Text { text: S.gpx-export-title; font-size: 12px * Theme.font-scale; color: col-text; wrap: word-wrap; }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            for chip in [{code: 0, label: S.location-precision-exact}, {code: 1, label: S.location-precision-area}, {code: 2, label: S.location-precision-city}]: Rectangle {
+                                horizontal-stretch: 1; height: 44px; min-width: 0px;
+                                background: gpx-precision == chip.code ? col-accent : col-btn;
+                                border-radius: 22px;
+                                Text { text: chip.label; font-size: 12px * Theme.font-scale; color: gpx-precision == chip.code ? col-on-accent : col-on-chip; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+                                TouchArea {
+                                    accessible-role: button;
+                                    accessible-label: S.gpx-export-title + " " + chip.label;
+                                    accessible-checked: gpx-precision == chip.code;
+                                    accessible-action-default => { gpx-precision = chip.code; } clicked => { gpx-precision = chip.code; } }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            for chip in [{on: false, label: S.gpx-no-times}, {on: true, label: S.gpx-with-times}]: Rectangle {
+                                horizontal-stretch: 1; height: 44px; min-width: 0px;
+                                background: gpx-include-timestamps == chip.on ? col-accent : col-btn;
+                                border-radius: 22px;
+                                Text { text: chip.label; font-size: 12px * Theme.font-scale; color: gpx-include-timestamps == chip.on ? col-on-accent : col-on-chip; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+                                TouchArea {
+                                    accessible-role: button;
+                                    accessible-label: S.gpx-export-title + " " + chip.label;
+                                    accessible-checked: gpx-include-timestamps == chip.on;
+                                    accessible-action-default => { gpx-include-timestamps = chip.on; } clicked => { gpx-include-timestamps = chip.on; } }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            for chip in [{code: 0, label: S.gpx-trim-none}, {code: 250, label: S.gpx-trim-250}, {code: 1000, label: S.gpx-trim-1km}]: Rectangle {
+                                horizontal-stretch: 1; height: 44px; min-width: 0px;
+                                background: gpx-trim-m == chip.code ? col-accent : col-btn;
+                                border-radius: 22px;
+                                Text { text: chip.label; font-size: 11px * Theme.font-scale; color: gpx-trim-m == chip.code ? col-on-accent : col-on-chip; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+                                TouchArea {
+                                    accessible-role: button;
+                                    accessible-label: S.gpx-export-title + " " + chip.label;
+                                    accessible-checked: gpx-trim-m == chip.code;
+                                    accessible-action-default => { gpx-trim-m = chip.code; } clicked => { gpx-trim-m = chip.code; } }
+                            }
+                        }
+                        Text { text: S.gpx-export-note; font-size: 11px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        for loc in live-locations: HorizontalLayout {
+                            spacing: 6px;
+                            Text { text: loc.peer-name; font-size: 12px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; overflow: elide; }
+                            for action in [{share: false, label: S.gpx-save}, {share: true, label: S.gpx-share}]: Rectangle {
+                                width: 88px; height: 44px; background: col-btn; border-radius: 22px;
+                                Text { text: action.label; font-size: 11px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+                                TouchArea {
+                                    accessible-role: button;
+                                    accessible-label: action.label + ": " + loc.peer-name;
+                                    accessible-action-default => { root.export-trail-gpx(loc.share-id, false, action.share); } clicked => { root.export-trail-gpx(loc.share-id, false, action.share); } }
+                            }
                         }
                     }
                     if show-poll-panel: VerticalLayout {
@@ -3975,32 +4072,66 @@ export component AppWindow inherits Window {
                     }
                     HorizontalLayout {
                         spacing: 6px;
+                        // Signal: + and the mic/send circle stay
+                        // bottom-aligned as the pill grows.
+                        cross-axis-alignment: end;
                         Rectangle {
                             width: 44px;
                             height: 48px;
                             background: transparent;
-                            Icon { name: "plus"; size: 24px; tint: attach-open ? col-accent-text : col-text2; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+                            // + rotates to an x while the tray is
+                            // open, like Signal's attach button.
+                            Icon { name: "plus"; size: 24px; tint: attach-open ? col-accent-text : col-text2; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; transform-rotation: attach-open ? 45deg : 0deg; animate transform-rotation { duration: Theme.motion-fast; } }
                             TouchArea {
                                 accessible-role: button;
                                 accessible-label: S.a11y-attach;
                                 accessible-action-default => { attach-open = !attach-open; composer-emoji-open = false; } clicked => { attach-open = !attach-open; composer-emoji-open = false; } }
                         }
                         Rectangle {
+                            // Signal pill: emoji inside-left, text,
+                            // camera inside-right while there is
+                            // nothing to send; the pill grows with
+                            // wrapped lines (capped, then the field
+                            // scrolls) and its corner radius
+                            // relaxes as it grows.
                             horizontal-stretch: 1;
-                            height: 48px;
+                            height: min(max(message-field.preferred-height + 28px, 48px), 140px);
+                            animate height { duration: Theme.motion-fast; }
                             background: col-raised;
-                            border-radius: 24px;
+                            border-radius: self.height > 56px ? 18px : 24px;
                             min-width: 0px;
-                            Text { text: S.message-hint; x: 16px; font-size: 16px * Theme.font-scale; color: col-muted; visible: message-input == ""; height: parent.height; vertical-alignment: center; }
+                            Rectangle {
+                                width: 44px; height: 48px; y: parent.height - 48px; background: transparent;
+                                Icon { name: "smile"; size: 24px; tint: composer-emoji-open ? col-accent-text : col-text2; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+                                TouchArea {
+                                    accessible-role: button;
+                                    accessible-label: S.a11y-emoji-picker;
+                                    accessible-action-default => { composer-emoji-open = !composer-emoji-open; attach-open = false; } clicked => { composer-emoji-open = !composer-emoji-open; attach-open = false; } }
+                            }
+                            if !composer-sendable && !voice-recording: Rectangle {
+                                width: 44px; height: 48px; x: parent.width - 44px; y: parent.height - 48px; background: transparent;
+                                Icon { name: "camera"; size: 24px; tint: col-text2; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+                                TouchArea {
+                                    accessible-role: button;
+                                    accessible-label: S.a11y-camera;
+                                    accessible-action-default => { root.pick-media(); } clicked => { root.pick-media(); } }
+                            }
+                            Text { text: S.message-hint; x: 44px; y: 14px; font-size: 16px * Theme.font-scale; color: col-muted; visible: message-input == ""; }
                             message-field := TextInput {
-                                x: 16px;
-                                width: parent.width - 32px;
-                                height: parent.height;
+                                x: 44px;
+                                y: 14px;
+                                width: parent.width - 44px - (!composer-sendable && !voice-recording ? 44px : 16px);
+                                height: parent.height - 28px;
                                 min-width: 0px;
+                                // Multiline like Signal: Enter
+                                // inserts a newline, only the send
+                                // circle sends.
+                                single-line: false;
+                                wrap: word-wrap;
                                 text <=> message-input;
                                 font-size: 16px * Theme.font-scale;
                                 color: col-text;
-                                vertical-alignment: center;
+                                vertical-alignment: top;
                                 selection-background-color: col-accent;
                                 selection-foreground-color: col-on-accent;
                                 edited => { root.notify-typing(message-input != ""); root.compose-draft-changed(message-input, self.cursor-position-byte-offset, self.anchor-position-byte-offset); }
@@ -4012,18 +4143,7 @@ export component AppWindow inherits Window {
                                 // visual position; the byte
                                 // offsets are what Rust needs.
                                 cursor-position-changed(cursor-pos) => { root.compose-draft-changed(message-input, self.cursor-position-byte-offset, self.anchor-position-byte-offset); }
-                                accepted => { if current-chat != "" && message-input != "" { root.haptic-feedback("confirm"); root.send-message(message-input); message-input = ""; translate-chips = []; } }
                             }
-                        }
-                        Rectangle {
-                            width: 44px;
-                            height: 48px;
-                            background: transparent;
-                            Icon { name: "smile"; size: 24px; tint: composer-emoji-open ? col-accent-text : col-text2; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
-                            TouchArea {
-                                accessible-role: button;
-                                accessible-label: S.a11y-emoji-picker;
-                                accessible-action-default => { composer-emoji-open = !composer-emoji-open; attach-open = false; } clicked => { composer-emoji-open = !composer-emoji-open; attach-open = false; } }
                         }
                         Rectangle {
                             // Send circle when there is text, mic
@@ -4034,13 +4154,13 @@ export component AppWindow inherits Window {
                             background: voice-recording ? col-danger-bg : col-accent;
                             border-radius: 24px;
                             animate background { duration: Theme.motion-fast; }
-                            Icon { name: voice-recording ? "stop" : message-input == "" ? "mic" : "send"; size: 22px; tint: col-on-accent; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
+                            Icon { name: voice-recording ? "stop" : composer-sendable ? "send" : "mic"; size: 22px; tint: col-on-accent; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; }
                             TouchArea {
                                 accessible-role: button;
-                                accessible-label: voice-recording ? S.stop : message-input == "" ? S.a11y-voice-message : S.send;
-                                accessible-action-default => { if message-input == "" { root.pick-voice(); } else { if current-chat != "" { root.haptic-feedback("confirm"); root.send-message(message-input); message-input = ""; translate-chips = []; } } }
+                                accessible-label: voice-recording ? S.stop : composer-sendable ? S.send : S.a11y-voice-message;
+                                accessible-action-default => { if !composer-sendable { root.pick-voice(); } else { if current-chat != "" { root.haptic-feedback("confirm"); root.send-message(message-input); message-input = ""; composer-sendable = false; translate-chips = []; } } }
                                 clicked => {
-                                    if message-input == "" { root.pick-voice(); } else { if current-chat != "" { root.haptic-feedback("confirm"); root.send-message(message-input); message-input = ""; translate-chips = []; } }
+                                    if !composer-sendable { root.pick-voice(); } else { if current-chat != "" { root.haptic-feedback("confirm"); root.send-message(message-input); message-input = ""; composer-sendable = false; translate-chips = []; } }
                                 }
                             }
                         }
@@ -8953,6 +9073,9 @@ export component AppWindow inherits Window {
                 Text { text: S.dht-storage; font-size: 17px * Theme.font-scale; font-weight: 700; color: col-text; wrap: word-wrap; }
                 Text { text: dht-storage-health; font-size: 14px * Theme.font-scale; color: col-text; wrap: word-wrap; accessible-role: text; accessible-label: S.dht-storage + ". " + dht-storage-health; }
                 Text { text: S.dht-storage-note; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                Text { text: S.story-dht-health; font-size: 17px * Theme.font-scale; font-weight: 700; color: col-text; wrap: word-wrap; }
+                Text { text: story-dht-health; font-size: 14px * Theme.font-scale; color: col-text; wrap: word-wrap; accessible-role: text; accessible-label: S.story-dht-health + ". " + story-dht-health; }
+                Text { text: S.story-dht-health-note; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                 if relay-helpers.length == 0: Text { text: S.relay-map-empty; font-size: 14px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                 for helper in relay-helpers: Rectangle {
                     height: 64px; border-radius: 12px; background: col-surface;
@@ -9125,6 +9248,15 @@ export component AppWindow inherits Window {
                         accessible-action-default => { root.canvas-export(action.kind); } clicked => { root.canvas-export(action.kind); } }
                 }
             }
+            // SVG import: a picked drawing's strokes join
+            // this board as the importer's own strokes.
+            Rectangle {
+                height: 44px; background: col-raised; border-radius: 22px;
+                Text { text: S.whiteboard-import-svg; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                TouchArea {
+                    accessible-role: button; accessible-label: S.whiteboard-import-svg;
+                    accessible-action-default => { root.canvas-import-svg(); } clicked => { root.canvas-import-svg(); } }
+            }
             Text { text: S.whiteboard-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
         }
     }
@@ -9134,9 +9266,12 @@ export component AppWindow inherits Window {
     // that overflowed 360px. Every callback is the existing one.
     if more-actions-for != "": BottomSheet {
         width: root.width; height: root.height;
-        sheet-height: sheet-msg-queued ? 522px : (sheet-msg-mine ? 470px : 366px);
-        closed => { more-actions-for = ""; }
-        HorizontalLayout {
+        // Rows are 52px: tombstone = delete-for-me + note;
+        // otherwise reaction strip + action rows + both
+        // delete rows (own) or delete-for-me only (peer).
+        sheet-height: sheet-msg-deleted ? 176px : (sheet-msg-queued ? 614px : (sheet-msg-mine ? 562px : 458px));
+        closed => { more-actions-for = ""; sheet-delete-armed = ""; }
+        if !sheet-msg-deleted: HorizontalLayout {
             alignment: center; spacing: 2px;
             padding-top: 2px; padding-bottom: 6px;
             for emoji in active-reaction-emoji: Rectangle {
@@ -9149,14 +9284,24 @@ export component AppWindow inherits Window {
                     accessible-action-default => { root.react-to-message(more-actions-for, emoji); more-actions-for = ""; } clicked => { root.react-to-message(more-actions-for, emoji); more-actions-for = ""; } }
             }
         }
-        if sheet-msg-queued: ActionRow { icon: "send"; label: S.send-now; clicked => { root.send-now-message(more-actions-for); more-actions-for = ""; } }
-        ActionRow { icon: "reply"; label: S.reply; clicked => { root.set-reply(more-actions-for); more-actions-for = ""; } }
-        if sheet-msg-mine: ActionRow { icon: "edit"; label: S.edit; clicked => { root.edit-message(more-actions-for); more-actions-for = ""; } }
-        ActionRow { icon: "forward"; label: S.forward; clicked => { root.forward-message(more-actions-for); more-actions-for = ""; } }
-        ActionRow { icon: "pin"; label: S.pin; clicked => { root.pin-message(more-actions-for); more-actions-for = ""; } }
-        ActionRow { icon: "clock"; label: S.message-journey; clicked => { root.open-message-journey(more-actions-for); more-actions-for = ""; } }
-        ActionRow { icon: "translate"; label: S.translate-helper; clicked => { root.open-translate-helper(more-actions-for); more-actions-for = ""; } }
-        if sheet-msg-mine: ActionRow { icon: "trash"; label: S.delete; danger: true; clicked => { root.delete-message(more-actions-for); more-actions-for = ""; } }
+        if sheet-msg-queued && !sheet-msg-deleted: ActionRow { icon: "send"; label: S.send-now; clicked => { root.send-now-message(more-actions-for); more-actions-for = ""; } }
+        if !sheet-msg-deleted: ActionRow { icon: "reply"; label: S.reply; clicked => { root.set-reply(more-actions-for); more-actions-for = ""; } }
+        if sheet-msg-mine && !sheet-msg-deleted: ActionRow { icon: "edit"; label: S.edit; clicked => { root.edit-message(more-actions-for); more-actions-for = ""; } }
+        if !sheet-msg-deleted: ActionRow { icon: "forward"; label: S.forward; clicked => { root.forward-message(more-actions-for); more-actions-for = ""; } }
+        if !sheet-msg-deleted: ActionRow { icon: "pin"; label: S.pin; clicked => { root.pin-message(more-actions-for); more-actions-for = ""; } }
+        if !sheet-msg-deleted: ActionRow { icon: "clock"; label: S.message-journey; clicked => { root.open-message-journey(more-actions-for); more-actions-for = ""; } }
+        if !sheet-msg-deleted: ActionRow { icon: "translate"; label: S.translate-helper; clicked => { root.open-translate-helper(more-actions-for); more-actions-for = ""; } }
+        // Delete for me: any message, tombstones included.
+        // Two-tap confirm; syncs to own linked devices only.
+        ActionRow { icon: "trash"; danger: true;
+            label: sheet-delete-armed == "me" ? S.delete-for-me + " — " + S.delete-confirm-tap : S.delete-for-me;
+            clicked => { if (sheet-delete-armed == "me") { root.delete-message-for-me(more-actions-for); more-actions-for = ""; sheet-delete-armed = ""; } else { sheet-delete-armed = "me"; } } }
+        // Delete for everyone: own, not-yet-deleted only.
+        if sheet-msg-mine && !sheet-msg-deleted: ActionRow { icon: "trash"; danger: true;
+            label: sheet-delete-armed == "all" ? S.delete-for-all + " — " + S.delete-confirm-tap : S.delete-for-all;
+            clicked => { if (sheet-delete-armed == "all") { root.delete-message(more-actions-for); more-actions-for = ""; sheet-delete-armed = ""; } else { sheet-delete-armed = "all"; } } }
+        Text { text: S.delete-for-me-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap;
+            x: 20px; width: root.width - 40px; height: 40px; }
     }
     // Message journey: honest delivery-path timeline. Dots are
     // recorded events only — done (check), current (clock),

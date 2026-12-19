@@ -32,7 +32,8 @@ use aether_messaging::whiteboard::{
 
 use crate::{
     AppState, AppWindow, CanvasStrokeItem, conversation_members, fan_out_envelope, is_bn,
-    now_millis, open_conversation_id, send_envelope_to_peer,
+    local_file_from_picked, now_millis, open_conversation_id, run_picker_blocking,
+    send_envelope_to_peer,
 };
 
 /// Encrypted-store key for the canvas book.
@@ -428,6 +429,110 @@ fn export_board(state: &Arc<AppState>, weak: &Weak<AppWindow>, kind: &str) {
     });
 }
 
+/// Import an SVG file onto the open board: pick, parse
+/// (safe subset — see `whiteboard_import_app`), then apply
+/// every stroke locally as our own and fan the segments
+/// out like a hand-drawn stroke. Picker + parse + fan-out
+/// run on a background thread; the status line reports how
+/// many strokes landed and how many unsupported elements
+/// (text/image/script/…) were skipped, EN+BN. Cancelling
+/// the picker changes nothing. The conversation is the one
+/// open at tap time, even if the overlay closes meanwhile.
+fn import_svg(state: &Arc<AppState>, weak: &Weak<AppWindow>) {
+    let Some(conversation_id) = open_conversation_id(state) else {
+        return;
+    };
+    let state = state.clone();
+    let weak = weak.clone();
+    std::thread::spawn(move || {
+        let bn = is_bn(&state);
+        let outcome = (|| -> Result<Option<String>, String> {
+            let dialog = robius_file_picker::FileDialog::new().add_filter("SVG drawing", &["svg"]);
+            let local = run_picker_blocking(|tx| {
+                dialog.pick_file(move |result| {
+                    let _ = tx.send(local_file_from_picked(result));
+                })
+            })
+            .map_err(|e| {
+                if bn {
+                    format!("SVG ফাইল খোলা যায়নি: {e}")
+                } else {
+                    format!("Could not open an SVG file: {e}")
+                }
+            })?;
+            let Some(local) = local else {
+                return Ok(None);
+            };
+            let text = crate::whiteboard_import_app::read_svg_file(local.path(), bn)?;
+            let imported = crate::whiteboard_import_app::parse_svg_import(&text)
+                .map_err(|error| error.text(bn))?;
+            let stroke_count = imported.strokes.len();
+            let skipped = imported.skipped;
+            let started = now_millis();
+            let ops: Vec<CanvasOp> = {
+                let _guard = BOOK_LOCK.lock();
+                let mut book = load_book(&state);
+                let epoch = book.board(conversation_id).map_or(0, |board| board.epoch);
+                let mut ops = Vec::new();
+                for (index, stroke) in imported.strokes.into_iter().enumerate() {
+                    ops.extend(segment_ops(
+                        conversation_id,
+                        Uuid::new_v4(),
+                        &state.local_peer_id,
+                        epoch,
+                        stroke.color,
+                        stroke.width,
+                        &stroke.points,
+                        started + u64::try_from(index).unwrap_or(0),
+                    ));
+                }
+                for op in &ops {
+                    book.apply(&state.local_peer_id, op);
+                }
+                save_book(&state, &book);
+                ops
+            };
+            for op in &ops {
+                fan_out_op(&state, op);
+            }
+            Ok(Some(if bn {
+                if skipped > 0 {
+                    format!(
+                        "SVG থেকে {stroke_count}টি স্ট্রোক যোগ হয়েছে; {skipped}টি উপাদান (লেখা/ছবি/স্ক্রিপ্ট) বাদ গেছে।"
+                    )
+                } else {
+                    format!("SVG থেকে {stroke_count}টি স্ট্রোক যোগ হয়েছে।")
+                }
+            } else if skipped > 0 {
+                format!(
+                    "Imported {stroke_count} strokes from SVG; {skipped} elements (text/image/script) were skipped."
+                )
+            } else {
+                format!("Imported {stroke_count} strokes from SVG.")
+            }))
+        })();
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(app) = weak.upgrade() else {
+                return;
+            };
+            let open = OPEN_BOARD.lock().ok().and_then(|guard| *guard);
+            if open != Some(conversation_id) {
+                return;
+            }
+            match outcome {
+                Ok(Some(status)) => {
+                    paint(&app, &state, conversation_id);
+                    app.set_canvas_status(SharedString::from(status));
+                }
+                Ok(None) => {}
+                Err(status) => {
+                    app.set_canvas_status(SharedString::from(status));
+                }
+            }
+        });
+    });
+}
+
 /// Wire the whiteboard callbacks.
 pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
     let weak: Weak<AppWindow> = app.as_weak();
@@ -564,6 +669,13 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
     let state_clone = state.clone();
     app.on_canvas_export(move |kind| {
         export_board(&state_clone, &weak, kind.as_str());
+    });
+
+    // SVG import row: pick a drawing, strokes join the board.
+    let weak: Weak<AppWindow> = app.as_weak();
+    let state_clone = state.clone();
+    app.on_canvas_import_svg(move || {
+        import_svg(&state_clone, &weak);
     });
 }
 

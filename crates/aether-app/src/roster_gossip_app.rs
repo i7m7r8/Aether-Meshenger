@@ -659,7 +659,7 @@ impl RosterGossipBook {
             // also respect its tier byte budget (disjoint
             // re-invite cohorts of a huge roster are the
             // memory-flood shape here): expired-window
-            // entries of the same/lower tier yield first,
+            // entries of the same tier yield first,
             // and if it still does not fit the copy is
             // compared-but-not-stored, never an eviction of
             // a live call.
@@ -740,7 +740,7 @@ impl RosterGossipBook {
     }
 
     /// Make room for `new_bytes` more in `tier` by evicting
-    /// expired-window entries of the same or a lower tier
+    /// expired-window entries of the same tier
     /// (never `exclude`, never a live window). `true` when
     /// the tier byte budget now fits the addition — or when
     /// the addition is a covered representative that will
@@ -769,7 +769,7 @@ impl RosterGossipBook {
                 .copies
                 .iter()
                 .filter(|(victim_key, entry)| {
-                    *victim_key != exclude && entry.tier <= tier && !entry.window_live(now_millis)
+                    *victim_key != exclude && entry.tier == tier && !entry.window_live(now_millis)
                 })
                 .min_by_key(|(_, entry)| (entry.tier, entry.seq))
                 .map(|(victim_key, _)| victim_key.clone());
@@ -784,7 +784,7 @@ impl RosterGossipBook {
 
     /// Whether a *new* call may be tracked at `tier`.
     /// Fits outright, or fits after evicting expired-window
-    /// entries of the same or a lower tier (their ring is
+    /// entries of the same tier (their ring is
     /// over; they were kept only for slow-relay evidence).
     /// A live-window entry is never evicted here — that is
     /// the flood fix.
@@ -828,7 +828,7 @@ impl RosterGossipBook {
                 .iter()
                 .filter(|(victim_key, entry)| {
                     *victim_key != key
-                        && entry.tier <= tier
+                        && entry.tier == tier
                         && !entry.window_live(now_millis)
                         && (!host_blocked || victim_key.1 == key.1)
                 })

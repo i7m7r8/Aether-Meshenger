@@ -301,25 +301,6 @@ fn endpoint_secret(store_key: &[u8; 32]) -> [u8; 32] {
     derive_key(store_key, b"aether node", b"aether node secret v1")
 }
 
-/// Endpoint secret seed for BEP 44 records this device
-/// publishes (prekey advertisement, SOS mailbox).
-pub(crate) fn endpoint_secret_for(state: &AppState) -> [u8; 32] {
-    endpoint_secret(&state.store_key)
-}
-
-/// Shared DHT client, built on first use. `None` when DHT
-/// discovery is off or the client cannot start.
-pub(crate) fn dht_client(state: &AppState) -> Option<RendezvousDht> {
-    if !state.dht_enabled() {
-        return None;
-    }
-    let mut guard = state.rendezvous.lock().ok()?;
-    if guard.dht.is_none() {
-        guard.dht = RendezvousDht::new().ok();
-    }
-    guard.dht.clone()
-}
-
 /// Whether an announce cycle is due: first run, epoch
 /// boundary approach, or the battery schedule's announce cadence,
 /// whichever the rendezvous timer dictates (floored at 30 s by

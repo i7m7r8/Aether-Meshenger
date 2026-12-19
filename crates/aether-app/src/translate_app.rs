@@ -1798,11 +1798,12 @@ pub(crate) fn apply_compose_suggestion(
 /// tap can never replace a selection by surprise.
 fn refresh_compose_chips(app: &AppWindow, draft: &str, cursor: i32, anchor: i32) {
     let selecting = cursor >= 0 && anchor >= 0 && cursor != anchor;
-    let cursor = usize::try_from(cursor).unwrap_or(draft.len());
     let suggestions = if selecting {
         Vec::new()
-    } else {
+    } else if let Ok(cursor) = usize::try_from(cursor) {
         compose_suggestions_at(draft, cursor)
+    } else {
+        compose_suggestions(draft)
     };
     let items: Vec<TranslateChipItem> = suggestions
         .into_iter()
@@ -1891,6 +1892,9 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
     let weak: Weak<AppWindow> = app.as_weak();
     app.on_compose_draft_changed(move |draft, cursor, anchor| {
         if let Some(app) = weak.upgrade() {
+            // Signal composer: whitespace-only draft keeps the
+            // mic/camera row; Send appears only for real text.
+            app.set_composer_sendable(!draft.trim().is_empty());
             refresh_compose_chips(&app, draft.as_str(), cursor, anchor);
         }
     });
@@ -1905,6 +1909,7 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
             let end = usize::try_from(replace_end).unwrap_or(usize::MAX);
             match apply_compose_suggestion(&draft, insert.as_str(), start, end, expected.as_str()) {
                 Some((next, new_cursor)) => {
+                    app.set_composer_sendable(!next.trim().is_empty());
                     app.set_message_input(SharedString::from(next.clone()));
                     let new_cursor_i32 = i32::try_from(new_cursor).unwrap_or(i32::MAX);
                     refresh_compose_chips(&app, &next, new_cursor_i32, new_cursor_i32);
