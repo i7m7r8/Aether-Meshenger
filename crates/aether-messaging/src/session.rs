@@ -57,12 +57,9 @@ use crate::{Result, now_millis};
 /// AAD bound into every ratchet-encrypted 1:1 message envelope.
 const RATCHET_MESSAGE_AAD: &[u8] = b"aether ratchet message v1";
 
-/// Maximum incoming text body: 64 KiB, mirroring the app
-/// composer's send limit. The transport frame cap alone is
-/// 16 MiB, so without this a modified client could store
-/// multi-megabyte "text" rows into history and the search
-/// index, one per frame, as a storage flood.
-pub const MAX_INCOMING_TEXT_BYTES: usize = 64 * 1024;
+/// Incoming text has no fixed size limit (Jami-style):
+/// transport frame/fragment bounds and device storage are
+/// the only limits, never an artificial product cap.
 
 fn status_str(status: DeliveryStatus) -> &'static str {
     match status {
@@ -1328,14 +1325,6 @@ impl MessagingSession {
             return Err(crate::MessagingError::Invalid(
                 "envelope sender does not match message sender".into(),
             ));
-        }
-        if message
-            .text_body()
-            .is_some_and(|text| text.len() > MAX_INCOMING_TEXT_BYTES)
-        {
-            return Err(crate::MessagingError::Invalid(format!(
-                "incoming text over the {MAX_INCOMING_TEXT_BYTES}-byte limit"
-            )));
         }
         self.persist_message(&message, DeliveryStatus::Delivered)?;
         Ok(HandledFrame::with_message(message))

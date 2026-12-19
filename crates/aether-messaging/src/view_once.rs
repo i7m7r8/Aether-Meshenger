@@ -28,9 +28,11 @@ use crate::{MessagingError, Result, envelope::CustomFrame};
 /// Custom-frame kind for the view-once "opened" receipt.
 pub const VIEW_ONCE_FRAME_KIND: &str = "view_once_opened";
 
-/// Most view-once entries kept. Opened entries are pruned
-/// first; the cap only bounds a flooding peer.
-pub const MAX_VIEW_ONCE_ENTRIES: usize = 2_000;
+/// Retention safety bound, not a feature cap: opened entries
+/// are pruned first and a lifetime of view-once media fits
+/// far below this; it only bounds a flooding peer minting
+/// entry ids to grow the book without bound.
+pub const MAX_VIEW_ONCE_ENTRIES: usize = 100_000;
 
 /// Whether a media kind may be sent view-once. Signal allows
 /// photos and videos only — never voice notes, files, GIFs or

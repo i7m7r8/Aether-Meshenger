@@ -44,24 +44,29 @@ use crate::{MessagingError, Result};
 pub const STORY_KIND: &str = "story";
 /// A story lives exactly this long from creation (24 hours).
 pub const STORY_TTL_MILLIS: u64 = 24 * 60 * 60 * 1_000;
-/// Longest story text, in chars (a card, not an essay).
-pub const MAX_STORY_TEXT_CHARS: usize = 700;
+/// Story text/caption have no fixed length limit
+/// (Jami-style); the transport frame bound is the ceiling.
 /// Background palette size; `color_index` wraps into it.
 pub const STORY_COLOR_COUNT: u8 = 8;
-/// Most live stories kept per author; older ones drop first so
-/// one flooding peer cannot grow the book without bound.
-pub const MAX_STORIES_PER_AUTHOR: usize = 30;
+/// Live stories per author have no fixed count limit; the
+/// 24-hour expiry and the total live-media byte budget below
+/// are the resource bounds.
 /// Posts stamped further than this ahead of our clock drop.
 pub const STORY_MAX_FUTURE_SKEW_MILLIS: u64 = 5 * 60 * 1_000;
-/// Largest photo story, decoded bytes (base64 inflates by a
-/// third; the frame must stay under the 16 MiB protocol cap).
-pub const MAX_STORY_PHOTO_BYTES: usize = 4 * 1024 * 1024;
-/// Largest video story, decoded bytes.
-pub const MAX_STORY_VIDEO_BYTES: usize = 8 * 1024 * 1024;
-/// Total live media bytes kept in the book across all authors;
-/// oldest media stories drop first beyond it, so a flooding
-/// peer cannot fill the encrypted store.
-pub const MAX_STORY_MEDIA_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+/// Largest photo story, decoded bytes. Safety bound set by
+/// the transport, not a product cap: story media rides
+/// base64 inside one ratchet frame and base64 inflates by a
+/// third, so ~11 MiB decoded is what fits the 16 MiB frame
+/// safety bound. Larger media travels as a chunked file
+/// message instead.
+pub const MAX_STORY_PHOTO_BYTES: usize = 11 * 1024 * 1024;
+/// Largest video story, decoded bytes (same frame rationale).
+pub const MAX_STORY_VIDEO_BYTES: usize = 11 * 1024 * 1024;
+/// Total live media bytes kept across all authors (storage
+/// safety bound); oldest media stories drop first beyond it,
+/// so a flooding peer cannot fill the encrypted store within
+/// the 24 h story lifetime.
+pub const MAX_STORY_MEDIA_TOTAL_BYTES: usize = 512 * 1024 * 1024;
 
 /// Who may see my stories, and whose I may see.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -98,7 +103,7 @@ pub struct Story {
     pub id: Uuid,
     /// Author peer id (the authenticated sender, or ourselves).
     pub author: String,
-    /// Card text, trimmed, at most [`MAX_STORY_TEXT_CHARS`].
+    /// Card text, trimmed; no fixed length limit.
     pub text: String,
     /// Background palette index, `< STORY_COLOR_COUNT`.
     pub color_index: u8,
@@ -430,7 +435,7 @@ impl StoryBook {
     ///
     /// # Errors
     ///
-    /// Returns an error when the text is empty or too long.
+    /// Returns an error when the text is empty.
     pub fn post_own(
         &mut self,
         local_peer_id: &str,
@@ -468,7 +473,7 @@ impl StoryBook {
     ///
     /// # Errors
     ///
-    /// Returns an error when the caption is too long or the
+    /// Returns an error when the
     /// medium fails validation.
     pub fn post_own_media(
         &mut self,
@@ -709,30 +714,8 @@ impl StoryBook {
 
     fn insert(&mut self, story: Story, now_millis: u64) {
         self.sweep(now_millis);
-        let author = story.author.clone();
+        let inserted_id = story.id;
         self.stories.push(story);
-        // Per-author cap: drop that author's oldest beyond it.
-        let mine: Vec<Uuid> = self
-            .stories
-            .iter()
-            .filter(|existing| existing.author == author)
-            .map(|existing| existing.id)
-            .collect();
-        if mine.len() > MAX_STORIES_PER_AUTHOR {
-            self.stories.sort_by_key(|existing| existing.created_millis);
-            let excess = mine.len() - MAX_STORIES_PER_AUTHOR;
-            let drop_ids: BTreeSet<Uuid> = self
-                .stories
-                .iter()
-                .filter(|existing| existing.author == author)
-                .take(excess)
-                .map(|existing| existing.id)
-                .collect();
-            self.stories
-                .retain(|existing| !drop_ids.contains(&existing.id));
-            self.seen.retain(|id| !drop_ids.contains(id));
-            self.viewers.retain(|id, _| !drop_ids.contains(id));
-        }
         // Total live media cap: drop oldest media stories
         // (never the one just inserted, which is newest).
         loop {
@@ -748,7 +731,7 @@ impl StoryBook {
             let Some(oldest) = self
                 .stories
                 .iter()
-                .filter(|story| story.media.is_some())
+                .filter(|story| story.media.is_some() && story.id != inserted_id)
                 .min_by_key(|story| story.created_millis)
                 .map(|story| story.id)
             else {
@@ -762,24 +745,13 @@ impl StoryBook {
 }
 
 fn validate_caption(text: &str) -> Result<String> {
-    let trimmed = text.trim();
-    if trimmed.chars().count() > MAX_STORY_TEXT_CHARS {
-        return Err(MessagingError::Invalid(format!(
-            "story caption is longer than {MAX_STORY_TEXT_CHARS} characters"
-        )));
-    }
-    Ok(trimmed.to_string())
+    Ok(text.trim().to_string())
 }
 
 fn validate_text(text: &str) -> Result<String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err(MessagingError::Invalid("story text is empty".to_string()));
-    }
-    if trimmed.chars().count() > MAX_STORY_TEXT_CHARS {
-        return Err(MessagingError::Invalid(format!(
-            "story text is longer than {MAX_STORY_TEXT_CHARS} characters"
-        )));
     }
     Ok(trimmed.to_string())
 }
@@ -817,10 +789,8 @@ mod tests {
         assert_eq!(book.own_stories("me", 1_000 + STORY_TTL_MILLIS), Vec::new());
         assert_eq!(book.sweep(1_000 + STORY_TTL_MILLIS), 1);
         assert!(book.post_own("me", "   ", 0, 0).is_err());
-        assert!(
-            book.post_own("me", &"x".repeat(MAX_STORY_TEXT_CHARS + 1), 0, 0)
-                .is_err()
-        );
+        // No fixed story-text length limit.
+        assert!(book.post_own("me", &"x".repeat(100_000), 0, 0).is_ok());
     }
 
     #[test]
@@ -949,16 +919,16 @@ mod tests {
     }
 
     #[test]
-    fn per_author_cap_drops_oldest() {
+    fn per_author_stories_have_no_fixed_count_limit() {
         let mut book = StoryBook::new();
-        for i in 0..(MAX_STORIES_PER_AUTHOR + 5) {
+        for i in 0..64 {
             let created = 1_000 + u64::try_from(i).unwrap();
-            let frame = post_frame("bob", "spam", created);
+            let frame = post_frame("bob", "many", created);
             book.apply_remote("bob", "me", &frame, created);
         }
         let stories = book.stories_of("bob", 2_000);
-        assert_eq!(stories.len(), MAX_STORIES_PER_AUTHOR);
-        assert_eq!(stories[0].created_millis, 1_005, "oldest dropped");
+        assert_eq!(stories.len(), 64);
+        assert_eq!(stories[0].created_millis, 1_000);
     }
 
     #[test]

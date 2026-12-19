@@ -131,18 +131,27 @@ pub const RELAY_USER_DATA_PREFIX: &str = "yzrelay1-";
 /// (mirrors `aether_push::MAX_PUSH_USER_DATA_BYTES`).
 pub const MAX_DHT_USER_DATA_BYTES: usize = 245;
 
-/// Hard ceiling for a volunteered per-session rate, whatever the
-/// policy says: 4 MiB/s. A relay is a phone, not a CDN.
-pub const MAX_POLICY_BYTES_PER_SEC: u32 = 4 * 1024 * 1024;
+/// Ceiling for a volunteered per-session rate: the largest
+/// value the capability wire format can advertise
+/// (u16 KiB/s). This is a wire-format bound, not a product
+/// cap — the volunteer's own [`RelayPolicy`] (conservative
+/// by default, opt-in, revocable) is the real limit, and a
+/// volunteer on fast unmetered Wi-Fi may offer all of it.
+pub const MAX_POLICY_BYTES_PER_SEC: u32 = 65_535 * 1024;
 
-/// Hard ceiling for concurrent relay sessions on one volunteer.
-pub const MAX_POLICY_SESSIONS: usize = 64;
+/// Ceiling for concurrent relay sessions on one volunteer
+/// (state-table safety bound; the volunteer's policy
+/// default is far below it).
+pub const MAX_POLICY_SESSIONS: usize = 1_024;
 
-/// Hard ceiling for one relay session's total forwarded bytes.
-pub const MAX_POLICY_SESSION_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Ceiling for one relay session's total forwarded bytes:
+/// the largest value the capability wire format can
+/// advertise (u16 MiB).
+pub const MAX_POLICY_SESSION_BYTES: u64 = 65_535 * 1024 * 1024;
 
-/// Hard ceiling for one relay session's lifetime.
-pub const MAX_POLICY_SESSION_DURATION: Duration = Duration::from_secs(2 * 60 * 60);
+/// Ceiling for one relay session's lifetime (7 days; the
+/// volunteer's policy default is 30 minutes).
+pub const MAX_POLICY_SESSION_DURATION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// Largest sealed datagram the relay will forward (header +
 /// ciphertext). Messaging frames fragment above this in the
@@ -640,7 +649,7 @@ impl RelayPolicy {
         {
             return invalid("max_pending_invites_per_peer");
         }
-        if self.max_presence == 0 || self.max_presence > 4096 {
+        if self.max_presence == 0 || self.max_presence > 65_536 {
             return invalid("max_presence");
         }
         if self.bytes_per_sec_per_session == 0
@@ -648,7 +657,7 @@ impl RelayPolicy {
         {
             return invalid("bytes_per_sec_per_session");
         }
-        if self.burst_bytes == 0 || self.burst_bytes > MAX_POLICY_BYTES_PER_SEC {
+        if self.burst_bytes == 0 || self.burst_bytes > MAX_POLICY_BYTES_PER_SEC * 16 {
             return invalid("burst_bytes");
         }
         if self.global_bytes_per_sec == 0

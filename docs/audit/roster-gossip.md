@@ -32,6 +32,24 @@ Fix (2026-12-19):
   only the banner; the proof stays in the gossip book so that call remains
   refused. Screen-lock overlay still covers the banner.
 
+Proof export/share (2026-12-19): the banner now carries the proof itself
+(`EquivocationWarning.proof` + the session-established host signing key),
+not just fingerprints. Copy proof puts a human summary (EN/BN, differing
+members, peer-id disclosure warning) plus a versioned JSON bundle
+(`aether-equivocation-proof` v1: both signed copies + host signing public
+key hex) on the clipboard; Share proof (Android) writes the JSON bundle to
+`data_dir/proof-exports/aether-equivocation-proof-<call>.json` and opens
+the system share sheet. `EquivocationProof::import_json` parses pure JSON
+or the whole share text back and re-verifies both signatures, differing
+commitments and overlapping windows — a tampered/edited bundle, wrong
+format/version, or proof exported against the wrong key is rejected, never
+presented as proof. Export refuses a proof that does not verify against
+the host key. Honest scope: sharing reveals every participant peer id in
+both rosters (banner note says so, EN/BN); the bundled host key is only as
+trustworthy as the channel it arrived by — compare with the
+session-established key when known. No import UI yet; import is the
+verifier other clients/tests use.
+
 Limits: detection needs one honest member holding the other roster who can
 reach us before joining; a fully isolated victim cannot be caught by gossip.
 Invite roster only — later signed `Join` admissions are the joiner's statement.

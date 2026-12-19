@@ -6,15 +6,21 @@
 //! - Payloads up to [`MAX_UNFRAGMENTED_BYTES`] are never fragmented:
 //!   one whole frame, zero reassembly state (fast path). That covers
 //!   handshakes (~4.6 KiB) and ordinary envelopes.
-//! - Larger payloads split into [`FRAGMENT_CHUNK_BYTES`] chunks;
-//!   caps ([`MAX_FRAGMENTS`], [`MAX_MESSAGE_BYTES`]) sit far above
-//!   every legitimate sender in this codebase (64 KiB media chunks,
-//!   16 MiB frame cap), so a cap rejection means abuse/corruption,
-//!   never a normal message.
-//! - Reassembly is bounded per peer and globally (concurrent
-//!   messages + buffered bytes), expires after [`REASSEMBLY_TTL`],
-//!   deduplicates repeats, and one bad/oversized stream never
-//!   poisons other in-flight reassemblies.
+//! - Larger payloads split into [`FRAGMENT_CHUNK_BYTES`] chunks.
+//!   The fragment count uses the full wire field
+//!   ([`MAX_FRAGMENTS`] = `u16::MAX`, ~2 GiB per message), so no
+//!   legitimate text or media envelope is ever cap-rejected;
+//!   the only remaining bounds are memory-safety budgets.
+//! - Reassembly memory is bounded per peer and globally
+//!   (buffered bytes actually arrived, never claimed sizes),
+//!   but the budgets are large and *adaptive*: when room is
+//!   needed, the least-progressed incomplete reassemblies
+//!   (a flood's one-chunk wonders) are evicted so a legitimate
+//!   message that is actually arriving can always complete.
+//!   Partials expire after [`REASSEMBLY_TTL`] *idle* (sliding:
+//!   a large transfer on a slow link keeps its state as long
+//!   as fragments keep arriving), repeats are deduplicated,
+//!   and one bad stream never poisons other reassemblies.
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -25,29 +31,42 @@ use crate::{P2pError, Result};
 pub const FRAGMENT_MAGIC: &[u8; 6] = b"YZFRv1";
 /// Payloads at or below this size travel whole, unfragmented.
 /// Deliberately >> the 2696-byte Kotlin killer and the ~4592-byte
-/// hybrid handshake.
-pub const MAX_UNFRAGMENTED_BYTES: usize = 16 * 1024;
-/// Bytes of payload per fragment.
+/// hybrid handshake, and large enough that ordinary envelopes
+/// (including long text and small media) never fragment at all.
+pub const MAX_UNFRAGMENTED_BYTES: usize = 256 * 1024;
+/// Bytes of payload per fragment. Kept at 32 KiB for wire
+/// compatibility with receivers that validate chunk size.
 pub const FRAGMENT_CHUNK_BYTES: usize = 32 * 1024;
-/// Max fragments per message: 512 * 32 KiB = 16 MiB ceiling,
-/// aligned with the protocol frame cap (`MAX_FRAME_BYTES`) so no
-/// legitimate sender is ever cap-rejected.
-pub const MAX_FRAGMENTS: u16 = 512;
-/// Max reassembled message size.
+/// Max fragments per message: the full `u16` wire field.
+/// 65_535 * 32 KiB ≈ 2 GiB per message — a protocol ceiling,
+/// not a usage limit.
+pub const MAX_FRAGMENTS: u16 = u16::MAX;
+/// Max reassembled message size (~2 GiB; see [`MAX_FRAGMENTS`]).
+/// In practice a single in-flight message is bounded by the
+/// buffered-bytes budgets below, and senders chunk large
+/// media at the application layer well under either bound.
 pub const MAX_MESSAGE_BYTES: usize = MAX_FRAGMENTS as usize * FRAGMENT_CHUNK_BYTES;
-/// Concurrent incomplete reassemblies per peer.
-pub const MAX_REASSEMBLIES_PER_PEER: usize = 8;
-/// Concurrent incomplete reassemblies across all peers.
-pub const MAX_REASSEMBLIES_GLOBAL: usize = 32;
-/// Total buffered fragment bytes across all peers.
-pub const MAX_BUFFERED_BYTES: usize = 64 * 1024 * 1024;
-/// Buffered fragment bytes for one peer: half the global budget
-/// and twice the max message size, so one flooding peer can
-/// never starve everyone else, while two legitimate max-size
-/// (16 MiB) messages from a single peer still complete.
-pub const MAX_BUFFERED_BYTES_PER_PEER: usize = 32 * 1024 * 1024;
-/// Incomplete reassemblies older than this are dropped.
-pub const REASSEMBLY_TTL: Duration = Duration::from_secs(60);
+/// Concurrent incomplete reassemblies per peer before the
+/// least-progressed one is evicted to make room (never a
+/// rejection of the newcomer).
+pub const MAX_REASSEMBLIES_PER_PEER: usize = 64;
+/// Concurrent incomplete reassemblies across all peers
+/// before least-progress eviction (see above).
+pub const MAX_REASSEMBLIES_GLOBAL: usize = 512;
+/// Total buffered fragment bytes across all peers: the hard
+/// memory-safety bound. Only bytes that actually arrived are
+/// counted, and least-progressed partials are evicted to let
+/// arriving messages complete before this ever rejects one.
+pub const MAX_BUFFERED_BYTES: usize = 512 * 1024 * 1024;
+/// Buffered fragment bytes for one peer: most of the global
+/// budget, so one legitimate large transfer completes, while
+/// a flooding peer still cannot claim the whole pool.
+pub const MAX_BUFFERED_BYTES_PER_PEER: usize = 384 * 1024 * 1024;
+/// Incomplete reassemblies idle (no fragment arrived) for
+/// longer than this are dropped. Sliding, not from start: a
+/// multi-hundred-MiB transfer over a slow link may take far
+/// longer than this in total and must not expire mid-flight.
+pub const REASSEMBLY_TTL: Duration = Duration::from_secs(600);
 /// Header: magic(6) + id(8) + index(2) + total(2).
 const HEADER_BYTES: usize = 18;
 
@@ -172,7 +191,15 @@ struct Partial {
     total: u16,
     chunks: HashMap<u16, Vec<u8>>,
     buffered: usize,
-    started: Instant,
+    /// Last fragment arrival (sliding expiry + eviction age).
+    last_seen: Instant,
+}
+
+impl Partial {
+    /// Completion progress in permille (chunks held / total).
+    fn progress_permille(&self) -> usize {
+        self.chunks.len() * 1000 / usize::from(self.total.max(1))
+    }
 }
 
 /// Bounded reassembly pool, keyed by (peer, message id).
@@ -218,14 +245,14 @@ impl<K: Eq + std::hash::Hash + Clone> ReassemblyPool<K> {
         self.partials.len()
     }
 
-    /// Drop every partial older than [`REASSEMBLY_TTL`]; returns
-    /// how many were expired. Called on each accept, so no timer
-    /// task is needed for the bound to hold.
+    /// Drop every partial idle for at least [`REASSEMBLY_TTL`];
+    /// returns how many were expired. Called on each accept,
+    /// so no timer task is needed for the bound to hold.
     pub fn expire(&mut self, now: Instant) -> usize {
         let before = self.partials.len();
         let mut freed = 0usize;
         self.partials.retain(|_, p| {
-            let keep = now.duration_since(p.started) < REASSEMBLY_TTL;
+            let keep = now.duration_since(p.last_seen) < REASSEMBLY_TTL;
             if !keep {
                 freed += p.buffered;
             }
@@ -235,16 +262,58 @@ impl<K: Eq + std::hash::Hash + Clone> ReassemblyPool<K> {
         before - self.partials.len()
     }
 
+    /// Evict the least-progressed incomplete reassembly other
+    /// than `exclude` (optionally only `only_peer`'s), freeing
+    /// its buffered bytes. Returns `false` when nothing is
+    /// evictable. This is the adaptive half of the memory
+    /// bound: a flood of one-chunk partials is sacrificed
+    /// before any message that is genuinely arriving, and a
+    /// newcomer is admitted by eviction instead of rejected.
+    fn evict_least_progressed(
+        &mut self,
+        exclude: &(K, u64),
+        only_peer: Option<&K>,
+    ) -> bool {
+        let candidate = self
+            .partials
+            .iter()
+            .filter(|(key, _)| *key != exclude)
+            .filter(|((peer, _), _)| only_peer.is_none_or(|only| peer == only))
+            .min_by_key(|(_, part)| {
+                (part.progress_permille(), part.buffered, part.last_seen)
+            })
+            .map(|(key, _)| key.clone());
+        let Some(candidate) = candidate else {
+            return false;
+        };
+        if let Some(evicted) = self.partials.remove(&candidate) {
+            self.buffered_bytes = self.buffered_bytes.saturating_sub(evicted.buffered);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Buffered fragment bytes currently held for `peer`.
+    fn peer_buffered(&self, peer: &K) -> usize {
+        self.partials
+            .iter()
+            .filter(|((p, _), _)| p == peer)
+            .map(|(_, part)| part.buffered)
+            .sum()
+    }
+
     /// Feed one fragment. Returns the complete payload exactly
     /// once, when the last missing fragment arrives; `None` while
-    /// incomplete or for a duplicate. A rejected fragment (bad
-    /// shape, conflicting total, budget exhausted) errors without
-    /// disturbing other in-flight reassemblies.
+    /// incomplete or for a duplicate. Admission and byte
+    /// budgets are met by evicting least-progressed partials,
+    /// never by rejecting a fragment of a message that is
+    /// arriving — the only byte-budget rejection left is a
+    /// single message larger than the whole memory budget.
     ///
     /// # Errors
-    /// Invalid fragment, conflicting total for the same id, or a
-    /// per-peer/global/byte budget would be exceeded by *starting*
-    /// a new reassembly (existing ones can always complete).
+    /// Invalid fragment, conflicting total for the same id, or
+    /// one message exceeding the buffered-bytes memory bound.
     pub fn accept(&mut self, peer: &K, fragment: Fragment) -> Result<Option<Vec<u8>>> {
         self.accept_at(peer, fragment, Instant::now())
     }
@@ -272,52 +341,65 @@ impl<K: Eq + std::hash::Hash + Clone> ReassemblyPool<K> {
         }
         let key = (peer.clone(), fragment.id);
         if !self.partials.contains_key(&key) {
-            let per_peer = self.partials.keys().filter(|(p, _)| p == peer).count();
-            if per_peer >= MAX_REASSEMBLIES_PER_PEER {
-                return Err(P2pError::Frame(
-                    "too many concurrent reassemblies for peer".into(),
-                ));
-            }
-            if self.partials.len() >= MAX_REASSEMBLIES_GLOBAL {
-                return Err(P2pError::Frame("reassembly pool full".into()));
-            }
+            // Admit by eviction, not rejection: sacrifice the
+            // least-progressed partials (this peer's first for
+            // its own concurrency bound, then anyone's for the
+            // global bound) so the newcomer always starts.
+            while self.partials.keys().filter(|(p, _)| p == peer).count()
+                >= MAX_REASSEMBLIES_PER_PEER
+                && self.evict_least_progressed(&key, Some(peer))
+            {}
+            while self.partials.len() >= MAX_REASSEMBLIES_GLOBAL
+                && self.evict_least_progressed(&key, None)
+            {}
             self.partials.insert(
                 key.clone(),
                 Partial {
                     total: fragment.total,
                     chunks: HashMap::new(),
                     buffered: 0,
-                    started: now,
+                    last_seen: now,
                 },
             );
         }
-        // Computed before the mutable borrow below (borrow checker:
-        // peer budget reads all partials, then one is mutated).
-        let peer_buffered: usize = self
-            .partials
-            .iter()
-            .filter(|((p, _), _)| p == peer)
-            .map(|(_, part)| part.buffered)
-            .sum();
+        {
+            let Some(partial) = self.partials.get_mut(&key) else {
+                return Ok(None);
+            };
+            if partial.total != fragment.total {
+                return Err(P2pError::Frame(
+                    "fragment total conflicts with in-flight reassembly".into(),
+                ));
+            }
+            // Any fragment (even a duplicate) proves the sender
+            // is still transmitting: slide the idle expiry.
+            partial.last_seen = now;
+            if partial.chunks.contains_key(&fragment.index) {
+                return Ok(None); // duplicate: dedupe, never double-count
+            }
+        }
+        // Make room in the byte budgets by evicting
+        // least-progressed *other* partials — this peer's own
+        // for its budget (evicting strangers would not help),
+        // anyone's for the global budget. Only a single
+        // message larger than the whole budget can still be
+        // refused, which is the honest memory bound.
+        while self.peer_buffered(peer) + fragment.data.len() > MAX_BUFFERED_BYTES_PER_PEER
+            && self.evict_least_progressed(&key, Some(peer))
+        {}
+        while self.buffered_bytes + fragment.data.len() > MAX_BUFFERED_BYTES
+            && self.evict_least_progressed(&key, None)
+        {}
+        if self.peer_buffered(peer) + fragment.data.len() > MAX_BUFFERED_BYTES_PER_PEER
+            || self.buffered_bytes + fragment.data.len() > MAX_BUFFERED_BYTES
+        {
+            return Err(P2pError::Frame(
+                "single message exceeds reassembly memory budget".into(),
+            ));
+        }
         let Some(partial) = self.partials.get_mut(&key) else {
             return Ok(None);
         };
-        if partial.total != fragment.total {
-            return Err(P2pError::Frame(
-                "fragment total conflicts with in-flight reassembly".into(),
-            ));
-        }
-        if partial.chunks.contains_key(&fragment.index) {
-            return Ok(None); // duplicate: dedupe, never double-count
-        }
-        if self.buffered_bytes + fragment.data.len() > MAX_BUFFERED_BYTES {
-            return Err(P2pError::Frame("reassembly byte budget exhausted".into()));
-        }
-        if peer_buffered + fragment.data.len() > MAX_BUFFERED_BYTES_PER_PEER {
-            return Err(P2pError::Frame(
-                "per-peer reassembly byte budget exhausted".into(),
-            ));
-        }
         self.buffered_bytes += fragment.data.len();
         partial.buffered += fragment.data.len();
         partial.chunks.insert(fragment.index, fragment.data);
@@ -329,7 +411,7 @@ impl<K: Eq + std::hash::Hash + Clone> ReassemblyPool<K> {
         };
         self.buffered_bytes = self.buffered_bytes.saturating_sub(done.buffered);
         self.completed.push_back((peer.clone(), fragment.id, now));
-        while self.completed.len() > 128 {
+        while self.completed.len() > 8192 {
             self.completed.pop_front();
         }
         let mut out = Vec::with_capacity(done.buffered);
@@ -364,7 +446,7 @@ mod tests {
 
     #[test]
     fn reassembly_completes_shuffled_with_duplicates() {
-        for len in [64 * 1024, 100_003, 1024 * 1024] {
+        for len in [300_003, 1024 * 1024, 5 * 1024 * 1024 + 7] {
             let data = payload(len);
             let mut fragments = split(&data, 42).unwrap().unwrap();
             fragments.reverse(); // worst order
@@ -386,29 +468,32 @@ mod tests {
 
     #[test]
     fn fragment_wire_round_trip_and_validation() {
-        let fragments = split(&payload(70_000), 7).unwrap().unwrap();
+        let fragments = split(&payload(300_000), 7).unwrap().unwrap();
         for fragment in &fragments {
             assert_eq!(
                 Fragment::from_bytes(&fragment.to_bytes()).unwrap(),
                 *fragment
             );
         }
-        // Claimed total beyond cap: rejected before allocation.
+        // The full u16 total field is legitimate now (~2 GiB
+        // ceiling); only a total below 2 is malformed.
+        assert_eq!(MAX_FRAGMENTS, u16::MAX);
+        assert!(MAX_MESSAGE_BYTES > 1024 * 1024 * 1024);
         let mut evil = fragments[0].to_bytes();
-        evil[16..18].copy_from_slice(&u16::MAX.to_be_bytes());
+        evil[16..18].copy_from_slice(&1u16.to_be_bytes());
         assert!(Fragment::from_bytes(&evil).is_err());
-        assert!(split(&payload(MAX_MESSAGE_BYTES + 1), 1).is_err());
     }
 
     #[test]
     fn caps_do_not_kill_other_reassemblies() {
         let mut pool: ReassemblyPool<u32> = ReassemblyPool::new();
-        let good = split(&payload(70_000), 1).unwrap().unwrap();
+        let good = split(&payload(300_000), 1).unwrap().unwrap();
         assert!(pool.accept(&1, good[0].clone()).unwrap().is_none());
-        // A flood of new ids from another peer hits its own cap…
-        for id in 0..(MAX_REASSEMBLIES_PER_PEER as u64 + 4) {
-            let flood = split(&payload(70_000), 100 + id).unwrap().unwrap();
-            let _ = pool.accept(&2, flood[0].clone());
+        // A flood of new ids from another peer is admitted by
+        // evicting its own least-progressed partials…
+        for id in 0..(MAX_REASSEMBLIES_PER_PEER as u64 + 64) {
+            let flood = split(&payload(300_000), 100 + id).unwrap().unwrap();
+            assert!(pool.accept(&2, flood[0].clone()).is_ok());
         }
         assert!(pool.in_flight() <= MAX_REASSEMBLIES_GLOBAL);
         // …while the first peer's message still completes.
@@ -416,14 +501,76 @@ mod tests {
         for fragment in &good[1..] {
             done = pool.accept(&1, fragment.clone()).unwrap().or(done);
         }
-        assert_eq!(done.unwrap(), payload(70_000));
+        assert_eq!(done.unwrap(), payload(300_000));
+    }
+
+    #[test]
+    fn large_message_past_old_16mib_ceiling_completes() {
+        // 20 MiB in one envelope: rejected outright by the old
+        // 512-fragment / 16 MiB ceiling, routine now.
+        let data = payload(20 * 1024 * 1024 + 123);
+        let fragments = split(&data, 5).unwrap().unwrap();
+        assert!(fragments.len() > 512);
+        let mut pool: ReassemblyPool<u32> = ReassemblyPool::new();
+        let mut done = None;
+        for fragment in fragments {
+            done = pool.accept(&1, fragment).unwrap().or(done);
+        }
+        assert_eq!(done.unwrap(), data);
+    }
+
+    #[test]
+    fn sliding_ttl_keeps_slow_transfer_alive() {
+        // Fragments arriving every 9 minutes: total transfer
+        // time far exceeds REASSEMBLY_TTL, idle time never does.
+        let mut pool: ReassemblyPool<u32> = ReassemblyPool::new();
+        let start = Instant::now();
+        let fragments = split(&payload(300_000), 3).unwrap().unwrap();
+        let step = Duration::from_secs(540);
+        let mut done = None;
+        for (i, fragment) in fragments.into_iter().enumerate() {
+            let at = start + step * u32::try_from(i).unwrap();
+            done = pool.accept_at(&1, fragment, at).unwrap().or(done);
+        }
+        assert_eq!(done.unwrap(), payload(300_000));
+    }
+
+    #[test]
+    fn eviction_sacrifices_least_progressed_first() {
+        let mut pool: ReassemblyPool<u32> = ReassemblyPool::new();
+        let now = Instant::now();
+        // A nearly-complete partial and a one-chunk flood partial.
+        let mut near = Partial {
+            total: 4,
+            chunks: HashMap::new(),
+            buffered: 0,
+            last_seen: now,
+        };
+        for index in 0..3 {
+            near.chunks.insert(index, vec![0u8; 32 * 1024]);
+            near.buffered += 32 * 1024;
+        }
+        let mut flood = Partial {
+            total: 1000,
+            chunks: HashMap::new(),
+            buffered: 32 * 1024,
+            last_seen: now,
+        };
+        flood.chunks.insert(0, vec![0u8; 32 * 1024]);
+        pool.buffered_bytes = near.buffered + flood.buffered;
+        pool.partials.insert((1, 1), near);
+        pool.partials.insert((2, 2), flood);
+        assert!(pool.evict_least_progressed(&(9, 9), None));
+        assert!(pool.partials.contains_key(&(1, 1)), "near-complete survives");
+        assert!(!pool.partials.contains_key(&(2, 2)), "flood partial evicted");
+        assert_eq!(pool.buffered_bytes, 3 * 32 * 1024);
     }
 
     #[test]
     fn expiry_frees_budget_and_conflicts_rejected() {
         let mut pool: ReassemblyPool<u32> = ReassemblyPool::new();
         let start = Instant::now();
-        let fragments = split(&payload(70_000), 9).unwrap().unwrap();
+        let fragments = split(&payload(300_000), 9).unwrap().unwrap();
         pool.accept_at(&1, fragments[0].clone(), start).unwrap();
         // Conflicting total for same id.
         let mut conflict = fragments[1].clone();
@@ -439,6 +586,6 @@ mod tests {
                 .unwrap()
                 .or(done);
         }
-        assert_eq!(done.unwrap(), payload(70_000));
+        assert_eq!(done.unwrap(), payload(300_000));
     }
 }

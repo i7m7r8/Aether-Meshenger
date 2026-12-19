@@ -346,7 +346,7 @@ impl ProtocolHandler for AetherProtocol {
         // closed at once and learns no route into our maps.
         let Some(_admission) = self.admission.try_admit(peer) else {
             warn!(
-                "inbound connection from {peer} rejected: admission limit                  ({MAX_INBOUND_CONNECTIONS} total / {MAX_INBOUND_CONNECTIONS_PER_PEER} per peer)"
+                "inbound connection from {peer} rejected: admission limit ({MAX_INBOUND_CONNECTIONS} total / {MAX_INBOUND_CONNECTIONS_PER_PEER} per peer)"
             );
             connection.close(VarInt::from_u32(1), b"admission limit");
             return Ok(());

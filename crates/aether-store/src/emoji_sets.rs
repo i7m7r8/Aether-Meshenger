@@ -11,8 +11,8 @@
 //! Rules, enforced here so the UI cannot break them:
 //! * the built-in set (`"builtin"`, the six default emoji) always
 //!   exists, is listed first, and can never be deleted or renamed;
-//! * a set has a non-empty name (at most [`MAX_SET_NAME_CHARS`]
-//!   characters) and at least one emoji (no fixed count limit);
+//! * a set has a non-empty name (no fixed length limit) and
+//!   at least one emoji (no fixed count limit);
 //! * set names are unique (case-insensitive, ignoring surrounding
 //!   whitespace);
 //! * deleting the active set falls the picker back to the
@@ -29,10 +29,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::records::{BUILTIN_EMOJI, BUILTIN_EMOJI_SET_ID, BUILTIN_EMOJI_SET_NAME, EmojiSetRecord};
 use crate::{Result, Store, StoreError};
 
-/// Emoji per set have no fixed count limit.
-
-/// Most characters in a set name.
-pub const MAX_SET_NAME_CHARS: usize = 32;
+/// Emoji per set and set-name length have no fixed limits:
+/// both are local user data in the encrypted store, bounded
+/// only by the device's storage. (The former
+/// `MAX_EMOJI_PER_SET` / `MAX_SET_NAME_CHARS` caps are gone.)
 
 /// Unix millis now (0 when the clock is unavailable — never
 /// panics, so a broken clock cannot break set creation).
@@ -104,8 +104,8 @@ pub fn parse_emoji_list(text: &str) -> Vec<String> {
     emoji
 }
 
-/// Validate a set name: trimmed, non-empty, within the length
-/// limit, and not already used by another set (case-insensitive).
+/// Validate a set name: trimmed, non-empty (any length), and
+/// not already used by another set (case-insensitive).
 /// Returns the trimmed name.
 fn validate_set_name(store: &Store, name: &str, exclude_set_id: Option<&str>) -> Result<String> {
     let name = name.trim();
@@ -113,11 +113,6 @@ fn validate_set_name(store: &Store, name: &str, exclude_set_id: Option<&str>) ->
         return Err(StoreError::Invalid(
             "Emoji set name must not be empty.".to_string(),
         ));
-    }
-    if name.chars().count() > MAX_SET_NAME_CHARS {
-        return Err(StoreError::Invalid(format!(
-            "Emoji set name must be at most {MAX_SET_NAME_CHARS} characters."
-        )));
     }
     for set in list_emoji_sets(store)? {
         if Some(set.set_id.as_str()) == exclude_set_id {
@@ -167,9 +162,9 @@ fn new_set_id(name: &str, created_millis: u64) -> String {
 ///
 /// # Errors
 ///
-/// Returns an error when the name is empty, too long, or already
-/// used, or when the emoji list is empty or over the limit, or
-/// when the operation fails.
+/// Returns an error when the name is empty or already used,
+/// or when the emoji list is empty, or when the operation
+/// fails.
 pub fn create_emoji_set(store: &Store, name: &str, emoji_text: &str) -> Result<EmojiSetRecord> {
     let name = validate_set_name(store, name, None)?;
     let emoji = parse_emoji_list(emoji_text);
@@ -192,8 +187,8 @@ pub fn create_emoji_set(store: &Store, name: &str, emoji_text: &str) -> Result<E
 /// # Errors
 ///
 /// Returns an error when the set does not exist, when it is the
-/// built-in set, when the new name is empty, too long, or already
-/// used, or when the operation fails.
+/// built-in set, when the new name is empty or already used,
+/// or when the operation fails.
 pub fn rename_emoji_set(store: &Store, set_id: &str, new_name: &str) -> Result<EmojiSetRecord> {
     if set_id == BUILTIN_EMOJI_SET_ID {
         return Err(StoreError::Invalid(
@@ -314,8 +309,8 @@ mod tests {
         // surrounding whitespace does not make a name new.
         assert!(create_emoji_set(&store, "party", "😍").is_err());
         assert!(create_emoji_set(&store, "  Party  ", "😍").is_err());
-        // A name over the length limit is rejected.
-        assert!(create_emoji_set(&store, &"x".repeat(MAX_SET_NAME_CHARS + 1), "🔥").is_err());
+        // No fixed set-name length limit.
+        assert!(create_emoji_set(&store, &"x".repeat(4096), "🔥").is_ok());
         // No fixed emoji-per-set limit.
         let many = (0..64)
             .map(|i| format!("e{i}"))

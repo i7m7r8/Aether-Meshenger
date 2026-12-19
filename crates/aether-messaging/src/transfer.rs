@@ -13,8 +13,9 @@
 //! from the chunks already on disk instead of restarting. Finished
 //! downloads are reassembled by streaming chunks to a writer
 //! ([`Reassembler::reassemble_to_writer`]), never by buffering a
-//! whole file in RAM: the verified practical cap is [`MAX_FILE_BYTES`]
-//! (4 GiB, 65,536 chunks).
+//! whole file in RAM. There is no fixed file-size limit
+//! (Jami-style): chunks stream, so size is bounded only by
+//! storage, bandwidth and the `u32` chunk count on the wire.
 
 use std::collections::HashMap;
 
@@ -29,20 +30,9 @@ use crate::{MessagingError, Result};
 /// Chunk size: 64 KiB.
 pub const CHUNK_SIZE: usize = 64 * 1024;
 
-/// Maximum file size a download may carry: 4 GiB. The cap is
-/// enforced on the streaming download path ([`DownloadState::new`]
-/// / [`total_chunks_for`]) so a peer cannot make us plan a
-/// transfer we cannot finish; it is also the largest transfer
-/// whose chunk count still fits in the `u32` total carried by
-/// every [`Chunk`]. Verified: the streaming path is exercised
-/// end-to-end by test at 8 MiB without buffering the file, and the
-/// cap boundary is validated on metadata alone (no 4 GiB
-/// allocation). `FileTransfer::chunk` (in-memory data, already
-/// bounded by RAM) does not enforce it.
-pub const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-
-/// Maximum chunk count for a transfer at [`MAX_FILE_BYTES`].
-pub const MAX_CHUNKS: u32 = 65_536;
+/// No fixed file-size limit: `total_chunks_for` only fails
+/// when the chunk count itself overflows the `u32` wire field
+/// (past ~256 TiB at 64 KiB chunks).
 
 /// Byte offset of chunk `index` in the reassembled file / partial
 /// blob: chunks are fixed-size, so a resumed download writes each
@@ -58,13 +48,9 @@ pub fn chunk_offset(index: u32) -> u64 {
 ///
 /// # Errors
 ///
-/// Returns an error when the file exceeds [`MAX_FILE_BYTES`].
+/// Returns an error only when the chunk count overflows
+/// the `u32` wire field.
 pub fn total_chunks_for(size_bytes: u64) -> Result<u32> {
-    if size_bytes > MAX_FILE_BYTES {
-        return Err(MessagingError::Invalid(format!(
-            "file of {size_bytes} bytes exceeds the {MAX_FILE_BYTES}-byte download cap"
-        )));
-    }
     let total = if size_bytes == 0 {
         1
     } else {
@@ -93,7 +79,7 @@ impl TransferProgress {
     /// Fraction completed, 0.0–1.0. A zero-byte total (an empty
     /// file, which still has one empty chunk) reads as complete.
     /// The `u64` → `f64` casts lose sub-byte precision only past
-    /// 2^53 bytes — far above the 4 GiB cap — and this is a
+    /// 2^53 bytes — far above any real file — and this is a
     /// progress display, so the casts are allowed deliberately.
     #[allow(clippy::cast_precision_loss)]
     #[must_use]
@@ -501,8 +487,7 @@ impl ResumeState {
     /// # Errors
     ///
     /// Returns an error when the chunk count disagrees with the
-    /// size (see [`total_chunks_for`]) or the size exceeds
-    /// [`MAX_FILE_BYTES`].
+    /// size (see [`total_chunks_for`]).
     pub fn new(transfer_id: Uuid, total_chunks: u32, size_bytes: u64) -> Result<Self> {
         if total_chunks != total_chunks_for(size_bytes)? {
             return Err(MessagingError::Invalid(format!(
@@ -612,8 +597,7 @@ impl ResumeState {
     /// # Errors
     ///
     /// Returns an error for malformed JSON, a bitmap whose length
-    /// disagrees with the chunk count, or a size over
-    /// [`MAX_FILE_BYTES`].
+    /// disagrees with the chunk count.
     pub fn from_json(json: &str) -> Result<Self> {
         let state: Self = serde_json::from_str(json)?;
         let expected = total_chunks_for(state.size_bytes)?;
@@ -679,7 +663,7 @@ impl DownloadState {
     ///
     /// # Errors
     ///
-    /// Returns an error when the size exceeds [`MAX_FILE_BYTES`].
+    /// Returns an error only on chunk-count overflow.
     pub fn new(transfer_id: Uuid, size_bytes: u64) -> Result<Self> {
         let total = total_chunks_for(size_bytes)?;
         Ok(Self {
@@ -1121,13 +1105,14 @@ mod tests {
     }
 
     #[test]
-    fn chunk_cap_boundaries() {
+    fn chunk_count_boundaries_no_size_cap() {
         assert_eq!(total_chunks_for(0).unwrap(), 1);
         assert_eq!(total_chunks_for(1).unwrap(), 1);
         assert_eq!(total_chunks_for(CHUNK_SIZE as u64).unwrap(), 1);
         assert_eq!(total_chunks_for(CHUNK_SIZE as u64 + 1).unwrap(), 2);
-        assert_eq!(total_chunks_for(MAX_FILE_BYTES).unwrap(), MAX_CHUNKS);
-        assert!(total_chunks_for(MAX_FILE_BYTES + 1).is_err());
+        // No fixed size cap: well past the old 4 GiB bound.
+        assert_eq!(total_chunks_for(5 * 1024 * 1024 * 1024).unwrap(), 81_920);
+        assert!(total_chunks_for(u64::MAX).is_err());
         assert_eq!(chunk_offset(0), 0);
         assert_eq!(chunk_offset(3), 3 * CHUNK_SIZE as u64);
     }
@@ -1191,8 +1176,8 @@ mod tests {
         let mut bad = chunks[1].clone();
         bad.index = 99;
         assert!(resumed.accept(&bad, None).is_err());
-        // A transfer over the cap cannot even start tracking.
-        assert!(DownloadState::new(Uuid::now_v7(), MAX_FILE_BYTES + 1).is_err());
+        // No fixed size cap: a 5 GiB download tracks fine.
+        assert!(DownloadState::new(Uuid::now_v7(), 5 * 1024 * 1024 * 1024).is_ok());
         // Corrupt / mismatched resume JSON is rejected, not trusted.
         assert!(ResumeState::from_json("{not json").is_err());
         let mut tampered = state.resume_state().clone();

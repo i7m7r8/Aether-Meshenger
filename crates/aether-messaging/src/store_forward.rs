@@ -70,18 +70,26 @@ use rand::rngs::SysRng;
 
 /// Wire version of a [`SealedEnvelope`].
 pub const STORE_FORWARD_VERSION: u8 = 1;
-/// Largest payload [`seal`] accepts. Media does not travel by
-/// custody; it moves via the chunked transfer path once a direct or
-/// relayed connection exists. Custody is for messages and control
-/// frames.
-pub const MAX_SEALED_PAYLOAD_BYTES: usize = 256 * 1024;
+/// Largest payload [`seal`] accepts: the 1 MiB text safety
+/// bound, so any text message can travel by custody. Media
+/// does not travel by custody; it moves via the chunked
+/// transfer path once a direct or relayed connection exists.
+/// Custody is for messages and control frames. This is a
+/// safety bound against carriers being handed bulk data,
+/// not a product cap on messages.
+pub const MAX_SEALED_PAYLOAD_BYTES: usize = 1024 * 1024;
 /// Default time-to-live for a sealed envelope (72 h).
 pub const DEFAULT_TTL_MILLIS: u64 = 72 * 60 * 60 * 1000;
-/// Longest TTL [`seal`] will mint and the default custody cap (7 d).
-pub const MAX_TTL_MILLIS: u64 = 7 * 24 * 60 * 60 * 1000;
+/// Longest TTL [`seal`] will mint and the default custody
+/// acceptance bound (30 d). A carrier's own
+/// [`CustodyPolicy::max_ttl_millis`] may be shorter; this
+/// ceiling only stops envelopes claiming storage forever.
+pub const MAX_TTL_MILLIS: u64 = 30 * 24 * 60 * 60 * 1000;
 /// Largest hop limit [`seal`] will mint. Each custody transfer to a
 /// new carrier consumes one hop; delivery to the recipient does not.
-pub const MAX_HOPS: u8 = 8;
+/// Carriers enforce their own policy bound on acceptance, so
+/// epidemic spread stays bounded by each volunteer's choice.
+pub const MAX_HOPS: u8 = 32;
 /// Delivery tags rotate on this epoch (24 h). See the module docs
 /// for what rotation does and does not hide.
 pub const DELIVERY_TAG_EPOCH_MILLIS: u64 = 24 * 60 * 60 * 1000;
@@ -94,7 +102,9 @@ pub const EXPIRY_QUANTUM_MILLIS: u64 = 60 * 60 * 1000;
 /// never the exact payload length. The smallest bucket must hold the
 /// sender's public identity plus hybrid signature (~6.6 KiB), which
 /// is the real per-envelope cost of post-quantum sealed sender.
-const PADDING_BUCKETS: [usize; 6] = [8_192, 16_384, 32_768, 65_536, 131_072, 327_680];
+const PADDING_BUCKETS: [usize; 8] = [
+    8_192, 16_384, 32_768, 65_536, 131_072, 327_680, 655_360, 1_310_720,
+];
 const ENVELOPE_MAGIC: &[u8; 6] = b"AESF01";
 const RECEIPT_MAGIC: &[u8; 6] = b"AESR01";
 const SNAPSHOT_MAGIC: &[u8; 6] = b"AESC01";
@@ -747,8 +757,11 @@ fn receipt_signed_bytes(
     out
 }
 
-/// Custody limits for a [`CustodyStore`]. Defaults are sized for a
-/// phone carrying for nearby peers, not for a bulk relay.
+/// Custody limits for a [`CustodyStore`]. These are the
+/// volunteer's own resource-safety bounds, not product caps:
+/// carrying is opt-in, every value is the carrier's choice,
+/// and raising them is a deliberate act. Defaults are sized
+/// generously for a phone carrying for nearby peers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CustodyPolicy {
     /// Most envelopes held at once, across all depositors.
@@ -776,14 +789,14 @@ pub struct CustodyPolicy {
 impl Default for CustodyPolicy {
     fn default() -> Self {
         Self {
-            max_envelopes: 512,
-            max_bytes: 32 * 1024 * 1024,
-            max_per_peer_envelopes: 64,
-            max_per_peer_bytes: 4 * 1024 * 1024,
+            max_envelopes: 4_096,
+            max_bytes: 128 * 1024 * 1024,
+            max_per_peer_envelopes: 256,
+            max_per_peer_bytes: 16 * 1024 * 1024,
             max_ttl_millis: MAX_TTL_MILLIS,
             max_hops: MAX_HOPS,
             tombstone_retention_millis: MAX_TTL_MILLIS,
-            max_tombstones: 4096,
+            max_tombstones: 65_536,
         }
     }
 }
