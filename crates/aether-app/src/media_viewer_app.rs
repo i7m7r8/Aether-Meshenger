@@ -15,17 +15,26 @@ use std::sync::Arc;
 use slint::{SharedString, Weak};
 
 use crate::{
-    AppState, AppWindow, display_name_for, format_time, load_image_bytes, media_label, stories_app,
-    tr,
+    AppState, AppWindow, display_name_for, format_time, load_image_bytes, media_label,
+    refresh_messages, stories_app, tr, view_once_app,
 };
 
 /// Video currently open in the viewer (for replay).
 static CURRENT_VIDEO: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 
-fn close(app: &AppWindow) {
+/// View-once video awaiting burn on viewer close (burning
+/// immediately would delete the file under the player).
+static PENDING_BURN: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn close(app: &AppWindow, state: &Arc<AppState>) {
     stories_app::stop_player(Some(app));
     if let Ok(mut guard) = CURRENT_VIDEO.lock() {
         *guard = None;
+    }
+    let pending = PENDING_BURN.lock().ok().and_then(|mut guard| guard.take());
+    if let Some(message_id) = pending {
+        view_once_app::burn_after_open(state, &message_id);
+        refresh_messages(app, state);
     }
     app.set_media_viewer_visible(false);
     app.set_media_viewer_is_video(false);
@@ -33,6 +42,23 @@ fn close(app: &AppWindow) {
 }
 
 fn open(app: &AppWindow, state: &Arc<AppState>, message_id: &str) {
+    // View-once gate: already-opened (or our own) media is
+    // refused honestly; a first open shows it, then burns it.
+    let gate = view_once_app::open_gate(state, message_id);
+    if gate == view_once_app::OpenGate::Refuse {
+        app.set_media_viewer_title(SharedString::from(tr(state, "View once", "একবার দেখা")));
+        app.set_media_viewer_subtitle(SharedString::from(""));
+        app.set_media_viewer_label(SharedString::from(""));
+        app.set_media_viewer_has_image(false);
+        app.set_media_viewer_is_video(false);
+        app.set_media_viewer_error(SharedString::from(tr(
+            state,
+            "This view-once media was already opened and is gone.",
+            "এই একবার-দেখা মিডিয়া ইতিমধ্যে খোলা হয়েছে এবং আর নেই।",
+        )));
+        app.set_media_viewer_visible(true);
+        return;
+    }
     let Ok(Some(message)) = state.store.get_message(message_id) else {
         return;
     };
@@ -73,6 +99,11 @@ fn open(app: &AppWindow, state: &Arc<AppState>, message_id: &str) {
         }
         // Signal autoplays on open.
         stories_app::play_video_path(app, state, path);
+        if gate == view_once_app::OpenGate::BurnAfterOpen {
+            if let Ok(mut guard) = PENDING_BURN.lock() {
+                *guard = Some(message_id.to_string());
+            }
+        }
         return;
     }
     // Photo/GIF: decode with EXIF orientation applied.
@@ -90,6 +121,10 @@ fn open(app: &AppWindow, state: &Arc<AppState>, message_id: &str) {
             app.set_media_viewer_has_image(true);
             app.set_media_viewer_is_video(false);
             app.set_media_viewer_visible(true);
+            if gate == view_once_app::OpenGate::BurnAfterOpen {
+                view_once_app::burn_after_open(state, message_id);
+                refresh_messages(app, state);
+            }
         }
         None => {
             app.set_media_viewer_has_image(false);
@@ -126,9 +161,10 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
     });
 
     let weak = app.as_weak();
+    let state_clone = state.clone();
     app.on_close_media_viewer(move || {
         if let Some(app) = weak.upgrade() {
-            close(&app);
+            close(&app, &state_clone);
         }
     });
 }

@@ -349,6 +349,8 @@ fn open(app: &AppWindow, state: &Arc<AppState>) {
         message.kind != "deleted"
             && message.body != aether_messaging::delete::DELETED_PLACEHOLDER
             && message.expires_at_millis.is_none_or(|expiry| expiry > now)
+            // View-once media never appears in All media.
+            && !crate::view_once_app::suppress_thumbnail(state, &message.id)
     });
     messages.sort_by_key(|message| std::cmp::Reverse(message.sent_millis));
 

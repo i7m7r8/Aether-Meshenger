@@ -25,7 +25,8 @@ use uuid::Uuid;
 
 use crate::{
     AppState, AppWindow, NodeRequest, PendingContactItem, display_name_for, ensure_conversation,
-    format_time, now_millis, refresh_chats, refresh_contacts, tr,
+    format_time, now_millis, patch_chat_presence, refresh_chat_list_only, refresh_contacts,
+    refresh_folder_tabs, tr,
 };
 
 /// App-state keys in the encrypted store; the legacy file
@@ -255,7 +256,19 @@ pub fn handle_frame(
             .is_ok_and(|mut tracker| tracker.record(peer, &frame, now_millis()));
         if recorded {
             save_presence(state);
-            refresh_ui(state, weak);
+            // Targeted: patch only this peer's presence on
+            // its chat rows / the open header, and only when
+            // the rendered value changed. A repeat heartbeat
+            // repaints nothing; previously every heartbeat
+            // rebuilt the chat list with its full cascade.
+            let weak = weak.clone();
+            let state = state.clone();
+            let peer = peer.to_string();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = weak.upgrade() {
+                    patch_chat_presence(&app, &state, &peer);
+                }
+            });
         }
         return true;
     }
@@ -347,7 +360,12 @@ fn refresh_ui(state: &Arc<AppState>, weak: &Weak<AppWindow>) {
     let state = state.clone();
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(app) = weak.upgrade() {
-            refresh_chats(&app, &state);
+            // Contact outcomes change the chat list, folder
+            // counts (accepted = new conversation), contacts
+            // and pending requests — not stories, the node
+            // pill or the pinned bar.
+            refresh_chat_list_only(&app, &state);
+            refresh_folder_tabs(&app, &state);
             refresh_contacts(&app, &state);
             refresh_pending_contacts(&app, &state);
         }

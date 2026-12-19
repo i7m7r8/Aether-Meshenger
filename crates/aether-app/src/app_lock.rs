@@ -138,7 +138,7 @@ pub fn validate_pin(pin: &str) -> Result<(), PinError> {
     Ok(())
 }
 
-fn argon2_verifier(pin: &str, salt: &[u8]) -> anyhow::Result<[u8; 32]> {
+pub(crate) fn argon2_verifier(pin: &str, salt: &[u8]) -> anyhow::Result<[u8; 32]> {
     // Stronger than the store-key params: a PIN has far less
     // entropy than a passphrase, so the verifier must cost.
     let params = Params::new(65_536, 3, 1, Some(32))
@@ -151,7 +151,7 @@ fn argon2_verifier(pin: &str, salt: &[u8]) -> anyhow::Result<[u8; 32]> {
     Ok(out)
 }
 
-fn to_hex(bytes: &[u8]) -> String {
+pub(crate) fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().fold(String::new(), |mut acc, b| {
         use std::fmt::Write as _;
         let _ = write!(acc, "{b:02x}");
@@ -159,7 +159,7 @@ fn to_hex(bytes: &[u8]) -> String {
     })
 }
 
-fn from_hex(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn from_hex(text: &str) -> Option<Vec<u8>> {
     if !text.len().is_multiple_of(2) {
         return None;
     }

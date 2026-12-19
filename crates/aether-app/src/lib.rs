@@ -155,6 +155,12 @@ mod media_viewer_app;
 /// Mesh VPN TUN fd loop (`src/mesh_vpn_app.rs`).
 #[allow(unsafe_code)] // dup(2) of the service-owned TUN fd
 mod mesh_vpn_app;
+/// Registration lock core (`src/registration_lock.rs`):
+/// Signal-style PIN + lock + reminders, serverless scope.
+mod registration_lock;
+/// Registration lock wiring (`src/registration_lock_app.rs`):
+/// settings card, reminder overlay, restore gate helpers.
+mod registration_lock_app;
 /// Peer-relay + store-and-forward app wiring
 /// (`src/relay_forward_app.rs`): frame dispatch, candidate
 /// dial, consent, encounters, custody deposits.
@@ -1085,6 +1091,21 @@ pub struct ExtraSettings {
     /// when the device can authenticate.
     #[serde(default = "default_app_lock_biometric")]
     pub app_lock_biometric: bool,
+    /// Signal-style screen security: block screenshots and
+    /// screen recording with Android `FLAG_SECURE` (also
+    /// blanks the recents thumbnail). Off by default, like
+    /// Signal; Android-only, desktop ignores it.
+    #[serde(default)]
+    pub screenshot_block: bool,
+    /// Signal-style incognito keyboard: ask the Android
+    /// keyboard not to learn from typed text
+    /// (`IME_FLAG_NO_PERSONALIZED_LEARNING`, see
+    /// `org.aether.IncognitoInputView`). Off by default, like
+    /// Signal; Android-only, desktop ignores it. Keyboards
+    /// that ignore the flag keep learning — the Settings
+    /// note says so.
+    #[serde(default)]
+    pub incognito_keyboard: bool,
 }
 
 fn default_username_privacy() -> String {
@@ -1330,9 +1351,24 @@ fn localise_ui_text(message: &str) -> String {
         "Checking backup…" => Some("ব্যাকআপ পরীক্ষা হচ্ছে…"),
         "Restoring backup…" => Some("ব্যাকআপ ফিরিয়ে আনা হচ্ছে…"),
         "no backup is waiting to be restored" => Some("ফিরিয়ে আনার অপেক্ষায় কোনো ব্যাকআপ নেই"),
+        "registration lock is on for this identity — enter the registration PIN to restore" => {
+            Some("এই পরিচয়ে রেজিস্ট্রেশন লক চালু আছে — ফিরিয়ে আনতে রেজিস্ট্রেশন PIN দিন")
+        }
+        "wrong registration PIN — restore not applied" => {
+            Some("রেজিস্ট্রেশন PIN ভুল — ফিরিয়ে আনা হয়নি")
+        }
         "Restore cancelled." => Some("ফিরিয়ে আনা বাতিল হয়েছে।"),
         "Backup verified." => Some("ব্যাকআপ যাচাই হয়েছে।"),
         "Invite copied to clipboard." => Some("Invite ক্লিপবোর্ডে কপি হয়েছে।"),
+        "Safety number copied to clipboard." => Some("সেফটি নম্বর ক্লিপবোর্ডে কপি হয়েছে।"),
+        "Scanned safety number matches — this contact is verified." => {
+            Some("স্ক্যান করা সেফটি নম্বর মিলেছে — এই যোগাযোগ যাচাইকৃত।")
+        }
+        "Scanned safety number does NOT match this contact — do not trust this chat until you compare again out of band." => {
+            Some(
+                "স্ক্যান করা সেফটি নম্বর এই যোগাযোগের সঙ্গে মেলেনি — আবার অন্য মাধ্যমে না মেলানো পর্যন্ত এই চ্যাটে বিশ্বাস করবেন না।",
+            )
+        }
         "Username saved. Share your link or QR so people can find you." => {
             Some("ব্যবহারকারীর নাম সংরক্ষিত। লিংক বা QR শেয়ার করুন যাতে সবাই আপনাকে খুঁজে পায়।")
         }
@@ -2187,6 +2223,8 @@ impl Default for ExtraSettings {
             app_lock_enabled: false,
             app_lock_timeout_secs: default_app_lock_timeout_secs(),
             app_lock_biometric: default_app_lock_biometric(),
+            screenshot_block: false,
+            incognito_keyboard: false,
         }
     }
 }
@@ -4975,26 +5013,26 @@ fn handle_group_message_frame(
     state: &AppState,
     peer: &iroh::EndpointId,
     frame: &GroupMessageFrame,
-) -> bool {
+) -> Option<Uuid> {
     // Sealed sender: group identified by AEAD trial, sender
     // read from inside the ciphertext and checked against the
     // transport peer (a member cannot spoof another member).
     let Ok(ciphertext) = hex_decode(&frame.ciphertext_hex) else {
-        return false;
+        return None;
     };
     let Ok((group_id, plaintext)) = state
         .session
         .decrypt_group_message_any(frame.epoch, &ciphertext)
     else {
         warn!("group message failed to decrypt (no key, or wrong epoch)");
-        return false;
+        return None;
     };
     let Ok(inner) = serde_json::from_slice::<GroupMessageInner>(&plaintext) else {
-        return false;
+        return None;
     };
     if inner.sender != peer.to_string() {
         warn!("group message sealed sender does not match its peer");
-        return false;
+        return None;
     }
     let sender = inner.sender;
     let text = inner.text;
@@ -5009,7 +5047,7 @@ fn handle_group_message_frame(
                 "dropped channel post from non-admin {} in {}",
                 sender, group_id
             );
-            return false;
+            return None;
         }
     }
     if conversation_record(state, group_id).is_none() {
@@ -5029,7 +5067,7 @@ fn handle_group_message_frame(
             pinned_message_ids: Vec::new(),
         }) {
             warn!("could not store group conversation: {e}");
-            return false;
+            return None;
         }
     }
     if state
@@ -5060,7 +5098,7 @@ fn handle_group_message_frame(
         })
         .is_err()
     {
-        return false;
+        return None;
     }
     bump_unread(state, group_id);
     touch_conversation(state, group_id);
@@ -5071,7 +5109,7 @@ fn handle_group_message_frame(
     let title = conversation_record(state, group_id)
         .map_or_else(|| format!("Group {group_id}"), |record| record.title);
     crate::push::notify_for_incoming_message(state, group_id, &sender, Some(&title));
-    true
+    Some(group_id)
 }
 
 // ---------------------------------------------------------------------------
@@ -6683,8 +6721,21 @@ fn refresh_node_pill(app: &AppWindow, state: &AppState) {
 /// "Archived") hides archived chats from the main list and shows
 /// them only under Archived. Saved Messages is always first,
 /// then most-recently-active first.
-#[allow(clippy::too_many_lines)] // UI refresh/transfer state machine; splitting hurts locality
 fn refresh_chats(app: &AppWindow, state: &AppState) {
+    refresh_chat_list(app, state, true);
+}
+
+/// Chat-list rebuild without the cascade into stories, the
+/// node pill, folders, pinned and contacts. Message arrival
+/// and presence change none of those surfaces, so repainting
+/// them per frame was pure waste (store reads + model
+/// replacement + delegate recreation on every heartbeat).
+pub(crate) fn refresh_chat_list_only(app: &AppWindow, state: &AppState) {
+    refresh_chat_list(app, state, false);
+}
+
+#[allow(clippy::too_many_lines)] // UI refresh/transfer state machine; splitting hurts locality
+fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
     let search = app.get_search_text().to_string();
     let search_lower = search.to_lowercase();
     let folder_filter = app.get_folder_filter().to_string();
@@ -6799,15 +6850,12 @@ fn refresh_chats(app: &AppWindow, state: &AppState) {
             .next()
             .map_or_else(|| "?".to_string(), |c| c.to_uppercase().collect::<String>());
         items.push(ChatItem {
+            id: SharedString::from(id.to_string()),
             name: SharedString::from(conversation.title),
             last_message: SharedString::from(last_text),
             time: SharedString::from(time),
             unread,
-            unread_text: SharedString::from(if unread > 99 {
-                "99+".to_string()
-            } else {
-                unread.to_string()
-            }),
+            unread_text: SharedString::from(unread_text(unread)),
             initial: SharedString::from(initial),
             online,
             presence_known,
@@ -6821,12 +6869,288 @@ fn refresh_chats(app: &AppWindow, state: &AppState) {
     drop(chat_peer);
     app.set_chats(ModelRc::new(VecModel::from(items)));
     app.set_total_unread(total_unread);
-    // Stories row model: real live stories from the book
-    // (swept at 24 h), unseen rings first.
-    stories_app::refresh_stories_row(app, state);
-    refresh_node_pill(app, state);
-    refresh_folders(app, state);
-    refresh_contacts(app, state);
+    if cascade {
+        // Stories row model: real live stories from the book
+        // (swept at 24 h), unseen rings first.
+        stories_app::refresh_stories_row(app, state);
+        refresh_node_pill(app, state);
+        refresh_folders(app, state);
+        refresh_contacts(app, state);
+    }
+}
+
+/// Unread badge text: exact up to 99, then "99+".
+fn unread_text(unread: i32) -> String {
+    if unread > 99 {
+        "99+".to_string()
+    } else {
+        unread.to_string()
+    }
+}
+
+/// Where a chat row belongs after a new message: Saved
+/// Messages stays pinned first, everything else goes to the
+/// top of the recency order (just under Saved when present).
+fn chat_row_target_index(target_is_saved: bool, first_is_saved: bool, current: usize) -> usize {
+    if target_is_saved {
+        0
+    } else if first_is_saved && current > 0 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Patch one chat-list row in place after a message arrives
+/// in that conversation: preview, time, unread, typing,
+/// presence and verified refresh from the store, the row
+/// moves to its recency position by rotating row values
+/// (delegates survive; no model replacement), and the total
+/// unread badge adjusts by the row's delta. Returns `false`
+/// when the row is not in the current list (new conversation,
+/// un-archived, or filtered out) — the caller then rebuilds
+/// the list only, still without the full cascade.
+pub(crate) fn patch_chat_row(app: &AppWindow, state: &AppState, conversation_id: Uuid) -> bool {
+    let Some(record) = conversation_record(state, conversation_id) else {
+        return false;
+    };
+    let model = app.get_chats();
+    let id = conversation_id.to_string();
+    let mut found: Option<(usize, ChatItem)> = None;
+    for row in 0..model.row_count() {
+        let Some(item) = model.row_data(row) else {
+            continue;
+        };
+        if item.id.as_str() == id {
+            found = Some((row, item));
+            break;
+        }
+    }
+    let Some((row, mut item)) = found else {
+        return false;
+    };
+    let old_unread = item.unread;
+    let last = state.store.last_message_for(&record.id).ok().flatten();
+    let (last_text, time) = match &last {
+        Some(message) => (display_text(message), format_time(message.sent_millis)),
+        None => (String::new(), String::new()),
+    };
+    item.last_message = SharedString::from(last_text);
+    item.time = SharedString::from(time);
+    item.unread = i32::try_from(record.unread_count).unwrap_or(0);
+    item.unread_text = SharedString::from(unread_text(item.unread));
+    item.typing = state.peer_typing.lock().is_ok_and(|guard| {
+        guard
+            .get(&conversation_id)
+            .is_some_and(|(_, _, when)| when.elapsed() <= TYPING_INDICATOR_TTL)
+    });
+    let peer_id = record
+        .members
+        .iter()
+        .find(|member| *member != &state.local_peer_id)
+        .cloned()
+        .unwrap_or_default();
+    if peer_id.is_empty() {
+        item.online = false;
+        item.presence_known = false;
+        item.presence_label = SharedString::from("");
+        item.verified = false;
+    } else {
+        let (known, online, label) = presence_for(state, &peer_id);
+        item.presence_known = known;
+        item.online = online;
+        item.presence_label = SharedString::from(label);
+        item.verified = state
+            .store
+            .get_contact(&peer_id)
+            .ok()
+            .flatten()
+            .is_some_and(|contact| contact.verified);
+    }
+    app.set_total_unread(app.get_total_unread() + item.unread - old_unread);
+    let first_is_saved = row > 0
+        && model
+            .row_data(0)
+            .and_then(|first| Uuid::parse_str(first.id.as_str()).ok())
+            .and_then(|first_id| conversation_record(state, first_id))
+            .is_some_and(|first| first.is_saved_messages);
+    let target = chat_row_target_index(record.is_saved_messages, first_is_saved, row);
+    if target == row {
+        model.set_row_data(row, item);
+    } else {
+        // Rotate the rows between target and row down by one,
+        // then drop the patched row at the top. Each
+        // set_row_data repaints one existing delegate.
+        let mut carry = item;
+        for index in target..=row {
+            let Some(previous) = model.row_data(index) else {
+                break;
+            };
+            model.set_row_data(index, carry);
+            carry = previous;
+        }
+    }
+    true
+}
+
+/// Targeted refresh after a message lands in a conversation:
+/// patch its chat row (or rebuild the list only when the row
+/// is absent, plus folder tabs because a new/un-archived
+/// conversation changes their counts), and refresh the open
+/// conversation's messages only when it is the one on screen.
+/// Stories, contacts, the node pill, pinned and scheduled
+/// surfaces do not change on message arrival and are not
+/// repainted.
+pub(crate) fn refresh_after_message_arrival(
+    app: &AppWindow,
+    state: &AppState,
+    conversation_id: Uuid,
+) {
+    if !patch_chat_row(app, state, conversation_id) {
+        refresh_chat_list_only(app, state);
+        refresh_folder_tabs(app, state);
+    }
+    let is_open = state
+        .current_conversation
+        .lock()
+        .ok()
+        .and_then(|guard| *guard)
+        == Some(conversation_id);
+    if is_open {
+        refresh_messages_targeted(app, state);
+    }
+}
+
+/// Patch presence on the chat rows (and the open header)
+/// belonging to one peer, in place, only where the rendered
+/// value actually changed. A repeat heartbeat with the same
+/// state repaints nothing at all — previously every 45 s
+/// heartbeat rebuilt the chat list and cascaded into
+/// stories, folders, contacts and pending requests.
+pub(crate) fn patch_chat_presence(app: &AppWindow, state: &AppState, peer_id: &str) {
+    let (known, online, label) = presence_for(state, peer_id);
+    let Ok(conversations) = state.store.list_conversations() else {
+        return;
+    };
+    // Rows whose derived peer (first non-local member, the
+    // same derivation refresh_chat_list uses) is this peer.
+    let ids: std::collections::HashSet<String> = conversations
+        .iter()
+        .filter(|conversation| {
+            conversation
+                .members
+                .iter()
+                .find(|member| *member != &state.local_peer_id)
+                .is_some_and(|member| member == peer_id)
+        })
+        .map(|conversation| conversation.id.clone())
+        .collect();
+    if !ids.is_empty() {
+        let model = app.get_chats();
+        for row in 0..model.row_count() {
+            let Some(mut item) = model.row_data(row) else {
+                continue;
+            };
+            if !ids.contains(item.id.as_str()) {
+                continue;
+            }
+            if item.online != online
+                || item.presence_known != known
+                || item.presence_label.as_str() != label
+            {
+                item.online = online;
+                item.presence_known = known;
+                item.presence_label = SharedString::from(label.clone());
+                model.set_row_data(row, item);
+            }
+        }
+    }
+    patch_header_presence(app, state, peer_id, known, online, &label);
+}
+
+/// Patch the open-conversation header presence, direct chats
+/// only (the same rule refresh_conversation_header applies),
+/// only when the rendered value changed.
+fn patch_header_presence(
+    app: &AppWindow,
+    state: &AppState,
+    peer_id: &str,
+    known: bool,
+    online: bool,
+    label: &str,
+) {
+    let current = state
+        .current_conversation
+        .lock()
+        .ok()
+        .and_then(|guard| *guard);
+    if let Some(conversation_id) = current
+        && let Some(record) = conversation_record(state, conversation_id)
+        && record.kind == "direct"
+        && record
+            .members
+            .iter()
+            .find(|member| *member != &state.local_peer_id)
+            .is_some_and(|member| member == peer_id)
+        && (app.get_current_chat_online() != online
+            || app.get_current_chat_presence_known() != known
+            || app.get_current_chat_presence_label().as_str() != localise_ui(label.to_string()))
+    {
+        app.set_current_chat_presence_known(known);
+        app.set_current_chat_online(online);
+        app.set_current_chat_presence_label(SharedString::from(localise_ui(label.to_string())));
+    }
+}
+
+/// Re-patch every chat row's presence in place, change-only.
+/// Presence expires by TTL with no frame arriving to trigger
+/// a repaint; the node loop runs this on a slow cadence so a
+/// peer who vanished stops showing "online" (and a LAN
+/// sighting ageing into "last seen" updates) without ever
+/// rebuilding the list.
+pub(crate) fn patch_all_chat_presence(app: &AppWindow, state: &AppState) {
+    let Ok(conversations) = state.store.list_conversations() else {
+        return;
+    };
+    let peer_by_id: std::collections::HashMap<String, String> = conversations
+        .iter()
+        .filter_map(|conversation| {
+            conversation
+                .members
+                .iter()
+                .find(|member| *member != &state.local_peer_id)
+                .map(|peer| (conversation.id.clone(), peer.clone()))
+        })
+        .collect();
+    let model = app.get_chats();
+    for row in 0..model.row_count() {
+        let Some(mut item) = model.row_data(row) else {
+            continue;
+        };
+        let Some(peer_id) = peer_by_id.get(item.id.as_str()) else {
+            continue;
+        };
+        let (known, online, label) = presence_for(state, peer_id);
+        if item.online != online
+            || item.presence_known != known
+            || item.presence_label.as_str() != label
+        {
+            item.online = online;
+            item.presence_known = known;
+            item.presence_label = SharedString::from(label);
+            model.set_row_data(row, item);
+        }
+    }
+    if let Some(conversation_id) = state
+        .current_conversation
+        .lock()
+        .ok()
+        .and_then(|guard| *guard)
+        && let Some(peer_id) = peer_by_id.get(&conversation_id.to_string())
+    {
+        let (known, online, label) = presence_for(state, peer_id);
+        patch_header_presence(app, state, peer_id, known, online, &label);
+    }
 }
 
 /// Refresh the folder tabs above the chat list, and the pinned
@@ -6834,6 +7158,14 @@ fn refresh_chats(app: &AppWindow, state: &AppState) {
 /// `list_folders` (name + count); the pinned bar from
 /// `list_pinned` (message preview text).
 fn refresh_folders(app: &AppWindow, state: &AppState) {
+    refresh_folder_tabs(app, state);
+    refresh_pinned(app, state);
+}
+
+/// Folder tabs only, without the pinned bar: a new or
+/// un-archived conversation changes tab counts, but message
+/// arrival never changes the pinned set.
+fn refresh_folder_tabs(app: &AppWindow, state: &AppState) {
     let folders = aether_messaging::folders::list_folders(&state.store).unwrap_or_default();
     let items: Vec<FolderItem> = folders
         .into_iter()
@@ -6843,7 +7175,6 @@ fn refresh_folders(app: &AppWindow, state: &AppState) {
         })
         .collect();
     app.set_folders(ModelRc::new(VecModel::from(items)));
-    refresh_pinned(app, state);
 }
 
 /// Refresh the pinned-messages bar of the open conversation.
@@ -7446,6 +7777,18 @@ fn seen_label_for(state: &AppState, seen: &aether_messaging::SeenState) -> Strin
 }
 
 fn refresh_messages(app: &AppWindow, state: &AppState) {
+    refresh_messages_inner(app, state, true);
+}
+
+/// Open-conversation refresh without the pinned / scheduled /
+/// live-location / disappearing-label cascade: message
+/// arrival, edits, deletes and receipts change none of those
+/// surfaces, so they are not re-read or repainted per frame.
+pub(crate) fn refresh_messages_targeted(app: &AppWindow, state: &AppState) {
+    refresh_messages_inner(app, state, false);
+}
+
+fn refresh_messages_inner(app: &AppWindow, state: &AppState, cascade: bool) {
     sync_typing_ui(app, state);
     let Some(conversation_id) = state
         .current_conversation
@@ -7579,10 +7922,12 @@ fn refresh_messages(app: &AppWindow, state: &AppState) {
         }
         window.shown = shown;
     }
-    refresh_pinned(app, state);
-    refresh_scheduled(app, state);
-    refresh_live_locations(app, state);
-    refresh_disappearing_label(app, state, conversation_id);
+    if cascade {
+        refresh_pinned(app, state);
+        refresh_scheduled(app, state);
+        refresh_live_locations(app, state);
+        refresh_disappearing_label(app, state, conversation_id);
+    }
 }
 
 /// Refresh the scheduled-messages list for the open conversation
@@ -9368,6 +9713,32 @@ fn load_or_create_identity(
     Ok(identity)
 }
 
+/// Worker threads for the app Tokio runtime: cores clamped to
+/// 2..=4. The default (one per core) parks 8 mostly-idle threads
+/// with their stacks on a typical phone; the workload is I/O-bound
+/// (node, DHT, signalling) with media on dedicated threads, so
+/// four workers saturate it without the memory/battery cost.
+/// Two is the floor so a single-core report still overlaps the
+/// node task with send/dial work.
+fn runtime_worker_threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(2, std::num::NonZeroUsize::get)
+        .clamp(2, 4)
+}
+
+/// Build the app Tokio runtime with capped workers and blocking
+/// pool. Tokio's blocking default is 512 threads; the only
+/// `spawn_blocking` users are media mic/track loops (a handful),
+/// so 16 is generous headroom without idle-stack bloat.
+fn build_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(runtime_worker_threads())
+        .max_blocking_threads(16)
+        .thread_name("aether-worker")
+        .enable_all()
+        .build()
+}
+
 /// Open the store, identity, node and session; build shared state.
 /// The node is bound before the session is created, because the
 /// session's local peer id is the node endpoint id (the messaging
@@ -9415,9 +9786,7 @@ fn startup_with_key(data_dir: PathBuf, store_key: [u8; 32]) -> anyhow::Result<St
     }
     let peer_identities = load_peer_identities(&store, &data_dir);
     let expected_fingerprints = load_expected_fingerprints(&store, &data_dir, &known_peers_text);
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
+    let runtime = build_runtime()?;
     let (node, status_text) = bind_node(
         &runtime,
         &settings,
@@ -9650,7 +10019,11 @@ fn ice_config_from_settings(state: &AppState) -> IceConfig {
         .extra_settings
         .lock()
         .is_ok_and(|guard| guard.use_stun);
-    let stun_urls = if use_stun {
+    let always_relay = state
+        .store
+        .settings()
+        .is_ok_and(|settings| settings.turn_relay_only);
+    let stun_urls = if use_stun && !always_relay {
         vec![OPT_IN_STUN_URL.to_string()]
     } else {
         Vec::new()
@@ -10088,6 +10461,9 @@ async fn flush_queued_messages(state: &Arc<AppState>, node: &Node) -> usize {
                             m.file_name.as_deref().unwrap_or("file"),
                             &record.kind,
                             &m.blake3_hex,
+                            Uuid::parse_str(&record.id).unwrap_or_else(|_| Uuid::now_v7()),
+                            view_once_app::suppress_thumbnail(state, &record.id),
+                            record.expires_at_millis,
                         )
                         .await
                     }
@@ -10239,6 +10615,36 @@ fn haptic_feedback(kind: &str) {
     }
     #[cfg(not(target_os = "android"))]
     let _ = kind;
+}
+
+/// Apply Signal-style screen security: Android `FLAG_SECURE`
+/// on the activity window blocks screenshots, screen
+/// recording, and the recents thumbnail. Desktop has no
+/// equivalent window flag here, so it is a no-op there (the
+/// Settings toggle only shows on Android). Must run on the
+/// UI thread, like the haptic call above.
+fn apply_screenshot_block(enabled: bool) {
+    #[cfg(target_os = "android")]
+    {
+        let _ = crate::android::set_screen_security(enabled);
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = enabled;
+}
+
+/// Apply Signal-style incognito keyboard: install or remove
+/// the Java anchor view that hands the keyboard an
+/// `EditorInfo` with `IME_FLAG_NO_PERSONALIZED_LEARNING`.
+/// Desktop keyboards are the OS's business, so it is a no-op
+/// there (the Settings toggle only shows on Android). Must
+/// run on the UI thread, like the screen-security call.
+fn apply_incognito_keyboard(enabled: bool) {
+    #[cfg(target_os = "android")]
+    {
+        let _ = crate::android::set_incognito_keyboard(enabled);
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = enabled;
 }
 
 fn copy_text_to_clipboard(text: &str) -> bool {
@@ -10696,27 +11102,29 @@ async fn handle_incoming_frame(
     node: &Node,
     frame: IncomingFrame,
     weak: &Weak<AppWindow>,
-) -> bool {
+) -> FrameOutcome {
     // Blocked peers are dropped before anything else: no call,
     // media, handshake or message from them is processed.
     if is_blocked(state, &frame.peer.to_string()) {
         warn!("dropped frame from blocked peer {}", frame.peer);
-        return false;
+        return FrameOutcome::Ignored;
     }
     // Peer-relay frames route by magic prefix before any JSON
     // or ratchet path; store-and-forward frames by kind tag.
     if let Some(changed) = relay_forward_app::handle_relay_frame(state, node, weak, &frame).await {
-        return changed;
+        return FrameOutcome::legacy(changed);
     }
     if let Some(sf_frame) = relay_forward_app::StoreForwardFrame::from_bytes(&frame.payload) {
-        return relay_forward_app::handle_store_forward_frame(
-            state,
-            node,
-            weak,
-            &frame.peer.to_string(),
-            sf_frame,
-        )
-        .await;
+        return FrameOutcome::legacy(
+            relay_forward_app::handle_store_forward_frame(
+                state,
+                node,
+                weak,
+                &frame.peer.to_string(),
+                sf_frame,
+            )
+            .await,
+        );
     }
     // Any authenticated frame is an encounter: claim custody
     // mail / deposit queued mail via this peer (throttled,
@@ -10730,7 +11138,7 @@ async fn handle_incoming_frame(
                 vpn.deliver_inbound(&frame.peer.to_string(), &datagram);
             }
         }
-        return false;
+        return FrameOutcome::Ignored;
     }
     // Call signalling arrives sealed (below); plaintext SDP/ICE
     // is rejected there.
@@ -10743,21 +11151,48 @@ async fn handle_incoming_frame(
             .decrypt_bytes_for_peer(&frame.peer.to_string(), sealed)
         else {
             warn!("sealed media frame failed to decrypt");
-            return false;
+            return FrameOutcome::Ignored;
         };
         if let Some(group_frame) = group_call_app::GroupCallFrame::from_bytes(&plain) {
-            return group_call_app::handle_group_call_frame(
+            // ICE/roster frames are frequent: only the call
+            // UI can have changed, never the chat surfaces.
+            return if group_call_app::handle_group_call_frame(
                 state,
                 &frame.peer.to_string(),
                 group_frame,
             )
-            .await;
+            .await
+            {
+                FrameOutcome::CallUpdate
+            } else {
+                FrameOutcome::Ignored
+            };
         }
         if let Ok(signal) = serde_json::from_slice::<CallSignaling>(&plain) {
-            return handle_call_signaling(state, &frame.peer, signal).await;
+            return if handle_call_signaling(state, &frame.peer, signal).await {
+                FrameOutcome::CallUpdate
+            } else {
+                FrameOutcome::Ignored
+            };
         }
         if let Ok(chunk) = serde_json::from_slice::<Chunk>(&plain) {
-            return handle_chunk_frame(state, &frame.peer, chunk);
+            // Chunk progress/finalize touches one message row:
+            // patch that conversation, not every surface.
+            let transfer_id = chunk.transfer_id;
+            return if handle_chunk_frame(state, &frame.peer, chunk) {
+                match state
+                    .store
+                    .get_message(&transfer_id.to_string())
+                    .ok()
+                    .flatten()
+                    .and_then(|record| Uuid::parse_str(&record.conversation_id).ok())
+                {
+                    Some(conversation_id) => FrameOutcome::MessageArrived(conversation_id),
+                    None => FrameOutcome::Handled,
+                }
+            } else {
+                FrameOutcome::Ignored
+            };
         }
         if let Ok(header) = serde_json::from_slice::<FileHeader>(&plain) {
             if header.kind == "file-header" {
@@ -10769,10 +11204,16 @@ async fn handle_incoming_frame(
                     });
                     entry.1 = Some(header);
                 }
-                return try_finalize_transfer(state, &frame.peer, transfer_id);
+                // Finalized or placeholder row created: either
+                // way only this conversation changed.
+                let _ = try_finalize_transfer(state, &frame.peer, transfer_id);
+                return match Uuid::parse_str(&header.conversation_id) {
+                    Ok(conversation_id) => FrameOutcome::MessageArrived(conversation_id),
+                    Err(_) => FrameOutcome::Handled,
+                };
             }
         }
-        return false;
+        return FrameOutcome::Ignored;
     }
     if serde_json::from_slice::<Chunk>(&frame.payload).is_ok()
         || serde_json::from_slice::<FileHeader>(&frame.payload)
@@ -10781,13 +11222,13 @@ async fn handle_incoming_frame(
         || group_call_app::GroupCallFrame::from_bytes(&frame.payload).is_some()
     {
         warn!("plaintext media/signalling frame rejected (sealed sender required)");
-        return false;
+        return FrameOutcome::Ignored;
     }
     // Handshake frames carry the KEM + Noise handshake: they need
     // the peer's public keys, so they go to the handshake handler
     // (which holds the frame when the keys have not arrived yet).
     if HandshakeFrame::is_handshake_frame(&frame.payload) {
-        return handle_incoming_handshake(state, node, frame).await;
+        return FrameOutcome::legacy(handle_incoming_handshake(state, node, frame).await);
     }
     // App-layer JSON frames: public-identity exchange, group-key
     // distribution and group messages. These are tried after the
@@ -10798,20 +11239,32 @@ async fn handle_incoming_frame(
             match kind {
                 "aether-public-identity-v1" => {
                     if let Ok(exchange) = serde_json::from_value::<IdentityExchangeFrame>(value) {
-                        return handle_identity_exchange(state, node, &frame.peer, &exchange).await;
+                        return FrameOutcome::legacy(
+                            handle_identity_exchange(state, node, &frame.peer, &exchange).await,
+                        );
                     }
                 }
                 "aether-group-key-v2" => {
                     if let Ok(key_frame) = serde_json::from_value::<GroupKeyFrame>(value) {
-                        return handle_group_key_frame(state, &frame.peer, &key_frame);
+                        return FrameOutcome::legacy(handle_group_key_frame(
+                            state,
+                            &frame.peer,
+                            &key_frame,
+                        ));
                     }
                 }
                 rendezvous_app::BUNDLE_REQUEST_KIND | rendezvous_app::BUNDLE_RESPONSE_KIND => {
-                    return rendezvous_app::handle_frame(state, &frame.peer, kind, value).await;
+                    return FrameOutcome::legacy(
+                        rendezvous_app::handle_frame(state, &frame.peer, kind, value).await,
+                    );
                 }
                 "aether-group-message-v2" => {
                     if let Ok(message_frame) = serde_json::from_value::<GroupMessageFrame>(value) {
-                        return handle_group_message_frame(state, &frame.peer, &message_frame);
+                        return match handle_group_message_frame(state, &frame.peer, &message_frame)
+                        {
+                            Some(conversation_id) => FrameOutcome::MessageArrived(conversation_id),
+                            None => FrameOutcome::Ignored,
+                        };
                     }
                 }
                 _ => {}
@@ -10825,13 +11278,72 @@ async fn handle_incoming_frame(
 /// loop, after a frame was applied to the store by
 /// `handle_frame`.
 fn refresh_messages_from_event_loop(state: &Arc<AppState>, weak: &Weak<AppWindow>) {
+    refresh_messages_from_event_loop_inner(state, weak, false);
+}
+
+/// Full-cascade variant for frames that really do change the
+/// pinned bar / disappearing label (pin state, timer change).
+fn refresh_messages_full_from_event_loop(state: &Arc<AppState>, weak: &Weak<AppWindow>) {
+    refresh_messages_from_event_loop_inner(state, weak, true);
+}
+
+fn refresh_messages_from_event_loop_inner(
+    state: &Arc<AppState>,
+    weak: &Weak<AppWindow>,
+    cascade: bool,
+) {
     let weak = weak.clone();
     let state_clone = state.clone();
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(app) = weak.upgrade() {
-            refresh_messages(&app, &state_clone);
+            if cascade {
+                refresh_messages(&app, &state_clone);
+            } else {
+                refresh_messages_targeted(&app, &state_clone);
+            }
         }
     });
+}
+
+/// What the node loop should repaint after a frame, decided
+/// by the handler that understood the frame. Previously
+/// every handled frame — typing, presence heartbeats, ICE
+/// candidates, receipts — rebuilt the chat list with its
+/// full cascade plus the open conversation, even when the
+/// handler had already patched exactly the surface that
+/// changed.
+enum FrameOutcome {
+    /// Dropped/rejected: no flush, no repaint.
+    Ignored,
+    /// Handled, and the handler already repainted precisely
+    /// what changed (or nothing visible changed).
+    Handled,
+    /// A message landed in this conversation: patch its chat
+    /// row and, if it is open, its message list.
+    MessageArrived(Uuid),
+    /// Call signalling: only the call UI can have changed.
+    CallUpdate,
+    /// Legacy path whose visible effect is not yet narrowed:
+    /// full chat + message + call refresh, as before.
+    FullRefresh,
+}
+
+impl FrameOutcome {
+    /// Whether the frame was handled at all (the old boolean
+    /// contract relay/store-forward still return through).
+    pub(crate) fn is_handled(&self) -> bool {
+        !matches!(self, Self::Ignored)
+    }
+
+    /// Map a legacy boolean handler: handled means the old
+    /// full refresh, unhandled means nothing happened.
+    fn legacy(handled: bool) -> Self {
+        if handled {
+            Self::FullRefresh
+        } else {
+            Self::Ignored
+        }
+    }
 }
 
 /// Handle a ratchet-encrypted envelope frame: without a
@@ -10843,7 +11355,7 @@ async fn handle_ratchet_frame(
     node: &Node,
     weak: &Weak<AppWindow>,
     frame: IncomingFrame,
-) -> bool {
+) -> FrameOutcome {
     // Anything else must be a ratchet-encrypted envelope, which
     // needs an established session. Without one, ask the peer for
     // its public identity so a handshake can start, and drop the
@@ -10854,15 +11366,25 @@ async fn handle_ratchet_frame(
             send_public_identity_async(state, &addr).await;
         }
         warn!("no session for {peer_id} yet; frame dropped, identity requested");
-        return false;
+        return FrameOutcome::Ignored;
     }
     match state.session.handle_frame(frame) {
         Ok(handled) => {
             if let Some(typing) = handled.typing {
                 record_peer_typing(state, weak, &typing);
-                return true;
+                return FrameOutcome::Handled;
             }
             if handled.edit.is_some() || handled.delete.is_some() {
+                let edited_id = match (&handled.edit, &handled.delete) {
+                    (Some(aether_messaging::edit::EditOutcome::Applied { message_id, .. }), _)
+                    | (
+                        _,
+                        Some(aether_messaging::delete::DeleteOutcome::Applied {
+                            message_id, ..
+                        }),
+                    ) => Some(*message_id),
+                    _ => None,
+                };
                 // Edit or delete applied to the store by
                 // `handle_frame` (or rejected: NotSender /
                 // UnknownMessage / NotEditable / EmptyBody /
@@ -10871,7 +11393,15 @@ async fn handle_ratchet_frame(
                 // tombstone placeholder, render; nothing else to
                 // show.
                 refresh_messages_from_event_loop(state, weak);
-                return true;
+                // The edited/tombstoned message may be the
+                // chat-list preview: patch that row too.
+                if let Some(conversation_id) = edited_id
+                    .and_then(|id| state.store.get_message(&id.to_string()).ok().flatten())
+                    .and_then(|record| Uuid::parse_str(&record.conversation_id).ok())
+                {
+                    return FrameOutcome::MessageArrived(conversation_id);
+                }
+                return FrameOutcome::Handled;
             }
             if let Some(poll) = handled.poll {
                 // Poll frame applied to the store by
@@ -10896,15 +11426,22 @@ async fn handle_ratchet_frame(
                         None,
                     );
                 }
+                if let aether_messaging::PollOutcome::Created {
+                    conversation_id, ..
+                } = poll
+                {
+                    return FrameOutcome::MessageArrived(conversation_id);
+                }
                 refresh_messages_from_event_loop(state, weak);
-                return true;
+                return FrameOutcome::Handled;
             }
             if let Some(_pin_state) = handled.pin_state {
                 // Pin list already replaced in the store by
                 // `handle_frame`. Refresh the pinned bar and the
-                // message list.
-                refresh_messages_from_event_loop(state, weak);
-                return true;
+                // message list (full cascade: the pinned bar
+                // is exactly what changed).
+                refresh_messages_full_from_event_loop(state, weak);
+                return FrameOutcome::Handled;
             }
             if let Some(receipt) = handled.receipt {
                 // Authenticated delivered/read receipt: record
@@ -10912,7 +11449,7 @@ async fn handle_ratchet_frame(
                 // ticks + "Seen HH:MM" render, then refresh.
                 record_seen_receipt(state, &receipt);
                 refresh_messages_from_event_loop(state, weak);
-                return true;
+                return FrameOutcome::Handled;
             }
             if let Some(custom) = handled.custom {
                 // Custom frames (live location, …) are dispatched
@@ -10921,9 +11458,11 @@ async fn handle_ratchet_frame(
                 return handle_custom_frame(state, weak, &peer_id, &custom);
             }
             let Some(message) = handled.message else {
-                // A receipt or reaction: applied to the store by
-                // `handle_frame`, nothing to show.
-                return true;
+                // A reaction: applied to the store by
+                // `handle_frame`; only the open conversation's
+                // rows can show it.
+                refresh_messages_from_event_loop(state, weak);
+                return FrameOutcome::Handled;
             };
             let peer = message.sender_id.clone();
             let conversation_id = message.conversation_id;
@@ -10958,11 +11497,11 @@ async fn handle_ratchet_frame(
                     }
                 }
             }
-            true
+            FrameOutcome::MessageArrived(conversation_id)
         }
         Err(e) => {
             warn!("incoming frame rejected: {e}");
-            false
+            FrameOutcome::Ignored
         }
     }
 }
@@ -11033,22 +11572,37 @@ fn record_seen_event(state: &AppState, peer: &str, event: &SeenEventFrame) {
 }
 
 /// Dispatch a custom frame by kind (live location, …).
-/// Returns `true` when the frame was handled (or ignored):
-/// an unknown kind is never an error.
+/// Every path repaints precisely what it changed (or
+/// nothing), so the outcome is always `Handled`; an unknown
+/// kind is ignored, never an error.
 fn handle_custom_frame(
     state: &Arc<AppState>,
     weak: &Weak<AppWindow>,
     peer: &str,
     custom: &aether_messaging::envelope::CustomFrame,
-) -> bool {
+) -> FrameOutcome {
+    if view_once_app::handle_frame(state, weak, peer, custom) {
+        return FrameOutcome::Handled;
+    }
+    if let Ok(Some(frame)) =
+        aether_messaging::disappearing::DisappearingTimerFrame::from_custom_frame(custom)
+    {
+        // Signal behaviour: the peer's timer change applies
+        // here too, so both sides' new messages expire alike.
+        match frame.apply(&state.store) {
+            Ok(()) => refresh_messages_full_from_event_loop(state, weak),
+            Err(e) => warn!("disappearing timer frame from {peer} rejected: {e}"),
+        }
+        return FrameOutcome::Handled;
+    }
     if contact_presence::handle_frame(state, weak, peer, custom) {
-        return true;
+        return FrameOutcome::Handled;
     }
     if stories_app::handle_frame(state, weak, peer, custom) {
-        return true;
+        return FrameOutcome::Handled;
     }
     if linked_devices_app::handle_frame(state, weak, peer, custom) {
-        return true;
+        return FrameOutcome::Handled;
     }
     if let Some(outcome) = channel_app::handle_frame(&state.store, peer, custom) {
         info!("channel frame from {peer}: {outcome}");
@@ -11097,7 +11651,7 @@ fn handle_custom_frame(
                 refresh_groups(&app, &state_for_refresh);
             }
         });
-        return true;
+        return FrameOutcome::Handled;
     }
     if custom.kind == TYPING_ACTION_KIND {
         // Rich typing action (recording voice, sending photo…):
@@ -11114,14 +11668,14 @@ fn handle_custom_frame(
                 );
             }
         }
-        return true;
+        return FrameOutcome::Handled;
     }
     if custom.kind == SEEN_EVENT_KIND {
         if let Ok(Some(event)) = SeenEventFrame::from_custom_frame(custom) {
             record_seen_event(state, peer, &event);
             refresh_messages_from_event_loop(state, weak);
         }
-        return true;
+        return FrameOutcome::Handled;
     }
     if custom.kind == aether_messaging::location::LIVE_LOCATION_FRAME_KIND {
         // A malformed frame is ignored, never an error.
@@ -11135,7 +11689,7 @@ fn handle_custom_frame(
             // peer_id does not match the frame sender, and
             // never log the coordinates.
             if share.peer_id != peer {
-                return true;
+                return FrameOutcome::Handled;
             }
             if let Ok(mut tracker) = state.location_tracker.lock() {
                 tracker.start(share);
@@ -11148,7 +11702,7 @@ fn handle_custom_frame(
                 }
             });
         }
-        return true;
+        return FrameOutcome::Handled;
     }
     if custom.kind == "live_location_stop" {
         // `{"share_id":"<uuid>"}` — stop a share the peer ended,
@@ -11169,10 +11723,10 @@ fn handle_custom_frame(
                 }
             }
         }
-        return true;
+        return FrameOutcome::Handled;
     }
     // Unknown kinds: ignore, never an error.
-    true
+    FrameOutcome::Handled
 }
 
 /// How long a peer is shown as typing after its last
@@ -11181,9 +11735,9 @@ const TYPING_INDICATOR_TTL: std::time::Duration = std::time::Duration::from_secs
 
 /// Record a typing indicator from a peer: a `typing: true` frame
 /// stores the peer (display name + arrival time) for the
-/// conversation; a `typing: false` frame removes it. The chat
-/// view refreshes right away (the node task refreshes after this
-/// returns); the indicator also clears on its own if the peer
+/// conversation; a `typing: false` frame removes it. Only
+/// the typing surfaces repaint; the indicator also clears on
+/// its own if the peer
 /// goes quiet without sending `typing: false` — a thread wakes
 /// after the TTL and re-syncs, which drops the stale entry.
 fn record_peer_typing(state: &Arc<AppState>, weak: &Weak<AppWindow>, typing: &TypingIndicator) {
@@ -11197,13 +11751,67 @@ fn record_peer_typing(state: &Arc<AppState>, weak: &Weak<AppWindow>, typing: &Ty
     );
 }
 
+/// Whether a typing frame changes anything on screen, given
+/// the previously recorded entry. Repeat `typing: true` frames
+/// (peers re-send every few seconds) with the same name and
+/// action while the entry is still fresh repaint nothing; a
+/// stopped frame for a conversation that was not typing is
+/// likewise a no-op.
+fn typing_frame_repaints(
+    previous: Option<(&str, TypingAction, std::time::Duration)>,
+    name: &str,
+    action: TypingAction,
+    active: bool,
+) -> bool {
+    match (active, previous) {
+        (true, Some((prev_name, prev_action, elapsed))) => {
+            elapsed > TYPING_INDICATOR_TTL || prev_name != name || prev_action != action
+        }
+        (true, None) => true,
+        (false, Some(_)) => true,
+        (false, None) => false,
+    }
+}
+
+/// Patch only the typing flag of one chat-list row, in place.
+/// A typing frame used to call `refresh_chats`, which rebuilt
+/// the whole model and cascaded into stories, the node pill,
+/// folders, pinned and contacts — far more repaint (and store
+/// reads) than one preview line changing. A no-op when the row
+/// is filtered out of the current list (the next full refresh
+/// reads the recorded state) or already shows the right flag.
+fn patch_chat_typing_row(app: &AppWindow, state: &AppState, conversation_id: Uuid) {
+    let typing = state.peer_typing.lock().is_ok_and(|guard| {
+        guard
+            .get(&conversation_id)
+            .is_some_and(|(_, _, when)| when.elapsed() <= TYPING_INDICATOR_TTL)
+    });
+    let model = app.get_chats();
+    let id = conversation_id.to_string();
+    for row in 0..model.row_count() {
+        let Some(mut item) = model.row_data(row) else {
+            continue;
+        };
+        if item.id.as_str() != id {
+            continue;
+        }
+        if item.typing != typing {
+            item.typing = typing;
+            model.set_row_data(row, item);
+        }
+        return;
+    }
+}
+
 /// Record a typing action (legacy boolean or rich
 /// `typing_action` frame): an active frame stores the peer,
 /// action and arrival time for the conversation; a stopped
-/// frame removes it. Both surfaces refresh immediately (chat
-/// header + chat-list preview), and a TTL thread refreshes
-/// both again on expiry so a peer who vanishes mid-typing
-/// never leaves a stale "typing…" in the list.
+/// frame removes it. Only the two typing surfaces repaint
+/// (chat header line + that chat's list row, patched in
+/// place) — never the whole chat list. One TTL thread per
+/// typing session repaints both again on expiry so a peer who
+/// vanishes mid-typing never leaves a stale "typing…"; repeat
+/// frames extend the session without spawning more threads.
 fn record_peer_typing_action(
     state: &Arc<AppState>,
     weak: &Weak<AppWindow>,
@@ -11212,31 +11820,80 @@ fn record_peer_typing_action(
     action: TypingAction,
     active: bool,
 ) {
-    if active {
-        let name = display_name_for(state, peer_id);
-        if let Ok(mut guard) = state.peer_typing.lock() {
+    let name = if active {
+        display_name_for(state, peer_id)
+    } else {
+        String::new()
+    };
+    let (repaint, spawn_expiry) = {
+        let Ok(mut guard) = state.peer_typing.lock() else {
+            return;
+        };
+        let previous = guard
+            .get(&conversation_id)
+            .map(|(prev_name, prev_action, when)| {
+                (prev_name.clone(), *prev_action, when.elapsed())
+            });
+        let repaint = typing_frame_repaints(
+            previous.as_ref().map(|(prev_name, prev_action, elapsed)| {
+                (prev_name.as_str(), *prev_action, *elapsed)
+            }),
+            &name,
+            action,
+            active,
+        );
+        // A fresh session (no entry, or the old one already
+        // expired) needs its expiry thread; a live session's
+        // thread already loops until the entry goes stale.
+        let spawn_expiry = active
+            && previous
+                .as_ref()
+                .is_none_or(|(_, _, elapsed)| *elapsed > TYPING_INDICATOR_TTL);
+        if active {
             guard.insert(conversation_id, (name, action, std::time::Instant::now()));
+        } else {
+            guard.remove(&conversation_id);
         }
+        (repaint, spawn_expiry)
+    };
+    if spawn_expiry {
         let weak = weak.clone();
         let state_clone = state.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(TYPING_INDICATOR_TTL);
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(app) = weak.upgrade() {
-                    sync_typing_ui(&app, &state_clone);
-                    refresh_chats(&app, &state_clone);
+            loop {
+                // Sleep until the recorded entry goes stale; repeat
+                // frames move that moment, so recompute on wake and
+                // wait out the remainder instead of repainting.
+                let remaining = state_clone.peer_typing.lock().ok().and_then(|guard| {
+                    guard
+                        .get(&conversation_id)
+                        .and_then(|(_, _, when)| TYPING_INDICATOR_TTL.checked_sub(when.elapsed()))
+                });
+                if let Some(remaining) = remaining.filter(|r| !r.is_zero()) {
+                    std::thread::sleep(remaining);
+                    continue;
                 }
-            });
+                let weak = weak.clone();
+                let state_clone = state_clone.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(app) = weak.upgrade() {
+                        sync_typing_ui(&app, &state_clone);
+                        patch_chat_typing_row(&app, &state_clone, conversation_id);
+                    }
+                });
+                return;
+            }
         });
-    } else if let Ok(mut guard) = state.peer_typing.lock() {
-        guard.remove(&conversation_id);
+    }
+    if !repaint {
+        return;
     }
     let weak = weak.clone();
     let state_clone = state.clone();
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(app) = weak.upgrade() {
             sync_typing_ui(&app, &state_clone);
-            refresh_chats(&app, &state_clone);
+            patch_chat_typing_row(&app, &state_clone, conversation_id);
         }
     });
 }
@@ -11284,7 +11941,12 @@ fn sync_typing_ui(app: &AppWindow, state: &AppState) {
         Some(typing_action_text(state, &name, action))
     })()
     .unwrap_or_default();
-    app.set_typing_text(SharedString::from(localise_ui(text)));
+    let text = localise_ui(text);
+    // Change-only push: repeat typing frames and expiry wakes
+    // for other conversations must not repaint the header.
+    if app.get_typing_text().as_str() != text {
+        app.set_typing_text(SharedString::from(text));
+    }
 }
 
 /// Send our typing state to the peer of the open direct chat,
@@ -11416,10 +12078,19 @@ fn ensure_download_placeholder(state: &AppState, peer: &iroh::EndpointId, header
         status: "queued".to_string(),
         edited_millis: None,
         forwarded_from: None,
-        expires_at_millis: None,
+        expires_at_millis: header.expires_at_millis,
     };
     if state.store.put_message(&record).is_err() {
         return;
+    }
+    if header.view_once {
+        view_once_app::register_incoming(
+            state,
+            &record.id,
+            &header.conversation_id,
+            &peer.to_string(),
+            None,
+        );
     }
     touch_conversation(state, conversation_id);
 }
@@ -11541,9 +12212,19 @@ fn try_finalize_transfer(state: &AppState, peer: &iroh::EndpointId, transfer_id:
             status: "delivered".to_string(),
             edited_millis: None,
             forwarded_from: None,
-            expires_at_millis: None,
+            expires_at_millis: header.expires_at_millis,
         });
-    record.media_id = Some(media_id);
+    record.expires_at_millis = header.expires_at_millis;
+    record.media_id = Some(media_id.clone());
+    if header.view_once {
+        view_once_app::register_incoming(
+            state,
+            &record.id,
+            &header.conversation_id,
+            &peer.to_string(),
+            Some(media_id),
+        );
+    }
     record.status = "delivered".to_string();
     if state.store.put_message(&record).is_err() {
         return false;
@@ -11743,10 +12424,23 @@ fn sweep_disappearing_if_due(state: &Arc<AppState>) -> bool {
     }
     let now = now_millis();
     let mut changed = false;
+    // Read media paths first: the sweep deletes rows, and an
+    // expired media file under our data directory must go too
+    // (a sender's original photo elsewhere is never touched).
+    let expired_ids =
+        aether_messaging::disappearing::expired_message_ids(&state.store, now).unwrap_or_default();
+    let media_paths: Vec<String> = expired_ids
+        .iter()
+        .filter_map(|id| state.store.get_message(id).ok().flatten())
+        .filter_map(|record| record.media_id)
+        .filter_map(|media_id| state.store.get_media(&media_id).ok().flatten())
+        .filter_map(|media| media.local_path)
+        .collect();
     if let Ok(expired) = aether_messaging::disappearing::sweep_expired(&state.store, now) {
-        for id in expired {
-            if state.store.delete_message(&id).unwrap_or(false) {
-                changed = true;
+        if !expired.is_empty() {
+            changed = true;
+            for path in &media_paths {
+                view_once_app::remove_under_data_dir(state, path);
             }
         }
     }
@@ -11938,6 +12632,11 @@ async fn node_task(
     // Last call-duration text pushed to the UI (same once-a-second
     // push pattern as the voice timer).
     let mut call_duration_shown = String::new();
+    // Last presence-expiry re-patch (millis): presence TTLs
+    // expire silently, so rows are re-patched change-only on
+    // a slow cadence instead of relying on incidental full
+    // refreshes to clear a stale "online".
+    let mut last_presence_patch_millis = 0u64;
     // Last call-video preview refresh (millis): the preview
     // images refresh at most twice a second (see below).
     let mut last_call_preview_millis = 0u64;
@@ -11952,6 +12651,7 @@ async fn node_task(
     // `select!` branch is disabled instead of spinning on
     // an immediately-ready `None`.
     let mut rx_open = true;
+    let mut mdns_open = mdns_rx.is_some();
     loop {
         // Drain pending send requests first.
         while let Some(request) = pending_request.take().or_else(|| rx.try_recv().ok()) {
@@ -12253,6 +12953,16 @@ async fn node_task(
                 }
             });
         }
+        if now_millis().saturating_sub(last_presence_patch_millis) >= 30_000 {
+            last_presence_patch_millis = now_millis();
+            let weak = weak.clone();
+            let state_clone = state.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(app) = weak.upgrade() {
+                    patch_all_chat_presence(&app, &state_clone);
+                }
+            });
+        }
         if call_changed || messages_changed {
             let weak = weak.clone();
             let state_clone = state.clone();
@@ -12381,19 +13091,26 @@ async fn node_task(
         // Poll the mDNS browser (non-blocking): newly discovered
         // LAN peers refresh the "Nearby on LAN" list.
         if let Some(receiver) = mdns_rx.as_mut() {
-            let mut changed = false;
+            let mut changed_peers: Vec<String> = Vec::new();
             while let Ok(peer) = receiver.try_recv() {
+                let peer_id = peer.id.to_string();
                 if merge_lan_peer(&state, peer) {
-                    changed = true;
+                    changed_peers.push(peer_id);
                 }
             }
-            if changed {
+            if !changed_peers.is_empty() {
                 let weak = weak.clone();
                 let state_clone = state.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(app) = weak.upgrade() {
+                        // A LAN sighting changes the nearby
+                        // list, the node pill count and that
+                        // peer's presence dot — nothing else.
                         refresh_lan_peers(&app, &state_clone);
-                        refresh_chats(&app, &state_clone);
+                        refresh_node_pill(&app, &state_clone);
+                        for peer_id in &changed_peers {
+                            patch_chat_presence(&app, &state_clone, peer_id);
+                        }
                     }
                 });
             }
@@ -12417,20 +13134,41 @@ async fn node_task(
             },
             frame = node.next_frame() => match frame {
                 Some(frame) => {
-                    if handle_incoming_frame(&state, &node, frame, &weak).await {
+                    let outcome = handle_incoming_frame(&state, &node, frame, &weak).await;
+                    if !matches!(outcome, FrameOutcome::Ignored) {
                         // A frame from a peer means the peer is
                         // reachable: flush the offline queue to
                         // it (throttled to once per 5 s).
                         let _ = flush_if_due(&state, &node, 5_000).await;
-                        let weak = weak.clone();
-                        let state_clone = state.clone();
-                        let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(app) = weak.upgrade() {
-                                refresh_chats(&app, &state_clone);
-                                refresh_messages(&app, &state_clone);
-                                sync_call_ui(&app, &state_clone);
-                            }
-                        });
+                        // Repaint only what the handler said
+                        // changed; Handled handlers already
+                        // patched their own surface.
+                        if !matches!(outcome, FrameOutcome::Handled) {
+                            let weak = weak.clone();
+                            let state_clone = state.clone();
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(app) = weak.upgrade() {
+                                    match outcome {
+                                        FrameOutcome::MessageArrived(conversation_id) => {
+                                            refresh_after_message_arrival(
+                                                &app,
+                                                &state_clone,
+                                                conversation_id,
+                                            );
+                                        }
+                                        FrameOutcome::CallUpdate => {
+                                            sync_call_ui(&app, &state_clone);
+                                        }
+                                        FrameOutcome::FullRefresh => {
+                                            refresh_chats(&app, &state_clone);
+                                            refresh_messages(&app, &state_clone);
+                                            sync_call_ui(&app, &state_clone);
+                                        }
+                                        FrameOutcome::Ignored | FrameOutcome::Handled => {}
+                                    }
+                                }
+                            });
+                        }
                     }
                 }
                 None => {
@@ -12443,22 +13181,24 @@ async fn node_task(
                     Some(receiver) => receiver.recv().await,
                     None => std::future::pending().await,
                 }
-            }, if mdns_rx.is_some() => match peer {
+            }, if mdns_open => match peer {
                 Some(peer) => {
+                    let peer_id = peer.id.to_string();
                     if merge_lan_peer(&state, peer) {
                         let weak = weak.clone();
                         let state_clone = state.clone();
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(app) = weak.upgrade() {
                                 refresh_lan_peers(&app, &state_clone);
-                                refresh_chats(&app, &state_clone);
+                                refresh_node_pill(&app, &state_clone);
+                                patch_chat_presence(&app, &state_clone, &peer_id);
                             }
                         });
                     }
                 }
-                // Browser gone: drop the receiver so this
-                // branch stops being selected.
-                None => mdns_rx = None,
+                // Browser gone: disable this branch so it
+                // stops being selected.
+                None => mdns_open = false,
             },
             () = tokio::time::sleep(tick) => {}
         }
@@ -13076,7 +13816,10 @@ fn run_qr_scan_loop(
                 if let Some(text) = qr_scan::decode_rgba_frame(&frame) {
                     match KnownPeerCache::parse_invite_full(&text) {
                         Ok(_) => break QrScanOutcome::Found(text),
-                        Err(_) if aether_messaging::parse_username_link(&text).is_ok() => {
+                        Err(_)
+                            if aether_messaging::parse_username_link(&text).is_ok()
+                                || parse_safety_qr(&text).is_some() =>
+                        {
                             break QrScanOutcome::Found(text);
                         }
                         Err(_) => {
@@ -13114,6 +13857,7 @@ fn run_qr_scan_loop(
         return;
     }
     let weak = weak.clone();
+    let state_found = state.clone();
     let _ = slint::invoke_from_event_loop(move || {
         let Some(app) = weak.upgrade() else {
             return;
@@ -13121,6 +13865,40 @@ fn run_qr_scan_loop(
         app.set_qr_scanning(false);
         app.set_qr_scan_preview_image(Image::default());
         match outcome {
+            QrScanOutcome::Found(invite) if parse_safety_qr(&invite).is_some() => {
+                let scanned = parse_safety_qr(&invite).unwrap_or_default();
+                let matches = current_peer_id(&state_found)
+                    .and_then(|peer| {
+                        safety_number_for_peer(&state_found, &peer).map(|number| (peer, number))
+                    })
+                    .is_some_and(|(peer, number)| {
+                        let digits: String = number.chars().filter(char::is_ascii_digit).collect();
+                        if digits == scanned {
+                            if let Ok(mut contacts) = state_found.store.list_contacts() {
+                                if let Some(contact) =
+                                    contacts.iter_mut().find(|contact| contact.peer_id == peer)
+                                {
+                                    contact.verified = true;
+                                    contact.safety_number = Some(number);
+                                    let _ = state_found.store.put_contact(contact);
+                                }
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                app.set_qr_scan_status(SharedString::from(localise_ui(if matches {
+                    "Scanned safety number matches — this contact is verified."
+                } else {
+                    "Scanned safety number does NOT match this contact — do not trust this chat until you compare again out of band."
+                })));
+                if matches {
+                    app.set_safety_verify_verified(true);
+                    refresh_chats(&app, &state_found);
+                    refresh_messages(&app, &state_found);
+                }
+            }
             QrScanOutcome::Found(invite) => {
                 app.set_invite_input(SharedString::from(invite));
                 app.set_qr_scan_status(SharedString::from(localise_ui(
@@ -14488,6 +15266,10 @@ fn wire_telegram_forward(app: &AppWindow, state: &Arc<AppState>) {
             show_error(&weak, "unknown chat to forward to");
             return;
         };
+        if view_once_app::suppress_thumbnail(&state_clone, message_id.as_str()) {
+            show_error(&weak, "view-once media cannot be forwarded");
+            return;
+        }
         // The forwarded message is stored Queued; the node
         // task's offline flush sends it when the peer is
         // reachable, exactly like any other queued message.
@@ -14809,6 +15591,23 @@ fn wire_telegram_disappearing(app: &AppWindow, state: &Arc<AppState>) {
             timer,
         ) {
             Ok(()) => {
+                // Sync the change to the peer (Signal-style):
+                // one side's timer is both sides' timer.
+                if let Ok(peer_id) = state_clone.session.peer_of_conversation(conversation_id) {
+                    if let Some(addr) = state_clone.peer_addr(&peer_id) {
+                        let frame = aether_messaging::disappearing::DisappearingTimerFrame {
+                            conversation_id,
+                            timer_secs: timer,
+                        };
+                        if let Ok(custom) = frame.to_custom_frame() {
+                            let _ = state_clone.node_tx.try_send(NodeRequest::SendCustom {
+                                addr,
+                                conversation_id,
+                                frame: custom,
+                            });
+                        }
+                    }
+                }
                 clear_error(&weak);
                 if let Some(app) = weak.upgrade() {
                     refresh_messages(&app, &state_clone);
@@ -16651,6 +17450,10 @@ fn message_file_for_sharing(
     state: &AppState,
     message_id: &str,
 ) -> anyhow::Result<(PathBuf, String)> {
+    // View-once media never leaves through open/share/save.
+    if view_once_app::suppress_thumbnail(state, message_id) {
+        anyhow::bail!("view-once media cannot be opened, shared or saved");
+    }
     let Some(message) = state.store.get_message(message_id)? else {
         anyhow::bail!("message not found");
     };
@@ -17565,6 +18368,63 @@ fn wire_theme_settings(app: &AppWindow, state: &Arc<AppState>) {
         }
     });
 
+    // Screen security (Settings -> Messages & privacy):
+    // persist at once and apply FLAG_SECURE live, so turning
+    // it on protects the very next screenshot attempt.
+    let state_clone = state.clone();
+    app.on_screenshot_block_changed(move |blocked| {
+        let mut extra = state_clone
+            .extra_settings
+            .lock()
+            .map_or_else(|_| ExtraSettings::default(), |guard| guard.clone());
+        extra.screenshot_block = blocked;
+        if let Err(e) = save_extra_settings(&state_clone.store, &state_clone.data_dir, &extra) {
+            warn!("failed to save screenshot block: {e}");
+        }
+        if let Ok(mut guard) = state_clone.extra_settings.lock() {
+            *guard = extra;
+        }
+        apply_screenshot_block(blocked);
+    });
+
+    // Incognito keyboard (Settings -> Messages & privacy):
+    // persist at once and install/remove the Java anchor
+    // view live; the Java side restarts input so the next
+    // keyboard session picks up the new EditorInfo flags.
+    let state_clone = state.clone();
+    app.on_incognito_keyboard_changed(move |incognito| {
+        let mut extra = state_clone
+            .extra_settings
+            .lock()
+            .map_or_else(|_| ExtraSettings::default(), |guard| guard.clone());
+        extra.incognito_keyboard = incognito;
+        if let Err(e) = save_extra_settings(&state_clone.store, &state_clone.data_dir, &extra) {
+            warn!("failed to save incognito keyboard: {e}");
+        }
+        if let Ok(mut guard) = state_clone.extra_settings.lock() {
+            *guard = extra;
+        }
+        apply_incognito_keyboard(incognito);
+    });
+
+    // Always relay calls (Signal privacy, Settings →
+    // Messages & privacy + Network): persist at once into the
+    // encrypted settings so the next call — incoming or
+    // outgoing, 1:1 or group leg — is relay-only. Fail-closed
+    // in aether-media: no TURN configured means the call
+    // cannot connect, never a silent direct fallback that
+    // would hand our IP to the contact.
+    let state_clone = state.clone();
+    app.on_always_relay_calls_changed(move |always| match state_clone.store.settings() {
+        Ok(mut settings) => {
+            settings.turn_relay_only = always;
+            if let Err(e) = state_clone.store.put_settings(&settings) {
+                warn!("failed to save always-relay-calls: {e}");
+            }
+        }
+        Err(e) => warn!("failed to load settings for always-relay-calls: {e}"),
+    });
+
     // Presence privacy (Settings → Messages & privacy):
     // persist in ExtraSettings at once, then apply live —
     // going hidden sends one offline heartbeat so peers stop
@@ -17618,6 +18478,7 @@ fn wire_theme_settings(app: &AppWindow, state: &Arc<AppState>) {
     // Chat media viewer: tap photo/video bubble, full-screen
     // in-app (see media_viewer_app).
     media_viewer_app::wire(app, state);
+    view_once_app::wire(app, state);
 
     // Shared-media gallery: Signal "All media" per chat
     // (see media_gallery_app).
@@ -17626,6 +18487,10 @@ fn wire_theme_settings(app: &AppWindow, state: &Arc<AppState>) {
     // Screen lock (see app_lock_app): PIN pad overlay,
     // settings card, biometric, relock timeout.
     app_lock_app::wire(app, state);
+
+    // Registration lock (see registration_lock_app): PIN,
+    // lock toggle, reminders.
+    registration_lock_app::wire(app, state);
 }
 
 /// Wire the custom reaction emoji sets (Settings → Reaction
@@ -18354,7 +19219,7 @@ fn wire_backup_import(app: &AppWindow, state: &Arc<AppState>) {
             let state_for_done = state_clone.clone();
             run_in_background(
                 weak.clone(),
-                move || -> anyhow::Result<Option<BackupSummary>> {
+                move || -> anyhow::Result<Option<(BackupSummary, bool)>> {
                     let local = pick_backup_file()?;
                     let Some(local) = local else {
                         return Ok(None);
@@ -18362,20 +19227,26 @@ fn wire_backup_import(app: &AppWindow, state: &Arc<AppState>) {
                     let data = std::fs::read(local.path())?;
                     let payload = decrypt_backup_payload(&data, &passphrase)?;
                     let summary = payload.summary()?;
+                    // Registration lock travels inside the
+                    // backup: preview must say a PIN will be
+                    // demanded before anything is applied.
+                    let reg_lock_required =
+                        registration_lock_app::record_from_backup_tables(&payload.tables).is_some();
                     if !verify_only {
                         if let Ok(mut slot) = PENDING_BACKUP.lock() {
                             *slot = Some(payload);
                         }
                     }
-                    Ok(Some(summary))
+                    Ok(Some((summary, reg_lock_required)))
                 },
                 move |app, result| {
                     clear_busy(&weak_for_done);
                     match result {
-                        Ok(Some(summary)) => {
+                        Ok(Some((summary, reg_lock_required))) => {
                             clear_error(&weak_for_done);
                             let line = backup_preview_line(&summary, is_bn(&state_for_done));
                             app.set_backup_preview(SharedString::from(line));
+                            app.set_backup_reg_lock_required(reg_lock_required && !verify_only);
                             app.set_backup_restore_pending(!verify_only);
                             if verify_only {
                                 set_success_status(app, "Backup verified.");
@@ -18401,6 +19272,8 @@ fn wire_backup_import(app: &AppWindow, state: &Arc<AppState>) {
         }
         if let Some(app) = weak.upgrade() {
             app.set_backup_restore_pending(false);
+            app.set_backup_reg_lock_required(false);
+            app.set_backup_reg_lock_pin(SharedString::from(""));
             app.set_backup_preview(SharedString::from(""));
             set_success_status(&app, "Restore cancelled.");
         }
@@ -18413,11 +19286,14 @@ fn wire_backup_import(app: &AppWindow, state: &Arc<AppState>) {
             .lock()
             .ok()
             .and_then(|mut slot| slot.take());
-        let Some(payload) = payload else {
+        let Some(mut payload) = payload else {
             show_error(&weak, "no backup is waiting to be restored");
             return;
         };
         set_busy(&weak, "Restoring backup…");
+        let reg_lock_pin = weak
+            .upgrade()
+            .map_or_else(String::new, |app| app.get_backup_reg_lock_pin().to_string());
         let store = state_clone.store.clone();
         let data_dir = state_clone.data_dir.clone();
         let store_key = state_clone.store_key;
@@ -18426,6 +19302,45 @@ fn wire_backup_import(app: &AppWindow, state: &Arc<AppState>) {
         run_in_background(
             weak.clone(),
             move || -> anyhow::Result<BackupSummary> {
+                // Registration lock gate: restoring this
+                // identity on a new device demands the PIN
+                // before anything is applied. A wrong PIN
+                // leaves the pending backup untouched for a
+                // retry (lockout counters live in the record
+                // that will be restored, so they persist).
+                if let Some(mut record) =
+                    registration_lock_app::record_from_backup_tables(&payload.tables)
+                {
+                    let outcome = if reg_lock_pin.is_empty() {
+                        None
+                    } else {
+                        Some(record.attempt(&reg_lock_pin, now_millis()))
+                    };
+                    if outcome != Some(crate::app_lock::PinAttempt::Unlocked) {
+                        // Persist lockout counters back into
+                        // the pending payload so retries in
+                        // this session keep counting.
+                        if let Ok(value) = serde_json::to_value(&record) {
+                            if let Some(entries) = payload.tables.get_mut("app_state") {
+                                for (key, slot_value) in entries.iter_mut() {
+                                    if key
+                                        == registration_lock_app::APP_STATE_REGISTRATION_LOCK
+                                    {
+                                        *slot_value = value.clone();
+                                    }
+                                }
+                            }
+                        }
+                        if let Ok(mut slot) = PENDING_BACKUP.lock() {
+                            *slot = Some(payload);
+                        }
+                        anyhow::bail!(if reg_lock_pin.is_empty() {
+                            "registration lock is on for this identity — enter the registration PIN to restore"
+                        } else {
+                            "wrong registration PIN — restore not applied"
+                        });
+                    }
+                }
                 let summary = apply_backup_payload(&store, &payload, Some(&data_dir))?;
                 save_identity(&data_dir, &store_key, &summary.identity)?;
                 Ok(summary)
@@ -18436,6 +19351,8 @@ fn wire_backup_import(app: &AppWindow, state: &Arc<AppState>) {
                     Ok(summary) => {
                         clear_error(&weak_for_done);
                         app.set_backup_restore_pending(false);
+                        app.set_backup_reg_lock_required(false);
+                        app.set_backup_reg_lock_pin(SharedString::from(""));
                         app.set_backup_preview(SharedString::from(""));
                         app.set_backup_passphrase(SharedString::from(""));
                         // The restored identity only takes effect
@@ -18685,6 +19602,34 @@ fn wire_identity_actions(app: &AppWindow, state: &Arc<AppState>) {
             }
             if let Some(app) = weak.upgrade() {
                 app.set_safety_verify_pending(true);
+                let contact = state_clone
+                    .store
+                    .list_contacts()
+                    .ok()
+                    .and_then(|contacts| {
+                        contacts.into_iter().find(|c| c.peer_id == peer)
+                    });
+                app.set_safety_verify_name(SharedString::from(
+                    contact
+                        .as_ref()
+                        .map(|c| c.display_name.clone())
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or_else(|| peer.clone()),
+                ));
+                app.set_safety_verify_number(SharedString::from(
+                    grouped_safety_number(&number),
+                ));
+                app.set_safety_verify_available(true);
+                app.set_safety_verify_verified(
+                    contact.as_ref().is_some_and(|c| c.verified),
+                );
+                if let Some(png) = invite_qr_png(&safety_qr_payload(&number)) {
+                    app.set_safety_verify_qr_image(
+                        slint::Image::load_from_data(&png, Some("png"))
+                            .unwrap_or_default(),
+                    );
+                }
+                app.set_safety_verify_visible(true);
             }
             format!(
                 "Safety number with {peer}: {number}. Compare this number with your peer out of band, then tap 'I compared — mark verified'."
@@ -18692,6 +19637,12 @@ fn wire_identity_actions(app: &AppWindow, state: &Arc<AppState>) {
         } else {
             if let Some(app) = weak.upgrade() {
                 app.set_safety_verify_pending(false);
+                app.set_safety_verify_verified(true);
+                app.set_safety_verify_name(SharedString::from(peer.clone()));
+                app.set_safety_verify_number(SharedString::default());
+                app.set_safety_verify_available(false);
+                app.set_safety_verify_verified(false);
+                app.set_safety_verify_visible(true);
             }
             format!(
                 "No safety number stored for this peer yet: the invite carried only the peer's endpoint id, not its identity fingerprint, so the number cannot be computed until that fingerprint is exchanged. Our fingerprint is {}.",
@@ -18706,6 +19657,7 @@ fn wire_identity_actions(app: &AppWindow, state: &Arc<AppState>) {
     });
 
     wire_safety_confirm(app, state);
+    wire_safety_copy_unmark(app, state);
 }
 
 /// The explicit second step: only after the user compared the
@@ -18752,6 +19704,47 @@ fn wire_safety_confirm(app: &AppWindow, state: &Arc<AppState>) {
     });
 }
 
+fn wire_safety_copy_unmark(app: &AppWindow, state: &Arc<AppState>) {
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_copy_safety_number(move || {
+        let Some(peer) = current_peer_id(&state_clone) else {
+            return;
+        };
+        if let Some(number) = safety_number_for_peer(&state_clone, &peer) {
+            let grouped = grouped_safety_number(&number).replace('\n', " ");
+            if copy_text_to_clipboard(&grouped) {
+                if let Some(app) = weak.upgrade() {
+                    app.set_my_safety_number(SharedString::from(localise_ui(
+                        "Safety number copied to clipboard.",
+                    )));
+                }
+            }
+        }
+    });
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_unmark_safety_verified(move || {
+        let Some(peer) = current_peer_id(&state_clone) else {
+            return;
+        };
+        let mut saved = false;
+        if let Ok(mut contacts) = state_clone.store.list_contacts() {
+            if let Some(contact) = contacts.iter_mut().find(|contact| contact.peer_id == peer) {
+                contact.verified = false;
+                saved = state_clone.store.put_contact(contact).is_ok();
+            }
+        }
+        if saved {
+            if let Some(app) = weak.upgrade() {
+                app.set_safety_verify_verified(false);
+                refresh_chats(&app, &state_clone);
+                refresh_messages(&app, &state_clone);
+            }
+        }
+    });
+}
+
 /// The safety number for a peer, when one can be computed: the
 /// number stored with the contact, or one computed from the
 /// expected fingerprint (v2 invite / LAN advertisement). Returns
@@ -18772,6 +19765,35 @@ fn safety_number_for_peer(state: &AppState, peer: &str) -> Option<String> {
                 safety_number_for_invite(&state.fingerprint, Some(&fingerprint))
             })
         })
+}
+
+/// Signal display grouping: 60 digits as 12 groups of 5, three
+/// groups per line. Display only — the stored number keeps its
+/// 5x12 form and the digits are identical.
+fn grouped_safety_number(number: &str) -> String {
+    let digits: String = number.chars().filter(char::is_ascii_digit).collect();
+    let groups: Vec<&str> = digits
+        .as_bytes()
+        .chunks(5)
+        .map(|chunk| std::str::from_utf8(chunk).unwrap_or(""))
+        .collect();
+    groups
+        .chunks(3)
+        .map(|row| row.join("  "))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// QR payload for the verify screen: digits only, so a scan can
+/// be compared exactly. Parsing accepts only this shape.
+fn safety_qr_payload(number: &str) -> String {
+    let digits: String = number.chars().filter(char::is_ascii_digit).collect();
+    format!("aether://safety/{digits}")
+}
+
+fn parse_safety_qr(text: &str) -> Option<String> {
+    let digits = text.trim().strip_prefix("aether://safety/")?;
+    (digits.len() == 60 && digits.chars().all(|c| c.is_ascii_digit())).then(|| digits.to_string())
 }
 
 /// Form values from the settings screen.
@@ -18928,6 +19950,14 @@ fn save_settings(state: &AppState, form: &SettingsForm<'_>) -> anyhow::Result<()
             .extra_settings
             .lock()
             .map_or_else(default_app_lock_biometric, |guard| guard.app_lock_biometric),
+        screenshot_block: state
+            .extra_settings
+            .lock()
+            .is_ok_and(|guard| guard.screenshot_block),
+        incognito_keyboard: state
+            .extra_settings
+            .lock()
+            .is_ok_and(|guard| guard.incognito_keyboard),
     };
     save_extra_settings(&state.store, &state.data_dir, &extra)?;
     if let Ok(mut guard) = state.extra_settings.lock() {
@@ -19112,6 +20142,15 @@ fn init_app(app: &AppWindow, startup: Startup) {
     app.set_story_view_receipts(extra.story_view_receipts);
     app.set_font_scale(extra.font_scale_percent as f32 / 100.0);
     app.set_reduced_motion(extra.reduced_motion);
+    app.set_screenshot_block(extra.screenshot_block);
+    // Apply before the first frame the user can capture:
+    // FLAG_SECURE must already be on when the window shows.
+    apply_screenshot_block(extra.screenshot_block);
+    app.set_incognito_keyboard(extra.incognito_keyboard);
+    // Install the anchor view before the first keyboard
+    // session so its EditorInfo already carries the
+    // no-personalized-learning flag.
+    apply_incognito_keyboard(extra.incognito_keyboard);
     app.set_peer_relay_volunteer(extra.peer_relay_volunteer);
     app.set_custody_carry(extra.custody_carry);
     app.set_use_peer_help(extra.use_peer_help);
@@ -19283,6 +20322,14 @@ fn wire_unlock_flow(app: &AppWindow, data_dir: PathBuf) {
 mod tests {
     use super::*;
     use aether_store::records::{ConversationRecord, MessageRecord};
+
+    #[test]
+    fn runtime_workers_are_capped() {
+        let workers = runtime_worker_threads();
+        assert!((2..=4).contains(&workers), "workers={workers}");
+        let runtime = build_runtime().unwrap();
+        assert_eq!(runtime.metrics().num_workers(), workers);
+    }
 
     fn temp_dir() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
@@ -19574,6 +20621,8 @@ mod tests {
             app_lock_enabled: true,
             app_lock_timeout_secs: 300,
             app_lock_biometric: false,
+            screenshot_block: true,
+            incognito_keyboard: true,
         };
         let store = test_store(dir.path(), "extra.redb");
         save_extra_settings(&store, dir.path(), &settings).unwrap();
@@ -19594,6 +20643,10 @@ mod tests {
         });
         let parsed: ExtraSettings = serde_json::from_value(old).unwrap();
         assert!(!parsed.use_stun);
+        // No `screenshot_block` key either: off, like Signal.
+        assert!(!parsed.screenshot_block);
+        // No `incognito_keyboard` key either: off, like Signal.
+        assert!(!parsed.incognito_keyboard);
         // Settings saved before the DHT toggle existed have no
         // `use_dht` field either. A bare serde parse defaults
         // them to DHT on (the new default); the real load path
@@ -19974,10 +21027,7 @@ mod tests {
     /// observable consequences.)
     #[test]
     fn bind_node_defaults_bind_local_and_dht_reports_status() {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = build_runtime().unwrap();
         // Default (DHT on): WithDht, status mentions DHT.
         let (node, status) = bind_node(
             &runtime,
@@ -20572,6 +21622,23 @@ mod tests {
     }
 
     #[test]
+    fn targeted_refresh_row_target_and_unread_text() {
+        // Saved Messages itself always lands first.
+        assert_eq!(chat_row_target_index(true, true, 0), 0);
+        assert_eq!(chat_row_target_index(true, false, 3), 0);
+        // A normal chat goes under the pinned Saved row…
+        assert_eq!(chat_row_target_index(false, true, 5), 1);
+        // …but never displaces it when it already sits there,
+        // and goes straight to the top without a Saved row.
+        assert_eq!(chat_row_target_index(false, true, 1), 1);
+        assert_eq!(chat_row_target_index(false, true, 0), 0);
+        assert_eq!(chat_row_target_index(false, false, 4), 0);
+        assert_eq!(unread_text(0), "0");
+        assert_eq!(unread_text(99), "99");
+        assert_eq!(unread_text(100), "99+");
+    }
+
+    #[test]
     fn seen_and_typing_labels_localise_with_real_times() {
         let dir = temp_dir();
         let state = test_state(dir.path());
@@ -20596,6 +21663,62 @@ mod tests {
             typing_action_text(&state, "Alice", TypingAction::RecordingVoice),
             "Alice ভয়েস রেকর্ড করছেন…"
         );
+    }
+
+    #[test]
+    fn typing_repeat_frames_do_not_repaint() {
+        use std::time::Duration;
+        let fresh = Some(("Alice", TypingAction::Typing, Duration::from_secs(2)));
+        // First frame, action change, name change and a frame
+        // after the entry went stale all repaint.
+        assert!(typing_frame_repaints(
+            None,
+            "Alice",
+            TypingAction::Typing,
+            true
+        ));
+        assert!(typing_frame_repaints(
+            fresh,
+            "Alice",
+            TypingAction::RecordingVoice,
+            true
+        ));
+        assert!(typing_frame_repaints(
+            fresh,
+            "Alicia",
+            TypingAction::Typing,
+            true
+        ));
+        assert!(typing_frame_repaints(
+            Some((
+                "Alice",
+                TypingAction::Typing,
+                TYPING_INDICATOR_TTL + Duration::from_secs(1),
+            )),
+            "Alice",
+            TypingAction::Typing,
+            true
+        ));
+        // The repeat frame peers send every few seconds does not.
+        assert!(!typing_frame_repaints(
+            fresh,
+            "Alice",
+            TypingAction::Typing,
+            true
+        ));
+        // Stopping repaints only when something was showing.
+        assert!(typing_frame_repaints(
+            fresh,
+            "",
+            TypingAction::Typing,
+            false
+        ));
+        assert!(!typing_frame_repaints(
+            None,
+            "",
+            TypingAction::Typing,
+            false
+        ));
     }
 
     #[test]
@@ -20884,11 +22007,10 @@ mod tests {
         assert!(!wire.contains(&group.id.to_string()));
         assert!(!wire.contains(&id_a));
         assert!(!wire.contains("hello group"));
-        assert!(handle_group_message_frame(
-            &state_b,
-            &peer_a,
-            &message_frame
-        ));
+        assert_eq!(
+            handle_group_message_frame(&state_b, &peer_a, &message_frame),
+            Some(group.id)
+        );
         let bob_history = state_b.session.history(group.id).unwrap();
         assert_eq!(bob_history.len(), 1);
         assert_eq!(bob_history[0].body, "hello group");
@@ -21035,10 +22157,7 @@ mod tests {
             .set_local_identity(&identity.identity().unwrap())
             .unwrap();
         let (node_tx, _node_rx) = tokio::sync::mpsc::channel(8);
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = build_runtime().unwrap();
         let push = crate::push::new_push_manager(store.clone(), dir);
         let relay_forward = relay_forward_app::RelayForwardState::load(&store);
         Arc::new(AppState {
@@ -21502,6 +22621,8 @@ mod tests {
                 size_bytes: u64::try_from(data.len()).unwrap(),
                 total_chunks: total,
                 blake3_hex: hash.clone(),
+                view_once: false,
+                expires_at_millis: None,
             });
         }
         assert!(try_finalize_transfer(&state, &peer, transfer_id));
@@ -21545,6 +22666,8 @@ mod tests {
             size_bytes: u64::try_from(data.len()).unwrap(),
             total_chunks: total,
             blake3_hex: hash.clone(),
+            view_once: false,
+            expires_at_millis: None,
         };
         // Header first: the in-progress row appears immediately.
         ensure_download_placeholder(&state, &peer, &header);
@@ -22001,6 +23124,8 @@ mod tests {
         let ice = ice_config_from_settings(&state);
         assert!(ice.turn.is_configured());
         assert_eq!(ice.turn.url, "turn:turn.example.org:3478");
+        // Always-relay suppresses STUN even when opted in.
+        assert!(ice.stun_urls.is_empty());
         assert_eq!(ice.turn.username, "ada");
         assert!(ice.use_relay_only());
     }
@@ -22613,6 +23738,24 @@ mod tests {
 #[cfg(test)]
 mod localise_ui_tests {
     use super::*;
+
+    #[test]
+    #[test]
+    fn safety_number_grouping_and_qr_round_trip() {
+        let number = "123456789012 345678901234 567890123456 789012345678 901234567890";
+        let grouped = grouped_safety_number(number);
+        let lines: Vec<&str> = grouped.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert!(lines.iter().all(|line| line.split("  ").count() == 3));
+        let digits: String = grouped.chars().filter(char::is_ascii_digit).collect();
+        assert_eq!(digits.len(), 60);
+        assert_eq!(
+            parse_safety_qr(&safety_qr_payload(number)).as_deref(),
+            Some(digits.as_str())
+        );
+        assert_eq!(parse_safety_qr("aether://safety/123"), None);
+        assert_eq!(parse_safety_qr("https://example.com"), None);
+    }
 
     #[test]
     fn bn_status_error_typing_role_strings_localise() {

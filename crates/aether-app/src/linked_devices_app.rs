@@ -386,8 +386,11 @@ fn refresh_ui(state: &Arc<AppState>, weak: &Weak<AppWindow>) {
     let _ = slint::invoke_from_event_loop(move || {
         if let Some(app) = weak.upgrade() {
             refresh(&app, &state);
-            crate::refresh_chats(&app, &state);
-            crate::refresh_messages(&app, &state);
+            // Sync/link frames change the device list, chat
+            // previews and the open conversation — not
+            // stories, folders, contacts or pinned/scheduled.
+            crate::refresh_chat_list_only(&app, &state);
+            crate::refresh_messages_targeted(&app, &state);
         }
     });
 }

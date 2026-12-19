@@ -1281,6 +1281,135 @@ fn perform_haptic_via_vm(
     }
 }
 
+/// `WindowManager.LayoutParams.FLAG_SECURE`: the window's
+/// contents are treated as secure — screenshots and screen
+/// recording are blocked and the recents thumbnail is blank.
+/// This is Signal's "Screen security" toggle.
+pub const FLAG_SECURE: i32 = 0x0000_2000;
+
+/// Turn Signal-style screen security on or off by setting or
+/// clearing `FLAG_SECURE` on the activity window. Returns
+/// `false` when the activity is not published yet or the JNI
+/// call fails; the setting still persists and is re-applied
+/// at the next launch. Must be called on the UI thread
+/// (window flags are not thread-safe to mutate elsewhere).
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn set_screen_security(enabled: bool) -> bool {
+    let Some(app) = android_app() else {
+        return false;
+    };
+    let Some(vm) = java_vm(&app) else {
+        return false;
+    };
+    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+    set_screen_security_via_vm(&vm, activity_raw, enabled)
+}
+
+/// [`set_screen_security`] over JNI, split out so the calls
+/// can be type-checked without an activity.
+#[cfg(target_os = "android")]
+fn set_screen_security_via_vm(
+    vm: &jni::JavaVM,
+    activity_raw: jni::sys::jobject,
+    enabled: bool,
+) -> bool {
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        // Safety: `activity_raw` is the live activity reference,
+        // and the wrapper is a non-owning borrow tied to this
+        // JNI frame.
+        let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+        let window = env
+            .call_method(
+                &activity,
+                jni::jni_str!("getWindow"),
+                jni::jni_sig!("()Landroid/view/Window;"),
+                &[],
+            )?
+            .l()?;
+        // addFlags/clearFlags with the single FLAG_SECURE bit:
+        // every other window flag (keep-screen-on during calls,
+        // layout, dim) is left exactly as it was.
+        if enabled {
+            env.call_method(
+                &window,
+                jni::jni_str!("addFlags"),
+                jni::jni_sig!("(I)V"),
+                &[jni::objects::JValue::Int(FLAG_SECURE)],
+            )?
+            .v()
+        } else {
+            env.call_method(
+                &window,
+                jni::jni_str!("clearFlags"),
+                jni::jni_sig!("(I)V"),
+                &[jni::objects::JValue::Int(FLAG_SECURE)],
+            )?
+            .v()
+        }
+    });
+    match outcome {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("aether: screen security flag failed: {error}");
+            false
+        }
+    }
+}
+
+/// `EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING`: asks the
+/// keyboard not to learn from what is typed in this app.
+/// This is Signal's "Incognito keyboard" toggle. The flag
+/// itself is set in Java (`org.aether.IncognitoInputView`);
+/// the constant lives here so a test pins the value the Java
+/// side must agree with.
+pub const IME_FLAG_NO_PERSONALIZED_LEARNING: i32 = 0x0100_0000;
+
+/// Turn Signal-style incognito keyboard on or off by
+/// installing or removing the `org.aether.IncognitoInputView`
+/// anchor in the decor view (see that class for why a view is
+/// needed at all under NativeActivity, and why typing keeps
+/// its raw key-event path). Returns `false` when the
+/// activity is not published yet or the JNI call fails; the
+/// setting still persists and is re-applied at the next
+/// launch. Must be called on the UI thread (view hierarchy
+/// mutation).
+#[cfg(target_os = "android")]
+#[must_use]
+pub fn set_incognito_keyboard(enabled: bool) -> bool {
+    let Some(app) = android_app() else {
+        return false;
+    };
+    let Some(vm) = java_vm(&app) else {
+        return false;
+    };
+    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+    let outcome = vm.attach_current_thread(|env| -> jni::errors::Result<bool> {
+        // Safety: `activity_raw` is the live activity
+        // reference, and the wrapper is a non-owning borrow
+        // tied to this JNI frame.
+        let activity = unsafe { jni::objects::JObject::from_raw(env, activity_raw) };
+        let class = env.find_class(jni::jni_str!("org/aether/IncognitoInputView"))?;
+        let result = env.call_static_method(
+            class,
+            jni::jni_str!("setEnabled"),
+            jni::jni_sig!("(Landroid/app/Activity;Z)Z"),
+            &[
+                jni::objects::JValue::Object(activity.as_ref()),
+                jni::objects::JValue::Bool(enabled),
+            ],
+        )?;
+        result.z()
+    });
+    match outcome {
+        Ok(applied) => applied,
+        Err(error) => {
+            eprintln!("aether: incognito keyboard toggle failed: {error}");
+            false
+        }
+    }
+}
+
 /// Authority of the app's file provider: `content://` URIs of
 /// this form are served by `org.aether.AetherFileProvider`
 /// (`android/java/org/aether/AetherFileProvider.java`, declared
@@ -3065,6 +3194,23 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    #[test]
+    fn flag_secure_matches_android_constant() {
+        // WindowManager.LayoutParams.FLAG_SECURE = 0x2000; a
+        // wrong bit would silently fail to block screenshots.
+        assert_eq!(FLAG_SECURE, 8192);
+    }
+
+    #[test]
+    fn ime_no_personalized_learning_matches_android_constant() {
+        // EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING =
+        // 0x01000000 (API 26+); a wrong bit would silently
+        // leave keyboard learning on. The Java anchor view
+        // sets the same flag by name.
+        assert_eq!(IME_FLAG_NO_PERSONALIZED_LEARNING, 16_777_216);
     }
 
     #[test]
