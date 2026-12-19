@@ -145,6 +145,11 @@ mod app_lock_app;
 /// file name (capture time, subject, source app) never
 /// reaches the recipient.
 mod attachment_privacy_app;
+/// Automatic local encrypted backup (`src/auto_backup_app.rs`):
+/// opt-in daily/weekly/monthly v4 backup into the
+/// app-private folder, retention-pruned, passphrase
+/// sealed device-locally and never inside a backup.
+mod auto_backup_app;
 /// Backup export destination (`src/backup_save_app.rs`):
 /// native save dialog + direct streaming to the chosen
 /// path on desktop, Downloads copy by path on mobile.
@@ -1468,6 +1473,29 @@ pub struct ExtraSettings {
     /// per due instant; reset by an export.
     #[serde(default = "default_backup_reminder_notified_for")]
     pub backup_reminder_notified_for_millis: i64,
+    /// Automatic local backup interval in days: 0 = off
+    /// (default) | 1 | 7 | 30. The passphrase itself is
+    /// never in settings (it would travel inside
+    /// backups); it is sealed device-locally (see
+    /// `auto_backup_app`).
+    #[serde(default)]
+    pub auto_backup_days: u32,
+    /// How many automatic backups to keep: 1 | 3
+    /// (default) | 5 | 10.
+    #[serde(default = "default_auto_backup_keep")]
+    pub auto_backup_keep: u32,
+    /// When the last automatic backup succeeded
+    /// (millis), 0 = never. Does not reset the backup
+    /// reminder: a local copy dies with the phone.
+    #[serde(default)]
+    pub last_auto_backup_at_millis: u64,
+    /// Size of the last automatic backup file in bytes.
+    #[serde(default)]
+    pub last_auto_backup_bytes: u64,
+    /// When the last automatic backup failed (millis),
+    /// 0 = no outstanding failure.
+    #[serde(default)]
+    pub last_auto_backup_failed_at_millis: u64,
     /// Accessibility font scale percent (Settings ->
     /// Appearance): 85 | 100 | 115 | 130. Multiplies every
     /// Slint font-size via `Theme.font-scale`.
@@ -1649,6 +1677,10 @@ fn default_backup_reminder_days() -> u32 {
 
 fn default_backup_reminder_notified_for() -> i64 {
     -1
+}
+
+fn default_auto_backup_keep() -> u32 {
+    auto_backup_app::DEFAULT_AUTO_KEEP
 }
 
 fn default_strip_media_metadata() -> bool {
@@ -2880,6 +2912,11 @@ impl Default for ExtraSettings {
             backup_reminder_days: default_backup_reminder_days(),
             backup_reminder_snoozed_until_millis: 0,
             backup_reminder_notified_for_millis: default_backup_reminder_notified_for(),
+            auto_backup_days: 0,
+            auto_backup_keep: default_auto_backup_keep(),
+            last_auto_backup_at_millis: 0,
+            last_auto_backup_bytes: 0,
+            last_auto_backup_failed_at_millis: 0,
             font_scale_percent: default_font_scale_percent(),
             reduced_motion: false,
             username: String::new(),
@@ -8554,6 +8591,11 @@ fn refresh_node_pill(app: &AppWindow, state: &AppState) {
         state,
         UI_BN.load(Ordering::Relaxed),
     )));
+    dht_storage_health_app::refresh_summary(
+        app,
+        UI_BN.load(Ordering::Relaxed),
+        &dht_mailbox_app::storage_summary(state),
+    );
 }
 
 /// Refresh the chat list from the store. The folder filter
@@ -9920,7 +9962,145 @@ fn message_item_for(
         pinned: pinned_ids.contains(&record.id),
         selected: selected_ids.contains(&record.id),
         retry_label: SharedString::from(""),
+        album_rows: ModelRc::new(VecModel::from(Vec::<AlbumRowItem>::new())),
+        album_label: SharedString::from(""),
+        album_columns: 0,
     }
+}
+
+/// Collapse consecutive album photo items into one grid
+/// bubble on the lead row (Signal-style). Only image/gif
+/// items from one sender with no forwarded header and a
+/// shared expiry hint group; video/file/voice album items
+/// and lone items keep their own bubbles with the
+/// "Album n/m" label. The lead row keeps the first
+/// item's id (actions/reply target it), the last item's
+/// status/time, every item's reactions, and a cell per
+/// item present — tap opens that item's viewer, captions
+/// list under the grid. Items still in flight are a gap
+/// the label names ("Album 3/5 arrived"), never invented
+/// cells. Grouping is presentation only: store rows,
+/// receipts and resends stay per item.
+fn group_album_items(
+    state: &AppState,
+    records: &[MessageRecord],
+    items: Vec<MessageItem>,
+    jump_message_id: Option<&str>,
+) -> Vec<MessageItem> {
+    let refs: Vec<Option<aether_messaging::media_album::AlbumRef>> = records
+        .iter()
+        .map(|record| media_album_app::lookup(state, &record.id))
+        .collect();
+    let mut slots: Vec<Option<MessageItem>> = items.into_iter().map(Some).collect();
+    let mut grouped: Vec<MessageItem> = Vec::with_capacity(slots.len());
+    let mut index = 0;
+    while index < slots.len() {
+        let eligible = |at: usize| {
+            let record = &records[at];
+            let item = slots[at].as_ref().expect("slot present");
+            matches!(record.kind.as_str(), "image" | "gif")
+                && record.sender_id == records[index].sender_id
+                && !item.deleted
+                && item.forwarded_from.is_empty()
+                && item.expiry_hint == slots[index].as_ref().expect("slot").expiry_hint
+                && (at == index || item.reply_quote.is_empty())
+        };
+        let run = media_album_app::run_length(
+            (index..slots.len()).map(|at| (refs[at].as_ref(), eligible(at))),
+        );
+        // A search jump landing inside the album keeps
+        // every row, so the target row exists to anchor.
+        let jump_inside = jump_message_id
+            .is_some_and(|target| (index + 1..index + run).any(|at| records[at].id == target));
+        if run < 2 || jump_inside {
+            grouped.push(slots[index].take().expect("slot present"));
+            index += 1;
+            continue;
+        }
+        let total = refs[index].as_ref().expect("album ref").total;
+        let mut order: Vec<usize> = (index..index + run).collect();
+        order.sort_by_key(|&at| refs[at].as_ref().expect("album ref").index);
+        let present = order.len();
+        let columns = media_album_app::grid_columns(present);
+        let mut cells: Vec<AlbumCellItem> = Vec::with_capacity(present);
+        let mut reactions: Vec<String> = Vec::new();
+        let mut lead: Option<MessageItem> = None;
+        let mut last_status = SharedString::from("");
+        let mut last_time = SharedString::from("");
+        let mut any_pinned = false;
+        let mut any_edited = false;
+        let mut download = -1.0_f32;
+        for (flat, &at) in order.iter().enumerate() {
+            let item = slots[at].take().expect("slot present");
+            if !item.reactions.is_empty()
+                && !reactions.iter().any(|seen| seen == item.reactions.as_str())
+            {
+                reactions.push(item.reactions.to_string());
+            }
+            any_pinned |= item.pinned;
+            any_edited |= item.edited;
+            download = download.max(item.download_progress);
+            if at == index + run - 1 {
+                last_status = item.status.clone();
+                last_time = item.time.clone();
+            }
+            let record = &records[at];
+            let file_name = record
+                .media_id
+                .as_deref()
+                .and_then(|id| state.store.get_media(id).ok().flatten())
+                .and_then(|media| media.file_name)
+                .unwrap_or_else(|| strip_chunk_suffix(&record.body).to_string());
+            let caption = media_caption(&record.body, &file_name).unwrap_or_default();
+            cells.push(AlbumCellItem {
+                id: item.id.clone(),
+                label: SharedString::from(format!(
+                    "{}/{}",
+                    refs[at].as_ref().expect("album ref").index + 1,
+                    total
+                )),
+                caption: SharedString::from(caption),
+                image: item.image.clone(),
+                has_image: item.has_image,
+                index: i32::try_from(flat).unwrap_or(i32::MAX),
+                count: i32::try_from(present).unwrap_or(i32::MAX),
+            });
+            if at == index {
+                lead = Some(item);
+            }
+        }
+        let mut lead = lead.expect("lead item in run");
+        let rows: Vec<AlbumRowItem> = cells
+            .chunks(columns)
+            .map(|chunk| AlbumRowItem {
+                cells: ModelRc::new(VecModel::from(chunk.to_vec())),
+            })
+            .collect();
+        let album_word = tr(state, "Album", "অ্যালবাম");
+        lead.album_label = SharedString::from(if present as u32 >= total {
+            format!("{album_word} {present}/{total}")
+        } else {
+            format!(
+                "{album_word} {present}/{total} {}",
+                tr(state, "arrived", "এসেছে")
+            )
+        });
+        lead.album_rows = ModelRc::new(VecModel::from(rows));
+        lead.album_columns = i32::try_from(columns).unwrap_or(3);
+        lead.kind = SharedString::from("album");
+        lead.text = SharedString::from("");
+        lead.media_label = lead.album_label.clone();
+        lead.has_image = false;
+        lead.status = last_status;
+        lead.time = last_time;
+        lead.reactions = SharedString::from(reactions.join(" · "));
+        lead.pinned = any_pinned;
+        lead.edited = any_edited;
+        lead.download_progress = download;
+        grouped.push(lead);
+        index += run;
+    }
+    grouped
 }
 
 /// Localised "Seen HH:MM" / "Viewed HH:MM" / "Played HH:MM"
@@ -10074,13 +10254,13 @@ fn refresh_messages_inner(app: &AppWindow, state: &AppState, cascade: bool) {
     let now = now_millis();
     let mut prev_day: Option<i64> = None;
     let mut items: Vec<MessageItem> = records
-        .into_iter()
+        .iter()
         .map(|record| {
             let label = date_label_for(record.sent_millis, prev_day, now, is_bn(state));
             prev_day = Some(day_number(record.sent_millis));
             message_item_for(
                 state,
-                &record,
+                record,
                 &pinned_ids,
                 &selected_ids,
                 &undelivered_reactions,
@@ -10090,6 +10270,19 @@ fn refresh_messages_inner(app: &AppWindow, state: &AppState, cascade: bool) {
             )
         })
         .collect();
+    // Album photo grid: consecutive album items collapse
+    // into one bubble. Skipped while a selection is live
+    // (select acts per message) and in channels (view
+    // counts are per post); those keep per-item rows.
+    let in_channel = state
+        .store
+        .get_conversation(&conversation_id.to_string())
+        .ok()
+        .flatten()
+        .is_some_and(|conversation| conversation.kind == "channel");
+    if selected_ids.is_empty() && !in_channel {
+        items = group_album_items(state, &records, items, jump_message_id.as_deref());
+    }
     // Seen ticks + caption from the seen book: a viewed/played
     // event outranks the stored read status, and the caption
     // under the last own seen message carries the real receipt
@@ -19633,6 +19826,9 @@ async fn poll_call_and_mdns(state: &Arc<AppState>, node: &Node) -> (bool, bool) 
     // due instant (throttled inside; overdue catches up
     // after launch).
     backup_reminder_app::tick(state);
+    // Automatic local encrypted backup: due check
+    // throttled inside; the export streams on a worker.
+    auto_backup_app::tick(state);
     // SOS location updates: while my alert is live, a fresh
     // signed fix about once a minute (throttled inside; the
     // GPS wait runs on a worker, never here).
@@ -29763,6 +29959,19 @@ fn refresh_last_backup_info(app: &AppWindow, state: &AppState) {
         .unwrap_or(30),
     );
     app.set_backup_reminder_due(backup_reminder_app::is_due(&extra, now_millis()));
+    app.set_auto_backup_days(
+        i32::try_from(auto_backup_app::normalize_days(extra.auto_backup_days)).unwrap_or(0),
+    );
+    app.set_auto_backup_keep(
+        i32::try_from(auto_backup_app::normalize_keep(extra.auto_backup_keep)).unwrap_or(3),
+    );
+    let has_passphrase = auto_backup_app::has_passphrase(&state.data_dir);
+    app.set_auto_backup_has_passphrase(has_passphrase);
+    app.set_auto_backup_status(SharedString::from(auto_backup_app::status_line(
+        &extra,
+        bn,
+        has_passphrase,
+    )));
 }
 
 /// Wire backup export / import callbacks.
@@ -29789,6 +29998,82 @@ fn wire_backup(app: &AppWindow, state: &Arc<AppState>) {
         backup_reminder_app::snooze(&state_clone);
         if let Some(app) = weak.upgrade() {
             refresh_last_backup_info(&app, &state_clone);
+        }
+    });
+    // Automatic local backup: schedule + retention picks
+    // persist at once; the passphrase is sealed
+    // device-locally and cleared from the field at
+    // submit whatever the outcome.
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_auto_backup_days_changed(move |days| {
+        auto_backup_app::set_schedule(&state_clone, u32::try_from(days).unwrap_or(0));
+        if let Some(app) = weak.upgrade() {
+            refresh_last_backup_info(&app, &state_clone);
+        }
+    });
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_auto_backup_keep_changed(move |keep| {
+        auto_backup_app::set_keep(
+            &state_clone,
+            u32::try_from(keep).unwrap_or(auto_backup_app::DEFAULT_AUTO_KEEP),
+        );
+        if let Some(app) = weak.upgrade() {
+            refresh_last_backup_info(&app, &state_clone);
+        }
+    });
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_auto_backup_set_passphrase(move || {
+        let Some(app) = weak.upgrade() else {
+            return;
+        };
+        let mut passphrase = app.get_auto_backup_passphrase().to_string();
+        app.set_auto_backup_passphrase(SharedString::default());
+        if passphrase.chars().count() < BACKUP_PASSPHRASE_MIN {
+            crate::app_lock::wipe_pin_string(&mut passphrase);
+            show_error(&weak, "backup passphrase must be at least 12 characters");
+            return;
+        }
+        let result = auto_backup_app::store_passphrase(
+            &state_clone.data_dir,
+            &state_clone.store_key,
+            &passphrase,
+        );
+        crate::app_lock::wipe_pin_string(&mut passphrase);
+        match result {
+            Ok(()) => {
+                clear_error(&weak);
+                refresh_last_backup_info(&app, &state_clone);
+                set_success_status(&app, "Automatic backup passphrase set.");
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_auto_backup_clear_passphrase(move || {
+        // Clearing the passphrase also turns the schedule
+        // off: an enabled schedule that can only fail is
+        // a trap, not a state.
+        auto_backup_app::clear_passphrase(&state_clone.data_dir);
+        auto_backup_app::set_schedule(&state_clone, 0);
+        if let Some(app) = weak.upgrade() {
+            app.set_auto_backup_passphrase(SharedString::default());
+            refresh_last_backup_info(&app, &state_clone);
+        }
+    });
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_auto_backup_now(move || {
+        if !auto_backup_app::has_passphrase(&state_clone.data_dir) {
+            show_error(&weak, "set an automatic backup passphrase first");
+            return;
+        }
+        auto_backup_app::run_now(&state_clone);
+        if let Some(app) = weak.upgrade() {
+            set_success_status(&app, "Automatic backup started.");
         }
     });
     let weak = app.as_weak();
@@ -31034,6 +31319,29 @@ fn save_settings(state: &AppState, form: &SettingsForm<'_>) -> anyhow::Result<()
             .map_or_else(default_backup_reminder_notified_for, |guard| {
                 guard.backup_reminder_notified_for_millis
             }),
+        // Automatic local backup persists on its own
+        // callbacks/tick; a save must not reset it.
+        auto_backup_days: state.extra_settings.lock().map_or(0, |guard| {
+            auto_backup_app::normalize_days(guard.auto_backup_days)
+        }),
+        auto_backup_keep: state
+            .extra_settings
+            .lock()
+            .map_or_else(default_auto_backup_keep, |guard| {
+                auto_backup_app::normalize_keep(guard.auto_backup_keep)
+            }),
+        last_auto_backup_at_millis: state
+            .extra_settings
+            .lock()
+            .map_or(0, |guard| guard.last_auto_backup_at_millis),
+        last_auto_backup_bytes: state
+            .extra_settings
+            .lock()
+            .map_or(0, |guard| guard.last_auto_backup_bytes),
+        last_auto_backup_failed_at_millis: state
+            .extra_settings
+            .lock()
+            .map_or(0, |guard| guard.last_auto_backup_failed_at_millis),
         // Accessibility persists on its own callbacks too.
         font_scale_percent: state.extra_settings.lock().map_or_else(
             |_| default_font_scale_percent(),
@@ -31928,6 +32236,11 @@ mod tests {
             backup_reminder_days: 14,
             backup_reminder_snoozed_until_millis: 456_789,
             backup_reminder_notified_for_millis: 123_456,
+            auto_backup_days: 7,
+            auto_backup_keep: 5,
+            last_auto_backup_at_millis: 111,
+            last_auto_backup_bytes: 222,
+            last_auto_backup_failed_at_millis: 0,
             font_scale_percent: 115,
             reduced_motion: true,
             username: "imran.42".to_string(),

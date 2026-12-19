@@ -109,7 +109,8 @@ pub(crate) fn status_line(extra: &ExtraSettings, bn: bool, now: u64) -> String {
             "Time for a backup — export a fresh encrypted backup.".to_string()
         };
     }
-    let (year, month, date) = crate::civil_date((due / DAY_MILLIS) as i64);
+    let (year, month, date) =
+        crate::civil_date(i64::try_from(due / DAY_MILLIS).unwrap_or(i64::MAX));
     if bn {
         format!("পরবর্তী ব্যাকআপ অনুস্মারক: {year:04}-{month:02}-{date:02}।")
     } else {
@@ -174,7 +175,8 @@ pub(crate) fn tick(state: &Arc<AppState>) {
     let Some(due) = due_at_millis(&extra) else {
         return;
     };
-    if now < due || extra.backup_reminder_notified_for_millis == due as i64 {
+    let due_key = i64::try_from(due).unwrap_or(i64::MAX);
+    if now < due || extra.backup_reminder_notified_for_millis == due_key {
         return;
     }
     // Global notifications off: wait (catch-up when they
@@ -185,7 +187,7 @@ pub(crate) fn tick(state: &Arc<AppState>) {
     // Record before posting so a crash cannot re-notify
     // in a loop; one notification per due instant.
     update_extra(state, |extra| {
-        extra.backup_reminder_notified_for_millis = due as i64;
+        extra.backup_reminder_notified_for_millis = due_key;
     });
     state.push.notify_request(NotificationRequest {
         kind: NotificationKind::Reminder,
@@ -266,7 +268,7 @@ mod tests {
     fn export_clears_snooze_and_notified_marker() {
         let mut e = extra(30, 10 * DAY_MILLIS);
         e.backup_reminder_snoozed_until_millis = 99 * DAY_MILLIS;
-        e.backup_reminder_notified_for_millis = 40 * DAY_MILLIS as i64;
+        e.backup_reminder_notified_for_millis = i64::try_from(40 * DAY_MILLIS).unwrap();
         note_backup_exported(&mut e);
         assert_eq!(e.backup_reminder_snoozed_until_millis, 0);
         assert_eq!(e.backup_reminder_notified_for_millis, -1);

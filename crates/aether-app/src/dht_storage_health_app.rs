@@ -11,19 +11,11 @@
 
 use aether_messaging::dht_storage_check::{
     SeedEntry, StorageAction, StorageCheckEnv, StorageHealth, StorageHealthBook,
-    StorageHealthSummary, assess, health_summary, summarise,
+    StorageHealthSummary, assess, health_summary,
 };
 use slint::SharedString;
 
 use crate::AppWindow;
-
-/// Paint the health line from live seed entries + health.
-pub(crate) fn refresh(app: &AppWindow, bn: bool, entries: &[SeedEntry], book: &StorageHealthBook) {
-    app.set_dht_storage_health(SharedString::from(health_summary(
-        &summarise(entries, book),
-        bn,
-    )));
-}
 
 /// Paint from a precomputed summary (node pill path).
 pub(crate) fn refresh_summary(app: &AppWindow, bn: bool, summary: &StorageHealthSummary) {
