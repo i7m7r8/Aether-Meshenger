@@ -38,7 +38,7 @@ use aether_p2p::{
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
-use crate::mailbox_map_app::{HelperBook, HelperSighting, MailboxFacts};
+use crate::relay_map_app::{HelperBook, HelperSighting, RelayMapFacts};
 use crate::{AppState, Message, NodeRequest, hex_decode, hex_encode, now_millis};
 use crate::{delivery_planner_app, route_hops_app};
 
@@ -46,6 +46,9 @@ use crate::{delivery_planner_app, route_hops_app};
 /// deliberately not the legacy store-forward kind: old custody
 /// frames must fall through and be dropped.
 pub const RELAY_ENCOUNTER_KIND: &str = "aether-relay-encounter-v1";
+/// Persisted relay-helper sightings. The key string keeps its
+/// legacy name so existing stores keep their sightings; it
+/// holds live-relay presence facts only, never mail.
 const APP_STATE_RELAY_HELPERS: &str = "mailbox_helpers";
 /// Legacy offline-custody app-state keys, purged on load.
 const LEGACY_CUSTODY_KEYS: [&str; 2] = ["custody_store", "pending_deposits"];
@@ -912,7 +915,7 @@ pub async fn tick(state: &std::sync::Arc<AppState>, node: &Node) {
 /// Online relay-map snapshot: live relay facts plus recorded
 /// relay-volunteer sightings. Read-only.
 #[must_use]
-pub fn relay_snapshot(state: &AppState) -> (MailboxFacts, HelperBook) {
+pub fn relay_snapshot(state: &AppState) -> (RelayMapFacts, HelperBook) {
     let consent = consent(state);
     state
         .relay_forward
@@ -920,7 +923,7 @@ pub fn relay_snapshot(state: &AppState) -> (MailboxFacts, HelperBook) {
         .map(|guard| {
             let (candidates, bound) = guard.status_counts();
             (
-                MailboxFacts {
+                RelayMapFacts {
                     candidates,
                     bound_sessions: bound,
                     consent_volunteer: consent.volunteer,

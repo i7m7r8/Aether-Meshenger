@@ -25,10 +25,10 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::{
-    AppState, AppWindow, NodeRequest, StoryItem, avatar_index, display_name_for, format_time,
-    load_image_bytes, local_file_from_picked, localise_ui, now_millis, presence_for,
-    run_in_background, run_picker_blocking, save_extra_settings, strip_media_metadata_enabled,
-    strip_outgoing_media, tr,
+    AppState, AppWindow, NodeRequest, StoryItem, app_weak, avatar_index, display_name_for,
+    format_time, load_image_bytes, local_file_from_picked, localise_ui, now_millis,
+    outgoing_file_name, presence_for, run_in_background, run_picker_blocking, save_extra_settings,
+    strip_media_metadata_enabled, strip_outgoing_media, tr,
 };
 
 /// App-state key in the encrypted store.
@@ -187,6 +187,10 @@ fn fan_out(state: &AppState, frame: &StoryFrame) -> usize {
     for peer in &peers {
         send_custom(state, peer, custom.clone());
     }
+    // Second path: encrypted BEP 44 chunks on the public DHT
+    // mailbox, so an audience member who is offline now sees
+    // the story when they next come online (within DHT
+    // retention; the recipient dedupes against live delivery).
     peers.len()
 }
 
@@ -233,6 +237,24 @@ fn story_media_type(path: &Path) -> Option<(StoryMediaKind, &'static str)> {
         "webm" => Some((StoryMediaKind::Video, "video/webm")),
         "mov" => Some((StoryMediaKind::Video, "video/quicktime")),
         _ => None,
+    }
+}
+
+/// Extension for a derived on-disk story file name. The wire
+/// file name itself is unlimited, but it is peer-chosen, so
+/// only a short alphanumeric extension may reach the
+/// filesystem (a huge or path-like extension would make the
+/// spool rename fail and drop a legitimate story).
+fn safe_story_ext(file_name: &str, fallback: &str) -> String {
+    let ext = Path::new(file_name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !ext.is_empty() && ext.len() <= 16 && ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        ext
+    } else {
+        fallback.to_string()
     }
 }
 
@@ -314,14 +336,26 @@ pub fn post_media_story(state: &AppState, path: &Path, caption: &str) -> anyhow:
     }
     let blake3_hex = aether_crypto::hash::blake3_hex_reader(std::fs::File::open(&spool)?)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    let file_name = path
+    // No fixed file-name length limit (Jami-style): the name
+    // rides the encrypted descriptor whole; only the on-disk
+    // spool/cache names are derived (story id + sanitised
+    // extension), never the raw name.
+    // Privacy rename (default on): the descriptor travels
+    // under the generic name, so the picked file's name
+    // (capture time, subject) never reaches the audience.
+    let picked_name = path
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("story")
-        .chars()
-        .take(128)
-        .collect::<String>()
         .replace(['/', '\\'], "_");
+    let file_name = outgoing_file_name(
+        state,
+        &picked_name,
+        match kind {
+            StoryMediaKind::Photo => "image",
+            StoryMediaKind::Video => "video",
+        },
+    );
     let mut media = StoryMedia::chunked_descriptor(
         kind, mime, &file_name, width, height, 0, size_bytes, blake3_hex,
     );
@@ -566,11 +600,7 @@ fn play_current_video(app: &AppWindow, state: &Arc<AppState>) {
         }
     };
     let dir = state.data_dir.join("story-cache");
-    let ext = Path::new(&media.file_name)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or("mp4")
-        .to_ascii_lowercase();
+    let ext = safe_story_ext(&media.file_name, "mp4");
     let path = dir.join(format!("story.{ext}"));
     if std::fs::create_dir_all(&dir).is_err() || std::fs::write(&path, &bytes).is_err() {
         stop_player(Some(app));
@@ -836,7 +866,6 @@ fn chunked_descriptor_ok(peer: &str, frame: &StoryFrame, media: &StoryMedia, now
     media.chunked
         && mimes.contains(&media.mime_type.as_str())
         && !media.file_name.is_empty()
-        && media.file_name.len() <= 128
         && !media.file_name.contains(['/', '\\'])
         && media.size_bytes > 0
         && media.data_b64.is_empty()
@@ -893,8 +922,7 @@ fn handle_chunked(state: &Arc<AppState>, peer: &str, frame: &StoryFrame) -> Opti
                 return Some(StoryOutcome::Ignored);
             };
             if *total != pending.media.chunk_count()
-                || expected_chunk_len(&pending.media, *index)
-                    != u64::try_from(bytes.len()).ok()
+                || expected_chunk_len(&pending.media, *index) != u64::try_from(bytes.len()).ok()
             {
                 return Some(StoryOutcome::Ignored);
             }
@@ -930,11 +958,7 @@ fn handle_chunked(state: &Arc<AppState>, peer: &str, frame: &StoryFrame) -> Opti
                 let _ = std::fs::remove_file(&pending.spool);
                 return Some(StoryOutcome::Ignored);
             }
-            let ext = Path::new(&pending.media.file_name)
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .unwrap_or("bin")
-                .to_ascii_lowercase();
+            let ext = safe_story_ext(&pending.media.file_name, "bin");
             let dest = state
                 .data_dir
                 .join("story-media")
@@ -1028,10 +1052,6 @@ pub fn handle_frame(
     true
 }
 
-/// Refresh the Signal stories row from the book: sweep
-/// expired, one ring per author with live stories (unseen
-/// first), and the My-story tile state. Hidden privacy
-/// empties and hides the row entirely.
 pub fn refresh_stories_row(app: &AppWindow, state: &AppState) {
     let now = now_millis();
     let (rings, own_count) = state.story_book.lock().map_or((Vec::new(), 0), |mut book| {
@@ -1050,12 +1070,10 @@ pub fn refresh_stories_row(app: &AppWindow, state: &AppState) {
     // unexpired; orphan partials (restart, vanished sender)
     // go too.
     {
-        let (live, live_paths) = state.story_book.lock().map_or_default(|book| {
-            (
-                book.live_story_ids(now),
-                book.live_story_media_paths(now),
-            )
-        });
+        let (live, live_paths) = state
+            .story_book
+            .lock()
+            .map_or_default(|book| (book.live_story_ids(now), book.live_story_media_paths(now)));
         let mut pending_spools = std::collections::HashSet::new();
         {
             let mut guard = pending_map();
@@ -1089,8 +1107,22 @@ pub fn refresh_stories_row(app: &AppWindow, state: &AppState) {
                     .unwrap_or_default()
                     .to_string();
                 let is_partial = path.extension().is_some_and(|ext| ext == "partial");
-                if is_partial
-                    || Uuid::parse_str(&stem).is_ok_and(|id| !live.contains(&id))
+                // One-hour grace: a post/download in flight
+                // right now may not be referenced yet, and
+                // deleting its spool mid-transfer would lose
+                // the story. Expired files go an hour late,
+                // never early.
+                let old_enough =
+                    entry
+                        .metadata()
+                        .and_then(|meta| meta.modified())
+                        .is_ok_and(|mtime| {
+                            mtime
+                                .elapsed()
+                                .is_ok_and(|age| age > std::time::Duration::from_secs(3600))
+                        });
+                if old_enough
+                    && (is_partial || Uuid::parse_str(&stem).is_ok_and(|id| !live.contains(&id)))
                 {
                     let _ = std::fs::remove_file(&path);
                 }
@@ -1632,5 +1664,68 @@ mod tests {
             vec![0u8, 1, 2, 3]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn chunked_descriptor_and_chunk_lengths_validate() {
+        // 200 MiB video: far past the old frame bound.
+        let size = 200 * 1024 * 1024u64 + 123;
+        let media = StoryMedia::chunked_descriptor(
+            StoryMediaKind::Video,
+            "video/mp4",
+            "big.mp4",
+            0,
+            0,
+            0,
+            size,
+            "cd".repeat(32),
+        );
+        let total = media.chunk_count();
+        assert_eq!(
+            expected_chunk_len(&media, 0),
+            Some(STORY_CHUNK_BYTES as u64)
+        );
+        assert_eq!(expected_chunk_len(&media, total - 1), Some(123));
+        assert_eq!(expected_chunk_len(&media, total), None);
+        let frame = StoryFrame {
+            peer_id: "bob".into(),
+            story_id: Uuid::now_v7(),
+            action: StoryAction::Post {
+                text: String::new(),
+                color_index: 0,
+                created_millis: 10_000,
+                media: Some(media.clone()),
+            },
+        };
+        assert!(chunked_descriptor_ok("bob", &frame, &media, 10_000));
+        assert!(
+            !chunked_descriptor_ok("mallory", &frame, &media, 10_000),
+            "forged sender"
+        );
+        assert!(
+            !chunked_descriptor_ok(
+                "bob",
+                &frame,
+                &media,
+                10_000 + aether_messaging::stories::STORY_TTL_MILLIS
+            ),
+            "expired descriptor opens no download"
+        );
+        let mut bad = media;
+        bad.mime_type = "application/x-msdownload".into();
+        assert!(!chunked_descriptor_ok("bob", &frame, &bad, 10_000));
+        // No fixed file-name length limit: a name far past the
+        // old 128-byte reject still validates, and only its
+        // short extension reaches a derived on-disk name.
+        let mut long_named = bad.clone();
+        long_named.mime_type = "video/mp4".into();
+        long_named.file_name = format!("{}.mp4", "long-name-".repeat(100));
+        assert!(chunked_descriptor_ok("bob", &frame, &long_named, 10_000));
+        assert_eq!(safe_story_ext(&long_named.file_name, "bin"), "mp4");
+        assert_eq!(
+            safe_story_ext(&format!("x.{}", "a".repeat(500)), "bin"),
+            "bin"
+        );
+        assert_eq!(safe_story_ext("no-extension", "bin"), "bin");
     }
 }

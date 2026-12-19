@@ -62,6 +62,12 @@ fn max_copies_for(roster_len: usize) -> usize {
 const MAX_TRACKED_CALLS: usize = 32;
 /// Proofs retained for the warning / audit trail.
 const MAX_PROOFS: usize = 16;
+/// Replay fingerprints retained at once (anti-DoS memory
+/// bound, not a participant limit: entries expire an hour
+/// past their copy's window, and eviction only means a
+/// replay is re-verified and re-compared, never that a
+/// legitimate copy is refused).
+const MAX_SEEN_COPIES: usize = 8192;
 
 /// Two host-signed copies of one call's invite carrying
 /// different rosters over overlapping windows: transferable
@@ -312,6 +318,29 @@ pub fn windows_overlap(a: &SignedGroupInvite, b: &SignedGroupInvite) -> bool {
     a.issued_millis < b.expires_millis && b.issued_millis < a.expires_millis
 }
 
+/// How long past its expiry a copy is still acted on.
+/// Gossip can arrive over a slow relay after the ring died,
+/// but an ancient replay must not resurrect a verdict (or
+/// end a later call that reuses the id): past this horizon
+/// the copy is stale evidence for the proof-import path,
+/// not a live gossip input.
+const RETAIN_PAST_EXPIRY_MILLIS: u64 = 60 * 60 * 1000;
+/// Clock-skew allowance for a copy issued slightly in the
+/// future, mirroring the invite window check. A copy issued
+/// far in the future is planted evidence, not gossip.
+const MAX_FUTURE_SKEW_MILLIS: u64 = 30_000;
+
+/// Exact-copy fingerprint: everything the host signed plus
+/// the signature itself. Keying replay dedupe on the nonce
+/// alone would let a host hide equivocation by reusing one
+/// nonce across two different rosters; keying on the exact
+/// copy suppresses only byte-identical replays.
+fn copy_fingerprint(invite: &SignedGroupInvite) -> String {
+    let mut bytes = invite.signing_bytes();
+    bytes.extend_from_slice(invite.signature_hex.as_bytes());
+    aether_crypto::blake3_hex(&bytes)
+}
+
 /// What one observed copy means.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GossipVerdict {
@@ -320,8 +349,14 @@ pub enum GossipVerdict {
     Consistent,
     /// The host signed a conflicting roster for this call.
     Equivocation(Box<EquivocationProof>),
-    /// Not usable evidence (bad signature / roster); dropped,
-    /// never counted against the host.
+    /// Byte-identical replay of a copy already observed:
+    /// no new evidence, no repeated action (a replayed
+    /// conflicting copy must not re-fire the warning /
+    /// decline / call-end path every time it is re-sent).
+    Duplicate,
+    /// Not usable evidence (bad signature / roster / stale
+    /// or future-dated window); dropped, never counted
+    /// against the host.
     Rejected(String),
 }
 
@@ -333,6 +368,13 @@ pub enum GossipVerdict {
 pub struct RosterGossipBook {
     copies: HashMap<(Uuid, String), Vec<SignedGroupInvite>>,
     proofs: Vec<EquivocationProof>,
+    /// Exact-copy fingerprints already observed, with the
+    /// millis until which a replay stays a duplicate
+    /// (expiry + retain horizon). Separate from `copies`:
+    /// a conflicting copy is never stored there, and a
+    /// consistent copy may exceed the per-call copy bound —
+    /// both must still dedupe on replay.
+    seen_copies: HashMap<String, u64>,
 }
 
 impl RosterGossipBook {
@@ -346,6 +388,22 @@ impl RosterGossipBook {
     /// gossiped copy). The copy is verified as evidence
     /// against the host key first — an unverifiable copy is
     /// rejected and proves nothing about anyone.
+    /// Whether this exact copy was already observed and is
+    /// still inside its replay horizon. Callers check this
+    /// *before* the hybrid signature verification so a
+    /// member flooding replays of one copy cannot force an
+    /// Ed25519 + ML-DSA verify per frame. Safe against
+    /// cache poisoning: the fingerprint covers the signed
+    /// bytes and signature, so only someone holding the
+    /// exact copy can match it, and that copy's first
+    /// arrival was the legitimate observation.
+    #[must_use]
+    pub fn is_seen_copy(&self, invite: &SignedGroupInvite, now_millis: u64) -> bool {
+        self.seen_copies
+            .get(&copy_fingerprint(invite))
+            .is_some_and(|retain_until| *retain_until > now_millis)
+    }
+
     pub fn observe(
         &mut self,
         invite: SignedGroupInvite,
@@ -355,7 +413,51 @@ impl RosterGossipBook {
         if let Err(reason) = invite.verify_evidence(host_public) {
             return GossipVerdict::Rejected(reason);
         }
+        // Freshness: evidence verification accepts a copy
+        // after its ring window (slow relay), but not
+        // forever, and never from the future. Without this
+        // an ancient conflicting pair could be replayed to
+        // kill a later call, and a future-dated copy could
+        // squat in the book until its window opens.
+        if invite.issued_millis > now_millis.saturating_add(MAX_FUTURE_SKEW_MILLIS) {
+            return GossipVerdict::Rejected(
+                "roster gossip copy issued too far in the future".to_string(),
+            );
+        }
+        if invite
+            .expires_millis
+            .saturating_add(RETAIN_PAST_EXPIRY_MILLIS)
+            <= now_millis
+        {
+            return GossipVerdict::Rejected("roster gossip copy is stale".to_string());
+        }
         self.prune(now_millis);
+        if self.is_seen_copy(&invite, now_millis) {
+            return GossipVerdict::Duplicate;
+        }
+        let fingerprint = copy_fingerprint(&invite);
+        self.seen_copies.insert(
+            fingerprint.clone(),
+            invite
+                .expires_millis
+                .saturating_add(RETAIN_PAST_EXPIRY_MILLIS),
+        );
+        while self.seen_copies.len() > MAX_SEEN_COPIES {
+            // Evict the fingerprint whose replay horizon
+            // closes soonest (never the copy just observed).
+            let oldest = self
+                .seen_copies
+                .iter()
+                .filter(|(seen, _)| *seen != &fingerprint)
+                .min_by_key(|(_, retain_until)| **retain_until)
+                .map(|(seen, _)| seen.clone());
+            match oldest {
+                Some(seen) => {
+                    self.seen_copies.remove(&seen);
+                }
+                None => break,
+            }
+        }
         let key = (invite.call_id, invite.host_id.clone());
         let commitment = invite.roster_commitment();
         if let Some(existing) = self.copies.get(&key) {
@@ -420,7 +522,8 @@ impl RosterGossipBook {
     fn prune(&mut self, now_millis: u64) {
         // Keep an hour past expiry: gossip can arrive over a
         // slow relay, and the proof value outlives the ring.
-        const RETAIN_PAST_EXPIRY_MILLIS: u64 = 60 * 60 * 1000;
+        self.seen_copies
+            .retain(|_, retain_until| *retain_until > now_millis);
         self.copies.retain(|_, copies| {
             copies.retain(|c| {
                 c.expires_millis.saturating_add(RETAIN_PAST_EXPIRY_MILLIS) > now_millis
@@ -582,6 +685,89 @@ mod tests {
             book.observe(second, &public, later),
             GossipVerdict::Consistent
         );
+        assert!(!book.is_equivocated(call, "host"));
+    }
+
+    #[test]
+    fn replayed_copy_is_duplicate_not_a_second_verdict() {
+        let host = Identity::generate();
+        let public = host.signing_public();
+        let call = Uuid::now_v7();
+        let mut book = RosterGossipBook::new();
+        let alice = copy(&host, call, &["host", "alice", "bob"], "alice", NOW);
+        assert_eq!(
+            book.observe(alice.clone(), &public, NOW),
+            GossipVerdict::Consistent
+        );
+        // Byte-identical re-gossip: no new evidence.
+        assert!(book.is_seen_copy(&alice, NOW));
+        assert_eq!(book.observe(alice, &public, NOW), GossipVerdict::Duplicate);
+        // A conflicting copy fires once; replaying it must
+        // not re-fire the equivocation action every time.
+        let bob = copy(&host, call, &["host", "bob", "mallory"], "bob", NOW + 1_000);
+        assert!(matches!(
+            book.observe(bob.clone(), &public, NOW + 1_000),
+            GossipVerdict::Equivocation(_)
+        ));
+        assert_eq!(
+            book.observe(bob, &public, NOW + 2_000),
+            GossipVerdict::Duplicate
+        );
+        // The proof itself is retained for the warning.
+        assert!(book.is_equivocated(call, "host"));
+    }
+
+    #[test]
+    fn reused_nonce_different_roster_still_equivocates() {
+        let host = Identity::generate();
+        let public = host.signing_public();
+        let call = Uuid::now_v7();
+        let mut book = RosterGossipBook::new();
+        let alice = copy(&host, call, &["host", "alice", "bob"], "alice", NOW);
+        assert_eq!(
+            book.observe(alice.clone(), &public, NOW),
+            GossipVerdict::Consistent
+        );
+        // Host reuses alice's nonce on a split roster for
+        // bob: dedupe keys on the exact copy, not the nonce,
+        // so this is compared, not suppressed as a replay.
+        let mut bob = copy(&host, call, &["host", "bob", "mallory"], "bob", NOW);
+        bob.nonce = alice.nonce;
+        bob.signature_hex = crate::app_lock::to_hex(&host.sign(&bob.signing_bytes()).to_bytes());
+        assert!(!book.is_seen_copy(&bob, NOW));
+        assert!(matches!(
+            book.observe(bob, &public, NOW),
+            GossipVerdict::Equivocation(_)
+        ));
+    }
+
+    #[test]
+    fn stale_and_future_copies_are_rejected() {
+        let host = Identity::generate();
+        let public = host.signing_public();
+        let call = Uuid::now_v7();
+        let mut book = RosterGossipBook::new();
+        // Ancient replay: window closed over an hour ago.
+        let stale = copy(&host, call, &["host", "alice", "bob"], "alice", NOW);
+        let much_later = NOW
+            + crate::group_roster_signature_app::GROUP_INVITE_SIGNATURE_TTL_MILLIS
+            + RETAIN_PAST_EXPIRY_MILLIS;
+        assert!(matches!(
+            book.observe(stale, &public, much_later),
+            GossipVerdict::Rejected(_)
+        ));
+        // Future-dated plant: issued beyond clock skew.
+        let future = copy(
+            &host,
+            call,
+            &["host", "alice", "bob"],
+            "alice",
+            NOW + MAX_FUTURE_SKEW_MILLIS + 1,
+        );
+        assert!(matches!(
+            book.observe(future, &public, NOW),
+            GossipVerdict::Rejected(_)
+        ));
         assert!(!book.is_equivocated(call, "host"));
     }
 

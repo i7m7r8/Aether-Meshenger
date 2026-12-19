@@ -3,19 +3,22 @@
 //! Drives the tested cores (`aether_messaging::prekeys`,
 //! `aether_messaging::prekey_dht`, `aether_p2p::rendezvous`) from
 //! the app: own prekey store persisted in the encrypted store,
-//! rotating-infohash announce + BEP 44 advertisement publish on a
-//! battery-aware timer, bundle fetch over the direct connection
+//! rotating-infohash rendezvous announce on a battery-aware
+//! timer (online presence only — no BEP 44 prekey advertisement
+//! is published for later fetch), bundle fetch over the direct
+//! connection
 //! (pre-session JSON frames, like the identity exchange), and
 //! encapsulation into the session handshake so the prekey secret
 //! mixes into the ratchet root.
 //!
 //! Honesty rules: nothing here runs when DHT discovery is off in
-//! Settings (no `RendezvousDht` is built, no announce/publish);
+//! Settings (no `RendezvousDht` is built, no announce);
 //! bundle fetch over an existing direct address still works with
 //! DHT off, because it reveals nothing new. A fetched bundle is
-//! verified (signature, expected fingerprint, freshness) and,
-//! when an advertisement was read from the DHT, must match its
-//! commitment before encapsulation. Sessions established without
+//! verified (signature, expected fingerprint, freshness) before
+//! encapsulation; the bundle itself only ever travels over the
+//! live direct connection, never through DHT storage. Sessions
+//! established without
 //! a bundle are legacy long-term-KEM only and are flagged as such
 //! (`MessagingSession::peer_used_one_time_prekey`), never silent.
 
@@ -27,8 +30,7 @@ use std::time::Duration;
 use aether_crypto::Identity;
 use aether_crypto::aead::derive_key;
 use aether_messaging::prekey_dht::{
-    AdvertisementLookup, PrekeyAdvertisement, announce_rendezvous, lookup_prekey_advertisement,
-    lookup_rendezvous, publish_prekey_advertisement, rendezvous_reannounce_delay_millis,
+    announce_rendezvous, lookup_rendezvous, rendezvous_reannounce_delay_millis,
 };
 use aether_messaging::prekeys::{
     PrekeyBundle, PrekeyEncapsulation, PrekeyStore, RendezvousPurpose, encapsulate_to_bundle,
@@ -56,7 +58,7 @@ pub const BUNDLE_RESPONSE_KIND: &str = "aether-prekey-bundle-response-v1";
 const BUNDLE_ONE_TIME_COUNT: usize = 3;
 /// Minimum spacing between bundle requests to the same peer.
 const BUNDLE_REQUEST_SPACING_MILLIS: u64 = 60_000;
-/// DHT lookup timeout for advertisement / rendezvous queries.
+/// DHT lookup timeout for rendezvous queries.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -72,11 +74,10 @@ struct BundleResponseFrame {
     bundle_hex: String,
 }
 
-/// A fetched, verified peer bundle plus the advertisement it was
-/// checked against, when one was read from the DHT.
+/// A fetched, verified peer bundle, held until the next
+/// session initiation consumes it.
 struct FetchedBundle {
     bundle: PrekeyBundle,
-    advertisement: Option<PrekeyAdvertisement>,
     fetched_at_millis: u64,
 }
 
@@ -84,9 +85,7 @@ struct FetchedBundle {
 pub struct RendezvousState {
     dht: Option<RendezvousDht>,
     last_announce_millis: u64,
-    last_publish_millis: u64,
     fetched: HashMap<String, FetchedBundle>,
-    advertisements: HashMap<String, PrekeyAdvertisement>,
     bundle_requested_at: HashMap<String, u64>,
     /// Username currently published in Everyone mode, if any.
     /// A change (rename/delete/privacy) forces the next tick to
@@ -109,9 +108,7 @@ impl RendezvousState {
         Self {
             dht: None,
             last_announce_millis: 0,
-            last_publish_millis: 0,
             fetched: HashMap::new(),
-            advertisements: HashMap::new(),
             bundle_requested_at: HashMap::new(),
             published_username: None,
             last_username_publish_millis: 0,
@@ -140,9 +137,7 @@ pub struct PrekeyStatus {
     pub one_time_unallocated: usize,
     pub one_time_allocated: usize,
     pub dht_enabled: bool,
-    pub last_publish_millis: u64,
     pub fetched_bundles: usize,
-    pub known_advertisements: usize,
 }
 
 /// Snapshot the own prekey pool + rendezvous publish state.
@@ -164,9 +159,7 @@ pub fn status_snapshot(state: &AppState, now: u64) -> PrekeyStatus {
         .unwrap_or_default();
     status.dht_enabled = state.dht_enabled();
     if let Ok(guard) = state.rendezvous.lock() {
-        status.last_publish_millis = guard.last_publish_millis;
         status.fetched_bundles = guard.fetched.len();
-        status.known_advertisements = guard.advertisements.len();
     }
     status
 }
@@ -220,24 +213,19 @@ pub fn format_status(status: &PrekeyStatus, now: u64) -> (String, String) {
     };
     let publish = if !status.dht_enabled {
         (
-            "DHT discovery is off, so no advertisement is published; contacts fetch your bundle directly.".to_string(),
-            "DHT আবিষ্কার বন্ধ, তাই কোনো বিজ্ঞাপন প্রকাশ হয় না; যোগাযোগরা সরাসরি আপনার বান্ডল নেয়।".to_string(),
-        )
-    } else if status.last_publish_millis == 0 {
-        (
-            "Advertisement not published yet — it goes out on the next announce cycle.".to_string(),
-            "বিজ্ঞাপন এখনো প্রকাশ হয়নি — পরের অ্যানাউন্স চক্রে যাবে।".to_string(),
+            "DHT discovery is off; contacts fetch your bundle directly while you are online."
+                .to_string(),
+            "DHT আবিষ্কার বন্ধ; আপনি অনলাইনে থাকলে যোগাযোগরা সরাসরি আপনার বান্ডল নেয়।".to_string(),
         )
     } else {
-        let ago_min = now.saturating_sub(status.last_publish_millis) / 60_000;
         (
-            format!("Advertisement published {ago_min} min ago."),
-            format!("বিজ্ঞাপন {ago_min} মিনিট আগে প্রকাশ হয়েছে।"),
+            "Online rendezvous only: no prekey advertisement is stored on the DHT; contacts fetch your bundle directly.".to_string(),
+            "শুধু অনলাইন রাঁদেভু: DHT-তে কোনো প্রিকি বিজ্ঞাপন জমা থাকে না; যোগাযোগরা সরাসরি আপনার বান্ডল নেয়।".to_string(),
         )
     };
     (
         format!(
-            "Signed prekey #{id} · {age_days} day(s) old · {}{}{}\nOne-time prekeys: {} ready · {} handed out · {} total{}\n{}\nPeer bundles held: {} · advertisements known: {}",
+            "Signed prekey #{id} · {age_days} day(s) old · {}{}{}\nOne-time prekeys: {} ready · {} handed out · {} total{}\n{}\nPeer bundles held: {}",
             expiry.0,
             rotation.0,
             previous.0,
@@ -247,10 +235,9 @@ pub fn format_status(status: &PrekeyStatus, now: u64) -> (String, String) {
             pool_warning.0,
             publish.0,
             status.fetched_bundles,
-            status.known_advertisements,
         ),
         format!(
-            "স্বাক্ষরিত প্রিকি #{id} · {age_days} দিন পুরনো · {}{}{}\nএকবারের প্রিকি: {}টি তৈরি · {}টি দেওয়া হয়েছে · মোট {}টি{}\n{}\nপিয়ার বান্ডল আছে: {}টি · জানা বিজ্ঞাপন: {}টি",
+            "স্বাক্ষরিত প্রিকি #{id} · {age_days} দিন পুরনো · {}{}{}\nএকবারের প্রিকি: {}টি তৈরি · {}টি দেওয়া হয়েছে · মোট {}টি{}\n{}\nপিয়ার বান্ডল আছে: {}টি",
             expiry.1,
             rotation.1,
             previous.1,
@@ -260,7 +247,6 @@ pub fn format_status(status: &PrekeyStatus, now: u64) -> (String, String) {
             pool_warning.1,
             publish.1,
             status.fetched_bundles,
-            status.known_advertisements,
         ),
     )
 }
@@ -316,15 +302,13 @@ fn endpoint_secret(store_key: &[u8; 32]) -> [u8; 32] {
 }
 
 /// Endpoint secret seed for BEP 44 records this device
-/// publishes (prekey advertisement, SOS mailbox). Never
-/// leaves the device except as record signatures.
+/// publishes (prekey advertisement, SOS mailbox).
 pub(crate) fn endpoint_secret_for(state: &AppState) -> [u8; 32] {
     endpoint_secret(&state.store_key)
 }
 
 /// Shared DHT client, built on first use. `None` when DHT
-/// discovery is off in Settings (nothing may publish or poll
-/// then) or the client cannot start.
+/// discovery is off or the client cannot start.
 pub(crate) fn dht_client(state: &AppState) -> Option<RendezvousDht> {
     if !state.dht_enabled() {
         return None;
@@ -336,7 +320,7 @@ pub(crate) fn dht_client(state: &AppState) -> Option<RendezvousDht> {
     guard.dht.clone()
 }
 
-/// Whether an announce/publish cycle is due: first run, epoch
+/// Whether an announce cycle is due: first run, epoch
 /// boundary approach, or the battery schedule's announce cadence,
 /// whichever the rendezvous timer dictates (floored at 30 s by
 /// `rendezvous_reannounce_delay_millis`, capped by the battery
@@ -355,10 +339,10 @@ fn announce_due(last_millis: u64, now: u64, battery_announce: Duration) -> bool 
 
 /// One lifecycle tick from the node task: maintain the prekey
 /// store, and when due (and DHT is on) announce rendezvous
-/// presence/prekey infohashes and publish the signed-prekey
-/// advertisement. Also refreshes advertisements for known peers
-/// whose bundle we do not hold yet, so a later bundle fetch can
-/// be checked against the DHT commitment.
+/// presence/prekey infohashes. Also refreshes dial candidates
+/// for known peers we have no live address for. No prekey
+/// advertisement is published: bundles move only over the
+/// live direct connection.
 pub async fn tick(state: &Arc<AppState>, node: &Node, battery_announce: Duration) {
     let now = now_millis();
     // Prekey upkeep is local and cheap; run it on the announce
@@ -419,38 +403,6 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, battery_announce: Duration
             Err(e) => notes.push(format!("announce {purpose:?} failed: {e}")),
         }
     }
-    // Publish the advertisement for the current signed-only
-    // bundle, signed by the endpoint key.
-    let identity = match state.identity.identity() {
-        Ok(identity) => identity,
-        Err(e) => {
-            warn!("rendezvous publish skipped, identity unavailable: {e}");
-            return;
-        }
-    };
-    let bundle = state.session.with_prekey_store(|prekeys| {
-        let one_time_available = prekeys.unallocated_one_time_count() > 0;
-        prekeys
-            .bundle_signed_only(&identity)
-            .map(|bundle| (bundle, one_time_available))
-    });
-    if let Some(Ok((bundle, one_time_available))) = bundle {
-        let secret = endpoint_secret(&state.store_key);
-        match publish_prekey_advertisement(&dht, &secret, &bundle, one_time_available, now).await {
-            Ok(receipts) => {
-                let stored: u32 = receipts.iter().map(|(_, r)| r.stored_at).sum();
-                notes.push(format!(
-                    "prekey advertisement published (stored_at {stored})"
-                ));
-                if stored == 0 {
-                    notes.push("advertisement stored nowhere; will retry".to_string());
-                } else if let Ok(mut guard) = state.rendezvous.lock() {
-                    guard.last_publish_millis = now;
-                }
-            }
-            Err(e) => notes.push(format!("advertisement publish failed: {e}")),
-        }
-    }
     notes.push(
         username_lifecycle(state, &dht, port, now, &username_setting, username_privacy).await,
     );
@@ -459,7 +411,7 @@ pub async fn tick(state: &Arc<AppState>, node: &Node, battery_announce: Duration
     if let Ok(mut guard) = state.rendezvous.lock() {
         guard.status = status;
     }
-    refresh_peer_advertisements(state, &dht, now).await;
+    refresh_peer_candidates(state, &dht, now).await;
 }
 
 /// Current `(username, privacy)` from settings. Unknown stored
@@ -603,22 +555,19 @@ pub async fn resolve_username(
     }
 }
 
-/// For known peers with an expected fingerprint and no fetched
-/// bundle, read their advertisement + rendezvous candidates from
-/// the DHT. Candidates are unauthenticated: they only become a
-/// dial address for the known endpoint id, and the identity
+/// For known peers with an expected fingerprint and no live
+/// address, read rendezvous candidates from the DHT.
+/// Candidates are unauthenticated: they only become a dial
+/// address for the known endpoint id, and the identity
 /// handshake verifies who actually answers.
-async fn refresh_peer_advertisements(state: &Arc<AppState>, dht: &RendezvousDht, now: u64) {
+async fn refresh_peer_candidates(state: &Arc<AppState>, dht: &RendezvousDht, now: u64) {
     let peers: Vec<(String, String)> = {
         let Ok(fingerprints) = state.expected_fingerprints.lock() else {
             return;
         };
-        let Ok(guard) = state.rendezvous.lock() else {
-            return;
-        };
         fingerprints
             .iter()
-            .filter(|(peer_id, _)| !guard.fetched.contains_key(*peer_id))
+            .filter(|(peer_id, _)| state.peer_addr(peer_id).is_none())
             .map(|(peer_id, fingerprint)| (peer_id.clone(), fingerprint.clone()))
             .collect()
     };
@@ -626,52 +575,31 @@ async fn refresh_peer_advertisements(state: &Arc<AppState>, dht: &RendezvousDht,
         let Ok(endpoint_id) = peer_id.parse::<iroh::EndpointId>() else {
             continue;
         };
-        match lookup_prekey_advertisement(
+        match lookup_rendezvous(
             dht,
-            endpoint_id.as_bytes(),
             &fingerprint,
+            RendezvousPurpose::Presence,
             now,
             LOOKUP_TIMEOUT,
         )
         .await
         {
-            Ok(AdvertisementLookup::Found { advertisement, .. }) => {
-                if let Ok(mut guard) = state.rendezvous.lock() {
-                    guard.advertisements.insert(peer_id.clone(), advertisement);
+            Ok(lookup) => {
+                // LAN candidates first, as in endpoint ranking.
+                let mut candidates = lookup.peers;
+                candidates.sort_by_key(|addr| {
+                    !aether_messaging::prekey_dht::is_lan_candidate(*addr.ip())
+                });
+                if let Some(candidate) = candidates.first() {
+                    let addr = iroh::EndpointAddr::new(endpoint_id)
+                        .with_ip_addr(SocketAddr::V4(*candidate));
+                    state.remember_peer_addr(&peer_id, &addr);
+                    info!(
+                        "rendezvous candidate for {peer_id}: {candidate} (unauthenticated, handshake will verify)"
+                    );
                 }
             }
-            Ok(other) => {
-                info!("prekey advertisement for {peer_id}: {other:?}");
-            }
-            Err(e) => warn!("prekey advertisement lookup for {peer_id} failed: {e}"),
-        }
-        if state.peer_addr(&peer_id).is_none() {
-            match lookup_rendezvous(
-                dht,
-                &fingerprint,
-                RendezvousPurpose::Presence,
-                now,
-                LOOKUP_TIMEOUT,
-            )
-            .await
-            {
-                Ok(lookup) => {
-                    // LAN candidates first, as in endpoint ranking.
-                    let mut candidates = lookup.peers;
-                    candidates.sort_by_key(|addr| {
-                        !aether_messaging::prekey_dht::is_lan_candidate(*addr.ip())
-                    });
-                    if let Some(candidate) = candidates.first() {
-                        let addr = iroh::EndpointAddr::new(endpoint_id)
-                            .with_ip_addr(SocketAddr::V4(*candidate));
-                        state.remember_peer_addr(&peer_id, &addr);
-                        info!(
-                            "rendezvous candidate for {peer_id}: {candidate} (unauthenticated, handshake will verify)"
-                        );
-                    }
-                }
-                Err(e) => warn!("rendezvous lookup for {peer_id} failed: {e}"),
-            }
+            Err(e) => warn!("rendezvous lookup for {peer_id} failed: {e}"),
         }
     }
 }
@@ -782,33 +710,6 @@ pub async fn handle_frame(
                 warn!("prekey bundle from {peer_id} rejected: {e}");
                 return true;
             }
-            // When the DHT advertisement is known, the fetched
-            // bundle must be the advertised one. A per-requester
-            // bundle with one-time prekeys has a different
-            // commitment than the signed-only advertisement, so
-            // compare signed-prekey identity + window there; a
-            // signed-only bundle must match the commitment fully.
-            let advertisement = state
-                .rendezvous
-                .lock()
-                .ok()
-                .and_then(|guard| guard.advertisements.get(&peer_id).copied());
-            if let Some(advert) = advertisement {
-                let matches = if bundle.one_time_prekeys.is_empty() {
-                    advert
-                        .matches_bundle(&bundle, now, expected.as_deref())
-                        .is_ok()
-                } else {
-                    advert.validate(now).is_ok()
-                        && bundle.signed_prekey.id == advert.signed_prekey_id
-                        && bundle.signed_prekey.created_at_millis == advert.created_at_millis
-                        && bundle.signed_prekey.expires_at_millis == advert.expires_at_millis
-                };
-                if !matches {
-                    warn!("prekey bundle from {peer_id} does not match DHT advertisement");
-                    return true;
-                }
-            }
             info!(
                 "prekey bundle fetched from {peer_id} ({} one-time prekeys)",
                 bundle.one_time_prekeys.len()
@@ -818,7 +719,6 @@ pub async fn handle_frame(
                     peer_id,
                     FetchedBundle {
                         bundle,
-                        advertisement,
                         fetched_at_millis: now,
                     },
                 );
@@ -917,19 +817,18 @@ mod tests {
         let (en, bn) = format_status(&status, now);
         assert!(en.contains("#42") && en.contains("3 day(s) old"));
         assert!(en.contains("no one-time prekeys left"));
-        assert!(en.contains("no advertisement is published"));
+        assert!(en.contains("fetch your bundle directly"));
         assert!(bn.contains("স্বাক্ষরিত প্রিকি #42"));
         assert!(bn.contains("একবারের প্রিকি শেষ"));
-        // Published recently.
-        let published = PrekeyStatus {
+        // DHT on: still no stored advertisement claim.
+        let online = PrekeyStatus {
             dht_enabled: true,
-            last_publish_millis: now - 5 * 60_000,
             one_time_unallocated: 17,
             ..status
         };
-        let (en, bn) = format_status(&published, now);
-        assert!(en.contains("published 5 min ago"));
-        assert!(bn.contains("৫") || bn.contains("5 মিনিট"));
+        let (en, bn) = format_status(&online, now);
+        assert!(en.contains("no prekey advertisement is stored"));
+        assert!(bn.contains("কোনো প্রিকি বিজ্ঞাপন জমা থাকে না"));
         assert!(!en.contains("no one-time"));
     }
 

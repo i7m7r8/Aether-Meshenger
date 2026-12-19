@@ -9,7 +9,8 @@
 //! (`app_state` key `whiteboard_book`), never a plaintext
 //! side file. Opening the board asks members for a snapshot
 //! so a member who was offline converges; answers go to the
-//! requester only.
+//! requester only, as bounded snapshot chunks, so a board
+//! of any size syncs without one oversized frame.
 //!
 //! Honesty: a stroke drawn while a member is offline reaches
 //! them through the snapshot merge when either side next
@@ -184,16 +185,29 @@ pub(crate) fn handle_frame(
     };
     match outcome {
         CanvasOutcome::SyncRequested => {
-            // Answer the requester only, with our full board.
-            let book = load_book(state);
-            if let Some(board) = book.board(conversation_id) {
-                let snapshot = board.snapshot_op(conversation_id, &state.local_peer_id);
-                if let Ok(custom) = snapshot.to_custom_frame() {
-                    let envelope =
-                        Envelope::for_custom(state.local_peer_id.clone(), conversation_id, custom);
-                    send_envelope_to_peer(state, peer, &envelope);
+            // Answer the requester only, with our full board
+            // as bounded snapshot chunks: a board of any size
+            // is more frames, never one oversized frame.
+            // Each send blocks until the node confirms, so
+            // the answer runs on its own thread — a huge
+            // board must not stall the receive loop.
+            let state = state.clone();
+            let peer = peer.to_string();
+            std::thread::spawn(move || {
+                let book = load_book(&state);
+                if let Some(board) = book.board(conversation_id) {
+                    for chunk in board.snapshot_ops(conversation_id, &state.local_peer_id) {
+                        if let Ok(custom) = chunk.to_custom_frame() {
+                            let envelope = Envelope::for_custom(
+                                state.local_peer_id.clone(),
+                                conversation_id,
+                                custom,
+                            );
+                            send_envelope_to_peer(&state, &peer, &envelope);
+                        }
+                    }
                 }
-            }
+            });
         }
         CanvasOutcome::SegmentApplied
         | CanvasOutcome::Erased
@@ -277,6 +291,141 @@ fn finish_stroke(app: &AppWindow, state: &Arc<AppState>, color_index: i32, width
         fan_out_op(state, op);
     }
     paint(app, state, conversation_id);
+}
+
+/// Export the open board as an image file (`save-png`,
+/// `share-png` or `save-svg` from the overlay row).
+/// Rendering runs on a background thread (a full board at
+/// 2048² is real work); the save/share hand-off and the
+/// status line run back on the UI thread. The file lands
+/// in `data_dir/whiteboard-exports/` first — the directory
+/// the Android file provider serves — then Save copies it
+/// to shared storage (`Download/aether/`) and Share hands
+/// it to the system share sheet. On desktop there is no
+/// share sheet/MediaStore, so the status honestly names
+/// the saved path instead. An empty board exports nothing.
+fn export_board(state: &Arc<AppState>, weak: &Weak<AppWindow>, kind: &str) {
+    let bn = is_bn(state);
+    let set_status = |weak: &Weak<AppWindow>, en: &str, bn_text: &str| {
+        if let Some(app) = weak.upgrade() {
+            app.set_canvas_status(SharedString::from(if bn { bn_text } else { en }));
+        }
+    };
+    let Some(conversation_id) = open_conversation_id(state) else {
+        return;
+    };
+    let board = load_book(state).board(conversation_id).cloned();
+    let Some(board) = board.filter(|board| !board.ordered_strokes().is_empty()) else {
+        set_status(
+            weak,
+            "Nothing drawn yet — draw something before exporting.",
+            "এখনো কিছু আঁকা হয়নি — রপ্তানির আগে কিছু আঁকুন।",
+        );
+        return;
+    };
+    let kind = kind.to_string();
+    let state = state.clone();
+    let weak = weak.clone();
+    std::thread::spawn(move || {
+        use crate::whiteboard_export_app::{
+            EXPORT_PNG_SIZE, export_file_name, render_png, render_svg,
+        };
+        let svg = kind == "save-svg";
+        let bytes = if svg {
+            Some(render_svg(&board).into_bytes())
+        } else {
+            render_png(&board, EXPORT_PNG_SIZE)
+        };
+        let written = bytes.and_then(|bytes| {
+            let dir = state.data_dir.join("whiteboard-exports");
+            std::fs::create_dir_all(&dir).ok()?;
+            let path = dir.join(export_file_name(
+                now_millis(),
+                if svg { "svg" } else { "png" },
+            ));
+            std::fs::write(&path, bytes).ok()?;
+            Some(path)
+        });
+        let mime = if svg { "image/svg+xml" } else { "image/png" };
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(app) = weak.upgrade() else {
+                return;
+            };
+            let bn = is_bn(&state);
+            let status = match written {
+                None => {
+                    if bn {
+                        "ছবি তৈরি করা যায়নি।".to_string()
+                    } else {
+                        "The image could not be created.".to_string()
+                    }
+                }
+                Some(path) if kind == "share-png" => {
+                    #[cfg(target_os = "android")]
+                    {
+                        match crate::android::share_received_file(&state.data_dir, &path, mime) {
+                            Ok(()) => {
+                                if bn {
+                                    "শেয়ার করার জন্য ছবি তৈরি।".to_string()
+                                } else {
+                                    "Image ready to share.".to_string()
+                                }
+                            }
+                            Err(e) => {
+                                warn!("whiteboard share failed: {e}");
+                                if bn {
+                                    "শেয়ার করা যায়নি।".to_string()
+                                } else {
+                                    "Sharing failed.".to_string()
+                                }
+                            }
+                        }
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        let _ = mime;
+                        if bn {
+                            format!("ছবি সেভ হয়েছে: {}", path.display())
+                        } else {
+                            format!("Image saved: {}", path.display())
+                        }
+                    }
+                }
+                Some(path) => {
+                    #[cfg(target_os = "android")]
+                    {
+                        match crate::android::export_received_file(&path, mime) {
+                            Ok(location) => {
+                                if bn {
+                                    format!("ছবি সেভ হয়েছে: {location}")
+                                } else {
+                                    format!("Image saved: {location}")
+                                }
+                            }
+                            Err(e) => {
+                                warn!("whiteboard export failed: {e}");
+                                if bn {
+                                    "ছবি সেভ করা যায়নি।".to_string()
+                                } else {
+                                    "The image could not be saved.".to_string()
+                                }
+                            }
+                        }
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        let _ = mime;
+                        if bn {
+                            format!("ছবি সেভ হয়েছে: {}", path.display())
+                        } else {
+                            format!("Image saved: {}", path.display())
+                        }
+                    }
+                }
+            };
+            app.set_canvas_status(SharedString::from(status));
+        });
+    });
 }
 
 /// Wire the whiteboard callbacks.
@@ -408,6 +557,13 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
         if let Some(app) = weak.upgrade() {
             paint(&app, &state_clone, conversation_id);
         }
+    });
+
+    // Image export row: Save PNG / Share image / Save SVG.
+    let weak: Weak<AppWindow> = app.as_weak();
+    let state_clone = state.clone();
+    app.on_canvas_export(move |kind| {
+        export_board(&state_clone, &weak, kind.as_str());
     });
 }
 

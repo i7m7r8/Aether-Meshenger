@@ -29,7 +29,9 @@ use std::sync::Arc;
 
 use slint::{ModelRc, SharedString, VecModel, Weak};
 
-use crate::{AppState, AppWindow, TranslateRowItem, copy_text_to_clipboard, is_bn};
+use crate::{
+    AppState, AppWindow, TranslateChipItem, TranslateRowItem, copy_text_to_clipboard, is_bn,
+};
 
 // Generated expanded tables (2,000 Bengali headwords and the
 // conservative English inversion), Wiktionary CC BY-SA 4.0.
@@ -66,7 +68,8 @@ pub(crate) struct Gloss {
     pub known: usize,
     /// Words considered (letter-bearing tokens only).
     pub total: usize,
-    /// Whole-message phrase-table match, when one exists.
+    /// First phrase-table match (whole message or embedded),
+    /// when one exists.
     pub phrase: Option<String>,
 }
 
@@ -381,9 +384,11 @@ const WORDS: &[(&str, &str)] = &[
     ("waited", "অপেক্ষা করেছিল"),
 ];
 
-/// Whole-message common phrases, English <-> Bengali. Matched
-/// on the normalised full text, so a hit is a real phrase
-/// equivalent, not a word-by-word guess.
+/// Common phrases, English <-> Bengali. Matched as a token
+/// sequence anywhere in the message (greedy longest match),
+/// so a hit is a real phrase equivalent, not a word-by-word
+/// guess. Bengali pronoun variants are `/`-separated full
+/// forms (`তুমি কোথায়/আপনি কোথায়`).
 const PHRASES: &[(&str, &str)] = &[
     ("how are you", "কেমন আছো/আছেন"),
     ("i am fine", "আমি ভালো আছি"),
@@ -397,8 +402,8 @@ const PHRASES: &[(&str, &str)] = &[
     ("see you tomorrow", "আগামীকাল দেখা হবে"),
     ("i love you", "আমি তোমাকে ভালোবাসি"),
     ("i miss you", "তোমাকে মিস করছি"),
-    ("where are you", "তুমি কোথায়"),
-    ("what are you doing", "কী করছো"),
+    ("where are you", "তুমি কোথায়/আপনি কোথায়"),
+    ("what are you doing", "কী করছো/আপনি কী করছেন"),
     ("i am coming", "আমি আসছি"),
     ("i am going home", "আমি বাড়ি যাচ্ছি"),
     ("wait a minute", "এক মিনিট অপেক্ষা করো"),
@@ -407,33 +412,208 @@ const PHRASES: &[(&str, &str)] = &[
     ("i do not understand", "আমি বুঝিনি"),
     ("i don't understand", "আমি বুঝিনি"),
     ("no problem", "কোনো সমস্যা নেই"),
-    ("take care", "যত্ন নিও"),
+    ("take care", "যত্ন নিও/যত্ন নেবেন"),
     ("happy birthday", "শুভ জন্মদিন"),
     ("congratulations", "অভিনন্দন"),
     ("welcome back", "ফিরে আসায় স্বাগতম"),
-    ("call me", "আমাকে কল করো"),
-    ("send me the photo", "ছবিটা আমাকে পাঠাও"),
+    ("call me", "আমাকে কল করো/আমাকে কল করুন"),
+    ("send me the photo", "ছবিটা আমাকে পাঠাও/ছবিটা আমাকে পাঠান"),
     ("i am busy now", "আমি এখন ব্যস্ত"),
     ("talk later", "পরে কথা হবে"),
-    ("are you okay", "তুমি ঠিক আছো তো"),
+    ("are you okay", "তুমি ঠিক আছো তো/আপনি ঠিক আছেন তো"),
     ("i am okay", "আমি ঠিক আছি"),
     ("god bless you", "আল্লাহ তোমাকে ভালো রাখুন"),
     ("peace be upon you", "আসসালামু আলাইকুম"),
-    ("what is your name", "তোমার নাম কী"),
+    ("what is your name", "তোমার নাম কী/আপনার নাম কী"),
     ("my name is", "আমার নাম"),
-    ("nice to meet you", "তোমার সঙ্গে দেখা হয়ে ভালো লাগলো"),
+    (
+        "nice to meet you",
+        "তোমার সঙ্গে দেখা হয়ে ভালো লাগলো/আপনার সঙ্গে দেখা হয়ে ভালো লাগলো",
+    ),
     ("i am hungry", "আমার ক্ষুধা পেয়েছে"),
     ("lets go", "চলো যাই"),
     ("let's go", "চলো যাই"),
-    ("come here", "এখানে এসো"),
-    ("go home", "বাড়ি যাও"),
-    ("be careful", "সাবধান থেকো"),
+    ("come here", "এখানে এসো/এখানে আসুন"),
+    ("go home", "বাড়ি যাও/বাড়ি যান"),
+    ("be careful", "সাবধান থেকো/সাবধান থাকুন"),
     ("do not worry", "চিন্তা করো না"),
     ("don't worry", "চিন্তা করো না"),
     ("i will come tomorrow", "আমি আগামীকাল আসবো"),
     ("did you eat", "খেয়েছো"),
     ("have you eaten", "খেয়েছো"),
     ("i have eaten", "আমি খেয়েছি"),
+    ("good afternoon", "শুভ অপরাহ্ন"),
+    ("good luck", "শুভকামনা রইলো"),
+    ("best wishes", "শুভকামনা"),
+    ("get well soon", "তাড়াতাড়ি সুস্থ হয়ে ওঠো/উঠুন"),
+    ("sorry about that", "এজন্য দুঃখিত"),
+    ("i am sorry", "আমি দুঃখিত"),
+    ("excuse me", "মাফ করবেন"),
+    ("of course", "অবশ্যই"),
+    ("no thanks", "না, ধন্যবাদ"),
+    ("yes please", "হ্যাঁ, দয়া করে"),
+    ("you are welcome", "স্বাগতম"),
+    ("long time no see", "অনেক দিন দেখা নেই"),
+    (
+        "how is your family",
+        "তোমার পরিবার কেমন আছে/আপনার পরিবার কেমন আছে",
+    ),
+    ("how was your day", "তোমার দিন কেমন গেলো/আপনার দিন কেমন গেলো"),
+    ("what is new", "নতুন কী খবর"),
+    ("same to you", "তোমাকেও/আপনাকেও"),
+    ("eid mubarak", "ঈদ মোবারক"),
+    ("happy new year", "শুভ নববর্ষ"),
+    ("happy anniversary", "শুভ বিবাহবার্ষিকী"),
+    ("many happy returns", "বারবার ফিরে আসুক এই দিন"),
+    ("are you online", "তুমি অনলাইনে আছো/আপনি অনলাইনে আছেন"),
+    ("i am online", "আমি অনলাইনে আছি"),
+    ("reply please", "উত্তর দাও/উত্তর দিন"),
+    (
+        "did you see my message",
+        "আমার মেসেজ দেখেছো/আমার মেসেজ দেখেছেন",
+    ),
+    ("i saw your message", "তোমার মেসেজ দেখেছি/আপনার মেসেজ দেখেছি"),
+    ("send it again", "আবার পাঠাও/আবার পাঠান"),
+    ("send me the link", "লিংকটা আমাকে পাঠাও/লিংকটা আমাকে পাঠান"),
+    ("send me your number", "তোমার নম্বরটা পাঠাও/আপনার নম্বরটা পাঠান"),
+    ("call me later", "পরে আমাকে কল করো/পরে আমাকে কল করুন"),
+    ("i will call you", "আমি তোমাকে কল করবো/আমি আপনাকে কল করবো"),
+    ("can you hear me", "আমার কথা শুনতে পাচ্ছো/আমার কথা শুনতে পাচ্ছেন"),
+    ("i can hear you", "তোমার কথা শুনতে পাচ্ছি/আপনার কথা শুনতে পাচ্ছি"),
+    (
+        "your voice is breaking",
+        "তোমার আওয়াজ ভেঙে যাচ্ছে/আপনার আওয়াজ ভেঙে যাচ্ছে",
+    ),
+    ("turn on your camera", "তোমার ক্যামেরা চালু করো/আপনার ক্যামেরা চালু করুন"),
+    (
+        "share your screen",
+        "তোমার স্ক্রিন শেয়ার করো/আপনার স্ক্রিন শেয়ার করুন",
+    ),
+    (
+        "send a voice message",
+        "একটা ভয়েস মেসেজ পাঠাও/একটা ভয়েস মেসেজ পাঠান",
+    ),
+    ("check your phone", "তোমার ফোনটা দেখো/আপনার ফোনটা দেখুন"),
+    ("my battery is low", "আমার ব্যাটারি কমে গেছে"),
+    ("my phone is charging", "আমার ফোন চার্জ হচ্ছে"),
+    ("the network is bad", "নেটওয়ার্ক খারাপ"),
+    ("i have no internet", "আমার ইন্টারনেট নেই"),
+    ("add me to the group", "আমাকে গ্রুপে যোগ করো/আমাকে গ্রুপে যোগ করুন"),
+    ("this is my new number", "এটা আমার নতুন নম্বর"),
+    ("save my number", "আমার নম্বরটা সেভ করো/আমার নম্বরটা সেভ করুন"),
+    ("what time is it", "কয়টা বাজে"),
+    ("when will you come", "তুমি কখন আসবে/আপনি কখন আসবেন"),
+    ("i will be late", "আমার দেরি হবে"),
+    ("i am on my way", "আমি রাস্তায় আছি"),
+    ("i have reached", "আমি পৌঁছে গেছি"),
+    ("have you reached", "তুমি পৌঁছেছো/আপনি পৌঁছেছেন"),
+    ("wait for me", "আমার জন্য অপেক্ষা করো/আমার জন্য অপেক্ষা করুন"),
+    ("see you soon", "শীঘ্রই দেখা হবে"),
+    ("see you in the evening", "সন্ধ্যায় দেখা হবে"),
+    (
+        "meet me tomorrow",
+        "আগামীকাল আমার সঙ্গে দেখা করো/আগামীকাল আমার সঙ্গে দেখা করুন",
+    ),
+    ("i am free today", "আজ আমি ফাঁকা আছি"),
+    ("i have work today", "আজ আমার কাজ আছে"),
+    ("tomorrow is a holiday", "আগামীকাল ছুটি"),
+    ("it is getting late", "দেরি হয়ে যাচ্ছে"),
+    ("wake up", "ঘুম থেকে ওঠো/ঘুম থেকে উঠুন"),
+    ("go to sleep", "ঘুমিয়ে পড়ো/ঘুমিয়ে পড়ুন"),
+    ("i just woke up", "আমি মাত্র ঘুম থেকে উঠলাম"),
+    ("i am going to sleep", "আমি ঘুমাতে যাচ্ছি"),
+    ("where do you live", "তুমি কোথায় থাকো/আপনি কোথায় থাকেন"),
+    ("i live in dhaka", "আমি ঢাকায় থাকি"),
+    ("how far is it", "কত দূর"),
+    ("come to my house", "আমার বাড়িতে এসো/আমার বাড়িতে আসুন"),
+    ("i am at home", "আমি বাড়িতে আছি"),
+    ("i am at the office", "আমি অফিসে আছি"),
+    ("i am at the market", "আমি বাজারে আছি"),
+    ("i am in the village", "আমি গ্রামে আছি"),
+    ("the road is busy", "রাস্তায় অনেক ভিড়"),
+    ("there is a traffic jam", "রাস্তায় জ্যাম আছে"),
+    ("drive carefully", "সাবধানে চালাও/সাবধানে চালান"),
+    ("have a safe journey", "যাত্রা শুভ হোক"),
+    ("when is the bus", "বাস কখন"),
+    ("i missed the bus", "আমি বাসটা মিস করেছি"),
+    ("i am thirsty", "আমার তৃষ্ণা পেয়েছে"),
+    ("have some tea", "চা খাও/চা খান"),
+    ("lunch is ready", "দুপুরের খাবার তৈরি"),
+    ("dinner is ready", "রাতের খাবার তৈরি"),
+    ("the food is delicious", "খাবারটা খুব মজা"),
+    ("i am full", "আমার পেট ভরে গেছে"),
+    ("i am tired", "আমি ক্লান্ত"),
+    ("i am sick", "আমি অসুস্থ"),
+    ("i have a fever", "আমার জ্বর হয়েছে"),
+    ("i have a headache", "আমার মাথা ব্যথা করছে"),
+    ("take your medicine", "তোমার ওষুধ খাও/আপনার ওষুধ খান"),
+    ("i feel better now", "এখন একটু ভালো লাগছে"),
+    ("i am happy", "আমি খুশি"),
+    ("i am sad", "আমার মন খারাপ"),
+    ("i am angry", "আমার রাগ হয়েছে"),
+    ("do not be angry", "রাগ করো না/রাগ করবেন না"),
+    ("i am proud of you", "তোমাকে নিয়ে গর্ব হয়/আপনাকে নিয়ে গর্ব হয়"),
+    ("that is great", "দারুণ তো"),
+    ("that is bad", "এটা খারাপ হলো"),
+    ("what happened", "কী হয়েছে"),
+    ("nothing happened", "কিছু হয়নি"),
+    ("everything is fine", "সব ঠিক আছে"),
+    ("i hope so", "আশা করি তাই হবে"),
+    ("how much is this", "এটার দাম কত"),
+    ("it is too expensive", "এটা অনেক দামি"),
+    ("send me the money", "টাকাটা আমাকে পাঠাও/টাকাটা আমাকে পাঠান"),
+    ("i sent the money", "আমি টাকাটা পাঠিয়েছি"),
+    ("did you get the money", "টাকাটা পেয়েছো/টাকাটা পেয়েছেন"),
+    ("i need money", "আমার টাকা দরকার"),
+    ("i will pay tomorrow", "আগামীকাল টাকা দেবো"),
+    ("i am at work", "আমি কাজে আছি"),
+    ("work is finished", "কাজ শেষ হয়েছে"),
+    ("i have an exam tomorrow", "আগামীকাল আমার পরীক্ষা"),
+    ("best of luck for the exam", "পরীক্ষার জন্য শুভকামনা"),
+    ("i passed the exam", "আমি পরীক্ষায় পাস করেছি"),
+    ("study well", "ভালো করে পড়ো/ভালো করে পড়ুন"),
+    ("how is your mother", "তোমার মা কেমন আছেন/আপনার মা কেমন আছেন"),
+    ("how is your father", "তোমার বাবা কেমন আছেন/আপনার বাবা কেমন আছেন"),
+    ("give my regards", "আমার সালাম দিও/আমার সালাম দেবেন"),
+    ("everyone is well", "সবাই ভালো আছে"),
+    ("the children are fine", "বাচ্চারা ভালো আছে"),
+    ("this is my friend", "এটা আমার বন্ধু"),
+    ("we are friends", "আমরা বন্ধু"),
+    ("it is raining", "বৃষ্টি হচ্ছে"),
+    ("it is very hot today", "আজ অনেক গরম"),
+    ("it is cold today", "আজ ঠান্ডা"),
+    ("the power is out", "বিদ্যুৎ চলে গেছে"),
+    ("the power is back", "বিদ্যুৎ এসেছে"),
+    (
+        "help me please",
+        "দয়া করে আমাকে সাহায্য করো/দয়া করে আমাকে সাহায্য করুন",
+    ),
+    ("i need help", "আমার সাহায্য দরকার"),
+    ("call the police", "পুলিশকে কল করো/পুলিশকে কল করুন"),
+    ("call an ambulance", "অ্যাম্বুলেন্স ডাকো/অ্যাম্বুলেন্স ডাকুন"),
+    ("where is the hospital", "হাসপাতাল কোথায়"),
+    ("stay safe", "নিরাপদে থেকো/নিরাপদে থাকুন"),
+    ("i do not know", "আমি জানি না"),
+    ("i know", "আমি জানি"),
+    ("maybe tomorrow", "হয়তো আগামীকাল"),
+    ("as you wish", "তোমার ইচ্ছা/আপনার ইচ্ছা"),
+    ("whatever you say", "তুমি যা বলো/আপনি যা বলেন"),
+    ("tell me the truth", "সত্যি কথা বলো/সত্যি কথা বলুন"),
+    ("believe me", "আমাকে বিশ্বাস করো/আমাকে বিশ্বাস করুন"),
+    ("i trust you", "আমি তোমাকে বিশ্বাস করি/আমি আপনাকে বিশ্বাস করি"),
+    ("do not forget", "ভুলে যেও না/ভুলে যাবেন না"),
+    ("i remember", "আমার মনে আছে"),
+    ("i forgot", "আমি ভুলে গেছি"),
+    ("remind me later", "পরে মনে করিয়ে দিও/পরে মনে করিয়ে দেবেন"),
+    ("listen to me", "আমার কথা শোনো/আমার কথা শুনুন"),
+    ("look at this", "এটা দেখো/এটা দেখুন"),
+    ("what do you think", "তুমি কী মনে করো/আপনি কী মনে করেন"),
+    ("i think so", "আমারও তাই মনে হয়"),
+    ("in my opinion", "আমার মতে"),
+    ("for example", "উদাহরণস্বরূপ"),
+    ("by the way", "আচ্ছা, আরেকটা কথা"),
+    ("first of all", "সবার আগে"),
+    ("at last", "অবশেষে"),
 ];
 
 /// Romanised Bengali ("Banglish") words -> English meaning.
@@ -645,9 +825,99 @@ const ROMAN_WORDS: &[(&str, &str)] = &[
     ("golpo", "story"),
     ("gan", "song"),
     ("cinema", "movie"),
+    ("online", "online"),
+    ("message", "message"),
+    ("uttor", "reply/answer"),
+    ("awaj", "voice/sound"),
+    ("venge", "breaking"),
+    ("jacche", "going"),
+    ("chalu", "on/started"),
+    ("share", "share"),
+    ("kom", "low/less"),
+    ("nai", "no/not (none)"),
+    ("group", "group"),
+    ("add", "add"),
+    ("eta", "this"),
+    ("number", "number"),
+    ("koyta", "how many (time)"),
+    ("baje", "o'clock"),
+    ("asbe", "will come"),
+    ("deri", "late"),
+    ("rastay", "on the road"),
+    ("pouche", "reached"),
+    ("gechi", "have gone"),
+    ("shighroi", "soon"),
+    ("shondhay", "in the evening"),
+    ("faka", "free/empty"),
+    ("chuti", "holiday/leave"),
+    ("ghumate", "to sleep"),
+    ("matro", "just now"),
+    ("uthlam", "woke up"),
+    ("dhakay", "in Dhaka"),
+    ("koto", "how much"),
+    ("dur", "far"),
+    ("barite", "at home"),
+    ("jam", "traffic jam"),
+    ("chalao", "drive"),
+    ("jatra", "journey"),
+    ("bus", "bus"),
+    ("trishna", "thirst"),
+    ("dupurer", "of noon/lunch"),
+    ("toiri", "ready"),
+    ("khabarta", "the food"),
+    ("pet", "stomach"),
+    ("vore", "filled"),
+    ("jor", "fever"),
+    ("matha", "head"),
+    ("betha", "pain"),
+    ("oshudh", "medicine"),
+    ("lagche", "feeling"),
+    ("khushi", "happy"),
+    ("mon", "mind/heart"),
+    ("darun", "great"),
+    ("hoyni", "did not happen"),
+    ("etar", "of this"),
+    ("dami", "expensive"),
+    ("takata", "the money"),
+    ("pathiyechi", "have sent"),
+    ("peyecho", "have got"),
+    ("dibo", "will give"),
+    ("porikkha", "exam"),
+    ("porikkhar", "of the exam"),
+    ("pass", "pass"),
+    ("korechi", "have done"),
+    ("poro", "study/read"),
+    ("dio", "give"),
+    ("bacchara", "the children"),
+    ("biddut", "electricity"),
+    ("esheche", "has come"),
+    ("police", "police"),
+    ("ambulance", "ambulance"),
+    ("hospital", "hospital"),
+    ("nirapode", "safely"),
+    ("iccha", "wish"),
+    ("shotti", "true"),
+    ("bishwas", "trust/belief"),
+    ("vule", "forgetting"),
+    ("jeo", "go"),
+    ("koriye", "making done"),
+    ("mote", "in opinion"),
+    ("oporahno", "afternoon"),
+    ("kamona", "wish"),
+    ("dukkhito", "sorry"),
+    ("maaf", "forgiveness"),
+    ("korben", "do (polite)"),
+    ("oboshshoi", "of course"),
+    ("poribar", "family"),
+    ("ajker", "today's"),
+    ("gelo", "went"),
+    ("khobor", "news"),
+    ("noboborsho", "new year"),
+    ("linkta", "the link"),
+    ("numberta", "the number"),
 ];
 
-/// Romanised-Bangla whole phrases -> English.
+/// Romanised-Bangla phrases -> English, matched the same way.
 const ROMAN_PHRASES: &[(&str, &str)] = &[
     ("kemon acho", "How are you?"),
     ("kemon achen", "How are you? (polite)"),
@@ -694,6 +964,132 @@ const ROMAN_PHRASES: &[(&str, &str)] = &[
     ("kemon achis", "How are you? (informal)"),
     ("valo achi", "I am fine"),
     ("bhalo achi", "I am fine"),
+    ("shubho oporahno", "Good afternoon"),
+    ("shubho kamona", "Best wishes"),
+    ("taratari sustho hoye otho", "Get well soon"),
+    ("ami dukkhito", "I am sorry"),
+    ("maaf korben", "Excuse me"),
+    ("oboshshoi", "Of course"),
+    ("na dhonnobad", "No thanks"),
+    ("onek din dekha nai", "Long time no see"),
+    ("tomar poribar kemon ache", "How is your family?"),
+    ("ajker din kemon gelo", "How was your day?"),
+    ("notun ki khobor", "What is new?"),
+    ("eid mubarak", "Eid Mubarak"),
+    ("shubho noboborsho", "Happy New Year"),
+    ("tumi online acho", "Are you online?"),
+    ("ami online achi", "I am online"),
+    ("uttor dao", "Reply please"),
+    ("amar message dekhecho", "Did you see my message?"),
+    ("abar pathao", "Send it again"),
+    ("linkta pathao", "Send the link"),
+    ("tomar numberta pathao", "Send me your number"),
+    ("pore call koro", "Call me later"),
+    ("ami tomake call korbo", "I will call you"),
+    ("amar kotha shunte paccho", "Can you hear me?"),
+    ("awaj venge jacche", "Your voice is breaking"),
+    ("camera chalu koro", "Turn on your camera"),
+    ("screen share koro", "Share your screen"),
+    ("voice message pathao", "Send a voice message"),
+    ("battery kom", "Battery is low"),
+    ("phone charge hocche", "Phone is charging"),
+    ("network kharap", "The network is bad"),
+    ("internet nai", "No internet"),
+    ("amake group e add koro", "Add me to the group"),
+    ("eta amar notun number", "This is my new number"),
+    ("koyta baje", "What time is it?"),
+    ("tumi kokhon asbe", "When will you come?"),
+    ("amar deri hobe", "I will be late"),
+    ("ami rastay achi", "I am on my way"),
+    ("ami pouche gechi", "I have reached"),
+    ("tumi pouchecho", "Have you reached?"),
+    ("amar jonno opekkha koro", "Wait for me"),
+    ("shighroi dekha hobe", "See you soon"),
+    ("shondhay dekha hobe", "See you in the evening"),
+    ("aj ami faka achi", "I am free today"),
+    ("kal chuti", "Tomorrow is a holiday"),
+    ("deri hoye jacche", "It is getting late"),
+    ("ghum theke otho", "Wake up"),
+    ("ghumiye poro", "Go to sleep"),
+    ("ami matro uthlam", "I just woke up"),
+    ("ami ghumate jacchi", "I am going to sleep"),
+    ("tumi kothay thako", "Where do you live?"),
+    ("ami dhakay thaki", "I live in Dhaka"),
+    ("koto dur", "How far is it?"),
+    ("amar barite eso", "Come to my house"),
+    ("ami barite achi", "I am at home"),
+    ("ami office e achi", "I am at the office"),
+    ("ami bazar e achi", "I am at the market"),
+    ("ami gram e achi", "I am in the village"),
+    ("rastay jam ache", "There is a traffic jam"),
+    ("sabdhane chalao", "Drive carefully"),
+    ("jatra shubho hok", "Have a safe journey"),
+    ("bus kokhon", "When is the bus?"),
+    ("amar trishna peyeche", "I am thirsty"),
+    ("cha khao", "Have some tea"),
+    ("dupurer khabar toiri", "Lunch is ready"),
+    ("rater khabar toiri", "Dinner is ready"),
+    ("khabarta khub moja", "The food is delicious"),
+    ("pet vore geche", "I am full"),
+    ("ami klanto", "I am tired"),
+    ("ami osustho", "I am sick"),
+    ("amar jor hoyeche", "I have a fever"),
+    ("matha betha korche", "I have a headache"),
+    ("oshudh khao", "Take your medicine"),
+    ("ekhon valo lagche", "I feel better now"),
+    ("ami khushi", "I am happy"),
+    ("amar mon kharap", "I am sad"),
+    ("amar rag hoyeche", "I am angry"),
+    ("rag koro na", "Do not be angry"),
+    ("darun to", "That is great"),
+    ("ki hoyeche", "What happened?"),
+    ("kichu hoyni", "Nothing happened"),
+    ("sob thik ache", "Everything is fine"),
+    ("etar dam koto", "How much is this?"),
+    ("eta onek dami", "It is too expensive"),
+    ("takata pathao", "Send me the money"),
+    ("ami takata pathiyechi", "I sent the money"),
+    ("takata peyecho", "Did you get the money?"),
+    ("amar taka dorkar", "I need money"),
+    ("kal taka dibo", "I will pay tomorrow"),
+    ("ami kaj e achi", "I am at work"),
+    ("kaj shesh hoyeche", "Work is finished"),
+    ("kal amar porikkha", "I have an exam tomorrow"),
+    ("porikkhar jonno shubho kamona", "Best of luck for the exam"),
+    ("ami pass korechi", "I passed the exam"),
+    ("valo kore poro", "Study well"),
+    ("tomar ma kemon achen", "How is your mother?"),
+    ("tomar baba kemon achen", "How is your father?"),
+    ("amar salam dio", "Give my regards"),
+    ("sobai valo ache", "Everyone is well"),
+    ("bacchara valo ache", "The children are fine"),
+    ("eta amar bondhu", "This is my friend"),
+    ("amra bondhu", "We are friends"),
+    ("brishti hocche", "It is raining"),
+    ("aj onek gorom", "It is very hot today"),
+    ("aj thanda", "It is cold today"),
+    ("biddut chole geche", "The power is out"),
+    ("biddut esheche", "The power is back"),
+    ("amake sahajjo koro", "Help me please"),
+    ("amar sahajjo dorkar", "I need help"),
+    ("police ke call koro", "Call the police"),
+    ("ambulance dako", "Call an ambulance"),
+    ("hospital kothay", "Where is the hospital?"),
+    ("nirapode thako", "Stay safe"),
+    ("ami jani na", "I do not know"),
+    ("hoyto kal", "Maybe tomorrow"),
+    ("tomar iccha", "As you wish"),
+    ("shotti kotha bolo", "Tell me the truth"),
+    ("amake bishwas koro", "Believe me"),
+    ("ami tomake bishwas kori", "I trust you"),
+    ("vule jeo na", "Do not forget"),
+    ("amar mone ache", "I remember"),
+    ("ami vule gechi", "I forgot"),
+    ("pore mone koriye dio", "Remind me later"),
+    ("amar kotha shuno", "Listen to me"),
+    ("eta dekho", "Look at this"),
+    ("tumi ki mone koro", "What do you think?"),
+    ("amar mote", "In my opinion"),
 ];
 
 fn is_bengali(ch: char) -> bool {
@@ -705,18 +1101,44 @@ fn is_bengali(ch: char) -> bool {
 /// coverage is about words only.
 fn tokens(text: &str) -> Vec<String> {
     text.split_whitespace()
-        .map(|raw| raw.trim_matches(|ch: char| !ch.is_alphabetic()).to_string())
+        // Bengali combining marks (া ি য় ং ...) are not
+        // `is_alphabetic`, so trimming on that alone would
+        // mutilate words like কোথায় -> কোথায.
+        .map(|raw| {
+            raw.trim_matches(|ch: char| !ch.is_alphabetic() && !is_bengali(ch))
+                .to_string()
+        })
         .filter(|token| token.chars().any(char::is_alphabetic))
         .filter(|token| !token.contains("://"))
         .collect()
 }
 
-fn normalised(text: &str) -> String {
-    tokens(text)
-        .iter()
-        .map(|token| token.to_lowercase())
-        .collect::<Vec<_>>()
-        .join(" ")
+/// Phrase candidates for one direction: source token
+/// sequence -> meaning. Bengali variants (`তুমি কোথায়/আপনি
+/// কোথায়`) become separate candidates, but single-token
+/// Bengali variants are dropped: `কেমন আছো/আছেন` must not
+/// turn every lone `আছেন` into "how are you".
+fn phrase_candidates(direction: Direction) -> Vec<(Vec<String>, &'static str)> {
+    match direction {
+        Direction::EnToBn => PHRASES
+            .iter()
+            .map(|(en, bn)| (en.split_whitespace().map(str::to_string).collect(), *bn))
+            .collect(),
+        Direction::BnToEn => PHRASES
+            .iter()
+            .flat_map(|(en, bn)| {
+                bn.split('/').filter_map(move |variant| {
+                    let seq: Vec<String> = variant.split_whitespace().map(str::to_string).collect();
+                    (seq.len() >= 2).then_some((seq, *en))
+                })
+            })
+            .collect(),
+        Direction::RomanBnToEn => ROMAN_PHRASES
+            .iter()
+            .map(|(roman, en)| (roman.split_whitespace().map(str::to_string).collect(), *en))
+            .collect(),
+        Direction::Unknown => Vec::new(),
+    }
 }
 
 fn lookup_en(word: &str) -> Option<&'static str> {
@@ -849,38 +1271,49 @@ pub(crate) fn gloss(text: &str) -> Gloss {
         }
     };
 
-    let whole = normalised(text);
-    let phrase = match direction {
-        Direction::EnToBn => PHRASES
-            .iter()
-            .find(|(en, _)| *en == whole)
-            .map(|(_, bn)| (*bn).to_string()),
-        Direction::BnToEn => PHRASES
-            .iter()
-            .find(|(_, bn)| bn.split('/').any(|variant| variant == whole))
-            .map(|(en, _)| (*en).to_string()),
-        Direction::RomanBnToEn => ROMAN_PHRASES
-            .iter()
-            .find(|(roman, _)| *roman == whole)
-            .map(|(_, en)| (*en).to_string()),
-        Direction::Unknown => None,
-    };
-
+    // Embedded phrase scan: greedy longest phrase match at
+    // each position, so "hi, how are you today" glosses the
+    // phrase as one row instead of three loose words. Words
+    // covered by a phrase count as known; the rest gloss
+    // word by word exactly as before.
+    let lowered: Vec<String> = words.iter().map(|word| word.to_lowercase()).collect();
+    let candidates = phrase_candidates(direction);
     let mut rows: Vec<GlossRow> = Vec::new();
-    if let Some(phrase_text) = &phrase {
-        rows.push(GlossRow {
-            word: text.trim().to_string(),
-            meaning: phrase_text.clone(),
-            state: "phrase",
-        });
-    }
+    let mut phrase: Option<String> = None;
     let mut known = 0usize;
-    for word in &words {
-        let lower = word.to_lowercase();
+    let mut index = 0usize;
+    while index < words.len() {
+        let best = candidates
+            .iter()
+            .filter(|(seq, _)| {
+                !seq.is_empty()
+                    && index + seq.len() <= words.len()
+                    && seq[0] == lowered[index]
+                    && seq
+                        .iter()
+                        .enumerate()
+                        .all(|(offset, token)| *token == lowered[index + offset])
+            })
+            .max_by_key(|(seq, _)| seq.len());
+        if let Some((seq, meaning)) = best {
+            if phrase.is_none() {
+                phrase = Some((*meaning).to_string());
+            }
+            known += seq.len();
+            rows.push(GlossRow {
+                word: words[index..index + seq.len()].join(" "),
+                meaning: (*meaning).to_string(),
+                state: "phrase",
+            });
+            index += seq.len();
+            continue;
+        }
+        let word = &words[index];
+        let lower = &lowered[index];
         let (meaning, state) = match direction {
-            Direction::EnToBn => match lookup_en(&lower) {
+            Direction::EnToBn => match lookup_en(lower) {
                 Some(meaning) => (meaning.to_string(), "known"),
-                None => match stem_en(&lower) {
+                None => match stem_en(lower) {
                     Some(meaning) => (meaning.to_string(), "approx"),
                     None => (String::new(), "unknown"),
                 },
@@ -892,7 +1325,7 @@ pub(crate) fn gloss(text: &str) -> Gloss {
                     None => (String::new(), "unknown"),
                 },
             },
-            Direction::RomanBnToEn => match lookup_roman(&lower) {
+            Direction::RomanBnToEn => match lookup_roman(lower) {
                 Some(meaning) => (meaning.to_string(), "known"),
                 None => (String::new(), "unknown"),
             },
@@ -906,6 +1339,7 @@ pub(crate) fn gloss(text: &str) -> Gloss {
             meaning,
             state,
         });
+        index += 1;
     }
     Gloss {
         direction,
@@ -937,9 +1371,9 @@ pub(crate) fn summary(result: &Gloss, bn: bool) -> String {
     }
     let phrase = if result.phrase.is_some() {
         if bn {
-            " · পুরো বাক্যাংশ মিলেছে"
+            " · বাক্যাংশ মিলেছে"
         } else {
-            " · whole phrase matched"
+            " · phrase matched"
         }
     } else {
         ""
@@ -968,6 +1402,348 @@ pub(crate) fn copy_text(original: &str, result: &Gloss, bn: bool) -> String {
         }
     }
     out.trim_end().to_string()
+}
+
+/// One compose suggestion chip. Tapping it replaces
+/// `draft[replace_start..]` (which must still equal
+/// `expected`, so a stale chip can never eat newer typing)
+/// with `insert` plus a space. `kind` is `"phrase"`,
+/// `"translate"` or `"complete"` for styling only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ComposeSuggestion {
+    pub insert: String,
+    pub label: String,
+    pub meaning: String,
+    pub kind: &'static str,
+    pub expected: String,
+    pub replace_start: usize,
+}
+
+/// Display window for the chip row. This bounds one
+/// keystroke's rendering, not the dictionary: every table
+/// entry is searched, the best-ranked matches are shown,
+/// and typing one more letter re-ranks the full set.
+const MAX_COMPOSE_CHIPS: usize = 18;
+
+/// Byte spans of letter-bearing tokens (punctuation trimmed,
+/// Bengali combining marks kept), in draft order.
+fn token_spans(text: &str) -> Vec<(usize, usize, String)> {
+    let mut spans = Vec::new();
+    let mut start: Option<usize> = None;
+    for (index, ch) in text.char_indices() {
+        if ch.is_whitespace() {
+            if let Some(begin) = start.take() {
+                spans.push((begin, index));
+            }
+        } else if start.is_none() {
+            start = Some(index);
+        }
+    }
+    if let Some(begin) = start {
+        spans.push((begin, text.len()));
+    }
+    spans
+        .into_iter()
+        .filter_map(|(begin, end)| {
+            let raw = &text[begin..end];
+            let lead = raw
+                .char_indices()
+                .find(|(_, ch)| ch.is_alphabetic() || is_bengali(*ch))
+                .map_or(raw.len(), |(offset, _)| offset);
+            let trail = raw
+                .char_indices()
+                .rev()
+                .find(|(_, ch)| ch.is_alphabetic() || is_bengali(*ch))
+                .map_or(0, |(offset, ch)| offset + ch.len_utf8());
+            (lead < trail).then(|| (begin + lead, begin + trail, raw[lead..trail].to_string()))
+        })
+        .filter(|(_, _, token)| !token.contains("://"))
+        .collect()
+}
+
+/// A gloss cleaned for insertion into a message: first
+/// variant only, no parenthetical note (`you (polite)`
+/// inserts as `you`; the full gloss stays on the chip).
+fn clean_insert(meaning: &str) -> String {
+    let first = meaning.split('/').next().unwrap_or(meaning).trim();
+    first.split(" (").next().unwrap_or(first).trim().to_string()
+}
+
+fn capitalised(text: &str, capitalise: bool) -> String {
+    if !capitalise {
+        return text.to_string();
+    }
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+/// Ranked compose suggestions for the current draft: phrase
+/// completions, exact-word translation, and dictionary
+/// prefix completions, in English, Bengali and Banglish.
+/// Pure and on-device, like the gloss; unknown text simply
+/// yields no chips, never a guessed word.
+pub(crate) fn compose_suggestions(draft: &str) -> Vec<ComposeSuggestion> {
+    let spans = token_spans(draft);
+    let Some((_, last_end, last)) = spans.last() else {
+        return Vec::new();
+    };
+    let after_space = draft.ends_with(char::is_whitespace);
+    if !after_space && *last_end != draft.len() {
+        // Draft ends in punctuation/emoji: sentence is done.
+        return Vec::new();
+    }
+    let bengali = last.chars().any(is_bengali);
+    let lower: Vec<String> = spans
+        .iter()
+        .map(|(_, _, token)| token.to_lowercase())
+        .collect();
+    let partial = lower.last().cloned().unwrap_or_default();
+    let capitalise = last.chars().next().is_some_and(char::is_uppercase);
+    // Latin context: whichever table the draft already hits
+    // more ranks first, the other still shows.
+    let en_hits = lower
+        .iter()
+        .filter(|token| lookup_en(token).is_some())
+        .count();
+    let roman_hits = lower
+        .iter()
+        .filter(|token| lookup_roman(token).is_some())
+        .count();
+    let roman_first = roman_hits > en_hits;
+
+    // (rank, suggestion); lower rank first.
+    let mut ranked: Vec<(i32, ComposeSuggestion)> = Vec::new();
+    let mut push = |rank: i32, suggestion: ComposeSuggestion| {
+        if suggestion.insert.is_empty()
+            || ranked
+                .iter()
+                .any(|(_, kept)| kept.insert == suggestion.insert && kept.kind == suggestion.kind)
+        {
+            return;
+        }
+        ranked.push((rank, suggestion));
+    };
+
+    // Phrase completion / whole-phrase translation. The
+    // matched suffix may be complete tokens (draft ends in
+    // a space, or the whole phrase is typed) or end in a
+    // partial token.
+    let mut phrase_sources: Vec<(Vec<String>, String, i32)> = Vec::new();
+    if bengali {
+        for (en, bn) in PHRASES {
+            for variant in bn.split('/') {
+                let seq: Vec<String> = variant.split_whitespace().map(str::to_string).collect();
+                if seq.len() >= 2 {
+                    phrase_sources.push((seq, (*en).to_string(), 0));
+                }
+            }
+        }
+    } else {
+        let (en_rank, roman_rank) = if roman_first { (6, 0) } else { (0, 6) };
+        for (en, bn) in PHRASES {
+            phrase_sources.push((
+                en.split_whitespace().map(str::to_string).collect(),
+                (*bn).to_string(),
+                en_rank,
+            ));
+        }
+        for (roman, en) in ROMAN_PHRASES {
+            phrase_sources.push((
+                roman.split_whitespace().map(str::to_string).collect(),
+                (*en).to_string(),
+                roman_rank,
+            ));
+        }
+    }
+    for (seq, meaning, table_rank) in &phrase_sources {
+        let max_match = seq.len().min(spans.len());
+        for matched in 1..=max_match {
+            let offset = spans.len() - matched;
+            let head_exact =
+                (0..matched.saturating_sub(1)).all(|i| lower[offset + i] == seq[i].to_lowercase());
+            if !head_exact {
+                continue;
+            }
+            let tail = &seq[matched - 1];
+            let tail_lower = tail.to_lowercase();
+            let tail_ok = if after_space {
+                partial == tail_lower
+            } else {
+                tail_lower.starts_with(&partial)
+            };
+            if !tail_ok || (matched == 1 && partial.chars().count() < 3 && !bengali) {
+                continue;
+            }
+            let replace_start = spans[offset].0;
+            let expected = draft[replace_start..].to_string();
+            if matched == seq.len() && (after_space || partial == tail_lower) {
+                // Whole phrase typed: offer its translation.
+                for variant in meaning.split('/') {
+                    let insert = clean_insert(variant);
+                    push(
+                        *table_rank,
+                        ComposeSuggestion {
+                            label: insert.clone(),
+                            insert,
+                            meaning: seq.join(" "),
+                            kind: "translate",
+                            expected: expected.clone(),
+                            replace_start,
+                        },
+                    );
+                }
+            } else {
+                // Partial tail (even when every phrase token
+                // is present, e.g. "kemon ac") or missing
+                // tail tokens: complete the whole phrase.
+                let insert = capitalised(&seq.join(" "), capitalise && matched == spans.len());
+                push(
+                    10 + table_rank + (seq.len() - matched) as i32,
+                    ComposeSuggestion {
+                        label: insert.clone(),
+                        insert,
+                        meaning: meaning.clone(),
+                        kind: "phrase",
+                        expected,
+                        replace_start,
+                    },
+                );
+            }
+        }
+    }
+
+    if !after_space {
+        let replace_start = spans.last().map_or(0, |(begin, _, _)| *begin);
+        let expected = draft[replace_start..].to_string();
+        let mut word = |rank: i32, insert: String, meaning: String, kind: &'static str| {
+            push(
+                rank,
+                ComposeSuggestion {
+                    label: insert.clone(),
+                    insert,
+                    meaning,
+                    kind,
+                    expected: expected.clone(),
+                    replace_start,
+                },
+            );
+        };
+        if bengali {
+            if let Some(meaning) = lookup_bn(last) {
+                word(20, clean_insert(meaning), last.clone(), "translate");
+            }
+            for (en, bn) in WORDS {
+                for variant in bn.split('/') {
+                    if !variant.contains(char::is_whitespace)
+                        && variant.starts_with(last.as_str())
+                        && variant != last
+                    {
+                        word(30, variant.to_string(), (*en).to_string(), "complete");
+                    }
+                }
+            }
+            for (bn, en) in BN_WORDS {
+                if bn.starts_with(last.as_str()) && *bn != last {
+                    word(40, (*bn).to_string(), (*en).to_string(), "complete");
+                }
+            }
+        } else {
+            let (en_rank, roman_rank) = if roman_first { (26, 20) } else { (20, 26) };
+            if let Some(meaning) = lookup_en(&partial) {
+                for variant in meaning.split('/') {
+                    word(20, clean_insert(variant), partial.clone(), "translate");
+                }
+            }
+            if let Some(meaning) = lookup_roman(&partial) {
+                word(
+                    roman_rank,
+                    clean_insert(meaning),
+                    partial.clone(),
+                    "translate",
+                );
+            }
+            if partial.chars().count() >= 2 {
+                for (en, bn) in WORDS {
+                    if en.starts_with(&partial) && *en != partial {
+                        word(
+                            en_rank + 10,
+                            capitalised(en, capitalise),
+                            (*bn).to_string(),
+                            "complete",
+                        );
+                    }
+                }
+                for (roman, en) in ROMAN_WORDS {
+                    if roman.starts_with(&partial) && *roman != partial {
+                        word(
+                            roman_rank + 10,
+                            capitalised(roman, capitalise),
+                            (*en).to_string(),
+                            "complete",
+                        );
+                    }
+                }
+                for (en, bn) in EN_WORDS_EXTRA {
+                    if en.starts_with(&partial) && *en != partial {
+                        word(
+                            en_rank + 20,
+                            capitalised(en, capitalise),
+                            (*bn).to_string(),
+                            "complete",
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    ranked.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.insert.chars().count().cmp(&b.1.insert.chars().count()))
+            .then_with(|| a.1.insert.cmp(&b.1.insert))
+    });
+    ranked
+        .into_iter()
+        .take(MAX_COMPOSE_CHIPS)
+        .map(|(_, suggestion)| suggestion)
+        .collect()
+}
+
+/// Apply one chip to the draft. Returns `None` when the
+/// chip is stale (the draft changed since it was rendered),
+/// so newer typing is never overwritten.
+pub(crate) fn apply_compose_suggestion(
+    draft: &str,
+    insert: &str,
+    replace_start: usize,
+    expected: &str,
+) -> Option<String> {
+    if replace_start > draft.len()
+        || !draft.is_char_boundary(replace_start)
+        || &draft[replace_start..] != expected
+        || insert.is_empty()
+    {
+        return None;
+    }
+    Some(format!("{}{insert} ", &draft[..replace_start]))
+}
+
+fn refresh_compose_chips(app: &AppWindow, draft: &str) {
+    let items: Vec<TranslateChipItem> = compose_suggestions(draft)
+        .into_iter()
+        .map(|chip| TranslateChipItem {
+            insert: SharedString::from(chip.insert),
+            label: SharedString::from(chip.label),
+            meaning: SharedString::from(chip.meaning),
+            kind: SharedString::from(chip.kind),
+            expected: SharedString::from(chip.expected),
+            replace_start: i32::try_from(chip.replace_start).unwrap_or(i32::MAX),
+        })
+        .collect();
+    app.set_translate_chips(ModelRc::new(VecModel::from(items)));
 }
 
 fn show(app: &AppWindow, state: &AppState, message_id: &str) {
@@ -1032,6 +1808,29 @@ pub(crate) fn wire(app: &AppWindow, state: &Arc<AppState>) {
             "Could not copy."
         };
         app.set_status_text(SharedString::from(message));
+    });
+    // Compose suggestion chips: re-ranked on every edit,
+    // applied only while the draft still matches the chip.
+    let weak: Weak<AppWindow> = app.as_weak();
+    app.on_compose_draft_changed(move |draft| {
+        if let Some(app) = weak.upgrade() {
+            refresh_compose_chips(&app, draft.as_str());
+        }
+    });
+    let weak: Weak<AppWindow> = app.as_weak();
+    app.on_apply_translate_chip(move |insert, replace_start, expected| {
+        let Some(app) = weak.upgrade() else {
+            return;
+        };
+        let draft = app.get_message_input().to_string();
+        let start = usize::try_from(replace_start).unwrap_or(usize::MAX);
+        match apply_compose_suggestion(&draft, insert.as_str(), start, expected.as_str()) {
+            Some(next) => {
+                app.set_message_input(SharedString::from(next.clone()));
+                refresh_compose_chips(&app, &next);
+            }
+            None => refresh_compose_chips(&app, &draft),
+        }
     });
 }
 
@@ -1106,6 +1905,69 @@ mod tests {
     }
 
     #[test]
+    fn embedded_phrases_match_inside_a_message() {
+        // Phrase need not be the whole message any more.
+        let result = gloss("hi friend, how are you today");
+        assert_eq!(result.direction, Direction::EnToBn);
+        assert_eq!(result.phrase.as_deref(), Some("কেমন আছো/আছেন"));
+        let phrase_row = result
+            .rows
+            .iter()
+            .find(|row| row.state == "phrase")
+            .expect("embedded phrase row");
+        assert_eq!(phrase_row.word, "how are you");
+        assert_eq!(result.total, 6);
+        // Longest match wins over its own prefix phrase.
+        let result = gloss("thank you very much friend");
+        assert_eq!(result.phrase.as_deref(), Some("অনেক ধন্যবাদ"));
+        assert_eq!(result.rows[0].word, "thank you very much");
+        // Banglish embedded phrase, rest word-glossed.
+        let result = gloss("bhai, tumi online acho ki");
+        assert_eq!(result.direction, Direction::RomanBnToEn);
+        assert_eq!(result.phrase.as_deref(), Some("Are you online?"));
+        assert_eq!(result.known, result.total);
+        // Bengali phrase variant matches back to English.
+        let result = gloss("আসসালামু আলাইকুম, আপনি কোথায় এখন");
+        assert_eq!(result.direction, Direction::BnToEn);
+        assert!(
+            result
+                .rows
+                .iter()
+                .any(|row| row.state == "phrase" && row.meaning == "where are you"),
+            "rows: {:?}",
+            result.rows
+        );
+        // A lone single-token variant is not a phrase:
+        // আছেন alone must not become "how are you".
+        let result = gloss("আছেন");
+        assert!(result.rows.iter().all(|row| row.state != "phrase"));
+    }
+
+    #[test]
+    fn phrase_tables_have_no_duplicate_keys() {
+        for (index, (en, _)) in PHRASES.iter().enumerate() {
+            assert!(
+                PHRASES[..index].iter().all(|(other, _)| other != en),
+                "duplicate English phrase: {en}"
+            );
+        }
+        for (index, (roman, _)) in ROMAN_PHRASES.iter().enumerate() {
+            assert!(
+                ROMAN_PHRASES[..index]
+                    .iter()
+                    .all(|(other, _)| other != roman),
+                "duplicate roman phrase: {roman}"
+            );
+        }
+        assert!(PHRASES.len() >= 200, "phrases: {}", PHRASES.len());
+        assert!(
+            ROMAN_PHRASES.len() >= 170,
+            "roman phrases: {}",
+            ROMAN_PHRASES.len()
+        );
+    }
+
+    #[test]
     fn expanded_wiktionary_tables_are_2000_sorted_and_unique() {
         // Generated by tools/build_translate_dict.py from
         // Wiktionary (CC BY-SA 4.0); binary search in the
@@ -1143,5 +2005,82 @@ mod tests {
         // never inverted back from its "star" sense.
         assert_eq!(lookup_bn("তারা"), Some("they"));
         assert_eq!(lookup_en("star"), Some("তারকা"));
+    }
+
+    #[test]
+    fn compose_chips_complete_translate_and_phrase() {
+        // English partial: phrase + word completions, glossed.
+        let chips = compose_suggestions("tha");
+        assert!(
+            chips
+                .iter()
+                .any(|chip| chip.insert == "thank you" && chip.kind == "phrase"),
+            "chips: {chips:?}"
+        );
+        assert!(
+            chips
+                .iter()
+                .any(|chip| chip.insert == "thanks" && chip.meaning == "ধন্যবাদ"),
+            "chips: {chips:?}"
+        );
+        // Exact English word: translation chip inserts Bengali.
+        let chips = compose_suggestions("hi, thanks");
+        assert_eq!(chips[0].insert, "ধন্যবাদ");
+        assert_eq!(chips[0].kind, "translate");
+        assert_eq!(chips[0].expected, "thanks");
+        // Variants are separate chips, never "তুমি/আপনি" typed.
+        let chips = compose_suggestions("you");
+        assert!(chips.iter().any(|chip| chip.insert == "তুমি"));
+        assert!(chips.iter().any(|chip| chip.insert == "আপনি"));
+        assert!(chips.iter().all(|chip| !chip.insert.contains('/')));
+        // Banglish phrase completion from a partial tail.
+        let chips = compose_suggestions("kemon ac");
+        assert!(
+            chips.iter().any(|chip| chip.insert == "kemon acho"),
+            "chips: {chips:?}"
+        );
+        // After a space, phrase continuation still suggests.
+        let chips = compose_suggestions("how are ");
+        assert!(
+            chips.iter().any(|chip| chip.insert == "how are you"),
+            "chips: {chips:?}"
+        );
+        // Bengali partial completes from the curated table.
+        let chips = compose_suggestions("আমি ভাল");
+        assert!(
+            chips
+                .iter()
+                .any(|chip| chip.insert == "ভালো" && chip.meaning == "good"),
+            "chips: {chips:?}"
+        );
+        // Unknown text and finished sentences: no guessing.
+        assert!(compose_suggestions("xyzqq").is_empty());
+        assert!(compose_suggestions("thanks!").is_empty());
+        assert!(compose_suggestions("").is_empty());
+    }
+
+    #[test]
+    fn compose_chip_apply_replaces_only_the_matched_suffix() {
+        let chips = compose_suggestions("hi, tha");
+        let chip = chips
+            .iter()
+            .find(|chip| chip.insert == "thank you")
+            .expect("phrase chip");
+        assert_eq!(
+            apply_compose_suggestion("hi, tha", &chip.insert, chip.replace_start, &chip.expected)
+                .as_deref(),
+            Some("hi, thank you ")
+        );
+        // Stale chip (draft moved on) refuses to overwrite.
+        assert_eq!(
+            apply_compose_suggestion(
+                "hi, thanks a lot",
+                &chip.insert,
+                chip.replace_start,
+                &chip.expected
+            ),
+            None
+        );
+        assert_eq!(apply_compose_suggestion("hi", "x", 99, "hi"), None);
     }
 }

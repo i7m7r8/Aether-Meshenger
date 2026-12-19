@@ -1,21 +1,21 @@
-//! Expanded BN<->EN dictionary tables (generated, do not
-//! hand-edit; regenerate with
-//! `tools/build_translate_dict.py`).
-//!
-//! Data: English Wiktionary Bengali entries by Wiktionary
-//! contributors, extracted by Wiktextract / kaikki.org and
-//! repacked with frequency ranks in the
-//! `anusoft/konjac-dictionaries` dataset (`data/bn.jsonl`,
-//! revision 05a73bf6c9d0ee42298f78f3bcc79b90aa1800bc,
-//! sha256 7f39ddd3bdd1ea002013e7d6b1edd75252992b9603e5a422b930ad8d02c853f8).
-//! Licensed CC BY-SA 4.0
-//! (https://creativecommons.org/licenses/by-sa/4.0/).
-//! Changes made: single-token headwords selected in
-//! frequency order, first short clean gloss kept (entry
-//! chosen by part-of-speech priority so everyday chat
-//! senses win over rare noun senses),
-//! form-of/grammar glosses rejected, tables sorted for
-//! binary search. No AI-written meanings are included.
+// Expanded BN<->EN dictionary tables (generated, do not
+// hand-edit; regenerate with
+// `tools/build_translate_dict.py`).
+//
+// Data: English Wiktionary Bengali entries by Wiktionary
+// contributors, extracted by Wiktextract / kaikki.org and
+// repacked with frequency ranks in the
+// `anusoft/konjac-dictionaries` dataset (`data/bn.jsonl`,
+// revision 05a73bf6c9d0ee42298f78f3bcc79b90aa1800bc,
+// sha256 7f39ddd3bdd1ea002013e7d6b1edd75252992b9603e5a422b930ad8d02c853f8).
+// Licensed CC BY-SA 4.0
+// (https://creativecommons.org/licenses/by-sa/4.0/).
+// Changes made: single-token headwords selected in
+// frequency order, first short clean gloss kept (entry
+// chosen by part-of-speech priority so everyday chat
+// senses win over rare noun senses),
+// form-of/grammar glosses rejected, tables sorted for
+// binary search. No AI-written meanings are included.
 
 /// 2000 Bengali headwords -> short English gloss,
 /// sorted by headword for binary search.

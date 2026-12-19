@@ -71,7 +71,7 @@ fn route_name(kind: RouteKind, bn: bool) -> &'static str {
         RouteKind::Lan => pick(bn, "Same Wi-Fi (LAN)", "একই Wi-Fi (LAN)"),
         RouteKind::Direct => pick(bn, "Direct P2P", "সরাসরি P2P"),
         RouteKind::Relay => pick(bn, "Peer relay", "পিয়ার রিলে"),
-        RouteKind::Custody => pick(
+        RouteKind::Unknown => pick(
             bn,
             "Legacy offline route (removed)",
             "পুরনো অফলাইন রুট (সরানো হয়েছে)",
@@ -96,7 +96,7 @@ fn route_what(kind: RouteKind, bn: bool) -> &'static str {
             "through a consenting peer; it sees timing and size, never content",
             "সম্মত পিয়ারের মাধ্যমে; সে সময় ও আকার দেখে, বিষয়বস্তু কখনো না",
         ),
-        RouteKind::Custody => pick(
+        RouteKind::Unknown => pick(
             bn,
             "removed: Aether is online-only and never deposits mail for later delivery",
             "সরানো হয়েছে: Aether শুধু অনলাইন, পরে পৌঁছানোর জন্য বার্তা জমা রাখে না",

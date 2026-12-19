@@ -335,6 +335,19 @@ struct TranslateRowItem {
     state: string,
 }
 
+// One compose suggestion chip (Rust fills from the same
+// on-device tables): tap replaces the matched draft suffix
+// (`expected` at byte offset `replace-start`) with `insert`.
+// `kind`: phrase | translate | complete.
+struct TranslateChipItem {
+    insert: string,
+    label: string,
+    meaning: string,
+    kind: string,
+    expected: string,
+    replace-start: int,
+}
+
 // One delivery-route explanation row (Rust fills from the
 // learned planner book). `state`: first | backup | parked |
 // member; badge text is localised in Rust.
@@ -372,7 +385,7 @@ struct LanPeerItem {
 
 // Online relay map row: one nearby live relay volunteer
 // sighting, unlimited list.
-struct MailboxHelperItem {
+struct RelayHelperItem {
     name: string,
     role: string,
     detail: string,
@@ -471,6 +484,15 @@ struct LiveLocationItem {
     // Caption under the map: schematic/no-tiles honesty,
     // north-up, scale bar, start/current markers.
     map-note: string,
+}
+
+// One armed receiver-local geofence in the location panel.
+// A share may carry any number (Home, Office, …); each row
+// removes only itself. Never sent to the sharer.
+struct GeofenceItem {
+    id: string,
+    label: string,
+    detail: string,
 }
 
 struct AssetItem {
@@ -748,6 +770,9 @@ export component AppWindow inherits Window {
     in-out property <int> geofence-radius-m: 250;
     in-out property <string> geofence-radius-custom: "";
     in-out property <int> geofence-trigger: 2;
+    // Armed fences for the open chat's incoming shares,
+    // one row each; Rust refreshes with live locations.
+    in-out property <[GeofenceItem]> geofence-items: [];
     // Poll creation panel: question + up to four options
     // (options 3 and 4 optional; polls are single-choice).
     in-out property <bool> show-poll-panel: false;
@@ -900,8 +925,14 @@ export component AppWindow inherits Window {
     in-out property <bool> canvas-clear-armed: false;
     // Online relay map section inside the constellation overlay:
     // carried/waiting summary + nearby helper rows from Rust.
-    in-out property <string> mailbox-summary: "";
-    in-out property <[MailboxHelperItem]> mailbox-helpers: [];
+    in-out property <string> relay-summary: "";
+    in-out property <string> dht-storage-health: "";
+    // DHT storage health line (replication / re-seed state)
+    // from Rust's seed keeper; never invented counts.
+    in-out property <[RelayHelperItem]> relay-helpers: [];
+    // QUIC BBR3 diagnostics section inside the constellation
+    // overlay: live selected-path figures from Rust.
+    in-out property <string> quic-diagnostics-summary: "";
     in-out property <[StoryItem]> stories: [];
     // Stories (Signal): row hidden entirely when privacy is
     // "hidden" (reciprocity); viewer/composer state from Rust.
@@ -986,6 +1017,9 @@ export component AppWindow inherits Window {
     in-out property <string> translate-original: "";
     in-out property <string> translate-summary: "";
     in-out property <string> translate-for: "";
+    // Compose suggestion chips above the composer, re-ranked
+    // by Rust on every draft edit (same on-device tables).
+    in-out property <[TranslateChipItem]> translate-chips: [];
     // Delivery-route explanation sheet (chat long-press ->
     // Delivery route): learned planner order, filled by Rust.
     in-out property <bool> route-visible: false;
@@ -1079,7 +1113,6 @@ export component AppWindow inherits Window {
     // use peer help), persisted immediately on tap via
     // peer-help-changed — never via Save.
     in-out property <bool> peer-relay-volunteer: false;
-    in-out property <bool> custody-carry: false;
     in-out property <bool> use-peer-help: false;
     in-out property <string> relay-forward-status: "";
     // Prekey status (Settings → Messages & privacy), set from
@@ -1114,6 +1147,10 @@ export component AppWindow inherits Window {
     // Strip media metadata on send/share (privacy, default
     // on). Wired by Rust (`strip_media_metadata`).
     in-out property <bool> strip-media-metadata: true;
+    // Rename attachments to a generic name on send/share
+    // (privacy, default on). Wired by Rust
+    // (`rename_attachments`).
+    in-out property <bool> rename-attachments: true;
     in-out property <bool> app-lock-enabled: false;
     in-out property <bool> app-lock-has-pin: false;
     in-out property <int> app-lock-timeout-secs: 60;
@@ -1323,6 +1360,7 @@ export component AppWindow inherits Window {
     callback copy-equivocation-proof();
     callback share-equivocation-proof();
     callback verify-equivocation-proof(string);
+    callback pick-equivocation-proof-file();
     callback set-identity-passphrase(string, string);
     callback unlock(string);
     callback export-backup();
@@ -1372,6 +1410,8 @@ export component AppWindow inherits Window {
     callback canvas-stroke-end(int, int);
     callback canvas-undo();
     callback canvas-clear();
+    // Image export: "save-png" / "share-png" / "save-svg".
+    callback canvas-export(string);
     // Theme / language (Appearance in Settings): persist
     // immediately in Rust, never via the Save button.
     callback theme-changed(bool);
@@ -1392,6 +1432,7 @@ export component AppWindow inherits Window {
     callback incognito-keyboard-changed(bool);
     callback keep-chats-archived-changed(bool);
     callback strip-media-metadata-changed(bool);
+    callback rename-attachments-changed(bool);
     callback app-lock-enabled-changed(bool);
     callback app-lock-set-pin(string, string, string);
     callback app-lock-timeout-changed(int);
@@ -1451,6 +1492,8 @@ export component AppWindow inherits Window {
     callback open-message-journey(string);
     callback open-translate-helper(string);
     callback copy-translation(string);
+    callback compose-draft-changed(string);
+    callback apply-translate-chip(string, int, string);
     callback open-route-explain(string);
     callback refresh-retry-countdown();
     // Force-retry one own queued message now, bypassing the
@@ -1503,6 +1546,7 @@ export component AppWindow inherits Window {
     callback request-gps-fix();
     callback stop-live-location(string);
     callback set-arrival-alert();
+    callback remove-arrival-alert(string);
     callback clear-arrival-alerts();
     callback pick-video-note();
     callback play-video-note(string);
@@ -3630,6 +3674,23 @@ export component AppWindow inherits Window {
                             }
                         }
                         Text { text: S.arrival-alert-note; font-size: 11px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        if geofence-items.length > 0: Text { text: S.geofence-list-title; font-size: 11px * Theme.font-scale; color: col-text2; }
+                        for fence in geofence-items: HorizontalLayout {
+                            spacing: 6px;
+                            VerticalLayout {
+                                horizontal-stretch: 1; min-width: 0px; alignment: center;
+                                Text { text: "🔔 " + fence.label; font-size: 12px * Theme.font-scale; color: col-text; overflow: elide; }
+                                Text { text: fence.detail; font-size: 11px * Theme.font-scale; color: col-text2; overflow: elide; }
+                            }
+                            Rectangle {
+                                width: 72px; height: 44px; background: col-btn; border-radius: 22px;
+                                Text { text: S.geofence-remove; font-size: 11px * Theme.font-scale; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; overflow: elide; }
+                                TouchArea {
+                                    accessible-role: button;
+                                    accessible-label: S.geofence-remove + " " + fence.label;
+                                    accessible-action-default => { root.remove-arrival-alert(fence.id); } clicked => { root.remove-arrival-alert(fence.id); } }
+                            }
+                        }
                     }
                     if show-poll-panel: VerticalLayout {
                         spacing: 4px;
@@ -3709,7 +3770,7 @@ export component AppWindow inherits Window {
                             TouchArea {
                                 accessible-role: button;
                                 accessible-label: emoji;
-                                accessible-action-default => { message-input = message-input + emoji; } clicked => { message-input = message-input + emoji; } }
+                                accessible-action-default => { message-input = message-input + emoji; root.compose-draft-changed(message-input); } clicked => { message-input = message-input + emoji; root.compose-draft-changed(message-input); } }
                         }
                     }
                     if attach-open: VerticalLayout {
@@ -3795,6 +3856,41 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
+                    // Dictionary compose chips: phrase
+                    // completions, exact-word translation and
+                    // prefix completions from the on-device
+                    // tables. Tap replaces the matched suffix.
+                    if translate-chips.length > 0: Flickable {
+                        height: 44px;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            alignment: start;
+                            Rectangle {
+                                height: 44px; background: transparent;
+                                HorizontalLayout {
+                                    spacing: 4px; cross-axis-alignment: center;
+                                    Icon { name: "translate"; size: 16px; tint: col-accent-text; }
+                                    Text { text: S.translate-compose; font-size: 11px * Theme.font-scale; font-weight: 700; color: col-muted; vertical-alignment: center; }
+                                }
+                            }
+                            for chip in translate-chips: Rectangle {
+                                height: 44px;
+                                background: chip.kind == "translate" ? col-accent : col-raised;
+                                border-radius: 22px;
+                                HorizontalLayout {
+                                    padding-left: 12px; padding-right: 12px;
+                                    spacing: 6px; cross-axis-alignment: center;
+                                    Text { text: chip.label; font-size: 13px * Theme.font-scale; font-weight: 600; color: chip.kind == "translate" ? col-on-accent : col-text; vertical-alignment: center; }
+                                    Text { text: chip.meaning; font-size: 11px * Theme.font-scale; color: chip.kind == "translate" ? col-on-accent : col-muted; vertical-alignment: center; }
+                                }
+                                TouchArea {
+                                    accessible-role: button;
+                                    accessible-label: S.translate-chip-insert + " " + chip.label + " — " + chip.meaning;
+                                    accessible-action-default => { root.apply-translate-chip(chip.insert, chip.replace-start, chip.expected); root.notify-typing(true); }
+                                    clicked => { root.apply-translate-chip(chip.insert, chip.replace-start, chip.expected); root.notify-typing(true); } }
+                            }
+                        }
+                    }
                     HorizontalLayout {
                         spacing: 6px;
                         Rectangle {
@@ -3825,8 +3921,8 @@ export component AppWindow inherits Window {
                                 vertical-alignment: center;
                                 selection-background-color: col-accent;
                                 selection-foreground-color: col-on-accent;
-                                edited => { root.notify-typing(message-input != ""); }
-                                accepted => { if current-chat != "" && message-input != "" { root.haptic-feedback("confirm"); root.send-message(message-input); message-input = ""; } }
+                                edited => { root.notify-typing(message-input != ""); root.compose-draft-changed(message-input); }
+                                accepted => { if current-chat != "" && message-input != "" { root.haptic-feedback("confirm"); root.send-message(message-input); message-input = ""; translate-chips = []; } }
                             }
                         }
                         Rectangle {
@@ -3852,9 +3948,9 @@ export component AppWindow inherits Window {
                             TouchArea {
                                 accessible-role: button;
                                 accessible-label: voice-recording ? S.stop : message-input == "" ? S.a11y-voice-message : S.send;
-                                accessible-action-default => { if message-input == "" { root.pick-voice(); } else { if current-chat != "" { root.haptic-feedback("confirm"); root.send-message(message-input); message-input = ""; } } }
+                                accessible-action-default => { if message-input == "" { root.pick-voice(); } else { if current-chat != "" { root.haptic-feedback("confirm"); root.send-message(message-input); message-input = ""; translate-chips = []; } } }
                                 clicked => {
-                                    if message-input == "" { root.pick-voice(); } else { if current-chat != "" { root.haptic-feedback("confirm"); root.send-message(message-input); message-input = ""; } }
+                                    if message-input == "" { root.pick-voice(); } else { if current-chat != "" { root.haptic-feedback("confirm"); root.send-message(message-input); message-input = ""; translate-chips = []; } }
                                 }
                             }
                         }
@@ -7006,6 +7102,27 @@ export component AppWindow inherits Window {
                             }
                         }
                         Text { text: S.strip-media-metadata-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                        // Rename attachments (privacy): generic
+                        // file name on send/forward/story/share/
+                        // export. Default on, persists immediately.
+                        Rectangle {
+                            height: 56px; background: col-raised; border-radius: 12px;
+                            HorizontalLayout {
+                                padding-left: 12px; padding-right: 12px; spacing: 12px;
+                                Icon { name: "shield"; size: 20px; tint: col-text2; }
+                                Text { text: S.rename-attachments; font-size: 15px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
+                                Rectangle {
+                                    width: 52px; height: 32px; background: rename-attachments ? col-accent : col-raised; border-radius: 16px;
+                                    accessible-role: switch;
+                                    accessible-label: S.rename-attachments;
+                                    accessible-checked: rename-attachments;
+                                    accessible-action-default => { rename-attachments = !rename-attachments; root.rename-attachments-changed(rename-attachments); }
+                                    Rectangle { x: rename-attachments ? 24px : 4px; y: 4px; width: 24px; height: 24px; background: white; border-radius: 12px; }
+                                    TouchArea { y: -8px; height: 48px; clicked => { rename-attachments = !rename-attachments; root.rename-attachments-changed(rename-attachments); } }
+                                }
+                            }
+                        }
+                        Text { text: S.rename-attachments-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         // Cover traffic (innovation beyond Signal):
                         // decoy frames fill silence gaps so network
                         // observers see steadier timing. Off default.
@@ -7406,10 +7523,11 @@ export component AppWindow inherits Window {
                                 accessible-action-default => { root.confirm-safety-verified(); } clicked => { root.confirm-safety-verified(); } }
                         }
                         // --- Equivocation proof import ---
-                        // Paste a proof someone sent; Rust verifies
-                        // it locally against the known host key.
-                        // Importing changes no state and sends
-                        // nothing — it is a verdict only.
+                        // Paste a proof someone sent, or open the
+                        // proof file; Rust verifies it locally
+                        // against the known host key. Importing
+                        // changes no state and sends nothing —
+                        // it is a verdict only.
                         Text { text: S.equivocation-import-title; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; wrap: word-wrap; }
                         Text { text: S.equivocation-import-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         Rectangle {
@@ -7448,6 +7566,15 @@ export component AppWindow inherits Window {
                                     accessible-action-default => { equivocation-import-input = ""; equivocation-import-result = ""; equivocation-import-code = ""; }
                                     clicked => { equivocation-import-input = ""; equivocation-import-result = ""; equivocation-import-code = ""; } }
                             }
+                        }
+                        Rectangle {
+                            height: 48px; background: col-btn; border-radius: 8px;
+                            Text { text: S.equivocation-import-open-file; font-size: 14px * Theme.font-scale; font-weight: 600; color: col-on-chip; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                            TouchArea {
+                                accessible-role: button;
+                                accessible-label: S.equivocation-import-open-file;
+                                accessible-action-default => { root.pick-equivocation-proof-file(); }
+                                clicked => { root.pick-equivocation-proof-file(); } }
                         }
                         if equivocation-import-result != "": Text {
                             text: equivocation-import-result;
@@ -8731,10 +8858,13 @@ export component AppWindow inherits Window {
                 Text { text: lan-status; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                 Text { text: S.constellation-note; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                 // ---- Online relay map (no offline mailbox) ----
-                Text { text: S.mailbox-map; font-size: 17px * Theme.font-scale; font-weight: 700; color: col-text; wrap: word-wrap; }
-                Text { text: mailbox-summary; font-size: 14px * Theme.font-scale; color: col-text; wrap: word-wrap; }
-                if mailbox-helpers.length == 0: Text { text: S.mailbox-map-empty; font-size: 14px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
-                for helper in mailbox-helpers: Rectangle {
+                Text { text: S.relay-map; font-size: 17px * Theme.font-scale; font-weight: 700; color: col-text; wrap: word-wrap; }
+                Text { text: relay-summary; font-size: 14px * Theme.font-scale; color: col-text; wrap: word-wrap; }
+                Text { text: S.dht-storage; font-size: 17px * Theme.font-scale; font-weight: 700; color: col-text; wrap: word-wrap; }
+                Text { text: dht-storage-health; font-size: 14px * Theme.font-scale; color: col-text; wrap: word-wrap; accessible-role: text; accessible-label: S.dht-storage + ". " + dht-storage-health; }
+                Text { text: S.dht-storage-note; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                if relay-helpers.length == 0: Text { text: S.relay-map-empty; font-size: 14px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                for helper in relay-helpers: Rectangle {
                     height: 64px; border-radius: 12px; background: col-surface;
                     accessible-role: text;
                     accessible-label: helper.name + ". " + helper.role + ". " + helper.detail;
@@ -8758,7 +8888,14 @@ export component AppWindow inherits Window {
                         }
                     }
                 }
-                Text { text: S.mailbox-map-note; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                Text { text: S.relay-map-note; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
+                // ---- QUIC BBR3 diagnostics (live figures) ----
+                Text { text: S.quic-diagnostics; font-size: 17px * Theme.font-scale; font-weight: 700; color: col-text; wrap: word-wrap; }
+                Text {
+                    text: quic-diagnostics-summary; font-size: 14px * Theme.font-scale; color: col-text; wrap: word-wrap;
+                    accessible-role: text; accessible-label: S.quic-diagnostics + ". " + quic-diagnostics-summary;
+                }
+                Text { text: S.quic-diagnostics-note; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                 Rectangle {
                     height: 48px; background: col-raised; border-radius: 24px;
                     Text { text: S.settings; font-size: 14px * Theme.font-scale; font-weight: 600; color: col-text; horizontal-alignment: center; vertical-alignment: center; }
@@ -8880,6 +9017,22 @@ export component AppWindow inherits Window {
                         accessible-role: button; accessible-label: S.whiteboard-clear;
                         accessible-action-default => { if (canvas-clear-armed) { canvas-clear-armed = false; root.canvas-clear(); } else { canvas-clear-armed = true; } }
                         clicked => { if (canvas-clear-armed) { canvas-clear-armed = false; root.canvas-clear(); } else { canvas-clear-armed = true; } } }
+                }
+            }
+            // Image export row: render on-device, then save to
+            // shared storage / hand to the system share sheet.
+            HorizontalLayout {
+                spacing: 8px;
+                for action[index] in [
+                    { label: S.whiteboard-export-png, kind: "save-png" },
+                    { label: S.whiteboard-export-share, kind: "share-png" },
+                    { label: S.whiteboard-export-svg, kind: "save-svg" },
+                ]: Rectangle {
+                    horizontal-stretch: 1; height: 44px; background: col-raised; border-radius: 22px;
+                    Text { text: action.label; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-text; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap; }
+                    TouchArea {
+                        accessible-role: button; accessible-label: action.label;
+                        accessible-action-default => { root.canvas-export(action.kind); } clicked => { root.canvas-export(action.kind); } }
                 }
             }
             Text { text: S.whiteboard-note; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
