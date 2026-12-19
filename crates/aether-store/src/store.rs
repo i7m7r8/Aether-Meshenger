@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use aether_crypto::aead::{decrypt, derive_key, encrypt};
 use argon2::{Algorithm, Argon2, Params, Version};
-use rand::RngCore;
+use rand::TryRng;
 use redb::{
     Database, ReadableDatabase, ReadableTable, TableDefinition, TableHandle, WriteTransaction,
 };
@@ -435,7 +435,9 @@ impl Store {
         }
         // No header: fresh database, or a legacy HKDF-passphrase one.
         let mut salt = [0u8; HEADER_SALT_LEN];
-        rand::rngs::SysRng.fill_bytes(&mut salt);
+        rand::rngs::SysRng
+            .try_fill_bytes(&mut salt)
+            .expect("OS random source unavailable");
         let new_key = derive_passphrase_key(passphrase, &salt, ARGON2_M_KIB, ARGON2_T, ARGON2_P)?;
         let header = StoreHeader::sealed(
             HEADER_MODE_PASSPHRASE,
