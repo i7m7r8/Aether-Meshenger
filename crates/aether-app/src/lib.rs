@@ -165,6 +165,9 @@ mod registration_lock_app;
 /// (`src/relay_forward_app.rs`): frame dispatch, candidate
 /// dial, consent, encounters, custody deposits.
 mod relay_forward_app;
+/// Read-receipt privacy (`src/read_receipts_app.rs`): Signal
+/// toggle, reciprocity, receipts on open not on arrival.
+mod read_receipts_app;
 /// Rendezvous + signed-prekey lifecycle (`src/rendezvous_app.rs`).
 mod rendezvous_app;
 mod stories_app;
@@ -1194,9 +1197,9 @@ pub(crate) fn refresh_ui_from_notification(state: &Arc<AppState>) {
 }
 
 /// Mark one conversation read from a notification action: clear
-/// the unread badge and cancel its notification. (Read receipts
-/// already go out when the message arrives, per the receipts
-/// setting; this only settles the local badge/shade state.)
+/// the unread badge and cancel its notification. Marking read
+/// is a read, so `clear_unread` also sends the read receipts
+/// (when the Signal-style toggle is on).
 pub(crate) fn mark_conversation_read(state: &Arc<AppState>, conversation_id: Uuid) {
     clear_unread(state, conversation_id);
     state.push.cancel_notification(conversation_id);
@@ -1306,6 +1309,10 @@ fn localise_ui_text(message: &str) -> String {
         "invalid poll option" => Some("অবৈধ পোল অপশন"),
         "unknown chat to forward to" => Some("ফরোয়ার্ডের জন্য অজানা চ্যাট"),
         "unknown chat to move" => Some("সরানোর জন্য অজানা চ্যাট"),
+        "folder name must not be empty" => Some("ফোল্ডারের নাম খালি রাখা যাবে না"),
+        "folder name must not contain control characters" => {
+            Some("ফোল্ডারের নামে নিয়ন্ত্রণ অক্ষর থাকতে পারবে না")
+        }
         "unknown chat to archive" => Some("আর্কাইভের জন্য অজানা চ্যাট"),
         "type a message first, then schedule it" => Some("আগে মেসেজ লিখুন, তারপর সময় নির্ধারণ করুন"),
         "enter a latitude, e.g. 23.8103" => Some("অক্ষাংশ দিন, যেমন 23.8103"),
@@ -6190,19 +6197,26 @@ fn bump_unread(state: &AppState, conversation_id: Uuid) {
     }
 }
 
-/// Clear the unread count of a conversation (called when it is opened).
-fn clear_unread(state: &AppState, conversation_id: Uuid) {
+/// Clear the unread count of a conversation (called when it is
+/// opened or marked read). That is the moment the messages are
+/// read, so the read receipts go out here — for exactly the
+/// messages that were unread, and only when the Signal-style
+/// read-receipts toggle is on (see `read_receipts_app`).
+fn clear_unread(state: &Arc<AppState>, conversation_id: Uuid) {
     let Ok(conversations) = state.store.list_conversations() else {
         return;
     };
+    let mut was_unread = 0;
     for mut conversation in conversations {
         if conversation.id == conversation_id.to_string() && conversation.unread_count != 0 {
+            was_unread = conversation.unread_count;
             conversation.unread_count = 0;
             if let Err(e) = state.store.put_conversation(&conversation) {
                 warn!("could not clear unread count: {e}");
             }
         }
     }
+    read_receipts_app::send_read_receipts_for_open(state, conversation_id, was_unread);
 }
 
 /// Validate a custom relay URL for the settings screen: empty
@@ -6717,9 +6731,9 @@ fn refresh_node_pill(app: &AppWindow, state: &AppState) {
 }
 
 /// Refresh the chat list from the store. The folder filter
-/// (`folder-filter`: "" = All chats, a folder name, or
-/// "Archived") hides archived chats from the main list and shows
-/// them only under Archived. Saved Messages is always first,
+/// (`folder-filter`: "" = All chats, a `__`-prefixed smart
+/// folder, a folder name, or "Archived") hides archived chats
+/// from every view except Archived. Saved Messages is first,
 /// then most-recently-active first.
 fn refresh_chats(app: &AppWindow, state: &AppState) {
     refresh_chat_list(app, state, true);
@@ -6754,20 +6768,11 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
         }
     }
     conversations.retain(|conversation| {
-        // Folder / archive filter.
-        if folder_filter == "Archived" {
-            if !conversation.archived {
-                return false;
-            }
-        } else {
-            if conversation.archived {
-                return false;
-            }
-            if !folder_filter.is_empty()
-                && conversation.folder.as_deref() != Some(folder_filter.as_str())
-            {
-                return false;
-            }
+        // Folder / smart-folder / archive filter (core rules:
+        // archived only under Archived, smart folders by
+        // kind/unread, named folders case-insensitive).
+        if !aether_messaging::folders::matches_filter(conversation, &folder_filter) {
+            return false;
         }
         // Search filter (title or matching message).
         search_lower.is_empty()
@@ -7169,12 +7174,35 @@ fn refresh_folder_tabs(app: &AppWindow, state: &AppState) {
     let folders = aether_messaging::folders::list_folders(&state.store).unwrap_or_default();
     let items: Vec<FolderItem> = folders
         .into_iter()
-        .map(|folder| FolderItem {
-            name: SharedString::from(folder.name),
-            count: i32::try_from(folder.conversation_count).unwrap_or(0),
+        .map(|folder| {
+            let unread = i32::try_from(folder.unread_count).unwrap_or(0);
+            FolderItem {
+                name: SharedString::from(folder.name),
+                count: i32::try_from(folder.conversation_count).unwrap_or(0),
+                unread,
+                unread_text: SharedString::from(unread_text(unread)),
+            }
         })
         .collect();
     app.set_folders(ModelRc::new(VecModel::from(items)));
+    // Smart-tab badges: unread across non-archived, unmuted
+    // chats; archived count gates the Archived tab's visibility.
+    let conversations = state.store.list_conversations().unwrap_or_default();
+    let unread_total: u32 = conversations
+        .iter()
+        .filter(|conversation| !conversation.archived && !conversation.muted)
+        .map(|conversation| conversation.unread_count)
+        .sum();
+    let archived_total = conversations
+        .iter()
+        .filter(|conversation| conversation.archived)
+        .count();
+    let unread_total = i32::try_from(unread_total).unwrap_or(0);
+    app.set_folder_unread_count(unread_total);
+    app.set_folder_unread_text(SharedString::from(unread_text(unread_total)));
+    let archived_total = i32::try_from(archived_total).unwrap_or(0);
+    app.set_folder_archived_count(archived_total);
+    app.set_folder_archived_text(SharedString::from(unread_text(archived_total)));
 }
 
 /// Refresh the pinned-messages bar of the open conversation.
@@ -7868,7 +7896,20 @@ fn refresh_messages_inner(app: &AppWindow, state: &AppState, cascade: bool) {
     // time ("Seen 14:32", group: "Seen by 3 · first 14:32").
     // No book entry = no time is invented; the stored status
     // still drives the ticks.
-    if let Ok(book) = state.seen_book.lock() {
+    //
+    // Reciprocity (Signal): with read receipts off, other
+    // people's read/viewed/played state is not displayed at
+    // all — own messages top out at the delivered tick and no
+    // seen caption renders. The book still records events, so
+    // turning the toggle back on shows them again.
+    if !read_receipts_app::enabled(state) {
+        for item in items.iter_mut().filter(|item| item.is_mine) {
+            if matches!(item.status.as_str(), "read" | "viewed" | "played") {
+                item.status = SharedString::from("delivered");
+            }
+            item.seen_label = SharedString::from("");
+        }
+    } else if let Ok(book) = state.seen_book.lock() {
         for item in items.iter_mut().filter(|item| item.is_mine) {
             if let Some(seen) = book.get(item.id.as_str()) {
                 if seen.played_count() > 0 {
@@ -11425,11 +11466,6 @@ async fn handle_ratchet_frame(
                         &peer_id,
                         None,
                     );
-                }
-                if let aether_messaging::PollOutcome::Created {
-                    conversation_id, ..
-                } = poll
-                {
                     return FrameOutcome::MessageArrived(conversation_id);
                 }
                 refresh_messages_from_event_loop(state, weak);
@@ -11476,25 +11512,39 @@ async fn handle_ratchet_frame(
             // or the sender blocked). The body never carries
             // message content — only "New message".
             crate::push::notify_for_incoming_message(state, conversation_id, &peer, None);
-            if state
-                .store
-                .settings()
-                .is_ok_and(|settings| settings.read_receipts)
-            {
-                if let Some(addr) = state.peer_addr(&peer) {
-                    let receipt = Receipt {
-                        message_id: message.id,
-                        peer_id: peer.clone(),
-                        status: DeliveryStatus::Read,
-                        created_millis: now_millis(),
-                    };
-                    if let Err(e) = state
-                        .session
-                        .send_receipt_via_node(node, addr, conversation_id, receipt)
-                        .await
-                    {
-                        warn!("could not send read receipt: {e}");
-                    }
+            // Signal receipt semantics: arrival is *delivered*,
+            // always receipted (the delivered tick is not gated
+            // by the read-receipts toggle). It is only *read*
+            // when this conversation is open in the foreground
+            // right now and the toggle is on; otherwise the read
+            // receipt waits until the chat is opened / marked
+            // read (`clear_unread`), never leaking that a
+            // message was read before it was.
+            let read_on_arrival = read_receipts_app::enabled(state)
+                && crate::android::app_in_foreground()
+                && state
+                    .current_conversation
+                    .lock()
+                    .ok()
+                    .and_then(|guard| *guard)
+                    == Some(conversation_id);
+            if let Some(addr) = state.peer_addr(&peer) {
+                let receipt = Receipt {
+                    message_id: message.id,
+                    peer_id: peer.clone(),
+                    status: if read_on_arrival {
+                        DeliveryStatus::Read
+                    } else {
+                        DeliveryStatus::Delivered
+                    },
+                    created_millis: now_millis(),
+                };
+                if let Err(e) = state
+                    .session
+                    .send_receipt_via_node(node, addr, conversation_id, receipt)
+                    .await
+                {
+                    warn!("could not send receipt: {e}");
                 }
             }
             FrameOutcome::MessageArrived(conversation_id)
@@ -15481,6 +15531,44 @@ fn wire_telegram_folders(app: &AppWindow, state: &Arc<AppState>) {
             Err(e) => show_error(&weak, &e.to_string()),
         }
     });
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_rename_folder(move |old_name, new_name| {
+        match aether_messaging::folders::rename_folder(
+            &state_clone.store,
+            old_name.as_str(),
+            new_name.as_str(),
+        ) {
+            Ok(_) => {
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    // Follow the folder to its new name.
+                    if let Ok(validated) =
+                        aether_messaging::folders::validate_folder_name(new_name.as_str())
+                    {
+                        app.set_folder_filter(SharedString::from(validated));
+                    }
+                    refresh_chats(&app, &state_clone);
+                }
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_delete_folder(move |name| {
+        match aether_messaging::folders::delete_folder(&state_clone.store, name.as_str()) {
+            Ok(_) => {
+                clear_error(&weak);
+                if let Some(app) = weak.upgrade() {
+                    app.set_folder_filter(SharedString::from(""));
+                    refresh_chats(&app, &state_clone);
+                }
+            }
+            Err(e) => show_error(&weak, &e.to_string()),
+        }
+    });
 }
 
 fn wire_telegram_search(app: &AppWindow, state: &Arc<AppState>) {
@@ -18425,6 +18513,22 @@ fn wire_theme_settings(app: &AppWindow, state: &Arc<AppState>) {
         Err(e) => warn!("failed to load settings for always-relay-calls: {e}"),
     });
 
+    // Read receipts (Settings → Messages & privacy, Signal
+    // style): persist at once, never via Save, and repaint
+    // the open conversation so reciprocity applies live —
+    // turning it off hides seen ticks/captions immediately,
+    // turning it on shows them again. No retroactive
+    // receipts are sent for already-read messages.
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_read_receipts_changed(move |on| {
+        read_receipts_app::set_enabled(&state_clone, on);
+        if let Some(app) = weak.upgrade() {
+            app.set_read_receipts(read_receipts_app::enabled(&state_clone));
+            refresh_messages(&app, &state_clone);
+        }
+    });
+
     // Presence privacy (Settings → Messages & privacy):
     // persist in ExtraSettings at once, then apply live —
     // going hidden sends one offline heartbeat so peers stop
@@ -19970,8 +20074,9 @@ fn save_settings(state: &AppState, form: &SettingsForm<'_>) -> anyhow::Result<()
     Ok(())
 }
 
-/// The app entry point, shared by the desktop binary (`src/main.rs`)
-/// and by `android_main` on Android: one startup path for both, so
+/// The app entry point, shared by the desktop binary
+/// (`crates/aether-desktop`) and by `android_main` on Android: one
+/// startup path for both, so
 /// the APK runs exactly the same app as the desktop build.
 ///
 /// # Errors

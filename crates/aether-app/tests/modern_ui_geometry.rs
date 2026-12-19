@@ -93,6 +93,7 @@ fn show_page(app: &AppWindow, page: &str) {
 
 fn chat(name: &str, last: &str, time: &str, unread: i32) -> ChatItem {
     ChatItem {
+        id: SharedString::from(name),
         name: SharedString::from(name),
         last_message: SharedString::from(last),
         time: SharedString::from(time),
