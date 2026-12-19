@@ -28,15 +28,52 @@ public class NotificationActionReceiver extends BroadcastReceiver {
 
     public static final String ACTION_REPLY = "org.aether.NOTIFICATION_REPLY";
     public static final String ACTION_MARK_READ = "org.aether.NOTIFICATION_MARK_READ";
+    public static final String ACTION_CALL_BACK = "org.aether.NOTIFICATION_CALL_BACK";
+    public static final String ACTION_MESSAGE = "org.aether.NOTIFICATION_MESSAGE";
     public static final String KEY_REPLY_TEXT = "org.aether.REPLY_TEXT";
 
     private static native void nativeOnNotificationReply(
             String conversationId, String text);
     private static native void nativeOnNotificationMarkRead(String conversationId);
+    private static native void nativeOnNotificationCallBack(
+            String peerId, String groupId, boolean video);
+    private static native void nativeOnNotificationMessage(
+            String peerId, String groupId);
 
     @Override
     public void onReceive(Context context, Intent intent) {
         if (intent == null || intent.getAction() == null) {
+            return;
+        }
+        if (ACTION_CALL_BACK.equals(intent.getAction())
+                || ACTION_MESSAGE.equals(intent.getAction())) {
+            String peerId = intent.getStringExtra(PushNotifications.EXTRA_PEER_ID);
+            String groupId = intent.getStringExtra(PushNotifications.EXTRA_GROUP_ID);
+            peerId = peerId == null ? "" : peerId;
+            groupId = groupId == null ? "" : groupId;
+            if (peerId.isEmpty() && groupId.isEmpty()) {
+                return;
+            }
+            boolean video = intent.getBooleanExtra(PushNotifications.EXTRA_VIDEO, false);
+            boolean callBack = ACTION_CALL_BACK.equals(intent.getAction());
+            try {
+                if (callBack) {
+                    nativeOnNotificationCallBack(peerId, groupId, video);
+                } else {
+                    nativeOnNotificationMessage(peerId, groupId);
+                }
+            } catch (UnsatisfiedLinkError e) {
+                // Rust core not running: queue + launch so the
+                // callback / chat open happens on startup. The
+                // group id and video flag ride in the queued
+                // text field (base64 in the pending file).
+                PushNotifications.queuePendingAction(
+                        context, callBack ? "call_back" : "message", peerId,
+                        groupId + "\n" + (video ? "1" : "0"));
+                launchApp(context, "");
+            }
+            PushNotifications.cancelMissedCallNotification(
+                    context, PushNotifications.missedKey(peerId, groupId));
             return;
         }
         String conversationId =
@@ -77,7 +114,9 @@ public class NotificationActionReceiver extends BroadcastReceiver {
             Intent launch = context.getPackageManager()
                     .getLaunchIntentForPackage(context.getPackageName());
             if (launch != null) {
-                launch.putExtra(PushNotifications.EXTRA_CONVERSATION_ID, conversationId);
+                if (conversationId != null && !conversationId.isEmpty()) {
+                    launch.putExtra(PushNotifications.EXTRA_CONVERSATION_ID, conversationId);
+                }
                 launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
                         | Intent.FLAG_ACTIVITY_SINGLE_TOP);
                 context.startActivity(launch);

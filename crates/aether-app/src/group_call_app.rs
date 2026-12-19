@@ -8,6 +8,13 @@
 //! - the wire frame ([`GroupCallFrame`]) carried over the P2P
 //!   envelope channel, distinct from 1:1 `CallSignaling` JSON
 //!   so a group leg offer can never be mistaken for a 1:1 call;
+//!   leg payloads are hybrid-signed authenticated envelopes
+//!   (MAC + Ed25519/ML-DSA signature + replay window + offer
+//!   binding, envelope call id = group call id), never bare
+//!   `CallSignaling` — see `call_signaling_app`; invite and
+//!   roster-signal frames are likewise recipient-bound
+//!   hybrid-signed (host / roster / kind / signal, expiry,
+//!   nonce) — see `group_roster_signature_app`;
 //! - invite planning: who gets invited, with the honest caps
 //!   (video 4 / audio 8 total) enforced *before* any invite is
 //!   sent — an over-cap group is told to pick fewer people,
@@ -33,11 +40,14 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use aether_media::{
-    CallSignaling, GroupCallEvent, GroupCallKind, GroupCallSession, GroupCallSignal, LegState,
-    PeerConnection, ring_timeout_expired,
+    AuthenticatedSignaling, CallSignaling, GroupCallEvent, GroupCallKind, GroupCallSession,
+    GroupCallSignal, LegState, PeerConnection, ring_timeout_expired,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+use crate::group_roster_signature_app::{SignedGroupInvite, SignedGroupSignal};
+use crate::roster_gossip_app::{GossipVerdict, RosterGossipBook};
 
 /// Wire frame for group calls, JSON over the P2P envelope
 /// channel. The `kind` tag keeps it disjoint from 1:1
@@ -45,36 +55,45 @@ use uuid::Uuid;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum GroupCallFrame {
-    /// Host invites a group member. `members` is the full
-    /// roster (peer ids, host included) so the invitee can
-    /// build the same session and mesh with everyone, not
-    /// only the host.
+    /// Host invites a group member. The invite is signed per
+    /// recipient over the full roster (peer ids, host
+    /// included) so the invitee can build the same session
+    /// and mesh with everyone, not only the host — and so
+    /// nobody can rewrite that roster or forward the invite.
+    /// An unsigned invite (pre-signature builds) does not
+    /// parse as this variant and is dropped, never rung.
     Invite {
-        /// Call id shared by every leg.
-        call_id: Uuid,
-        /// Group conversation id, when known.
-        group_id: Option<Uuid>,
-        /// Audio (cap 8) or video (cap 4).
-        call_kind: GroupCallKind,
-        /// Host peer id.
-        host_id: String,
-        /// Full roster peer ids (host included).
-        members: Vec<String>,
+        /// The hybrid-signed invite.
+        invite: SignedGroupInvite,
     },
-    /// Roster-level signal (join / leave / decline / share).
+    /// Roster-level signal (join / leave / decline / share),
+    /// hybrid-signed per recipient like the invite.
     Signal {
-        /// Call id.
-        call_id: Uuid,
-        /// The roster signal.
-        signal: GroupCallSignal,
+        /// The hybrid-signed roster signal.
+        signal: SignedGroupSignal,
     },
     /// Per-leg WebRTC signalling (offer / answer / ICE /
-    /// hangup) for the leg between sender and receiver.
+    /// hangup) for the leg between sender and receiver, as
+    /// a hybrid-signed authenticated envelope whose call
+    /// id is this group call id. A bare `CallSignaling`
+    /// leg frame (pre-signature builds) does not parse as
+    /// this variant and is dropped, never acted on.
     Leg {
         /// Call id.
         call_id: Uuid,
-        /// The leg signalling payload.
-        signal: CallSignaling,
+        /// The hybrid-signed leg envelope.
+        envelope: AuthenticatedSignaling,
+    },
+    /// Roster gossip: a member forwards its own host-signed
+    /// invite copy to the other roster members so everyone
+    /// can cross-check the roster the host claimed. The copy
+    /// is self-authenticating evidence (host signature
+    /// untouched, recipient = the forwarder); a conflicting
+    /// roster for the same call is equivocation proof — see
+    /// `roster_gossip_app`. Never re-signed by the forwarder.
+    RosterGossip {
+        /// The forwarder's own signed invite copy.
+        invite: SignedGroupInvite,
     },
 }
 
@@ -83,9 +102,35 @@ impl GroupCallFrame {
     #[must_use]
     pub fn call_id(&self) -> Uuid {
         match self {
-            Self::Invite { call_id, .. }
-            | Self::Signal { call_id, .. }
-            | Self::Leg { call_id, .. } => *call_id,
+            Self::Invite { invite } => invite.call_id,
+            Self::Signal { signal } => signal.call_id,
+            Self::Leg { call_id, .. } => *call_id,
+            Self::RosterGossip { invite } => invite.call_id,
+        }
+    }
+
+    /// Unsigned invite template; `send_frame` signs a fresh
+    /// recipient-bound copy for every invitee and never sends
+    /// this template itself.
+    #[must_use]
+    pub fn invite(
+        call_id: Uuid,
+        group_id: Option<Uuid>,
+        call_kind: GroupCallKind,
+        host_id: String,
+        members: Vec<String>,
+    ) -> Self {
+        Self::Invite {
+            invite: SignedGroupInvite::unsigned(call_id, group_id, call_kind, host_id, members),
+        }
+    }
+
+    /// Unsigned roster-signal template; `send_frame` signs a
+    /// fresh recipient-bound copy per recipient.
+    #[must_use]
+    pub fn signal(call_id: Uuid, signal: GroupCallSignal) -> Self {
+        Self::Signal {
+            signal: SignedGroupSignal::unsigned(call_id, signal),
         }
     }
 
@@ -166,6 +211,24 @@ pub struct GroupCallManager {
     session: Option<GroupCallSession>,
     legs: HashMap<String, GroupLeg>,
     pending_invite: Option<PendingGroupInvite>,
+    /// A group invite held while another call is live or
+    /// ringing (call waiting, Signal style): it banners
+    /// over the live call until the user declines it, ends
+    /// the current call to join it, the host cancels, or
+    /// the ring timeout expires it as missed. At most one
+    /// call waits across both kinds — the app enforces
+    /// that against the 1:1 waiting slot.
+    waiting_invite: Option<PendingGroupInvite>,
+    /// Accepted signed invite / roster-signal nonces, keyed
+    /// by (sender, nonce) with their expiry: a signed frame
+    /// replayed inside its validity window is dropped.
+    seen_signed_nonces: std::collections::HashMap<(String, Uuid), u64>,
+    /// Verified invite copies cross-checked for host roster
+    /// equivocation (see `roster_gossip_app`).
+    roster_gossip: RosterGossipBook,
+    /// Bilingual equivocation warning for the call screen,
+    /// set when a proof lands; cleared on the next invite.
+    equivocation_warning: Option<String>,
 }
 
 impl GroupCallManager {
@@ -192,10 +255,68 @@ impl GroupCallManager {
         self.session.as_mut()
     }
 
+    /// Record one verified signed-frame nonce. Returns
+    /// `false` when this exact (sender, nonce) was already
+    /// accepted and has not expired — a replay. Expired
+    /// entries are pruned on every call, so the cache stays
+    /// bounded by the signature validity window.
+    pub fn accept_signed_nonce(
+        &mut self,
+        sender_id: &str,
+        nonce: Uuid,
+        expires_millis: u64,
+        now_millis: u64,
+    ) -> bool {
+        self.seen_signed_nonces
+            .retain(|_, expiry| *expiry > now_millis);
+        let key = (sender_id.to_string(), nonce);
+        if self.seen_signed_nonces.contains_key(&key) {
+            return false;
+        }
+        self.seen_signed_nonces.insert(key, expires_millis);
+        true
+    }
+
+    /// Cross-check one verified invite copy (ours or a
+    /// gossiped member copy) against every copy seen for
+    /// this call. On equivocation the warning is latched
+    /// for the call screen; the caller drops the invite /
+    /// ends the call.
+    pub fn observe_roster(
+        &mut self,
+        invite: SignedGroupInvite,
+        host_public: &aether_crypto::sig::HybridVerifyingKey,
+        now_millis: u64,
+    ) -> GossipVerdict {
+        let verdict = self.roster_gossip.observe(invite, host_public, now_millis);
+        if let GossipVerdict::Equivocation(proof) = &verdict {
+            self.equivocation_warning = Some(proof.warning_text());
+        }
+        verdict
+    }
+
+    /// Whether this `(call, host)` already equivocated.
+    #[must_use]
+    pub fn roster_equivocated(&self, call_id: Uuid, host_id: &str) -> bool {
+        self.roster_gossip.is_equivocated(call_id, host_id)
+    }
+
+    /// Latched equivocation warning, if any.
+    #[must_use]
+    pub fn equivocation_warning(&self) -> Option<&str> {
+        self.equivocation_warning.as_deref()
+    }
+
     /// Pending invite, if any.
     #[must_use]
     pub fn pending_invite(&self) -> Option<&PendingGroupInvite> {
         self.pending_invite.as_ref()
+    }
+
+    /// Waiting (call-waiting) invite, if any.
+    #[must_use]
+    pub fn waiting_invite(&self) -> Option<&PendingGroupInvite> {
+        self.waiting_invite.as_ref()
     }
 
     /// Plan an outgoing group call: validate the roster
@@ -292,14 +413,94 @@ impl GroupCallManager {
         }
         // A re-invite for the same call refreshes the roster
         // but keeps the original ring clock (see
-        // `received_millis`); a different call starts fresh.
+        // `received_millis`). A different invite never
+        // silently overwrites the ringing one — the caller
+        // routes it to the waiting slot or busy-declines it.
         if let Some(existing) = &self.pending_invite {
             if existing.call_id == invite.call_id && existing.host_id == invite.host_id {
                 invite.received_millis = existing.received_millis;
+            } else {
+                return Err("another group invite already ringing".to_string());
             }
         }
         self.pending_invite = Some(invite);
         Ok(())
+    }
+
+    /// Record an invite in the waiting slot while another
+    /// call is live or ringing (not auto-joined, no ring
+    /// over the live call). A host re-invite for the same
+    /// call refreshes the roster but keeps the original
+    /// ring clock.
+    ///
+    /// # Errors
+    ///
+    /// Reason text when the roster is over cap or a
+    /// different invite already waits.
+    pub fn note_waiting_invite(&mut self, mut invite: PendingGroupInvite) -> Result<(), String> {
+        if invite.members.len() > invite.call_kind.participant_cap() {
+            return Err("invite roster exceeds the mesh cap".to_string());
+        }
+        if let Some(existing) = &self.waiting_invite {
+            if existing.call_id == invite.call_id && existing.host_id == invite.host_id {
+                invite.received_millis = existing.received_millis;
+            } else {
+                return Err("another group invite already waiting".to_string());
+            }
+        }
+        self.waiting_invite = Some(invite);
+        Ok(())
+    }
+
+    /// Take the waiting invite when its ring timeout has
+    /// run out by `now_millis` (a missed group call);
+    /// `None` while it is still ringable or absent. The
+    /// live call is untouched — the waiting invite never
+    /// rang over it.
+    pub fn expire_waiting_invite(&mut self, now_millis: u64) -> Option<PendingGroupInvite> {
+        if self
+            .waiting_invite
+            .as_ref()
+            .is_some_and(|invite| invite.is_expired(now_millis))
+        {
+            self.waiting_invite.take()
+        } else {
+            None
+        }
+    }
+
+    /// Move the waiting invite to the ringing pending slot
+    /// once nothing is live or ringing any more. Returns
+    /// the promoted invite, or `None` when nobody waits, a
+    /// call/invite still occupies the foreground, or the
+    /// waiting invite already expired (the caller expires
+    /// it as missed instead).
+    pub fn promote_waiting_invite(&mut self, now_millis: u64) -> Option<PendingGroupInvite> {
+        if self.is_active() || self.pending_invite.is_some() {
+            return None;
+        }
+        if self
+            .waiting_invite
+            .as_ref()
+            .is_none_or(|invite| invite.is_expired(now_millis))
+        {
+            return None;
+        }
+        let invite = self.waiting_invite.take()?;
+        self.pending_invite = Some(invite.clone());
+        Some(invite)
+    }
+
+    /// Decline / clear the waiting invite.
+    pub fn decline_waiting_invite(&mut self) -> Option<PendingGroupInvite> {
+        self.waiting_invite.take()
+    }
+
+    /// Take the waiting invite out (the accept-waiting path
+    /// ends the current call first, then re-notes it as
+    /// pending so `end` cannot clear it on the way).
+    pub fn take_waiting_invite(&mut self) -> Option<PendingGroupInvite> {
+        self.waiting_invite.take()
     }
 
     /// Take the pending invite when its ring timeout has
@@ -451,6 +652,9 @@ impl GroupCallManager {
         self.session = None;
         self.legs.clear();
         self.pending_invite = None;
+        // The waiting invite survives ending the live call:
+        // it promotes to ringing next (or was taken out by
+        // the accept-waiting path before this ran).
         peers
     }
 
@@ -494,6 +698,30 @@ impl GroupCallManager {
             lines.push(line);
         }
         lines.join("\n")
+    }
+
+    /// Mesh fan-out budget status for the call screen:
+    /// what rung the shared uplink can carry to everyone,
+    /// naming the mesh tax when fan-out is what reduced it.
+    /// `uplink_bps: None` until a stats tick measures it.
+    /// Empty when no call is live or nobody else is in it.
+    #[must_use]
+    pub fn uplink_status_text(&self, uplink_bps: Option<u64>) -> String {
+        self.session.as_ref().map_or_else(String::new, |session| {
+            session.fanout_budget(uplink_bps).status_line()
+        })
+    }
+
+    /// Per-copy encode budget cap for the adaptive
+    /// controller (`user_max_bitrate_bps`): total uplink
+    /// divided by fan-out, audio reserved per leg. `None`
+    /// when no group call is live (1:1 keeps full budget).
+    #[must_use]
+    pub fn per_copy_budget_cap_bps(&self, uplink_bps: Option<u64>) -> Option<u64> {
+        self.session
+            .as_ref()
+            .map(|session| session.fanout_budget(uplink_bps).per_copy_budget_bps)
+            .filter(|cap| *cap > 0)
     }
 
     /// The honest cap notice for the live call (empty when
@@ -548,18 +776,25 @@ mod tests {
 
     #[test]
     fn frame_round_trips_and_is_disjoint_from_1to1() {
-        let frame = GroupCallFrame::Invite {
-            call_id: Uuid::now_v7(),
-            group_id: None,
-            call_kind: GroupCallKind::Video,
-            host_id: "host".into(),
-            members: members(&["host", "me"]),
-        };
+        let frame = GroupCallFrame::invite(
+            Uuid::now_v7(),
+            None,
+            GroupCallKind::Video,
+            "host".into(),
+            members(&["host", "me"]),
+        );
         let bytes = frame.to_bytes().unwrap();
         assert_eq!(GroupCallFrame::from_bytes(&bytes), Some(frame));
         // A 1:1 signalling payload is not a group frame.
         let one_to_one = serde_json::to_vec(&CallSignaling::Hangup).unwrap();
         assert_eq!(GroupCallFrame::from_bytes(&one_to_one), None);
+        // A pre-signature invite / roster signal (bare roster
+        // fields, no signed envelope) does not parse and is
+        // dropped, never rung or applied.
+        let legacy_invite = br#"{"kind":"invite","call_id":"00000000-0000-7000-8000-000000000001","group_id":null,"call_kind":"Audio","host_id":"host","members":["host","me"]}"#;
+        assert_eq!(GroupCallFrame::from_bytes(legacy_invite), None);
+        let legacy_signal = br#"{"kind":"signal","call_id":"00000000-0000-7000-8000-000000000001","signal":"Leave"}"#;
+        assert_eq!(GroupCallFrame::from_bytes(legacy_signal), None);
     }
 
     #[test]
@@ -639,6 +874,71 @@ mod tests {
     }
 
     #[test]
+    fn waiting_invite_refresh_promote_expire_and_end_preserves() {
+        let call_id = Uuid::now_v7();
+        let invite = |received_millis: u64| PendingGroupInvite {
+            host_id: "host".into(),
+            group_id: None,
+            call_id,
+            call_kind: GroupCallKind::Audio,
+            members: members(&["host", "me"]),
+            received_millis,
+        };
+        let mut manager = GroupCallManager::new();
+        manager.note_waiting_invite(invite(1_000)).unwrap();
+        // Host re-invite refreshes roster, keeps ring clock.
+        manager.note_waiting_invite(invite(41_000)).unwrap();
+        assert_eq!(manager.waiting_invite().unwrap().received_millis, 1_000);
+        // A different invite cannot take the waiting slot.
+        let other = PendingGroupInvite {
+            call_id: Uuid::now_v7(),
+            ..invite(2_000)
+        };
+        assert!(manager.note_waiting_invite(other).is_err());
+        // Ending the live call preserves the waiting invite,
+        // then it promotes to ringing.
+        let _ = manager.end();
+        assert!(manager.waiting_invite().is_some());
+        let promoted = manager.promote_waiting_invite(2_000).unwrap();
+        assert_eq!(promoted.call_id, call_id);
+        assert!(manager.waiting_invite().is_none());
+        assert!(manager.pending_invite().is_some());
+        // A different invite never overwrites the ringing one.
+        let other = PendingGroupInvite {
+            call_id: Uuid::now_v7(),
+            ..invite(3_000)
+        };
+        assert!(manager.note_invite(other).is_err());
+        assert_eq!(manager.pending_invite().unwrap().call_id, call_id);
+        // Waiting expiry is its own boundary.
+        let mut manager = GroupCallManager::new();
+        manager.note_waiting_invite(invite(1_000)).unwrap();
+        assert!(manager.expire_waiting_invite(1_000 + 44_999).is_none());
+        assert!(manager.promote_waiting_invite(1_000 + 45_000).is_none());
+        assert_eq!(
+            manager
+                .expire_waiting_invite(1_000 + 45_000)
+                .unwrap()
+                .call_id,
+            call_id
+        );
+    }
+
+    #[test]
+    fn signed_frame_nonce_replay_is_rejected_until_expiry() {
+        let mut manager = GroupCallManager::new();
+        let nonce = Uuid::now_v7();
+        assert!(manager.accept_signed_nonce("host", nonce, 61_000, 1_000));
+        // Same sender + nonce inside the window: replay.
+        assert!(!manager.accept_signed_nonce("host", nonce, 61_000, 2_000));
+        // Another sender may use the same nonce value.
+        assert!(manager.accept_signed_nonce("alice", nonce, 61_000, 2_000));
+        // After expiry the entry is pruned (the frame itself
+        // is dead by then; this only bounds the cache).
+        assert!(manager.accept_signed_nonce("host", nonce, 122_000, 61_000));
+    }
+
+    #[test]
     fn over_cap_invite_is_rejected_not_truncated() {
         let mut manager = GroupCallManager::new();
         let invite = PendingGroupInvite {
@@ -669,15 +969,121 @@ use tracing::{info, warn};
 
 use crate::{AppState, display_name_for, ice_config_from_settings, now_millis, setup_call_media};
 
+/// Sign one invite / roster-signal frame for exactly this
+/// recipient. Leg frames already carry their hybrid-signed
+/// envelope and pass through. `None` — and nothing is sent —
+/// when the local identity is unavailable or the roster /
+/// ids are invalid: an unsigned invite or roster signal is
+/// never sent as a fallback.
+fn sign_frame_for(
+    state: &AppState,
+    peer_id: &str,
+    frame: &GroupCallFrame,
+) -> Option<GroupCallFrame> {
+    let mut signed = frame.clone();
+    match &mut signed {
+        GroupCallFrame::Invite { invite } => {
+            // The signer is the host: refuse to sign an invite
+            // claiming anyone else, even our own template bug.
+            if invite.host_id != state.local_peer_id {
+                warn!("group invite not sent: host is not the local peer");
+                return None;
+            }
+            let identity = state.identity.identity().ok()?;
+            if let Err(e) = invite.sign_for(&identity, peer_id, now_millis()) {
+                warn!("group invite to {peer_id} not sent: {e}");
+                return None;
+            }
+        }
+        GroupCallFrame::Signal { signal } => {
+            let identity = state.identity.identity().ok()?;
+            if let Err(e) = signal.sign_for(&identity, &state.local_peer_id, peer_id, now_millis())
+            {
+                warn!("group roster signal to {peer_id} not sent: {e}");
+                return None;
+            }
+        }
+        // Gossip evidence keeps the host signature exactly
+        // as issued; re-signing would destroy the proof.
+        GroupCallFrame::Leg { .. } | GroupCallFrame::RosterGossip { .. } => {}
+    }
+    Some(signed)
+}
+
+/// Verify one incoming invite / roster-signal frame against
+/// the peer signing key the session was established with,
+/// then record its nonce against replay. Leg envelopes are
+/// verified by their own book. `false` drops the frame: an
+/// unsigned, wrongly-signed, expired, forwarded or replayed
+/// invite never rings and a roster signal never applies.
+fn verify_frame_from(state: &AppState, peer_id: &str, frame: &GroupCallFrame) -> bool {
+    let (nonce, expires_millis) = match frame {
+        GroupCallFrame::Invite { invite } => {
+            let Some(public) = state.session.peer_signing_public(peer_id).ok() else {
+                warn!("rejected group invite from {peer_id}: no session signing key");
+                return false;
+            };
+            if let Err(e) = invite.verify(&public, peer_id, &state.local_peer_id, now_millis()) {
+                warn!("rejected group invite from {peer_id}: {e}");
+                return false;
+            }
+            (invite.nonce, invite.expires_millis)
+        }
+        GroupCallFrame::Signal { signal } => {
+            let Some(public) = state.session.peer_signing_public(peer_id).ok() else {
+                warn!("rejected group roster signal from {peer_id}: no session signing key");
+                return false;
+            };
+            if let Err(e) = signal.verify(&public, peer_id, &state.local_peer_id, now_millis()) {
+                warn!("rejected group roster signal from {peer_id}: {e}");
+                return false;
+            }
+            (signal.nonce, signal.expires_millis)
+        }
+        GroupCallFrame::RosterGossip { invite } => {
+            // Evidence, not a claim by the forwarder: the
+            // copy must be the forwarder's own (recipient =
+            // sender) and verify against the *host* key.
+            if invite.recipient_id != peer_id || invite.host_id == peer_id {
+                warn!("rejected roster gossip from {peer_id}: not their own copy");
+                return false;
+            }
+            let Some(public) = state.session.peer_signing_public(&invite.host_id).ok() else {
+                warn!("rejected roster gossip from {peer_id}: no host signing key");
+                return false;
+            };
+            if let Err(e) = invite.verify_evidence(&public) {
+                warn!("rejected roster gossip from {peer_id}: {e}");
+                return false;
+            }
+            // No nonce replay cache: re-gossip of the same
+            // copy is harmless and the book dedupes by nonce.
+            return true;
+        }
+        GroupCallFrame::Leg { .. } => return true,
+    };
+    let accepted = state.group_call.lock().is_ok_and(|mut manager| {
+        manager.accept_signed_nonce(peer_id, nonce, expires_millis, now_millis())
+    });
+    if !accepted {
+        warn!("rejected replayed group frame from {peer_id}");
+    }
+    accepted
+}
+
 /// Send one group-call frame to a peer; `false` only on a
-/// definite delivery failure.
+/// definite delivery failure. Invite / roster-signal frames
+/// are hybrid-signed for this recipient first.
 async fn send_frame(state: &AppState, peer_id: &str, frame: &GroupCallFrame) -> bool {
     let Some(addr) = state.peer_addr(peer_id) else {
         warn!("group call frame to {peer_id}: no address known");
         return false;
     };
+    let Some(signed) = sign_frame_for(state, peer_id, frame) else {
+        return false;
+    };
     // Sealed sender: roster/host/group/SDP never plaintext.
-    let Some(bytes) = frame
+    let Some(bytes) = signed
         .to_bytes()
         .ok()
         .and_then(|plain| crate::seal_frame(state, peer_id, &plain))
@@ -685,6 +1091,23 @@ async fn send_frame(state: &AppState, peer_id: &str, frame: &GroupCallFrame) -> 
         return false;
     };
     state.send_envelope_async_outcome(&addr, &bytes).await != crate::SendOutcome::Failed
+}
+
+/// Seal + send one leg signalling message hybrid-signed.
+/// `false` when sealing is impossible (no session / no leg
+/// state for a non-offer) or delivery definitely failed —
+/// the bare signal is never sent as a fallback.
+async fn send_leg_signal(
+    state: &AppState,
+    peer_id: &str,
+    call_id: Uuid,
+    signal: CallSignaling,
+) -> bool {
+    let Some(envelope) = crate::seal_group_leg_envelope(state, peer_id, call_id, &signal) else {
+        warn!("group leg signal to {peer_id} not sent: could not seal hybrid-signed envelope");
+        return false;
+    };
+    send_frame(state, peer_id, &GroupCallFrame::Leg { call_id, envelope }).await
 }
 
 /// Forward one leg's gathered ICE candidates as group leg
@@ -698,8 +1121,12 @@ fn spawn_leg_ice_forwarder(
     let state = state.clone();
     state.runtime.handle().spawn(async move {
         while let Some(signal) = receiver.recv().await {
-            let frame = GroupCallFrame::Leg { call_id, signal };
-            send_frame(&state, &peer_id, &frame).await;
+            // ICE candidates carry IP addresses: hybrid-signed
+            // envelope inside the ratchet-sealed frame, same
+            // as every other leg message. A candidate gathered
+            // before the leg offer is known cannot seal (no
+            // offer binding yet) and is dropped, not sent bare.
+            send_leg_signal(&state, &peer_id, call_id, signal).await;
         }
     });
 }
@@ -796,11 +1223,7 @@ async fn create_leg(
     spawn_leg_ice_forwarder(state, signalling_rx, peer_id.to_string(), call_id);
     if we_offer {
         let offer = create_offer(&pc).await.map_err(|e| e.to_string())?;
-        let frame = GroupCallFrame::Leg {
-            call_id,
-            signal: CallSignaling::Offer(offer),
-        };
-        if !send_frame(state, peer_id, &frame).await {
+        if !send_leg_signal(state, peer_id, call_id, CallSignaling::Offer(offer)).await {
             return Err(format!("could not deliver group leg offer to {peer_id}"));
         }
     }
@@ -839,6 +1262,27 @@ pub fn start_group_call(state: &Arc<AppState>, video: bool) -> Result<(), String
         GroupCallKind::Audio
     };
     let invitees = GroupCallManager::plan_invite(&state.local_peer_id, &members, kind)?;
+    // Group readiness gate (local facts, no probe): a
+    // blocked verdict — permission off, always-relay with
+    // no TURN, another call live, or zero reachable
+    // members — fails here, before hosting/history/invites,
+    // instead of ringing locally into legs that can never
+    // seal or dial. A partial roster starts with the
+    // reachable subset; the pill already showed the counts.
+    let readiness = crate::group_call_readiness(state, &invitees, video);
+    info!(
+        "group call readiness: {:?} reachable {}/{} online {} blocker={:?} warning={:?}",
+        readiness.verdict,
+        readiness.reachable,
+        readiness.total,
+        readiness.online,
+        readiness.blocker,
+        readiness.top_warning
+    );
+    if let Some(error) = crate::group_call_readiness_error(&readiness, video) {
+        warn!("group call refused by readiness check: {error}");
+        return Err(error);
+    }
     let call_id = Uuid::now_v7();
     let events = state
         .group_call
@@ -859,13 +1303,13 @@ pub fn start_group_call(state: &Arc<AppState>, video: bool) -> Result<(), String
     );
     let mut roster = vec![state.local_peer_id.clone()];
     roster.extend(invitees.iter().cloned());
-    let invite = GroupCallFrame::Invite {
+    let invite = GroupCallFrame::invite(
         call_id,
-        group_id: Some(conversation_id),
-        call_kind: kind,
-        host_id: state.local_peer_id.clone(),
-        members: roster,
-    };
+        Some(conversation_id),
+        kind,
+        state.local_peer_id.clone(),
+        roster,
+    );
     let state_for_work = state.clone();
     state.runtime.block_on(async move {
         let mut reached = 0usize;
@@ -932,10 +1376,7 @@ pub fn expire_group_invite(state: &Arc<AppState>) -> bool {
         "group call invite from {} expired unanswered",
         invite.host_id
     );
-    let frame = GroupCallFrame::Signal {
-        call_id: invite.call_id,
-        signal: GroupCallSignal::Decline,
-    };
+    let frame = GroupCallFrame::signal(invite.call_id, GroupCallSignal::Decline);
     let state_for_work = state.clone();
     state.runtime.spawn(async move {
         send_frame(&state_for_work, &invite.host_id, &frame).await;
@@ -964,6 +1405,41 @@ pub fn accept_group_invite(state: &Arc<AppState>) -> Result<bool, String> {
     if !has_invite {
         return Ok(false);
     }
+    // Group readiness gate on join, same local facts as
+    // hosting: permission off / always-relay with no TURN /
+    // another call live / no reachable roster member fails
+    // fast and leaves the invite pending (grant the
+    // permission or finish the other call, then accept
+    // again inside the ring window) instead of consuming
+    // the invite into legs that can never connect.
+    let peek = state.group_call.lock().ok().and_then(|manager| {
+        manager.pending_invite().map(|invite| {
+            (
+                invite
+                    .members
+                    .iter()
+                    .filter(|m| m.as_str() != state.local_peer_id)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                invite.call_kind == GroupCallKind::Video,
+            )
+        })
+    });
+    if let Some((roster, video)) = peek {
+        let readiness = crate::group_call_readiness(state, &roster, video);
+        info!(
+            "group join readiness: {:?} reachable {}/{} blocker={:?} warning={:?}",
+            readiness.verdict,
+            readiness.reachable,
+            readiness.total,
+            readiness.blocker,
+            readiness.top_warning
+        );
+        if let Some(error) = crate::group_call_readiness_error(&readiness, video) {
+            warn!("group join refused by readiness check: {error}");
+            return Err(error);
+        }
+    }
     state.push.ringtone().stop_ringing();
     let (invite, events) = match state
         .group_call
@@ -988,10 +1464,7 @@ pub fn accept_group_invite(state: &Arc<AppState>) -> Result<bool, String> {
     crate::calls_app::note_group_answered(state, invite.call_id);
     let state_for_work = state.clone();
     state.runtime.block_on(async move {
-        let join = GroupCallFrame::Signal {
-            call_id: invite.call_id,
-            signal: GroupCallSignal::Join,
-        };
+        let join = GroupCallFrame::signal(invite.call_id, GroupCallSignal::Join);
         for member in &invite.members {
             if member != &state_for_work.local_peer_id {
                 send_frame(&state_for_work, member, &join).await;
@@ -1052,14 +1525,106 @@ pub fn decline_group_invite(state: &Arc<AppState>) -> bool {
         aether_messaging::call_history::CallEndReason::DeclinedLocally,
     );
     state.push.ringtone().stop_ringing();
-    let frame = GroupCallFrame::Signal {
-        call_id: invite.call_id,
-        signal: GroupCallSignal::Decline,
-    };
+    let frame = GroupCallFrame::signal(invite.call_id, GroupCallSignal::Decline);
     let state_for_work = state.clone();
     state.runtime.spawn(async move {
         send_frame(&state_for_work, &invite.host_id, &frame).await;
     });
+    true
+}
+
+/// Expire a waiting group invite whose ring timeout ran
+/// out: record it as a missed call and tell the host
+/// (Decline). No ringtone stops — the waiting invite
+/// never rang over the live call. Returns `true` when an
+/// invite expired.
+pub fn expire_waiting_group_invite(state: &Arc<AppState>) -> bool {
+    let invite = state
+        .group_call
+        .lock()
+        .ok()
+        .and_then(|mut manager| manager.expire_waiting_invite(now_millis()));
+    let Some(invite) = invite else {
+        return false;
+    };
+    crate::calls_app::finish(
+        state,
+        invite.call_id,
+        aether_messaging::call_history::CallEndReason::Timeout,
+    );
+    info!(
+        "waiting group call invite from {} expired unanswered",
+        invite.host_id
+    );
+    let frame = GroupCallFrame::signal(invite.call_id, GroupCallSignal::Decline);
+    let state_for_work = state.clone();
+    state.runtime.spawn(async move {
+        send_frame(&state_for_work, &invite.host_id, &frame).await;
+    });
+    true
+}
+
+/// Decline the waiting group invite (tells the host),
+/// leaving the live call untouched. Returns `true` when
+/// an invite was waiting.
+pub fn decline_waiting_group_invite(state: &Arc<AppState>) -> bool {
+    if expire_waiting_group_invite(state) {
+        return true;
+    }
+    let invite = state
+        .group_call
+        .lock()
+        .ok()
+        .and_then(|mut manager| manager.decline_waiting_invite());
+    let Some(invite) = invite else {
+        return false;
+    };
+    crate::calls_app::finish(
+        state,
+        invite.call_id,
+        aether_messaging::call_history::CallEndReason::DeclinedLocally,
+    );
+    let frame = GroupCallFrame::signal(invite.call_id, GroupCallSignal::Decline);
+    let state_for_work = state.clone();
+    state.runtime.spawn(async move {
+        send_frame(&state_for_work, &invite.host_id, &frame).await;
+    });
+    info!("declined waiting group call invite from {}", invite.host_id);
+    true
+}
+
+/// The foreground freed up while a group invite was
+/// waiting: it becomes the normal ringing invite (unless
+/// a notification profile silences the ring, exactly like
+/// a fresh invite). Returns `true` when one promoted.
+pub fn promote_waiting_group_invite(state: &Arc<AppState>) -> bool {
+    if expire_waiting_group_invite(state) {
+        return false;
+    }
+    let invite = state
+        .group_call
+        .lock()
+        .ok()
+        .and_then(|mut manager| manager.promote_waiting_invite(now_millis()));
+    let Some(invite) = invite else {
+        return false;
+    };
+    if crate::notification_profiles_app::group_call_suppressed(
+        state,
+        invite.group_id,
+        &invite.host_id,
+    ) {
+        info!("promoted waiting group call ring silenced by notification profile");
+    } else {
+        state
+            .push
+            .ringtone()
+            .start_ringing(&display_name_for(state, &invite.host_id));
+    }
+    info!(
+        "waiting group call invite from {} promoted to incoming",
+        invite.host_id
+    );
     true
 }
 
@@ -1094,19 +1659,10 @@ pub fn end_group_call(state: &Arc<AppState>) -> bool {
     let state_for_work = state.clone();
     state.runtime.spawn(async move {
         for peer in &peers {
-            if let Some(addr) = state_for_work.peer_addr(peer) {
-                let frame = GroupCallFrame::Signal {
-                    call_id,
-                    signal: GroupCallSignal::Leave,
-                };
-                if let Some(bytes) = frame
-                    .to_bytes()
-                    .ok()
-                    .and_then(|plain| crate::seal_frame(&state_for_work, peer, &plain))
-                {
-                    state_for_work.send_envelope_async(&addr, &bytes).await;
-                }
-            }
+            // Signed per recipient like every roster signal;
+            // the old direct-seal path bypassed send_frame.
+            let frame = GroupCallFrame::signal(call_id, GroupCallSignal::Leave);
+            send_frame(&state_for_work, peer, &frame).await;
         }
     });
     crate::end_call_cleanup(state);
@@ -1121,25 +1677,113 @@ pub async fn handle_group_call_frame(
     peer_id: &str,
     frame: GroupCallFrame,
 ) -> bool {
+    // Hybrid signature + expiry + recipient binding + nonce
+    // replay, before any invite rings or roster signal
+    // applies. Leg envelopes verify in their own arm.
+    if !verify_frame_from(state, peer_id, &frame) {
+        return false;
+    }
     match frame {
-        GroupCallFrame::Invite {
-            call_id,
-            group_id,
-            call_kind,
-            host_id,
-            members,
-        } => {
+        GroupCallFrame::Invite { invite } => {
+            // Roster gossip: cross-check our copy against
+            // every gossiped copy for this call, then forward
+            // our copy to the other members so they can do
+            // the same. A host who signed a different roster
+            // for someone else is caught here (or when their
+            // gossip reaches us) instead of meshing split.
+            if let Some(public) = state.session.peer_signing_public(peer_id).ok() {
+                let verdict = state
+                    .group_call
+                    .lock()
+                    .map_or(GossipVerdict::Consistent, |mut m| {
+                        m.observe_roster(invite.clone(), &public, now_millis())
+                    });
+                if let GossipVerdict::Equivocation(proof) = verdict {
+                    warn!(
+                        "group invite from {peer_id} dropped: host equivocated on roster {}",
+                        proof.call_id
+                    );
+                    let decline = GroupCallFrame::signal(invite.call_id, GroupCallSignal::Decline);
+                    send_frame(state, peer_id, &decline).await;
+                    return true;
+                }
+                let gossip = GroupCallFrame::RosterGossip {
+                    invite: invite.clone(),
+                };
+                let targets: Vec<String> = invite
+                    .members
+                    .iter()
+                    .filter(|m| *m != peer_id && *m != &state.local_peer_id)
+                    .cloned()
+                    .collect();
+                let state_for_gossip = state.clone();
+                state.runtime.spawn(async move {
+                    for target in &targets {
+                        send_frame(&state_for_gossip, target, &gossip).await;
+                    }
+                });
+            }
+            let SignedGroupInvite {
+                call_id,
+                group_id,
+                call_kind,
+                host_id,
+                members,
+                ..
+            } = invite;
             // The frame sender must be the claimed host, and
             // we must actually be on the roster.
             if host_id != peer_id || !members.iter().any(|m| m == &state.local_peer_id) {
                 warn!("rejected group invite from {peer_id}: host/roster mismatch");
                 return false;
             }
-            if state.call.lock().is_ok_and(|guard| guard.is_some()) {
-                let decline = GroupCallFrame::Signal {
-                    call_id,
-                    signal: GroupCallSignal::Decline,
-                };
+            // Call waiting: while a call is live (1:1 or
+            // group) or an incoming call is already ringing,
+            // the invite waits on a banner over it instead of
+            // being busy-declined — the same choice a second
+            // 1:1 caller gets. Only one call waits across
+            // both kinds; a further invite is busy-declined
+            // (missed in history).
+            let busy = state.call.lock().is_ok_and(|guard| guard.is_some())
+                || state
+                    .pending_call_offer
+                    .lock()
+                    .is_ok_and(|guard| guard.is_some())
+                || state
+                    .group_call
+                    .lock()
+                    .is_ok_and(|manager| manager.is_active() || manager.pending_invite().is_some());
+            let same_waiting = state.group_call.lock().is_ok_and(|manager| {
+                manager
+                    .waiting_invite()
+                    .is_some_and(|invite| invite.call_id == call_id && invite.host_id == peer_id)
+            });
+            let waiting_occupied = state
+                .waiting_call_offer
+                .lock()
+                .is_ok_and(|guard| guard.is_some())
+                || state
+                    .group_call
+                    .lock()
+                    .is_ok_and(|manager| manager.waiting_invite().is_some());
+            let mut decision =
+                crate::call_waiting_app::decide_group_invite(busy, waiting_occupied, same_waiting);
+            // Flood guard, shared with 1:1 offers: a new
+            // ring/wait episode needs budget; refreshing the
+            // waiting invite never counts. Over budget the
+            // invite is busy-declined below — missed in
+            // history, no ring, no screen takeover.
+            let new_episode = matches!(
+                decision,
+                crate::call_waiting_app::WaitingDecision::RingNormally
+                    | crate::call_waiting_app::WaitingDecision::Wait
+            );
+            if new_episode && !crate::incoming_flood_app::admit_incoming(peer_id, now_millis()) {
+                info!("incoming group call from {peer_id} suppressed by flood guard");
+                decision = crate::call_waiting_app::WaitingDecision::BusyDecline;
+            }
+            if decision == crate::call_waiting_app::WaitingDecision::BusyDecline {
+                let decline = GroupCallFrame::signal(call_id, GroupCallSignal::Decline);
                 send_frame(state, peer_id, &decline).await;
                 crate::calls_app::record_busy_missed(
                     state,
@@ -1152,6 +1796,76 @@ pub async fn handle_group_call_frame(
                     crate::calls_app::history_media_group(call_kind),
                 );
                 return true;
+            }
+            if matches!(
+                decision,
+                crate::call_waiting_app::WaitingDecision::Wait
+                    | crate::call_waiting_app::WaitingDecision::RefreshWaiting
+            ) {
+                let invite = PendingGroupInvite {
+                    host_id,
+                    group_id,
+                    call_id,
+                    call_kind,
+                    members,
+                    received_millis: now_millis(),
+                };
+                let noted = state.group_call.lock().map_or_else(
+                    |_| Err("lock".to_string()),
+                    |mut m| m.note_waiting_invite(invite),
+                );
+                return match noted {
+                    Ok(()) => {
+                        if decision == crate::call_waiting_app::WaitingDecision::Wait {
+                            crate::calls_app::begin(
+                                state,
+                                call_id,
+                                peer_id,
+                                &group_id
+                                    .and_then(|id| crate::conversation_record(state, id))
+                                    .map_or_else(
+                                        || display_name_for(state, peer_id),
+                                        |record| record.title,
+                                    ),
+                                group_id,
+                                aether_messaging::call_history::HistoryDirection::Incoming,
+                                crate::calls_app::history_media_group(call_kind),
+                            );
+                        }
+                        // No ringtone over a live call: the
+                        // banner + history entry are the
+                        // signal, exactly like a waiting 1:1
+                        // caller.
+                        info!("waiting group call invite from {peer_id} — banner over live call");
+                        true
+                    }
+                    Err(reason) => {
+                        // The waiting slot filled between the
+                        // decision and here (or the lock was
+                        // poisoned): this invite is a third
+                        // caller, busy-declined — and, like
+                        // every busy decline, missed in
+                        // history. It used to be declined
+                        // silently with no record at all.
+                        warn!("declined waiting group invite from {peer_id}: {reason}");
+                        let decline = GroupCallFrame::signal(call_id, GroupCallSignal::Decline);
+                        send_frame(state, peer_id, &decline).await;
+                        crate::calls_app::record_busy_missed(
+                            state,
+                            call_id,
+                            peer_id,
+                            &group_id
+                                .and_then(|id| crate::conversation_record(state, id))
+                                .map_or_else(
+                                    || display_name_for(state, peer_id),
+                                    |record| record.title,
+                                ),
+                            group_id,
+                            crate::calls_app::history_media_group(call_kind),
+                        );
+                        true
+                    }
+                };
             }
             let invite = PendingGroupInvite {
                 host_id,
@@ -1182,15 +1896,30 @@ pub async fn handle_group_call_frame(
                         crate::calls_app::history_media_group(call_kind),
                     );
                     info!("incoming group call invite from {peer_id}");
-                    state
-                        .push
-                        .ringtone()
-                        .start_ringing(&display_name_for(state, peer_id));
+                    // An active notification profile silences
+                    // the group-call ring exactly like a 1:1
+                    // call (the group chat as allowed
+                    // exception, or allow-calls, still rings);
+                    // the invite itself still waits on the
+                    // incoming-call screen and expires as
+                    // missed as usual.
+                    if crate::notification_profiles_app::group_call_suppressed(
+                        state, group_id, peer_id,
+                    ) {
+                        info!("incoming group call ring silenced by notification profile");
+                    } else {
+                        state
+                            .push
+                            .ringtone()
+                            .start_ringing(&display_name_for(state, peer_id));
+                    }
                     true
                 }
                 Err(reason) => {
                     warn!("declined group invite from {peer_id}: {reason}");
-                    if reason.contains("already in a group call") {
+                    if reason.contains("already in a group call")
+                        || reason.contains("already ringing")
+                    {
                         crate::calls_app::record_busy_missed(
                             state,
                             call_id,
@@ -1205,16 +1934,15 @@ pub async fn handle_group_call_frame(
                             crate::calls_app::history_media_group(call_kind),
                         );
                     }
-                    let decline = GroupCallFrame::Signal {
-                        call_id,
-                        signal: GroupCallSignal::Decline,
-                    };
+                    let decline = GroupCallFrame::signal(call_id, GroupCallSignal::Decline);
                     send_frame(state, peer_id, &decline).await;
                     false
                 }
             }
         }
-        GroupCallFrame::Signal { call_id, signal } => {
+        GroupCallFrame::Signal { signal: signed } => {
+            let call_id = signed.call_id;
+            let signal = signed.signal;
             // Host cancelling while our invite is still
             // pending: a missed group call, invite cleared.
             let pending_host = state.group_call.lock().ok().and_then(|manager| {
@@ -1229,6 +1957,29 @@ pub async fn handle_group_call_frame(
                         let _ = manager.decline_invite();
                     }
                     state.push.ringtone().stop_ringing();
+                    crate::calls_app::finish(
+                        state,
+                        call_id,
+                        aether_messaging::call_history::CallEndReason::PeerHangup,
+                    );
+                    return true;
+                }
+            }
+            // Host cancelling while the invite is in the
+            // waiting slot: banner clears, missed in
+            // history, live call untouched (no ringtone to
+            // stop — it never rang).
+            let waiting_host = state.group_call.lock().ok().and_then(|manager| {
+                manager
+                    .waiting_invite()
+                    .filter(|invite| invite.call_id == call_id)
+                    .map(|invite| invite.host_id.clone())
+            });
+            if let Some(host_id) = waiting_host {
+                if host_id == peer_id && matches!(signal, GroupCallSignal::Leave) {
+                    if let Ok(mut manager) = state.group_call.lock() {
+                        let _ = manager.decline_waiting_invite();
+                    }
                     crate::calls_app::finish(
                         state,
                         call_id,
@@ -1277,8 +2028,75 @@ pub async fn handle_group_call_frame(
             }
             true
         }
-        GroupCallFrame::Leg { call_id, signal } => {
-            handle_leg_signal(state, peer_id, call_id, signal).await
+        GroupCallFrame::RosterGossip { invite } => {
+            // Verified as host-signed evidence in
+            // `verify_frame_from`; now cross-check it.
+            let Some(public) = state.session.peer_signing_public(&invite.host_id).ok() else {
+                return false;
+            };
+            let call_id = invite.call_id;
+            let host_id = invite.host_id.clone();
+            let verdict = state
+                .group_call
+                .lock()
+                .map_or(GossipVerdict::Consistent, |mut m| {
+                    m.observe_roster(invite, &public, now_millis())
+                });
+            match verdict {
+                GossipVerdict::Equivocation(proof) => {
+                    warn!(
+                        "roster equivocation by {host_id} on call {call_id}: {}",
+                        proof.warning_text()
+                    );
+                    // Never mesh into a split roster: drop a
+                    // ringing/waiting invite for this call, or
+                    // leave the live call if we already joined.
+                    let live = state
+                        .group_call
+                        .lock()
+                        .is_ok_and(|m| m.session().is_some_and(|s| s.id() == call_id));
+                    if live {
+                        end_group_call(state);
+                    } else {
+                        let dropped = state.group_call.lock().is_ok_and(|mut m| {
+                            let mut any = false;
+                            if m.pending_invite().is_some_and(|i| i.call_id == call_id) {
+                                any = m.decline_invite().is_some();
+                            }
+                            if m.waiting_invite().is_some_and(|i| i.call_id == call_id) {
+                                any = m.decline_waiting_invite().is_some() || any;
+                            }
+                            any
+                        });
+                        if dropped {
+                            state.push.ringtone().stop_ringing();
+                            crate::calls_app::finish(
+                                state,
+                                call_id,
+                                aether_messaging::call_history::CallEndReason::DeclinedLocally,
+                            );
+                            let decline = GroupCallFrame::signal(call_id, GroupCallSignal::Decline);
+                            send_frame(state, &host_id, &decline).await;
+                        }
+                    }
+                    true
+                }
+                GossipVerdict::Consistent => false,
+                GossipVerdict::Rejected(reason) => {
+                    warn!("roster gossip from {peer_id} rejected: {reason}");
+                    false
+                }
+            }
+        }
+        GroupCallFrame::Leg { call_id, envelope } => {
+            // Hybrid signature + MAC + replay + offer binding
+            // verified before the leg signal is acted on; an
+            // unsigned / wrongly-signed / replayed leg frame
+            // is dropped here.
+            match crate::open_group_leg_envelope(state, peer_id, call_id, &envelope) {
+                Some(signal) => handle_leg_signal(state, peer_id, call_id, signal).await,
+                None => false,
+            }
         }
     }
 }
@@ -1290,13 +2108,17 @@ async fn handle_leg_signal(
     call_id: Uuid,
     signal: CallSignaling,
 ) -> bool {
-    let live_call = state
-        .group_call
-        .lock()
-        .ok()
-        .and_then(|m| m.session().map(|s| (s.id(), s.kind())));
+    let live_call = state.group_call.lock().ok().and_then(|m| {
+        m.session().and_then(|s| {
+            // Only a roster participant who has not left may
+            // signal on a leg of this call.
+            s.participant(peer_id)
+                .filter(|p| p.leg != LegState::Left)
+                .map(|_| (s.id(), s.kind()))
+        })
+    });
     let Some((live_id, kind)) = live_call else {
-        warn!("group leg signal from {peer_id} with no live group call");
+        warn!("group leg signal from {peer_id} with no live group call / not a participant");
         return false;
     };
     if live_id != call_id {
@@ -1328,11 +2150,7 @@ async fn handle_leg_signal(
                             let _ = session.set_leg(peer_id, LegState::Connecting);
                         }
                     }
-                    let frame = GroupCallFrame::Leg {
-                        call_id,
-                        signal: CallSignaling::Answer(answer),
-                    };
-                    send_frame(state, peer_id, &frame).await;
+                    send_leg_signal(state, peer_id, call_id, CallSignaling::Answer(answer)).await;
                     true
                 }
                 Err(e) => {
@@ -1466,17 +2284,81 @@ pub fn group_call_ui_text(state: &AppState) -> (String, String) {
             .join(", ");
         return (roster, String::new());
     }
-    let limit = manager.limit_notice();
+    let mut limit = manager.limit_notice();
+    if let Some(warning) = manager.equivocation_warning() {
+        if !limit.is_empty() {
+            limit.push('\n');
+        }
+        limit.push_str(warning);
+    }
+    // Mesh fan-out honesty: the rung everyone gets is the
+    // uplink divided by copy count. Unmeasured uplink uses
+    // the conservative assumption until stats land.
+    let uplink_status = manager.uplink_status_text(None);
+    if !uplink_status.is_empty() {
+        if !limit.is_empty() {
+            limit.push('\n');
+        }
+        limit.push_str(&uplink_status);
+    }
     let roster = manager.roster_text(now_millis(), |id| display_name_for(state, id));
     (roster, limit)
 }
 
-/// Tile grid model for the call screen: `(peer_id, name,
-/// speaking)` in the core's tile order (active speaker
-/// first). Images come from the pipeline's tile store;
-/// a peer with no decoded frame yet renders as a name
-/// tile, never a fake image.
-pub fn group_tiles(state: &AppState) -> Vec<(String, String, bool)> {
+/// One remote tile as the call screen renders it: identity,
+/// live audio level, the level-ring intensity derived from
+/// it, and whether this tile holds the spotlight.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroupTileView {
+    /// Remote peer id.
+    pub peer_id: String,
+    /// Display name.
+    pub name: String,
+    /// This peer is the hysteresis-held active speaker.
+    pub speaking: bool,
+    /// Smoothed RMS level 0.0..=1.0 from the core.
+    pub level: f32,
+    /// Ring intensity 0.0..=1.0 (see [`ring_intensity`]).
+    pub ring: f32,
+    /// Spotlight tile: the active speaker, enlarged, when
+    /// at least two remote tiles compete for the stage. A
+    /// lone remote tile is already the whole stage, so it
+    /// never spotlights (no pointless resize churn).
+    pub spotlight: bool,
+    /// Peer muted: ring stays dark whatever the level says.
+    pub muted: bool,
+}
+
+/// Audio level ring intensity from a smoothed RMS level.
+/// Square-root curve: speech RMS lives low (0.05..0.4), so
+/// a linear ring would barely move; sqrt makes a normal
+/// voice clearly visible while a shout still reads louder.
+/// Muted or non-finite levels are exactly dark — the ring
+/// must never imply sound that is not there.
+#[must_use]
+pub fn ring_intensity(level: f32, muted: bool) -> f32 {
+    if muted || !level.is_finite() {
+        return 0.0;
+    }
+    level.clamp(0.0, 1.0).sqrt()
+}
+
+/// Which peer (if any) gets the spotlight tile: the active
+/// speaker, only when two or more remote tiles are shown.
+/// Nobody speaking means an even grid — the stage never
+/// enlarges a silent tile on a guess.
+#[must_use]
+pub fn spotlight_peer(active: Option<&str>, remote_tiles: usize) -> Option<&str> {
+    if remote_tiles >= 2 { active } else { None }
+}
+
+/// Tile grid model for the call screen, in the core's tile
+/// order (active speaker first), with live levels for the
+/// audio rings and the spotlight flag on the speaker.
+/// Images come from the pipeline's tile store; a peer with
+/// no decoded frame yet renders as a name tile, never a
+/// fake image.
+pub fn group_tiles(state: &AppState) -> Vec<GroupTileView> {
     let Ok(mut manager) = state.group_call.lock() else {
         return Vec::new();
     };
@@ -1485,13 +2367,59 @@ pub fn group_tiles(state: &AppState) -> Vec<(String, String, bool)> {
     };
     let now = now_millis();
     let active = session.active_speaker(now);
-    session
-        .tile_order(now)
+    let order = session.tile_order(now);
+    let spotlight = spotlight_peer(active.as_deref(), order.len()).map(str::to_string);
+    order
         .into_iter()
         .map(|peer_id| {
-            let speaking = active.as_deref() == Some(peer_id.as_str());
-            let name = display_name_for(state, &peer_id);
-            (peer_id, name, speaking)
+            let participant = session.participant(&peer_id);
+            let level = participant.map_or(0.0, |p| p.audio_level);
+            let muted = participant.is_some_and(|p| p.muted);
+            GroupTileView {
+                speaking: active.as_deref() == Some(peer_id.as_str()),
+                spotlight: spotlight.as_deref() == Some(peer_id.as_str()),
+                ring: ring_intensity(level, muted),
+                name: display_name_for(state, &peer_id),
+                peer_id,
+                level,
+                muted,
+            }
         })
         .collect()
+}
+
+/// Whether a group-call session is live (ring/spotlight
+/// repaint cadence gate for the node loop).
+pub fn group_call_live(state: &AppState) -> bool {
+    state
+        .group_call
+        .lock()
+        .is_ok_and(|manager| manager.is_active())
+}
+
+#[cfg(test)]
+mod spotlight_tests {
+    use super::{ring_intensity, spotlight_peer};
+
+    #[test]
+    fn ring_is_dark_when_muted_or_broken_and_curved_when_live() {
+        assert_eq!(ring_intensity(0.9, true), 0.0);
+        assert_eq!(ring_intensity(f32::NAN, false), 0.0);
+        assert_eq!(ring_intensity(0.0, false), 0.0);
+        assert_eq!(ring_intensity(1.0, false), 1.0);
+        assert_eq!(ring_intensity(4.0, false), 1.0);
+        // Speech-level RMS must be clearly visible, and a
+        // louder voice must still read louder.
+        let quiet = ring_intensity(0.04, false);
+        let voice = ring_intensity(0.25, false);
+        assert!(quiet > 0.15 && voice > quiet && voice < 1.0);
+    }
+
+    #[test]
+    fn spotlight_needs_a_speaker_and_a_crowd() {
+        assert_eq!(spotlight_peer(Some("a"), 3), Some("a"));
+        assert_eq!(spotlight_peer(Some("a"), 1), None);
+        assert_eq!(spotlight_peer(Some("a"), 0), None);
+        assert_eq!(spotlight_peer(None, 4), None);
+    }
 }

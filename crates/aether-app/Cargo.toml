@@ -60,6 +60,10 @@ argon2 = "0.6"
 # Backup v3 embeds media file bytes base64 inside the
 # encrypted payload (Signal-style media-inclusive backup).
 base64 = "0.23"
+# Local UTC offset for notification-profile schedules
+# (device timezone database; already in the lockfile
+# transitively at 0.4.46).
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 keyring = "4"
 # `keyring-core` is used directly (not only through `keyring`):
 # `keychain_entry` in src/lib.rs returns a `keyring_core::Entry`

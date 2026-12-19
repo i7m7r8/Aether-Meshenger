@@ -1,0 +1,377 @@
+//! Ephemeral identity rooms, app layer: one-time QR invites.
+//!
+//! "One-time room QR" in the My QR panel issues a room invite
+//! (core: `aether_messaging::ephemeral_room`) wrapping the
+//! permanent invite, valid for the expiry-picker preset the
+//! issuer chose (`ROOM_TTL_PRESETS_MILLIS`, default
+//! [`DEFAULT_ROOM_TTL_MILLIS`]) and redeemable exactly once.
+//! The choice is session-only: every launch starts back at
+//! the 10-minute default, so a long-lived QR is always a
+//! deliberate per-room decision, never a sticky setting.
+//! The scanner's app unwraps it in `add_contact`, names the
+//! contact by the room pseudonym, and proves redemption over
+//! the ratchet; this device burns the token on that proof.
+//! Showing My QR again restores the permanent invite QR.
+//!
+//! Honest limit (also in the UI note): the scanner still
+//! learns the dialable invite inside — serverless dialling
+//! needs an address. What dies is the QR itself: expiry, one
+//! redemption, or revocation makes every copy worthless.
+
+use std::sync::{Arc, Mutex};
+
+use aether_messaging::envelope::CustomFrame;
+use aether_messaging::ephemeral_room::{
+    DEFAULT_ROOM_TTL_MILLIS, EphemeralRoomBook, EphemeralRoomInvite, EphemeralRoomOutcome,
+    EphemeralRoomRedeemFrame, EphemeralRoomState, is_room_ttl_preset,
+};
+use slint::{ModelRc, SharedString, VecModel, Weak};
+use tracing::{info, warn};
+use uuid::Uuid;
+
+use crate::{
+    AppState, AppWindow, EphemeralRoomItem, NodeRequest, invite_qr_png, now_millis, show_error, tr,
+};
+
+const APP_STATE_ROOM_BOOK: &str = "ephemeral_room_book";
+
+/// In-memory issuer book, loaded once from the encrypted
+/// store (token hashes only — see the core module).
+static BOOK: Mutex<Option<EphemeralRoomBook>> = Mutex::new(None);
+
+fn with_book<R>(state: &AppState, f: impl FnOnce(&mut EphemeralRoomBook) -> R) -> R {
+    let mut guard = BOOK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if guard.is_none() {
+        *guard = Some(
+            state
+                .store
+                .get_app_state(APP_STATE_ROOM_BOOK)
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+        );
+    }
+    let book = guard.as_mut().expect("book just loaded");
+    let result = f(book);
+    if let Err(e) = state.store.put_app_state(APP_STATE_ROOM_BOOK, book) {
+        warn!("ephemeral room book could not be persisted: {e}");
+    }
+    result
+}
+
+/// The permanent invite, remembered when the first room QR
+/// replaces it in the panel so My QR can restore it.
+static PERMANENT_INVITE: Mutex<Option<String>> = Mutex::new(None);
+
+/// Permanent invite remembered at first room issue, if any.
+pub fn permanent_invite() -> Option<String> {
+    PERMANENT_INVITE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+/// Localised lifetime label for a picker preset, for the
+/// status line after issuing ("valid 1 hour").
+fn ttl_label(state: &AppState, ttl_millis: u64) -> &'static str {
+    match ttl_millis {
+        60_000 => tr(state, "1 minute", "১ মিনিট"),
+        3_600_000 => tr(state, "1 hour", "১ ঘণ্টা"),
+        86_400_000 => tr(state, "1 day", "১ দিন"),
+        604_800_000 => tr(state, "7 days", "৭ দিন"),
+        DEFAULT_ROOM_TTL_MILLIS | _ => tr(state, "10 minutes", "১০ মিনিট"),
+    }
+}
+
+/// Issue a one-time room QR wrapping `inner_invite` (the
+/// permanent invite currently shown), valid for the chosen
+/// picker preset `ttl_millis`. Returns the QR text and the
+/// room pseudonym. A non-preset lifetime is refused rather
+/// than clamped: the picker is the whole contract.
+pub fn issue_room_qr(
+    state: &AppState,
+    inner_invite: &str,
+    ttl_millis: u64,
+) -> Result<(String, String), String> {
+    if !is_room_ttl_preset(ttl_millis) {
+        return Err(
+            "Pick a room expiry first: 1 minute, 10 minutes, 1 hour, 1 day or 7 days.".to_string(),
+        );
+    }
+    if inner_invite.trim().is_empty() {
+        return Err(
+            "Your invite isn't ready yet — the P2P node hasn't bound. Try again in a moment."
+                .to_string(),
+        );
+    }
+    if EphemeralRoomInvite::is_room_invite(inner_invite) {
+        return Err(
+            "A one-time room QR is already showing. Hide it and tap My QR for your permanent invite first."
+                .to_string(),
+        );
+    }
+    if let Ok(mut guard) = PERMANENT_INVITE.lock() {
+        *guard = Some(inner_invite.trim().to_string());
+    }
+    let invite = with_book(state, |book| {
+        book.issue(inner_invite, ttl_millis, now_millis())
+    })
+    .map_err(|e| e.message().to_string())?;
+    let pseudonym = invite.pseudonym.clone();
+    let qr_text = invite
+        .to_qr_text()
+        .map_err(|e| format!("could not encode room invite: {e}"))?;
+    info!("ephemeral room issued: {pseudonym}");
+    Ok((qr_text, pseudonym))
+}
+
+/// Scanner side: prove redemption to the issuer over the
+/// ratchet so their book burns the token. Best-effort: if the
+/// frame cannot queue, the room still dies at expiry and the
+/// contact itself is unaffected.
+pub fn send_redeem(
+    state: &AppState,
+    peer_id: &str,
+    conversation_id: Uuid,
+    invite: &EphemeralRoomInvite,
+) {
+    let frame = EphemeralRoomRedeemFrame {
+        room_id: invite.room_id,
+        token: invite.token.clone(),
+    };
+    let Ok(custom) = frame.to_custom_frame() else {
+        warn!("could not encode ephemeral room redeem frame");
+        return;
+    };
+    let Some(addr) = state.peer_addr(peer_id) else {
+        warn!("ephemeral room redeem for {peer_id}: no known address yet");
+        return;
+    };
+    if state
+        .node_tx
+        .try_send(NodeRequest::SendCustom {
+            addr,
+            conversation_id,
+            frame: custom,
+        })
+        .is_err()
+    {
+        warn!("ephemeral room redeem for {peer_id}: node queue full");
+    }
+}
+
+/// Issuer side: handle a redemption proof. `peer` is the
+/// authenticated ratchet sender. Returns `true` when consumed.
+pub fn handle_frame(
+    state: &Arc<AppState>,
+    weak: &Weak<AppWindow>,
+    peer: &str,
+    custom: &CustomFrame,
+) -> bool {
+    let Ok(Some(frame)) = EphemeralRoomRedeemFrame::from_custom_frame(custom) else {
+        return false;
+    };
+    match with_book(state, |book| {
+        book.redeem(frame.room_id, &frame.token, peer, now_millis())
+    }) {
+        EphemeralRoomOutcome::Redeemed { pseudonym, .. } => {
+            info!("ephemeral room {pseudonym} redeemed by {peer}; QR burned");
+        }
+        EphemeralRoomOutcome::Rejected { reason } => {
+            warn!("ephemeral room redeem from {peer} rejected: {reason}");
+        }
+    }
+    // The list must show the burn immediately if it is open.
+    if let Some(app) = weak.upgrade() {
+        refresh_rooms(&app, state);
+    }
+    true
+}
+
+/// Remaining-life detail for one room row, localised.
+/// Expired rows are pruned before listing, so the smallest
+/// honest value here is "under a minute".
+fn room_detail(state: &AppState, expires_millis: u64, now: u64) -> String {
+    let remaining_secs = expires_millis.saturating_sub(now) / 1_000;
+    if remaining_secs < 60 {
+        tr(
+            state,
+            "Expires in under a minute",
+            "এক মিনিটের কম সময়ে মেয়াদ শেষ",
+        )
+        .to_string()
+    } else if remaining_secs < 3_600 {
+        let minutes = remaining_secs / 60;
+        format!(
+            "{} {minutes} {}",
+            tr(state, "Expires in", "মেয়াদ শেষ হতে বাকি"),
+            tr(state, "min", "মিনিট")
+        )
+    } else if remaining_secs < 86_400 {
+        let hours = remaining_secs / 3_600;
+        format!(
+            "{} {hours} {}",
+            tr(state, "Expires in", "মেয়াদ শেষ হতে বাকি"),
+            tr(state, "h", "ঘণ্টা")
+        )
+    } else {
+        // Day-scale presets must not read as "Expires in 167 h".
+        let days = remaining_secs / 86_400;
+        format!(
+            "{} {days} {}",
+            tr(state, "Expires in", "মেয়াদ শেষ হতে বাকি"),
+            tr(state, "d", "দিন")
+        )
+    }
+}
+
+/// Repaint the one-time rooms list from the issuer book.
+/// Prunes expired rooms first (their QRs are already dead),
+/// then lists live rooms plus redeemed/revoked tombstones
+/// until expiry so the issuer can see a QR really died.
+/// Never shows a token or token hash.
+pub fn refresh_rooms(app: &AppWindow, state: &AppState) {
+    let now = now_millis();
+    let items: Vec<EphemeralRoomItem> = with_book(state, |book| {
+        book.prune(now);
+        book.rooms_newest_first()
+            .into_iter()
+            .map(|record| {
+                let (status, revocable) = match record.state {
+                    EphemeralRoomState::Active => (
+                        tr(state, "Live — one scan left", "Live — একবার স্ক্যান বাকি"),
+                        true,
+                    ),
+                    EphemeralRoomState::Redeemed => (
+                        tr(state, "Redeemed — QR burned", "স্ক্যান হয়ে গেছে — QR পুড়ে গেছে"),
+                        false,
+                    ),
+                    EphemeralRoomState::Revoked => {
+                        (tr(state, "Revoked — QR dead", "বাতিল — QR মরে গেছে"), false)
+                    }
+                };
+                EphemeralRoomItem {
+                    id: SharedString::from(record.room_id.to_string()),
+                    pseudonym: SharedString::from(record.pseudonym.clone()),
+                    status: SharedString::from(status),
+                    detail: SharedString::from(room_detail(state, record.expires_millis, now)),
+                    revocable,
+                }
+            })
+            .collect()
+    });
+    app.set_ephemeral_rooms(ModelRc::new(VecModel::from(items)));
+}
+
+/// If the QR currently shown in the panel is a room that was
+/// just killed, restore the permanent invite QR — never keep
+/// displaying a dead (or worse, still-copyable) room QR.
+fn restore_permanent_if_showing(app: &AppWindow, killed: Option<Uuid>) {
+    let showing = app.get_invite_text().to_string();
+    let showing_killed = EphemeralRoomInvite::parse(&showing, now_millis())
+        .is_ok_and(|invite| killed.is_none_or(|room_id| invite.room_id == room_id));
+    if showing_killed && let Some(permanent) = permanent_invite() {
+        if let Some(png) = invite_qr_png(&permanent) {
+            app.set_invite_qr_image(
+                slint::Image::load_from_data(&png, Some("png")).unwrap_or_default(),
+            );
+        }
+        app.set_invite_text(SharedString::from(permanent));
+    }
+}
+
+/// Wire the "One-time room QR" button in the My QR panel,
+/// plus the rooms list: refresh, per-room revoke and the
+/// revoke-all panic button.
+pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_create_ephemeral_room(move || {
+        let Some(app) = weak.upgrade() else {
+            return;
+        };
+        // Picker value in seconds; validated as a preset in
+        // `issue_room_qr`, never trusted blindly.
+        let ttl_millis = u64::try_from(app.get_ephemeral_room_ttl_secs())
+            .unwrap_or(0)
+            .saturating_mul(1_000);
+        match issue_room_qr(&state_clone, &app.get_invite_text(), ttl_millis) {
+            Ok((qr_text, pseudonym)) => {
+                if let Some(png) = invite_qr_png(&qr_text) {
+                    app.set_invite_qr_image(
+                        slint::Image::load_from_data(&png, Some("png")).unwrap_or_default(),
+                    );
+                }
+                app.set_invite_text(SharedString::from(qr_text));
+                app.set_qr_scan_status(SharedString::from(format!(
+                    "{} {} — {} ({pseudonym})",
+                    tr(&state_clone, "One-time room QR: valid", "একবারের রুম QR: বৈধ"),
+                    ttl_label(&state_clone, ttl_millis),
+                    tr(
+                        &state_clone,
+                        "one scan only. The scanner still learns your invite inside; the QR itself dies after use.",
+                        "একবারই স্ক্যান হবে। স্ক্যানকারী ভেতরের invite পাবেন; QR-টা ব্যবহারের পর মরে যাবে।",
+                    )
+                )));
+            }
+            Err(message) => show_error(&weak, &message),
+        }
+        if let Some(app) = weak.upgrade() {
+            refresh_rooms(&app, &state_clone);
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_refresh_ephemeral_rooms(move || {
+        if let Some(app) = weak.upgrade() {
+            refresh_rooms(&app, &state_clone);
+        }
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_revoke_ephemeral_room(move |room_id| {
+        let Some(app) = weak.upgrade() else {
+            return;
+        };
+        let Ok(room_id) = room_id.parse::<Uuid>() else {
+            return;
+        };
+        let revoked = with_book(&state_clone, |book| book.revoke(room_id));
+        if revoked {
+            restore_permanent_if_showing(&app, Some(room_id));
+            app.set_qr_scan_status(SharedString::from(tr(
+                &state_clone,
+                "Room revoked — every copy of that QR is now worthless.",
+                "রুম বাতিল — ওই QR-এর সব কপি এখন অকেজো।",
+            )));
+        }
+        refresh_rooms(&app, &state_clone);
+    });
+
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_revoke_all_ephemeral_rooms(move || {
+        let Some(app) = weak.upgrade() else {
+            return;
+        };
+        let revoked = with_book(&state_clone, |book| book.revoke_all_live(now_millis()));
+        if revoked > 0 {
+            restore_permanent_if_showing(&app, None);
+            app.set_qr_scan_status(SharedString::from(format!(
+                "{revoked} {}",
+                tr(
+                    &state_clone,
+                    "live room(s) revoked — every copy of those QRs is now worthless.",
+                    "live রুম বাতিল — ওই QR-গুলোর সব কপি এখন অকেজো।",
+                )
+            )));
+        }
+        refresh_rooms(&app, &state_clone);
+    });
+
+    // First paint: rooms issued in an earlier session (book
+    // is persisted) must be listed/revocable immediately.
+    refresh_rooms(app, state);
+}

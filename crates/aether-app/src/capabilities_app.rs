@@ -1,0 +1,128 @@
+//! Peer capability negotiation wiring.
+//!
+//! Advertisements ride the ratchet custom-frame channel
+//! (`capabilities` kind, see `aether_messaging::capabilities`)
+//! and are stored in the encrypted store (`app_state` key
+//! `peer_capabilities`) — never a plaintext side file.
+//!
+//! When we learn a peer's set we reply with ours once per
+//! learned update, so both sides converge after contact
+//! accept without a request/response ping-pong: a reply is
+//! only sent when the peer's record actually changed, and
+//! stale replays change nothing, so the exchange terminates.
+//!
+//! Feature senders gate on [`gate`]: `Unsupported` must warn
+//! or block (an old peer would silently ignore the frame and
+//! the sender would believe a protection exists that does
+//! not), `Unknown` is baseline behaviour surfaced honestly.
+
+use std::sync::Arc;
+
+use aether_messaging::capabilities::{
+    CAPABILITIES_FRAME_KIND, CapabilityFrame, CapabilityGate, PeerCapabilityBook,
+};
+use aether_messaging::envelope::CustomFrame;
+use tracing::warn;
+use uuid::Uuid;
+
+use crate::{AppState, NodeRequest, now_millis};
+
+/// Encrypted-store key for the peer capability book.
+const BOOK_KEY: &str = "peer_capabilities";
+
+fn load_book(state: &AppState) -> PeerCapabilityBook {
+    match state.store.get_app_state::<PeerCapabilityBook>(BOOK_KEY) {
+        Ok(Some(book)) => book,
+        Ok(None) => PeerCapabilityBook::default(),
+        Err(e) => {
+            warn!("could not load peer capabilities: {e}");
+            PeerCapabilityBook::default()
+        }
+    }
+}
+
+/// Negotiation verdict for `feature` with `peer`.
+pub(crate) fn gate(state: &AppState, peer: &str, feature: &str) -> CapabilityGate {
+    load_book(state).gate(peer, feature)
+}
+
+/// Peer's advertised app version, if known (honest UI:
+/// "peer is on an older version" instead of a guess).
+pub(crate) fn peer_app_version(state: &AppState, peer: &str) -> Option<String> {
+    load_book(state).get(peer).map(|f| f.app_version.clone())
+}
+
+/// Send this build's advertisement to a peer in a
+/// conversation. Best-effort: no known address, no send.
+pub(crate) fn send_advertisement(state: &Arc<AppState>, conversation_id: Uuid, peer: &str) {
+    let Some(addr) = state.peer_addr(peer) else {
+        return;
+    };
+    let frame = CapabilityFrame::local(
+        env!("CARGO_PKG_VERSION"),
+        i64::try_from(now_millis()).unwrap_or(i64::MAX),
+    );
+    if let Ok(custom) = frame.to_custom_frame() {
+        let _ = state.node_tx.try_send(NodeRequest::SendCustom {
+            addr,
+            conversation_id,
+            frame: custom,
+        });
+    }
+}
+
+/// The direct conversation with `peer`, if one exists.
+fn direct_conversation_for(state: &AppState, peer: &str) -> Option<Uuid> {
+    state
+        .store
+        .list_conversations()
+        .ok()?
+        .into_iter()
+        .find_map(|c| {
+            (c.kind == "direct" && c.members.iter().any(|m| m == peer))
+                .then(|| Uuid::parse_str(&c.id).ok())
+                .flatten()
+        })
+}
+
+/// Handle an incoming custom frame; `true` when it was a
+/// capability advertisement (valid or malformed — either way
+/// it must not fall through to other handlers).
+pub(crate) fn handle_frame(state: &Arc<AppState>, peer: &str, custom: &CustomFrame) -> bool {
+    if custom.kind != CAPABILITIES_FRAME_KIND {
+        return false;
+    }
+    match CapabilityFrame::from_custom_frame(custom) {
+        Ok(Some(frame)) => {
+            let mut book = load_book(state);
+            if book.record(peer, frame) {
+                if let Err(e) = state.store.put_app_state(BOOK_KEY, &book) {
+                    warn!("could not persist peer capabilities: {e}");
+                }
+                // Converge: reply with our set once per learned
+                // update. Stale replays record nothing, so this
+                // cannot ping-pong.
+                if let Some(conversation_id) = direct_conversation_for(state, peer) {
+                    send_advertisement(state, conversation_id, peer);
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(e) => warn!("bad capability frame from {peer}: {e}"),
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use aether_messaging::capabilities::LOCAL_CAPABILITIES;
+
+    #[test]
+    fn local_set_covers_gated_features() {
+        // Features other slices gate on must be advertised,
+        // or every peer would look Unsupported to us.
+        for feature in ["view_once", "disappearing_timer_sync", "group_typing"] {
+            assert!(LOCAL_CAPABILITIES.contains(&feature), "{feature}");
+        }
+    }
+}

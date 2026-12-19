@@ -149,6 +149,11 @@ pub enum NodePolicyReason {
 /// The device state the policy decides from. Defaults
 /// describe a desktop: no battery reported, unknown network,
 /// background, nothing urgent.
+///
+/// The bools are independent platform facts (charging,
+/// saver, metered, foreground, call, pending), not states of
+/// one machine, so `struct_excessive_bools` is allowed here.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodePowerContext {
     /// Charge level, 0–100 (clamped). `None` means the
@@ -345,7 +350,7 @@ impl BatteryNodePolicy {
 
         if context.network == NodeNetwork::Offline {
             reasons.push(NodePolicyReason::Offline);
-            return self.build(NodeMode::Offline, context, reasons);
+            return Self::build(NodeMode::Offline, context, reasons);
         }
 
         // Battery first: it sets the ceiling on activity.
@@ -422,11 +427,10 @@ impl BatteryNodePolicy {
             reasons.push(NodePolicyReason::PendingOutbound);
         }
 
-        self.build(mode, context, reasons)
+        Self::build(mode, context, reasons)
     }
 
     fn build(
-        &self,
         mode: NodeMode,
         context: &NodePowerContext,
         reasons: Vec<NodePolicyReason>,
@@ -707,8 +711,8 @@ mod tests {
         let base = Duration::from_secs(900);
         for seed in 0..64_u64 {
             let jittered = jittered_interval(base, seed);
-            assert!(jittered >= Duration::from_millis(810_000));
-            assert!(jittered <= Duration::from_millis(990_000));
+            assert!(jittered >= Duration::from_secs(810));
+            assert!(jittered <= Duration::from_secs(990));
             assert_eq!(jittered, jittered_interval(base, seed));
         }
         // Different seeds actually spread.

@@ -21,6 +21,7 @@ public class NotificationOpenActivity extends Activity {
     private static final String TAG = "aether-push";
 
     private static native void nativeOnNotificationOpen(String conversationId);
+    private static native void nativeOnNotificationOpenCalls();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -40,7 +41,18 @@ public class NotificationOpenActivity extends Activity {
         String conversationId = intent == null
                 ? null
                 : intent.getStringExtra(PushNotifications.EXTRA_CONVERSATION_ID);
+        boolean openCalls = intent != null
+                && intent.getBooleanExtra(PushNotifications.EXTRA_OPEN_CALLS, false);
         boolean rustTookIt = false;
+        if (openCalls) {
+            try {
+                nativeOnNotificationOpenCalls();
+                rustTookIt = true;
+            } catch (UnsatisfiedLinkError e) {
+                Log.i(TAG, "missed-call open before Rust init; using launch extra");
+            }
+            PushNotifications.cancelAllMissedCallNotifications(this);
+        }
         if (conversationId != null && !conversationId.isEmpty()) {
             try {
                 nativeOnNotificationOpen(conversationId);
@@ -56,6 +68,9 @@ public class NotificationOpenActivity extends Activity {
         if (launch != null) {
             if (!rustTookIt && conversationId != null) {
                 launch.putExtra(PushNotifications.EXTRA_CONVERSATION_ID, conversationId);
+            }
+            if (!rustTookIt && openCalls) {
+                launch.putExtra(PushNotifications.EXTRA_OPEN_CALLS, true);
             }
             launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
                     | Intent.FLAG_ACTIVITY_SINGLE_TOP);

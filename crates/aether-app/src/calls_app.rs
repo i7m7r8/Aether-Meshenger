@@ -24,7 +24,7 @@ use aether_messaging::call_history::{
     derive_outcome,
 };
 use slint::{ModelRc, SharedString, VecModel};
-use tracing::warn;
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::{
@@ -233,7 +233,7 @@ pub fn note_group_answered(state: &AppState, call_id: Uuid) {
 /// unknown or already finished — racing exit paths are
 /// expected and harmless.
 pub fn finish(state: &AppState, id: Uuid, reason: CallEndReason) {
-    {
+    let finished = {
         let Ok(mut history) = state.call_history.lock() else {
             return;
         };
@@ -263,9 +263,35 @@ pub fn finish(state: &AppState, id: Uuid, reason: CallEndReason) {
             ended_millis: now_millis(),
             seen: outcome != CallOutcome::Missed,
         };
-        history.book.record(record);
-    }
+        // Flood guard: a caller looping offer/hangup (or
+        // two callers superseding each other, or a group
+        // host invite/cancel looping) finishes a missed
+        // call every cycle. Coalesce those into the one
+        // unseen missed entry already in the book — no new
+        // record, no badge growth, no notification repost,
+        // no full-book re-encrypt per cycle. The call
+        // itself rang / waited exactly as before; only the
+        // history write is rate-limited.
+        if missed_coalesces(&history.book.entries(false), &record) {
+            info!(
+                "missed call from {} coalesced into recent history entry",
+                record.peer_id
+            );
+            return;
+        }
+        history.book.record(record.clone());
+        record
+    };
     save_book(state);
+    match finished.outcome {
+        CallOutcome::Missed => notify_missed(state, &finished),
+        // Talking to them settles any earlier missed-call
+        // notification from the same caller / group.
+        CallOutcome::Completed => {
+            cancel_missed_notification(state, &finished.peer_id, finished.group_id);
+        }
+        _ => {}
+    }
 }
 
 /// Finish the live 1:1 call with this peer, if any.
@@ -306,9 +332,119 @@ pub fn finish_group(state: &AppState, reason: CallEndReason) {
     }
 }
 
+/// One busy auto-decline per caller / group per this
+/// window lands in history. A third caller is told busy
+/// (Hangup / Decline) on every attempt either way, but a
+/// client that re-offers in a loop — buggy or hostile —
+/// must not flood the 500-record book, the unseen badge
+/// and missed-call notifications with copies of what is
+/// one busy episode. A genuine redial inside the window
+/// while still busy merges into the same missed entry.
+pub const BUSY_MISSED_DEDUPE_WINDOW_MILLIS: u64 = 60_000;
+
+/// Window in which repeat missed calls from one caller /
+/// group coalesce into the first unseen entry (see
+/// [`missed_coalesces`]). Same minute as the busy dedupe:
+/// one missed episode, one history row, however the call
+/// ended — caller hangup, superseded by another caller,
+/// ring timeout, waiting expiry, group invite cancelled.
+pub const MISSED_COALESCE_WINDOW_MILLIS: u64 = BUSY_MISSED_DEDUPE_WINDOW_MILLIS;
+
+/// Most missed records (all callers together) that land in
+/// the book inside one coalesce window. Twenty distinct
+/// callers missing us inside a minute is already beyond
+/// human; past it, further missed writes are dropped so
+/// a many-identity flood cannot evict the whole
+/// 500-record history or stack the badge. Calls still
+/// ring / wait / busy-decline exactly as before.
+pub const MAX_MISSED_RECORDS_PER_WINDOW: usize = 20;
+
+/// Whether a just-finished incoming missed record should
+/// coalesce into history instead of landing as a new row:
+///
+/// - the same call id is already recorded (a replayed /
+///   re-sent invite must never reset `seen` and resurrect
+///   the badge), or
+/// - an *unseen* missed record from the same caller /
+///   group with the same media started inside
+///   [`MISSED_COALESCE_WINDOW_MILLIS`] (an offer/hangup
+///   loop is one missed episode; if the user has already
+///   seen the earlier entry, a new attempt is news again
+///   and records + notifies normally), or
+/// - [`MAX_MISSED_RECORDS_PER_WINDOW`] missed records
+///   already landed inside the window (many-identity
+///   flood cap).
+///
+/// Anything that is not an incoming missed call never
+/// coalesces: completed / declined / outgoing history is
+/// user-paced and always records.
+#[must_use]
+pub fn missed_coalesces(records: &[&CallRecord], candidate: &CallRecord) -> bool {
+    if candidate.direction != HistoryDirection::Incoming || candidate.outcome != CallOutcome::Missed
+    {
+        return false;
+    }
+    let mut recent_missed = 0_usize;
+    for record in records {
+        if record.id == candidate.id {
+            return true;
+        }
+        if record.direction != HistoryDirection::Incoming
+            || record.outcome != CallOutcome::Missed
+            || candidate
+                .started_millis
+                .saturating_sub(record.started_millis)
+                >= MISSED_COALESCE_WINDOW_MILLIS
+        {
+            continue;
+        }
+        recent_missed += 1;
+        if !record.seen
+            && record.peer_id == candidate.peer_id
+            && record.group_id == candidate.group_id
+            && record.media == candidate.media
+        {
+            return true;
+        }
+    }
+    recent_missed >= MAX_MISSED_RECORDS_PER_WINDOW
+}
+
+/// Whether a busy-missed record would duplicate one
+/// already in the book: the same call id (a group invite
+/// re-sent after its busy decline — re-recording it used
+/// to reset `seen`, resurrecting the badge for a call the
+/// user had already looked at), or an incoming missed
+/// record from the same caller / group started inside
+/// [`BUSY_MISSED_DEDUPE_WINDOW_MILLIS`] (a 1:1 third
+/// caller has no call id on the wire, so each re-offer
+/// arrived with a fresh UUID and landed as a new missed
+/// call every time).
+#[must_use]
+pub fn busy_missed_is_duplicate(
+    records: &[&CallRecord],
+    id: Uuid,
+    peer_id: &str,
+    group_id: Option<Uuid>,
+    now_millis: u64,
+) -> bool {
+    records.iter().any(|record| {
+        record.id == id
+            || (record.direction == HistoryDirection::Incoming
+                && record.outcome == CallOutcome::Missed
+                && record.peer_id == peer_id
+                && record.group_id == group_id
+                && now_millis.saturating_sub(record.started_millis)
+                    < BUSY_MISSED_DEDUPE_WINDOW_MILLIS)
+    })
+}
+
 /// Record a call that never became live here: an incoming
-/// call auto-declined because we were busy. Signal shows
-/// it as missed, and so do we.
+/// call auto-declined because we were busy (a third
+/// caller while one call is live and another waits, or a
+/// group invite in the same spot). Signal shows it as
+/// missed, and so do we — once per busy episode, see
+/// [`busy_missed_is_duplicate`].
 pub fn record_busy_missed(
     state: &AppState,
     id: Uuid,
@@ -318,22 +454,35 @@ pub fn record_busy_missed(
     media: HistoryMedia,
 ) {
     let now = now_millis();
+    let record = CallRecord {
+        id,
+        peer_id: peer_id.to_string(),
+        display_name: display_name.to_string(),
+        group_id,
+        direction: HistoryDirection::Incoming,
+        media,
+        outcome: CallOutcome::Missed,
+        started_millis: now,
+        connected_millis: None,
+        ended_millis: now,
+        seen: false,
+    };
+    // Per-caller busy dedupe, plus the shared missed
+    // flood guard (same-id replay + many-identity cap).
+    let duplicate = state.call_history.lock().is_ok_and(|history| {
+        let entries = history.book.entries(false);
+        busy_missed_is_duplicate(&entries, id, peer_id, group_id, now)
+            || missed_coalesces(&entries, &record)
+    });
+    if duplicate {
+        info!("busy call from {peer_id} already in history as missed; not recording again");
+        return;
+    }
     if let Ok(mut history) = state.call_history.lock() {
-        history.book.record(CallRecord {
-            id,
-            peer_id: peer_id.to_string(),
-            display_name: display_name.to_string(),
-            group_id,
-            direction: HistoryDirection::Incoming,
-            media,
-            outcome: CallOutcome::Missed,
-            started_millis: now,
-            connected_millis: None,
-            ended_millis: now,
-            seen: false,
-        });
+        history.book.record(record.clone());
     }
     save_book(state);
+    notify_missed(state, &record);
 }
 
 /// Unseen missed count for the Calls tab badge.
@@ -342,6 +491,87 @@ pub fn unseen_missed(state: &AppState) -> i32 {
     state.call_history.lock().map_or(0, |history| {
         i32::try_from(history.book.unseen_missed_count()).unwrap_or(i32::MAX)
     })
+}
+
+/// Unseen missed count for one caller / group (the
+/// notification badge / "N missed calls" body).
+fn unseen_missed_for(state: &AppState, peer_id: &str, group_id: Option<Uuid>) -> u32 {
+    state.call_history.lock().map_or(0, |history| {
+        let count = history
+            .book
+            .entries(true)
+            .into_iter()
+            .filter(|record| {
+                !record.seen
+                    && match group_id {
+                        Some(group) => record.group_id == Some(group),
+                        None => record.group_id.is_none() && record.peer_id == peer_id,
+                    }
+            })
+            .count();
+        u32::try_from(count).unwrap_or(u32::MAX)
+    })
+}
+
+/// Post (or replace) the missed-call notification for a
+/// record that just landed as missed.
+fn notify_missed(state: &AppState, record: &CallRecord) {
+    let count = unseen_missed_for(state, &record.peer_id, record.group_id);
+    crate::push::notify_missed_call(
+        state,
+        &record.peer_id,
+        record.group_id,
+        &record_name(state, record),
+        record.media == HistoryMedia::Video,
+        count,
+    );
+}
+
+/// Cancel one caller / group's missed-call notification.
+pub fn cancel_missed_notification(state: &AppState, peer_id: &str, group_id: Option<Uuid>) {
+    state.push.cancel_missed_call(aether_push::missed_call_key(
+        peer_id,
+        &group_id.map_or_else(String::new, |id| id.to_string()),
+    ));
+}
+
+/// Mark missed calls seen: all of them (`peer_id` empty and
+/// no group), or only one caller / group's (notification
+/// Call back / Message). Returns how many changed.
+pub fn mark_missed_seen(state: &AppState, peer_id: &str, group_id: Option<Uuid>) -> usize {
+    // The book only exposes mark-all; per-caller marking goes
+    // through remove + re-record so the core API stays small.
+    let changed: Vec<CallRecord> = state
+        .call_history
+        .lock()
+        .map(|history| {
+            history
+                .book
+                .entries(true)
+                .into_iter()
+                .filter(|record| {
+                    !record.seen
+                        && (peer_id.is_empty() && group_id.is_none()
+                            || match group_id {
+                                Some(group) => record.group_id == Some(group),
+                                None => record.group_id.is_none() && record.peer_id == peer_id,
+                            })
+                })
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    if changed.is_empty() {
+        return 0;
+    }
+    if let Ok(mut history) = state.call_history.lock() {
+        for mut record in changed.iter().cloned() {
+            record.seen = true;
+            history.book.record(record);
+        }
+    }
+    save_book(state);
+    changed.len()
 }
 
 /// Display name for a record: current contact / group name
@@ -481,6 +711,7 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
             history.book.mark_all_seen();
         }
         save_book(&state_clone);
+        state_clone.push.cancel_all_missed_calls();
         if let Some(app) = weak.upgrade() {
             refresh_calls(&app, &state_clone);
         }
@@ -502,6 +733,7 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
             history.book.clear();
         }
         save_book(&state_clone);
+        state_clone.push.cancel_all_missed_calls();
         if let Some(app) = weak.upgrade() {
             refresh_calls(&app, &state_clone);
         }
@@ -511,10 +743,26 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
     let state_clone = state.clone();
     app.on_delete_call_record(move |id| {
         if let Ok(id) = id.as_str().parse::<Uuid>() {
+            let removed: Option<CallRecord> =
+                state_clone.call_history.lock().ok().and_then(|history| {
+                    history
+                        .book
+                        .entries(false)
+                        .into_iter()
+                        .find(|record| record.id == id)
+                        .cloned()
+                });
             if let Ok(mut history) = state_clone.call_history.lock() {
                 history.book.remove(id);
             }
             save_book(&state_clone);
+            if let Some(record) = removed {
+                if record.outcome.is_missed()
+                    && unseen_missed_for(&state_clone, &record.peer_id, record.group_id) == 0
+                {
+                    cancel_missed_notification(&state_clone, &record.peer_id, record.group_id);
+                }
+            }
         }
         if let Some(app) = weak.upgrade() {
             refresh_calls(&app, &state_clone);
@@ -575,6 +823,10 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
     app.on_history_call(move |peer_id, group_id, video| {
         let peer_id = peer_id.to_string();
         let group = group_id.as_str().parse::<Uuid>().ok();
+        // Calling back settles that caller / group's missed
+        // notification and badge.
+        mark_missed_seen(&state_clone, &peer_id, group);
+        cancel_missed_notification(&state_clone, &peer_id, group);
         let weak_for_done = weak.clone();
         let state_for_done = state_clone.clone();
         let state_for_work = state_clone.clone();
@@ -600,4 +852,211 @@ pub fn wire(app: &AppWindow, state: &Arc<AppState>) {
             },
         );
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        BUSY_MISSED_DEDUPE_WINDOW_MILLIS, MAX_MISSED_RECORDS_PER_WINDOW,
+        MISSED_COALESCE_WINDOW_MILLIS, busy_missed_is_duplicate, missed_coalesces,
+    };
+    use aether_messaging::call_history::{CallOutcome, CallRecord, HistoryDirection, HistoryMedia};
+    use uuid::Uuid;
+
+    fn missed(id: u128, peer_id: &str, group_id: Option<Uuid>, started_millis: u64) -> CallRecord {
+        CallRecord {
+            id: Uuid::from_u128(id),
+            peer_id: peer_id.to_string(),
+            display_name: "Peer".to_string(),
+            group_id,
+            direction: HistoryDirection::Incoming,
+            media: HistoryMedia::Audio,
+            outcome: CallOutcome::Missed,
+            started_millis,
+            connected_millis: None,
+            ended_millis: started_millis,
+            seen: true,
+        }
+    }
+
+    #[test]
+    fn third_caller_reoffers_land_once_in_history() {
+        let group = Uuid::from_u128(42);
+        let records = vec![
+            missed(1, "dave", None, 100_000),
+            missed(2, "erin", Some(group), 100_000),
+        ];
+        let refs: Vec<&CallRecord> = records.iter().collect();
+        // Same group call id re-sent after its busy
+        // decline: duplicate however long ago (and the
+        // seen flag on the original must survive).
+        assert!(busy_missed_is_duplicate(
+            &refs,
+            Uuid::from_u128(2),
+            "erin",
+            Some(group),
+            100_000 + BUSY_MISSED_DEDUPE_WINDOW_MILLIS * 10,
+        ));
+        // 1:1 third caller re-offering inside the window
+        // with a fresh id: one busy episode, one record.
+        assert!(busy_missed_is_duplicate(
+            &refs,
+            Uuid::from_u128(99),
+            "dave",
+            None,
+            100_000 + BUSY_MISSED_DEDUPE_WINDOW_MILLIS - 1,
+        ));
+        // After the window a redial is a new missed call.
+        assert!(!busy_missed_is_duplicate(
+            &refs,
+            Uuid::from_u128(99),
+            "dave",
+            None,
+            100_000 + BUSY_MISSED_DEDUPE_WINDOW_MILLIS,
+        ));
+        // A different caller, or the same host in a
+        // different group, is never deduped away.
+        assert!(!busy_missed_is_duplicate(
+            &refs,
+            Uuid::from_u128(99),
+            "frank",
+            None,
+            100_001,
+        ));
+        assert!(!busy_missed_is_duplicate(
+            &refs,
+            Uuid::from_u128(99),
+            "erin",
+            Some(Uuid::from_u128(43)),
+            100_001,
+        ));
+        assert!(!busy_missed_is_duplicate(
+            &refs,
+            Uuid::from_u128(99),
+            "erin",
+            None,
+            100_001,
+        ));
+    }
+
+    #[test]
+    fn only_incoming_missed_records_dedupe() {
+        let mut completed = missed(1, "dave", None, 100_000);
+        completed.outcome = CallOutcome::Completed;
+        let mut outgoing = missed(2, "dave", None, 100_000);
+        outgoing.direction = HistoryDirection::Outgoing;
+        outgoing.outcome = CallOutcome::NoAnswer;
+        let records = vec![completed, outgoing];
+        let refs: Vec<&CallRecord> = records.iter().collect();
+        // Talking to Dave a moment ago, or calling him,
+        // never swallows a busy-missed record for his
+        // new attempt.
+        assert!(!busy_missed_is_duplicate(
+            &refs,
+            Uuid::from_u128(99),
+            "dave",
+            None,
+            100_001,
+        ));
+    }
+
+    #[test]
+    fn missed_loop_coalesces_into_unseen_entry() {
+        let group = Uuid::from_u128(42);
+        let mut first = missed(1, "dave", None, 100_000);
+        first.seen = false;
+        let mut group_first = missed(2, "erin", Some(group), 100_000);
+        group_first.seen = false;
+        let records = vec![first, group_first];
+        let refs: Vec<&CallRecord> = records.iter().collect();
+        // Offer/hangup loop, supersede loop, group
+        // invite/cancel loop: same caller / group, same
+        // media, inside the window, still unseen.
+        assert!(missed_coalesces(&refs, &missed(99, "dave", None, 100_500)));
+        assert!(missed_coalesces(
+            &refs,
+            &missed(98, "erin", Some(group), 100_500)
+        ));
+        // A video attempt after an audio miss is a
+        // different signal; a different caller or group
+        // is never coalesced away.
+        let mut video = missed(97, "dave", None, 100_500);
+        video.media = HistoryMedia::Video;
+        assert!(!missed_coalesces(&refs, &video));
+        assert!(!missed_coalesces(
+            &refs,
+            &missed(96, "frank", None, 100_500)
+        ));
+        assert!(!missed_coalesces(
+            &refs,
+            &missed(95, "erin", Some(Uuid::from_u128(43)), 100_500)
+        ));
+        // After the window a redial is a new missed call.
+        assert!(!missed_coalesces(
+            &refs,
+            &missed(94, "dave", None, 100_000 + MISSED_COALESCE_WINDOW_MILLIS)
+        ));
+    }
+
+    #[test]
+    fn seen_missed_entry_never_swallows_a_new_attempt() {
+        // The user already looked at the earlier miss:
+        // a new attempt inside the window is news again
+        // (records + notifies), only the unseen entry
+        // absorbs a loop.
+        let records = vec![missed(1, "dave", None, 100_000)];
+        let refs: Vec<&CallRecord> = records.iter().collect();
+        assert!(!missed_coalesces(&refs, &missed(99, "dave", None, 100_500)));
+        // But the same call id replayed never re-records,
+        // however long ago and seen or not: re-recording
+        // would reset `seen` and resurrect the badge.
+        assert!(missed_coalesces(
+            &refs,
+            &missed(
+                1,
+                "dave",
+                None,
+                100_000 + MISSED_COALESCE_WINDOW_MILLIS * 10
+            )
+        ));
+    }
+
+    #[test]
+    fn many_identity_missed_flood_hits_the_window_cap() {
+        let records: Vec<CallRecord> = (0..MAX_MISSED_RECORDS_PER_WINDOW)
+            .map(|i| {
+                let mut record = missed(1000 + i as u128, "peer", None, 100_000);
+                record.peer_id = format!("peer-{i}");
+                record.seen = false;
+                record
+            })
+            .collect();
+        let refs: Vec<&CallRecord> = records.iter().collect();
+        // One more distinct caller inside the window:
+        // dropped from history so the flood cannot evict
+        // the book or stack the badge.
+        assert!(missed_coalesces(
+            &refs,
+            &missed(99, "one-more", None, 100_500)
+        ));
+        // Outside the window the cap resets.
+        assert!(!missed_coalesces(
+            &refs,
+            &missed(
+                99,
+                "one-more",
+                None,
+                100_000 + MISSED_COALESCE_WINDOW_MILLIS
+            )
+        ));
+        // Non-missed / outgoing candidates never coalesce,
+        // even at the cap: user-paced history always lands.
+        let mut completed = missed(98, "one-more", None, 100_500);
+        completed.outcome = CallOutcome::Completed;
+        assert!(!missed_coalesces(&refs, &completed));
+        let mut outgoing = missed(97, "one-more", None, 100_500);
+        outgoing.direction = HistoryDirection::Outgoing;
+        outgoing.outcome = CallOutcome::NoAnswer;
+        assert!(!missed_coalesces(&refs, &outgoing));
+    }
 }

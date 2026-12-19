@@ -149,6 +149,31 @@ pub fn presence_privacy(state: &AppState) -> PresencePrivacy {
     }
 }
 
+/// Presence for the pre-call readiness check: same
+/// privacy-gated status as the header label, mapped to the
+/// readiness enum. Privacy-hidden reads `Unknown`, never
+/// "offline" — the check warns, it does not block.
+pub fn readiness_presence(
+    state: &AppState,
+    peer_id: &str,
+) -> crate::call_readiness_app::PeerPresence {
+    use crate::call_readiness_app::PeerPresence;
+    let Ok(tracker) = state.presence_tracker.lock() else {
+        return PeerPresence::Unknown;
+    };
+    match tracker.status_with_privacy(
+        peer_id,
+        now_millis(),
+        presence_privacy(state),
+        peer_is_accepted_contact(state, peer_id),
+    ) {
+        PresenceStatus::Online => PeerPresence::Online,
+        PresenceStatus::Away => PeerPresence::Away,
+        PresenceStatus::LastSeen(_) => PeerPresence::LastSeen,
+        PresenceStatus::Unknown => PeerPresence::Unknown,
+    }
+}
+
 fn peer_is_accepted_contact(state: &AppState, peer_id: &str) -> bool {
     state
         .contact_book
@@ -256,6 +281,12 @@ pub fn handle_frame(
             .is_ok_and(|mut tracker| tracker.record(peer, &frame, now_millis()));
         if recorded {
             save_presence(state);
+            // Peer is reachable again: drop any adaptive
+            // delivery retry gate so queued mail flushes on
+            // the next cycle, not after a learned delay.
+            if frame.state == PresenceState::Online {
+                crate::delivery_planner_app::clear_gate(state, peer);
+            }
             // Targeted: patch only this peer's presence on
             // its chat rows / the open header, and only when
             // the rendered value changed. A repeat heartbeat
@@ -347,6 +378,10 @@ fn on_contact_outcome(
         } => {
             ensure_conversation(state, &conversation_id.to_string(), &peer_id);
             send_presence_heartbeats(state, PresenceState::Online);
+            // Advertise our feature set so the peer can gate
+            // negotiated features honestly; their reply (on
+            // learned update) converges both sides.
+            crate::capabilities_app::send_advertisement(state, conversation_id, &peer_id);
         }
         ContactOutcome::Declined { .. }
         | ContactOutcome::Blocked { .. }

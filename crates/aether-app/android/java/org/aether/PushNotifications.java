@@ -61,8 +61,20 @@ public class PushNotifications {
     /** Group key every conversation notification belongs to. */
     public static final String MESSAGE_GROUP_KEY = "aether-messages-group";
 
+    /** Notification channel id for missed-call notifications. */
+    public static final String CALL_CHANNEL_ID = "aether-calls";
+
     /** Intent extra carrying the conversation id to open. */
     public static final String EXTRA_CONVERSATION_ID = "org.aether.CONVERSATION_ID";
+
+    /** Intent extras for missed-call actions / tap. */
+    public static final String EXTRA_PEER_ID = "org.aether.PEER_ID";
+    public static final String EXTRA_GROUP_ID = "org.aether.GROUP_ID";
+    public static final String EXTRA_VIDEO = "org.aether.VIDEO";
+    public static final String EXTRA_OPEN_CALLS = "org.aether.OPEN_CALLS";
+
+    /** Tag prefix for missed-call notifications. */
+    public static final String MISSED_TAG_PREFIX = "missed:";
 
     private static final int SUMMARY_NOTIFICATION_ID = 3;
     private static final String PENDING_ACTIONS_FILE = "pending-notification-actions.tsv";
@@ -78,6 +90,37 @@ public class PushNotifications {
             return 2;
         }
         return 1000 + (conversationId.hashCode() & 0x3fffffff) % 1_000_000;
+    }
+
+    /** Stable missed-call notification id for one caller/group key. */
+    public static int missedNotificationIdFor(String key) {
+        if (key == null) {
+            return 4;
+        }
+        return 2_000_000 + (key.hashCode() & 0x3fffffff) % 1_000_000;
+    }
+
+    /** Missed-call key: group wins over peer, as in Rust. */
+    public static String missedKey(String peerId, String groupId) {
+        if (groupId != null && !groupId.isEmpty()) {
+            return "group:" + groupId;
+        }
+        return "peer:" + (peerId == null ? "" : peerId);
+    }
+
+    private static void createCallChannel(Context context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            return;
+        }
+        NotificationChannel channel = new NotificationChannel(
+                CALL_CHANNEL_ID, "Missed calls",
+                NotificationManager.IMPORTANCE_DEFAULT);
+        channel.setDescription("Missed aether calls");
+        channel.setShowBadge(true);
+        NotificationManager manager = context.getSystemService(NotificationManager.class);
+        if (manager != null) {
+            manager.createNotificationChannel(channel);
+        }
     }
 
     private static void createMessageChannel(Context context) {
@@ -240,6 +283,143 @@ public class PushNotifications {
             Log.w(TAG, "posting message notification failed", e);
             return false;
         }
+    }
+
+    /**
+     * Show the Signal-style missed-call notification for one
+     * caller / group: replaced in place as more calls are
+     * missed, Call back (same media kind) + Message actions,
+     * tap opens the Calls tab. Labels arrive localised from
+     * Rust (EN/BN). Returns false when it could not be posted.
+     */
+    public static boolean showMissedCallNotification(
+            Context context, String title, String body, String peerId,
+            String groupId, boolean video, int count,
+            String callBackLabel, String messageLabel) {
+        if (context == null || title == null || body == null) {
+            return false;
+        }
+        createCallChannel(context);
+        NotificationManager manager =
+                (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (manager == null) {
+            return false;
+        }
+        String peer = peerId == null ? "" : peerId;
+        String group = groupId == null ? "" : groupId;
+        String key = missedKey(peer, group);
+        int notificationId = missedNotificationIdFor(key);
+
+        Intent open = new Intent(context, NotificationOpenActivity.class);
+        open.putExtra(EXTRA_OPEN_CALLS, true);
+        open.setData(Uri.parse("aether://calls/" + Uri.encode(key)));
+        open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        PendingIntent contentIntent = PendingIntent.getActivity(
+                context, notificationId, open,
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+
+        Notification.Builder builder = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                        ? new Notification.Builder(context, CALL_CHANNEL_ID)
+                        : new Notification.Builder(context))
+                .setContentTitle(title)
+                .setContentText(body)
+                .setSmallIcon(smallIcon(context))
+                .setCategory(Notification.CATEGORY_CALL)
+                .setVisibility(Notification.VISIBILITY_PRIVATE)
+                .setNumber(Math.max(1, count))
+                .setWhen(System.currentTimeMillis())
+                .setShowWhen(true)
+                .setAutoCancel(true)
+                .setContentIntent(contentIntent);
+
+        // Call back only when there is someone to dial: a group
+        // id, or a peer id. Message likewise needs a chat.
+        if (!group.isEmpty() || !peer.isEmpty()) {
+            Intent callBack = new Intent(context, NotificationActionReceiver.class)
+                    .setAction(NotificationActionReceiver.ACTION_CALL_BACK)
+                    .putExtra(EXTRA_PEER_ID, peer)
+                    .putExtra(EXTRA_GROUP_ID, group)
+                    .putExtra(EXTRA_VIDEO, video)
+                    .setData(Uri.parse("aether://call-back/" + Uri.encode(key)));
+            PendingIntent callBackPending = PendingIntent.getBroadcast(
+                    context, notificationId * 2, callBack,
+                    PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+            builder.addAction(new Notification.Action.Builder(
+                    video ? android.R.drawable.presence_video_online
+                            : android.R.drawable.sym_call_outgoing,
+                    callBackLabel, callBackPending).build());
+
+            Intent message = new Intent(context, NotificationActionReceiver.class)
+                    .setAction(NotificationActionReceiver.ACTION_MESSAGE)
+                    .putExtra(EXTRA_PEER_ID, peer)
+                    .putExtra(EXTRA_GROUP_ID, group)
+                    .setData(Uri.parse("aether://message/" + Uri.encode(key)));
+            PendingIntent messagePending = PendingIntent.getBroadcast(
+                    context, notificationId * 2 + 1, message,
+                    PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+            builder.addAction(new Notification.Action.Builder(
+                    android.R.drawable.sym_action_chat,
+                    messageLabel, messagePending).build());
+        }
+
+        try {
+            manager.notify(MISSED_TAG_PREFIX + key, notificationId, builder.build());
+            return true;
+        } catch (Exception e) {
+            Log.w(TAG, "posting missed-call notification failed", e);
+            return false;
+        }
+    }
+
+    /** Cancel one caller / group's missed-call notification. */
+    public static boolean cancelMissedCallNotification(Context context, String key) {
+        if (context == null || key == null) {
+            return false;
+        }
+        NotificationManager manager =
+                (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (manager == null) {
+            return false;
+        }
+        manager.cancel(MISSED_TAG_PREFIX + key, missedNotificationIdFor(key));
+        return true;
+    }
+
+    /** Cancel every missed-call notification (Calls tab seen). */
+    public static boolean cancelAllMissedCallNotifications(Context context) {
+        if (context == null) {
+            return false;
+        }
+        NotificationManager manager =
+                (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (manager == null) {
+            return false;
+        }
+        try {
+            for (StatusBarNotification active : manager.getActiveNotifications()) {
+                String tag = active.getTag();
+                if (tag != null && tag.startsWith(MISSED_TAG_PREFIX)) {
+                    manager.cancel(tag, active.getId());
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "cancelling missed-call notifications failed", e);
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Whether the launch intent asked for the Calls tab (cold
+     * start from a missed-call tap), consuming the extra.
+     */
+    public static boolean consumeLaunchOpenCalls(android.app.Activity activity) {
+        if (activity == null || activity.getIntent() == null) {
+            return false;
+        }
+        boolean open = activity.getIntent().getBooleanExtra(EXTRA_OPEN_CALLS, false);
+        activity.getIntent().removeExtra(EXTRA_OPEN_CALLS);
+        return open;
     }
 
     /**
