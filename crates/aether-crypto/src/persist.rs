@@ -181,7 +181,7 @@ fn hex_value(byte: u8) -> Option<u8> {
 }
 
 fn hex_decode(hex: &str) -> Option<Vec<u8>> {
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(hex.len() / 2);
@@ -304,10 +304,10 @@ impl IdentityStore {
         // The keychain key wins when it decrypts the file. When it does
         // not (for example the file was created with a passphrase before
         // a keychain became available), fall back to the passphrase.
-        if let Keychain::Key(key) = keychain_status(scope) {
-            if let Ok(plain) = decrypt(&key, &ciphertext, FILE_KEY_AAD) {
-                return Identity::from_bytes(&plain);
-            }
+        if let Keychain::Key(key) = keychain_status(scope)
+            && let Ok(plain) = decrypt(&key, &ciphertext, FILE_KEY_AAD)
+        {
+            return Identity::from_bytes(&plain);
         }
         let passphrase = passphrase.filter(|p| !p.is_empty()).ok_or_else(|| {
             CryptoError::Other(
