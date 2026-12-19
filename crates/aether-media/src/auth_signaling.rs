@@ -400,6 +400,12 @@ impl SignalingSender {
     pub fn offer_binding(&self) -> Option<[u8; 32]> {
         self.offer_binding
     }
+
+    /// Whether a hangup has been sealed in this direction.
+    #[must_use]
+    pub fn is_terminated(&self) -> bool {
+        self.terminated
+    }
 }
 
 /// Receiver half for one call direction. Owns the replay
@@ -591,6 +597,12 @@ impl SignalingReceiver {
         })
     }
 
+    /// Whether a hangup has been verified in this direction.
+    #[must_use]
+    pub fn is_terminated(&self) -> bool {
+        self.terminated
+    }
+
     fn check_state_and_binding(
         &self,
         envelope: &AuthenticatedSignaling,
@@ -740,6 +752,22 @@ fn validate_payload(payload: &CallSignaling) -> Result<()> {
             if json.is_empty() || json.len() > MAX_ICE_BYTES {
                 return Err(invalid("ICE candidate size out of range"));
             }
+            // A parseable candidate aimed at a disallowed
+            // address (loopback, metadata, multicast, a
+            // hostname) is refused here, before any signature
+            // work; `handle_ice_candidate` drops it again at
+            // the ICE agent as the second layer. Unparseable
+            // JSON is left for the stack to reject — it can
+            // never become a probe.
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(json) {
+                if let Some(candidate) = value.get("candidate").and_then(|c| c.as_str()) {
+                    if !candidate.is_empty()
+                        && !crate::webrtc::remote_ice_candidate_allowed(candidate)
+                    {
+                        return Err(invalid("ICE candidate address not allowed"));
+                    }
+                }
+            }
             Ok(())
         }
         CallSignaling::Hangup | CallSignaling::ScreenShare(_) => Ok(()),
@@ -753,8 +781,52 @@ fn validate_sdp(offer: &SdpOffer, expected_type: &str) -> Result<()> {
     if offer.sdp.is_empty() || offer.sdp.len() > MAX_SDP_BYTES {
         return Err(invalid("SDP size out of range"));
     }
-    if sdp_dtls_fingerprint(&offer.sdp).is_none() {
-        return Err(invalid("SDP without a valid DTLS fingerprint"));
+    let fingerprint = sdp_dtls_fingerprint(&offer.sdp)
+        .ok_or_else(|| invalid("SDP without a valid DTLS fingerprint"))?;
+    // Every fingerprint line must be that same SHA-256
+    // fingerprint: a second, different (or weaker-algorithm)
+    // fingerprint on another m-line would leave which DTLS
+    // identity is authenticated up to stack parsing order.
+    // SDES `a=crypto` is refused outright (key material in
+    // SDP is a downgrade from DTLS-SRTP), every m-line must
+    // be DTLS-SRTP, and inline candidates obey the same
+    // address policy as trickled ones.
+    let mut media_sections = 0usize;
+    for line in offer.sdp.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("a=fingerprint:") {
+            let Some((algorithm, value)) = rest.split_once(char::is_whitespace) else {
+                return Err(invalid("malformed SDP fingerprint"));
+            };
+            let hex: String = value
+                .trim()
+                .chars()
+                .filter(|c| *c != ':')
+                .collect::<String>()
+                .to_ascii_lowercase();
+            if !algorithm.eq_ignore_ascii_case("sha-256") || hex != fingerprint {
+                return Err(invalid("inconsistent SDP DTLS fingerprints"));
+            }
+        } else if line.starts_with("a=crypto:") {
+            return Err(invalid("SDP with SDES crypto is not accepted"));
+        } else if line.starts_with("a=candidate:") {
+            if !crate::webrtc::remote_ice_candidate_allowed(line) {
+                return Err(invalid("SDP candidate address not allowed"));
+            }
+        } else if let Some(rest) = line.strip_prefix("m=") {
+            media_sections += 1;
+            // m=<media> <port> <proto> <fmt>...
+            let proto = rest.split_whitespace().nth(2).unwrap_or_default();
+            let dtls_srtp =
+                proto.contains("SAVP") && (proto.contains("DTLS") || proto.contains("TLS"));
+            let dtls_sctp = proto.contains("DTLS") && proto.contains("SCTP");
+            if !dtls_srtp && !dtls_sctp {
+                return Err(invalid("SDP media section is not DTLS-SRTP"));
+            }
+        }
+    }
+    if media_sections == 0 {
+        return Err(invalid("SDP without a media section"));
     }
     Ok(())
 }
@@ -1118,6 +1190,64 @@ mod tests {
             "ab".repeat(32)
         );
         assert!(sdp_dtls_fingerprint("a=fingerprint:sha-1 AA:BB").is_none());
+    }
+
+    #[test]
+    fn sdp_downgrade_and_probe_variants_rejected() {
+        let good = sdp("offer", "AA").sdp;
+        let variants = [
+            // Plain-RTP m-line hiding behind a valid fingerprint.
+            good.replace("UDP/TLS/RTP/SAVPF", "RTP/AVP"),
+            // Second m-line fingerprint differs from the first.
+            format!(
+                "{good}m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=fingerprint:sha-256 {}\r\n",
+                vec!["BB"; 32].join(":")
+            ),
+            // Weaker second fingerprint algorithm.
+            format!("{good}a=fingerprint:sha-1 {}\r\n", vec!["AA"; 20].join(":")),
+            // SDES key material in SDP.
+            format!("{good}a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:AAAA\r\n"),
+            // Inline candidate aimed at loopback / metadata.
+            format!("{good}a=candidate:1 1 udp 2130706431 127.0.0.1 5000 typ host\r\n"),
+            format!("{good}a=candidate:1 1 udp 2130706431 169.254.169.254 80 typ host\r\n"),
+        ];
+        for variant in variants {
+            let (_call_id, mut alice_tx, _bob_rx) = pair();
+            let offer = SdpOffer {
+                sdp_type: "offer".into(),
+                sdp: variant,
+            };
+            assert!(alice_tx.seal(CallSignaling::Offer(offer), NOW).is_err());
+        }
+        // Same fingerprint repeated per m-line (bundled
+        // audio+video) and a LAN inline candidate are fine.
+        let (_call_id, mut alice_tx, _bob_rx) = pair();
+        let bundled = format!(
+            "{good}m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=fingerprint:sha-256 {}\r\na=candidate:1 1 udp 2130706431 192.168.0.5 5000 typ host\r\n",
+            vec!["AA"; 32].join(":")
+        );
+        assert!(
+            alice_tx
+                .seal(
+                    CallSignaling::Offer(SdpOffer {
+                        sdp_type: "offer".into(),
+                        sdp: bundled,
+                    }),
+                    NOW,
+                )
+                .is_ok()
+        );
+        // Trickled candidate to loopback refused at seal.
+        assert!(
+            alice_tx
+                .seal(
+                    CallSignaling::IceCandidate(
+                        "{\"candidate\":\"candidate:1 1 udp 1 127.0.0.1 5000 typ host\"}".into(),
+                    ),
+                    NOW,
+                )
+                .is_err()
+        );
     }
 
     #[test]

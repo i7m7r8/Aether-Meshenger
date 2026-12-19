@@ -13,7 +13,7 @@ pub fn blake3_hex(data: &[u8]) -> String {
 /// # Errors
 /// Returns the reader's I/O error unchanged.
 pub fn blake3_hex_reader(mut reader: impl std::io::Read) -> std::io::Result<String> {
-    let mut hasher = blake3::Hasher::new();
+    let mut hasher = Blake3Hasher::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
         let read = reader.read(&mut buf)?;
@@ -22,7 +22,43 @@ pub fn blake3_hex_reader(mut reader: impl std::io::Read) -> std::io::Result<Stri
         }
         hasher.update(&buf[..read]);
     }
-    Ok(hasher.finalize().to_hex().to_string())
+    Ok(hasher.finalize_hex())
+}
+
+/// Incremental BLAKE3 hasher for streaming copies: hash bytes as
+/// they pass through a bounded buffer (backup export/import,
+/// file transfer) instead of buffering or re-reading the whole
+/// file to verify it.
+#[derive(Clone)]
+pub struct Blake3Hasher {
+    inner: blake3::Hasher,
+}
+
+impl Blake3Hasher {
+    /// A fresh hasher with nothing fed yet.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            inner: blake3::Hasher::new(),
+        }
+    }
+
+    /// Feed the next block of bytes.
+    pub fn update(&mut self, data: &[u8]) {
+        self.inner.update(data);
+    }
+
+    /// The hex digest of everything fed so far.
+    #[must_use]
+    pub fn finalize_hex(&self) -> String {
+        self.inner.finalize().to_hex().to_string()
+    }
+}
+
+impl Default for Blake3Hasher {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Fingerprint of a public key: `BLAKE3(public_bytes)`, hex-encoded.

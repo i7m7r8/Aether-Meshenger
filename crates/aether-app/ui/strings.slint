@@ -60,7 +60,7 @@ export global S {
     // Collaborative canvas / shared whiteboard
     out property <string> whiteboard: bn ? "শেয়ার্ড হোয়াইটবোর্ড" : "Shared whiteboard";
     out property <string> whiteboard-open: bn ? "শেয়ার্ড হোয়াইটবোর্ড খুলুন" : "Open shared whiteboard";
-    out property <string> whiteboard-note: bn ? "সবাই একই বোর্ডে আঁকতে পারেন — স্ট্রোক এন্ড-টু-এন্ড এনক্রিপ্টেড হয়ে সরাসরি সদস্যদের কাছে যায়, কোনো সার্ভার নেই। অফলাইন সদস্য পরের বার বোর্ড খুললেই সব পেয়ে যাবেন। স্ট্রোকের কোনো সীমা নেই।" : "Everyone draws on the same board — strokes go end-to-end encrypted straight to members, no server. A member who was offline catches up next time either side opens the board. No stroke limit.";
+    out property <string> whiteboard-note: bn ? "সবাই একই বোর্ডে আঁকতে পারেন — স্ট্রোক এন্ড-টু-এন্ড এনক্রিপ্টেড হয়ে সরাসরি সদস্যদের কাছে যায়, কোনো সার্ভার নেই। অফলাইন সদস্য পরের বার বোর্ড খুললেই সব পেয়ে যাবেন। স্ট্রোকের কোনো সীমা নেই।" : "Everyone draws on the same board — strokes go end-to-end encrypted straight to members, no server. A member who was offline catches up next time either side opens the board. No stroke or text limit.";
     out property <string> whiteboard-undo: bn ? "আমার শেষ স্ট্রোক মুছুন" : "Undo my last stroke";
     out property <string> whiteboard-clear: bn ? "সবার জন্য মুছুন" : "Clear for everyone";
     out property <string> whiteboard-clear-confirm: bn ? "নিশ্চিত? আবার চাপুন" : "Sure? Tap again";
@@ -71,6 +71,11 @@ export global S {
     out property <string> whiteboard-export-share: bn ? "ছবি শেয়ার করুন" : "Share image";
     out property <string> whiteboard-export-svg: bn ? "SVG সেভ করুন" : "Save SVG";
     out property <string> whiteboard-import-svg: bn ? "SVG আমদানি করুন" : "Import SVG";
+    out property <string> whiteboard-pen: bn ? "কলম" : "Pen";
+    out property <string> whiteboard-text-tool: bn ? "লেখা" : "Text";
+    out property <string> whiteboard-text-hint: bn ? "বোর্ডে বসানোর লেখা লিখুন" : "Type text to place on the board";
+    out property <string> whiteboard-text-place: bn ? "লেখা বসানোর জায়গা — বোর্ডে চাপ দিন" : "Text placement — tap the board";
+    out property <string> whiteboard-text-size: bn ? "লেখার আকার" : "Text size";
     out property <string> translate-helper: bn ? "শব্দার্থ সহায়ক" : "Dictionary helper";
     out property <string> translate-note: bn ? "এটি ডিভাইসের ভেতরের অভিধান দিয়ে শব্দে শব্দে অর্থ — পূর্ণ অনুবাদ নয়, ব্যাকরণ বা শব্দের ক্রম বদলায় না। অজানা শব্দ অনুমান করা হয় না। বার্তা এই ডিভাইস ছেড়ে কোথাও যায় না। বড় অভিধানের তথ্য: Wiktionary অবদানকারীগণ (CC BY-SA 4.0), kaikki.org হয়ে।" : "Word-by-word meanings from a dictionary on this device — not full translation; grammar and word order are not changed. Unknown words are never guessed. The message never leaves this device. Expanded dictionary data: Wiktionary contributors (CC BY-SA 4.0) via kaikki.org.";
     out property <string> copy-gloss: bn ? "শব্দার্থ কপি করুন" : "Copy gloss";
@@ -96,6 +101,14 @@ export global S {
     out property <string> pin: bn ? "পিন" : "Pin";
     out property <string> unpin: bn ? "পিন খুলুন" : "Unpin";
     out property <string> copy-message: bn ? "বার্তা কপি করুন" : "Copy message";
+    out property <string> select-messages: bn ? "বেছে নিন" : "Select";
+    out property <string> selected-label: bn ? "টি বেছে নেওয়া হয়েছে" : "selected";
+    out property <string> copy-selected: bn ? "বেছে নেওয়া বার্তা কপি করুন" : "Copy selected messages";
+    out property <string> forward-selected: bn ? "বেছে নেওয়া বার্তা ফরোয়ার্ড করুন" : "Forward selected messages";
+    out property <string> delete-selected: bn ? "বেছে নেওয়া বার্তা মুছুন" : "Delete selected messages";
+    out property <string> clear-selection: bn ? "বাছাই বাতিল করুন" : "Clear selection";
+    out property <string> a11y-select-message: bn ? "বার্তাটি বেছে নিন বা বাছাই তুলুন" : "Select or deselect this message";
+    out property <string> forwarding-count-hint: bn ? "টি বার্তা ফরোয়ার্ড হচ্ছে — পাঠাতে তালিকা থেকে একটি চ্যাটে ট্যাপ করুন" : "messages forwarding — tap a chat in the list to send them there";
     out property <string> save-to-device: bn ? "ডিভাইসে সংরক্ষণ করুন" : "Save to device";
     out property <string> share-file: bn ? "ফাইল শেয়ার করুন" : "Share file";
     out property <string> more-actions: bn ? "আরো" : "More";
@@ -241,6 +254,28 @@ export global S {
     out property <string> voice-chapter: bn ? "ভয়েস অধ্যায়" : "Voice chapter";
     out property <string> a11y-attach: bn ? "সংযুক্ত করুন" : "Attach";
     out property <string> a11y-emoji-picker: bn ? "ইমোজি বাছুন" : "Choose emoji";
+    // Full emoji sheet (composer + reaction "+"): Signal-style
+    // categories, search, recents, skin tone.
+    out property <string> emoji-sheet-title: bn ? "ইমোজি" : "Emoji";
+    out property <string> emoji-react-title: bn ? "ইমোজি দিয়ে রিঅ্যাক্ট করুন" : "React with emoji";
+    out property <string> emoji-search-hint: bn ? "ইমোজি খুঁজুন…" : "Search emoji…";
+    out property <string> emoji-cat-recents: bn ? "সাম্প্রতিক" : "Recents";
+    out property <string> emoji-cat-sets: bn ? "আমার সেট" : "My sets";
+    out property <string> emoji-cat-smileys: bn ? "মুখ ও অনুভূতি" : "Smileys";
+    out property <string> emoji-cat-people: bn ? "মানুষ" : "People";
+    out property <string> emoji-cat-animals: bn ? "প্রাণী ও প্রকৃতি" : "Animals";
+    out property <string> emoji-cat-food: bn ? "খাবার" : "Food";
+    out property <string> emoji-cat-travel: bn ? "ভ্রমণ ও জায়গা" : "Travel";
+    out property <string> emoji-cat-activities: bn ? "খেলা ও কাজ" : "Activities";
+    out property <string> emoji-cat-objects: bn ? "জিনিসপত্র" : "Objects";
+    out property <string> emoji-cat-symbols: bn ? "চিহ্ন" : "Symbols";
+    out property <string> emoji-cat-flags: bn ? "পতাকা" : "Flags";
+    out property <string> emoji-skin-tone: bn ? "ত্বকের রঙ" : "Skin tone";
+    out property <string> emoji-no-match: bn ? "কোনো ইমোজি মেলেনি" : "No emoji match";
+    out property <string> emoji-recents-empty: bn ? "এখনো কোনো ইমোজি ব্যবহার হয়নি — নিচের ক্যাটাগরি থেকে বাছুন।" : "No emoji used yet — pick from a category below.";
+    out property <string> emoji-sheet-note: bn ? "সাম্প্রতিক ইমোজি ও ত্বকের রঙ শুধু এই ডিভাইসের এনক্রিপ্টেড স্টোরে থাকে।" : "Recents and skin tone stay in this device's encrypted store.";
+    out property <string> a11y-more-emoji: bn ? "আরো ইমোজি" : "More emoji";
+    out property <string> a11y-emoji-backspace: bn ? "শেষ ইমোজি মুছুন" : "Delete last emoji";
     out property <string> a11y-voice-message: bn ? "ভয়েস বার্তা রেকর্ড করুন" : "Record voice message";
     out property <string> a11y-swap-video: bn ? "ভিডিও অদলবদল করুন" : "Swap video";
     out property <string> a11y-seek: bn ? "ভিডিওর অবস্থান" : "Video position";
@@ -295,6 +330,7 @@ export global S {
     out property <string> no-chat-selected: bn ? "কোনো চ্যাট বেছে নেওয়া হয়নি" : "No chat selected";
     out property <string> select-chat-hint: bn ? "তালিকা থেকে একটি চ্যাট বেছে নিন, অথবা শুরু করতে যোগাযোগ যোগ করুন।" : "Select a chat from the list, or add a contact to start one.";
     out property <string> say-hello: bn ? "হ্যালো বলুন — বার্তা এন্ড-টু-এন্ড এনক্রিপ্টেড।" : "Say hello — messages are end-to-end encrypted.";
+    out property <string> saved-hello: bn ? "নিজের জন্য নোট রাখুন — শুধু এই ডিভাইসেই থাকে।" : "Keep notes for yourself — they stay on this device.";
     out property <string> played: bn ? "চালানো হয়েছে" : "Played";
     out property <string> rename: bn ? "নাম বদলান" : "Rename";
 
@@ -356,6 +392,9 @@ export global S {
     out property <string> gpx-trim-none: bn ? "প্রান্ত রাখুন" : "Keep ends";
     out property <string> gpx-trim-250: bn ? "প্রান্ত ২৫০মি ছাঁটুন" : "Trim ends 250m";
     out property <string> gpx-trim-1km: bn ? "প্রান্ত ১কিমি ছাঁটুন" : "Trim ends 1km";
+    out property <string> gpx-import-title: bn ? "GPX ট্রেইল আনুন" : "Import GPX trail";
+    out property <string> gpx-import-button: bn ? "GPX ফাইল বেছে আনুন" : "Choose a GPX file";
+    out property <string> gpx-import-note: bn ? "ফাইলটি শুধু এই ডিভাইসে পড়া হয় — আপলোড হয় না, চ্যাটে পাঠানোও হয় না। ট্র্যাক, রুট বা ওয়েপয়েন্ট এই চ্যাটের সংরক্ষিত ট্রেইলে এনক্রিপ্ট করে রাখা হবে; আনলেই ট্রেইল সংরক্ষণ চালু হবে (বন্ধ করলে সব সংরক্ষিত ট্রেইল মুছে যাবে)। আনা পয়েন্টের নির্ভুলতা অজানা, তাই এগুলো পৌঁছানোর অ্যালার্ট চালাবে না।" : "The file is read only on this device — never uploaded, never sent to the chat. Its track, route, or waypoints are saved encrypted in this chat's saved trails; importing turns trail saving on (turning it off deletes every saved trail). Imported points have unknown accuracy, so they never trigger arrival alerts.";
     out property <string> gpx-export-note: bn ? "ডিফল্ট গোপনীয়: এলাকা ~৫০০মি, সময় ছাড়া, দুই প্রান্ত ২৫০মি ছাঁটা। ফাইলে নাম, পরিচয়, অ্যালার্টের জায়গা, নির্ভুলতা বা রপ্তানির সময় থাকে না — কিন্তু GPX ফাইল এনক্রিপ্ট করা নয়, যার কাছে যাবে সে পড়তে পারবে। সঠিক স্থানাঙ্ক বা সময় বেছে নিলে পুরো রুট ও রুটিন প্রকাশ পাবে; অন্যের ট্রেইল শুধু তার সম্মতিতে রপ্তানি করুন। চলমান শেয়ার বা সংরক্ষিত ট্রেইল থেকেই রপ্তানি করা যায়।" : "Private by default: area ~500m, no times, both ends trimmed 250m. The file carries no name, identity, alert place, accuracy, or export time — but a GPX file is not encrypted, and anyone who gets it can read it. Exact coordinates or times reveal the full route and routine; export someone else's trail only with their consent. Export works from a live share or a saved trail.";
     out property <string> arrival-alert-note: bn ? "একটি শেয়ারেই বাসা, অফিসসহ যত খুশি অ্যালার্ট যোগ করা যায় — নতুনটি যোগ করলে পুরনো মুছে যায় না। অ্যালার্ট এই ডিভাইসে এনক্রিপ্ট করে সংরক্ষিত থাকে, পরের শেয়ারেও কাজ করে — শেয়ারকারী জানবেন না অ্যালার্ট আছে, কোথায় আছে তাও না। উপরের স্থানাঙ্কই জায়গাটি।" : "Add as many alerts per share as you like (Home, Office, …) — adding one never removes the others. Alerts are saved encrypted on this device and work on their next share too — the sharer is not told an alert exists or where it is. The coordinates above are the place.";
     out property <string> latitude: bn ? "অক্ষাংশ" : "Latitude";
@@ -582,7 +621,7 @@ export global S {
     out property <string> rename-attachments: bn ? "অ্যাটাচমেন্টের নাম বদলে দিন" : "Rename attachments";
     out property <string> rename-attachments-note: bn ? "চালু থাকলে ছবি/ভিডিও/ফাইল পাঠানো, ফরোয়ার্ড, স্টোরি, সিস্টেম ভিউয়ারে খোলা, শেয়ার বা এক্সপোর্টের আগে মূল ফাইলের নাম বদলে সাধারণ নাম দেওয়া হয় (যেমন photo-….jpg, document-….pdf) — মূল নামে থাকা তোলার সময়, বিষয় বা কোন অ্যাপ থেকে এসেছে তা অন্য পাশে যায় না। শুধু ফাইলের ধরন (এক্সটেনশন) থাকে যাতে ফাইলটি খোলে। ডিফল্ট চালু। বন্ধ করলে মূল নাম হুবহু যাবে। স্টিকারের নাম বদলায় না (ওটা প্যাকের নিজের নাম)।" : "When on, photos, videos and files are renamed to a generic name (like photo-….jpg or document-….pdf) before sending, forwarding, posting a story, opening in the system viewer, sharing or exporting — the capture time, subject or source app in the original file name never reaches the other side. Only the file type (extension) is kept so the file still opens. On by default. When off, the original name goes exactly as picked. Sticker names are not changed (they are the pack's own names).";
     out property <string> unarchive: bn ? "আন-আর্কাইভ" : "Unarchive";
-    out property <string> incognito-keyboard-note: bn ? "চালু থাকলে অ্যাপ কীবোর্ডকে অনুরোধ করে এই অ্যাপে লেখা থেকে কিছু না শিখতে (Signal-এর ইনকগনিটো কীবোর্ড)। Gboard-এর মতো কীবোর্ড এটা মানে এবং ইনকগনিটো আইকন দেখায়; যেসব কীবোর্ড এই অনুরোধ উপেক্ষা করে, সেগুলো শিখতেই থাকবে — কোনো অ্যাপই তা জোর করে থামাতে পারে না।" : "When on, the app asks the keyboard not to learn from what you type here (Signal's incognito keyboard). Keyboards like Gboard honour this and show an incognito icon; a keyboard that ignores the request will keep learning — no app can force it to stop.";
+    out property <string> incognito-keyboard-note: bn ? "ডিফল্টভাবে চালু: অ্যাপ কীবোর্ডকে অনুরোধ করে এই অ্যাপে লেখা থেকে কিছু না শিখতে (Signal-এর ইনকগনিটো কীবোর্ড)। আনলকের পাসফ্রেজ এই সুইচ বন্ধ থাকলেও সবসময় ইনকগনিটোতে লেখা হয়। Gboard-এর মতো কীবোর্ড এটা মানে এবং ইনকগনিটো আইকন দেখায়; যেসব কীবোর্ড এই অনুরোধ উপেক্ষা করে, সেগুলো শিখতেই থাকবে — কোনো অ্যাপই তা জোর করে থামাতে পারে না।" : "On by default: the app asks the keyboard not to learn from what you type here (Signal's incognito keyboard). The unlock passphrase is always typed incognito, even if this switch is off. Keyboards like Gboard honour this and show an incognito icon; a keyboard that ignores the request will keep learning — no app can force it to stop.";
     out property <string> app-lock-heading: bn ? "স্ক্রিন লক" : "Screen lock";
     out property <string> app-lock: bn ? "স্ক্রিন লক" : "Screen lock";
     out property <string> app-lock-note: bn ? "চালু থাকলে অ্যাপ খুলতে ও ব্যাকগ্রাউন্ড থেকে ফিরতে PIN (বা বায়োমেট্রিক) লাগবে। এটি Signal-এর মতো UI লক — ডেটা এনক্রিপ্ট করে পরিচয়ের পাসফ্রেজ। PIN কখনো সংরক্ষিত হয় না, শুধু Argon2id যাচাইকারী থাকে; বারবার ভুল হলে অপেক্ষা বাড়তে থাকে। PIN ভুলে গেলে অ্যাপের ডেটা মুছে আবার শুরু করতে হবে।" : "When on, opening the app and returning from the background needs your PIN (or biometric). Like Signal's, this is a UI lock — the identity passphrase is what encrypts data at rest. The PIN itself is never stored, only an Argon2id verifier; repeated wrong attempts wait longer and longer. If you forget the PIN, the app data must be cleared to start over.";
