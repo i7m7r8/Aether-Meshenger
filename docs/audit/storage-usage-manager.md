@@ -84,3 +84,29 @@ and armed confirm state.
 - The database file does not shrink when rows are deleted
   (redb freelist reuse); the manager reports the file size
   honestly rather than promising reclaimed database space.
+
+## Auto-delete old media (Signal style)
+
+Settings → Data & storage now carries **Auto-delete old
+media**: Never (default) / 30 / 90 / 180 days / 1 year,
+persisted in encrypted `ExtraSettings.auto_delete_media_days`
+(serde-default 0, so old settings parse as never; unknown
+values sanitise to never, so a corrupt setting cannot delete
+anything). Turning it on or shortening it sweeps immediately
+in the background and reports measured freed bytes; after
+that the node tick sweeps at most once a day on a worker
+thread (last-run stamp in encrypted app-state, written before
+the sweep so a crash cannot loop it).
+
+A file is swept only when BOTH its newest referencing message
+and the file itself are older than the chosen age — a just
+re-downloaded old photo is not instantly re-deleted. Messages
+stay; the media record's `local_path` is cleared, exactly
+like the manual per-chat cleanup. Never swept: pinned-message,
+sticker-pack and scheduled-send media, media no message
+references (orphan cleanup owns those), files outside the
+data directory (the user's own originals), and a file another
+record shares. Honest limit: story media is not covered (its
+own expiry reclaims it); device proof owed — enable 30 days
+on a phone with old media, confirm files go, messages and
+pinned/sticker media stay, BN chips at 360px.

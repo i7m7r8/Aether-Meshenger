@@ -91,9 +91,36 @@ push.
 - **Polling, not events**: 300 ms while an accessibility
   service is enabled. The Android backend has no repaint hook
   to subscribe to; bounds can lag one poll during scroll.
-- **Scroll containers** expose no scroll actions; TalkBack
-  swipe reaches materialised rows only, two-finger scroll is
-  not wired to Flickable/ListView.
+- **Scroll containers** (scroll slice, 2026-12-19):
+  `Flickable` elements — including the one inside every
+  std-widgets `ListView`/`ScrollView` — are detected by type
+  name during the walk. Every node whose centre lies inside
+  one is marked `scrollable` in the snapshot and offered
+  scroll forward/backward actions (plus the API 29+
+  directional spellings, axis inferred from the container's
+  shape: wide-short strips scroll horizontally) routed to
+  the innermost containing container in tree order, so a
+  horizontal strip inside a vertical page and a sheet list
+  over the page behind it scroll themselves, not the page.
+  The actions live on the row because TalkBack's two-finger
+  scroll acts on the focused node and this hierarchy is
+  flat — a container sibling would never be found. A scroll
+  action dispatches a wheel event of 80% of the container's
+  page size at its centre (`ElementHandle::scroll`); the
+  `Flickable` clamps at its limits. Sliders/spinboxes keep
+  increment/decrement as their scroll action and editable
+  fields keep theirs for the cursor; neither also scrolls
+  the page. Honest limits: `ElementHandle` exposes no
+  content size or offset, so both directions are always
+  offered and scrolling past an end is a no-op rather than
+  the action disappearing; there is no collection info
+  (row count/position) and no scroll-to-position; a
+  container with no labelled descendants visible offers no
+  scroll stop. Device proof owed: two-finger scroll on chat
+  list / message history / settings moves a page and focus
+  survives, folder-tab and stories strips scroll
+  horizontally, sheet lists scroll themselves, slider
+  scroll still increments.
 - **Text fields** (focus/cursor slice, 2026-12-19):
   double-tap and `ACTION_FOCUS` dispatch a real pointer
   press/release at the field centre, so Slint takes focus and

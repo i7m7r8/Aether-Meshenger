@@ -91,16 +91,12 @@ lines).
   `startup_with_key`, group-call `media_key`/`install_media_key`.
   `Zeroizing` is re-exported from aether-crypto/-store/-messaging/
   -media so callers need no direct `zeroize` dependency.
-  Remaining plain-secret surfaces are serde-serialised `String`
-  fields (channel join secret, FCM service-account private key,
-  backup identity hex, media-key frame `secret_hex` on the wire
-  format) — `Zeroizing<String>` has no serde impl in this
-  workspace's feature set, so those stay plain in the record and
-  are wiped at the points the earlier audit added.
-- Plaintext message bodies, drafts and UI strings are user data held in
-  ordinary `String`/`Vec` records and Slint models; they are not
-  zeroized (the store encrypts at rest, but RAM copies exist while the
-  app runs). Wiping those needs a record/UI-layer redesign.
+  Serde-serialised secret `String` fields are covered by the
+  `SecretString` follow-up below.
+- ~~Plaintext message bodies/drafts not zeroized~~ — **done** for
+  records/wire/decrypt buffers (Drop-wipe + Debug redaction, see
+  `plaintext-ram-zeroizing.md`); Slint UI models still hold
+  displayed plaintext by necessity.
 - Copies made inside dependencies (HKDF/Argon2 internals, keyring IPC,
   iroh `SecretKey` clones in node/DHT bind, Slint text fields for
   PIN/passphrase entry) are outside our wipe control.
@@ -114,3 +110,68 @@ lines).
   (new `zeroize` edges in crypto/store/messaging/p2p/push/app +
   ed25519-dalek feature) and run integrated fmt/clippy `-D warnings`/
   workspace test. New tests: identity + group `Debug` redaction.
+
+## Follow-up: serde secret strings (`SecretString`)
+
+New `aether_crypto::SecretString`
+(`crates/aether-crypto/src/secret_string.rs`): wraps
+`Zeroizing<String>`, redacted `Debug`, no `Display`,
+constant-time equality, and serde that serialises /
+deserialises exactly like the inner `String` — wire and
+store payloads written by plain-`String` builds parse
+unchanged, and ours write identical bytes (unit-tested
+against a legacy payload). `aether-media` and `aether-push`
+gained a direct `aether-crypto` dependency to name it;
+`Cargo.lock` needs the two new edges refreshed by the
+integrator.
+
+Converted fields (all previously plain `String` in
+serde-carried structs; several also leaked through derived
+`Debug` on the containing struct):
+
+- messaging: `ChannelMeta.join_secret`,
+  `ChannelFrame.join_secret` (`Option<SecretString>`),
+  `EphemeralRoomInvite.token`,
+  `EphemeralRoomRedeemFrame.token` (issuer token bytes also
+  zeroized after hex encoding);
+- store: `SettingsRecord.turn_credential` (derived `Debug`
+  printed it);
+- media: `TurnConfig.credential` (derived `Debug` printed
+  it);
+- push: `PushState.unifiedpush_token` / `fcm_token` /
+  `unifiedpush_endpoint` (capability URL),
+  `PushEndpoint::UnifiedPush.url` / `Fcm.token` (derived
+  `Debug` printed both), `FcmToken.token`,
+  `AccessToken.token`, `FcmServiceAccount.private_key`
+  (manual `Drop` wipes replaced by the wrapper);
+  `PushManager::registration_token` /
+  `unifiedpush_registration` now return `SecretString`;
+- app: `GroupCallFrame::MediaKey.secret_hex` (derived
+  `Debug` on the frame enum printed the call secret),
+  `PendingStreamingBackup.passphrase` (manual `Drop` wipe
+  replaced), `PushEvent` connection tokens, channel
+  join-secret plumbing (`new_join_secret` returns
+  `SecretString`, CSPRNG bytes zeroized after hex encoding).
+
+Deliberately not converted (not secret): public identity /
+authorship key hex, signature hex, token *hashes*,
+salt/verifier hex (hashes), ratchet-encrypted `key_hex`
+ciphertext, message bodies/drafts/UI strings (user data,
+see limits above).
+
+Honest limits: serialising copies the secret into the
+output buffer (caller's to wipe); deserialisers may copy
+internally before the `String` we wrap; `Clone` still
+makes real copies, each wiped on drop. Compile/test not
+locally proven — `cargo test -p aether-crypto` sat 240 s
+on parallel-agent package-cache/build-directory locks with
+no compiler output; integrator runs integrated fmt/clippy
+`-D warnings`/workspace test + manual CI. Push include:
+`crates/aether-crypto/src/{secret_string.rs,lib.rs}`,
+`crates/aether-{media,push}/Cargo.toml`, messaging
+`channels_v2.rs` + `ephemeral_room.rs`, store
+`records.rs`, media `webrtc.rs`, push
+`{state,endpoint,sender,fcm}.rs`, p2p test constructions
+(`discovery.rs`, `dht.rs`, `search.rs`), app
+`{lib.rs,group_call_app.rs,channel_app.rs,push.rs}`, this
+doc.

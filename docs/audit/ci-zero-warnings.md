@@ -80,6 +80,10 @@ signed-in browser.
    Deliberate (nursery lints are unstable-quality), but it means
    "zero warnings" excludes that group. Keep, but say so — or promote
    selected nursery lints individually.
+   Update 2026-12-19: 21 nursery lints promoted individually to
+   `warn` (grep-provable clean or sites fixed); the rest stays
+   allowed pending full app/media/messaging counts. See
+   `nursery-lints.md`.
 5. **216 `#[allow(...)]` attributes** in tree, 0 `#[expect(...)]`.
    Allows never warn when the lint stops firing, so stale allows
    accumulate silently. Converting to `#[expect]` makes stale

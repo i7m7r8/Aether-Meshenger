@@ -99,3 +99,35 @@ subtle 2.6.1 (2024) — no newer release exists; not backdated pins.
   aligned API 33 -> 26 (= minSdk), misplaced fetch-depth fixed,
   android-37 -> android-37.2 symlink guard for cargo-apk2.
   Workflow landing on branch still needs the browser route.
+
+## Re-audit 2026-12-19 17:42 +06 (fresh crates.io query, all crates)
+- 66 direct crates now (workspace + per-crate + target + dev/build;
+  +2 since 16:41: unicode-segmentation 1.14.0, i-slint-backend-testing
+  1.19.1). Fresh crates.io `max_stable_version` per crate compared
+  against manifest requirement AND Cargo.lock pin.
+- One behind: rfd — crates.io max stable moved 0.17.2 -> 0.18.0.
+  Bumped: crates/aether-app/Cargo.toml `rfd = "0.18"` (desktop-only
+  backup save dialog; sole use `FileDialog::new().set_title()
+  .set_file_name().add_filter().set_directory().save_file()` in
+  backup_save_app.rs) + `cargo update -p rfd` (lock adds rfd 0.18.0;
+  rfd 0.17.2 remains in lock as robius-file-picker 0.3.1's transitive
+  pin — upstream-constrained, not ours to move).
+- Other 65 direct: requirement admits max stable and lock pins it
+  exactly. Spot: tokio 1.54.2, iroh/iroh-dns/noq-proto 1.7.0,
+  slint/slint-build/i-slint-backend-testing 1.19.1, webrtc/rtc
+  0.21.4, redb 5.0.1 shipped, rand 0.10.5, xcap 0.10.2,
+  mdns-sd 0.23.1, pkarr 9.0.0, mainline 8.0.1, ml-kem 0.3.8,
+  ml-dsa 0.1.3, jni 0.22.5, android-activity 0.6.2.
+  libc max is 1.0.0-alpha.5 (prerelease); stable 0.2.191 pinned.
+  Older duplicate lock entries (android-activity 0.5.2, base64
+  0.22.1, if-addrs 0.15.0, jni 0.21.1, ndk 0.8.0, thiserror
+  1.0.69, rfd 0.17.2) are transitive pins of other crates.
+- `cargo update --dry-run --verbose` after the bump: 0 packages to
+  move; same 3 unchanged behind latest as 16:41 (generic-array
+  0.14.7 avail 0.14.9, target-lexicon 0.13.5 avail 0.13.6,
+  redb 2.6.4 dev-only legacy fixture avail 5.0.1).
+- Compile of rfd 0.18 API not locally proven (parallel-agent
+  build-lock contention); integrator fmt/clippy -D warnings/
+  workspace test + CI is the verdict, desktop target especially.
+  No solo push; push include: crates/aether-app/Cargo.toml,
+  Cargo.lock, this doc — crate chunk together with manifests+lock.

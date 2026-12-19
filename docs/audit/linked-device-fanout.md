@@ -98,10 +98,10 @@ to accepted contacts + own devices, reaction alias map.
 
 ## Remaining gaps (honest, not claimed)
 
-- **Call forking**: 1:1 offer rings only the dialled endpoint;
-  group-call invites go to member primaries. Ringing every
-  device needs first-answer-wins + cancel-others in the
-  signalling book — a dedicated slice, not a fan-out tweak.
+- **Call forking**: 1:1 offer now rings every known device
+  of the identity, first answer wins, losers cancelled
+  (see `call-forking.md`). Group-call invites still go to
+  member primaries (identity-level join dedupe owed).
 - **Own-device state sync**: drafts, folders, mute/archive,
   chat settings, profile/settings, scheduled-message list,
   story book (own stories/view receipts), poll state, call

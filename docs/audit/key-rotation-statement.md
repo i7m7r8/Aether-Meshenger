@@ -79,9 +79,46 @@ Trust rules:
   remains a fresh contact. Nothing here forges continuity.
 - History stays in the predecessor chat; the successor gets
   a fresh direct conversation (linked by system messages),
-  not a merged transcript. Group memberships are not
-  rewritten to the successor endpoint — groups still name
-  the old endpoint until re-added/rotated by their admins.
+  not a merged transcript.
+
+## Group membership successor rewrite
+
+Applying a statement now also rewrites every group/channel
+seat naming the predecessor endpoint
+(`rewrite_group_memberships` in `key_rotation_app.rs`):
+
+- Conversation + group records: members, admins and owner
+  move to the successor (position kept, deduped). Channel
+  state: admins, subscribers, pending, invited, banned,
+  view attribution and meta owner move too — a channel ban
+  follows the identity.
+- The live group session replaces the member and rotates
+  the group key once (`GroupSession::replace_member`), so
+  the predecessor endpoint cannot read later messages and
+  the successor cannot read earlier ones. Rotated key +
+  rewritten roster metadata is redistributed to every
+  member best-effort (next handshake for offline members)
+  and to own linked devices. A system message in each
+  rewritten group says what happened, EN+BN.
+- Blocked predecessor: stripped, never seated. The
+  successor inherits the block, gets no group key, and
+  owner/admin roles are vacated (channel owner emptied),
+  not transferred.
+- Idempotent on replay (`groups_rewritten = 0`, no second
+  rotation), so statements applied before this rewrite
+  existed heal on their next presentation.
+
+Honest limits: this device rewrites its own records and
+redistributes the rotated key, but a rotation issued by a
+non-admin may be refused by peers (higher-epoch key frames
+require owner/admin authority) until an admin rotates or
+each member applies the statement themselves — the
+successor's identity exchange carries the statement to
+contacts who handshake with it, but group members who
+never accepted the predecessor as a contact cannot anchor
+it yet. Group history before the rotation stays
+unreadable to the successor under the old epoch, by
+design.
 - The statement carries no direct addresses or push
   endpoint for the successor (they go stale); dialling
   relies on DHT/LAN lookup and the identity exchange.

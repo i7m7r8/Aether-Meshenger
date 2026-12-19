@@ -105,8 +105,17 @@ acceptance test for the bridge when it exists.
 7. Text fields: label announced on focus (not just placeholder
    text), entered text read back, cursor/selection actions work,
    incognito keyboard does not break TalkBack typing.
+   Double-tap on composer/search/unlock field raises the
+   keyboard with the cursor at the end of existing text;
+   character granularity speaks Bengali conjuncts (ক্ষ) and
+   ZWJ emoji as one character, word granularity lands on word
+   ends, extend-selection grows the selection; password field
+   focuses without echoing typed characters.
 8. Scrolling: two-finger scroll and swipe-past-end both move
-   chat list / message history / settings; virtualised rows do
+   chat list / message history / settings a page at a time;
+   folder-tab and stories strips scroll horizontally; a sheet
+   list scrolls itself, not the page behind it; a slider's
+   scroll action still increments it; virtualised rows do
    not lose focus or announce stale (recycled) names.
 9. Back gesture: closes sheet → leaves chat → leaves app, in
    that order, and TalkBack announces the new screen.
@@ -232,8 +241,9 @@ Fixed in tree (compile/CI + device still owed):
 Still open (documented, not claimed):
 - **Android TalkBack bridge implemented, unproven on device**
   (Gate 0 above, `talkback-bridge.md`) — flat hierarchy,
-  300 ms polling, no scroll-container actions, text-field
-  focus/cursor and long-press custom actions still missing.
+  300 ms polling; scroll-container actions and text-field
+  focus/cursor implemented, long-press custom actions still
+  missing.
 - No heading/dialog/list-item roles used: Slint 1.19.1
   `AccessibleRole` has no heading/dialog variant (landmarks
   exist: banner/main/navigation/search/region — worth adding

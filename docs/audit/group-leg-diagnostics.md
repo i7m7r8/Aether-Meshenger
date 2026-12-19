@@ -106,13 +106,23 @@ by the next group call, never persisted.
   member who never joins and is not our tree neighbour
   has no leg here — their absence surfaces on their
   parent leg, not as a record of their own.
-- A leg offer sent to a neighbour who has not accepted
-  yet can be dropped on their side (no live session);
-  if they then accept and wait for our offer, the leg
-  classifies `leg-no-answer` / `leg-offer-never-arrived`
-  at the deadline instead of silently re-offering.
-  Re-offer on join is a separate behaviour change, not
-  claimed here.
+- Re-offer on join (implemented): a leg offer sent to a
+  neighbour who has not accepted yet is dropped on their
+  side (no live session), so join/leave repair
+  (`reconcile_legs`) now re-offers on an existing leg
+  when we are the offering side, the leg is unanswered
+  and unconnected, and the outstanding offer cannot land
+  — the peer just joined past it, the leg already
+  failed, or no offer ever went out. The old local offer
+  is rolled back first; delivery clears the failure
+  record and restarts the answer clock, failure
+  classifies like a first offer. Re-offers are
+  rate-spaced (5s, anti join-storm) with no count cap,
+  counted as `reoffers=` in the report. A leg merely
+  awaiting its answer is never re-offered into (glare).
+  Device proof owed: host offers at invite time, member
+  accepts seconds later, leg connects without waiting
+  for the deadline; failed leg repairs on next join.
 - Candidate counts are arrivals, not unique candidates:
   a re-sent candidate counts again.
 - Device proof owed: three-phone call with one member
